@@ -250,7 +250,7 @@ fn is_default_git_export_policy(policy: &GitExportPolicy) -> bool {
     *policy == GitExportPolicy::default()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedKetConfig {
     pub version: u32,
@@ -287,6 +287,78 @@ pub struct PersistedKetConfig {
     pub trust_anchor_mac: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PersistedKetConfigWire {
+    #[serde(
+        rename = "schemaVersion",
+        default,
+        deserialize_with = "ket_crypto::schema::check_version"
+    )]
+    _schema_version: bool,
+    version: u32,
+    domain: String,
+    policies: BTreeMap<String, CapabilityPolicy>,
+    public_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    human_actors: BTreeSet<String>,
+    #[serde(default)]
+    webhook_urls: Vec<String>,
+    #[serde(default)]
+    tracks: Option<TracksConfig>,
+    #[serde(default)]
+    tests: TestPolicy,
+    #[serde(default)]
+    access: AccessControl,
+    #[serde(default)]
+    trusted_ca_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    revoked_cert_ids: Vec<String>,
+    #[serde(default)]
+    signed_crls: Vec<SignedCrl>,
+    #[serde(default)]
+    release_trust_roots: Vec<ReleaseTrustRoot>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    policy_model_version: u32,
+    #[serde(default)]
+    external_plugins: Vec<ExternalLanguagePluginPin>,
+    #[serde(default)]
+    git_export: GitExportPolicy,
+    #[serde(default)]
+    trust_anchor_mac: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = PersistedKetConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            version: wire.version,
+            domain: wire.domain,
+            policies: wire.policies,
+            public_keys: wire.public_keys,
+            human_actors: wire.human_actors,
+            webhook_urls: wire.webhook_urls,
+            tracks: wire.tracks,
+            tests: wire.tests,
+            access: wire.access,
+            trusted_ca_keys: wire.trusted_ca_keys,
+            revoked_cert_ids: wire.revoked_cert_ids,
+            signed_crls: wire.signed_crls,
+            release_trust_roots: wire.release_trust_roots,
+            key_id: wire.key_id,
+            policy_model_version: wire.policy_model_version,
+            external_plugins: wire.external_plugins,
+            git_export: wire.git_export,
+            trust_anchor_mac: wire.trust_anchor_mac,
+        })
+    }
+}
+
 impl PersistedKetConfig {
     pub(crate) fn validate_version(&self) -> Result<(), String> {
         if self.version != 1 {
@@ -316,7 +388,7 @@ pub(crate) struct WorkspaceState {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WorkspaceStateWire {
     #[serde(
         rename = "schemaVersion",
@@ -9603,7 +9675,7 @@ impl KetWorkspaceServer {
     ///
     /// Requires dual independent ML-DSA-87 signatures from enrolled, non-revoked principals
     /// (`approver_id != author_id`) where the author holds `can_manage_policy` and the independent
-    /// approver holds `can_manage_policy` or `prod` environment approval capability.
+    /// approver holds `can_manage_policy` or `prod` track approval capability.
     pub fn recover_release_trust_root(
         &mut self,
         new_public: &LmsReleasePublicKey,

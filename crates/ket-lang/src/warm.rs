@@ -2287,7 +2287,7 @@ impl PyWarmState {
     }
 }
 
-/// Reusable warm polyglot verification session for a single workspace or environment scope.
+/// Reusable warm polyglot verification session for a single workspace or track scope.
 #[derive(Debug, Default)]
 pub struct WarmVerifier {
     last_graph: Option<SemanticGraph>,
@@ -3474,7 +3474,7 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
 
 type SessionEntry = (u64, Arc<Mutex<WarmVerifier>>);
 
-/// Thread-safe pool of [`WarmVerifier`] sessions keyed by workspace or environment scope.
+/// Thread-safe pool of [`WarmVerifier`] sessions keyed by workspace or track scope.
 #[derive(Debug, Default)]
 pub struct WarmVerificationPool {
     sessions: Mutex<BTreeMap<String, SessionEntry>>,

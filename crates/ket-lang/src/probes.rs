@@ -46,7 +46,7 @@ pub enum ProbeRunnerKind {
 }
 
 impl ProbeRunnerKind {
-    /// Canonical kebab-case identifier for serialized traces and environment metadata.
+    /// Canonical kebab-case identifier for serialized traces and probe metadata.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Quint => "quint",
@@ -109,8 +109,6 @@ pub struct BehavioralProbeConfig {
     #[serde(
         default,
         alias = "require_on_integrate_tracks",
-        alias = "requireOnPromoteEnvs",
-        alias = "require_on_promote_envs",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub require_on_integrate_tracks: Vec<String>,
@@ -1127,7 +1125,7 @@ fn execute_probe_process(
 /// Execute a single configured behavioral probe inside the projected workspace under `policy`.
 ///
 /// Loop-2 background executions (`is_loop2_background == true`) never read or write the
-/// verification cache. Synchronous promotion-gate runs only cache when `probe.allow_cache` is
+/// verification cache. Synchronous integration-gate runs only cache when `probe.allow_cache` is
 /// `true`, `probe.seed` is explicitly set, and execution is sandboxed without `EffectNet`.
 pub fn execute_behavioral_probe(
     workspace_root: &Path,

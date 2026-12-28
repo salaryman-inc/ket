@@ -254,9 +254,9 @@ pub enum OidcProviderKind {
 /// Policy mapping rule matching a JWT claim value (string or string-array membership).
 ///
 /// Multiple matching rules combine monotonically via policy intersection, logical OR on
-/// `require_approval`, and set intersection on repo/environment/module allowlists.
+/// `require_approval`, and set intersection on repo/track/module allowlists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OidcClaimPolicyRule {
     pub claim_key: String,
     pub claim_value: String,
@@ -714,7 +714,7 @@ struct MappedProviderClaims {
     ceiling: CapabilityPolicy,
     require_approval: bool,
     mapped_repos: Vec<String>,
-    mapped_envs: Vec<String>,
+    mapped_tracks: Vec<String>,
     mapped_modules: Vec<String>,
 }
 
@@ -871,7 +871,7 @@ fn map_provider_claims(
 
     let mut ceiling = provider.default_policy_ceiling.clone();
     let mut require_approval = provider.default_require_approval;
-    let mut mapped_envs = vec!["*".to_string()];
+    let mut mapped_tracks = vec!["*".to_string()];
     let mut mapped_modules = vec!["*".to_string()];
     for rule in &provider.claim_rules {
         if claim_matches(claims, &rule.claim_key, &rule.claim_value) {
@@ -881,7 +881,7 @@ fn map_provider_claims(
                 mapped_repos = intersect_patterns(&mapped_repos, &rule.allowed_repos);
             }
             if !rule.allowed_tracks.is_empty() {
-                mapped_envs = intersect_patterns(&mapped_envs, &rule.allowed_tracks);
+                mapped_tracks = intersect_patterns(&mapped_tracks, &rule.allowed_tracks);
             }
             if !rule.allowed_modules.is_empty() {
                 mapped_modules = intersect_patterns(&mapped_modules, &rule.allowed_modules);
@@ -915,7 +915,7 @@ fn map_provider_claims(
         ceiling,
         require_approval,
         mapped_repos,
-        mapped_envs,
+        mapped_tracks,
         mapped_modules,
     })
 }
@@ -1244,14 +1244,14 @@ impl CaService {
             .policy
             .merge_repo_override(&repo.repo, &repo.repo_override)
             .map_err(CaError::Forbidden)?;
-        let (org_repo_envs, org_repo_modules) = org
+        let (org_repo_tracks, org_repo_modules) = org
             .policy
             .effective_scope_bounds(&repo.repo, &repo.repo_override)
             .map_err(CaError::Forbidden)?;
 
         let effective_ceiling = intersect_policies(&org_repo_policy, &mapped.ceiling);
         let effective_require_approval = org_repo_require_approval || mapped.require_approval;
-        let effective_allowed_envs = intersect_patterns(&org_repo_envs, &mapped.mapped_envs);
+        let effective_allowed_tracks = intersect_patterns(&org_repo_tracks, &mapped.mapped_tracks);
         let effective_allowed_modules =
             intersect_patterns(&org_repo_modules, &mapped.mapped_modules);
 
@@ -1297,10 +1297,10 @@ impl CaService {
                 "Requested allowedRepos escapes target repository '{target_namespace}'"
             )));
         }
-        if !patterns_attenuate(&effective_allowed_envs, &scope.allowed_tracks) {
+        if !patterns_attenuate(&effective_allowed_tracks, &scope.allowed_tracks) {
             return Err(CaError::Forbidden(format!(
                 "Requested allowedTracks {:?} exceeds org/OIDC policy {:?}",
-                scope.allowed_tracks, effective_allowed_envs
+                scope.allowed_tracks, effective_allowed_tracks
             )));
         }
         if !patterns_attenuate(&effective_allowed_modules, &scope.allowed_modules) {

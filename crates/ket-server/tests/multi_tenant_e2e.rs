@@ -3177,7 +3177,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
     assert_eq!(
         cert_env_denied.status().as_u16(),
         403,
-        "approver_cert lacking can_approve_envs for proposal.base_env must be rejected"
+        "approver_cert lacking can_approve_tracks for proposal.base_track must be rejected"
     );
 
     let revoke_resp = agent
@@ -3272,7 +3272,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
     assert_eq!(
         cap_blocked.status().as_u16(),
         403,
-        "approver_cert: None must enforce repo can_approve_envs ceiling"
+        "approver_cert: None must enforce repo can_approve_tracks ceiling"
     );
 
     server

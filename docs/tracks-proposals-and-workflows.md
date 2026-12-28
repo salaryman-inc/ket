@@ -1,0 +1,207 @@
+# Tracks, Proposals & Workflows
+
+In Git, teams create dozens of long-lived branches that drift out of date every time `main` moves, and testing two pull requests together requires building a throwaway integration branch. Ket replaces branches with **Goals**, **Lenses**, declarative **Tracks**, and **auto-rebasing Proposals** backed by a single live Patch DAG.
+
+A **Track** is a named line of development with its own advancing Frontier and policies. **Land** submits new changes to a Track. **Integrate** incorporates existing changes from a Track or Proposal into a destination Track while preserving destination-only work. **Approve** authorizes a candidate under policy. Neither landing nor integrating implies deployment—deployment belongs to external systems consuming Ket's lifecycle events.
+
+> **Implementing M1–M2 Roadmap Issues?** Several remaining lifecycle upgrades are tracked on `main` (clean breaks, no deprecated aliases):
+> - Automatic Proposal integration once the final required gate passes ([#230](https://github.com/salaryman-inc/ket/issues/230)) and structured revision history / immediate failure feedback ([#231](https://github.com/salaryman-inc/ket/issues/231)).
+> - `ket serve-http` → auto-managed **`ket daemon`** + `remotes.origin` ([#194](https://github.com/salaryman-inc/ket/issues/194)) and `ket clone` / `ket login` ([#212](https://github.com/salaryman-inc/ket/issues/212)).
+> - First-class stored/synced **`Goal`** lifecycle (`open` → explicit `complete` → `integrated`, automatic safety regressions to `open`/`degraded`, and `ket goal abort` whole-goal excision) ([#209](https://github.com/salaryman-inc/ket/issues/209)).
+>
+> See [VISION.md](VISION.md) for the full target architecture.
+
+---
+
+## 1. Goals & Lenses Instead of Branches
+
+A **Lens** is a coherent view over the semantic graph — a base Frontier plus a chosen set of patches:
+
+- **Shared live Frontier:** Agents and developers read from the live graph instead of juggling 50 stale branch copies.
+- **No branch drift:** Because independent patches commute algebraically, there is no serial rebase queue; unrelated work flows continuously while true collisions stay isolated on the exact colliding node.
+- **Goals as Branch-Equivalent Work Units (`goalId` & `ket_story`):** Tagging patches with a `goalId` folds all commuting micro-edits, resolved superpositions, and verification outcomes for a feature into one readable causal changelog (`ket_story`). In [#209](https://github.com/salaryman-inc/ket/issues/209), goals become stored, searchable, synced records with explicit completion (`ket goal complete`), atomic integration guards, stacked-goal dependency checks, and clean throwaway experimentation (`ket goal abort` via whole-goal `M/T/C` excision).
+
+---
+
+## 2. Declarative Tracks & Integration Gates
+
+Ket maintains declarative, project-configurable **Tracks** (`crates/ket-core/src/tracks.rs`) under `tracks` in `.ket/config.json` (`tracks.defaultLanding`, `tracks.defaultProposalBase`, and `tracks.definitions`), synced across `ket-server` remotes (`GET/PUT /v1/repos/{org}/{repo}/tracks`) and bounded by org-wide glob rules (`OrgTrackPolicyRule`, e.g. `prod*` / `*-prod`):
+
+### Three First-Class Topologies
+
+1. **Single-Track (`ket init --tracks main`):** One `main` track (`defaultLanding = defaultProposalBase = "main"`, `protected = true`) with zero unnecessary staging layers.
+2. **Staged (`ket init --tracks dev,qa,prod`):** Linear pipeline (`qa.integrateFrom = ["dev"]`, `prod.integrateFrom = ["qa"]`, `prod.requireApproval = true`) enforcing ordered verification and source restrictions.
+3. **Branching DAG (`ket track create` / `ket track update`):** Arbitrary acyclic integration graphs—for example `dev → qa → {us-prod, eu-prod}` or `main` plus `release-2.0`—where each track declares its own `integrateFrom`, `requireApproval`, `minVerificationTier`, `secretScope`, and `protected` flag.
+
+```sh
+# Single-Track workspace
+ket init --tracks main
+
+# Custom branching Track DAG
+ket track create qa --from dev --integrate-from dev
+ket track create eu-prod --from qa --integrate-from qa --require-approval true \
+  --secret-scope secrets/eu-prod --protected true --init-secret-scope
+ket track list
+ket track show eu-prod
+```
+
+### Integration Invariants
+
+- **Independent Track Frontiers:** Changes landed on `dev` never leak into `prod` or `eu-prod` until explicitly integrated (including across restarts and checkpoints).
+- **Preserve destination-only work:** `ket integrate <source> <destination>` (and MCP `ket_integrate`) merges source patches onto the destination Track's current Frontier without discarding patches that landed only on the destination.
+- **Source restrictions & selective backports:** A track with non-empty `integrateFrom` rejects direct integrations from unlisted tracks and rejects proposals whose patches violate the upstream path. To selectively backport a specific fix onto a maintenance track (for example `main` → `release-1`, where `release-1` declares `integrateFrom: ["main"]` and `requireApproval: true`, while `main` does **not** list `release-1`), submit a targeted Proposal containing only the fix patches authorized by an independent principal holding `canApproveProposals` + `canApproveTracks` for `release-1`. Destination-only patches on `release-1` stay preserved, unrelated `main` patches stay excluded, and no reverse `release-1` → `main` path is granted.
+- **Target-bound approval, secret scopes & verification:** Integrating into a destination Track enforces `requireApproval` (`approver != author`, cryptographically bound to `workspaceId`, `targetTrack`, `baseFrontier`, and `patchIdsDigest`), verifies referenced `.env`/`SecretNode` values against the destination's `secretScope`, checks `minVerificationTier`, and runs full verification (including any `requireOnIntegrateTracks` behavioral probes) on the resulting destination graph before advancing the Frontier.
+
+---
+
+## 3. Proposals: Submission as Integration Request, Approval as Authorization
+
+A **Proposal** (`proposal:<slug>`) is not a draft branch or a separate post-approval merge queue—**submitting a Proposal declares readiness and requests integration into its destination Track**, and **approving a Proposal authorizes that exact revision** under policy:
+
+1. **Submit (Integration Request):** Creating or revising a Proposal records the destination `baseTrack` and immutable patch set, begins verification against the live destination Frontier, and emits `proposal.created` (or `proposal.refreshed` when rebased) over the versioned `KetEvent` SSE stream and outbound webhooks.
+2. **Gate Status & Immediate Revision Feedback:** Every Proposal exposes its gate state (`clean`, `conflictCount`, `baseFrontier`, `rebaseCount`, `approvals`, and verification/conflict diagnostics). If a check fails, a contract breaks, or a reviewer requests changes, the proposer submits a revised patch set rather than abandoning the request; stale approvals from an earlier revision or rebased Frontier are automatically invalidated and cannot authorize the replacement.
+3. **Approve (Authorization):** An independent authorized principal (`approver != author`, holding `canApproveProposals` and `canApproveTracks` covering the destination Track—whether human, reviewer agent, QA agent, or CI) signs `ket-proposal-approve-v2` with `ML-DSA-87`.
+4. **Automatic Integration (Target Model, [#230](https://github.com/salaryman-inc/ket/issues/230) / [#231](https://github.com/salaryman-inc/ket/issues/231)):** Once all required gates (policy, verification, compatibility, secret checks, and authorization) pass on the current revision, whichever gate passes last triggers an atomic, single-execution integration into the destination Track and emits `proposal.integrated`—requiring **no second manual merge button**. *(On `main` today, `ket integrate proposal:<slug> <destination>` / MCP `ket_integrate` / Web UI `Integrate` triggers the atomic integration step immediately after approval; [#230](https://github.com/salaryman-inc/ket/issues/230) and [#231](https://github.com/salaryman-inc/ket/issues/231) complete automatic gate-driven triggering and structured revision-feedback records.)*
+
+### CLI Example (Gate Status, Revision Feedback & Integration)
+
+```sh
+# 1. Submit an integration request targeting prod
+ket proposal create checkout p_1_coder-1 --base prod
+
+# 2. Inspect gate status (clean vs conflict count, baseFrontier, approvals)
+ket proposal list
+# Example output:
+#   proposal:checkout  base=prod@F3  clean=true  conflicts=0  rebases=1  approvals=[]  (awaiting prod approval)
+
+# If prod advances and introduces a conflict, Ket refreshes the proposal immediately
+# (clean=false, conflicts=1) so the proposer revises the patch and resubmits.
+
+# 3. Independent reviewer authorizes the exact revision for prod (approver != author)
+ket proposal approve checkout --track prod --key-file ~/.ket/reviewer.key
+
+# 4. Under #230/#231, passing the final gate integrates automatically without a second action;
+#    on current main, invoke ket integrate to execute the atomic integration immediately:
+ket integrate proposal:checkout prod
+```
+
+### MCP Example (`ket://tracks`, `ket_tracks`, `ket_proposal_approve`, `ket_integrate`)
+
+Subscribe to `ket://tracks` over Streamable HTTP (`/mcp`) to react to `proposal.created`, `proposal.refreshed`, `proposal.approved`, and `proposal.integrated` without polling:
+
+```json
+// 1. Inspect declared tracks, gate status, and active proposals (read-only)
+{ "name": "ket_tracks", "arguments": {} }
+
+// 2. Submit a proposal requesting integration into prod (prepareOnly -> client ML-DSA-87 sign -> submit)
+{
+  "name": "ket_proposal_create",
+  "arguments": {
+    "slug": "checkout",
+    "actorId": "coder-1",
+    "baseTrack": "prod",
+    "patchIds": ["p_1_coder-1"],
+    "prepareOnly": true
+  }
+}
+
+// 3. Independent reviewer agent authorizes the exact revision for prod
+{
+  "name": "ket_proposal_approve",
+  "arguments": {
+    "slug": "checkout",
+    "approverId": "reviewer-bot",
+    "targetTrack": "prod",
+    "prepareOnly": true
+  }
+}
+
+// 4. Current main executes atomic integration via ket_integrate
+//    (eliminated as a second manual step once #230 automatic integration lands)
+{
+  "name": "ket_integrate",
+  "arguments": {
+    "proposalSlug": "checkout",
+    "toTrack": "prod",
+    "integratedBy": "release-bot",
+    "prepareOnly": true
+  }
+}
+```
+
+### Local Web Review UI Example (`GET /`)
+
+1. Open **Frontier & Tracks** (`GET /`) to view each declared Track (`<name>@F<n>`, `integrateFrom` edges, and `Direct` vs `Approval Gate` badge) alongside the live `/events` `KetEvent` feed (`proposal.created`, `proposal.refreshed`, `proposal.approved`, `proposal.integrated`).
+2. Under **Active Proposals (`proposal:<slug>`)**, each row displays real-time gate status (`clean` vs `<k> conflict(s)`), current `baseFrontier`, `rebaseCount`, authors, and recorded target-bound approvals.
+3. Click **Approve** to open **Cryptographic Approvals**, prepare the `ket-proposal-approve-v2` payload bound to the destination Track, sign locally with `ket sign --payload-b64 <payload>`, and submit. When automatic integration (#230/#231) is enabled, approving the final open gate integrates automatically with no extra click; on current `main`, click **Integrate into `<track>`** to execute and observe `proposal.integrated` live in the SSE stream.
+
+---
+
+## 4. Two First-Class Agent Workflows
+
+Ket supports two distinct multi-agent setups over the exact same live Frontier:
+
+### Setup A: Pure-MCP Stateless Agents (Stateless Workers, Remote Bots, Zero-Shell Security)
+Agents connect to the shared local daemon (`ket serve-http` → `ket daemon` #194) via `ket agent-proxy` or Streamable HTTP (`/mcp`) with zero local filesystem checkout or shell:
+- **Loopback security & bearer auth:** Binds on `127.0.0.1`, writes private `.ket/daemon.json` (`0600` / current-user ACL), enforces exact loopback `Origin` checks, and uses `.ket/daemon.lock`.
+- **Two MCP profiles:** `--profile agent` (focused agent toolset: `ket_explore`, `ket_search`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`) and `--profile full` (full workspace administration including `ket_tracks`, `ket_track_*`, `ket_proposal_*`, and `ket_integrate`).
+- **Zero-trust `ket agent-proxy`:** Keeps the agent's `ML-DSA-87` private key strictly local, verifies each prepared edit against a compact frontier-cached `bindingContext`, signs locally, and submits.
+- **Streamable HTTP (`/mcp`) + live subscriptions + SSE (`/events`):** Agents and SDKs (`crates/ket-agent/`, `sdk/typescript/`) subscribe to `ket://frontier`, `ket://status`, `ket://superpositions`, `ket://node/{id}`, and `ket://tracks`.
+
+### Setup B: Disk-First Full-Environment Agents & Human IDEs (Local Lenses)
+Developers in VS Code/Cursor and disk-first coding agents (Claude Code, Codex, Cursor, T3 Code) work on real files on disk while backed by Ket's semantic graph:
+- **Interactive Local Web Review UI (`GET /`) & `ket-lsp`:** Self-contained zero-CDN review UI with live SSE updates, superposition collapse, DAG/story explorer, and client-signed approvals; `ket-lsp` + `editors/vscode/` deliver zero-polling SSE inline diagnostics, hover provenance, CodeLens/CodeActions, and status bar updates.
+- **Lens CLI commands:** `ket init`, `ket diff` / `ket status`, `ket land`, `ket sync`, `ket resolve <symbol>`, `ket watch`, `ket checkout`, `ket revert`, `ket excise`, and `ket lens` (`spawn`, `list`, `close`, `check-edit`, `record-read`).
+
+---
+
+## 5. Git Interoperability & Native Remote Replication
+
+Ket works alongside existing Git repositories and supports native Ket-to-Ket replication (`crates/ket-daemon/src/git/`, `remote.rs`):
+
+- **Fail-closed bidirectional Git bridge (#170):** `ket git-export`, `ket git-import`, and `ket git-sync` enforce the fail-closed confidentiality/redaction export boundary (never leaking encrypted scopes or plaintext secrets to Git) while preserving Frontier ID, graph root, and signed `SHA-512` log tip trailers.
+- **Native algebraic sync (`ket push` / `ket pull` / `ket sync`, #172):** Replicates immutable `SHA-384` objects, streaming `BlobRef` chunks (#160), declarative `tracks` configuration, and signed audit history over local directories or hosted `ket-server` HTTP(S) remotes (`#173`, `#174`), algebraically reconciling diverged offline histories with automatic CAS retries.
+- **Hosted `ket-server` Track governance:** `GET/PUT /v1/repos/{org}/{repo}/tracks` replicates Track definitions while validating every track against `OrgCapabilityPolicy.allowedTracks` and glob-matched `OrgTrackPolicyRule` ceilings (`prod*`, `*-prod`).
+
+---
+
+## 6. Upgrading from Environments & Promote
+
+Ket uses a **clean break** for public Track and Integrate names—legacy `environments`/`promote` config and policy keys are **rejected explicitly (fail closed)** so security restrictions (such as `canApproveEnvs`, `allowedEnvs`, `promotesFrom`, or `requireOnPromoteEnvs`) are never silently dropped on upgrade.
+
+### What Remains Compatible Automatically
+
+- **Signed audit history (`.ket/log.jsonl`):** Existing `SHA-512` log chains, `ML-DSA-87` patch signatures, and historical `LandingAuthorization` co-signatures signed with `"targetEnv"` continue to pass `ket fsck`, `PatchLogStore::verify_integrity`, `verify_patch_signature`, and `verify_landing_approval` offline without rewriting history.
+- **Object store & checkpoints:** `.ket/objects/` (`SHA-384`) and `.ket/checkpoints/` require no re-hashing.
+
+### Field-by-Field Store, Config & Policy Migration
+
+Before opening a pre-Track store with an upgraded `ket` binary, back up `.ket/` and update config/policy JSON files cleanly:
+
+| Legacy Name (Rejected Fail-Closed) | Current Track / Integrate Name |
+| --- | --- |
+| `.ket/config.json`: `"environments"` | `"tracks"` (`defaultLanding`, `defaultProposalBase`, `definitions`) |
+| `TrackDefinition`: `"promotesFrom"` / `"promoteFrom"` | `"integrateFrom"` |
+| `CapabilityPolicy` / `RepoCapabilityOverride`: `"canApproveEnvs"` | `"canApproveTracks"` |
+| `CertScope` / `OrgCapabilityPolicy` / `OidcClaimPolicyRule`: `"allowedEnvs"` | `"allowedTracks"` |
+| `OrgCapabilityPolicy`: `"envPolicies"` | `"trackPolicies"` (`trackPattern`, `requiredIntegrateFrom`) |
+| `BehavioralProbeConfig`: `"requireOnPromoteEnvs"` | `"requireOnIntegrateTracks"` |
+| `.ket/state.json`: `"environments"` | `"tracks"` (with `defaultLanding` / `defaultProposalBase`) |
+
+### CLI, MCP, HTTP, Events & Benchmark Client Migration
+
+| Legacy Surface | Current Surface |
+| --- | --- |
+| `ket env` / `ket env list` / `ket env set-approval <env> <bool>` | `ket track` / `ket track list` / `ket track update <track> --require-approval <bool>` |
+| `ket promote <src> <dst>` / `ket env promote <src> <dst>` | `ket integrate <src> <dst>` |
+| `ket cert issue --allowed-envs ... --can-approve-envs ...` | `ket cert issue --allowed-tracks ... --can-approve-tracks ...` |
+| `ket policy set --can-approve-envs ...` | `ket policy set --can-approve-tracks ...` |
+| `ket secret set/run --env <name>` | `ket secret set/run --track <name>` |
+| MCP `ket_envs` / `ket_promote` | MCP `ket_tracks` / `ket_track_*` / `ket_integrate` |
+| MCP resource `ket://envs` | MCP resource `ket://tracks` |
+| MCP / HTTP payloads `targetEnv` / `baseEnv` | `targetTrack` / `baseTrack` / `fromTrack` / `toTrack` |
+| `ket-server` `/v1/repos/{org}/{repo}/environments` | `/v1/repos/{org}/{repo}/tracks` |
+| SSE / webhook event `proposal.promoted` | `proposal.integrated` (in versioned `KetEvent` envelope) |
+| Benchmark CLI `ket bench --track a\|b` (`## Track A/B`) | `ket bench --suite a\|b` (`## Suite A/B`, `BENCHMARKS.md`) |
+
+After migrating `.ket/config.json`, reissue any short-lived agent certificates with `--allowed-tracks` / `--can-approve-tracks`, run `ket fsck` to confirm full offline audit verification, and restart `ket serve-http` / `ket-server`.

@@ -5,18 +5,18 @@ Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PAT
 ```sh
 cargo build --release --locked -p ket-cli
 target/release/ket bench --out target/bench
-target/release/ket bench --track a --jj --out target/agents
-target/release/ket bench --track b --max-nodes 1000000 --max-patches 100000 --samples 100 --out target/scale
+target/release/ket bench --suite a --jj --out target/agents
+target/release/ket bench --suite b --max-nodes 1000000 --max-patches 100000 --samples 100 --out target/scale
 cargo test --release --locked -p ket-cli --test bench -- --nocapture
 ```
 
-The default runs both tracks with Git, up to 100,000 nodes and 10,000 patches. The release comparison test prints both formats. For a quick systems check use `--track b --max-nodes 1000 --max-patches 10 --samples 3`. Reserve several GiB for the full ladder. Track A launches hundreds of local processes and can take several minutes.
+The default runs both suites with Git, up to 100,000 nodes and 10,000 patches. The release comparison test prints both formats. For a quick systems check use `--suite b --max-nodes 1000 --max-patches 10 --samples 3`. Reserve several GiB for the full ladder. Suite A launches hundreds of local processes and can take several minutes.
 
-`--out DIR` writes or replaces `bench.json` and `bench.md` from the same observations. Stdout defaults to Markdown. Use `--json` for machine-readable stdout. JSON schema 1 includes options, environment, and rows keyed by track, workload, size and system. Times are wall-clock microseconds, sizes are bytes and percentages use a 0–100 scale. A dash in Markdown or a missing/null JSON metric means unavailable or inapplicable. Tool failures and invalid results fail the command. The optional `--jj` comparison requires jj with the built-in Mergiraf configuration and a separate `mergiraf` executable (tested with jj 0.48 and Mergiraf 0.20).
+`--out DIR` writes or replaces `bench.json` and `bench.md` from the same observations. Stdout defaults to Markdown. Use `--json` for machine-readable stdout. JSON schema 1 includes options, environment, and rows keyed by suite, workload, size and system. Times are wall-clock microseconds, sizes are bytes and percentages use a 0–100 scale. A dash in Markdown or a missing/null JSON metric means unavailable or inapplicable. Tool failures and invalid results fail the command. The optional `--jj` comparison requires jj with the built-in Mergiraf configuration and a separate `mergiraf` executable (tested with jj 0.48 and Mergiraf 0.20).
 
 Use the same commit, machine, power settings, tool versions and options for repeat runs. Record the git revision alongside the output and run on an idle machine. Fixtures have fixed order, identities, values and edit sets. Timings, process memory and compressed sizes can vary. Use several independent runs before drawing conclusions. The tests check results and counts without setting wall-clock thresholds.
 
-## Track A
+## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.
 
@@ -30,7 +30,7 @@ An agent is an independent edit from a common base. This models concurrency by h
 
 These are deterministic regression cases. The conflict and escape percentages describe these fixtures only.
 
-## Track B
+## Suite B
 
 The node ladder visits 1k, 10k, 100k and 1M up to the requested ceiling, then includes the exact ceiling if needed. Histories independently visit 10k, 100k and the requested patch ceiling. All limits must be positive.
 

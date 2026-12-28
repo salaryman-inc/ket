@@ -175,6 +175,103 @@ pub fn patch_digest_sha512(patch: &CausalPatch) -> Result<String, String> {
     Ok(hex::encode(Sha512::digest(bytes)))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyLandingAuthorizationRef<'a> {
+    version: u32,
+    patch_digest_sha512: &'a str,
+    workspace_id: &'a str,
+    #[serde(rename = "targetEnv")]
+    target_track: &'a str,
+    solve_mode: &'a str,
+    #[serde(
+        rename = "humanCosignerId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cosigner_id: Option<&'a str>,
+    #[serde(
+        rename = "humanCosignature",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cosignature: Option<&'a str>,
+}
+
+impl<'a> LegacyLandingAuthorizationRef<'a> {
+    fn from_auth(auth: &'a LandingAuthorization, strip_cosigner: bool) -> Self {
+        Self {
+            version: auth.version,
+            patch_digest_sha512: &auth.patch_digest_sha512,
+            workspace_id: &auth.workspace_id,
+            target_track: &auth.target_track,
+            solve_mode: &auth.solve_mode,
+            cosigner_id: if strip_cosigner {
+                None
+            } else {
+                auth.cosigner_id.as_deref()
+            },
+            cosignature: if strip_cosigner {
+                None
+            } else {
+                auth.cosignature.as_deref()
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyCausalPatchRef<'a> {
+    id: &'a str,
+    author: &'a str,
+    intent: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    goal_id: Option<&'a str>,
+    base_frontier: &'a str,
+    parents: &'a [PatchId],
+    assumes: &'a [Assumption],
+    mutates: &'a [GraphOp],
+    witnesses: &'a [ket_core::Witness],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    principal: Option<&'a ket_core::Principal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature: Option<&'a str>,
+    read_deps: &'a [NodeId],
+    removed_witnesses: &'a [String],
+    #[serde(rename = "humanCoSigned")]
+    co_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization: Option<LegacyLandingAuthorizationRef<'a>>,
+}
+
+impl<'a> LegacyCausalPatchRef<'a> {
+    fn from_patch(patch: &'a CausalPatch, strip_signature: bool) -> Self {
+        Self {
+            id: &patch.id,
+            author: &patch.author,
+            intent: &patch.intent,
+            goal_id: patch.goal_id.as_deref(),
+            base_frontier: &patch.base_frontier,
+            parents: &patch.parents,
+            assumes: &patch.assumes,
+            mutates: &patch.mutates,
+            witnesses: &patch.witnesses,
+            principal: patch.principal.as_ref(),
+            signature: if strip_signature {
+                None
+            } else {
+                patch.signature.as_deref()
+            },
+            read_deps: &patch.read_deps,
+            removed_witnesses: &patch.removed_witnesses,
+            co_signed: patch.co_signed,
+            authorization: patch
+                .authorization
+                .as_ref()
+                .map(|auth| LegacyLandingAuthorizationRef::from_auth(auth, strip_signature)),
+        }
+    }
+}
+
 pub fn canonical_landing_approval_payload(
     auth: &LandingAuthorization,
     cosigner_id: &str,
@@ -184,6 +281,21 @@ pub fn canonical_landing_approval_payload(
         "patchDigestSha512": auth.patch_digest_sha512,
         "workspaceId": auth.workspace_id,
         "targetTrack": auth.target_track,
+        "solveMode": auth.solve_mode,
+        "humanCosignerId": cosigner_id,
+    });
+    canonical_domain_payload(b"ket-landing-approval-v1:", &body)
+}
+
+fn legacy_landing_approval_payload_target_env(
+    auth: &LandingAuthorization,
+    cosigner_id: &str,
+) -> Result<Vec<u8>, String> {
+    let body = serde_json::json!({
+        "version": auth.version,
+        "patchDigestSha512": auth.patch_digest_sha512,
+        "workspaceId": auth.workspace_id,
+        "targetEnv": auth.target_track,
         "solveMode": auth.solve_mode,
         "humanCosignerId": cosigner_id,
     });
@@ -289,7 +401,11 @@ pub fn verify_landing_approval(auth: &LandingAuthorization, cosigner_kp: &ActorK
     let Ok(payload) = canonical_landing_approval_payload(auth, &cosigner_kp.actor_id) else {
         return false;
     };
-    cosigner_kp.verify_bytes(&payload, sig)
+    if cosigner_kp.verify_bytes(&payload, sig) {
+        return true;
+    }
+    legacy_landing_approval_payload_target_env(auth, &cosigner_kp.actor_id)
+        .is_ok_and(|legacy| cosigner_kp.verify_bytes(&legacy, sig))
 }
 
 pub fn canonical_patch_payload(patch: &CausalPatch) -> Result<Vec<u8>, String> {
@@ -300,6 +416,11 @@ pub fn canonical_patch_payload(patch: &CausalPatch) -> Result<Vec<u8>, String> {
         auth.cosignature = None;
     }
     canonical_domain_payload(b"ket-patch-v1:", &unsigned)
+}
+
+fn legacy_patch_payload_target_env(patch: &CausalPatch) -> Result<Vec<u8>, String> {
+    let legacy = LegacyCausalPatchRef::from_patch(patch, true);
+    canonical_domain_payload(b"ket-patch-v1:", &legacy)
 }
 
 pub fn sign_patch(patch: &mut CausalPatch, kp: &ActorKeyPair) -> Result<String, String> {
@@ -355,7 +476,11 @@ pub fn verify_patch_signature(patch: &CausalPatch, kp: &ActorKeyPair) -> bool {
     let Ok(payload) = canonical_patch_payload(patch) else {
         return false;
     };
-    kp.verify_bytes(&payload, sig)
+    if kp.verify_bytes(&payload, sig) {
+        return true;
+    }
+    patch.authorization.is_some()
+        && legacy_patch_payload_target_env(patch).is_ok_and(|legacy| kp.verify_bytes(&legacy, sig))
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -404,7 +529,7 @@ fn is_default_star_patterns(patterns: &[String]) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapabilityPolicy {
     pub allowed_nodes: Vec<NodeId>,
     /// Module patterns readable by this principal (default `["*"]` for backward compatibility).
@@ -1463,7 +1588,7 @@ const fn is_false(v: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CertScope {
     pub allowed_modules: Vec<String>,
     /// Module patterns readable by the certificate subject (default `["*"]` for backward compatibility).
@@ -2174,6 +2299,37 @@ impl PatchLogStore {
         Ok(hex::encode(h.finalize()))
     }
 
+    fn compute_legacy_entry_hash_target_env(
+        prev_hash: &str,
+        patch: &CausalPatch,
+    ) -> Result<String, String> {
+        let legacy = LegacyCausalPatchRef::from_patch(patch, false);
+        let patch_bytes = serde_json::to_vec(&legacy)
+            .map_err(|e| format!("Canonical log entry serialization failed: {e}"))?;
+        let mut h = Sha512::new();
+        h.update(b"ket-log-entry-v1:");
+        h.update(prev_hash.as_bytes());
+        h.update(b"|");
+        h.update(&patch_bytes);
+        Ok(hex::encode(h.finalize()))
+    }
+
+    fn verify_entry_hash_matches(
+        prev_hash: &str,
+        patch: &CausalPatch,
+        expected_entry_hash: &str,
+    ) -> Result<bool, String> {
+        if Self::compute_entry_hash(prev_hash, patch)? == expected_entry_hash {
+            return Ok(true);
+        }
+        if patch.authorization.is_some()
+            && Self::compute_legacy_entry_hash_target_env(prev_hash, patch)? == expected_entry_hash
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
         let lock = WorkspaceLock::acquire(persistence::parent_dir(&path))?;
@@ -2308,9 +2464,9 @@ impl PatchLogStore {
             if entry.prev_hash != expected_prev {
                 errors.push(format!("Entry {expected_index} prev_hash chain broken"));
             }
-            match Self::compute_entry_hash(&entry.prev_hash, &entry.patch) {
-                Ok(recomputed) if entry.entry_hash == recomputed => {}
-                Ok(_) => {
+            match Self::verify_entry_hash_matches(&entry.prev_hash, &entry.patch, &entry.entry_hash) {
+                Ok(true) => {}
+                Ok(false) => {
                     errors.push(format!("Entry {expected_index} SHA-512 entry_hash tampered"));
                 }
                 Err(err) => {
@@ -2558,9 +2714,9 @@ impl PatchLogStore {
             if entry.prev_hash != expected_prev {
                 errors.push(format!("Entry {i} prev_hash chain broken"));
             }
-            match Self::compute_entry_hash(&entry.prev_hash, &entry.patch) {
-                Ok(recomputed) if entry.entry_hash == recomputed => {}
-                Ok(_) => {
+            match Self::verify_entry_hash_matches(&entry.prev_hash, &entry.patch, &entry.entry_hash) {
+                Ok(true) => {}
+                Ok(false) => {
                     errors.push(format!("Entry {i} SHA-512 entry_hash tampered"));
                 }
                 Err(err) => {
