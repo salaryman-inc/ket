@@ -7,6 +7,7 @@ mod migration;
 mod daily;
 mod provenance;
 mod release;
+mod secret;
 mod server;
 mod witness;
 
@@ -137,6 +138,11 @@ enum Commands {
     Provenance {
         #[command(subcommand)]
         action: Box<provenance::ProvenanceAction>,
+    },
+    /// Manage post-quantum ML-KEM-1024 encrypted secrets and confidentiality scopes
+    Secret {
+        #[command(subcommand)]
+        action: Box<secret::SecretAction>,
     },
     /// Manage hosted `ket-server` orgs, repos, actors, policies, tokens, and release trust roots
     Server(Box<server::ServerCommand>),
@@ -514,6 +520,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Bench(options) => return options.run(),
         Commands::Release { action } => return release::run(*action),
         Commands::Provenance { action } => return provenance::run(*action),
+        Commands::Secret { action } => return secret::run(*action),
         Commands::Serve {
             src_dir,
             profile,

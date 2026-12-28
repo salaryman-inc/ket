@@ -17,7 +17,7 @@ use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
     build_slsa_provenance_bundle, canonical_preview_approval_payload, verify_cert_pop_request,
     verify_landing_approval, verify_lms_release_against_pinned_roots, verify_patch_signature,
-    verify_release_rotation_attestation, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
+    verify_release_rotation_attestation, verify_secret_node_envelopes, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry,
     LmsReleaseAttestation, LogEntry, OrgCapabilityPolicy, PatchLogStore, ProvenanceBuildInput,
     ReleaseTrustRoot, ReleaseTrustRootStatus, RepoCapabilityOverride, ShortLivedCert, SignedCrl,
     SlsaProvenanceBundle,
@@ -1441,6 +1441,12 @@ impl TenantManager {
                     "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
                 ));
             }
+            for node in latest_graph.nodes.values() {
+                if node.kind.is_secret() {
+                    verify_secret_node_envelopes(node, None, &trusted_keys)
+                        .map_err(TenantError::BadRequest)?;
+                }
+            }
 
             let mut updated_ts = prev_ts.clone();
             updated_ts.tip_entry_count = req.inventory.audit.len();
@@ -1719,6 +1725,13 @@ impl TenantManager {
                 return Err(TenantError::BadRequest(
                     "signed audit history does not reproduce pushed checkpoint Merkle root".into(),
                 ));
+            }
+            let expected_ws_id = format!("ket-ws-v1:{}", genesis_graph.merkle_root_hex());
+            for node in latest_graph.nodes.values() {
+                if node.kind.is_secret() {
+                    verify_secret_node_envelopes(node, Some(&expected_ws_id), &historical_keys)
+                        .map_err(TenantError::BadRequest)?;
+                }
             }
 
             let mut actor_max_recorded_at: BTreeMap<String, u64> = BTreeMap::new();

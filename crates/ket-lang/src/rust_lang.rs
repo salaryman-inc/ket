@@ -598,6 +598,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
         }
@@ -830,6 +831,7 @@ impl LanguageAdapter for RustLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                    secret_metadata: None,
                     },
                 });
             }

@@ -119,6 +119,53 @@ pub(crate) fn has_dangling_target(
     false
 }
 
+fn try_commute_secret_env_mutations(
+    base_node: &crate::types::SemanticNode,
+    ops: &[&GraphOp],
+) -> Option<crate::secrets::SecretMetadata> {
+    if !base_node.kind.is_secret() || ops.len() < 2 {
+        return None;
+    }
+    let base_meta = base_node.secret_metadata.as_ref()?;
+    let mut merged = base_meta.clone();
+    let mut touched_envs: BTreeSet<String> = BTreeSet::new();
+
+    for op in ops {
+        let GraphOp::MutateBody { new_body, .. } = op else {
+            return None;
+        };
+        let next_meta = serde_json::from_str::<crate::secrets::SecretMetadata>(new_body).ok()?;
+        if !next_meta.same_public_schema(base_meta) {
+            return None;
+        }
+        let mut all_envs: BTreeSet<&str> = BTreeSet::new();
+        for env in base_meta.encrypted_values.keys() {
+            all_envs.insert(env.as_str());
+        }
+        for env in next_meta.encrypted_values.keys() {
+            all_envs.insert(env.as_str());
+        }
+        for env in all_envs {
+            let old_val = base_meta.encrypted_values.get(env);
+            let new_val = next_meta.encrypted_values.get(env);
+            if old_val != new_val {
+                if !touched_envs.insert(env.to_string()) {
+                    return None;
+                }
+                match new_val {
+                    Some(v) => {
+                        merged.encrypted_values.insert(env.to_string(), v.clone());
+                    }
+                    None => {
+                        merged.encrypted_values.remove(env);
+                    }
+                }
+            }
+        }
+    }
+    Some(merged)
+}
+
 /// Apply a set of concurrent `CausalPatch`es cleanly onto `base`:
 /// - Commuting ops compose order-independently (metadata before/alongside body mutations).
 /// - Concurrent `MutateBody`/`ChangeContract` on the same node form an explicit `A ⊕ B` `SuperpositionNode`.
@@ -286,6 +333,35 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
         };
     }
 
+    let mut commuted_secret_merges: BTreeMap<&str, crate::secrets::SecretMetadata> =
+        BTreeMap::new();
+    let superposed_candidates: Vec<&str> = superposed_nodes.iter().copied().collect();
+    for node_id in superposed_candidates {
+        if let Some(base_node) = graph.get_node(node_id) {
+            if base_node.kind.is_secret() {
+                let ops_for_node: Vec<&GraphOp> = indexed_ops
+                    .iter()
+                    .filter(|(_, op)| {
+                        op.target_node_id() == node_id
+                            && matches!(
+                                op,
+                                GraphOp::MutateBody { .. }
+                                    | GraphOp::ChangeContract { .. }
+                                    | GraphOp::ResolveSuperposition { .. }
+                            )
+                    })
+                    .map(|(_, op)| *op)
+                    .collect();
+                if let Some(merged_meta) =
+                    try_commute_secret_env_mutations(base_node, &ops_for_node)
+                {
+                    superposed_nodes.remove(node_id);
+                    commuted_secret_merges.insert(node_id, merged_meta);
+                }
+            }
+        }
+    }
+
     let defer_merkle = indexed_ops.len() > 1;
     if indexed_ops.len() == 1 && superposed_nodes.is_empty() {
         let (p, op) = indexed_ops[0];
@@ -317,6 +393,12 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                                 | GraphOp::ResolveSuperposition { .. }
                         )
                         && superposed_nodes.contains(op.target_node_id())
+                    {
+                        continue;
+                    }
+                    if !commuted_secret_merges.is_empty()
+                        && matches!(op, GraphOp::MutateBody { .. })
+                        && commuted_secret_merges.contains_key(op.target_node_id())
                     {
                         continue;
                     }
@@ -358,6 +440,17 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                             | GraphOp::ResolveSuperposition { .. }
                     )
                 });
+                for (node_id, merged_meta) in &commuted_secret_merges {
+                    if let Ok(new_body) = merged_meta.canonical_body() {
+                        let op = GraphOp::MutateBody {
+                            node_id: (*node_id).to_string(),
+                            new_body,
+                            new_edges: vec![],
+                            new_symbol_spans: Some(vec![]),
+                        };
+                        let _ = graph.apply_op_with_mode(&op, defer_merkle);
+                    }
+                }
             }
         }
         if defer_merkle {

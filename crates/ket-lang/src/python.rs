@@ -213,6 +213,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
                 continue;
             }
@@ -264,6 +265,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
         }
@@ -445,6 +447,7 @@ impl LanguageAdapter for PythonLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                    secret_metadata: None,
                     },
                 });
             }

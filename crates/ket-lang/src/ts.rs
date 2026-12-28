@@ -722,6 +722,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
         }
@@ -934,6 +935,7 @@ impl LanguageAdapter for TypeScriptLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                    secret_metadata: None,
                     },
                 });
             }

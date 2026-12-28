@@ -428,6 +428,7 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+        secret_metadata: None,
         }
     }))
 }
@@ -472,6 +473,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+        secret_metadata: None,
         }
     }))
 }

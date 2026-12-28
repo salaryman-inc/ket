@@ -316,5 +316,13 @@ pub(super) fn inspect(
             ket_core::FinalityState::Settled => {}
         }
     }
+    if let Ok(audit) = ws.audit_secrets() {
+        for item in &audit.needs_rotation {
+            println!(
+                "Secret {} ({} / {}) [{}]: {}",
+                item.key_name, item.scope_id, item.env_name, item.status, item.reason
+            );
+        }
+    }
     Ok(())
 }

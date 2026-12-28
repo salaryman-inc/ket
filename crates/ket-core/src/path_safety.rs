@@ -131,7 +131,7 @@ pub fn validate_node_paths(node: &SemanticNode) -> Result<(), String> {
     }
     if node.kind == NodeKind::Asset {
         validate_relative_path(&node.name)?;
-    } else if !node.kind.is_polyglot_resource() {
+    } else if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
         validate_relative_path(&node.module)?;
     }
     Ok(())

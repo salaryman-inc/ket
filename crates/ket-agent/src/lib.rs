@@ -845,6 +845,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            secret_metadata: None,
         }
     }
 
