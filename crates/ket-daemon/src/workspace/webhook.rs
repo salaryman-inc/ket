@@ -3,7 +3,7 @@
 
 use crate::write_atomic;
 use hmac::{Hmac, Mac};
-use ket_core::{ProposalEvent, ProposalHook, RedactionRegistry};
+use ket_core::{KetEvent, ProposalEvent, ProposalHook, RedactionRegistry};
 use ket_crypto::persistence::ensure_directory;
 use ket_crypto::schema;
 use rand_core::{OsRng, RngCore};
@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -84,6 +85,8 @@ pub struct WebhookOutboxEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebhookOutbox {
+    #[serde(default)]
+    pub last_seq: u64,
     #[serde(default)]
     pub entries: Vec<WebhookOutboxEntry>,
 }
@@ -192,12 +195,18 @@ impl WebhookOutbox {
         let mut added = 0usize;
         let max_attempts = max_attempts.max(1);
         for event in events {
-            let mut value = serde_json::to_value(event)
+            self.last_seq = self.last_seq.saturating_add(1);
+            let seq = self.last_seq;
+            let payload = serde_json::to_value(event)
                 .map_err(|e| format!("Serialize webhook event: {e}"))?;
+            let envelope = KetEvent::new(seq, event.kind.as_event_name(), "local", payload)
+                .with_timestamp(now_unix);
+            let mut value = serde_json::to_value(&envelope)
+                .map_err(|e| format!("Serialize webhook event envelope: {e}"))?;
             redaction.redact_json_value(&mut value);
             let payload_json = serde_json::to_string(&value)
                 .map_err(|e| format!("Serialize redacted webhook event: {e}"))?;
-            let event_kind = redaction.redact_text(event.kind.as_event_name());
+            let event_kind = redaction.redact_text(&envelope.event_type);
             for url in urls {
                 self.entries.push(WebhookOutboxEntry {
                     id: random_entry_id()?,
@@ -596,6 +605,7 @@ pub struct HttpProposalWebhookHook {
     pub urls: Arc<Mutex<Vec<String>>>,
     pub secrets: Arc<Mutex<BTreeMap<String, String>>>,
     pub config: WebhookConfig,
+    next_seq: Arc<AtomicU64>,
 }
 
 impl HttpProposalWebhookHook {
@@ -607,6 +617,7 @@ impl HttpProposalWebhookHook {
             urls,
             secrets,
             config: WebhookConfig::default(),
+            next_seq: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -629,7 +640,12 @@ impl ProposalHook for HttpProposalWebhookHook {
         let fallback_secret = std::env::var("KET_WEBHOOK_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let Ok(mut val) = serde_json::to_value(event) else {
+        let Ok(payload) = serde_json::to_value(event) else {
+            return;
+        };
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let envelope = KetEvent::new(seq, event.kind.as_event_name(), "local", payload);
+        let Ok(mut val) = serde_json::to_value(&envelope) else {
             return;
         };
         let redaction = RedactionRegistry::default();
@@ -637,7 +653,7 @@ impl ProposalHook for HttpProposalWebhookHook {
         let Ok(body) = serde_json::to_vec(&val) else {
             return;
         };
-        let event_kind = event.kind.as_event_name().to_string();
+        let event_kind = envelope.event_type;
         let config = self.config.clone();
         let _ = thread::Builder::new()
             .name("ket-webhook".into())

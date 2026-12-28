@@ -4,16 +4,153 @@ use crate::workspace::{
     reject_read, render_safe_node_code, unix_now_secs, KetWorkspaceServer, LensPatchOutcome,
     McpProfile, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
 };
-use ket_core::{CausalPatch, EdgeKind, GraphOp, SemanticGraph};
+use ket_core::{
+    event_types, CausalPatch, EdgeKind, EventReplayBuffer, GraphOp, KetEvent, ReplayPlan,
+    SemanticGraph, SseCursor, StreamConnectedPayload,
+};
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
-pub(super) const EVENT_CAPACITY: usize = 128;
-pub(super) type Update = (&'static str, String);
+pub(super) type Update = KetEvent;
+const MIN_BROADCAST_CAPACITY: usize = 128;
 const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
+
+struct EventHubInner {
+    buffer: EventReplayBuffer<KetEvent>,
+    tx: broadcast::Sender<KetEvent>,
+}
+
+/// Subscription handle capturing both initial replay/reset frames and live broadcasts atomically.
+pub(super) struct EventSubscription {
+    pub(super) initial: VecDeque<KetEvent>,
+    pub(super) rx: broadcast::Receiver<KetEvent>,
+    pub(super) last_seq: u64,
+}
+
+/// Per-workspace monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
+pub(super) struct EventHub {
+    tenant: String,
+    inner: Mutex<EventHubInner>,
+}
+
+impl EventHub {
+    pub(super) fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
+        let capacity = replay_capacity.max(1);
+        let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
+        Self {
+            tenant: tenant.into(),
+            inner: Mutex::new(EventHubInner {
+                buffer: EventReplayBuffer::new(capacity),
+                tx,
+            }),
+        }
+    }
+
+    pub(super) fn publish(
+        &self,
+        event_type: impl Into<String>,
+        actor_id: Option<String>,
+        goal_id: Option<String>,
+        payload: Value,
+    ) -> KetEvent {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant = self.tenant.clone();
+        let (_seq, event) = guard.buffer.push_with(|seq| {
+            KetEvent::new(seq, event_type, tenant, payload)
+                .with_actor_id(actor_id)
+                .with_goal_id(goal_id)
+        });
+        let _ = guard.tx.send(event.clone());
+        event
+    }
+
+    pub(super) fn subscribe_live(&self) -> broadcast::Receiver<KetEvent> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tx
+            .subscribe()
+    }
+
+    pub(super) fn subscribe_with_cursor(
+        &self,
+        cursor: SseCursor,
+        frontier: String,
+    ) -> EventSubscription {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = guard.tx.subscribe();
+        let latest_seq = guard.buffer.latest_seq();
+        let earliest_available_seq = guard.buffer.earliest_available_seq();
+        let (initial, last_seq) = match cursor {
+            SseCursor::None => (
+                vec![KetEvent::stream_connected(
+                    self.tenant.clone(),
+                    StreamConnectedPayload {
+                        frontier,
+                        latest_seq,
+                        earliest_available_seq,
+                    },
+                )],
+                latest_seq,
+            ),
+            SseCursor::Seq(requested) => match guard.buffer.plan_replay(requested) {
+                ReplayPlan::Replay {
+                    events,
+                    resume_after_seq,
+                } => (events, resume_after_seq),
+                ReplayPlan::Reset(reset_payload) => (
+                    vec![KetEvent::stream_reset(self.tenant.clone(), reset_payload)],
+                    latest_seq,
+                ),
+            },
+            SseCursor::Invalid => (
+                vec![KetEvent::stream_reset(
+                    self.tenant.clone(),
+                    guard.buffer.reset_payload("invalid_cursor"),
+                )],
+                latest_seq,
+            ),
+        };
+        EventSubscription {
+            initial: VecDeque::from(initial),
+            rx,
+            last_seq,
+        }
+    }
+
+    pub(super) fn recover_after_lag(&self, last_seq: u64) -> (VecDeque<KetEvent>, u64) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.buffer.plan_replay(last_seq) {
+            ReplayPlan::Replay {
+                events,
+                resume_after_seq,
+            } => (VecDeque::from(events), resume_after_seq),
+            ReplayPlan::Reset(mut reset_payload) => {
+                reset_payload.reason = Some("broadcast_lagged".to_string());
+                let latest = reset_payload.latest_seq;
+                (
+                    VecDeque::from(vec![KetEvent::stream_reset(
+                        self.tenant.clone(),
+                        reset_payload,
+                    )]),
+                    latest,
+                )
+            }
+        }
+    }
+}
 
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
@@ -29,6 +166,8 @@ pub(super) struct Snapshot {
     authority: ReadAuthoritySnapshot,
     excised: BTreeSet<String>,
     finality: ket_core::FinalityController,
+    patch_meta: BTreeMap<String, (String, Option<String>)>,
+    latest_patch_id: Option<String>,
     pub(super) revision: String,
 }
 
@@ -314,6 +453,15 @@ impl Snapshot {
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let ui_state = build_ui_state(ws, &status, &envs, &frontier, &tips)?;
         let read_context = ws.build_read_context_data()?;
+        let entries = ws.log.entries.try_as_slice()?;
+        let mut patch_meta = BTreeMap::new();
+        for entry in entries {
+            patch_meta.insert(
+                entry.patch.id.clone(),
+                (entry.patch.author.clone(), entry.patch.goal_id.clone()),
+            );
+        }
+        let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
         Ok(Self {
             status,
             envs,
@@ -326,30 +474,83 @@ impl Snapshot {
             authority: ReadAuthoritySnapshot::from_workspace(ws),
             excised: ws.excised_patch_ids.clone(),
             finality: ws.finality.clone(),
+            patch_meta,
+            latest_patch_id,
             revision: ws.revision_id()?,
         })
     }
-    pub(super) fn changes(&self, previous: &Self, events: &broadcast::Sender<Update>) {
+    pub(super) fn changes(&self, previous: &Self, events: &EventHub) {
+        let (latest_actor, latest_goal) = if self.latest_patch_id == previous.latest_patch_id {
+            (None, None)
+        } else {
+            self.latest_patch_id
+                .as_deref()
+                .and_then(|pid| self.patch_meta.get(pid))
+                .map_or((None, None), |(actor, goal)| {
+                    (Some(actor.clone()), goal.clone())
+                })
+        };
         if self.frontier != previous.frontier {
-            let _ = events.send(("frontier", self.frontier.clone()));
+            events.publish(
+                event_types::FRONTIER_ADVANCED,
+                latest_actor,
+                latest_goal,
+                json!({
+                    "frontier": self.frontier,
+                    "previousFrontier": previous.frontier,
+                    "tips": self.tips,
+                }),
+            );
         }
         if self.status["activeSuperpositions"] != previous.status["activeSuperpositions"]
             || self.status["activeCausalConflicts"] != previous.status["activeCausalConflicts"]
         {
-            let count = self.status["activeSuperpositions"]
+            let prev_sup = previous.status["activeSuperpositions"]
                 .as_array()
                 .map_or(0, Vec::len);
-            let data = json!({"frontier": self.frontier, "count": count});
-            let _ = events.send(("superposition", data.to_string()));
+            let curr_sup = self.status["activeSuperpositions"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let prev_causal = previous.status["activeCausalConflicts"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let curr_causal = self.status["activeCausalConflicts"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let prev_total = prev_sup + prev_causal;
+            let curr_total = curr_sup + curr_causal;
+            let event_type = if curr_total > prev_total {
+                event_types::SUPERPOSITION_OPENED
+            } else if curr_total == 0 && prev_total > 0 {
+                event_types::SUPERPOSITION_RESOLVED
+            } else {
+                event_types::SUPERPOSITION_UPDATED
+            };
+            events.publish(
+                event_type,
+                None,
+                None,
+                json!({
+                    "frontier": self.frontier,
+                    "count": curr_sup,
+                    "causalConflictCount": curr_causal,
+                }),
+            );
         }
-        if self.frontier == previous.frontier {
-            if self.status["pendingPatches"] != previous.status["pendingPatches"] {
-                let _ = events.send(("pending", self.frontier.clone()));
-            }
-            if self.envs != previous.envs {
-                let _ = events.send(("envs", self.frontier.clone()));
-            }
+        if self.frontier == previous.frontier
+            && self.status["pendingPatches"] != previous.status["pendingPatches"]
+        {
+            let count = self.status["pendingPatches"]
+                .as_array()
+                .map_or(0, Vec::len);
+            events.publish(
+                event_types::FRONTIER_PENDING,
+                None,
+                None,
+                json!({ "frontier": self.frontier, "count": count }),
+            );
         }
+        let mut emitted_proposal_event = false;
         if let Some(curr_events) = self.envs["emittedEvents"].as_array() {
             let prev_len = previous.envs["emittedEvents"]
                 .as_array()
@@ -357,25 +558,46 @@ impl Snapshot {
             if curr_events.len() > prev_len {
                 for ev in &curr_events[prev_len..] {
                     let name = match ev["kind"].as_str() {
-                        Some("created") => "proposal.created",
-                        Some("refreshed") => "proposal.refreshed",
-                        Some("approved") => "proposal.approved",
-                        Some("promoted") => "proposal.promoted",
-                        Some("deleted") => "proposal.deleted",
-                        _ => "proposal.updated",
+                        Some("created") => event_types::PROPOSAL_CREATED,
+                        Some("refreshed") => event_types::PROPOSAL_REFRESHED,
+                        Some("approved") => event_types::PROPOSAL_APPROVED,
+                        Some("promoted") => event_types::PROPOSAL_PROMOTED,
+                        Some("deleted") => event_types::PROPOSAL_DELETED,
+                        _ => event_types::PROPOSAL_UPDATED,
                     };
-                    let _ = events.send((name, ev.to_string()));
+                    events.publish(name, None, None, ev.clone());
+                    emitted_proposal_event = true;
                 }
             }
         }
-        if self.excised != previous.excised {
-            let _ = events.send((
-                "excision",
-                json!({"frontier":self.frontier,"count":self.excised.len()}).to_string(),
-            ));
+        if !emitted_proposal_event && self.frontier == previous.frontier && self.envs != previous.envs
+        {
+            events.publish(
+                event_types::PROPOSAL_UPDATED,
+                None,
+                None,
+                json!({ "frontier": self.frontier }),
+            );
         }
-        for update in crate::workspace::finality_events(&previous.finality, &self.finality) {
-            let _ = events.send(update);
+        if self.excised != previous.excised {
+            events.publish(
+                event_types::SECURITY_EXCISION,
+                None,
+                None,
+                json!({ "frontier": self.frontier, "count": self.excised.len() }),
+            );
+        }
+        for (event_type, payload_json) in
+            crate::workspace::finality_events(&previous.finality, &self.finality)
+        {
+            let payload = serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
+            let (actor_id, goal_id) = payload["patchId"]
+                .as_str()
+                .and_then(|pid| self.patch_meta.get(pid))
+                .map_or((None, None), |(actor, goal)| {
+                    (Some(actor.clone()), goal.clone())
+                });
+            events.publish(event_type, actor_id, goal_id, payload);
         }
     }
     pub(super) fn resolve_actor_policy(
@@ -460,11 +682,14 @@ pub(super) struct Dispatcher {
     snapshot: RwLock<Arc<Snapshot>>,
     profile: McpProfile,
     tools: Vec<Value>,
-    pub(super) events: broadcast::Sender<Update>,
+    pub(super) events: Arc<EventHub>,
 }
 
 impl Dispatcher {
-    pub(super) fn new(workspace: Arc<Mutex<KetWorkspaceServer>>) -> Result<Self, String> {
+    pub(super) fn new(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        event_replay_capacity: usize,
+    ) -> Result<Self, String> {
         let (snapshot, tools, profile) = {
             let mut ws = match workspace.lock() {
                 Ok(guard) => guard,
@@ -484,7 +709,7 @@ impl Dispatcher {
             snapshot: RwLock::new(Arc::new(snapshot)),
             profile,
             tools,
-            events: broadcast::channel(EVENT_CAPACITY).0,
+            events: Arc::new(EventHub::new("local", event_replay_capacity)),
         })
     }
 
@@ -812,16 +1037,33 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn slow_consumer_lags_instead_of_retaining_history() {
-        let (tx, mut rx) = broadcast::channel::<Update>(EVENT_CAPACITY);
-        for i in 0..=EVENT_CAPACITY {
-            tx.send(("frontier", format!("F{i}"))).unwrap();
+    fn slow_consumer_lags_and_recovers_with_bounded_ring_or_stream_reset() {
+        let hub = EventHub::new("local", 4);
+        let mut rx = hub.subscribe_live();
+        for i in 1..=MIN_BROADCAST_CAPACITY + 2 {
+            hub.publish(
+                event_types::FRONTIER_ADVANCED,
+                None,
+                None,
+                json!({ "frontier": format!("F{i}") }),
+            );
         }
-        assert_eq!(tx.len(), EVENT_CAPACITY);
         assert!(matches!(
             rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(1))
+            Err(broadcast::error::TryRecvError::Lagged(_))
         ));
+        let (recovered, latest) = hub.recover_after_lag(1);
+        assert_eq!(latest, (MIN_BROADCAST_CAPACITY + 2) as u64);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].event_type, event_types::STREAM_RESET);
+        assert_eq!(
+            recovered[0].payload["earliestAvailableSeq"],
+            (MIN_BROADCAST_CAPACITY - 1) as u64
+        );
+        assert_eq!(
+            recovered[0].payload["latestSeq"],
+            (MIN_BROADCAST_CAPACITY + 2) as u64
+        );
     }
 
     #[tokio::test]
@@ -838,7 +1080,9 @@ mod tests {
         .unwrap();
         ws.persist_all().unwrap();
         let shared = Arc::new(Mutex::new(ws));
-        let dispatcher = Arc::new(Dispatcher::new(shared.clone()).unwrap());
+        let dispatcher = Arc::new(
+            Dispatcher::new(shared.clone(), ket_core::DEFAULT_EVENT_REPLAY_CAPACITY).unwrap(),
+        );
 
         let panic_res: Result<(), String> = dispatcher
             .write(|ws| {

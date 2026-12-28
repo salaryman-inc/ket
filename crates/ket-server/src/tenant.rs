@@ -10,9 +10,10 @@ use crate::storage::{
     RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, EnvironmentManager,
-    GraphOp, KetRepo, NodeKind, Proposal, ProposalApprovalRecord, SemanticGraph, SemanticNode,
-    TelemetryCollector,
+    event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
+    EnvironmentManager, EventReplayBuffer, GraphOp, KetEvent, KetRepo, NodeKind, Proposal,
+    ProposalApprovalRecord, ReplayPlan, SemanticGraph, SemanticNode, SseCursor,
+    StreamConnectedPayload, TelemetryCollector, DEFAULT_EVENT_REPLAY_CAPACITY,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -36,15 +37,15 @@ use ket_lang::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
-const EVENT_CHANNEL_CAPACITY: usize = 128;
+const MIN_BROADCAST_CAPACITY: usize = 128;
 const CERT_POP_MAX_SKEW_SECS: u64 = 300;
 const MAX_POP_NONCE_CACHE: usize = 65_536;
 /// Default tenant bearer token lifetime in seconds (24 hours).
@@ -179,11 +180,11 @@ struct CachedRepoTip {
     committed_patch_ids: HashSet<String>,
 }
 
-/// Structured per-repository SSE event carrying scope metadata for defense-in-depth read filtering.
+/// Structured per-repository SSE event carrying a canonical [`KetEvent`] and scope metadata
+/// for defense-in-depth read filtering across both replayed and live streams.
 #[derive(Debug, Clone)]
 pub struct RepoSseEvent {
-    pub event_name: String,
-    pub data: String,
+    pub event: KetEvent,
     pub touched_modules: BTreeSet<String>,
     pub touched_secret_scopes: BTreeSet<String>,
     pub opaque_scopes: BTreeSet<String>,
@@ -191,10 +192,9 @@ pub struct RepoSseEvent {
 
 impl RepoSseEvent {
     /// Create a public repository event with no restricted scope metadata.
-    pub fn public(event_name: impl Into<String>, data: impl Into<String>) -> Self {
+    pub const fn public(event: KetEvent) -> Self {
         Self {
-            event_name: event_name.into(),
-            data: data.into(),
+            event,
             touched_modules: BTreeSet::new(),
             touched_secret_scopes: BTreeSet::new(),
             opaque_scopes: BTreeSet::new(),
@@ -226,6 +226,193 @@ impl RepoSseEvent {
             return false;
         }
         true
+    }
+}
+
+struct RepoEventHubInner {
+    buffer: EventReplayBuffer<RepoSseEvent>,
+    tx: broadcast::Sender<RepoSseEvent>,
+}
+
+/// Per-repository monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
+pub struct RepoEventHub {
+    tenant: String,
+    inner: Mutex<RepoEventHubInner>,
+}
+
+impl fmt::Debug for RepoEventHub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepoEventHub")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Subscription handle capturing filtered replay/reset events and live broadcasts atomically.
+#[derive(Debug)]
+pub struct RepoEventSubscription {
+    pub initial: VecDeque<RepoSseEvent>,
+    pub rx: broadcast::Receiver<RepoSseEvent>,
+    pub last_seq: u64,
+    pub hub: Arc<RepoEventHub>,
+}
+
+#[derive(Debug, Default)]
+struct RepoEventScope {
+    touched_modules: BTreeSet<String>,
+    touched_secret_scopes: BTreeSet<String>,
+    opaque_scopes: BTreeSet<String>,
+}
+
+impl RepoEventHub {
+    fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
+        let capacity = replay_capacity.max(1);
+        let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
+        Self {
+            tenant: tenant.into(),
+            inner: Mutex::new(RepoEventHubInner {
+                buffer: EventReplayBuffer::new(capacity),
+                tx,
+            }),
+        }
+    }
+
+    fn set_capacity(&self, capacity: usize) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .buffer
+            .set_capacity(capacity);
+    }
+
+    fn publish_scoped(
+        &self,
+        event_type: impl Into<String>,
+        actor_id: Option<String>,
+        goal_id: Option<String>,
+        payload: Value,
+        scope: RepoEventScope,
+    ) -> RepoSseEvent {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant = self.tenant.clone();
+        let (_seq, item) = guard.buffer.push_with(|seq| RepoSseEvent {
+            event: KetEvent::new(seq, event_type, tenant, payload)
+                .with_actor_id(actor_id)
+                .with_goal_id(goal_id),
+            touched_modules: scope.touched_modules,
+            touched_secret_scopes: scope.touched_secret_scopes,
+            opaque_scopes: scope.opaque_scopes,
+        });
+        let _ = guard.tx.send(item.clone());
+        item
+    }
+
+    fn subscribe_live(&self) -> broadcast::Receiver<RepoSseEvent> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tx
+            .subscribe()
+    }
+
+    /// Atomically subscribe to live broadcasts and resolve `cursor` with read-policy filtering.
+    pub fn subscribe_with_cursor(
+        self: &Arc<Self>,
+        cursor: SseCursor,
+        frontier: String,
+        policy: &CapabilityPolicy,
+    ) -> RepoEventSubscription {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rx = guard.tx.subscribe();
+        let latest_seq = guard.buffer.latest_seq();
+        let earliest_available_seq = guard.buffer.earliest_available_seq();
+        let (initial, last_seq) = match cursor {
+            SseCursor::None => (
+                vec![RepoSseEvent::public(KetEvent::stream_connected(
+                    self.tenant.clone(),
+                    StreamConnectedPayload {
+                        frontier,
+                        latest_seq,
+                        earliest_available_seq,
+                    },
+                ))],
+                latest_seq,
+            ),
+            SseCursor::Seq(requested) => match guard.buffer.plan_replay(requested) {
+                ReplayPlan::Replay {
+                    events,
+                    resume_after_seq,
+                } => (
+                    events
+                        .into_iter()
+                        .filter(|ev| ev.is_permitted_for(policy))
+                        .collect(),
+                    resume_after_seq,
+                ),
+                ReplayPlan::Reset(reset_payload) => (
+                    vec![RepoSseEvent::public(KetEvent::stream_reset(
+                        self.tenant.clone(),
+                        reset_payload,
+                    ))],
+                    latest_seq,
+                ),
+            },
+            SseCursor::Invalid => (
+                vec![RepoSseEvent::public(KetEvent::stream_reset(
+                    self.tenant.clone(),
+                    guard.buffer.reset_payload("invalid_cursor"),
+                ))],
+                latest_seq,
+            ),
+        };
+        RepoEventSubscription {
+            initial: VecDeque::from(initial),
+            rx,
+            last_seq,
+            hub: Arc::clone(self),
+        }
+    }
+
+    /// Recover missed events after a live broadcast lag, enforcing `policy` on replayed items or
+    /// emitting a structured `stream.reset` if the cursor fell behind the retained window.
+    pub fn recover_after_lag(
+        &self,
+        last_seq: u64,
+        policy: &CapabilityPolicy,
+    ) -> (VecDeque<RepoSseEvent>, u64) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.buffer.plan_replay(last_seq) {
+            ReplayPlan::Replay {
+                events,
+                resume_after_seq,
+            } => (
+                events
+                    .into_iter()
+                    .filter(|ev| ev.is_permitted_for(policy))
+                    .collect(),
+                resume_after_seq,
+            ),
+            ReplayPlan::Reset(mut reset_payload) => {
+                reset_payload.reason = Some("broadcast_lagged".to_string());
+                let latest = reset_payload.latest_seq;
+                (
+                    VecDeque::from(vec![RepoSseEvent::public(KetEvent::stream_reset(
+                        self.tenant.clone(),
+                        reset_payload,
+                    ))]),
+                    latest,
+                )
+            }
+        }
     }
 }
 
@@ -290,7 +477,8 @@ pub struct TenantManager {
     pub telemetry: Arc<TelemetryCollector>,
     registry: ket_lang::LanguageRegistry,
     admin_token_sha256: String,
-    repo_events: Mutex<BTreeMap<String, broadcast::Sender<RepoSseEvent>>>,
+    repo_events: Mutex<BTreeMap<String, Arc<RepoEventHub>>>,
+    event_replay_capacity: AtomicUsize,
     org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
@@ -317,6 +505,11 @@ impl TenantManager {
         telemetry: Arc<TelemetryCollector>,
         admin_token: &str,
     ) -> Self {
+        let default_replay_capacity = std::env::var("KET_EVENT_REPLAY_CAPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(DEFAULT_EVENT_REPLAY_CAPACITY);
         Self {
             objects,
             metadata,
@@ -325,6 +518,7 @@ impl TenantManager {
             registry: ket_lang::create_default_language_registry(),
             admin_token_sha256: hash_bearer_token(admin_token),
             repo_events: Mutex::new(BTreeMap::new()),
+            event_replay_capacity: AtomicUsize::new(default_replay_capacity),
             org_write_locks: Mutex::new(BTreeMap::new()),
             repo_write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
@@ -333,6 +527,27 @@ impl TenantManager {
             incremental_push_count: AtomicU64::new(0),
             full_replay_push_count: AtomicU64::new(0),
         }
+    }
+
+    /// Configure the bounded per-repository SSE replay ring buffer capacity.
+    pub fn set_event_replay_capacity(&self, capacity: usize) {
+        let cap = capacity.max(1);
+        self.event_replay_capacity.store(cap, Ordering::Relaxed);
+        let hubs: Vec<Arc<RepoEventHub>> = self
+            .repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for hub in hubs {
+            hub.set_capacity(cap);
+        }
+    }
+
+    /// Current per-repository SSE replay ring buffer capacity.
+    pub fn event_replay_capacity(&self) -> usize {
+        self.event_replay_capacity.load(Ordering::Relaxed)
     }
 
     /// Number of pushes verified via the `O(new_entries)` incremental fast-forward path.
@@ -2487,17 +2702,22 @@ impl TenantManager {
             );
         }
 
+        let latest_goal_id = new_entries
+            .iter()
+            .rev()
+            .find_map(|entry| entry.patch.goal_id.clone());
+
         self.broadcast_repo_event_scoped(
             &ns,
-            RepoSseEvent {
-                event_name: "frontier".to_string(),
-                data: json!({
-                    "tenant": ns,
-                    "frontier": frontier,
-                    "newEntries": new_entries_count,
-                    "auditTipHash": new_tip_hash,
-                })
-                .to_string(),
+            event_types::FRONTIER_ADVANCED,
+            Some(caller.actor_id.clone()),
+            latest_goal_id,
+            json!({
+                "frontier": frontier,
+                "newEntries": new_entries_count,
+                "auditTipHash": new_tip_hash,
+            }),
+            RepoEventScope {
                 touched_modules,
                 touched_secret_scopes,
                 opaque_scopes,
@@ -2686,7 +2906,21 @@ impl TenantManager {
     /// Subscribe to isolated live SSE events for `<org>/<repo>`.
     pub fn subscribe_repo_events(&self, org: &str, repo: &str) -> broadcast::Receiver<RepoSseEvent> {
         let ns = format!("{org}/{repo}");
-        self.repo_event_sender(&ns).subscribe()
+        self.repo_event_hub(&ns).subscribe_live()
+    }
+
+    /// Atomically subscribe to `<org>/<repo>` events with optional cursor replay and read filtering.
+    pub fn subscribe_repo_events_with_cursor(
+        &self,
+        org: &str,
+        repo: &str,
+        cursor: SseCursor,
+        frontier: String,
+        policy: &CapabilityPolicy,
+    ) -> RepoEventSubscription {
+        let ns = format!("{org}/{repo}");
+        self.repo_event_hub(&ns)
+            .subscribe_with_cursor(cursor, frontier, policy)
     }
 
     /// Broadcast an emergency actor excision / CRL update strictly scoped to channels within `org`.
@@ -2707,18 +2941,23 @@ impl TenantManager {
             "sequence": crl.sequence,
             "issuerId": crl.issuer_id,
             "excisedActor": excised_actor,
-        })
-        .to_string();
-        let senders: Vec<broadcast::Sender<RepoSseEvent>> = self
+        });
+        let hubs: Vec<Arc<RepoEventHub>> = self
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(ns, _)| ns.starts_with(&prefix))
-            .map(|(_, tx)| tx.clone())
+            .map(|(_, hub)| Arc::clone(hub))
             .collect();
-        for tx in senders {
-            let _ = tx.send(RepoSseEvent::public("excision", payload.clone()));
+        for hub in hubs {
+            hub.publish_scoped(
+                event_types::CRL_EXCISION,
+                Some(crl.issuer_id.clone()),
+                None,
+                payload.clone(),
+                RepoEventScope::default(),
+            );
         }
     }
 
@@ -2830,8 +3069,17 @@ impl TenantManager {
             .map_err(map_storage_error)?;
         self.broadcast_repo_event(
             &ns,
-            "proposal.created",
-            json!({"tenant": ns, "kind": "created", "slug": prop.slug}).to_string(),
+            event_types::PROPOSAL_CREATED,
+            Some(caller.actor_id.clone()),
+            None,
+            json!({
+                "kind": "created",
+                "slug": prop.slug,
+                "baseEnv": prop.base_env,
+                "baseFrontier": prop.base_frontier,
+                "patchIds": prop.patch_ids,
+                "rebaseCount": prop.rebase_count,
+            }),
         );
         Ok(prop)
     }
@@ -3177,15 +3425,19 @@ impl TenantManager {
             .map_err(map_storage_error)?;
         self.broadcast_repo_event(
             &ns,
-            "proposal.approved",
+            event_types::PROPOSAL_APPROVED,
+            Some(req.approver_id.clone()),
+            None,
             json!({
-                "tenant": ns,
                 "kind": "approved",
                 "slug": prop.slug,
                 "targetEnv": target_env,
-                "approver": req.approver_id
-            })
-            .to_string(),
+                "approver": req.approver_id,
+                "baseEnv": prop.base_env,
+                "baseFrontier": prop.base_frontier,
+                "patchIds": prop.patch_ids,
+                "rebaseCount": prop.rebase_count,
+            }),
         );
         Ok(prop)
     }
@@ -3371,11 +3623,24 @@ impl TenantManager {
                 );
             })?;
 
+        let attestation_frontier = req.attestation.manifest.frontier_id.clone();
+        let attestation_key_id = req.attestation.key_id.clone();
         repo.release_attestations.push(req.attestation);
         let count = repo.release_attestations.len();
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
+        self.broadcast_repo_event(
+            &ns,
+            event_types::ATTESTATION_RECORDED,
+            Some(caller.actor_id.clone()),
+            None,
+            json!({
+                "frontierId": attestation_frontier,
+                "keyId": attestation_key_id,
+                "attestationCount": count,
+            }),
+        );
         Ok(count)
     }
 
@@ -3926,24 +4191,46 @@ impl TenantManager {
             .clone()
     }
 
-    fn repo_event_sender(&self, ns: &str) -> broadcast::Sender<RepoSseEvent> {
-        let mut channels = self
+    fn repo_event_hub(&self, ns: &str) -> Arc<RepoEventHub> {
+        let mut hubs = self
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        channels
-            .entry(ns.to_string())
-            .or_insert_with(|| broadcast::channel(EVENT_CHANNEL_CAPACITY).0)
+        let cap = self.event_replay_capacity.load(Ordering::Relaxed);
+        hubs.entry(ns.to_string())
+            .or_insert_with(|| Arc::new(RepoEventHub::new(ns.to_string(), cap)))
             .clone()
     }
 
-    fn broadcast_repo_event(&self, ns: &str, event: &str, data: String) {
-        self.broadcast_repo_event_scoped(ns, RepoSseEvent::public(event, data));
+    pub(crate) fn broadcast_repo_event(
+        &self,
+        ns: &str,
+        event_type: &str,
+        actor_id: Option<String>,
+        goal_id: Option<String>,
+        payload: Value,
+    ) {
+        self.broadcast_repo_event_scoped(
+            ns,
+            event_type,
+            actor_id,
+            goal_id,
+            payload,
+            RepoEventScope::default(),
+        );
     }
 
-    fn broadcast_repo_event_scoped(&self, ns: &str, event: RepoSseEvent) {
-        let tx = self.repo_event_sender(ns);
-        let _ = tx.send(event);
+    fn broadcast_repo_event_scoped(
+        &self,
+        ns: &str,
+        event_type: &str,
+        actor_id: Option<String>,
+        goal_id: Option<String>,
+        payload: Value,
+        scope: RepoEventScope,
+    ) {
+        let hub = self.repo_event_hub(ns);
+        hub.publish_scoped(event_type, actor_id, goal_id, payload, scope);
     }
 
     fn load_verified_json_object<T: serde::de::DeserializeOwned>(

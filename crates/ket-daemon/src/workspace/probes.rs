@@ -24,7 +24,12 @@ pub fn finality_events(
         .records
         .iter()
         .filter(|(id, record)| previous.records.get(*id) != Some(*record))
-        .map(|(_, record)| ("finality", serde_json::json!(record).to_string()))
+        .map(|(_, record)| {
+            (
+                ket_core::finality_event_type(&record.state),
+                serde_json::json!(record).to_string(),
+            )
+        })
         .collect()
 }
 

@@ -105,7 +105,8 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
         }
     });
     let mut subscriptions = resources::Subscriptions::new();
-    let (events, mut changes) = tokio::sync::broadcast::channel(state::EVENT_CAPACITY);
+    let events = state::EventHub::new("local", ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
+    let mut changes = events.subscribe_live();
     let mut previous = None;
     let mut stdout = io::stdout().lock();
     let mut emit = |value: &Value| {
@@ -164,11 +165,11 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                 }
             }
             let mut pending = std::collections::BTreeSet::new();
-            while let Ok((event, _)) = changes.try_recv() {
+            while let Ok(event) = changes.try_recv() {
                 pending.extend(
                     subscriptions
                         .iter()
-                        .filter(|uri| resources::affected(uri, event)),
+                        .filter(|uri| resources::affected(uri, &event.event_type)),
                 );
             }
             for uri in pending {

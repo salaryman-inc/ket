@@ -578,8 +578,13 @@ mod tests {
         let _ = hook_thread.join();
         let hooks = received.lock().unwrap();
         assert_eq!(hooks.len(), 1, "Expected ProposalWebhook to fire on proposal create");
-        assert_eq!(hooks[0]["kind"], "created");
-        assert_eq!(hooks[0]["slug"], "promo-deal");
+        assert_eq!(hooks[0]["schemaVersion"], 1);
+        assert_eq!(hooks[0]["type"], "proposal.created");
+        assert_eq!(hooks[0]["tenant"], "local");
+        assert!(hooks[0]["seq"].as_u64().unwrap() >= 1);
+        assert!(hooks[0]["eventId"].as_str().unwrap().starts_with("evt_"));
+        assert_eq!(hooks[0]["payload"]["kind"], "created");
+        assert_eq!(hooks[0]["payload"]["slug"], "promo-deal");
 
         daemon.stop();
     }

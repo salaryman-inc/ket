@@ -71,9 +71,36 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
-fn parse_sse_signal(event_name: &str, data: &str) -> Option<SseSignal> {
-    match event_name {
-        "connected" => {
+fn parse_sse_signal(event_name: &str, data: &str) -> (Option<u64>, Option<SseSignal>) {
+    if let Ok(env) = serde_json::from_str::<ket_core::KetEvent>(data) {
+        let ev_type = if env.event_type.is_empty() {
+            event_name
+        } else {
+            env.event_type.as_str()
+        };
+        let signal = match ev_type {
+            "stream.connected" | "connected" => {
+                let frontier = env.payload["frontier"].as_str().map(str::to_owned);
+                Some(SseSignal::Connected(frontier))
+            }
+            "frontier.advanced" => {
+                let frontier = env.payload["frontier"].as_str().map(str::to_owned);
+                Some(frontier.map_or(SseSignal::Refresh, SseSignal::Frontier))
+            }
+            "stream.reset" | "reset" => Some(SseSignal::Refresh),
+            other
+                if other.starts_with("finality.")
+                    || other.starts_with("security.")
+                    || other.starts_with("crl.") =>
+            {
+                Some(SseSignal::Refresh)
+            }
+            _ => None,
+        };
+        return (Some(env.seq), signal);
+    }
+    let signal = match event_name {
+        "connected" | "stream.connected" => {
             let frontier = serde_json::from_str::<serde_json::Value>(data)
                 .ok()
                 .and_then(|v| v["frontier"].as_str().map(str::to_owned));
@@ -87,31 +114,44 @@ fn parse_sse_signal(event_name: &str, data: &str) -> Option<SseSignal> {
                 Some(SseSignal::Frontier(trimmed.to_owned()))
             }
         }
-        "reset" | "excision" => Some(SseSignal::Refresh),
-        other if other.starts_with("finality.") => Some(SseSignal::Refresh),
+        "reset" | "stream.reset" | "excision" => Some(SseSignal::Refresh),
+        other
+            if other.starts_with("finality.")
+                || other.starts_with("security.")
+                || other.starts_with("crl.") =>
+        {
+            Some(SseSignal::Refresh)
+        }
         _ => None,
-    }
+    };
+    (None, signal)
 }
 
 fn consume_sse_stream(
     client: &DaemonClient,
     tx: &mpsc::Sender<SseSignal>,
     stop: &AtomicBool,
+    last_event_id: &mut Option<u64>,
 ) -> Result<(), String> {
     let addr = client.addr();
     let token = client
         .token_for(addr)
         .ok_or_else(|| "Missing daemon bearer token".to_string())?;
-    let response = sse_agent()
+    let mut req = sse_agent()
         .get(format!("{addr}/events"))
         .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "text/event-stream")
+        .header("Accept", "text/event-stream");
+    if let Some(seq) = *last_event_id {
+        req = req.header("Last-Event-ID", seq.to_string());
+    }
+    let response = req
         .call()
         .map_err(|e| format!("SSE connect failed: {e}"))?;
 
     let mut reader = BufReader::new(response.into_body().into_reader());
     let mut line = String::new();
     let mut event_name = String::new();
+    let mut event_id: Option<u64> = None;
     let mut data_buf = String::new();
     let mut saw_data = false;
 
@@ -126,15 +166,24 @@ fn consume_sse_stream(
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             if saw_data {
-                if let Some(signal) = parse_sse_signal(&event_name, &data_buf) {
+                let (env_seq, signal) = parse_sse_signal(&event_name, &data_buf);
+                if let Some(seq) = env_seq.or(event_id) {
+                    *last_event_id = Some(seq);
+                }
+                if let Some(signal) = signal {
                     if tx.send(signal).is_err() {
                         return Ok(());
                     }
                 }
             }
             event_name.clear();
+            event_id = None;
             data_buf.clear();
             saw_data = false;
+        } else if let Some(id_val) = trimmed.strip_prefix("id:") {
+            if let Ok(parsed) = id_val.trim().parse::<u64>() {
+                event_id = Some(parsed);
+            }
         } else if let Some(ev) = trimmed.strip_prefix("event:") {
             ev.trim().clone_into(&mut event_name);
         } else if let Some(data) = trimmed.strip_prefix("data:") {
@@ -152,9 +201,15 @@ fn spawn_sse_listener(store_root: PathBuf, tx: mpsc::Sender<SseSignal>, stop: Ar
     let _ = thread::Builder::new()
         .name("ket-watch-sse".to_owned())
         .spawn(move || {
+            let mut last_event_id: Option<u64> = None;
+            let mut last_addr = String::new();
             while !stop.load(Ordering::Relaxed) {
                 if let Ok(Some(client)) = DaemonClient::discover(&store_root) {
-                    if consume_sse_stream(&client, &tx, &stop).is_ok() {
+                    if client.addr() != last_addr {
+                        client.addr().clone_into(&mut last_addr);
+                        last_event_id = None;
+                    }
+                    if consume_sse_stream(&client, &tx, &stop, &mut last_event_id).is_ok() {
                         break;
                     }
                 }

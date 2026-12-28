@@ -29,7 +29,7 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::stream;
-use ket_core::TelemetryCollector;
+use ket_core::{extract_since_query_param, parse_sse_cursor, TelemetryCollector};
 use ket_crypto::persistence::{ensure_directory, write_private};
 use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
@@ -1804,6 +1804,12 @@ async fn repo_events(
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
 ) -> Response {
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let since_query = extract_since_query_param(uri.query()).map(str::to_owned);
+    let cursor = parse_sse_cursor(last_event_id.as_deref(), since_query.as_deref());
     let state_clone = state.clone();
     let (caller, caller_policy, frontier) = match run_blocking(&state, move || {
         let caller = authenticate_repo(
@@ -1832,39 +1838,57 @@ async fn repo_events(
         Ok(Ok(triple)) => triple,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
-    let rx = state.manager.subscribe_repo_events(&caller.org, &caller.repo);
-    let initial = json!({
-        "tenant": format!("{}/{}", caller.org, caller.repo),
-        "frontier": frontier,
-    })
-    .to_string();
+    let sub = state.manager.subscribe_repo_events_with_cursor(
+        &caller.org,
+        &caller.repo,
+        cursor,
+        frontier,
+        &caller_policy,
+    );
     let updates = stream::unfold(
-        (rx, Some(initial), caller_policy),
-        |(mut rx, first, policy)| async move {
-            let (name, data) = if let Some(init) = first {
-                ("connected".to_string(), init)
-            } else {
-                loop {
-                    match rx.recv().await {
-                        Ok(ev) => {
-                            if ev.is_permitted_for(&policy) {
-                                break (ev.event_name, ev.data);
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            break (
-                                "reset".to_string(),
-                                json!({ "skipped": skipped }).to_string(),
-                            );
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
+        (sub.initial, sub.rx, sub.last_seq, sub.hub, caller_policy),
+        |(mut pending, mut rx, mut last_seq, hub, policy)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    let data =
+                        serde_json::to_string(&ev.event).unwrap_or_else(|_| "{}".to_string());
+                    let sse_ev = Event::default()
+                        .id(ev.event.seq.to_string())
+                        .event(ev.event.event_type)
+                        .data(data);
+                    return Some((
+                        Ok::<_, Infallible>(sse_ev),
+                        (pending, rx, last_seq, hub, policy),
+                    ));
                 }
-            };
-            Some((
-                Ok::<_, Infallible>(Event::default().event(name).data(data)),
-                (rx, None, policy),
-            ))
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.event.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = ev.event.seq;
+                        if !ev.is_permitted_for(&policy) {
+                            continue;
+                        }
+                        let data =
+                            serde_json::to_string(&ev.event).unwrap_or_else(|_| "{}".to_string());
+                        let sse_ev = Event::default()
+                            .id(ev.event.seq.to_string())
+                            .event(ev.event.event_type)
+                            .data(data);
+                        return Some((
+                            Ok::<_, Infallible>(sse_ev),
+                            (pending, rx, last_seq, hub, policy),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let (recovered, next_last) = hub.recover_after_lag(last_seq, &policy);
+                        pending.extend(recovered);
+                        last_seq = next_last;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
         },
     );
     Sse::new(updates)

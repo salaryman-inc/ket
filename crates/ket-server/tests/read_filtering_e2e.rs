@@ -520,7 +520,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
                 Ok(0) | Err(_) => return if buf.is_empty() { None } else { Some(buf) },
                 Ok(_) => {
                     buf.push_str(&line);
-                    if buf.contains("event: frontier") && line.starts_with("data:") {
+                    if buf.contains("event: frontier.advanced") && line.starts_with("data:") {
                         return Some(buf);
                     }
                 }
@@ -532,14 +532,14 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert!(
         full_got_opaque
             .as_deref()
-            .is_some_and(|s| s.contains("event: frontier")),
+            .is_some_and(|s| s.contains("event: frontier.advanced")),
         "authorized SSE client must receive opaque frontier event: {full_got_opaque:?}"
     );
     let limited_got_opaque = read_next_sse_event(&mut limited_sse);
     assert!(
         limited_got_opaque
             .as_deref()
-            .is_none_or(|s| !s.contains("event: frontier")),
+            .is_none_or(|s| !s.contains("event: frontier.advanced")),
         "unauthorized SSE client must NOT receive opaque-scope frontier event: {limited_got_opaque:?}"
     );
 
@@ -567,9 +567,194 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert!(
         limited_got_public
             .as_deref()
-            .is_some_and(|s| s.contains("event: frontier")),
+            .is_some_and(|s| s.contains("event: frontier.advanced")),
         "restricted SSE client MUST still receive permitted public-module frontier event: {limited_got_public:?}"
     );
+
+    let open_sse_cursor = |cert: &ShortLivedCert,
+                           key: &ActorKeyPair,
+                           nonce: &str,
+                           last_event_id: Option<&str>,
+                           since: Option<&str>|
+     -> BufReader<TcpStream> {
+        let host_port = base_url.strip_prefix("http://").unwrap();
+        let path = match since {
+            Some(q) => format!("/v1/repos/acme/vault/events?since={q}"),
+            None => "/v1/repos/acme/vault/events".to_string(),
+        };
+        let ts = unix_now();
+        let sig = sign_cert_pop_request(key, cert, "GET", &path, b"", ts, nonce).unwrap();
+        let cert_b64 = B64.encode(serde_json::to_vec(cert).unwrap());
+        let mut stream = TcpStream::connect(host_port).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let last_id_hdr = match last_event_id {
+            Some(id) => format!("Last-Event-ID: {id}\r\n"),
+            None => String::new(),
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nX-Ket-Cert: {cert_b64}\r\nX-Ket-Cert-Timestamp: {ts}\r\nX-Ket-Cert-Nonce: {nonce}\r\nX-Ket-Cert-Signature: {sig}\r\n{last_id_hdr}Accept: text/event-stream\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader
+    };
+
+    let read_ket_event_frame =
+        |reader: &mut BufReader<TcpStream>| -> Option<(Option<u64>, String, ket_core::KetEvent)> {
+            let mut id = None;
+            let mut event_name = String::new();
+            let mut data_lines = Vec::new();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            if !data_lines.is_empty() {
+                                let raw = data_lines.join("\n");
+                                let ev: ket_core::KetEvent = serde_json::from_str(&raw).unwrap();
+                                return Some((id, event_name, ev));
+                            }
+                        } else if let Some(v) = trimmed.strip_prefix("id:") {
+                            id = v.trim().parse::<u64>().ok();
+                        } else if let Some(v) = trimmed.strip_prefix("event:") {
+                            event_name = v.trim().to_string();
+                        } else if let Some(v) = trimmed.strip_prefix("data:") {
+                            data_lines.push(v.strip_prefix(' ').unwrap_or(v).to_string());
+                        }
+                    }
+                }
+            }
+        };
+
+    let mut full_replay = open_sse_cursor(
+        &alice_cert,
+        &alice_kp,
+        "nonce-replay-full-1",
+        Some("1"),
+        None,
+    );
+    let (r2_id, r2_name, r2_ev) =
+        read_ket_event_frame(&mut full_replay).expect("full client must replay seq 2 (opaque)");
+    assert_eq!(r2_id, Some(2));
+    assert_eq!(r2_name, "frontier.advanced");
+    assert_eq!(r2_ev.schema_version, 1);
+    assert_eq!(r2_ev.seq, 2);
+    assert_eq!(r2_ev.tenant, "acme/vault");
+    assert!(r2_ev.event_id.starts_with("evt_"));
+    let (r3_id, r3_name, r3_ev) =
+        read_ket_event_frame(&mut full_replay).expect("full client must replay seq 3 (public)");
+    assert_eq!(r3_id, Some(3));
+    assert_eq!(r3_name, "frontier.advanced");
+    assert_eq!(r3_ev.seq, 3);
+    drop(full_replay);
+
+    let mut limited_replay = open_sse_cursor(
+        &limited_cert,
+        &limited_kp,
+        "nonce-replay-limited-1",
+        Some("1"),
+        None,
+    );
+    let (lr_id, lr_name, lr_ev) = read_ket_event_frame(&mut limited_replay)
+        .expect("limited client must replay permitted seq 3 without leaking seq 2");
+    assert_eq!(lr_id, Some(3));
+    assert_eq!(lr_name, "frontier.advanced");
+    assert_eq!(lr_ev.seq, 3);
+    assert_eq!(lr_ev.tenant, "acme/vault");
+
+    let mut limited_since = open_sse_cursor(
+        &limited_cert,
+        &limited_kp,
+        "nonce-replay-limited-since",
+        None,
+        Some("1"),
+    );
+    let (since_id, since_name, since_ev) = read_ket_event_frame(&mut limited_since)
+        .expect("limited client ?since=1 must replay permitted seq 3 without leaking seq 2");
+    assert_eq!(since_id, Some(3));
+    assert_eq!(since_name, "frontier.advanced");
+    assert_eq!(since_ev.seq, 3);
+    drop(limited_since);
+
+    server.manager.set_event_replay_capacity(2);
+    let pub_node_v3 = ws
+        .repo
+        .graph
+        .get_node("fn_public_api_publicGreet")
+        .unwrap()
+        .clone();
+    ws.land_ops_patch_with_signer(
+        "alice",
+        "Update public greeting v3",
+        ws.repo.frontier_id(),
+        vec![],
+        vec![GraphOp::MutateBody {
+            node_id: pub_node_v3.id.clone(),
+            new_body: "export function @{self}(): string { return 'hello v3'; }".to_string(),
+            new_edges: pub_node_v3.edges,
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        Some(&alice_kp),
+    )
+    .unwrap();
+    ws.persist_all().unwrap();
+    remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
+
+    let (live4_id, live4_name, live4_ev) = read_ket_event_frame(&mut limited_replay)
+        .expect("limited client must seamlessly transition from replay to live seq 4");
+    assert_eq!(live4_id, Some(4));
+    assert_eq!(live4_name, "frontier.advanced");
+    assert_eq!(live4_ev.seq, 4);
+    drop(limited_replay);
+
+    let mut lagged_replay = open_sse_cursor(
+        &limited_cert,
+        &limited_kp,
+        "nonce-replay-limited-lagged",
+        Some("1"),
+        None,
+    );
+    let (rst_id, rst_name, rst_ev) = read_ket_event_frame(&mut lagged_replay)
+        .expect("lagged cursor must receive stream.reset");
+    assert_eq!(rst_id, Some(4));
+    assert_eq!(rst_name, "stream.reset");
+    assert_eq!(rst_ev.schema_version, 1);
+    assert_eq!(rst_ev.seq, 4);
+    assert_eq!(rst_ev.tenant, "acme/vault");
+    assert_eq!(rst_ev.payload["earliestAvailableSeq"], 3);
+    assert_eq!(rst_ev.payload["latestSeq"], 4);
+    assert_eq!(rst_ev.payload["reason"], "cursor_evicted");
+    drop(lagged_replay);
+
+    let mut ahead_replay = open_sse_cursor(
+        &limited_cert,
+        &limited_kp,
+        "nonce-replay-limited-ahead",
+        None,
+        Some("99"),
+    );
+    let (ah_id, ah_name, ah_ev) = read_ket_event_frame(&mut ahead_replay)
+        .expect("future cursor must receive stream.reset");
+    assert_eq!(ah_id, Some(4));
+    assert_eq!(ah_name, "stream.reset");
+    assert_eq!(ah_ev.payload["earliestAvailableSeq"], 3);
+    assert_eq!(ah_ev.payload["latestSeq"], 4);
+    assert_eq!(ah_ev.payload["reason"], "cursor_ahead_of_stream");
 
     server.stop();
 }

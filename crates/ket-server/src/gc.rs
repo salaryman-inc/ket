@@ -674,6 +674,17 @@ impl TenantManager {
         self.metadata
             .compare_and_swap_repo(expected_version, repo)
             .map_err(map_storage_error)?;
+        self.broadcast_repo_event(
+            &ns,
+            ket_core::event_types::PROPOSAL_DELETED,
+            Some(caller.actor_id.clone()),
+            None,
+            serde_json::json!({
+                "kind": "deleted",
+                "slug": retired.slug,
+                "patchIds": retired.patch_ids,
+            }),
+        );
         Ok(retired)
     }
 

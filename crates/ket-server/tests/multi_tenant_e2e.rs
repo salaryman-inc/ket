@@ -349,10 +349,10 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 break;
             }
-            if line.contains("event: connected") {
+            if line.contains("event: stream.connected") {
                 seen_connected = true;
             }
-            if line.contains("event: frontier") {
+            if line.contains("event: frontier.advanced") {
                 seen_frontier = true;
                 break;
             }
@@ -2325,9 +2325,11 @@ fn historical_crl_revocation_preserves_sync_while_blocking_revoked_actor_and_sco
     let ev = acme_rx
         .try_recv()
         .expect("acme subscriber must receive org-scoped excision event");
-    assert_eq!(ev.event_name, "excision");
-    assert!(ev.data.contains("\"org\":\"acme\""));
-    assert!(ev.data.contains("alice"));
+    assert_eq!(ev.event.schema_version, 1);
+    assert_eq!(ev.event.event_type, "crl.excision");
+    assert_eq!(ev.event.tenant, "acme/app");
+    assert_eq!(ev.event.payload["org"], "acme");
+    assert_eq!(ev.event.payload["excisedActor"], "alice");
     assert!(
         beta_rx.try_recv().is_err(),
         "unrelated org beta must NOT receive acme excision SSE event"

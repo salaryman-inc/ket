@@ -47,7 +47,7 @@ impl Sessions {
         let session = Session {
             version: version.into(),
             subscriptions: Mutex::default(),
-            receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe())),
+            receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe_live())),
             closed: Notify::new(),
         };
         sessions.insert(id.clone(), (Instant::now(), Arc::new(session)));
@@ -172,26 +172,29 @@ async fn events(
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
     let updates = stream::unfold(
-        (rx, session, Vec::<String>::new()),
+        (rx, session, Vec::<(Option<u64>, String)>::new()),
         |(mut rx, session, mut pending)| async move {
             loop {
-                if let Some(uri) = pending.pop() {
+                if let Some((seq, uri)) = pending.pop() {
                     if session
                         .subscriptions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .contains(&uri)
                     {
-                        let message = Event::default().data(resources::updated(&uri).to_string());
+                        let mut message = Event::default().data(resources::updated(&uri).to_string());
+                        if let Some(seq) = seq {
+                            message = message.id(seq.to_string());
+                        }
                         return Some((Ok::<_, Infallible>(message), (rx, session, pending)));
                     }
                     continue;
                 }
-                let event = tokio::select! {
+                let (seq, event) = tokio::select! {
                     () = session.closed.notified() => return None,
                     received = rx.recv() => match received {
-                        Ok((name,_)) => name,
-                        Err(broadcast::error::RecvError::Lagged(_)) => "reset",
+                        Ok(ket_event) => (Some(ket_event.seq), ket_event.event_type),
+                        Err(broadcast::error::RecvError::Lagged(_)) => (None, ket_core::event_types::STREAM_RESET.to_string()),
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 };
@@ -201,8 +204,8 @@ async fn events(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .iter()
-                        .filter(|uri| resources::affected(uri, event))
-                        .cloned(),
+                        .filter(|uri| resources::affected(uri, &event))
+                        .map(|uri| (seq, uri.clone())),
                 );
             }
         },

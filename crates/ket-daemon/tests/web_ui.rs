@@ -298,7 +298,7 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     );
 
     let mut sse = open_sse(&daemon);
-    assert!(next_sse(&mut sse).contains("event: connected"));
+    assert!(next_sse(&mut sse).contains("event: stream.connected"));
 
     let land = signed_rpc_call(
         &daemon,
@@ -315,7 +315,13 @@ fn web_ui_serves_offline_html_and_live_state_with_sse_updates() {
     );
     assert_eq!(land["status"], "collapsed");
     let ev = next_sse(&mut sse);
-    assert!(ev.contains("event: frontier") && ev.contains("data: F1"), "{ev}");
+    assert!(
+        ev.contains("event: frontier.advanced")
+            && ev.contains(r#""frontier":"F1""#)
+            && ev.contains(r#""actorId":"agent-a""#)
+            && ev.contains(r#""goalId":"goal-ui-1""#),
+        "{ev}"
+    );
 
     let state: Value = agent()
         .get(format!("{}/api/ui/state", daemon.addr))
@@ -369,7 +375,7 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
 
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
     let mut sse = open_sse(&daemon);
-    assert!(next_sse(&mut sse).contains("event: connected"));
+    assert!(next_sse(&mut sse).contains("event: stream.connected"));
 
     let _ = rpc_call(
         &daemon,
@@ -396,8 +402,13 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
         )["status"],
         "collapsed"
     );
-    assert!(next_sse(&mut sse).contains("data: F1"));
-    assert!(next_sse(&mut sse).contains("event: finality"));
+    let f1_ev = next_sse(&mut sse);
+    assert!(
+        f1_ev.contains("event: frontier.advanced") && f1_ev.contains(r#""frontier":"F1""#),
+        "{f1_ev}"
+    );
+    let fin_ev = next_sse(&mut sse);
+    assert!(fin_ev.contains("event: finality.settled"), "{fin_ev}");
 
     assert_eq!(
         signed_rpc_call(
@@ -415,7 +426,7 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
         "superposition"
     );
     let sup_ev = next_sse(&mut sse);
-    assert!(sup_ev.contains("event: superposition"), "{sup_ev}");
+    assert!(sup_ev.contains("event: superposition.opened"), "{sup_ev}");
 
     let sups: Value = agent()
         .get(format!("{}/api/ui/superpositions", daemon.addr))
@@ -530,9 +541,9 @@ fn end_to_end_signed_superposition_collapse_fails_closed_and_lands_with_ml_dsa_8
     assert_eq!(ok_body["remainingSuperpositions"], 0);
 
     let resolved_ev = next_sse_matching(&mut sse, |ev| {
-        ev.contains("event: frontier") && ev.contains("data: F2")
+        ev.contains("event: frontier.advanced") && ev.contains(r#""frontier":"F2""#)
     });
-    assert!(resolved_ev.contains("data: F2"), "{resolved_ev}");
+    assert!(resolved_ev.contains(r#""frontier":"F2""#), "{resolved_ev}");
 }
 
 #[test]

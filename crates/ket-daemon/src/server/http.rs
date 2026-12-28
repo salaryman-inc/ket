@@ -3,7 +3,7 @@ use super::state::Dispatcher;
 use crate::workspace::LensPatchOutcome;
 use crate::KetWorkspaceServer;
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{
     sse::{Event, KeepAlive},
@@ -12,7 +12,9 @@ use axum::response::{
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
-use ket_core::CausalPatch;
+use ket_core::{
+    extract_since_query_param, parse_sse_cursor, CausalPatch, DEFAULT_EVENT_REPLAY_CAPACITY,
+};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::TcpListener;
@@ -129,26 +131,53 @@ async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     Json(json!({"status":view.status,"envs":view.envs}))
 }
 
-async fn events(State(state): State<Shared>) -> impl IntoResponse {
-    let rx = state.events.subscribe();
-    let initial = json!({"frontier":state.snapshot().frontier}).to_string();
-    let updates = stream::unfold((rx, Some(initial)), |(mut rx, first)| async move {
-        let (name, data) = if let Some(initial) = first {
-            ("connected", initial)
-        } else {
-            match rx.recv().await {
-                Ok(update) => update,
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    ("reset", json!({"skipped":skipped}).to_string())
+async fn events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> impl IntoResponse {
+    let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+    let since_query = extract_since_query_param(uri.query());
+    let cursor = parse_sse_cursor(last_event_id, since_query);
+    let frontier = state.snapshot().frontier.clone();
+    let sub = state.events.subscribe_with_cursor(cursor, frontier);
+    let hub = state.events.clone();
+
+    let updates = stream::unfold(
+        (sub.initial, sub.rx, sub.last_seq, hub),
+        |(mut pending, mut rx, mut last_seq, hub)| async move {
+            loop {
+                if let Some(ev) = pending.pop_front() {
+                    let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                    let sse_ev = Event::default()
+                        .id(ev.seq.to_string())
+                        .event(ev.event_type)
+                        .data(data);
+                    return Some((Ok::<_, Infallible>(sse_ev), (pending, rx, last_seq, hub)));
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
+                match rx.recv().await {
+                    Ok(ev) => {
+                        if ev.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = ev.seq;
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
+                        let sse_ev = Event::default()
+                            .id(ev.seq.to_string())
+                            .event(ev.event_type)
+                            .data(data);
+                        return Some((Ok::<_, Infallible>(sse_ev), (pending, rx, last_seq, hub)));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let (recovered, next_last) = hub.recover_after_lag(last_seq);
+                        pending.extend(recovered);
+                        last_seq = next_last;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
             }
-        };
-        Some((
-            Ok::<_, Infallible>(Event::default().event(name).data(data)),
-            (rx, None),
-        ))
-    });
+        },
+    );
     Sse::new(updates).keep_alive(KeepAlive::default())
 }
 
@@ -201,6 +230,20 @@ impl KetHttpDaemon {
         port: u16,
         token: Option<String>,
     ) -> Result<Self, String> {
+        let capacity = std::env::var("KET_EVENT_REPLAY_CAPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(DEFAULT_EVENT_REPLAY_CAPACITY);
+        Self::start_with_event_capacity(workspace, port, token, capacity)
+    }
+
+    pub fn start_with_event_capacity(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        port: u16,
+        token: Option<String>,
+        event_replay_capacity: usize,
+    ) -> Result<Self, String> {
         let token = token.map_or_else(random_token, Ok)?;
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Expected a nonempty ASCII bearer token without spaces".into());
@@ -221,7 +264,7 @@ impl KetHttpDaemon {
             })
             .store_root
             .clone();
-        let state = Arc::new(Dispatcher::new(workspace)?);
+        let state = Arc::new(Dispatcher::new(workspace, event_replay_capacity)?);
         let app = router(
             state.clone(),
             Arc::new(Access {

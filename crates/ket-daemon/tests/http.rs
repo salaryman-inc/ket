@@ -89,8 +89,12 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
     let mut first = events(&daemon);
     let mut second = events(&daemon);
-    assert!(next_event(&mut first).contains("event: connected"));
-    assert!(next_event(&mut second).contains("F0"));
+    let first_conn = next_event(&mut first);
+    assert!(first_conn.contains("event: stream.connected"), "{first_conn}");
+    assert!(first_conn.contains("id: 0"), "{first_conn}");
+    let second_conn = next_event(&mut second);
+    assert!(second_conn.contains("event: stream.connected"), "{second_conn}");
+    assert!(second_conn.contains(r#""frontier":"F0""#), "{second_conn}");
     let edit = |actor: &str, value: u32| {
         json!({
             "actorId": actor, "symbol": "f", "module": "m",
@@ -117,11 +121,18 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
         assert_eq!(pending.join().unwrap()["status"], "collapsed");
     });
     let update = next_event(&mut first);
-    assert!(update.contains("event: frontier") && update.contains("data: F1"));
+    assert!(
+        update.contains("event: frontier.advanced")
+            && update.contains("id: 1")
+            && update.contains(r#""schemaVersion":1"#)
+            && update.contains(r#""frontier":"F1""#),
+        "{update}"
+    );
     assert_eq!(next_event(&mut second), update);
     let settled = next_event(&mut first);
     assert_eq!(next_event(&mut second), settled);
-    assert!(settled.contains("event: finality"), "{settled}");
+    assert!(settled.contains("event: finality.settled"), "{settled}");
+    assert!(settled.contains("id: 2"), "{settled}");
     assert!(settled.contains(r#""patchId":"p_1_a""#), "{settled}");
     assert!(settled.contains(r#""state":"settled""#), "{settled}");
     assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
@@ -129,8 +140,9 @@ fn clients_receive_live_commits_and_conflicts_while_reads_bypass_the_verifier() 
         signed_rpc_land(&daemon, edit("b", 2), &key_b)["status"],
         "superposition"
     );
-    assert!(next_event(&mut first).contains("event: superposition"));
-    assert!(next_event(&mut second).contains("event: superposition"));
+    let sup1 = next_event(&mut first);
+    assert!(sup1.contains("event: superposition.opened"), "{sup1}");
+    assert_eq!(next_event(&mut second), sup1);
 }
 
 #[test]
@@ -278,7 +290,11 @@ fn background_refresh_streams_external_commits_and_rejects_replayed_lens_edits()
     )
     .unwrap();
     land_human_lens(lens.path(), &mut external, "dev", "external commit").unwrap();
-    assert!(next_event(&mut stream).contains("data: F1"));
+    let ext_ev = next_event(&mut stream);
+    assert!(
+        ext_ev.contains("event: frontier.advanced") && ext_ev.contains(r#""frontier":"F1""#),
+        "{ext_ev}"
+    );
     assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
     let submit = |patch: &ket_core::CausalPatch| {
         client()
@@ -443,4 +459,304 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
     assert!(!err.contains("Only http://"), "{err}");
     let handshake = tls_probe.join().unwrap();
     assert_eq!(handshake[0], 0x16, "Expected TLS ClientHello record");
+}
+
+fn parse_sse_frame(raw: &str) -> (Option<u64>, String, ket_core::KetEvent) {
+    let mut id = None;
+    let mut event_name = String::new();
+    let mut data_lines = Vec::new();
+    for line in raw.lines() {
+        if let Some(v) = line.strip_prefix("id:") {
+            id = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("event:") {
+            event_name = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("data:") {
+            data_lines.push(v.strip_prefix(' ').unwrap_or(v));
+        }
+    }
+    let data = data_lines.join("\n");
+    let envelope: ket_core::KetEvent = serde_json::from_str(&data)
+        .unwrap_or_else(|e| panic!("Invalid KetEvent JSON in SSE frame ({e}): {raw}"));
+    (id, event_name, envelope)
+}
+
+fn events_with_cursor(
+    daemon: &KetHttpDaemon,
+    last_event_id: Option<&str>,
+    since_query: Option<&str>,
+) -> impl BufRead {
+    let url = match since_query {
+        Some(q) => format!("{}/events?since={q}", daemon.addr),
+        None => format!("{}/events", daemon.addr),
+    };
+    let mut req = client()
+        .get(url)
+        .header("Authorization", format!("Bearer {}", daemon.token()))
+        .header("Accept", "text/event-stream");
+    if let Some(id) = last_event_id {
+        req = req.header("Last-Event-ID", id);
+    }
+    let response = req.call().unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    BufReader::new(response.into_body().into_reader())
+}
+
+#[test]
+fn sse_reconnect_replays_via_last_event_id_and_since_query_and_emits_stream_reset_on_evicted_cursor()
+{
+    let (_dir, mut ws) = workspace();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    let key_a = ActorKeyPair::generate("alice").unwrap();
+    ws.register_public_key_agent(
+        "alice",
+        &key_a.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+    let daemon =
+        KetHttpDaemon::start_with_event_capacity(Arc::new(Mutex::new(ws)), 0, None, 4).unwrap();
+
+    let mut fresh = events_with_cursor(&daemon, None, None);
+    let (conn_id, conn_ev_name, conn_ev) = parse_sse_frame(&next_event(&mut fresh));
+    assert_eq!(conn_id, Some(0));
+    assert_eq!(conn_ev_name, "stream.connected");
+    assert_eq!(conn_ev.schema_version, 1);
+    assert_eq!(conn_ev.seq, 0);
+    assert!(conn_ev.event_id.starts_with("evt_"));
+    assert_eq!(conn_ev.tenant, "local");
+    assert_eq!(conn_ev.payload["frontier"], "F0");
+    assert_eq!(conn_ev.payload["latestSeq"], 0);
+
+    let land = |value: u32, goal: &str| {
+        let res = signed_rpc_land(
+            &daemon,
+            json!({
+                "actorId": "alice",
+                "symbol": "f",
+                "module": "m",
+                "goalId": goal,
+                "code": format!("export function f() {{ return {value}; }}")
+            }),
+            &key_a,
+        );
+        assert_eq!(res["status"], "collapsed", "{res}");
+    };
+
+    land(1, "goal_replay_1");
+    let (id1, name1, ev1) = parse_sse_frame(&next_event(&mut fresh));
+    assert_eq!(id1, Some(1));
+    assert_eq!(name1, "frontier.advanced");
+    assert_eq!(ev1.seq, 1);
+    assert_eq!(ev1.actor_id.as_deref(), Some("alice"));
+    assert_eq!(ev1.goal_id.as_deref(), Some("goal_replay_1"));
+    assert_eq!(ev1.payload["frontier"], "F1");
+    let (id2, name2, ev2) = parse_sse_frame(&next_event(&mut fresh));
+    assert_eq!(id2, Some(2));
+    assert_eq!(name2, "finality.settled");
+    assert_eq!(ev2.seq, 2);
+    drop(fresh);
+
+    land(2, "goal_replay_2");
+
+    let mut resumed = events_with_cursor(&daemon, Some("2"), None);
+    let (id3, name3, ev3) = parse_sse_frame(&next_event(&mut resumed));
+    assert_eq!(id3, Some(3));
+    assert_eq!(name3, "frontier.advanced");
+    assert_eq!(ev3.seq, 3);
+    assert_eq!(ev3.goal_id.as_deref(), Some("goal_replay_2"));
+    assert_eq!(ev3.payload["frontier"], "F2");
+    let (id4, name4, ev4) = parse_sse_frame(&next_event(&mut resumed));
+    assert_eq!(id4, Some(4));
+    assert_eq!(name4, "finality.settled");
+    assert_eq!(ev4.seq, 4);
+
+    land(3, "goal_replay_3");
+    let (id5, name5, ev5) = parse_sse_frame(&next_event(&mut resumed));
+    assert_eq!(id5, Some(5));
+    assert_eq!(name5, "frontier.advanced");
+    assert_eq!(ev5.seq, 5);
+    assert_eq!(ev5.payload["frontier"], "F3");
+    let (id6, name6, ev6) = parse_sse_frame(&next_event(&mut resumed));
+    assert_eq!(id6, Some(6));
+    assert_eq!(name6, "finality.settled");
+    assert_eq!(ev6.seq, 6);
+    drop(resumed);
+
+    let mut since_stream = events_with_cursor(&daemon, None, Some("4"));
+    let (s5_id, s5_name, s5_ev) = parse_sse_frame(&next_event(&mut since_stream));
+    assert_eq!(s5_id, Some(5));
+    assert_eq!(s5_name, "frontier.advanced");
+    assert_eq!(s5_ev.seq, 5);
+    let (s6_id, s6_name, s6_ev) = parse_sse_frame(&next_event(&mut since_stream));
+    assert_eq!(s6_id, Some(6));
+    assert_eq!(s6_name, "finality.settled");
+    assert_eq!(s6_ev.seq, 6);
+    drop(since_stream);
+
+    let mut lagged = events_with_cursor(&daemon, Some("1"), None);
+    let (rst_id, rst_name, rst_ev) = parse_sse_frame(&next_event(&mut lagged));
+    assert_eq!(rst_id, Some(6));
+    assert_eq!(rst_name, "stream.reset");
+    assert_eq!(rst_ev.schema_version, 1);
+    assert_eq!(rst_ev.seq, 6);
+    assert_eq!(rst_ev.payload["earliestAvailableSeq"], 3);
+    assert_eq!(rst_ev.payload["latestSeq"], 6);
+    assert_eq!(rst_ev.payload["reason"], "cursor_evicted");
+    drop(lagged);
+
+    let mut ahead = events_with_cursor(&daemon, None, Some("99"));
+    let (ah_id, ah_name, ah_ev) = parse_sse_frame(&next_event(&mut ahead));
+    assert_eq!(ah_id, Some(6));
+    assert_eq!(ah_name, "stream.reset");
+    assert_eq!(ah_ev.payload["earliestAvailableSeq"], 3);
+    assert_eq!(ah_ev.payload["latestSeq"], 6);
+    assert_eq!(ah_ev.payload["reason"], "cursor_ahead_of_stream");
+}
+
+#[test]
+fn outbound_webhook_and_sse_emit_matching_ket_event_proposal_schema() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use ket_daemon::verify_webhook_signature;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let (_dir, mut ws) = workspace();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
+    let key_a = ActorKeyPair::generate("alice").unwrap();
+    ws.register_public_key_agent(
+        "alice",
+        &key_a.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+
+    let secret = "webhook-parity-secret-201";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook_addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Option::<(String, Vec<u8>)>::None));
+    let captured_clone = captured.clone();
+    let hook_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total = None;
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + len);
+                    }
+                }
+                if expected_total.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                let body = raw[pos + 4..].to_vec();
+                *captured_clone.lock().unwrap() = Some((head, body));
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+
+    ws.add_proposal_webhook_with_secret(format!("http://{hook_addr}/hook"), secret);
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    let mut sse = events_with_cursor(&daemon, None, None);
+    let _ = parse_sse_frame(&next_event(&mut sse));
+
+    let queued = signed_rpc_land(
+        &daemon,
+        json!({
+            "actorId": "alice",
+            "symbol": "f",
+            "module": "m",
+            "solveMode": "queue",
+            "code": "export function f() { return 42; }"
+        }),
+        &key_a,
+    );
+    let pid = queued["patchId"].as_str().unwrap().to_string();
+
+    let mut prop_args = json!({
+        "slug": "parity-check",
+        "author": "alice",
+        "baseEnv": "prod",
+        "patchIds": [pid],
+        "prepareOnly": true
+    });
+    let prep = call(&daemon, "ket_proposal_create", &prop_args);
+    assert_eq!(prep["ok"], true, "{prep}");
+    let payload_bytes = B64
+        .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+        .unwrap();
+    prop_args["prepareOnly"] = json!(false);
+    prop_args["nonce"] = prep["nonce"].clone();
+    prop_args["timestamp"] = prep["timestamp"].clone();
+    prop_args["signature"] = json!(key_a.sign_bytes(&payload_bytes).unwrap());
+    let created = call(&daemon, "ket_proposal_create", &prop_args);
+    assert_eq!(created["ok"], true, "{created}");
+
+    let mut sse_proposal = None;
+    for _ in 0..8 {
+        let (_id, ev_name, ev) = parse_sse_frame(&next_event(&mut sse));
+        if ev_name == "proposal.created" {
+            sse_proposal = Some(ev);
+            break;
+        }
+    }
+    let sse_ev = sse_proposal.expect("expected proposal.created KetEvent over SSE");
+
+    hook_thread.join().unwrap();
+    let (head, raw_body) = captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("expected outbound webhook HTTP delivery");
+    let event_header = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("x-ket-event")
+                .then(|| v.trim().to_string())
+        })
+        .expect("missing X-Ket-Event header");
+    let sig_header = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("x-ket-signature")
+                .then(|| v.trim().to_string())
+        })
+        .expect("missing X-Ket-Signature header");
+    assert_eq!(event_header, "proposal.created");
+    assert!(verify_webhook_signature(secret, &raw_body, &sig_header));
+
+    let webhook_ev: ket_core::KetEvent = serde_json::from_slice(&raw_body).unwrap();
+    assert_eq!(webhook_ev.schema_version, ket_core::KET_EVENT_SCHEMA_VERSION);
+    assert_eq!(webhook_ev.event_type, sse_ev.event_type);
+    assert_eq!(webhook_ev.tenant, sse_ev.tenant);
+    assert!(webhook_ev.seq >= 1);
+    assert!(webhook_ev.event_id.starts_with("evt_"));
+    assert!(webhook_ev.timestamp_unix_secs > 0);
+    assert_eq!(webhook_ev.payload, sse_ev.payload);
+    assert_eq!(webhook_ev.payload["kind"], "created");
+    assert_eq!(webhook_ev.payload["slug"], "parity-check");
 }
