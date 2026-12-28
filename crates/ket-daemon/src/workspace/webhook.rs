@@ -3,7 +3,7 @@
 
 use crate::write_atomic;
 use hmac::{Hmac, Mac};
-use ket_core::{PreviewDeployEvent, PreviewDeployHook};
+use ket_core::{PreviewDeployEvent, PreviewDeployHook, RedactionRegistry};
 use ket_crypto::persistence::ensure_directory;
 use ket_crypto::schema;
 use rand_core::{OsRng, RngCore};
@@ -147,8 +147,18 @@ impl OutboxLock {
     }
 }
 
+fn redact_payload_json(raw: &str, redaction: &RedactionRegistry) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut val) => {
+            redaction.redact_json_value(&mut val);
+            serde_json::to_string(&val).unwrap_or_else(|_| redaction.redact_text(raw))
+        }
+        Err(_) => redaction.redact_text(raw),
+    }
+}
+
 impl WebhookOutbox {
-    /// Append one pending outbox entry per `(event, url)` pair and enforce retention bounds.
+    /// Append one pending outbox entry per `(event, url)` pair with pattern redaction applied.
     pub fn enqueue_events(
         &mut self,
         events: &[PreviewDeployEvent],
@@ -156,18 +166,42 @@ impl WebhookOutbox {
         now_unix: u64,
         max_attempts: u32,
     ) -> Result<usize, String> {
+        self.enqueue_events_redacted(
+            events,
+            urls,
+            now_unix,
+            max_attempts,
+            &RedactionRegistry::default(),
+        )
+    }
+
+    /// Append one pending outbox entry per `(event, url)` pair after sanitizing every payload
+    /// field through `redaction` so plaintext secrets and `OpaqueScope` identifiers never enter
+    /// `.ket/webhook_outbox.json`.
+    pub fn enqueue_events_redacted(
+        &mut self,
+        events: &[PreviewDeployEvent],
+        urls: &[String],
+        now_unix: u64,
+        max_attempts: u32,
+        redaction: &RedactionRegistry,
+    ) -> Result<usize, String> {
         if events.is_empty() || urls.is_empty() {
             return Ok(0);
         }
         let mut added = 0usize;
         let max_attempts = max_attempts.max(1);
         for event in events {
-            let payload_json = serde_json::to_string(event)
+            let mut value = serde_json::to_value(event)
                 .map_err(|e| format!("Serialize webhook event: {e}"))?;
+            redaction.redact_json_value(&mut value);
+            let payload_json = serde_json::to_string(&value)
+                .map_err(|e| format!("Serialize redacted webhook event: {e}"))?;
             let event_kind = serde_json::to_value(&event.kind)
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_else(|| "preview".to_string());
+            let event_kind = redaction.redact_text(&event_kind);
             for url in urls {
                 self.entries.push(WebhookOutboxEntry {
                     id: random_entry_id()?,
@@ -266,17 +300,19 @@ pub(crate) fn stage_outbox_for_transaction(
     staged_events: &[PreviewDeployEvent],
     urls: &[String],
     config: &WebhookConfig,
+    redaction: &RedactionRegistry,
 ) -> Result<Option<(OutboxLock, String, usize)>, String> {
     if staged_events.is_empty() || urls.is_empty() {
         return Ok(None);
     }
     let guard = OutboxLock::acquire(ket_dir)?;
     let mut outbox = load_webhook_outbox(ket_dir)?;
-    let added = outbox.enqueue_events(
+    let added = outbox.enqueue_events_redacted(
         staged_events,
         urls,
         unix_now_secs(),
         config.outbox_max_attempts,
+        redaction,
     )?;
     if added == 0 {
         return Ok(None);
@@ -285,13 +321,31 @@ pub(crate) fn stage_outbox_for_transaction(
     Ok(Some((guard, encoded, added)))
 }
 
-/// Deliver due pending webhook outbox entries outside the workspace lock, recording delivery
-/// outcomes, backoff timestamps, and dead-letter transitions durably in `.ket/webhook_outbox.json`.
+/// Deliver due pending webhook outbox entries outside the workspace lock, applying default
+/// secret-pattern redaction before HTTP delivery and error persistence.
 pub fn flush_webhook_outbox(
     ket_dir: &Path,
     secrets: &BTreeMap<String, String>,
     config: &WebhookConfig,
     force: bool,
+) -> Result<WebhookFlushReport, String> {
+    flush_webhook_outbox_redacted(
+        ket_dir,
+        secrets,
+        config,
+        force,
+        &RedactionRegistry::default(),
+    )
+}
+
+/// Deliver due pending webhook outbox entries outside the workspace lock, sanitizing outbound
+/// payloads and persisted error diagnostics through `redaction`.
+pub fn flush_webhook_outbox_redacted(
+    ket_dir: &Path,
+    secrets: &BTreeMap<String, String>,
+    config: &WebhookConfig,
+    force: bool,
+    redaction: &RedactionRegistry,
 ) -> Result<WebhookFlushReport, String> {
     let now = unix_now_secs();
     let in_flight_lease_secs = config.request_timeout.as_secs().max(5);
@@ -336,13 +390,16 @@ pub fn flush_webhook_outbox(
             .get(&entry.url)
             .cloned()
             .or_else(|| fallback_secret.clone());
+        let sanitized_payload = redact_payload_json(&entry.payload_json, redaction);
+        let sanitized_kind = redaction.redact_text(&entry.event_kind);
         let res = deliver_webhook_json(
             &entry.url,
-            &entry.event_kind,
-            entry.payload_json.as_bytes(),
+            &sanitized_kind,
+            sanitized_payload.as_bytes(),
             secret.as_deref(),
             &single_attempt_cfg,
-        );
+        )
+        .map_err(|err| redaction.redact_text(&err));
         outcomes.insert(entry.id.clone(), res);
     }
 
@@ -372,7 +429,7 @@ pub fn flush_webhook_outbox(
                     report.delivered += 1;
                 }
                 Err(err) => {
-                    entry.last_error = Some(err.clone());
+                    entry.last_error = Some(redaction.redact_text(err));
                     if entry.attempts >= entry.max_attempts {
                         entry.status = WebhookOutboxStatus::DeadLetter;
                         report.dead_lettered += 1;
@@ -402,6 +459,7 @@ pub(crate) fn spawn_outbox_flush(
     ket_dir: PathBuf,
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
     config: WebhookConfig,
+    redaction: Arc<Mutex<RedactionRegistry>>,
 ) {
     let _ = thread::Builder::new()
         .name("ket-webhook-outbox".into())
@@ -410,7 +468,17 @@ pub(crate) fn spawn_outbox_flush(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            let _ = flush_webhook_outbox(&ket_dir, &secret_snapshot, &config, false);
+            let redaction_snapshot = redaction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let _ = flush_webhook_outbox_redacted(
+                &ket_dir,
+                &secret_snapshot,
+                &config,
+                false,
+                &redaction_snapshot,
+            );
         });
 }
 
@@ -565,7 +633,12 @@ impl PreviewDeployHook for HttpPreviewWebhookHook {
         let fallback_secret = std::env::var("KET_WEBHOOK_SECRET")
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let Ok(body) = serde_json::to_vec(event) else {
+        let Ok(mut val) = serde_json::to_value(event) else {
+            return;
+        };
+        let redaction = RedactionRegistry::default();
+        redaction.redact_json_value(&mut val);
+        let Ok(body) = serde_json::to_vec(&val) else {
             return;
         };
         let event_kind = serde_json::to_value(&event.kind)

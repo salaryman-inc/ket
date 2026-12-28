@@ -22,9 +22,11 @@ pub use object_store::{
 pub use server::{serve_stdio, KetHttpDaemon};
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
+pub use git::{GitExportOptions, GIT_BLOB_MANIFEST_FILE};
 pub use workspace::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     compute_webhook_signature, deliver_webhook_json, export_frontier_to_git,
+    export_frontier_to_git_with_options, flush_webhook_outbox, flush_webhook_outbox_redacted,
     generate_action_nonce, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode, land_human_lens,
     load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,

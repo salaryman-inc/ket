@@ -520,6 +520,7 @@ mod tests {
             key_id: None,
             policy_model_version: 1,
             external_plugins: vec![],
+            git_export: ket_core::GitExportPolicy::default(),
             trust_anchor_mac: None,
         };
         let mut log = PatchLogStore::from_entries(dir.join("log.jsonl"), vec![]);

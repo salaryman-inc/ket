@@ -134,7 +134,7 @@ pub(super) enum Commands {
         #[arg(long)]
         branch: Option<String>,
     },
-    /// Fetch, reconcile and fast-forward a Git remote with the verified Frontier
+    /// Fetch, reconcile and fast-forward a Git remote with the verified public-surface Frontier
     GitSync {
         #[command(flatten)]
         workspace: Workspace,
@@ -143,6 +143,15 @@ pub(super) enum Commands {
         remote: String,
         #[arg(long, default_value = "main")]
         branch: String,
+        /// Override `BodyOnly` export policy (`contract-stubs` or `omit`)
+        #[arg(long)]
+        body_only_policy: Option<String>,
+        /// Override maximum `BlobRef` size in bytes exported inline to Git (default 50 MiB)
+        #[arg(long)]
+        max_blob_bytes: Option<u64>,
+        /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
+        #[arg(long)]
+        oversized_blob_mode: Option<String>,
     },
     /// Publish a signed checkpoint and missing objects to a local directory or hosted HTTP(S) ket-server
     Push {
@@ -191,9 +200,23 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             git_dir,
             remote,
             branch,
+            body_only_policy,
+            max_blob_bytes,
+            oversized_blob_mode,
         } => {
             let mut ws = workspace.open()?;
-            let sha = git::sync(&mut ws, &git_dir, &remote, &branch)?;
+            let mut policy = ws.git_export_policy.clone();
+            if let Some(ref raw) = body_only_policy {
+                policy.body_only_policy = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
+            }
+            if let Some(bytes) = max_blob_bytes {
+                policy.blob_policy.max_blob_bytes = bytes;
+            }
+            if let Some(ref raw) = oversized_blob_mode {
+                policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
+            }
+            let options = ket_daemon::GitExportOptions::from_policy(policy);
+            let sha = git::sync_with_options(&mut ws, &git_dir, &remote, &branch, &options)?;
             println!("Synced {} at {sha}", ws.repo.frontier_id());
         }
         Commands::Push {

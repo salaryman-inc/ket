@@ -217,6 +217,22 @@ impl MetricsTracker {
         });
     }
 
+    /// Record a metric event after passing its fields through `redaction`.
+    pub fn record_redacted(
+        &mut self,
+        kind: &str,
+        duration_ms: Option<f64>,
+        detail: impl Into<String>,
+        redaction: &crate::redaction::RedactionRegistry,
+    ) {
+        let ev = MetricEvent {
+            kind: kind.to_string(),
+            duration_ms,
+            detail: detail.into(),
+        };
+        self.events.push(redaction.redact_metric_event(&ev));
+    }
+
     pub fn summarize(&self) -> MetricsSummary {
         let mut edits_collapsed = 0;
         let mut superpositions_created = 0;

@@ -15,8 +15,9 @@ use clap::{Parser, Subcommand};
 use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::land_human_lens_with_daemon;
 use ket_daemon::{
-    export_frontier_to_git, init_ket_workspace_with_mode, open_human_lens, serve_stdio,
-    sync_human_lens, InitKeyMode, KetHttpDaemon, KetWorkspaceServer, McpProfile,
+    export_frontier_to_git_with_options, init_ket_workspace_with_mode, open_human_lens,
+    serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
+    KetWorkspaceServer, McpProfile,
 };
 use ket_lang::{
     create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
@@ -123,8 +124,20 @@ enum Commands {
     },
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
-    /// Export verified Frontier to a Git commit
-    GitExport { src_dir: PathBuf, git_dir: PathBuf },
+    /// Export verified public-surface Frontier to a Git commit
+    GitExport {
+        src_dir: PathBuf,
+        git_dir: PathBuf,
+        /// Override `BodyOnly` export policy (`contract-stubs` or `omit`)
+        #[arg(long)]
+        body_only_policy: Option<String>,
+        /// Override maximum `BlobRef` size in bytes exported inline to Git (default 50 MiB)
+        #[arg(long)]
+        max_blob_bytes: Option<u64>,
+        /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
+        #[arg(long)]
+        oversized_blob_mode: Option<String>,
+    },
     /// Print dogfood telemetry summary
     Metrics { store_dir: PathBuf },
     /// Benchmark agent workflows and Frontier scaling in temporary repositories
@@ -500,9 +513,26 @@ fn run(cli: Cli) -> Result<(), String> {
                 out_dir.display()
             );
         }
-        Commands::GitExport { src_dir, git_dir } => {
+        Commands::GitExport {
+            src_dir,
+            git_dir,
+            body_only_policy,
+            max_blob_bytes,
+            oversized_blob_mode,
+        } => {
             let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-            let (sha, files, ok) = export_frontier_to_git(&ws, &git_dir)?;
+            let mut policy = ws.git_export_policy.clone();
+            if let Some(ref raw) = body_only_policy {
+                policy.body_only_policy = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
+            }
+            if let Some(bytes) = max_blob_bytes {
+                policy.blob_policy.max_blob_bytes = bytes;
+            }
+            if let Some(ref raw) = oversized_blob_mode {
+                policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
+            }
+            let options = GitExportOptions::from_policy(policy);
+            let (sha, files, ok) = export_frontier_to_git_with_options(&ws, &git_dir, &options)?;
             println!(
                 "Exported Frontier {} -> Git commit {} ({files} files, logVerified={ok})",
                 ws.repo.frontier_id(),

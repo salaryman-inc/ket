@@ -3,9 +3,11 @@ pub mod binding;
 pub mod environments;
 pub mod finality;
 pub mod graph;
+pub mod info_flow;
 pub mod merkle;
 pub mod migration;
 pub mod path_safety;
+pub mod redaction;
 pub mod secrets;
 pub mod solver;
 pub mod telemetry;
@@ -33,6 +35,14 @@ pub use graph::{
     render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
     visit_template_refs, SemanticGraph,
 };
+pub use info_flow::{
+    format_info_flow_violations, is_private_lens_node, is_private_lens_scope,
+    is_restricted_export_path, node_confidentiality_level, validate_patch_info_flow,
+    BodyOnlyExportPolicy, ConfidentialityLevel, GitBlobManifest, GitBlobManifestEntry,
+    GitExportBlobPolicy, GitExportPolicy, InfoFlowContext, InfoFlowViolation,
+    InfoFlowViolationKind, OversizedBlobMode, DEFAULT_GIT_EXPORT_MAX_BLOB_BYTES,
+    PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE, PRIVATE_LENS_MODULE_PREFIX,
+};
 pub use merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,
@@ -41,6 +51,10 @@ pub use migration::{
 pub use path_safety::{
     is_protected_dir_name, is_protected_short_name, is_windows_reserved_device_name,
     validate_graph_op_paths, validate_node_paths, validate_path_component, validate_relative_path,
+};
+pub use redaction::{
+    redact_json_value, redact_secret_patterns, redact_sensitive_text, RedactionRegistry,
+    REDACTED_OPAQUE_SCOPE_MARKER, REDACTED_SECRET_MARKER,
 };
 pub use secrets::{
     infer_env_from_scope, opaque_scope_aad_contract_hash, secret_node_id, validate_env_key_name,

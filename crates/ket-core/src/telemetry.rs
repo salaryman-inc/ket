@@ -5,6 +5,7 @@
 //! in-memory collector that exports OTLP/JSON (`ExportTraceServiceRequest`) and
 //! Prometheus text metrics with zero `unsafe` code.
 
+use crate::redaction::RedactionRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -126,6 +127,7 @@ struct TelemetryInner {
     spans: Vec<OtlpSpanRecord>,
     storage_usage_by_tenant: BTreeMap<String, TenantStorageMetrics>,
     gc_metrics_by_tenant: BTreeMap<String, TenantGcMetrics>,
+    redaction: RedactionRegistry,
 }
 
 const MAX_RETAINED_SPANS: usize = 2048;
@@ -152,6 +154,43 @@ impl TelemetryCollector {
     /// Return the configured OpenTelemetry `service.name` resource attribute.
     pub fn service_name(&self) -> &str {
         &self.service_name
+    }
+
+    /// Register a decrypted secret byte sequence to redact across all spans, metrics, and events.
+    pub fn register_redaction_secret(&self, value: &[u8]) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redaction.register_secret_bytes(value);
+    }
+
+    /// Register an `OpaqueScope` or private-lens identifier (node ID, symbol, module, or path)
+    /// to redact across all spans, Prometheus metrics, and security events.
+    pub fn register_opaque_identifier(&self, ident: impl Into<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redaction.register_opaque_identifier(ident);
+    }
+
+    /// Merge all entries from `registry` into this collector's active redaction boundary.
+    pub fn apply_redaction_registry(&self, registry: &RedactionRegistry) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.redaction.merge(registry);
+    }
+
+    /// Capture a point-in-time clone of this collector's active [`RedactionRegistry`].
+    pub fn redaction_snapshot(&self) -> RedactionRegistry {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .redaction
+            .clone()
     }
 
     /// Record a completed Frontier solve operation.
@@ -208,8 +247,11 @@ impl TelemetryCollector {
         reason: impl Into<String>,
         tenant: Option<String>,
     ) {
-        let category = category.into();
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let category = guard.redaction.redact_text(&category.into());
+        let actor = guard.redaction.redact_text(&actor.into());
+        let reason = guard.redaction.redact_text(&reason.into());
+        let tenant = tenant.map(|t| guard.redaction.redact_text(&t));
         *guard
             .security_denials_by_category
             .entry(category.clone())
@@ -220,8 +262,8 @@ impl TelemetryCollector {
         guard.recent_security_denials.push(SecurityDenialEvent {
             timestamp_unix_secs: unix_now_secs(),
             category,
-            actor: actor.into(),
-            reason: reason.into(),
+            actor,
+            reason,
             tenant,
         });
     }
@@ -238,8 +280,9 @@ impl TelemetryCollector {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant = guard.redaction.redact_text(&tenant.into());
         guard.storage_usage_by_tenant.insert(
-            tenant.into(),
+            tenant,
             TenantStorageMetrics {
                 used_bytes,
                 object_count,
@@ -264,7 +307,8 @@ impl TelemetryCollector {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard.gc_metrics_by_tenant.entry(tenant.into()).or_default();
+        let tenant = guard.redaction.redact_text(&tenant.into());
+        let entry = guard.gc_metrics_by_tenant.entry(tenant).or_default();
         if dry_run {
             entry.dry_runs_total = entry.dry_runs_total.saturating_add(1);
         } else {
@@ -282,22 +326,48 @@ impl TelemetryCollector {
             .saturating_add(shredded_scopes);
     }
 
-    /// Record a finished OpenTelemetry span.
-    pub fn record_span(&self, span: OtlpSpanRecord) {
+    /// Record a finished OpenTelemetry span after applying the central redaction boundary.
+    pub fn record_span(&self, mut span: OtlpSpanRecord) {
         let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        span.name = guard.redaction.redact_text(&span.name);
+        span.target = guard.redaction.redact_text(&span.target);
+        let sanitized_attrs = span
+            .attributes
+            .into_iter()
+            .map(|(k, v)| (guard.redaction.redact_text(&k), guard.redaction.redact_text(&v)))
+            .collect();
+        span.attributes = sanitized_attrs;
         if guard.spans.len() >= MAX_RETAINED_SPANS {
             guard.spans.remove(0);
         }
         guard.spans.push(span);
     }
 
-    /// Return a copy of all retained OTLP span records.
+    /// Return a copy of all retained OTLP span records, sanitized with the active redaction boundary.
     pub fn spans(&self) -> Vec<OtlpSpanRecord> {
-        self.inner
+        let guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
             .spans
-            .clone()
+            .iter()
+            .map(|s| OtlpSpanRecord {
+                trace_id: s.trace_id.clone(),
+                span_id: s.span_id.clone(),
+                parent_span_id: s.parent_span_id.clone(),
+                name: guard.redaction.redact_text(&s.name),
+                target: guard.redaction.redact_text(&s.target),
+                start_time_unix_nano: s.start_time_unix_nano,
+                end_time_unix_nano: s.end_time_unix_nano,
+                duration_ms: s.duration_ms,
+                attributes: s
+                    .attributes
+                    .iter()
+                    .map(|(k, v)| (guard.redaction.redact_text(k), guard.redaction.redact_text(v)))
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Capture a point-in-time metrics summary snapshot.
@@ -332,8 +402,37 @@ impl TelemetryCollector {
         };
         let security_denials_total: u64 = guard.security_denials_by_category.values().sum();
 
+        let security_denials_by_category = guard
+            .security_denials_by_category
+            .iter()
+            .fold(BTreeMap::new(), |mut acc, (cat, count)| {
+                *acc.entry(guard.redaction.redact_text(cat)).or_insert(0) += *count;
+                acc
+            });
+        let recent_security_denials = guard
+            .recent_security_denials
+            .iter()
+            .map(|ev| SecurityDenialEvent {
+                timestamp_unix_secs: ev.timestamp_unix_secs,
+                category: guard.redaction.redact_text(&ev.category),
+                actor: guard.redaction.redact_text(&ev.actor),
+                reason: guard.redaction.redact_text(&ev.reason),
+                tenant: ev.tenant.as_deref().map(|t| guard.redaction.redact_text(t)),
+            })
+            .collect();
+        let storage_usage_by_tenant = guard
+            .storage_usage_by_tenant
+            .iter()
+            .map(|(k, v)| (guard.redaction.redact_text(k), v.clone()))
+            .collect();
+        let gc_metrics_by_tenant = guard
+            .gc_metrics_by_tenant
+            .iter()
+            .map(|(k, v)| (guard.redaction.redact_text(k), v.clone()))
+            .collect();
+
         TelemetrySnapshot {
-            service_name: self.service_name.clone(),
+            service_name: guard.redaction.redact_text(&self.service_name),
             solve_count: guard.solve_count,
             solve_latency_ms_sum: guard.solve_latency_ms_sum,
             solve_latency_ms_max: guard.solve_latency_ms_max,
@@ -355,16 +454,17 @@ impl TelemetryCollector {
             witness_cache_misses: guard.witness_cache_misses,
             witness_cache_hit_rate: cache_hit_rate,
             security_denials_total,
-            security_denials_by_category: guard.security_denials_by_category.clone(),
-            recent_security_denials: guard.recent_security_denials.clone(),
+            security_denials_by_category,
+            recent_security_denials,
             recorded_span_count: guard.spans.len(),
-            storage_usage_by_tenant: guard.storage_usage_by_tenant.clone(),
-            gc_metrics_by_tenant: guard.gc_metrics_by_tenant.clone(),
+            storage_usage_by_tenant,
+            gc_metrics_by_tenant,
         }
     }
 
     /// Build a standards-compliant OTLP/JSON `ExportTraceServiceRequest` payload from collected spans.
     pub fn to_otlp_trace_json(&self) -> Value {
+        let redaction = self.redaction_snapshot();
         let spans = self.spans();
         let otlp_spans: Vec<Value> = spans
             .into_iter()
@@ -374,15 +474,15 @@ impl TelemetryCollector {
                     .into_iter()
                     .map(|(k, v)| {
                         json!({
-                            "key": k,
-                            "value": { "stringValue": v }
+                            "key": redaction.redact_text(&k),
+                            "value": { "stringValue": redaction.redact_text(&v) }
                         })
                     })
                     .collect();
                 let mut obj = json!({
                     "traceId": s.trace_id,
                     "spanId": s.span_id,
-                    "name": s.name,
+                    "name": redaction.redact_text(&s.name),
                     "kind": 1,
                     "startTimeUnixNano": s.start_time_unix_nano.to_string(),
                     "endTimeUnixNano": s.end_time_unix_nano.to_string(),
@@ -396,13 +496,13 @@ impl TelemetryCollector {
             })
             .collect();
 
-        json!({
+        let mut payload = json!({
             "resourceSpans": [{
                 "resource": {
                     "attributes": [
                         {
                             "key": "service.name",
-                            "value": { "stringValue": self.service_name }
+                            "value": { "stringValue": redaction.redact_text(&self.service_name) }
                         },
                         {
                             "key": "telemetry.sdk.name",
@@ -418,7 +518,9 @@ impl TelemetryCollector {
                     "spans": otlp_spans
                 }]
             }]
-        })
+        });
+        redaction.redact_json_value(&mut payload);
+        payload
     }
 
     /// Render metrics in Prometheus text exposition format (`text/plain; version=0.0.4`).
@@ -651,7 +753,7 @@ impl TelemetryCollector {
                 gc.shredded_scopes_total
             );
         }
-        out
+        self.redaction_snapshot().redact_text(&out)
     }
 
     fn next_hex_id(&self, width: usize) -> String {

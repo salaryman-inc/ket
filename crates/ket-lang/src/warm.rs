@@ -2645,7 +2645,7 @@ impl WarmVerifier {
         }
         let force_bypass_typecheck = policy.force_unavailable_for_test
             || policy.bypass_verification_cache
-            || !policy.secret_redaction_values.is_empty();
+            || policy.has_redactions();
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
             let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
@@ -3031,8 +3031,10 @@ impl WarmVerifier {
             },
             sandbox,
         };
-        if !policy.secret_redaction_values.is_empty() {
-            crate::secrets::scrub_verification_result(&mut result, &policy.secret_redaction_values);
+        if policy.has_redactions() {
+            let mut reg = policy.redaction_registry();
+            reg.register_graph_opaque_nodes(graph);
+            crate::secrets::scrub_verification_result_with_registry(&mut result, &reg);
         }
         Ok(result)
     }

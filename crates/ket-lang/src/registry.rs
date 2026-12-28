@@ -858,8 +858,10 @@ impl LanguageRegistry {
             },
             sandbox,
         };
-        if !policy.secret_redaction_values.is_empty() {
-            crate::secrets::scrub_verification_result(&mut result, &policy.secret_redaction_values);
+        if policy.has_redactions() {
+            let mut reg = policy.redaction_registry();
+            reg.register_graph_opaque_nodes(graph);
+            crate::secrets::scrub_verification_result_with_registry(&mut result, &reg);
         }
         Ok(result)
     }

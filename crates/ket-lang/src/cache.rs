@@ -223,6 +223,7 @@ pub const fn sandbox_policy_is_cacheable(policy: &SandboxPolicy) -> bool {
         && !policy.force_unavailable_for_test
         && !policy.bypass_verification_cache
         && policy.secret_redaction_values.is_empty()
+        && policy.opaque_redaction_identifiers.is_empty()
 }
 
 fn is_cacheable_telemetry(telemetry: &ket_core::SandboxTelemetry) -> bool {
