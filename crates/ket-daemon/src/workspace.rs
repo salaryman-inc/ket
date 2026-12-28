@@ -1890,17 +1890,16 @@ impl KetWorkspaceServer {
             Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock)?;
         server.key_home_override = key_home;
         server.schedule_probes();
-        Ok(*server)
+        Ok(server)
     }
 
-    /// Keep the workspace off the caller stack while loading and replaying state.
     fn load_locked(
         source_dir: PathBuf,
         store_root: PathBuf,
         profile: McpProfile,
         key_home: Option<&Path>,
         lock: &WorkspaceLock,
-    ) -> Result<Box<Self>, String> {
+    ) -> Result<Self, String> {
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
@@ -2135,7 +2134,7 @@ impl KetWorkspaceServer {
             raw_sha512: log_append_state.sha512_hex.clone(),
             tip_hash: log.tip_hash(),
         });
-        let mut server = Box::new(Self {
+        let mut server = Self {
             source_dir,
             store_root,
             profile,
@@ -2201,7 +2200,7 @@ impl KetWorkspaceServer {
             key_home_override: None,
             key_id: None,
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
-        });
+        };
 
         if let Some(st) = parsed_state {
             server.apply_persisted_state(st)?;
@@ -5270,7 +5269,7 @@ impl KetWorkspaceServer {
             fresh.key_home_override = self.key_home_override.take();
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
-            *self = *fresh;
+            *self = fresh;
         }
         Ok(lock)
     }
