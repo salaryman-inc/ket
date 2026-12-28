@@ -717,6 +717,7 @@ pub fn verify_non_widened_scope(
 
 fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), String> {
     let CertScope {
+        pinned_goal_id,
         allowed_modules,
         allowed_read_modules,
         allowed_secret_scopes,
@@ -738,6 +739,9 @@ fn verify_scope_attenuation(prev: &CertScope, next: &CertScope) -> Result<(), St
         allowed_repos,
     } = next;
 
+    if prev.pinned_goal_id.is_some() && &prev.pinned_goal_id != pinned_goal_id {
+        return Err("Renewed certificate changed pinned Goal".into());
+    }
     if !patterns_attenuate(&prev.allowed_modules, allowed_modules) {
         return Err("Renewed certificate allowedModules widens previous scope".into());
     }

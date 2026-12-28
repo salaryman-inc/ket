@@ -213,6 +213,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
         "releaseTrustRoots": &cfg.release_trust_roots,
         "externalPlugins": &cfg.external_plugins,
     });
+    if cfg.require_explicit_goals {
+        canonical["requireExplicitGoals"] = serde_json::json!(true);
+    }
     if !cfg.remotes.is_empty() {
         canonical["remotes"] = serde_json::json!(&cfg.remotes);
     }
@@ -249,6 +252,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
     });
     if state.restrictions != crate::security::Restrictions::default() {
         canonical["restrictions"] = serde_json::json!(&state.restrictions);
+    }
+    if !state.goals.is_empty() {
+        canonical["goals"] = serde_json::json!(&state.goals);
     }
     if !state.proposal_journal.is_empty() {
         canonical["proposalJournal"] = serde_json::json!(&state.proposal_journal);

@@ -3,7 +3,10 @@ mod check;
 mod deps;
 pub use deps::DependencyConfig;
 mod diagnostics;
+mod goals;
 mod revisions;
+pub(crate) use goals::add_goals;
+pub use goals::{external_selection, GoalRecord, GoalRegistry, GoalStatus};
 use revisions::ProposalJournal;
 mod discovery;
 mod edit;
@@ -149,6 +152,9 @@ impl McpProfile {
                     | "ket_proposal_review"
                     | "ket_proposal_withdraw"
                     | "ket_proposal_verify"
+                    | "ket_goal_create"
+                    | "ket_goal_complete"
+                    | "ket_goal_revert"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -279,6 +285,8 @@ pub struct PersistedKetConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub superposition: SuperpositionPolicy,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_explicit_goals: bool,
     pub version: u32,
     pub domain: String,
     pub policies: BTreeMap<String, CapabilityPolicy>,
@@ -324,6 +332,8 @@ struct PersistedKetConfigWire {
     remotes: BTreeMap<String, RemoteConfig>,
     #[serde(default)]
     superposition: SuperpositionPolicy,
+    #[serde(default)]
+    require_explicit_goals: bool,
     #[serde(
         rename = "schemaVersion",
         default,
@@ -377,6 +387,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
         Ok(Self {
             remotes: wire.remotes,
             superposition: wire.superposition,
+            require_explicit_goals: wire.require_explicit_goals,
             version: wire.version,
             domain: wire.domain,
             policies: wire.policies,
@@ -425,6 +436,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
     pub(crate) conflicts: Vec<ket_core::CausalConflict>,
     pub(crate) proposal_journal: ProposalJournal,
+    pub(crate) goals: GoalRegistry,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
     pub(crate) releases: crate::releases::Releases,
@@ -474,6 +486,8 @@ struct WorkspaceStateWire {
     superpositions: Vec<ket_core::SuperpositionNode>,
     #[serde(default)]
     conflicts: Vec<ket_core::CausalConflict>,
+    #[serde(default)]
+    goals: GoalRegistry,
     #[serde(default)]
     proposal_journal: ProposalJournal,
     #[serde(default)]
@@ -528,6 +542,8 @@ pub struct ConsumedActionNonce {
 struct WorkspaceStateRef<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     proposal_journal: &'a ProposalJournal,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    goals: &'a GoalRegistry,
     tracks: &'a BTreeMap<String, TrackState>,
     proposals: &'a BTreeMap<String, Proposal>,
     patch_catalog: &'a BTreeMap<PatchId, CausalPatch>,
@@ -585,6 +601,7 @@ impl Serialize for WorkspaceState {
             superpositions: &self.superpositions,
             conflicts: &self.conflicts,
             proposal_journal: &self.proposal_journal,
+            goals: &self.goals,
             consumed_action_nonces: &self.consumed_action_nonces,
             excision_records: &self.excision_records,
             releases: &self.releases,
@@ -620,6 +637,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             superpositions: wire.superpositions,
             conflicts: wire.conflicts,
             proposal_journal: wire.proposal_journal,
+            goals: wire.goals,
             consumed_action_nonces: wire.consumed_action_nonces,
             excision_records: wire.excision_records,
             releases: wire.releases,
@@ -1889,6 +1907,7 @@ fn parse_witnesses_arg(args: &Value) -> Result<Vec<Witness>, String> {
 
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
+    pub goals: GoalRegistry,
     proposal_journal: ProposalJournal,
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
@@ -1933,6 +1952,7 @@ pub struct KetWorkspaceServer {
     pub remotes: BTreeMap<String, RemoteConfig>,
     pub tracks_config: Option<TracksConfig>,
     pub superposition_policy: SuperpositionPolicy,
+    pub require_explicit_goals: bool,
     staged_escalations: RefCell<BTreeSet<String>>,
     consumed_action_nonces: Vec<ConsumedActionNonce>,
     persisted_actors: RefCell<BTreeSet<String>>,
@@ -2280,8 +2300,10 @@ impl KetWorkspaceServer {
             remotes: BTreeMap::new(),
             tracks_config: None,
             superposition_policy: SuperpositionPolicy::default(),
+            require_explicit_goals: false,
             staged_escalations: RefCell::default(),
             proposal_journal: BTreeMap::new(),
+            goals: BTreeMap::new(),
             consumed_action_nonces: Vec::new(),
             persisted_actors: RefCell::default(),
             last_persisted_log: RefCell::new(last_persisted_log),
@@ -2369,6 +2391,7 @@ impl KetWorkspaceServer {
         }
         let replay_start = Instant::now();
         server.replay_log_from(server.checkpoint_replayed_from)?;
+        server.refresh_goals();
         {
             let mut reg = server
                 .redaction
@@ -3018,7 +3041,7 @@ impl KetWorkspaceServer {
                 .as_str()
                 .unwrap_or("dry_run_check")
                 .to_string(),
-            goal_id: None,
+            goal_id: args["goalId"].as_str().map(String::from),
             base_frontier: self.repo.frontier_id(),
             parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
             assumes: compiled.assumes,
@@ -5736,6 +5759,7 @@ impl KetWorkspaceServer {
         let mut cfg = PersistedKetConfig {
             remotes: self.remotes.clone(),
             superposition: self.superposition_policy.clone(),
+            require_explicit_goals: self.require_explicit_goals,
             version: 1,
             domain: "ket.local".to_string(),
             policies: self.policies.clone(),
@@ -5780,6 +5804,7 @@ impl KetWorkspaceServer {
             superpositions: self.repo.active_superpositions.clone(),
             conflicts: self.repo.active_causal_conflicts.clone(),
             proposal_journal: self.proposal_journal.clone(),
+            goals: self.goals.clone(),
             consumed_action_nonces: self.consumed_action_nonces.clone(),
             excision_records: self.excision_records.clone(),
             releases: self.releases.clone(),
@@ -6144,6 +6169,7 @@ impl KetWorkspaceServer {
             self.tracks.apply_config(track_cfg)?;
         }
         self.superposition_policy = cfg.superposition;
+        self.require_explicit_goals = cfg.require_explicit_goals;
         self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
         self.deps.config = cfg.deps;
@@ -6177,6 +6203,7 @@ impl KetWorkspaceServer {
         self.repo.active_superpositions = st.superpositions;
         self.repo.active_causal_conflicts = st.conflicts;
         self.proposal_journal = st.proposal_journal;
+        self.goals = st.goals;
         self.consumed_action_nonces = st.consumed_action_nonces;
         Ok(())
     }
@@ -6752,6 +6779,9 @@ impl KetWorkspaceServer {
                     | "ket_proposal_review"
                     | "ket_proposal_withdraw"
                     | "ket_proposal_verify"
+                    | "ket_goal_create"
+                    | "ket_goal_complete"
+                    | "ket_goal_revert"
                     | "ket_proposal_create"
                     | "ket_proposal_combine"
                     | "ket_proposal_approve"
@@ -6916,14 +6946,21 @@ impl KetWorkspaceServer {
                         .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
                 });
                 if name == "ket_explore" {
-                    return discovery::build_explore_response(
+                    let mut result = discovery::build_explore_response(
                         &raw,
                         &self.repo.graph,
                         &self.repo.active_superpositions,
                         &self.finality,
                         actor_policy.as_ref(),
                         args,
+                    )?;
+                    add_goals(
+                        &mut result,
+                        &json!(self.goal_views(None, None)),
+                        actor_policy.as_ref(),
+                        args,
                     );
+                    return Ok(result);
                 }
                 Ok(match actor_policy {
                     Some(ref pol) => filter_status_payload_for_policy(&raw, &self.repo.graph, pol),
@@ -8503,6 +8540,9 @@ impl KetWorkspaceServer {
             | "ket_proposal_verify"
             | "ket_proposal_review"
             | "ket_proposal_withdraw" => self.proposal_action(name, args),
+            "ket_goal_create" | "ket_goal_complete" | "ket_goal_revert" => {
+                self.goal_action(name, args)
+            }
             "ket_proposal_create" => {
                 let slug = args["slug"]
                     .as_str()
@@ -8545,6 +8585,20 @@ impl KetWorkspaceServer {
                     }
                 }
                 let (patch_ids, goal) = self.submission_patches(args)?;
+                let completing = if args["complete"] == true {
+                    Some(goal.as_deref().ok_or("Specify --goal with --complete")?)
+                } else {
+                    None
+                };
+                if eff
+                    .cert
+                    .as_ref()
+                    .and_then(|c| c.scope.as_ref()?.pinned_goal_id.as_deref())
+                    .is_some_and(|pin| Some(pin) != goal.as_deref())
+                {
+                    return Err("Outside pinned Goal".into());
+                }
+                self.guard_goals(&patch_ids, &base_track, completing)?;
                 let mut derived_authors = self.derive_verified_patch_authors(&patch_ids)?;
                 if derived_authors.is_empty() {
                     derived_authors.insert(creator.clone());
@@ -8556,6 +8610,10 @@ impl KetWorkspaceServer {
                 });
                 if goal.is_some() {
                     target["goalId"] = json!(goal);
+                    if let Some(id) = completing {
+                        target["complete"] = json!(true);
+                        self.signable_members(id, &mut target)?;
+                    }
                 }
                 let sig = args["signature"]
                     .as_str()
@@ -8579,6 +8637,9 @@ impl KetWorkspaceServer {
                     &base_track,
                     patch_ids,
                 )?;
+                if let Some(id) = completing {
+                    self.record_completion(id, name, &creator, target, args)?;
+                }
                 self.submit_revision(&prop, &creator, goal);
                 self.request_integration(&prop, &eff);
                 Ok(json!({ "ok": true, "proposal": prop, "revision": 1 }))
@@ -8658,6 +8719,9 @@ impl KetWorkspaceServer {
                     if !allows_pattern(&scope.allowed_tracks, track) {
                         return Ok(self.reject(&creator, "Combined Proposal out of scope"));
                     }
+                }
+                if let Some(dest) = destination {
+                    self.guard_goals(&combined_patch_ids, dest, None)?;
                 }
                 let target = json!({
                     "slug": slug,
@@ -9061,6 +9125,11 @@ impl KetWorkspaceServer {
                         }
                     }
                 }
+                let selected = proposal_slug.map_or_else(
+                    || self.tracks.tracks[from_track].patch_ids.clone(),
+                    |s| self.tracks.proposals[s].patch_ids.clone(),
+                );
+                self.guard_goals(&selected, &to_track, None)?;
                 let (base_ids, merged_ids) = if let Some(slug) = proposal_slug {
                     self.tracks.proposal_integration_plan(slug, &to_track)?
                 } else {
@@ -9121,6 +9190,7 @@ impl KetWorkspaceServer {
                 } else {
                     self.tracks.integrate_track(from_track, &to_track)?
                 };
+                self.record_integration(&to_track, &merged_ids[base_ids.len()..]);
                 Ok(json!({
                     "ok": true,
                     "target": {
@@ -9133,8 +9203,14 @@ impl KetWorkspaceServer {
             }
             "ket_security_response" => self.security_response(args),
             "ket_excise_actor" => {
-                let bad_actor = args["actorId"]
-                    .as_str()
+                let goal = args["goalId"].as_str();
+                let whole = args["wholeGoals"] == true;
+                if goal.is_some_and(|id| !self.goals.contains_key(id) || whole) {
+                    return Err("Unknown Goal or conflicting excision options".into());
+                }
+                let bad_actor = goal
+                    .map(|_| "@goal")
+                    .or_else(|| args["actorId"].as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("actorId required")?;
@@ -9182,11 +9258,17 @@ impl KetWorkspaceServer {
                 }
                 let pre_excision_frontier = self.repo.frontier_id();
                 let preview = args["dryRun"].as_bool() == Some(true);
-                let target = if preview {
+                let mut target = if preview {
                     json!({"actorId":bad_actor,"dryRun":true})
                 } else {
                     json!({"actorId":bad_actor})
                 };
+                if let Some(id) = goal {
+                    target["goalId"] = json!(id);
+                }
+                if whole {
+                    target["wholeGoals"] = json!(true);
+                }
                 let sig = args["requesterSignature"]
                     .as_str()
                     .or_else(|| args["signature"].as_str())
@@ -9210,7 +9292,24 @@ impl KetWorkspaceServer {
                     .to_string();
                 let action_timestamp = args["timestamp"].as_u64().unwrap_or(0);
                 let action_signature = sig.map_or_default(str::trim).to_string();
-                let part = self.partition_for_excision(bad_actor)?;
+                let entries = self.log.entries.try_as_slice()?;
+                let mut aborted = if whole {
+                    ket_crypto::excision_goals(entries, bad_actor)
+                } else {
+                    BTreeSet::new()
+                };
+                aborted.extend(goal.map(String::from));
+                let part = if whole || goal.is_some() {
+                    ket_crypto::partition_goal_entries(
+                        &self.genesis_graph,
+                        entries,
+                        bad_actor,
+                        goal,
+                        whole,
+                    )
+                } else {
+                    self.partition_for_excision(bad_actor)?
+                };
                 if preview {
                     return Ok(crate::security::preview(
                         &part,
@@ -9231,6 +9330,8 @@ impl KetWorkspaceServer {
                     workspace_id: self.workspace_id(),
                     pre_excision_frontier,
                     excised_actor: bad_actor.to_string(),
+                    goal_id: goal.map(String::from),
+                    whole_goals: whole,
                     excised_patch_ids: record_excised_ids,
                     audit_entry_count: self.log.entries.len(),
                     audit_tip_hash: self.log.tip_hash(),
@@ -9291,7 +9392,8 @@ impl KetWorkspaceServer {
                             .principal
                             .as_ref()
                             .map_or(p.author.as_str(), |pr| pr.actor_id.as_str());
-                        p.author != bad_actor
+                        !p.goal_id.as_ref().is_some_and(|g| aborted.contains(g))
+                            && p.author != bad_actor
                             && effective_actor != bad_actor
                             && !self.excised_patch_ids.contains(&p.id)
                             && !p
@@ -9318,6 +9420,12 @@ impl KetWorkspaceServer {
 
                 self.tracks.excise_patches(&self.excised_patch_ids);
                 self.read_tracking.remove(bad_actor);
+                for id in aborted {
+                    if let Some(g) = self.goals.get_mut(&id) {
+                        g.status = GoalStatus::Aborted;
+                        g.version += 1;
+                    }
+                }
 
                 Ok(json!({
                     "ok": true,
@@ -10816,6 +10924,7 @@ pub fn init_ket_workspace_with_options(
     let mut cfg = PersistedKetConfig {
         remotes: BTreeMap::new(),
         superposition: SuperpositionPolicy::default(),
+        require_explicit_goals: false,
         version: 1,
         domain: "ket.local".to_string(),
         policies,

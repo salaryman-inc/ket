@@ -373,6 +373,9 @@ impl EffectivePolicy {
             return deny("approval_required");
         }
         if let Some(scope) = self.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+            if scope.check_goal(patch).is_err() {
+                return deny("goal_out_of_scope");
+            }
             if !allows(&scope.allowed_tracks, track) {
                 return deny("track_out_of_scope");
             }
@@ -426,6 +429,14 @@ impl KetWorkspaceServer {
         policy: &CapabilityPolicy,
         patch: &CausalPatch,
     ) -> AuthDecision {
+        if patch.goal_id.as_ref().is_some_and(|id| {
+            !super::goals::valid(id)
+                || self.goals.get(id).map_or(self.require_explicit_goals, |g| {
+                    g.status == super::GoalStatus::Aborted
+                })
+        }) {
+            return deny("unknown_or_aborted_goal");
+        }
         if (self.stepped(&patch.author, None)
             || self.access.require_approval.contains(&patch.author))
             && !patch.co_signed

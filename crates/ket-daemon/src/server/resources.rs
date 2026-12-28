@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 const RESOURCES: &[(&str, &str)] = &[
+    ("ket://goals", "Goals"),
     ("ket://frontier", "Frontier"),
     ("ket://status", "Workspace status"),
     ("ket://superpositions", "Active superpositions"),
@@ -59,6 +60,7 @@ fn dispatch(
                 .map_err(|e| (-32603, e))?
         }
         "ket://tracks" => view.tracks.clone(),
+        "ket://goals" => view.goals.clone(),
         "ket://frontier" => json!({"frontier": view.frontier, "tips": view.tips,
             "merkleRoot": view.graph.nodes.merkle_root_hex()}),
         "ket://superpositions" => json!({
@@ -99,6 +101,7 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "superposition" => matches!(uri, "ket://status" | "ket://superpositions"),
         "excision" | "reset" | "stream.reset" => true,
         "finality" | "pending" | "frontier.pending" => uri == "ket://status",
+        "goal.updated" => uri == "ket://goals",
         e if e.starts_with("release.") => uri == "ket://releases",
         "tracks" => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",

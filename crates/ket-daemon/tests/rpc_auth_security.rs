@@ -2165,7 +2165,7 @@ fn proposal_revision_races_and_feedback_authority() {
         let created = signed_call(
             &mut ws,
             "ket_proposal_create",
-            json!({"slug":slug,"actorId":"owner","goalId":"repair"}),
+            json!({"slug":slug,"actorId":"owner","goalId":"repair","complete":true}),
             &owner,
         );
         assert_eq!(created["ok"], true);
@@ -2330,6 +2330,15 @@ fn proposal_revision_races_and_feedback_authority() {
 
 #[test]
 fn approval_during_verification_protects_the_selection_and_refreshes_once() {
+    approval_during_goal_verification(false);
+}
+
+#[test]
+fn late_goal_patch_releases_protection_and_requires_fresh_review() {
+    approval_during_goal_verification(true);
+}
+
+fn approval_during_goal_verification(late: bool) {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     fs::write(
@@ -2357,7 +2366,7 @@ fn approval_during_verification_protects_the_selection_and_refreshes_once() {
     let change = signed_call(
         &mut proposer,
         "ket_land",
-        json!({"actorId":"owner","symbol":"price","code":"def price():\n    return 10\n"}),
+        json!({"actorId":"owner","symbol":"price","goalId":"rates","code":"def price():\n    return 10\n"}),
         &owner,
     );
     assert_eq!(change["ok"], true, "{change}");
@@ -2384,7 +2393,7 @@ fn approval_during_verification_protects_the_selection_and_refreshes_once() {
             signed_call(
                 &mut proposer,
                 "ket_proposal_create",
-                json!({"slug":"ready","actorId":"owner","baseTrack":"prod","patchIds":[change["patchId"]]}),
+                json!({"slug":"ready","actorId":"owner","baseTrack":"prod","goalId":"rates","complete":true,"patchIds":[change["patchId"]]}),
                 &owner,
             )
         });
@@ -2425,6 +2434,57 @@ fn approval_during_verification_protects_the_selection_and_refreshes_once() {
             .unwrap_err()
             .contains("approved work"));
         assert!(other.tracks.tracks["prod"].patch_ids.is_empty());
+        if late {
+            let extension = signed_call(
+                &mut other,
+                "ket_land",
+                json!({"actorId":"owner","symbol":"tax","goalId":"rates","code":"def tax():\n    return 20\n"}),
+                &owner,
+            );
+            assert_eq!(extension["ok"], true, "{extension}");
+            let blocked = signed_call(
+                &mut other,
+                "ket_proposal_inspect",
+                json!({"actorId":"owner","slug":"ready"}),
+                &owner,
+            );
+            assert!(blocked["timings"]["protectedAtMs"].is_null(), "{blocked}");
+            assert!(blocked["outstandingGates"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("goal")));
+            assert!(other.tracks.proposals["ready"].approvals.is_empty());
+            release.send(()).unwrap();
+            assert_eq!(submitted.join().unwrap()["ok"], true);
+            let done = signed_call(
+                &mut other,
+                "ket_goal_complete",
+                json!({"actorId":"owner","goalId":"rates"}),
+                &owner,
+            );
+            assert_eq!(done["ok"], true, "{done}");
+            assert!(other.tracks.tracks["prod"].patch_ids.is_empty());
+            let revised = signed_call(
+                &mut other,
+                "ket_proposal_revise",
+                json!({"actorId":"owner","slug":"ready","goalId":"rates","expectedRevision":1}),
+                &owner,
+            );
+            assert_eq!(revised["ok"], true, "{revised}");
+            assert!(other.tracks.tracks["prod"].patch_ids.is_empty());
+            let fresh_approval = signed_call(
+                &mut other,
+                "ket_proposal_approve",
+                json!({"slug":"ready","approverId":"reviewer","expectedRevision":2}),
+                &reviewer,
+            );
+            assert_eq!(fresh_approval["ok"], true, "{fresh_approval}");
+            assert_eq!(
+                other.tracks.tracks["prod"].patch_ids,
+                other.goals["rates"].patch_ids
+            );
+            return;
+        }
         let compatible = land(&mut other, "tax").unwrap();
         assert_eq!(compatible["ok"], true, "{compatible}");
         assert_eq!(
@@ -2437,6 +2497,9 @@ fn approval_during_verification_protects_the_selection_and_refreshes_once() {
         release.send(()).unwrap();
         assert_eq!(submitted.join().unwrap()["ok"], true);
     });
+    if late {
+        return;
+    }
     let mut restarted = open();
     let view = signed_call(
         &mut restarted,
@@ -2803,4 +2866,241 @@ fn signed_security_response_holds_pending_across_restart_and_steps_up() {
     assert_eq!(signed_call(&mut ws, tool, step, &op)["ok"], true);
     let denied = signed_call(&mut ws, "ket_land", edit, &alice);
     assert_eq!(denied["status"], "security_rejected", "{denied}");
+}
+
+#[test]
+fn pinned_goal_and_independent_track_history() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("m.py"),
+        "def one():\n    return 1\n\ndef two():\n    return 2\n",
+    )
+    .unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    attach_fast_verifier(&mut ws);
+    ws.set_track_require_approval("prod", false).unwrap();
+    let worker = ActorKeyPair::generate("worker").unwrap();
+    let cert = ws
+        .issue_cert_by(
+            &owner,
+            None,
+            &worker.public_only(),
+            3600,
+            vec!["*".into()],
+            CertScope {
+                pinned_goal_id: Some("rates".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for goal in [Value::Null, json!("other"), json!("rates")] {
+        let result = signed_call(
+            &mut ws,
+            "ket_land",
+            json!({"actorId":"worker","cert":cert,"goalId":goal,"symbol":"one","code":"def one():\n    return 5\n"}),
+            &worker,
+        );
+        assert_eq!(result["ok"], goal == "rates", "{result}");
+    }
+    let done = signed_call(
+        &mut ws,
+        "ket_goal_complete",
+        json!({"actorId":"owner","goalId":"rates"}),
+        &owner,
+    );
+    assert_eq!(done["ok"], true, "{done}");
+    for target in ["prod", "staging"] {
+        let integration = signed_call(
+            &mut ws,
+            "ket_integrate",
+            json!({"actorId":"owner","fromTrack":"dev","toTrack":target}),
+            &owner,
+        );
+        assert_eq!(integration["ok"], true, "{integration}");
+    }
+    let result = signed_call(
+        &mut ws,
+        "ket_goal_revert",
+        json!({"actorId":"owner","goalId":"rates","track":"staging"}),
+        &owner,
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let view = ws
+        .call_tool("ket_explore", &json!({"goalQuery":"rates"}))
+        .unwrap();
+    let goal = &view["goals"][0];
+    assert_eq!(goal["tracks"]["prod"]["included"], true);
+    assert_eq!(goal["tracks"]["staging"]["included"], false);
+    assert_eq!(goal["integrationHistory"].as_array().unwrap().len(), 2);
+    let again = signed_call(
+        &mut ws,
+        "ket_integrate",
+        json!({"actorId":"owner","fromTrack":"dev","toTrack":"staging"}),
+        &owner,
+    );
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(
+        ws.goal_views(None, None)[0]["integrationHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn selective_goals_require_complete_membership_and_causal_closure() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("m.py"),"def one():\n    return 1\n\ndef two():\n    return 2\n\ndef three():\n    return 3\n\ndef four():\n    return 4\n").unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    attach_fast_verifier(&mut ws);
+    let land = |ws: &mut KetWorkspaceServer, symbol: &str, goal: Option<&str>, parents: Value| {
+        let result = signed_call(
+            ws,
+            "ket_land",
+            json!({"actorId":"owner","goalId":goal,"symbol":symbol,"parents":parents,"code":format!("def {symbol}():\n    return 10\n")}),
+            &owner,
+        );
+        assert_eq!(result["ok"], true, "{result}");
+        result["patchId"].as_str().unwrap().to_string()
+    };
+    let other = ActorKeyPair::generate("other").unwrap();
+    ws.register_public_key_agent("other", &other.public_key_b64, CapabilityPolicy::default());
+    let experiment = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"other","symbol":"one","goalId":"open","code":"def one():\n    return 10\n"}),
+        &other,
+    );
+    let open = experiment["patchId"].as_str().unwrap().to_string();
+    let a = land(&mut ws, "two", Some("rates"), json!([]));
+    let b = land(&mut ws, "three", Some("rates"), json!([a]));
+    let blocked = land(&mut ws, "four", None, json!([open]));
+    let done = signed_call(
+        &mut ws,
+        "ket_goal_complete",
+        json!({"actorId":"owner","goalId":"rates"}),
+        &owner,
+    );
+    assert_eq!(done["ok"], true, "{done}");
+    for (id, reason) in [(&a, "Partial"), (&blocked, "open")] {
+        let err = ws
+            .call_tool(
+                "ket_proposal_create",
+                &json!({"actorId":"owner","slug":"bad","patchIds":[id],"prepareOnly":true}),
+            )
+            .unwrap_err();
+        assert!(err.contains(reason), "{err}");
+    }
+    let proposed = signed_call(
+        &mut ws,
+        "ket_proposal_create",
+        json!({"actorId":"owner","slug":"rates","goalId":"rates","baseTrack":"staging"}),
+        &owner,
+    );
+    assert_eq!(proposed["ok"], true, "{proposed}");
+    assert_eq!(
+        ws.tracks.tracks["staging"].patch_ids,
+        [a.clone(), b.clone()]
+    );
+    let patches: Vec<_> = ws.log.entries.iter().map(|e| &e.patch).collect();
+    let select = |ids: &[String]| {
+        ket_daemon::workspace::external_selection(&ws.goals, ids, &[], &patches, &ws.genesis_graph)
+    };
+    assert!(select(std::slice::from_ref(&a)).is_err());
+    assert!(select(std::slice::from_ref(&blocked)).is_err());
+    let detached = select(&[a, b]).unwrap();
+    assert!(detached
+        .iter()
+        .all(|p| p.goal_id.is_none() && p.signature.is_none()));
+    assert_eq!(
+        ws.goals["rates"].status,
+        ket_daemon::workspace::GoalStatus::Complete
+    );
+    let abort = signed_call(
+        &mut ws,
+        "ket_excise_actor",
+        json!({"requesterId":"owner","goalId":"open"}),
+        &owner,
+    );
+    assert_eq!(abort["ok"], true, "{abort}");
+    assert_eq!(ws.excised_patch_ids, [open, blocked].into_iter().collect());
+    assert_eq!(ws.tracks.tracks["staging"].patch_ids.len(), 2);
+}
+
+#[test]
+fn whole_goal_actor_excision_includes_independent_coauthors_and_syncs() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("m.py"),
+        "def one():\n    return 1\n\ndef two():\n    return 2\n\ndef three():\n    return 3\n",
+    )
+    .unwrap();
+    let (_, _, owner) = init_ket_workspace_in(root.path(), "owner", Some(home.path())).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        root.path(),
+        None,
+        McpProfile::Full,
+        Some(home.path().into()),
+    )
+    .unwrap();
+    attach_fast_verifier(&mut ws);
+    let mut ids = Vec::new();
+    for (actor, symbol, goal) in [
+        ("bad", "one", "experiment"),
+        ("helper", "two", "experiment"),
+        ("safe", "three", "keep"),
+    ] {
+        let signer = ActorKeyPair::generate(actor).unwrap();
+        ws.register_public_key_agent(actor, &signer.public_key_b64, CapabilityPolicy::default());
+        let patch = signed_call(
+            &mut ws,
+            "ket_land",
+            json!({"actorId":actor,"goalId":goal,"symbol":symbol,"parents":[],"code":format!("def {symbol}():\n    return 10\n")}),
+            &signer,
+        );
+        assert_eq!(patch["ok"], true, "{patch}");
+        ids.push(patch["patchId"].as_str().unwrap().to_owned());
+    }
+    for dry in [true, false] {
+        let response = signed_call(
+            &mut ws,
+            "ket_excise_actor",
+            json!({"requesterId":"owner","actorId":"bad","dryRun":dry,"wholeGoals":true}),
+            &owner,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        let partition = if dry {
+            &response
+        } else {
+            &response["partition"]
+        };
+        assert_eq!(partition["malicious"], json!(ids[..2]), "{response}");
+        assert_eq!(partition["clean"], json!(ids[2..]));
+        assert_eq!(ws.excised_patch_ids.is_empty(), dry);
+    }
+    assert_eq!(
+        ws.goals["experiment"].status,
+        ket_daemon::workspace::GoalStatus::Aborted
+    );
+    assert_eq!(ws.tracks.tracks["dev"].patch_ids, ids[2..]);
+    let remote = tempfile::tempdir().unwrap();
+    remote::push(&ws, remote.path()).unwrap();
 }

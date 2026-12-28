@@ -567,6 +567,7 @@ test("CLI and replacement SDK signer replay the same signed proposal history", {
   agent = await connect();
   const edit = await agent.call("ket_land", { symbol: "price", code: "def price():\n    return 2\n", goalId: "repair" });
   assert.equal(edit.ok, true, JSON.stringify(edit));
+  run("goal", "complete", "repair");
   const slug = "repair-price";
   const created = await agent.call("ket_proposal_create", {slug, baseTrack: "dev", patchIds:[edit.patchId]});
   assert.equal(created.ok, true, JSON.stringify(created));

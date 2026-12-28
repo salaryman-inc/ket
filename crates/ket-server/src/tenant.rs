@@ -205,7 +205,7 @@ impl RepoSseEvent {
     /// Return whether `policy` is permitted to receive this SSE event without leaking
     /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
     pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
-        if self.event.event_type.starts_with("release.")
+        if (self.event.event_type == "goal.updated" || self.event.event_type.starts_with("release."))
             && !policy_is_unrestricted_for_reads(policy)
         {
             return false;
@@ -1792,6 +1792,7 @@ impl TenantManager {
         }
 
         let filtered_inventory = repo.inventory.map(|mut inv| {
+            inv.goals.clear();
             inv.releases.clear();
             inv.audit.retain(|hash| {
                 self.load_verified_json_object::<LogEntry>(&ns, hash)
@@ -2160,7 +2161,11 @@ impl TenantManager {
                     .inventory
                     .excision_records
                     .starts_with(&prev_inv.excision_records);
-            if prev_inv.genesis != req.inventory.genesis
+            if prev_inv
+                .goals
+                .iter()
+                .any(|(id, g)| req.inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)))
+                || prev_inv.genesis != req.inventory.genesis
                 || !req.inventory.audit.starts_with(&prev_inv.audit)
                 || req.inventory.excision_epoch < prev_inv.excision_epoch
                 || !req
@@ -2888,6 +2893,35 @@ impl TenantManager {
         if !verified_excised.is_empty() {
             track_mgr.excise_patches(&verified_excised);
         }
+        let mut changes = vec![];
+        for (id, g) in &req.inventory.goals {
+            let previous = repo.inventory.as_ref().and_then(|inv| inv.goals.get(id));
+            if previous != Some(g) {
+                changes.push((id.clone(), g.status));
+                for p in track_mgr.proposals.values_mut().filter(|p| {
+                    (g.status != ket_daemon::workspace::GoalStatus::Complete
+                        || previous.is_some_and(|old| old.patch_ids != g.patch_ids))
+                        && p.patch_ids.iter().any(|pid| g.patch_ids.contains(pid))
+                }) {
+                    p.clear_approvals();
+                }
+            }
+        }
+        if !req.inventory.goals.is_empty()
+            || (!req.inventory.track_heads.is_empty()
+                && track_mgr.patch_catalog.values().any(|patch| patch.goal_id.is_some()))
+        {
+            let genesis: FrontierCheckpoint =
+                self.load_verified_json_object(&ns, &req.inventory.genesis)?;
+            req.inventory
+                .validate_goals(
+                    &track_mgr.patch_catalog,
+                    &verified_excised,
+                    &historical_keys,
+                    &genesis.merkle_root_hex,
+                )
+                .map_err(TenantError::BadRequest)?;
+        }
         repo.track_state = track_mgr.into_persisted_state();
 
         let new_entries_count = new_entries.len();
@@ -3041,6 +3075,15 @@ impl TenantManager {
             );
         }
 
+        for (id, status) in changes {
+            self.broadcast_repo_event(
+                &ns,
+                "goal.updated",
+                Some(caller.actor_id.clone()),
+                Some(id),
+                json!({"status":status,"frontier":frontier}),
+            );
+        }
         let latest = new_entries.last().map(|entry| entry.patch.correlation());
         if let Some(tags) = &latest {
             if let Some(goal) = &tags.goal_id {
@@ -3366,6 +3409,31 @@ impl TenantManager {
             .map_err(TenantError::BadRequest)
     }
 
+    pub fn list_goals(
+        &self,
+        caller: &TenantCaller,
+        status: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<Value>, TenantError> {
+        let Some(inv) = self.get_sync_refs(caller)?.inventory else {
+            return Ok(vec![]);
+        };
+        let proposals = self.list_proposals(caller)?;
+        Ok(inv
+            .goals
+            .values()
+            .filter(|g| g.matches(status, query))
+            .map(|g| {
+                let slugs: Vec<_> = proposals
+                    .iter()
+                    .filter(|p| p.patch_ids.iter().any(|pid| g.patch_ids.contains(pid)))
+                    .map(|p| p.slug.clone())
+                    .collect();
+                g.view(&inv.track_heads, &slugs)
+            })
+            .collect())
+    }
+
     pub fn list_releases(
         &self,
         caller: &TenantCaller,
@@ -3437,6 +3505,19 @@ impl TenantManager {
         let mut mgr = TrackManager::new(base_graph);
         mgr.restore_persisted_state(repo.track_state.clone());
         let base_track = mgr.default_proposal_base(req.base_track.as_deref());
+        if let Some(inv) = repo.inventory.as_ref().filter(|i| {
+            !i.goals.is_empty()
+                || repo.track_state.patch_catalog.values().any(|p| p.goal_id.is_some())
+        }) {
+            let entries = self.load_repo_audit_entries(&ns, &repo)?;
+            let patches: Vec<_> = entries
+                .iter()
+                .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
+                .map(|e| &e.patch)
+                .collect();
+            inv.guard_selection(&req.patch_ids, &base_track, &patches, &mgr.base_graph)
+                .map_err(TenantError::BadRequest)?;
+        }
         if let Some(scope) = caller.cert.as_ref().and_then(|c| c.scope.as_ref()) {
             if !allows_pattern(&scope.allowed_tracks, &base_track) {
                 return Err(TenantError::Forbidden(format!(
@@ -3584,6 +3665,24 @@ impl TenantManager {
             )));
         }
 
+        if let Some(inv) = repo.inventory.as_ref().filter(|i| {
+            !i.goals.is_empty()
+                || repo.track_state.patch_catalog.values().any(|p| p.goal_id.is_some())
+        }) {
+            let entries = self.load_repo_audit_entries(&ns, &repo)?;
+            let patches: Vec<_> = entries
+                .iter()
+                .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
+                .map(|e| &e.patch)
+                .collect();
+            inv.guard_selection(
+                &proposal.patch_ids,
+                &target_track,
+                &patches,
+                &self.load_repo_genesis_graph(&ns, &repo)?,
+            )
+            .map_err(TenantError::BadRequest)?;
+        }
         let mut all_authors = proposal.all_authors();
         for pid in &proposal.patch_ids {
             if let Some(patch) = repo.track_state.patch_catalog.get(pid) {
@@ -4273,8 +4372,14 @@ impl TenantManager {
                 }
             })),
             "resources/list" => Ok(
-                json!({"jsonrpc":"2.0","id":id,"result":{"resources":[{"uri":"ket://releases","name":"Signed releases","mimeType":"application/json"}]}}),
+                json!({"jsonrpc":"2.0","id":id,"result":{"resources":[{"uri":"ket://releases","name":"Signed releases","mimeType":"application/json"},{"uri":"ket://goals","name":"Goals","mimeType":"application/json"}]}}),
             ),
+            "resources/read" if req["params"]["uri"] == "ket://goals" => {
+                let goals = self.list_goals(caller, None, None)?;
+                Ok(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"contents":[{"uri":"ket://goals","mimeType":"application/json","text":json!(goals).to_string()}]}}),
+                )
+            }
             "resources/read" if req["params"]["uri"] == "ket://releases" => {
                 let records = self.list_releases(caller, None)?;
                 Ok(
@@ -4409,6 +4514,7 @@ impl TenantManager {
                             "ok": true,
                             "tenant": ns,
                             "frontier": repo.latest_frontier.unwrap_or_else(|| "F0".to_string()),
+                            "goals":self.list_goals(caller,args["goalStatus"].as_str(),args["goalQuery"].as_str())?,
                             "nodeCount": nodes.len(),
                             "nodes": nodes,
                             "filtered": filtered,
@@ -5090,6 +5196,7 @@ fn authorize_hosted_synced_patch(
 
     let author_cert = verified_certs.get(&patch.author);
     if let Some(scope) = author_cert.and_then(|c| c.scope.as_ref()) {
+        scope.check_goal(patch)?;
         if !allows_pattern(&scope.allowed_tracks, target_track) {
             return Err(format!(
                 "Patch '{}' targets track '{target_track}' outside author certificate scope",

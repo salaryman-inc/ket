@@ -507,6 +507,7 @@ mod tests {
         let cfg = PersistedKetConfig {
             remotes: BTreeMap::new(),
             superposition: crate::workspace::SuperpositionPolicy::default(),
+            require_explicit_goals: false,
             version: 1,
             domain: "ket.local".to_string(),
             policies,
@@ -576,6 +577,7 @@ mod tests {
             superpositions: vec![],
             conflicts: vec![],
             proposal_journal: BTreeMap::new(),
+            goals: BTreeMap::new(),
             consumed_action_nonces: vec![],
             excision_records: vec![],
             releases: BTreeMap::new(),

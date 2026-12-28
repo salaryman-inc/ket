@@ -39,6 +39,11 @@ pub(super) struct Submission {
 }
 
 impl History {
+    pub(super) fn invalidate_goal(&mut self) {
+        self.decision.release();
+        self.decision.invalidate_review();
+        self.changes_requested = true;
+    }
     fn current(&self) -> &Submission {
         self.revisions.last().expect("submitted proposal")
     }
@@ -326,6 +331,7 @@ impl KetWorkspaceServer {
     }
 
     pub(super) fn check_expected_revision(&self, p: &Proposal, args: &Value) -> Result<(), String> {
+        self.guard_goals(&p.patch_ids, &p.base_track, None)?;
         if self
             .proposal_journal
             .get(&p.slug)
@@ -346,6 +352,7 @@ impl KetWorkspaceServer {
         p: &Proposal,
         target: &str,
     ) -> Result<(), String> {
+        self.guard_goals(&p.patch_ids, target, None)?;
         if let Some(h) = self.proposal_journal.get(&p.slug) {
             if h.changes_requested
                 || h.current().revision != p.revision.unwrap_or(1)
@@ -754,6 +761,7 @@ impl KetWorkspaceServer {
             "ket_proposal_revise" if owner => {
                 let (ids, goal) = selection.unwrap();
                 let track = args["baseTrack"].as_str().unwrap_or(&p.base_track);
+                self.guard_goals(&ids, track, None)?;
                 if ids.is_empty()
                     || ids
                         .iter()

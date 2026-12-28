@@ -187,6 +187,8 @@ pub(crate) enum Proposal {
         base: Option<String>,
         #[arg(long)]
         goal: Option<String>,
+        #[arg(long, requires = "goal")]
+        complete: bool,
         patches: Vec<String>,
     },
     /// Algebraically combine two or more proposals onto a shared base track
@@ -434,6 +436,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
             slug,
             base,
             goal,
+            complete,
             patches,
         } => {
             if ws.tracks.proposals.contains_key(&slug) {
@@ -452,7 +455,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
                 ws,
                 "ket_proposal_create",
                 json!({
-                    "slug": slug, "actorId": key.actor_id, "baseTrack": base_track, "patchIds": patches, "goalId":goal,
+                    "slug": slug, "actorId": key.actor_id, "baseTrack": base_track, "patchIds": patches, "goalId":goal,"complete":complete,
                 }),
                 &key,
                 None,
@@ -687,12 +690,16 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, action: Action) -> Result<(), Str
 
 pub(super) fn excise(
     ws: &mut KetWorkspaceServer,
-    actor: &str,
+    actor: Option<&str>,
+    goal: Option<&str>,
+    whole: bool,
     key_file: Option<PathBuf>,
     cert_file: Option<PathBuf>,
     dry_run: bool,
 ) -> Result<(), String> {
-    if !ws.log.entries.iter().any(|e| e.patch.author == actor)
+    let actor = actor.unwrap_or("@goal");
+    if goal.is_none()
+        && !ws.log.entries.iter().any(|e| e.patch.author == actor)
         && !ws.repo.pending_patches.iter().any(|p| p.author == actor)
     {
         return Err(format!("No patches by {actor}"));
@@ -703,7 +710,7 @@ pub(super) fn excise(
         "ket_excise_actor",
         json!({
             "actorId": actor,
-            "requesterId": key.actor_id,"dryRun":dry_run,
+            "requesterId": key.actor_id,"dryRun":dry_run,"goalId":goal,"wholeGoals":whole,
         }),
         &key,
         cert.as_ref(),
@@ -714,7 +721,7 @@ pub(super) fn excise(
             .unwrap_or("Actor excision rejected")
             .into());
     }
-    if dry_run {
+    if dry_run || goal.is_some() {
         println!("{result}");
         return Ok(());
     }

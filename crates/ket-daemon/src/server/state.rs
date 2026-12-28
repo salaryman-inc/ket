@@ -176,6 +176,7 @@ pub(super) struct Snapshot {
     pub(super) releases: crate::releases::Releases,
     pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
+    pub(super) goals: Value,
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
@@ -516,6 +517,7 @@ impl Snapshot {
         let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
+            goals: json!(ws.goal_views(None, None)),
             status,
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
@@ -693,6 +695,14 @@ impl Snapshot {
                 json!({ "frontier": self.frontier }),
             );
         }
+        if self.frontier == previous.frontier && self.goals != previous.goals {
+            events.publish(
+                "goal.updated",
+                None,
+                None,
+                json!({"frontier":self.frontier}),
+            );
+        }
         if self.excised != previous.excised {
             events.publish(
                 event_types::SECURITY_EXCISION,
@@ -800,14 +810,16 @@ impl Snapshot {
                 } else {
                     None
                 };
-                build_explore_response(
+                let mut result = build_explore_response(
                     &self.status,
                     &self.graph,
                     &self.active_superpositions,
                     &self.finality,
                     policy.as_ref(),
                     args,
-                )
+                )?;
+                crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                Ok(result)
             }
             "ket_search" => {
                 let policy = if let Some(actor_id) = args["actorId"]

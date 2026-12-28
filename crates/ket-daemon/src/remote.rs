@@ -14,10 +14,10 @@ use ket_core::{
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
-    canonical_rpc_action_payload, partition_entries_for_excision, patch_digest_sha512,
-    persistence::sync_directory, sign_cert_pop_request, sign_patch, verify_cert_chain_with_crl,
-    verify_crl_offline, verify_landing_approval, ActorKeyPair, AuthDecision, CapabilityPolicy,
-    KeyRegistry, LogEntry, PatchLogStore, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
+    canonical_rpc_action_payload, patch_digest_sha512, persistence::sync_directory,
+    sign_cert_pop_request, sign_patch, verify_cert_chain_with_crl, verify_crl_offline,
+    verify_landing_approval, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry,
+    PatchLogStore, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -73,6 +73,10 @@ pub struct RemoteLockInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcisionSyncRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_goals: bool,
     pub epoch: u64,
     pub workspace_id: String,
     pub pre_excision_frontier: String,
@@ -99,6 +103,8 @@ pub struct SyncHead {
 /// signed post-excision sync records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncInventory {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goals: crate::workspace::GoalRegistry,
     pub version: u32,
     pub genesis: String,
     pub latest: String,
@@ -1612,7 +1618,13 @@ where
                 rec.epoch
             ));
         }
-        let target = serde_json::json!({ "actorId": rec.excised_actor });
+        let mut target = serde_json::json!({ "actorId": rec.excised_actor });
+        if let Some(id) = &rec.goal_id {
+            target["goalId"] = serde_json::json!(id);
+        }
+        if rec.whole_goals {
+            target["wholeGoals"] = serde_json::json!(true);
+        }
         let payload = canonical_rpc_action_payload(
             "ket_excise_actor",
             &rec.workspace_id,
@@ -1628,10 +1640,12 @@ where
                 rec.epoch, rec.signer_id
             ));
         }
-        let partition = partition_entries_for_excision(
-            Some(genesis_graph),
+        let partition = ket_crypto::partition_goal_entries(
+            genesis_graph,
             &audit_entries[..rec.audit_entry_count],
             &rec.excised_actor,
+            rec.goal_id.as_deref(),
+            rec.whole_goals,
         );
         let expected_excised: BTreeSet<String> = partition
             .malicious
@@ -1793,6 +1807,11 @@ fn build_push_bundle(
     for rec in &ws.excision_records {
         log_actors.insert(rec.signer_id.as_str());
     }
+    log_actors.extend(
+        ws.goals
+            .values()
+            .filter_map(crate::workspace::GoalRecord::completion_actor),
+    );
     for actor in log_actors {
         if let Some(cert_id) = ws.access.active_certs.get(actor) {
             let mut cursor = Some(cert_id.as_str());
@@ -1818,6 +1837,7 @@ fn build_push_bundle(
         .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
         .collect();
     let inventory = SyncInventory {
+        goals: ws.goals.clone(),
         releases: ws.releases.clone(),
         version: 1,
         genesis: digest(&encode(&initial)?),
@@ -1901,8 +1921,14 @@ pub fn push_with_lock_ttl(
         let (prev, _, _) = store.read_head(ws)?;
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
-            && inventory.excision_records.starts_with(&prev.excision_records);
-        if prev.genesis != inventory.genesis
+            && inventory
+                .excision_records
+                .starts_with(&prev.excision_records);
+        if prev
+            .goals
+            .iter()
+            .any(|(id, g)| inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)))
+            || prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || inventory.excision_epoch < prev.excision_epoch
             || !inventory.excision_records.starts_with(&prev.excision_records)
@@ -2010,8 +2036,14 @@ pub fn push_url_with_timeouts(
     let existing_audit_len = if let Some(prev) = previous {
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
-            && inventory.excision_records.starts_with(&prev.excision_records);
-        if prev.genesis != inventory.genesis
+            && inventory
+                .excision_records
+                .starts_with(&prev.excision_records);
+        if prev
+            .goals
+            .iter()
+            .any(|(id, g)| inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)))
+            || prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || inventory.excision_epoch < prev.excision_epoch
             || !inventory.excision_records.starts_with(&prev.excision_records)
@@ -2260,6 +2292,7 @@ pub fn sync_with_retries(
 
         if local_audit == remote_inv.audit
             && local_excision_epoch == remote_inv.excision_epoch
+            && ws.goals == remote_inv.goals
             && ws.releases == remote_inv.releases
         {
             total.frontier = ws.repo.frontier_id();
@@ -2268,7 +2301,11 @@ pub fn sync_with_retries(
             return Ok(total);
         }
 
-        let local_ahead_only = local_audit.starts_with(&remote_inv.audit)
+        let local_ahead_only = remote_inv
+            .goals
+            .iter()
+            .all(|(id, g)| ws.goals.get(id).is_some_and(|l| l.succeeds(g)))
+            && local_audit.starts_with(&remote_inv.audit)
             && local_excision_epoch >= remote_inv.excision_epoch
             && ws
                 .excision_records
@@ -2308,6 +2345,7 @@ pub fn sync_with_retries(
         let post_pull_audit = local_audit_hashes(ws)?;
         let post_pull_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
         if post_pull_audit == remote_inv.audit
+            && ws.goals == remote_inv.goals
             && post_pull_excision_epoch == remote_inv.excision_epoch
             && ws.releases == remote_inv.releases
         {
@@ -2390,6 +2428,7 @@ pub fn sync_url_with_options(
 
         if local_audit == remote_inv.audit
             && local_excision_epoch == remote_inv.excision_epoch
+            && ws.goals == remote_inv.goals
             && ws.releases == remote_inv.releases
         {
             total.frontier = ws.repo.frontier_id();
@@ -2398,7 +2437,11 @@ pub fn sync_url_with_options(
             return Ok(total);
         }
 
-        let local_ahead_only = local_audit.starts_with(&remote_inv.audit)
+        let local_ahead_only = remote_inv
+            .goals
+            .iter()
+            .all(|(id, g)| ws.goals.get(id).is_some_and(|l| l.succeeds(g)))
+            && local_audit.starts_with(&remote_inv.audit)
             && local_excision_epoch >= remote_inv.excision_epoch
             && ws
                 .excision_records
@@ -2439,6 +2482,7 @@ pub fn sync_url_with_options(
         let post_pull_audit = local_audit_hashes(ws)?;
         let post_pull_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
         if post_pull_audit == remote_inv.audit
+            && ws.goals == remote_inv.goals
             && post_pull_excision_epoch == remote_inv.excision_epoch
             && ws.releases == remote_inv.releases
         {
@@ -2589,6 +2633,7 @@ fn authorize_pulled_patch(
         verified_certs.get(&patch.author)
     {
         if let Some(ref scope) = cert.scope {
+            scope.check_goal(patch)?;
             if !allows_pattern(&scope.allowed_tracks, target_track) {
                 return Err(format!(
                     "Synced patch '{}' targets track '{target_track}' outside author certificate scope",
@@ -3054,6 +3099,14 @@ fn pull_from_store_locked(
             }
         },
     )?;
+    if !inventory.goals.is_empty() {
+        let catalog = log
+            .entries
+            .iter()
+            .map(|e| (e.patch.id.clone(), e.patch.clone()))
+            .collect();
+        inventory.validate_goals(&catalog, &verified_excised, keys, &genesis.merkle_root_hex)?;
+    }
     for entry in &log.entries[common_prefix_len..] {
         if verified_excised.contains(&entry.patch.id) {
             continue;
@@ -3147,6 +3200,12 @@ fn pull_from_store_locked(
             .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None, None)?;
         ws.tracks.base_graph = initial.clone();
         ws.genesis_graph = initial;
+    }
+    for (id, g) in &inventory.goals {
+        if ws.goals.get(id).is_some_and(|local| !g.succeeds(local)) {
+            return Err(format!("Divergent Goal {id}"));
+        }
+        ws.install_goal(g.clone());
     }
     if let Some(ref track_cfg) = inventory.tracks {
         track_cfg.validate()?;

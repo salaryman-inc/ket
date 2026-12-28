@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[derive(clap::Args)]
 pub(super) struct Options {
+    #[arg(long)]
+    goal: Option<String>,
     /// Explicit loopback origin. Omit to discover or start the workspace daemon.
     #[arg(long)]
     daemon: Option<String>,
@@ -292,11 +294,35 @@ impl Options {
             if line.trim().is_empty() {
                 continue;
             }
-            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            let Ok(mut request) = serde_json::from_str::<Value>(&line) else {
                 emit(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})).map_err(|e| e.to_string())?;
                 continue;
             };
             let id = request.get("id").cloned();
+            if let Some(goal) = &self.goal {
+                if request["method"] == "tools/call"
+                    && matches!(
+                        request["params"]["name"].as_str(),
+                        Some(
+                            "ket_land"
+                                | "ket_edit"
+                                | "ket_resolve"
+                                | "ket_resolve_superposition"
+                                | "ket_goal_complete"
+                        )
+                    )
+                {
+                    let args = &mut request["params"]["arguments"];
+                    if !args.is_object() || (!args["goalId"].is_null() && args["goalId"] != *goal) {
+                        if let Some(id) = id {
+                            emit(&format_rpc_error(&id, "Outside bound Goal"))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        continue;
+                    }
+                    args["goalId"] = json!(goal);
+                }
+            }
             let result = client.request(request);
             if let Some(id) = id {
                 let response = result.unwrap_or_else(|message| format_rpc_error(&id, &message));

@@ -248,6 +248,22 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         .unwrap();
     assert_eq!(enroll_resp.status().as_u16(), 200);
     land_price_edit(&mut ws_a1, &key_a1, 42);
+    let mut action =
+        json!({"actorId":"dev-a","goalId":"tax","title":"Tax rates","prepareOnly":true});
+    let prep = ws_a1.call_tool("ket_goal_create", &action).unwrap();
+    action["prepareOnly"] = json!(false);
+    action["nonce"] = prep["nonce"].clone();
+    action["timestamp"] = prep["timestamp"].clone();
+    action["signature"] = json!(key_a1
+        .sign_bytes(
+            &B64.decode(prep["canonicalPayloadB64"].as_str().unwrap())
+                .unwrap()
+        )
+        .unwrap());
+    assert_eq!(
+        ws_a1.call_tool("ket_goal_create", &action).unwrap()["ok"],
+        true
+    );
 
     let pay_url = format!("{}/v1/repos/acme/payments", server.addr);
     let bill_url = format!("{}/v1/repos/acme/billing", server.addr);
@@ -280,6 +296,26 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
     assert_eq!(pulled.frontier, "F1");
     assert_eq!(pulled.new_entries, 1);
     assert_eq!(ws_a2.repo.graph, ws_a1.repo.graph);
+    assert_eq!(ws_a2.goals, ws_a1.goals);
+    let found: Value = agent
+        .get(format!("{pay_url}/goals?query=RATES&status=open"))
+        .header("Authorization", format!("Bearer {pay_token}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(found["goals"][0]["goalId"], "tax");
+    assert_eq!(
+        agent
+            .get(format!("{pay_url}/goals"))
+            .header("Authorization", format!("Bearer {bill_token}"))
+            .call()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
     assert!(!ws_a2.keys.has_private_key("dev-a"));
 
     let mcp_init = agent
@@ -510,6 +546,61 @@ fn multi_tenant_push_pull_convergence_and_strict_repo_isolation() {
         tampered_push.status().as_u16()
     );
 
+    ws_a2
+        .keys
+        .register_public_key("reviewer-bot", &reviewer_key.public_key_b64);
+    let mut edit = json!({"actorId":"dev-a","goalId":"tax","parents":[],"symbol":"tax","code":"export function tax(): number { return 12; }","prepareOnly":true});
+    let prep = ws_a1.call_tool("ket_land", &edit).unwrap();
+    let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+    edit["prepareOnly"] = json!(false);
+    edit["clientSignature"] = json!(ket_crypto::sign_patch(&mut patch, &key_a1).unwrap());
+    assert_eq!(ws_a1.call_tool("ket_land", &edit).unwrap()["ok"], true);
+    remote::push_url(&ws_a1, &pay_url, Some(&pay_auth)).unwrap();
+    remote::pull_url(&mut ws_a2, &pay_url, Some(&pay_auth)).unwrap();
+    for (name, mut args) in [
+        (
+            "ket_goal_complete",
+            json!({"actorId":"dev-a","goalId":"tax"}),
+        ),
+        (
+            "ket_integrate",
+            json!({"actorId":"dev-a","fromTrack":"dev","toTrack":"staging"}),
+        ),
+        (
+            "ket_goal_revert",
+            json!({"actorId":"dev-a","goalId":"tax","track":"staging"}),
+        ),
+    ] {
+        args["prepareOnly"] = json!(true);
+        let prepared = ws_a1.call_tool(name, &args).unwrap();
+        args["prepareOnly"] = json!(false);
+        args["nonce"] = prepared["nonce"].clone();
+        args["timestamp"] = prepared["timestamp"].clone();
+        args["signature"] = json!(key_a1
+            .sign_bytes(
+                &B64.decode(prepared["canonicalPayloadB64"].as_str().unwrap())
+                    .unwrap()
+            )
+            .unwrap());
+        let answer = ws_a1.call_tool(name, &args).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        remote::sync_url(&mut ws_a1, &pay_url, Some(&pay_auth)).unwrap();
+        remote::sync_url(&mut ws_a2, &pay_url, Some(&pay_auth)).unwrap();
+        assert_eq!(ws_a2.goal_views(None, None), ws_a1.goal_views(None, None));
+    }
+    let result: Value = agent
+        .get(format!("{pay_url}/goals?status=complete"))
+        .header("Authorization", format!("Bearer {pay_token}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(result["goals"][0]["tracks"]["staging"]["included"], false);
+    assert_eq!(
+        result["goals"][0]["integrationHistory"][0]["destination"],
+        "staging"
+    );
     server.stop();
 }
 

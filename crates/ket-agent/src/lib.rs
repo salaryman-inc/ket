@@ -48,7 +48,9 @@ fn rewrite_proxy_tool(tool: &mut Value) {
     let signed_proposal = matches!(
         tool["name"].as_str(),
         Some(
-            "ket_proposal_create"
+            "ket_goal_complete"
+                | "ket_goal_create"
+                | "ket_proposal_create"
                 | "ket_proposal_inspect"
                 | "ket_proposal_revise"
                 | "ket_proposal_verify"
@@ -425,7 +427,9 @@ impl AgentSigner {
         let name = request["params"]["name"].as_str().unwrap_or_default();
         let proposal = matches!(
             name,
-            "ket_proposal_create"
+            "ket_goal_complete"
+                | "ket_goal_create"
+                | "ket_proposal_create"
                 | "ket_proposal_inspect"
                 | "ket_proposal_revise"
                 | "ket_proposal_verify"
@@ -452,6 +456,18 @@ impl AgentSigner {
             return Err("Expected tool arguments for the certificate subject".into());
         }
         args["actorId"] = json!(active_cert.actor_id);
+        if edit || resolve || action.starts_with("ket_goal_") {
+            if let Some(pin) = active_cert
+                .scope
+                .as_ref()
+                .and_then(|s| s.pinned_goal_id.as_ref())
+            {
+                if !args["goalId"].is_null() && args["goalId"] != *pin {
+                    return Err("Outside pinned Goal".into());
+                }
+                args["goalId"] = json!(pin);
+            }
+        }
         if !args["clientSignature"].is_null()
             || !args["readSignature"].is_null()
             || !args["cert"].is_null()
@@ -501,6 +517,11 @@ impl AgentSigner {
                 && (target["patchIds"].is_null() || target["patchIds"] == json!([]))
             {
                 target["patchIds"] = prepared["target"]["patchIds"].clone();
+            }
+            if action == "ket_goal_complete"
+                || (action == "ket_proposal_create" && target["complete"] == true)
+            {
+                target["goalMembers"] = prepared["target"]["goalMembers"].clone();
             }
             if target != prepared["target"] {
                 return Err("Proposal action changed during preparation".into());
