@@ -191,6 +191,14 @@ jobs:
           npm ci --ignore-scripts
           npm test
 
+      - name: Exercise the pure MCP swarm and proposal gates
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          node --test examples/pure-agent-swarm/model.test.mjs
+          examples/pure-agent-swarm/run --mock
+
   macos-ci:
     name: macOS CI (Clippy & OS Tests)
     needs: [workflow-security]

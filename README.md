@@ -354,6 +354,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 
 ## Working with ket
 
+- **Run a swarm.** The [pure MCP example](examples/pure-agent-swarm/) runs parallel agents, resolves a collision and verifies automatic Proposal integration with `examples/pure-agent-swarm/run --mock`.
 - **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to the daemon at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) request integration into a destination Track, refresh automatically when that Track advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and versioned `KetEvent` SSE updates (`proposal.*`, including `proposal.integrated`), and integrate cleanly once approved and verified.
