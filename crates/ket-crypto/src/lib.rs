@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub mod crl;
+pub mod envelope;
 pub mod lms;
 pub mod persistence;
 pub mod policy;
@@ -25,6 +26,13 @@ pub use crl::{
     canonical_crl_payload, prune_expired_crl_entries, sign_crl, verify_cert_chain_with_crl,
     verify_crl_offline, verify_crl_offline_at, verify_crl_signature, verify_signed_cert_with_crl,
     CrlEntry, SignedCrl,
+};
+pub use envelope::{
+    canonical_envelope_signing_payload, canonical_kem_binding_payload, canonical_secret_aad_bytes,
+    compute_envelope_sha512, decrypt_secret_value, derive_object_key, encrypt_secret_value,
+    verify_secret_envelope, verify_secret_node_envelopes, ActorEncryptionKeyPair, KeyringManifest,
+    ScopeDek, ScopeKeyring, ScopeKeyringEpoch, SecretEncryptParams, WrappedDekEntry, DEK_LEN,
+    ML_KEM_1024_ALGORITHM,
 };
 pub use lms::{
     canonical_release_manifest_bytes, canonical_release_root_recovery_bytes,
@@ -2921,6 +2929,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            secret_metadata: None,
         }
     }
 

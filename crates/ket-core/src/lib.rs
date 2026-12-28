@@ -6,6 +6,7 @@ pub mod graph;
 pub mod merkle;
 pub mod migration;
 pub mod path_safety;
+pub mod secrets;
 pub mod solver;
 pub mod telemetry;
 pub mod types;
@@ -40,6 +41,11 @@ pub use migration::{
 pub use path_safety::{
     is_protected_dir_name, is_protected_short_name, is_windows_reserved_device_name,
     validate_graph_op_paths, validate_node_paths, validate_path_component, validate_relative_path,
+};
+pub use secrets::{
+    infer_env_from_scope, secret_node_id, validate_env_key_name, validate_scope_id,
+    EncryptedEnvValue, SecretEnvelopeAad, SecretMetadata, SecretValueKind, SECRETS_LANGUAGE,
+    SECRETS_MODULE, SECRET_ENVELOPE_ALGORITHM,
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{
@@ -81,6 +87,7 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
+            secret_metadata: None,
         }
     }
 

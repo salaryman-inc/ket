@@ -215,6 +215,7 @@ fn node(i: usize, module: &str) -> SemanticNode {
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        secret_metadata: None,
     }
 }
 

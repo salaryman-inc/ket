@@ -2,10 +2,15 @@ mod binding;
 mod probes;
 mod read;
 mod readonly;
+mod secrets;
 mod webhook;
 pub(crate) use access::ReadAuthoritySnapshot;
 pub(crate) use read::ReadTracking;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
+pub use secrets::{
+    GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport, SecretKeyAuditEntry,
+    SecretNeedsRotationEntry, SetSecretReport, SetSecretRequest,
+};
 pub use ket_crypto::{
     canonical_preview_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
 };
@@ -990,6 +995,7 @@ pub(crate) struct DetachedCheckJob {
     candidate_graph: SemanticGraph,
     targeted_witnesses: Vec<Witness>,
     dry_patch: CausalPatch,
+    target_env: Option<String>,
     op_count: usize,
     bound_symbols: Vec<ket_lang::BoundSymbol>,
     auth_decision: Option<AuthDecision>,
@@ -1001,11 +1007,12 @@ pub(crate) struct DetachedCheckJob {
 
 impl DetachedCheckJob {
     pub(crate) fn execute(self) -> Value {
-        let verification = self.verifier.as_checks().verify(
+        let verification = self.verifier.as_checks().verify_for_env(
             &self.repo,
             &self.candidate_graph,
             &self.targeted_witnesses,
             &[self.dry_patch],
+            self.target_env.as_deref(),
         );
         let ok = verification.ok;
         json!({
@@ -1107,6 +1114,17 @@ impl Checks<'_> {
         witnesses: &[Witness],
         patches: &[CausalPatch],
     ) -> VerificationResult {
+        self.verify_for_env(repo, graph, witnesses, patches, None)
+    }
+
+    fn verify_for_env(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+        target_env: Option<&str>,
+    ) -> VerificationResult {
         let policy = self.sandbox_policy(graph, patches);
         let base = match self.red_base(repo, patches, &policy) {
             Ok(graph) => graph,
@@ -1160,6 +1178,13 @@ impl Checks<'_> {
         ) {
             result.ok = false;
             result.type_errors.push(error);
+        }
+        let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_env);
+        for w in secret_witnesses {
+            if !w.passed {
+                result.ok = false;
+            }
+            result.witness_results.push(w);
         }
         result
     }
@@ -2079,6 +2104,7 @@ impl KetWorkspaceServer {
             candidate_graph: dry_res.graph,
             targeted_witnesses,
             dry_patch,
+            target_env: Some(env.to_string()),
             op_count: bound.ops.len(),
             bound_symbols: bound.bound_symbols,
             auth_decision,
@@ -2716,6 +2742,14 @@ impl KetWorkspaceServer {
                 }
             }
         }
+        let secret_witnesses =
+            ket_lang::evaluate_secret_and_env_witnesses(&candidate_graph, target_env);
+        for w in secret_witnesses {
+            if !w.passed {
+                result.ok = false;
+            }
+            result.witness_results.push(w);
+        }
         if result.ok {
             record_verified_clean_root(
                 &self.verified_clean_roots,
@@ -3170,7 +3204,10 @@ impl KetWorkspaceServer {
                             format!("Cannot verify effect edges for unknown node {node_id}")
                         })?;
                     let submitted = effect_edge_set(new_edges);
-                    if existing.kind == NodeKind::Asset || existing.kind.is_polyglot_resource() {
+                    if existing.kind == NodeKind::Asset
+                        || existing.kind.is_polyglot_resource()
+                        || existing.kind.is_secret()
+                    {
                         if !submitted.is_empty() {
                             return Err(format!(
                                 "Unexpected effect edges on non-code node {node_id}"
@@ -3230,7 +3267,10 @@ impl KetWorkspaceServer {
                 }
                 GraphOp::AddNode { node } => {
                     let submitted = effect_edge_set(&node.edges);
-                    if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+                    if node.kind == NodeKind::Asset
+                        || node.kind.is_polyglot_resource()
+                        || node.kind.is_secret()
+                    {
                         if !submitted.is_empty() {
                             return Err(format!(
                                 "Unexpected effect edges on added non-code node {}",
@@ -5226,6 +5266,7 @@ impl KetWorkspaceServer {
                         rec.counterexample.as_ref().map(|ce| (pid.clone(), ce))
                     })
                     .collect();
+                let secret_audit = self.audit_secrets().ok();
                 Ok(json!({
                     "ok": true,
                     "frontier": self.repo.frontier_id(),
@@ -5238,6 +5279,7 @@ impl KetWorkspaceServer {
                     "logIntegrity": integrity,
                     "finality": self.finality.records,
                     "counterexamples": counterexamples,
+                    "secretAudit": secret_audit,
                     "registeredWitnesses": self
                         .repo
                         .registered_witnesses
@@ -6897,7 +6939,7 @@ impl KetWorkspaceServer {
         let target_node_ref = target_nodes
             .iter()
             .filter_map(|id| self.repo.graph.get_node(id))
-            .find(|n| n.kind != NodeKind::Asset);
+            .find(|n| n.kind != NodeKind::Asset && !n.kind.is_secret());
         let language = args["language"]
             .as_str()
             .map(String::from)
@@ -6907,7 +6949,7 @@ impl KetWorkspaceServer {
                     .graph
                     .nodes
                     .values()
-                    .find(|n| n.kind != NodeKind::Asset)
+                    .find(|n| n.kind != NodeKind::Asset && !n.kind.is_secret())
                     .map(|n| n.language.clone())
             })
             .unwrap_or_else(|| "py".to_string());
@@ -7499,7 +7541,11 @@ impl KetWorkspaceServer {
             .graph
             .get_nodes_by_module(module)
             .into_iter()
-            .filter(|n| n.kind != NodeKind::Asset && !n.kind.is_polyglot_resource())
+            .filter(|n| {
+                n.kind != NodeKind::Asset
+                    && !n.kind.is_polyglot_resource()
+                    && !n.kind.is_secret()
+            })
             .cloned()
             .collect();
         if source_nodes.is_empty() {
@@ -8125,7 +8171,8 @@ pub(crate) mod identity;
 pub use identity::InitKeyMode;
 mod lens;
 pub use lens::{
-    human_lens_status, land_human_lens, land_human_lens_with_daemon, open_human_lens,
+    human_lens_status, land_human_lens, land_human_lens_with_daemon, open_agent_lens,
+    open_human_lens,
     sync_human_lens, LocalLensManifest,
 };
 

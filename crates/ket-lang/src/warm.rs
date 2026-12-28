@@ -412,7 +412,7 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
             continue;
         }
         for node in old.into_iter().chain(new) {
-            if !node.kind.is_polyglot_resource() {
+            if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
                 dirty_lang_modules
                     .entry(node.language.clone())
                     .or_default()
@@ -433,7 +433,10 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
             referrers.extend(next.incoming_referrers(id));
             for ref_id in referrers {
                 for ref_node in prev.get_node(&ref_id).into_iter().chain(next.get_node(&ref_id)) {
-                    if ref_node.kind != NodeKind::Asset && !ref_node.kind.is_polyglot_resource() {
+                    if ref_node.kind != NodeKind::Asset
+                        && !ref_node.kind.is_polyglot_resource()
+                        && !ref_node.kind.is_secret()
+                    {
                         dirty_lang_modules
                             .entry(ref_node.language.clone())
                             .or_default()
@@ -2298,7 +2301,10 @@ impl WarmVerifier {
         if let Some(prev) = &self.last_graph {
             for id in prev.diff_node_ids(graph) {
                 if let Some(old) = prev.get_node(&id) {
-                    if old.kind != NodeKind::Asset && !old.kind.is_polyglot_resource() {
+                    if old.kind != NodeKind::Asset
+                        && !old.kind.is_polyglot_resource()
+                        && !old.kind.is_secret()
+                    {
                         if let Some(count) = self.lang_counts.get_mut(&old.language) {
                             *count = count.saturating_sub(1);
                             if *count == 0 {
@@ -2308,7 +2314,10 @@ impl WarmVerifier {
                     }
                 }
                 if let Some(new) = graph.get_node(&id) {
-                    if new.kind != NodeKind::Asset && !new.kind.is_polyglot_resource() {
+                    if new.kind != NodeKind::Asset
+                        && !new.kind.is_polyglot_resource()
+                        && !new.kind.is_secret()
+                    {
                         *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
                     }
                 }
@@ -2316,7 +2325,10 @@ impl WarmVerifier {
         } else {
             self.lang_counts.clear();
             for node in graph.nodes.values() {
-                if node.kind != NodeKind::Asset && !node.kind.is_polyglot_resource() {
+                if node.kind != NodeKind::Asset
+                    && !node.kind.is_polyglot_resource()
+                    && !node.kind.is_secret()
+                {
                     *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
                 }
             }
@@ -3329,7 +3341,10 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
     let mut has_py = false;
     let mut has_other = false;
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
             continue;
         }
         match node.language.as_str() {

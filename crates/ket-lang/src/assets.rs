@@ -47,6 +47,7 @@ pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
+        secret_metadata: None,
     }
 }
 

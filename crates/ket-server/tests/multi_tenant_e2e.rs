@@ -182,6 +182,7 @@ fn make_fn_node(id: &str, module: &str, name: &str, body: &str) -> SemanticNode 
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
+        secret_metadata: None,
     }
 }
 
@@ -1325,6 +1326,7 @@ fn opentelemetry_structured_telemetry_and_otlp_export_capture_solve_verify_confl
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
+        secret_metadata: None,
         }]);
         let witness = Witness {
             id: "w_add".to_string(),

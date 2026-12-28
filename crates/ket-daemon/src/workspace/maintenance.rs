@@ -253,6 +253,10 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             "webhook_outbox.json" => {
                 schema::decode::<super::WebhookOutbox>(&read(&path)?)?;
             }
+            "keyring.json" => {
+                let manifest: ket_crypto::KeyringManifest = plan.record(&path)?;
+                manifest.verify(&keys)?;
+            }
             n if n.starts_with("git-") && path.extension().is_some_and(|ext| ext == "json") => {
                 plan.record::<crate::git::Cursor>(&path)?;
             }

@@ -538,6 +538,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                secret_metadata: None,
             };
             added_nodes.push(route_node.clone());
             added_edges.push((
@@ -559,7 +560,10 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
     }
 
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
             continue;
         }
         let mut linked_targets = BTreeSet::new();
@@ -897,6 +901,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                secret_metadata: None,
             };
             added_nodes.push(table_node.clone());
             added_edges.push((
@@ -945,6 +950,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 };
                 added_nodes.push(col_node.clone());
                 added_edges.push((
@@ -965,7 +971,10 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
     }
 
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
             continue;
         }
         for (tbl_node, col_nodes) in &tables {
@@ -1169,6 +1178,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
+                secret_metadata: None,
             };
             added_nodes.push(res_node.clone());
             added_edges.push((
@@ -1191,7 +1201,10 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
     }
 
     for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset || node.kind.is_polyglot_resource() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
             continue;
         }
         let mut linked = BTreeSet::new();

@@ -166,7 +166,13 @@ impl ReadTracking {
         let node = graph
             .get_node(&node_id)
             .ok_or_else(|| format!("Node not found: {node_id}"))?;
-        let rendered = ket_core::render_node_body(node, graph)?;
+        let rendered = if node.kind.is_secret() {
+            node.secret_metadata
+                .as_ref()
+                .map_or_else(|| format!("{}=<REDACTED>", node.name), ket_core::SecretMetadata::redacted_schema_view)
+        } else {
+            ket_core::render_node_body(node, graph)?
+        };
 
         let sig_opt = args["readSignature"]
             .as_str()
@@ -217,7 +223,7 @@ impl ReadTracking {
             false
         };
 
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "frontier": frontier,
             "baseFrontier": frontier,
@@ -227,6 +233,18 @@ impl ReadTracking {
             "language": node.language,
             "code": rendered,
             "readTracked": read_tracked,
-        }))
+        });
+        if node.kind.is_secret() {
+            out["redacted"] = json!(true);
+            if let Some(ref meta) = node.secret_metadata {
+                out["scopeId"] = json!(meta.scope_id);
+                out["valueKind"] = json!(meta.value_kind);
+                out["requiredEnvs"] = json!(meta.required_envs);
+                out["configuredEnvs"] =
+                    json!(meta.encrypted_values.keys().collect::<Vec<_>>());
+                out["clientExposed"] = json!(meta.client_exposed);
+            }
+        }
+        Ok(out)
     }
 }

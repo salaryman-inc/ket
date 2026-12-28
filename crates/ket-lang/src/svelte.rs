@@ -327,6 +327,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
 
@@ -369,6 +370,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
 
@@ -399,6 +401,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     symbol_spans: markup_spans,
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
 
@@ -427,6 +430,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
+                    secret_metadata: None,
                 });
             }
         }
@@ -627,6 +631,7 @@ impl LanguageAdapter for SvelteLanguageAdapter {
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
+                    secret_metadata: None,
                     },
                 });
             }

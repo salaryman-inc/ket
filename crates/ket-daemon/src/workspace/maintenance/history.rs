@@ -91,6 +91,15 @@ pub(super) fn check(
                 let (replayed_graph, _) =
                     replay_frontier_batch_on_graph(registry, &graph, &batch)
                         .map_err(|err| format!("Cannot replay signed frontier {next}: {err}"))?;
+                for node in replayed_graph.nodes.values() {
+                    if node.kind.is_secret() {
+                        ket_crypto::verify_secret_node_envelopes(
+                            node,
+                            Some(&expected_workspace_id),
+                            keys,
+                        )?;
+                    }
+                }
                 graph = replayed_graph;
                 batch.clear();
                 index += 1;
