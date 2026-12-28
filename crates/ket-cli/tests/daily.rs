@@ -1585,7 +1585,10 @@ fn proposal_revision_lifecycle_runs_destination_probes_and_replays_after_restart
     assert_eq!(outage["events"][1]["payload"]["retryable"], true);
     let failed = parse(run(&verify, true));
     assert_eq!(failed["state"], "checks_failed", "{failed}");
-    assert_eq!(failed["events"][2]["payload"]["check"], "probe:tax-policy");
+    let feedback = &failed["events"][2]["payload"];
+    assert_eq!(feedback["check"], "probe:tax-policy");
+    assert!(feedback["durationMs"].is_u64());
+    assert!(feedback["durationUs"].is_u64());
     assert_eq!(
         failed["outstandingGates"],
         json!(["review", "verification"])
