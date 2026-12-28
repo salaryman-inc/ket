@@ -593,6 +593,7 @@ impl LanguageRegistry {
             );
         }
 
+        crate::derived::relink(&mut graph)?;
         Ok(PolyglotIngestSummary {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -754,6 +755,7 @@ impl LanguageRegistry {
             }
         }
 
+        crate::derived::relink(graph)?;
         Ok(report)
     }
 
@@ -1269,7 +1271,7 @@ fn unrepresented_files<'a>(
             .to_string_lossy()
             .replace('\\', "/");
         if !represented.contains(rel.as_str()) {
-            if let Some(res_reg) = resource_registry {
+            if let Some(res_reg) = resource_registry.filter(|_| !crate::derived::has_sidecar(&path)) {
                 let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let out = res_reg.ingest_file(&rel, &bytes, chunk_store, codec_registry)?;
                 assets.extend(out.nodes);

@@ -1908,7 +1908,9 @@ pub fn land_human_lens_with_options(
         !server.tests.runners.is_empty()
             || processed
                 .iter()
-                .any(|path| super::super::deps::ecosystem(path).is_some()),
+                .any(|path| {
+                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+                }),
     )?;
     let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
         if explicit_signer.actor_id != actor_id {
@@ -2288,7 +2290,9 @@ pub fn dry_check_human_lens(
         !server.tests.runners.is_empty()
             || processed
                 .iter()
-                .any(|path| super::super::deps::ecosystem(path).is_some()),
+                .any(|path| {
+                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+                }),
     )?;
     let active_superpositions: Vec<SuperpositionDetail> = server
         .repo

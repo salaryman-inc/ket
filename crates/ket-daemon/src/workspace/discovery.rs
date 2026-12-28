@@ -114,6 +114,7 @@ pub(crate) const fn edge_kind_str(kind: &EdgeKind) -> &'static str {
         EdgeKind::EffectFs => "effect_fs",
         EdgeKind::EffectEnv => "effect_env",
         EdgeKind::References => "references",
+        EdgeKind::DerivedFrom => "derived_from",
     }
 }
 

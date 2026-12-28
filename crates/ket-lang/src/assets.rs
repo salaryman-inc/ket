@@ -155,7 +155,7 @@ pub fn try_asset_node_from_file(
     ket_core::validate_relative_path(relative)
         .map_err(|e| format!("Unsafe asset path {relative}: {e}"))?;
     let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len() >= BINARY_INLINE_THRESHOLD as u64 {
+    if meta.len() >= BINARY_INLINE_THRESHOLD as u64 || crate::derived::has_sidecar(path) {
         if let Some(chunk_store) = store {
             let blob_ref =
                 chunk_store.ingest_file_streaming(path, relative, parent_blob_ref, registry)?;
