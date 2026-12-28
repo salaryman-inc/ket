@@ -674,19 +674,24 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         Some("1"),
         None,
     );
-    let (r2_id, r2_name, r2_ev) =
-        read_ket_event_frame(&mut full_replay).expect("full client must replay seq 2 (opaque)");
-    assert_eq!(r2_id, Some(2));
+    let (r2_id, r2_name, r2_ev) = read_ket_event_frame(&mut full_replay)
+        .expect("full client must replay the opaque frontier");
+    assert_eq!(r2_id, Some(r2_ev.seq));
+    assert!(
+        r2_ev.seq > 2,
+        "read probes must consume shared cursor positions"
+    );
     assert_eq!(r2_name, "frontier.advanced");
     assert_eq!(r2_ev.schema_version, 1);
-    assert_eq!(r2_ev.seq, 2);
+    let public_seq = r2_ev.seq + 1;
+    let live_seq = public_seq + 1;
     assert_eq!(r2_ev.tenant, "acme/vault");
     assert!(r2_ev.event_id.starts_with("evt_"));
-    let (r3_id, r3_name, r3_ev) =
-        read_ket_event_frame(&mut full_replay).expect("full client must replay seq 3 (public)");
-    assert_eq!(r3_id, Some(3));
+    let (r3_id, r3_name, r3_ev) = read_ket_event_frame(&mut full_replay)
+        .expect("full client must replay the public frontier");
+    assert_eq!(r3_id, Some(public_seq));
     assert_eq!(r3_name, "frontier.advanced");
-    assert_eq!(r3_ev.seq, 3);
+    assert_eq!(r3_ev.seq, public_seq);
     drop(full_replay);
 
     let mut limited_replay = open_sse_cursor(
@@ -697,10 +702,10 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         None,
     );
     let (lr_id, lr_name, lr_ev) = read_ket_event_frame(&mut limited_replay)
-        .expect("limited client must replay permitted seq 3 without leaking seq 2");
-    assert_eq!(lr_id, Some(3));
+        .expect("limited client must replay the public frontier without leaking protected events");
+    assert_eq!(lr_id, Some(public_seq));
     assert_eq!(lr_name, "frontier.advanced");
-    assert_eq!(lr_ev.seq, 3);
+    assert_eq!(lr_ev.seq, public_seq);
     assert_eq!(lr_ev.tenant, "acme/vault");
 
     let mut limited_since = open_sse_cursor(
@@ -710,11 +715,12 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         None,
         Some("1"),
     );
-    let (since_id, since_name, since_ev) = read_ket_event_frame(&mut limited_since)
-        .expect("limited client ?since=1 must replay permitted seq 3 without leaking seq 2");
-    assert_eq!(since_id, Some(3));
+    let (since_id, since_name, since_ev) = read_ket_event_frame(&mut limited_since).expect(
+        "limited client ?since=1 must replay the public frontier without leaking protected events",
+    );
+    assert_eq!(since_id, Some(public_seq));
     assert_eq!(since_name, "frontier.advanced");
-    assert_eq!(since_ev.seq, 3);
+    assert_eq!(since_ev.seq, public_seq);
     drop(limited_since);
 
     server.manager.set_event_replay_capacity(2);
@@ -743,10 +749,10 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
 
     let (live4_id, live4_name, live4_ev) = read_ket_event_frame(&mut limited_replay)
-        .expect("limited client must seamlessly transition from replay to live seq 4");
-    assert_eq!(live4_id, Some(4));
+        .expect("limited client must seamlessly transition from replay to the next live event");
+    assert_eq!(live4_id, Some(live_seq));
     assert_eq!(live4_name, "frontier.advanced");
-    assert_eq!(live4_ev.seq, 4);
+    assert_eq!(live4_ev.seq, live_seq);
     drop(limited_replay);
 
     let mut lagged_replay = open_sse_cursor(
@@ -756,15 +762,15 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         Some("1"),
         None,
     );
-    let (rst_id, rst_name, rst_ev) = read_ket_event_frame(&mut lagged_replay)
-        .expect("lagged cursor must receive stream.reset");
-    assert_eq!(rst_id, Some(4));
+    let (rst_id, rst_name, rst_ev) =
+        read_ket_event_frame(&mut lagged_replay).expect("lagged cursor must receive stream.reset");
+    assert_eq!(rst_id, Some(live_seq));
     assert_eq!(rst_name, "stream.reset");
     assert_eq!(rst_ev.schema_version, 1);
-    assert_eq!(rst_ev.seq, 4);
+    assert_eq!(rst_ev.seq, live_seq);
     assert_eq!(rst_ev.tenant, "acme/vault");
-    assert_eq!(rst_ev.payload["earliestAvailableSeq"], 3);
-    assert_eq!(rst_ev.payload["latestSeq"], 4);
+    assert_eq!(rst_ev.payload["earliestAvailableSeq"], public_seq);
+    assert_eq!(rst_ev.payload["latestSeq"], live_seq);
     assert_eq!(rst_ev.payload["reason"], "cursor_evicted");
     drop(lagged_replay);
 
@@ -775,12 +781,12 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         None,
         Some("99"),
     );
-    let (ah_id, ah_name, ah_ev) = read_ket_event_frame(&mut ahead_replay)
-        .expect("future cursor must receive stream.reset");
-    assert_eq!(ah_id, Some(4));
+    let (ah_id, ah_name, ah_ev) =
+        read_ket_event_frame(&mut ahead_replay).expect("future cursor must receive stream.reset");
+    assert_eq!(ah_id, Some(live_seq));
     assert_eq!(ah_name, "stream.reset");
-    assert_eq!(ah_ev.payload["earliestAvailableSeq"], 3);
-    assert_eq!(ah_ev.payload["latestSeq"], 4);
+    assert_eq!(ah_ev.payload["earliestAvailableSeq"], public_seq);
+    assert_eq!(ah_ev.payload["latestSeq"], live_seq);
     assert_eq!(ah_ev.payload["reason"], "cursor_ahead_of_stream");
 
     server.stop();

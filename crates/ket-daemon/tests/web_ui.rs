@@ -828,13 +828,24 @@ fn end_to_end_signed_prod_proposal_approval_effect_cosign_and_excision_by_author
     assert_eq!(cos_ok, 200, "{cos_body}");
     assert_eq!(cos_body["ok"], true);
 
-    let (taint_ok, taint_body) = ui_post(
-        &daemon,
-        "/api/ui/taint-preview",
-        &json!({ "actorId": "coding-agent" }),
-    );
+    let path = "/api/ui/taint-preview";
+    let mut preview = json!({"actorId":"coding-agent","requesterId":"security-agent"});
+    assert_eq!(ui_post(&daemon, path, &preview).0, 403);
+    preview["prepareOnly"] = json!(true);
+    let (_, prep) = ui_post(&daemon, path, &preview);
+    preview["prepareOnly"] = json!(false);
+    preview["nonce"] = prep["nonce"].clone();
+    preview["timestamp"] = prep["timestamp"].clone();
+    preview["signature"] = json!(sec_agent_key
+        .sign_bytes(
+            &B64.decode(prep["canonicalPayloadB64"].as_str().unwrap())
+                .unwrap()
+        )
+        .unwrap());
+    let (taint_ok, taint_body) = ui_post(&daemon, path, &preview);
     assert_eq!(taint_ok, 200, "{taint_body}");
-    assert_eq!(taint_body["partition"]["malicious"].as_array().unwrap().len(), 2);
+    assert_eq!(taint_body["malicious"].as_array().unwrap().len(), 2);
+    assert_eq!(ui_post(&daemon, path, &preview).0, 403);
 
     let (prep_ex_code, prep_ex) = ui_post(
         &daemon,

@@ -3,6 +3,7 @@ pub mod git;
 pub mod object_store;
 pub mod range;
 pub mod remote;
+pub mod security;
 pub mod server;
 mod transaction;
 pub mod workspace;

@@ -766,3 +766,40 @@ fn outbound_webhook_and_sse_emit_matching_ket_event_proposal_schema() {
     assert_eq!(webhook_ev.payload["kind"], "created");
     assert_eq!(webhook_ev.payload["slug"], "parity-check");
 }
+
+#[test]
+fn security_effect_check_and_land_share_authenticated_cursor_replay() {
+    let (_dir, mut ws) = workspace();
+    let key = ActorKeyPair::generate("worker").unwrap();
+    ws.register_public_key_agent(
+        "worker",
+        &key.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+    let mut daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    let mut feed = events(&daemon);
+    let _ = next_event(&mut feed);
+    let args = json!({"actorId":"worker","symbol":"f","module":"m","code":"export function f() { void fetch('https://example.invalid'); return process.env.SECRET; }"});
+    let result = call(&daemon, "ket_check", &args);
+    assert_eq!(result["ok"], false, "{result}");
+    let (seq, name, first) = parse_sse_frame(&next_event(&mut feed));
+    assert_eq!(name, "security.effect_escalation");
+    assert!(!first.payload.to_string().contains("example.invalid"));
+    let (_, path, event) = parse_sse_frame(&next_event(&mut feed));
+    assert_eq!(path, "security.effect_path_introduced");
+    let mut replay = events_with_cursor(&daemon, Some(&seq.unwrap().to_string()), None);
+    assert_eq!(
+        parse_sse_frame(&next_event(&mut replay)).2.event_id,
+        event.event_id
+    );
+    let _ = call(&daemon, "ket_land", &args);
+    let mut seen = false;
+    for _ in 0..3 {
+        if parse_sse_frame(&next_event(&mut feed)).1 == "security.effect_path_introduced" {
+            seen = true;
+            break;
+        }
+    }
+    assert!(seen);
+    daemon.stop();
+}

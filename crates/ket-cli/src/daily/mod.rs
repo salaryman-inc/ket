@@ -60,9 +60,13 @@ pub(super) enum Command {
         #[command(subcommand)]
         action: Box<track::Proposal>,
     },
+    /// Sign a quarantine, release, or step-up action.
+    Security(Box<SecurityArgs>),
     /// Excise a compromised actor and causally tainted changes
     Excise {
         actor: String,
+        #[arg(long)]
+        dry_run: bool,
         /// Use the signing key of an authorized principal (required when excising the default local actor)
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -70,6 +74,19 @@ pub(super) enum Command {
         #[arg(long)]
         cert_file: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct SecurityArgs {
+    #[arg(value_parser=["quarantine","release","step-up","step-up-cert"])]
+    action: String,
+    target: String,
+    #[arg(long)]
+    expires_at: Option<u64>,
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
 }
 
 /// Discovered lens root and its validated `.ket-lens/manifest.json`.
@@ -359,10 +376,26 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         }
         Command::Integrate(args) => track::run(&mut ws, track::Action::Integrate(args)),
         Command::Proposal { action } => track::run(&mut ws, track::Action::Proposal { action }),
+        Command::Security(args) => {
+            let (key, cert) = track::load_key_and_cert(&ws, args.key_file, args.cert_file)?;
+            let result = call_signed_tool(
+                &mut ws,
+                "ket_security_response",
+                json!({"requesterId":key.actor_id,"action":args.action,"target":args.target,"expiresAt":args.expires_at}),
+                &key,
+                cert.as_ref(),
+            )?;
+            if result["ok"] != true {
+                return Err(result.to_string());
+            }
+            println!("{result}");
+            Ok(())
+        }
         Command::Excise {
             actor,
+            dry_run,
             key_file,
             cert_file,
-        } => track::excise(&mut ws, &actor, key_file, cert_file),
+        } => track::excise(&mut ws, &actor, key_file, cert_file, dry_run),
     }
 }

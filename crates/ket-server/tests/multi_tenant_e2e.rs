@@ -3874,3 +3874,123 @@ fn hosted_signed_post_excision_sync_propagates_across_peers() {
 
     server.stop();
 }
+
+#[test]
+fn signed_hosted_response_rejects_replay_and_cross_tenant_access() {
+    let dir = tempdir().unwrap();
+    let mut server = start_local_server(dir.path(), "admin-test-200", vec![], None);
+    let mgr = &server.manager;
+    let key = ActorKeyPair::generate("reviewer").unwrap();
+    mgr.create_or_update_org(
+        "acme",
+        "Acme",
+        OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
+    )
+    .unwrap();
+    for repo in ["one", "two"] {
+        mgr.create_repo("acme", repo, RepoCapabilityOverride::default())
+            .unwrap();
+        mgr.enroll_repo_actor("acme", repo, "reviewer", &key.public_key_b64, None)
+            .unwrap();
+    }
+    let token = mgr
+        .issue_tenant_token_with_options("acme", "one", "reviewer", true, true, 600)
+        .unwrap();
+    let mut events = mgr.subscribe_repo_events("acme", "one");
+    let mut unrelated = mgr.subscribe_repo_events("acme", "two");
+    let post = |repo: &str, body: &Value| {
+        http_agent()
+            .post(format!("{}/v1/repos/acme/{repo}/security", server.addr))
+            .header("Authorization", format!("Bearer {}", token.token))
+            .send_json(body)
+            .unwrap()
+    };
+    let mut body =
+        json!({"action":"step-up","target":"worker","prepareOnly":true,"expiresAt":unix_now()+90});
+    let prep: Value = post("one", &body).body_mut().read_json().unwrap();
+    assert_eq!(prep["ok"], true, "{prep}");
+    body["prepareOnly"] = json!(false);
+    body["nonce"] = prep["nonce"].clone();
+    body["timestamp"] = prep["timestamp"].clone();
+    body["signature"] = json!(key
+        .sign_bytes(
+            &B64.decode(prep["canonicalPayloadB64"].as_str().unwrap())
+                .unwrap()
+        )
+        .unwrap());
+    let mut tampered = body.clone();
+    tampered["target"] = json!("another");
+    assert_eq!(post("one", &tampered).status().as_u16(), 403);
+    assert_eq!(post("one", &body).status().as_u16(), 200);
+    assert_eq!(post("one", &body).status().as_u16(), 403);
+    assert_eq!(
+        events.try_recv().unwrap().event.event_type,
+        "security.response"
+    );
+    assert!(unrelated.try_recv().is_err());
+    let mut preview = json!({"action":"preview","target":"worker","prepareOnly":true});
+    let prepared: Value = post("one", &preview).body_mut().read_json().unwrap();
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    preview["prepareOnly"] = json!(false);
+    preview["timestamp"] = prepared["timestamp"].clone();
+    preview["nonce"] = prepared["nonce"].clone();
+    preview["signature"] = json!(key
+        .sign_bytes(
+            &B64.decode(prepared["canonicalPayloadB64"].as_str().unwrap())
+                .unwrap()
+        )
+        .unwrap());
+    let before = mgr
+        .metadata
+        .get_repo("acme", "one")
+        .unwrap()
+        .unwrap()
+        .version;
+    let report: Value = post("one", &preview).body_mut().read_json().unwrap();
+    assert_eq!(report["clean"], json!([]));
+    assert_eq!(post("one", &preview).status().as_u16(), 403);
+    assert_eq!(
+        before,
+        mgr.metadata
+            .get_repo("acme", "one")
+            .unwrap()
+            .unwrap()
+            .version
+    );
+    assert_ne!(post("two", &body).status().as_u16(), 200);
+    server.stop();
+}
+
+#[test]
+fn sensitive_path_crosses_languages_and_handles_cycles() {
+    use ket_core::{Edge, EdgeKind};
+    use ket_daemon::security::effects;
+    let mut source = make_fn_node("a", "sensitive", "a", "");
+    let mut mid = make_fn_node("b", "bridge", "b", "");
+    mid.language = "rust".into();
+    let mut sink = make_fn_node("c", "out", "c", "");
+    source.edges.push(Edge {
+        kind: EdgeKind::Calls,
+        to: "b".into(),
+    });
+    mid.edges.push(Edge {
+        kind: EdgeKind::Calls,
+        to: "a".into(),
+    });
+    sink.edges.push(Edge {
+        kind: EdgeKind::EffectNet,
+        to: "network".into(),
+    });
+    let sensitive = std::collections::BTreeSet::from(["sensitive".into()]);
+    let before = SemanticGraph::new([source.clone(), mid.clone(), sink.clone()]);
+    assert!(effects(&before, &sensitive).1.is_empty());
+    mid.edges.push(Edge {
+        kind: EdgeKind::Calls,
+        to: "c".into(),
+    });
+    let after = SemanticGraph::new([source, mid, sink]);
+    assert_eq!(
+        effects(&after, &sensitive).1,
+        std::collections::BTreeSet::from([("a".into(), "c".into())])
+    );
+}

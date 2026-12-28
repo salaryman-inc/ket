@@ -2733,3 +2733,74 @@ fn withdrawal_wins_before_the_last_automatic_check_returns() {
     assert_eq!(view["outcome"], "withdrawn");
     assert_eq!(view["events"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn signed_security_response_holds_pending_across_restart_and_steps_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("m.ts"),
+        "export function f(): number { return 0; }\nexport function g(): number { return 1; }\n",
+    )
+    .unwrap();
+    let (_, _, op) = init_ket_workspace_in(dir.path(), "operator", Some(home.path())).unwrap();
+    let open = || {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            dir.path(),
+            None,
+            McpProfile::Full,
+            Some(home.path().to_path_buf()),
+        )
+        .unwrap();
+        attach_fast_verifier(&mut ws);
+        ws
+    };
+    let mut ws = open();
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    ws.register_public_key_agent("alice", &alice.public_key_b64, CapabilityPolicy::default());
+    let edit = json!({"actorId":"alice","module":"m","symbol":"f","code":"export function f(): number { return 5; }","solve":false});
+    let queued = signed_call(&mut ws, "ket_land", edit.clone(), &alice);
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let pid = ws.repo.pending_patches[0].id.clone();
+    let tool = "ket_security_response";
+    let mut hold = json!({"requesterId":"operator","action":"quarantine","target":pid});
+    assert_eq!(ws.call_tool(tool, &hold).unwrap()["ok"], false);
+    hold["requesterId"] = json!("alice");
+    assert_eq!(
+        signed_call(&mut ws, tool, hold.clone(), &alice)["ok"],
+        false
+    );
+    hold["requesterId"] = json!("operator");
+    let receipt = signed_call(&mut ws, tool, hold.clone(), &op);
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    let mut ws = open();
+    let other = signed_call(
+        &mut ws,
+        "ket_land",
+        json!({"actorId":"operator","module":"m","symbol":"g","code":"export function g(): number { return 9; }"}),
+        &op,
+    );
+    assert_eq!(other["ok"], true, "{other}");
+    assert_eq!(ws.repo.pending_patches[0].id, pid);
+    assert_eq!(ws.log.entries.len(), 1);
+    hold["action"] = json!("release");
+    assert_eq!(signed_call(&mut ws, tool, hold, &op)["ok"], true);
+    let before = ws.repo.frontier_id();
+    let preview = signed_call(
+        &mut ws,
+        "ket_excise_actor",
+        json!({"requesterId":"operator","actorId":"alice","dryRun":true}),
+        &op,
+    );
+    assert_eq!(
+        preview["clean"],
+        json!([ws.log.entries[0].patch.id]),
+        "{preview}"
+    );
+    assert_eq!(before, ws.repo.frontier_id());
+    assert!(ws.excised_patch_ids.is_empty());
+    let step = json!({"requesterId":"operator","target":"alice","action":"step-up","expiresAt":now_unix()+120});
+    assert_eq!(signed_call(&mut ws, tool, step, &op)["ok"], true);
+    let denied = signed_call(&mut ws, "ket_land", edit, &alice);
+    assert_eq!(denied["status"], "security_rejected", "{denied}");
+}

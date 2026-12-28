@@ -327,7 +327,8 @@ impl EffectivePolicy {
     }
 
     pub(super) fn requires_approval(&self, ws: &KetWorkspaceServer, actor_id: &str) -> bool {
-        ws.access.require_approval.contains(actor_id)
+        ws.stepped(actor_id, self.cert.as_ref())
+            || ws.access.require_approval.contains(actor_id)
             || self
                 .cert
                 .as_ref()
@@ -368,6 +369,9 @@ impl EffectivePolicy {
         patch: &CausalPatch,
         track: &str,
     ) -> AuthDecision {
+        if ws.stepped(&patch.author, self.cert.as_ref()) && !patch.co_signed {
+            return deny("approval_required");
+        }
         if let Some(scope) = self.cert.as_ref().and_then(|c| c.scope.as_ref()) {
             if !allows(&scope.allowed_tracks, track) {
                 return deny("track_out_of_scope");
@@ -422,7 +426,10 @@ impl KetWorkspaceServer {
         policy: &CapabilityPolicy,
         patch: &CausalPatch,
     ) -> AuthDecision {
-        if self.access.require_approval.contains(&patch.author) && !patch.co_signed {
+        if (self.stepped(&patch.author, None)
+            || self.access.require_approval.contains(&patch.author))
+            && !patch.co_signed
+        {
             return deny("approval_required");
         }
         let extra_protected = self.protected_spec_patterns();
@@ -665,7 +672,19 @@ impl KetWorkspaceServer {
                     .cert_parent_certs
                     .insert(cert.cert_id.clone(), parent_id.clone());
             }
-            ws.access.issued_certs.insert(cert.cert_id.clone(), cert.clone());
+            ws.access
+                .issued_certs
+                .insert(cert.cert_id.clone(), cert.clone());
+            ws.security.send(
+                crate::security::Kind::CertLifecycle,
+                &cert.actor_id,
+                &ws.security_context(&cert.actor_id).certificate(Some(&cert)),
+                if cert.issuer_cert_id.is_some() {
+                    "delegated"
+                } else {
+                    "issued"
+                },
+            );
             if let Some(old) = ws
                 .access
                 .active_certs

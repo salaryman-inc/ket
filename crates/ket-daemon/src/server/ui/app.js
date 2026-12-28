@@ -720,9 +720,14 @@
         const res = await apiFetch("/api/ui/taint-preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actorId: $("excise-target").value.trim() }),
+          body: JSON.stringify({ actorId: $("excise-target").value.trim(), requesterId: $("excise-requester").value.trim(), prepareOnly: true }),
         });
         showBox("taint-output", res.ok, res.body);
+        if (res.ok) {
+          lastPreparedExcise = { nonce: res.body.nonce, timestamp: res.body.timestamp, preview: true };
+          $("excise-sign-box").classList.remove("hidden");
+          $("excise-sign-cmd").textContent = res.body.signingCommand;
+        }
       } catch (err) {
         showBox("taint-output", false, err.message);
       }
@@ -757,13 +762,15 @@
 
     $("btn-submit-excise").addEventListener("click", async () => {
       try {
-        const res = await apiFetch("/api/ui/submit-signed", {
+        const preview = lastPreparedExcise?.preview;
+        const res = await apiFetch(preview ? "/api/ui/taint-preview" : "/api/ui/submit-signed", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             kind: "excise_actor",
             badActorId: $("excise-target").value.trim(),
             requesterId: $("excise-requester").value.trim(),
+            actorId: $("excise-target").value.trim(),
             signature: $("excise-sig").value.trim(),
             nonce: lastPreparedExcise && lastPreparedExcise.nonce,
             timestamp: lastPreparedExcise && lastPreparedExcise.timestamp,

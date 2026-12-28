@@ -205,6 +205,11 @@ impl RepoSseEvent {
     /// Return whether `policy` is permitted to receive this SSE event without leaking
     /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
     pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
+        if self.event.event_type.starts_with("security.")
+            && (!policy.can_manage_policy || !policy_is_unrestricted_for_reads(policy))
+        {
+            return false;
+        }
         if !self.opaque_scopes.is_empty()
             && !self.opaque_scopes.iter().all(|s| policy.allows_secret_scope(s))
         {
@@ -308,6 +313,7 @@ impl RepoEventHub {
             opaque_scopes: scope.opaque_scopes,
         });
         let _ = guard.tx.send(item.clone());
+        ket_daemon::security::export(&item.event);
         item
     }
 
@@ -483,6 +489,7 @@ pub struct TenantManager {
     org_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     repo_write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
+    preview_challenges: Mutex<BTreeMap<String, u64>>,
     tip_cache: Mutex<BTreeMap<String, CachedRepoTip>>,
     auto_upload_leases: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     incremental_push_count: AtomicU64,
@@ -523,6 +530,7 @@ impl TenantManager {
             org_write_locks: Mutex::new(BTreeMap::new()),
             repo_write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
+            preview_challenges: Mutex::new(BTreeMap::new()),
             tip_cache: Mutex::new(BTreeMap::new()),
             auto_upload_leases: Mutex::new(BTreeMap::new()),
             incremental_push_count: AtomicU64::new(0),
@@ -701,6 +709,7 @@ impl TenantManager {
             TrackManager::new(SemanticGraph::default())
         };
         let record = RepoRecord {
+            restrictions: ket_daemon::security::Restrictions::default(),
             org: org_id.to_string(),
             repo: repo_name.to_string(),
             version: 0,
@@ -1135,11 +1144,12 @@ impl TenantManager {
                     "Invalid ML-DSA-87 proof-of-possession signature for certificate '{}'",
                     pop.cert.cert_id
                 );
-                self.record_security_denial(
+                self.denial_context(
                     "invalid_signature",
                     &pop.cert.actor_id,
                     &msg,
                     Some(ns),
+                    Some(&pop.cert),
                 );
                 return Err(TenantError::Unauthorized(msg));
             }
@@ -1155,11 +1165,12 @@ impl TenantManager {
                         "Replayed X-Ket-Cert proof-of-possession nonce for '{}'",
                         pop.cert.cert_id
                     );
-                    self.record_security_denial(
+                    self.denial_context(
                         "replay_attack",
                         &pop.cert.actor_id,
                         &msg,
                         Some(ns),
+                        Some(&pop.cert),
                     );
                     return Err(TenantError::Unauthorized(msg));
                 }
@@ -1183,11 +1194,12 @@ impl TenantManager {
                     "Certificate '{}' for '{}' lacks canSyncRemote capability",
                     pop.cert.cert_id, pop.cert.actor_id
                 );
-                self.record_security_denial(
+                self.denial_context(
                     "capability_escalation",
                     &pop.cert.actor_id,
                     &msg,
                     Some(ns),
+                    Some(&pop.cert),
                 );
                 return Err(TenantError::Forbidden(msg));
             }
@@ -1439,6 +1451,18 @@ impl TenantManager {
                     }
                 }
             }
+        }
+        if ext == "json"
+            && serde_json::from_slice::<SemanticNode>(&bytes)
+                .is_ok_and(|node| ket_daemon::security::sensitive_read(&node))
+        {
+            let ctx = ket_daemon::security::Context::default().certificate(caller.cert.as_ref());
+            self.security_forwarder(caller).send(
+                ket_daemon::security::Kind::ReadProbe,
+                &caller.actor_id,
+                &ctx,
+                "sensitive_read",
+            );
         }
         Ok(bytes)
     }
@@ -2810,6 +2834,15 @@ impl TenantManager {
             })
             .collect();
 
+        let previous = if new_entries.is_empty() {
+            None
+        } else if repo.inventory.is_some() {
+            self.load_repo_latest_graph(&ns, &repo).ok()
+        } else {
+            self.load_verified_json_object::<FrontierCheckpoint>(&ns, &req.inventory.genesis)
+                .and_then(|cp| self.hydrate_checkpoint_graph(&ns, &cp))
+                .ok()
+        };
         let frontier = latest_cp.frontier_id.clone();
         let total_entries = req.inventory.audit.len();
         repo.head = Some(req.head);
@@ -2886,6 +2919,36 @@ impl TenantManager {
             }
         }
 
+        if let Some(previous) = previous {
+            let patch = if let [entry] = new_entries.as_slice() {
+                Some(&entry.patch)
+            } else {
+                None
+            };
+            let actor = patch.map_or(&caller.actor_id, |p| &p.author);
+            let mut red = self.telemetry.redaction_snapshot();
+            red.register_graph_opaque_nodes(&previous);
+            red.register_graph_opaque_nodes(&new_tip_graph);
+            let ctx = ket_daemon::security::Context {
+                frontier_id: Some(frontier.clone()),
+                patch_id: patch.map(|p| red.redact_text(&p.id)),
+                ..Default::default()
+            }
+            .certificate(verified_certs.get(actor));
+            let touched = new_entries
+                .iter()
+                .flat_map(|e| &e.patch.mutates)
+                .map(|op| op.target_node_id().to_owned())
+                .collect();
+            self.security_forwarder(caller).graph_change(
+                &previous,
+                &new_tip_graph,
+                actor,
+                ctx,
+                &red,
+                &touched,
+            );
+        }
         {
             let mut cache = self
                 .tip_cache
@@ -3287,6 +3350,9 @@ impl TenantManager {
         }
         let mut derived_authors = BTreeSet::new();
         for pid in &req.patch_ids {
+            if repo.restrictions.held.contains_key(pid) {
+                return Err(TenantError::Forbidden("Patch held".into()));
+            }
             if repo.track_state.excised_patch_ids.contains(pid) {
                 return Err(TenantError::BadRequest(format!(
                     "Patch '{pid}' has been excised in '{ns}'"
@@ -3394,6 +3460,13 @@ impl TenantManager {
             .get(slug)
             .cloned()
             .ok_or_else(|| TenantError::NotFound(format!("Unknown proposal: {slug}")))?;
+        if proposal
+            .patch_ids
+            .iter()
+            .any(|p| repo.restrictions.held.contains_key(p))
+        {
+            return Err(TenantError::Forbidden("Patch held".into()));
+        }
         let target_track = req
             .target_track
             .as_deref()
@@ -4424,7 +4497,52 @@ impl TenantManager {
         reason: &str,
         tenant: Option<String>,
     ) {
+        self.denial_context(category, actor, reason, tenant, None);
+    }
+
+    fn denial_context(
+        &self,
+        category: &str,
+        actor: &str,
+        reason: &str,
+        tenant: Option<String>,
+        cert: Option<&ShortLivedCert>,
+    ) {
         let tenant_label = tenant.clone().unwrap_or_default();
+        if tenant_label
+            .split_once('/')
+            .is_some_and(|(org, repo)| !org.is_empty() && !repo.is_empty())
+        {
+            use ket_daemon::security::{signal, Context, Kind};
+            let kind = match category {
+                "capability_escalation" if reason.contains("DeniedProtectedWitness") => {
+                    Kind::ProtectedWitnessAttempt
+                }
+                "read_access_denied" => Kind::ReadProbe,
+                "capability_escalation" | "information_flow_violation" => Kind::CapabilityDenial,
+                _ => Kind::AuthFailure,
+            };
+            let context = Context::default().certificate(cert);
+            let verified_actor = cert.map(|c| c.actor_id.clone()).or_else(|| {
+                matches!(category, "read_access_denied" | "capability_escalation")
+                    .then(|| self.telemetry.redaction_snapshot().redact_text(actor))
+            });
+            let (name, mut payload) = signal(
+                kind,
+                &context,
+                match category {
+                    "replay_attack" => "replay",
+                    "invalid_signature" => "invalid_signature",
+                    "revoked_crl" => "revoked",
+                    "read_access_denied" => "read_denied",
+                    _ => "denied",
+                },
+            );
+            self.telemetry
+                .redaction_snapshot()
+                .redact_json_value(&mut payload);
+            self.broadcast_repo_event(&tenant_label, &name, verified_actor, None, payload);
+        }
         self.telemetry
             .record_security_denial(category, actor, reason, tenant);
         tracing::warn!(
@@ -4870,10 +4988,20 @@ fn authorize_hosted_synced_patch(
         repo.enrolled_policies.get(&patch.author),
         author_cert,
     );
-    let author_requires_approval = repo_require_approval
-        || author_cert
-            .and_then(|c| c.scope.as_ref())
-            .is_some_and(|s| s.require_approval);
+    if repo.restrictions.held.contains_key(&patch.id) {
+        return Err("Patch held".into());
+    }
+    let chain = verified_certs
+        .values()
+        .map(|c| (c.cert_id.clone(), c.clone()))
+        .collect();
+    let author_requires_approval =
+        repo.restrictions
+            .stepped(&patch.author, author_cert, &chain, unix_now())
+            || repo_require_approval
+            || author_cert
+                .and_then(|c| c.scope.as_ref())
+                .is_some_and(|s| s.require_approval);
     let track_requires_approval = pushed_tracks
         .and_then(|cfg| cfg.definitions.get(target_track))
         .map_or_else(
@@ -5070,5 +5198,265 @@ impl ChunkResolver for ObjectStoreChunkResolver<'_> {
         let manifest = self.get_manifest(mf_hash)?;
         manifest.verify_matches_blob_ref(mf_hash, blob_ref)?;
         StorageCodecRegistry::default().reconstruct_from_manifest(&manifest, self)
+    }
+}
+
+impl ket_daemon::security::SecuritySink for RepoEventHub {
+    fn emit(
+        &self,
+        kind: ket_daemon::security::Kind,
+        actor: Option<String>,
+        context: &ket_daemon::security::Context,
+        detail: &'static str,
+    ) {
+        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        self.publish_scoped(name, actor, None, payload, RepoEventScope::default());
+    }
+}
+
+impl TenantManager {
+    pub fn security_forwarder(&self, caller: &TenantCaller) -> ket_daemon::security::Forwarder {
+        ket_daemon::security::Forwarder(Some(
+            self.repo_event_hub(&format!("{}/{}", caller.org, caller.repo)),
+        ))
+    }
+    pub(crate) fn lifecycle(&self, ns: &str, c: &ShortLivedCert, code: &'static str) {
+        let (name, payload) = ket_daemon::security::signal(
+            ket_daemon::security::Kind::CertLifecycle,
+            &ket_daemon::security::Context::default().certificate(Some(c)),
+            code,
+        );
+        self.broadcast_repo_event(ns, &name, Some(c.actor_id.clone()), None, payload);
+    }
+
+    pub fn security_response(
+        &self,
+        caller: &TenantCaller,
+        args: &Value,
+    ) -> Result<Value, TenantError> {
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let lock = self.repo_lock(&ns);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let invalid = || TenantError::BadRequest("Invalid security action or target".into());
+        let denied = || TenantError::Forbidden("Independent authorized signature required".into());
+        let mut repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(invalid)?;
+        let who = &caller.actor_id;
+        if self.ca.cert_scoped_in_repo(who, &ns) {
+            return Err(denied());
+        }
+        let pk = repo.enrolled_keys.get(who).ok_or_else(denied)?;
+        let mut keys = KeyRegistry::default();
+        keys.register_public_key(who, pk);
+        let key = keys.get(who).ok_or_else(denied)?;
+        let policy = self.effective_read_policy(caller)?;
+        if self.ca.current_crl().entries.iter().any(|entry| {
+            entry.actor_id.as_deref() == Some(who.as_str()) && entry.revoked_at <= unix_now()
+        }) {
+            return Err(denied());
+        }
+        let action = args["action"].as_str().ok_or_else(invalid)?;
+        let preview = action == "preview";
+        if !caller.can_write
+            || !caller.can_manage_policy
+            || if preview {
+                !policy.can_excise_actors || !policy_is_unrestricted_for_reads(&policy)
+            } else {
+                !policy.can_manage_policy
+            }
+        {
+            return Err(denied());
+        }
+        let id = args["target"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(invalid)?;
+        let now = unix_now();
+        let until = if args["expiresAt"].is_null() {
+            u64::MAX
+        } else {
+            args["expiresAt"]
+                .as_u64()
+                .filter(|t| *t > now)
+                .ok_or_else(invalid)?
+        };
+        let owner = match action {
+            "quarantine" => {
+                if repo.restrictions.held.contains_key(id) {
+                    return Err(invalid());
+                }
+                if let Some(p) = repo.track_state.patch_catalog.get(id) {
+                    p.author.clone()
+                } else {
+                    let patch: CausalPatch =
+                        serde_json::from_value(args["patch"].clone()).map_err(|_| invalid())?;
+                    if patch.id != id {
+                        return Err(invalid());
+                    }
+                    let mut authors = KeyRegistry::default();
+                    authors.register_public_key(
+                        &patch.author,
+                        repo.enrolled_keys.get(&patch.author).ok_or_else(denied)?,
+                    );
+                    if !verify_patch_signature(
+                        &patch,
+                        authors.get(&patch.author).ok_or_else(denied)?,
+                    ) {
+                        return Err(denied());
+                    }
+                    patch.author
+                }
+            }
+            "release" => repo
+                .restrictions
+                .held
+                .get(id)
+                .cloned()
+                .ok_or_else(invalid)?,
+            "step-up" | "preview" => id.to_owned(),
+            "step-up-cert" => {
+                self.ca
+                    .certificate(id)
+                    .filter(|c| {
+                        c.scope
+                            .as_ref()
+                            .is_some_and(|scope| allows_pattern(&scope.allowed_repos, &ns))
+                    })
+                    .or_else(|| {
+                        repo.inventory
+                            .as_ref()
+                            .and_then(|inv| inv.certs.iter().find(|c| c.cert_id == id))
+                            .cloned()
+                    })
+                    .ok_or_else(invalid)?
+                    .actor_id
+            }
+            _ => return Err(invalid()),
+        };
+        if &owner == who || repo.enrolled_keys.get(&owner) == Some(pk) {
+            return Err(denied());
+        }
+        let workspace = hosted_workspace_id(&caller.org, &caller.repo);
+        let frontier = repo
+            .latest_frontier
+            .clone()
+            .unwrap_or_else(|| "genesis".into());
+        let target = json!({"action":action,"target":id,"owner":owner,"expiresAt":until,"version":repo.version});
+        let prepare = args["prepareOnly"] == true;
+        let (nonce, timestamp) = if prepare {
+            (
+                ket_daemon::workspace::generate_action_nonce().map_err(TenantError::Internal)?,
+                now,
+            )
+        } else {
+            (
+                args["nonce"]
+                    .as_str()
+                    .filter(|n| {
+                        !n.is_empty() && n.len() <= 128 && n.bytes().all(|b| b.is_ascii_graphic())
+                    })
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+                args["timestamp"].as_u64().ok_or_else(invalid)?,
+            )
+        };
+        let bytes = ket_crypto::canonical_rpc_action_payload(
+            "ket_security_response",
+            &workspace,
+            &frontier,
+            who,
+            &target,
+            &nonce,
+            timestamp,
+        )
+        .map_err(TenantError::BadRequest)?;
+        if prepare {
+            use base64::Engine as _;
+            if preview {
+                let mut challenges = self
+                    .preview_challenges
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                challenges.retain(|_, expiry| *expiry >= now);
+                if challenges.len() >= MAX_POP_NONCE_CACHE {
+                    return Err(denied());
+                }
+                challenges.insert(
+                    hex::encode(Sha384::digest(&bytes)),
+                    timestamp.saturating_add(CERT_POP_MAX_SKEW_SECS),
+                );
+            }
+            return Ok(
+                json!({"ok":true,"workspaceId":workspace,"frontier":frontier,"target":target,"nonce":nonce,"timestamp":timestamp,"canonicalPayloadB64":base64::engine::general_purpose::STANDARD.encode(bytes)}),
+            );
+        }
+        if timestamp.abs_diff(now) > CERT_POP_MAX_SKEW_SECS
+            || !key.verify_bytes(&bytes, args["signature"].as_str().ok_or_else(denied)?)
+        {
+            return Err(denied());
+        }
+        repo.restrictions.nonces.retain(|_, expiry| *expiry >= now);
+        if repo
+            .restrictions
+            .nonces
+            .insert(nonce, timestamp.saturating_add(CERT_POP_MAX_SKEW_SECS))
+            .is_some()
+        {
+            return Err(denied());
+        }
+        let result = if preview {
+            let challenge = hex::encode(Sha384::digest(&bytes));
+            if self
+                .preview_challenges
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&challenge)
+                .is_none_or(|expiry| expiry < now)
+            {
+                return Err(denied());
+            }
+            let genesis = self.load_repo_genesis_graph(&ns, &repo)?;
+            let entries = self.load_repo_audit_entries(&ns, &repo)?;
+            let part = ket_crypto::partition_entries_for_excision(Some(&genesis), &entries, id);
+            ket_daemon::security::preview(
+                &part,
+                &repo.track_state.tracks,
+                &repo.track_state.proposals,
+            )
+        } else {
+            match action {
+                "quarantine" => {
+                    repo.restrictions.held.insert(id.into(), owner);
+                }
+                "release" => {
+                    repo.restrictions.held.remove(id);
+                }
+                _ => repo.restrictions.tighten(
+                    &owner,
+                    (action == "step-up-cert").then_some(id),
+                    until,
+                ),
+            }
+            json!({"ok":true,"target":target})
+        };
+        if !preview {
+            self.metadata
+                .compare_and_swap_repo(repo.version, repo)
+                .map_err(map_storage_error)?;
+        }
+        let (name, payload) = ket_daemon::security::signal(
+            ket_daemon::security::Kind::Response,
+            &ket_daemon::security::Context {
+                frontier_id: Some(frontier),
+                ..Default::default()
+            },
+            "signed_response",
+        );
+        self.broadcast_repo_event(&ns, &name, Some(who.clone()), None, payload);
+        Ok(result)
     }
 }

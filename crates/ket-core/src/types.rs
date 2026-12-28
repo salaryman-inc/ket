@@ -837,6 +837,7 @@ pub struct StructuralConflict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxViolationKind {
+    CanaryLeak,
     NetworkBlocked,
     FilesystemBlocked,
     MemoryLimitExceeded,

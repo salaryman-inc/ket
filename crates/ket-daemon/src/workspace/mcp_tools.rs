@@ -719,12 +719,20 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
+            "name":"ket_security_response",
+            "description":"Prepare or submit a signed patch hold, release or temporary independent approval requirement",
+            "inputSchema":{"type":"object","required":["requesterId","action","target"],"properties":{
+                "requesterId":{"description":"Independent reviewer","type":"string"},"action":{"description":"Restriction to apply or lift","type":"string","enum":["quarantine","release","step-up","step-up-cert"]},"target":{"description":"Patch, actor or certificate identifier","type":"string"},
+                "expiresAt":{"description":"Absolute Unix expiry in seconds for step-up","type":"integer"},"prepareOnly":{"description":"Prepare canonical bytes for signing","type":"boolean"},"nonce":{"description":"Single-use action nonce","type":"string"},"timestamp":{"description":"Signed Unix timestamp","type":"integer"},"signature":{"description":"ML-DSA-87 signature","type":"string"},"cert":cert_prop("Requester certificate")
+            }}
+        }),
+        json!({
             "name": "ket_excise_actor",
             "description": "Excise a compromised actor via transitive causal taint tracing",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "actorId": { "type": "string", "description": "Compromised actor ID to excise" },
+                    "dryRun":{"description":"Preview exact partition without excising history","type":"boolean"}, "actorId": { "type": "string", "description": "Compromised actor ID to excise" },
                     "requesterId": { "type": "string", "description": "Independent authorized requester actor ID" },
                     "requesterCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the requester"),
                     "cert": cert_prop("Optional short-lived ML-DSA-87 certificate for the requester"),

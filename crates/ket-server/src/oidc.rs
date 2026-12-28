@@ -990,6 +990,7 @@ pub struct SubDelegateRequest {
 
 #[derive(Debug, Clone)]
 struct IssuedCertMeta {
+    certificate: ShortLivedCert,
     org: Option<String>,
     actor_id: String,
     not_after: u64,
@@ -1087,6 +1088,7 @@ impl CaService {
             meta_map.insert(
                 cert.cert_id.clone(),
                 IssuedCertMeta {
+                    certificate: cert.clone(),
                     org,
                     actor_id: cert.actor_id.clone(),
                     not_after: cert.not_after,
@@ -1102,6 +1104,14 @@ impl CaService {
             delegated_certs: Mutex::new(delegated_map),
             issued_cert_meta: Mutex::new(meta_map),
         })
+    }
+
+    pub(crate) fn certificate(&self, id: &str) -> Option<ShortLivedCert> {
+        self.issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .map(|meta| meta.certificate.clone())
     }
 
     /// Resolve the organization associated with a previously issued or delegated certificate ID.
@@ -1120,6 +1130,15 @@ impl CaService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .any(|m| m.actor_id == actor_id)
+    }
+
+    pub(crate) fn cert_scoped_in_repo(&self, actor: &str, namespace: &str) -> bool {
+        self.issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .any(|meta| meta.actor_id == actor && meta.certificate.scope.as_ref()
+                .is_some_and(|scope| ket_crypto::allows_pattern(&scope.allowed_repos, namespace)))
     }
 
     /// Register an additional OIDC/SSO identity provider at runtime.
@@ -1368,6 +1387,7 @@ impl CaService {
             .insert(
                 signed.cert_id.clone(),
                 IssuedCertMeta {
+                    certificate: signed.clone(),
                     org: Some(req.org.clone()),
                     actor_id: signed.actor_id.clone(),
                     not_after: signed.not_after,
@@ -1434,6 +1454,7 @@ impl CaService {
                 meta.insert(
                     cert.cert_id.clone(),
                     IssuedCertMeta {
+                        certificate: cert.clone(),
                         org: infer_org_from_cert(cert),
                         actor_id: cert.actor_id.clone(),
                         not_after: cert.not_after,

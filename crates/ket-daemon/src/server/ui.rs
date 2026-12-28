@@ -248,23 +248,19 @@ async fn ui_story(
         .into_response()
 }
 
-async fn ui_taint_preview(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
-    let Some(actor_id) = non_empty_str(&body, "actorId").map(String::from) else {
-        return bad_request("actorId is required");
-    };
-    let actor_for_query = actor_id.clone();
+async fn ui_taint_preview(State(state): State<Shared>, Json(mut body): Json<Value>) -> Response {
+    body["dryRun"] = json!(true);
     match state
-        .query(move |ws| {
-            let partition = ws.partition_for_excision(&actor_for_query)?;
-            Ok(json!({
-                "ok": true,
-                "actorId": actor_for_query,
-                "partition": partition,
-            }))
-        })
+        .write(move |ws| ws.call_tool("ket_excise_actor", &body))
         .await
     {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(mut val) if val["ok"] == true => {
+            if let Some(payload) = val["canonicalPayloadB64"].as_str() {
+                val["signingCommand"] = json!(signing_command(payload));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Ok(val) => (StatusCode::FORBIDDEN, Json(val)).into_response(),
         Err(err) => bad_request(err),
     }
 }
@@ -468,7 +464,7 @@ fn prepare_excise_actor(
     if prepared["ok"] != true {
         return Ok((StatusCode::FORBIDDEN, prepared));
     }
-    let partition = ws.partition_for_excision(bad_actor)?;
+
     let payload_b64 = prepared["canonicalPayloadB64"]
         .as_str()
         .unwrap_or_default()
@@ -476,7 +472,7 @@ fn prepare_excise_actor(
     prepared["kind"] = json!("excise_actor");
     prepared["badActorId"] = json!(bad_actor);
     prepared["requesterId"] = json!(requester);
-    prepared["partition"] = json!(partition);
+
     prepared["signingCommand"] = json!(signing_command(&payload_b64));
     Ok((StatusCode::OK, prepared))
 }

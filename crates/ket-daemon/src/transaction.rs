@@ -572,6 +572,7 @@ mod tests {
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
             quarantined_patches: vec![],
+            restrictions: crate::security::Restrictions::default(),
             superpositions: vec![],
             conflicts: vec![],
             proposal_journal: BTreeMap::new(),
