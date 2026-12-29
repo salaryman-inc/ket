@@ -188,7 +188,7 @@ pub(super) struct Snapshot {
     finality: ket_core::FinalityController,
     patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
     latest_patch_id: Option<String>,
-    store_root: PathBuf,
+    pub(super) store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
     log_entry_count: usize,
@@ -225,6 +225,7 @@ fn build_ui_state(
     let entries = ws.log.entries.try_as_slice()?;
     let mut audit_entries = Vec::with_capacity(entries.len());
 
+    let mut schemas = super::resource_review::initial(&ws.genesis_graph);
     for entry in entries {
         let patch = &entry.patch;
         let has_signature = patch.signature.is_some();
@@ -293,6 +294,7 @@ fn build_ui_state(
             "parents": patch.parents,
             "mutatedNodes": mutated_nodes,
             "opKinds": op_kinds,
+            "resourceChanges": super::resource_review::changes(&mut schemas, &patch.mutates, excised),
             "coSigned": patch.co_signed,
             "cosignerId": cosigner_id,
             "hasSignature": has_signature,

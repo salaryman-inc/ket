@@ -180,6 +180,7 @@ fn arb_repo_override() -> impl Strategy<Value = RepoCapabilityOverride> {
                 ),
                 (require_approval, allowed_tracks, allowed_modules),
             )| RepoCapabilityOverride {
+                advisory_lease_globs: Vec::new(),
                 can_attest_verification: None,
                 can_declassify: None,
                 allowed_nodes,

@@ -1,3 +1,4 @@
+pub mod advisory;
 pub mod gc;
 pub mod git;
 pub mod object_store;

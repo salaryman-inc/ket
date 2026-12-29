@@ -872,6 +872,10 @@ impl RemoteStore for FsStore<'_> {
     }
 }
 
+#[path = "remote/advisory.rs"]
+mod advisory;
+pub use advisory::refresh_leases;
+
 struct HttpStore {
     packs: std::sync::atomic::AtomicBool,
     base_url: String,

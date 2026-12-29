@@ -388,7 +388,12 @@ pub(crate) fn filter_ui_state_for_policy(
         .and_then(|a| a.get_mut("entries"))
         .and_then(Value::as_array_mut)
     {
-        entries.retain(|entry| {
+        entries.retain_mut(|entry| {
+            if !policy.allowed_read_modules.iter().any(|s| s == "*")
+                || !policy.allowed_nodes.iter().any(|s| s == "*")
+            {
+                entry["resourceChanges"] = json!([]);
+            }
             let visible = entry["mutatedNodes"]
                 .as_array()
                 .is_none_or(|ids| {

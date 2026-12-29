@@ -3,6 +3,7 @@ mod freshness;
 mod http;
 mod mcp;
 mod prompts;
+mod resource_review;
 mod resources;
 mod state;
 mod ui;

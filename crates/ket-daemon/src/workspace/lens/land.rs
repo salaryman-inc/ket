@@ -1153,7 +1153,10 @@ impl LocalLensManifest {
         rel: &str,
         bytes: Option<&[u8]>,
     ) -> Result<Vec<GraphOp>, String> {
-        let store = base.store_root().map(ChunkStore::open_readonly);
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = base
+            .store_root()
+            .map(|root| ChunkStore::open_readonly(root).preview(scratch.path()));
         let codecs = StorageCodecRegistry::default();
         Ok(plan_file_with_store(
             registry,
@@ -2283,6 +2286,8 @@ pub fn dry_check_human_lens(
     }
     let codecs = StorageCodecRegistry::default();
     let mut edits = Vec::new();
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let preview = server.object_store.chunk_store().preview(scratch.path());
     let mut processed = Vec::new();
     for (rel, file_hash) in manifest.changed_paths(work_dir)? {
         let edit = plan_lens_path_streaming(
@@ -2293,7 +2298,7 @@ pub fn dry_check_human_lens(
             work_dir,
             &rel,
             file_hash.is_some(),
-            None,
+            Some(&preview),
             &codecs,
         )?;
         if !edit.ops.is_empty() {
@@ -2417,6 +2422,18 @@ pub fn dry_check_human_lens(
             LensPatchOutcome::Landed { .. }
             | LensPatchOutcome::NoOp { .. }
             | LensPatchOutcome::VerificationFailed { .. } => {}
+        }
+    }
+
+    for stale in dry_repo.graph.collect_stale_assumption_conflicts(&[]) {
+        if let Assumption::Contract { node_id, .. } = &stale.assumption {
+            if planning_graph.get_node(node_id).is_some_and(|n| {
+                n.language.starts_with(ket_lang::plugin::resource::PREFIX)
+                    && planning_graph.check_assumption(&stale.assumption).is_ok()
+            }) {
+                prospective_causal
+                    .push(CausalConflictDetail::from_conflict(&stale, &dry_repo.graph));
+            }
         }
     }
 

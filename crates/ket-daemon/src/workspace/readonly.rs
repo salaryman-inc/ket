@@ -67,6 +67,7 @@ impl FileMetadataStamp {
 /// Cheap stat-only fingerprint over the `.ket/` metadata and checkpoint files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDirFingerprint {
+    pub advisory: Option<FileMetadataStamp>,
     pub config: Option<FileMetadataStamp>,
     pub state: Option<FileMetadataStamp>,
     pub log: Option<FileMetadataStamp>,
@@ -82,6 +83,7 @@ impl WorkspaceDirFingerprint {
         let ket_dir = root.join(".ket");
         let checkpoints = ket_dir.join("checkpoints");
         Self {
+            advisory: FileMetadataStamp::capture(&ket_dir.join("advisory.json")),
             config: FileMetadataStamp::capture(&ket_dir.join("config.json")),
             state: FileMetadataStamp::capture(&ket_dir.join("state.json")),
             log: FileMetadataStamp::capture(&ket_dir.join("log.jsonl")),

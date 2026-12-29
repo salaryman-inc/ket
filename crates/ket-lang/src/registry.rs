@@ -1391,8 +1391,7 @@ fn unrepresented_files<'a>(
                     )?);
                     continue;
                 }
-                let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                let out = res_reg.ingest_file(&rel, &bytes, chunk_store, codec_registry)?;
+                let out = res_reg.ingest_path(&path, &rel, chunk_store, codec_registry)?;
                 assets.extend(out.nodes);
             } else {
                 assets.push(crate::try_asset_node_from_file(

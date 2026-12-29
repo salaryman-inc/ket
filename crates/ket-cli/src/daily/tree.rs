@@ -509,6 +509,7 @@ pub(super) fn inspect(
             "frontier": ws.repo.frontier_id(),
             "workingBase": m.base_frontier,
             "clean": clean,
+            "advisoryLeases": ket_daemon::advisory::cached(&ws.store_root),
             "excisionWarning": excision_warning,
             "files": json_files,
             "semanticOps": semantic_ops,
@@ -525,6 +526,14 @@ pub(super) fn inspect(
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
         );
         return Ok(());
+    }
+    if !diff {
+        for lease in ket_daemon::advisory::cached(&ws.store_root) {
+            println!(
+                "Advisory lease {} by {} until {} UTC (Unix)",
+                lease.path, lease.holder, lease.expires_at
+            );
+        }
     }
     for (line, _) in summary_entries {
         println!("{line}");

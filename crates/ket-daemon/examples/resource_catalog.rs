@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metadata: serde_json::Value = serde_json::from_reader(io::stdin())?;
     fs::create_dir(&out)?;
     let mut index = vec![];
-    for id in ["markdown", "structured"] {
+    for id in ["markdown", "structured", "database", "dataset", "model"] {
         let name = format!("ket-resource-{id}");
         let version = metadata["packages"]
             .as_array()
@@ -26,21 +26,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|p| p["version"].as_str())
             .ok_or("Missing worker version")?;
         let registry = ket_lang::create_default_resource_registry();
-        let adapter = registry.get_adapter(id)?;
+        let adapter;
+        let (extensions, capability) = match id {
+            "database" => (vec![".db", ".sqlite", ".sqlite3"], "codec"),
+            "dataset" => (vec![".parquet"], "codec"),
+            "model" => (vec![".onnx", ".safetensors", ".npy", ".gguf"], "codec"),
+            _ => {
+                adapter = registry.get_adapter(id)?;
+                (adapter.extensions(), ket_lang::plugin::resource::LAYOUT)
+            }
+        };
         let mut package = Package {
             id: id.into(),
             version: version.parse()?,
             protocol: ket_lang::plugin::V2.into(),
             semantic_schema: 1,
             storage_version: 1,
-            extensions: adapter
-                .extensions()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            extensions: extensions.into_iter().map(str::to_string).collect(),
             media_types: vec![],
             signatures: vec![],
-            capabilities: ["resource".into(), ket_lang::plugin::resource::LAYOUT.into()].into(),
+            capabilities: ["resource".into(), capability.into()].into(),
             platforms: std::collections::BTreeMap::new(),
         };
         for input in &inputs {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export KET_RESOURCE_BIN_DIR="${CARGO_TARGET_DIR:-$PWD/target}/release"
-cargo build --locked --release -p ket-resource-markdown -p ket-resource-structured
+cargo build --locked --release -p ket-resource-markdown -p ket-resource-structured -p ket-resource-database -p ket-resource-dataset -p ket-resource-model
 cargo build --locked -p ket-cli
 ket="${CARGO_TARGET_DIR:-$PWD/target}/debug/ket"
 scratch=$(mktemp -d)
@@ -24,3 +24,5 @@ export KET_HOME="$scratch/offline"
 cargo test --locked -p ket-lang --test resource_adapters official_resource_parity -- --ignored
 cargo test --locked -p ket-cli --test plugins official_resources -- --include-ignored
 cargo test --locked -p ket-server --test incremental_sync_push official_resource_server_replay -- --ignored
+cargo test --locked -p ket-lang --test resource_plugins binary:: -- --ignored
+bash plugins/resources/check-binary.sh
