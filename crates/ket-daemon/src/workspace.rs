@@ -9,7 +9,7 @@ pub use deps::DependencyConfig;
 mod diagnostics;
 mod goals;
 mod revisions;
-pub(crate) use goals::add_goals;
+pub(crate) use goals::{add_goals, valid as valid_goal_id};
 pub use goals::{external_selection, GoalRecord, GoalRegistry, GoalStatus};
 use revisions::ProposalJournal;
 mod discovery;
@@ -28,12 +28,14 @@ pub use superposition::SuperpositionPolicy;
 pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
 mod webhook;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
-pub(crate) use access::ReadAuthoritySnapshot;
-pub(crate) use discovery::{build_explore_response, execute_search};
+pub(crate) use access::{policy_fingerprint, ReadAuthoritySnapshot};
+pub(crate) use discovery::{
+    build_explore_response, effective_file_path, execute_search, node_kind_str,
+};
 pub(crate) use read::{
     classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
-    reject_read, render_safe_node_code, NodeReadAccess, ReadContextData, ReadTracking,
-    WitnessSummary,
+    reject_read, render_safe_node_code, resolve_symbol_alias, NodeReadAccess, ReadContextData,
+    ReadTracking, WitnessSummary,
 };
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
@@ -127,7 +129,13 @@ impl McpProfile {
         match self {
             Self::Agent => matches!(
                 name,
-                "ket_explore" | "ket_search" | "ket_read" | "ket_check" | "ket_land" | "ket_resolve"
+                "ket_explore"
+                    | "ket_search"
+                    | "ket_read"
+                    | "ket_changes"
+                    | "ket_check"
+                    | "ket_land"
+                    | "ket_resolve"
             ),
             Self::Full => matches!(
                 name,
@@ -136,6 +144,7 @@ impl McpProfile {
                     | "ket_search"
                     | "ket_list_nodes"
                     | "ket_read"
+                    | "ket_changes"
                     | "ket_diff"
                     | "ket_check"
                     | "ket_edit"

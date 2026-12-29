@@ -10,6 +10,8 @@ npm ci --prefix sdk/typescript --ignore-scripts
 node --test benchmarks/mcp-latency/suite.test.mjs
 KET_BIN=target/debug/ket node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
 node benchmarks/mcp-latency/verify.mjs target/mcp-latency
+node --test benchmarks/mcp-latency/resumable.test.mjs
+KET_BIN=target/debug/ket node benchmarks/mcp-latency/resumable.mjs --mock --latency 0,10,50 --runs 3 --out target/mcp-resumable
 ```
 
 For release-mode measurements, build with `--release` and pass `KET_BIN=target/release/ket --latency 0,10,50 --samples 5 --runs 3`.

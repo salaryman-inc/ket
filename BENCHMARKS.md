@@ -47,6 +47,9 @@ target/release/ket bench --suite mcp --tiers 1000000 --samples 3 \
 # Fixed-task fine-grained vs grouped replay and @ket/agent microbenchmarks
 KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs --mock --latency 0,10,50 --samples 5 --runs 3 --out target/mcp-task
 node benchmarks/mcp-latency/verify.mjs target/mcp-task
+
+# Resumable scoped subscriptions vs full-reload benchmark (#303, zero paid calls)
+KET_BIN=target/release/ket node benchmarks/mcp-latency/resumable.mjs --mock --latency 0,10,50 --runs 3 --out target/mcp-resumable
 ```
 
 ## Suite Proposals (Live Proposal Auto-Rebase Scale Ladder)

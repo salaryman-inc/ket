@@ -97,6 +97,12 @@ test("signed SDK edits notify subscribers of settlement and rollback", {
     assert.equal(grouped.readTracked, true);
     assert.equal(grouped.items.length, 1);
     assert.match(grouped.items[0].code, /return 2/);
+    const snap = await agent.changes({ symbol: "m::price", includeSnapshot: true });
+    assert.equal(snap.ok, true, JSON.stringify(snap));
+    assert.equal(snap.mode, "snapshot");
+    assert.equal(snap.stale, false);
+    assert.equal(snap.nodes.length, 1);
+    assert.match(snap.cursor, /^evt:v1:/);
     assert.match(run("fsck").toString(), /signed entries 2/);
   } finally {
     await statusUpdates.return();

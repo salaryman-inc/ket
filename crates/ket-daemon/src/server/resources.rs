@@ -1,4 +1,9 @@
-use super::state::Snapshot;
+use super::state::{EventHub, EventRecord, Snapshot};
+use crate::workspace::{
+    classify_node_read_access, format_superpositions_for_mcp, policy_fingerprint,
+    render_safe_node_code, resolve_symbol_alias, valid_goal_id, NodeReadAccess,
+};
+use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -13,26 +18,289 @@ const RESOURCES: &[(&str, &str)] = &[
 
 pub(super) type Subscriptions = BTreeSet<String>;
 
+/// Optional metadata carried alongside an MCP `notifications/resources/updated` push.
+#[derive(Debug, Clone, Default)]
+pub(super) struct UpdateMeta {
+    pub(super) seq: Option<u64>,
+    pub(super) stream_epoch: Option<String>,
+    pub(super) coalesced_count: usize,
+    pub(super) stale: bool,
+    pub(super) reset_required: bool,
+    pub(super) reason: Option<String>,
+}
+
 pub(super) fn updated(uri: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
 }
 
+pub(super) fn updated_with_meta(uri: &str, meta: &UpdateMeta) -> Value {
+    let mut params = json!({ "uri": uri });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(seq) = meta.seq {
+            obj.insert("cursorSeq".to_owned(), json!(seq));
+        }
+        if let Some(ref epoch) = meta.stream_epoch {
+            obj.insert("streamEpoch".to_owned(), json!(epoch));
+        }
+        if meta.coalesced_count > 1 {
+            obj.insert("coalescedCount".to_owned(), json!(meta.coalesced_count));
+        }
+        if meta.stale {
+            obj.insert("stale".to_owned(), json!(true));
+        }
+        if meta.reset_required {
+            obj.insert("resetRequired".to_owned(), json!(true));
+        }
+        if let Some(ref reason) = meta.reason {
+            obj.insert("reason".to_owned(), json!(reason));
+        }
+    }
+    json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":params})
+}
+
+fn decode_uri_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_optional_policy(
+    view: &Snapshot,
+    params: &Value,
+) -> Result<Option<CapabilityPolicy>, (i32, String)> {
+    let Some(actor_id) = params["actorId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    view.resolve_actor_policy(actor_id, &params["cert"])
+        .map(|(_, pol)| Some(pol))
+        .map_err(|(reason, _)| (-32003, format!("Unauthorized resource access: {reason}")))
+}
+
+fn format_cursor(stream_epoch: &str, policy: Option<&CapabilityPolicy>, seq: u64) -> String {
+    let pol_hash = policy_fingerprint(policy);
+    format!("evt:v1:{stream_epoch}:{pol_hash}:{seq}")
+}
+
+fn read_node_payload(
+    view: &Snapshot,
+    node_id: &str,
+    policy: Option<&CapabilityPolicy>,
+    cursor_window: (&str, u64, u64),
+) -> Result<Value, (i32, String)> {
+    let node = view
+        .graph
+        .get_node(node_id)
+        .ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
+    let access = classify_node_read_access(node, policy);
+    if access == NodeReadAccess::Denied {
+        return Err((
+            -32003,
+            if node.is_opaque_scope() {
+                "Opaque scope node is not publicly readable".to_owned()
+            } else {
+                format!("Read denied for node '{node_id}'")
+            },
+        ));
+    }
+    let code = render_safe_node_code(node, &view.graph).map_err(|e| (-32000, e))?;
+    let mut safe_node = node.clone();
+    if matches!(
+        access,
+        NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret
+    ) || node.is_body_only()
+        || node.kind.is_secret()
+    {
+        safe_node.body.clone_from(&code);
+    }
+    let (epoch, earliest, latest) = cursor_window;
+    Ok(json!({
+        "frontier": view.frontier,
+        "merkleRoot": view.graph.nodes.merkle_root_hex(),
+        "cursor": format_cursor(epoch, policy, latest),
+        "cursorSeq": latest,
+        "streamEpoch": epoch,
+        "earliestAvailableSeq": earliest,
+        "latestSeq": latest,
+        "symbol": format!("{}::{}", node.module, node.name),
+        "nodeId": node.id,
+        "node": safe_node,
+        "code": code,
+        "redacted": access != NodeReadAccess::Full,
+    }))
+}
+
+fn read_goal_payload(
+    view: &Snapshot,
+    goal_id: &str,
+    policy: Option<&CapabilityPolicy>,
+    cursor_window: (&str, u64, u64),
+) -> Result<Value, (i32, String)> {
+    if !valid_goal_id(goal_id) {
+        return Err((-32002, format!("Invalid Goal URI: ket://goal/{goal_id}")));
+    }
+    let goal = view
+        .goals
+        .as_array()
+        .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(goal_id)))
+        .cloned();
+    let patch_ids: BTreeSet<String> = goal
+        .as_ref()
+        .and_then(|g| g["patchIds"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let finality: Vec<Value> = view
+        .finality
+        .records
+        .iter()
+        .filter(|(pid, _)| patch_ids.contains(*pid))
+        .map(|(_, rec)| json!(rec))
+        .collect();
+    let proposals: Vec<Value> = view.tracks["proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|prop| {
+            prop["patchIds"].as_array().is_some_and(|ids| {
+                ids.iter()
+                    .any(|id| id.as_str().is_some_and(|s| patch_ids.contains(s)))
+            })
+        })
+        .cloned()
+        .collect();
+    let scoped_sups: Vec<_> = view
+        .active_superpositions
+        .iter()
+        .filter(|sup| {
+            sup.variants
+                .iter()
+                .any(|v| v.goal_id.as_deref() == Some(goal_id))
+        })
+        .cloned()
+        .collect();
+    let active_superpositions = format_superpositions_for_mcp(
+        &scoped_sups,
+        &view.graph,
+        policy,
+        None,
+        Some(&view.finality),
+        false,
+    );
+    let (epoch, earliest, latest) = cursor_window;
+    Ok(json!({
+        "frontier": view.frontier,
+        "merkleRoot": view.graph.nodes.merkle_root_hex(),
+        "cursor": format_cursor(epoch, policy, latest),
+        "cursorSeq": latest,
+        "streamEpoch": epoch,
+        "earliestAvailableSeq": earliest,
+        "latestSeq": latest,
+        "goalId": goal_id,
+        "exists": goal.is_some(),
+        "goal": goal,
+        "proposals": proposals,
+        "finality": finality,
+        "activeSuperpositions": active_superpositions,
+    }))
+}
+
+fn read_track_payload(
+    view: &Snapshot,
+    track_name: &str,
+    policy: Option<&CapabilityPolicy>,
+    cursor_window: (&str, u64, u64),
+) -> Result<Value, (i32, String)> {
+    let track = view.tracks["tracks"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t["name"].as_str() == Some(track_name)))
+        .cloned()
+        .ok_or_else(|| {
+            (
+                -32002,
+                format!("Resource not found: ket://track/{track_name}"),
+            )
+        })?;
+    let proposals: Vec<Value> = view.tracks["proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["baseTrack"].as_str() == Some(track_name))
+        .cloned()
+        .collect();
+    let (epoch, earliest, latest) = cursor_window;
+    Ok(json!({
+        "frontier": view.frontier,
+        "merkleRoot": view.graph.nodes.merkle_root_hex(),
+        "cursor": format_cursor(epoch, policy, latest),
+        "cursorSeq": latest,
+        "streamEpoch": epoch,
+        "earliestAvailableSeq": earliest,
+        "latestSeq": latest,
+        "track": track_name,
+        "trackState": track,
+        "proposals": proposals,
+    }))
+}
+
 fn dispatch(
     view: &Snapshot,
+    events: Option<&EventHub>,
     method: &str,
     params: &Value,
     subscriptions: &mut Subscriptions,
 ) -> Result<Value, (i32, String)> {
     match method {
         "resources/list" => {
-            return Ok(json!({"resources": RESOURCES.iter().map(|(uri,name)| json!({
+            return Ok(
+                json!({"resources": RESOURCES.iter().map(|(uri,name)| json!({
                 "uri":uri, "name":name, "mimeType":"application/json"
-            })).collect::<Vec<_>>()}))
+            })).collect::<Vec<_>>()}),
+            )
         }
+        #[allow(clippy::literal_string_with_formatting_args)]
         "resources/templates/list" => {
-            return Ok(json!({"resourceTemplates":[{
-                "uriTemplate":"ket://node/{id}", "name":"Semantic node", "mimeType":"application/json"
-            }]}))
+            return Ok(json!({"resourceTemplates":[
+                {
+                    "uriTemplate":"ket://node/{id}",
+                    "name":"Semantic node",
+                    "mimeType":"application/json"
+                },
+                {
+                    "uriTemplate":"ket://symbol/{symbol}",
+                    "name":"Scoped symbol view",
+                    "mimeType":"application/json"
+                },
+                {
+                    "uriTemplate":"ket://goal/{goalId}",
+                    "name":"Scoped Goal view",
+                    "mimeType":"application/json"
+                },
+                {
+                    "uriTemplate":"ket://track/{track}",
+                    "name":"Scoped Track view",
+                    "mimeType":"application/json"
+                }
+            ]}))
         }
         "resources/read" | "resources/subscribe" | "resources/unsubscribe" => (),
         _ => return Err((-32601, format!("Method not found: {method}"))),
@@ -44,50 +312,134 @@ fn dispatch(
         subscriptions.remove(uri);
         return Ok(json!({}));
     }
+    let policy = resolve_optional_policy(view, params)?;
+    let cursor_window = events.map_or_else(
+        || ("local00000000000".to_owned(), 0, 0),
+        EventHub::cursor_window,
+    );
+    let cursor_ref = (cursor_window.0.as_str(), cursor_window.1, cursor_window.2);
+
+    if let Some(goal_raw) = uri.strip_prefix("ket://goal/") {
+        let goal_id = decode_uri_component(goal_raw);
+        if !valid_goal_id(&goal_id) {
+            return Err((-32002, format!("Resource not found: {uri}")));
+        }
+        if method == "resources/subscribe" {
+            subscriptions.insert(uri.to_owned());
+            return Ok(json!({}));
+        }
+        let body = read_goal_payload(view, &goal_id, policy.as_ref(), cursor_ref)?;
+        return Ok(
+            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}),
+        );
+    }
+
+    if let Some(track_raw) = uri.strip_prefix("ket://track/") {
+        let track_name = decode_uri_component(track_raw);
+        let exists = view.tracks["tracks"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|t| t["name"].as_str() == Some(track_name.as_str()))
+        });
+        if !exists {
+            return Err((-32002, format!("Resource not found: {uri}")));
+        }
+        if method == "resources/subscribe" {
+            subscriptions.insert(uri.to_owned());
+            return Ok(json!({}));
+        }
+        let body = read_track_payload(view, &track_name, policy.as_ref(), cursor_ref)?;
+        return Ok(
+            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}),
+        );
+    }
+
+    if let Some(sym_raw) = uri.strip_prefix("ket://symbol/") {
+        let symbol = decode_uri_component(sym_raw);
+        let node_id = resolve_symbol_alias(&view.graph, &symbol)
+            .ok_or_else(|| (-32002, format!("Resource not found: {uri}")))?;
+        let node = view
+            .graph
+            .get_node(&node_id)
+            .ok_or_else(|| (-32002, format!("Resource not found: {uri}")))?;
+        if classify_node_read_access(node, policy.as_ref()) == NodeReadAccess::Denied {
+            return Err((-32003, format!("Read denied for symbol '{symbol}'")));
+        }
+        if method == "resources/subscribe" {
+            subscriptions.insert(uri.to_owned());
+            return Ok(json!({}));
+        }
+        let body = read_node_payload(view, &node_id, policy.as_ref(), cursor_ref)?;
+        return Ok(
+            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}),
+        );
+    }
+
     let node_id = uri.strip_prefix("ket://node/");
     let node = node_id.and_then(|id| view.graph.get_node(id));
     if !RESOURCES.iter().any(|(u, _)| *u == uri) && node.is_none() {
         return Err((-32002, format!("Resource not found: {uri}")));
+    }
+    if let Some(target_node) = node {
+        if classify_node_read_access(target_node, policy.as_ref()) == NodeReadAccess::Denied {
+            return Err((
+                -32003,
+                if target_node.is_opaque_scope() {
+                    "Opaque scope node is not publicly readable".to_owned()
+                } else {
+                    format!("Read denied for node '{}'", target_node.id)
+                },
+            ));
+        }
     }
     if method == "resources/subscribe" {
         subscriptions.insert(uri.to_owned());
         return Ok(json!({}));
     }
     let body = match uri {
-        "ket://status" => view.status.clone(),
+        "ket://status" => {
+            if let Some(ref pol) = policy {
+                crate::workspace::filter_status_payload_for_policy(&view.status, &view.graph, pol)
+            } else {
+                view.status.clone()
+            }
+        }
         "ket://releases" => {
             crate::releases::discovery(&view.releases, &view.release_roots, &Value::Null)
                 .map_err(|e| (-32603, e))?
         }
         "ket://tracks" => view.tracks.clone(),
         "ket://goals" => view.goals.clone(),
-        "ket://frontier" => json!({"frontier": view.frontier, "tips": view.tips,
-            "merkleRoot": view.graph.nodes.merkle_root_hex()}),
+        "ket://frontier" => json!({
+            "frontier": view.frontier,
+            "tips": view.tips,
+            "merkleRoot": view.graph.nodes.merkle_root_hex(),
+            "cursor": format_cursor(cursor_ref.0, policy.as_ref(), cursor_ref.2),
+            "cursorSeq": cursor_ref.2,
+            "streamEpoch": cursor_ref.0,
+            "earliestAvailableSeq": cursor_ref.1,
+            "latestSeq": cursor_ref.2,
+        }),
         "ket://superpositions" => json!({
             "activeSuperpositions":view.status["activeSuperpositions"],
             "activeCausalConflicts":view.status["activeCausalConflicts"]
         }),
         _ => {
-            let node = node.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
-            if node.is_opaque_scope() {
-                return Err((-32003, "Opaque scope node is not publicly readable".to_owned()));
-            }
-            let code = crate::workspace::render_safe_node_code(node, &view.graph)
-                .map_err(|e| (-32000, e))?;
-            let mut safe_node = node.clone();
-            if node.is_body_only() || node.kind.is_secret() {
-                safe_node.body.clone_from(&code);
-            }
-            json!({"frontier":view.frontier,"node":safe_node,"code":code})
+            let nid = node_id.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
+            read_node_payload(view, nid, policy.as_ref(), cursor_ref)?
         }
     };
     Ok(json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}))
 }
 
-pub(super) fn rpc(view: &Snapshot, req: &Value, subscriptions: &mut Subscriptions) -> Value {
+pub(super) fn rpc(
+    view: &Snapshot,
+    events: Option<&EventHub>,
+    req: &Value,
+    subscriptions: &mut Subscriptions,
+) -> Value {
     let method = req["method"].as_str().unwrap_or_default();
     let id = &req["id"];
-    match dispatch(view, method, &req["params"], subscriptions) {
+    match dispatch(view, events, method, &req["params"], subscriptions) {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
         Err((code, message)) => {
             json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -95,7 +447,41 @@ pub(super) fn rpc(view: &Snapshot, req: &Value, subscriptions: &mut Subscription
     }
 }
 
+fn is_global_reset_event(event: &str) -> bool {
+    matches!(event, "excision" | "reset" | "stream.reset")
+        || event == ket_core::event_types::SECURITY_EXCISION
+        || event == ket_core::event_types::SECURITY_ACCESS_CHANGED
+        || event.starts_with("crl.")
+}
+
 pub(super) fn affected(uri: &str, event: &str) -> bool {
+    if is_global_reset_event(event) {
+        return true;
+    }
+    if uri.starts_with("ket://goal/") {
+        return event == "goal.updated"
+            || event.starts_with("frontier.")
+            || event == "frontier"
+            || event.starts_with("finality.")
+            || event.starts_with("proposal.")
+            || event.starts_with("superposition.")
+            || event == ket_core::event_types::SUPERPOSITION_ESCALATED;
+    }
+    if uri.starts_with("ket://track/") {
+        return event == "tracks"
+            || event.starts_with("proposal.")
+            || event.starts_with("frontier.")
+            || event == "frontier"
+            || event.starts_with("finality.");
+    }
+    if uri.starts_with("ket://symbol/") {
+        return event == "frontier"
+            || event.starts_with("frontier.")
+            || event.starts_with("finality.")
+            || event.starts_with("superposition.")
+            || event == ket_core::event_types::SUPERPOSITION_ESCALATED
+            || event.starts_with("proposal.");
+    }
     match event {
         "frontier" => uri != "ket://superpositions",
         "superposition" => matches!(uri, "ket://status" | "ket://superpositions"),
@@ -125,6 +511,49 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
     }
 }
 
+/// Scope-aware event matching using [`EventScopeMetadata`] so Goal, Track, symbol, and node
+/// subscriptions only notify on relevant changes (plus global excision, revocation, or reset).
+pub(super) fn affected_record(uri: &str, record: &EventRecord, view: &Snapshot) -> bool {
+    let event_type = record.event.event_type.as_str();
+    if is_global_reset_event(event_type)
+        || record.scope.history_rewritten
+        || record.scope.access_changed
+    {
+        return true;
+    }
+    if let Some(goal_raw) = uri.strip_prefix("ket://goal/") {
+        let goal_id = decode_uri_component(goal_raw);
+        return record.event.goal_id.as_deref() == Some(goal_id.as_str())
+            || record.scope.touched_goal_ids.contains(&goal_id);
+    }
+    if let Some(track_raw) = uri.strip_prefix("ket://track/") {
+        let track_name = decode_uri_component(track_raw);
+        return record.scope.touched_tracks.contains(&track_name);
+    }
+    if let Some(sym_raw) = uri.strip_prefix("ket://symbol/") {
+        let symbol = decode_uri_component(sym_raw);
+        if record.scope.touched_symbols.contains(&symbol)
+            || record.scope.changed_node_ids.contains(&symbol)
+            || record.scope.removed_node_ids.contains(&symbol)
+        {
+            return true;
+        }
+        if let Some(nid) = resolve_symbol_alias(&view.graph, &symbol) {
+            return record.scope.changed_node_ids.contains(&nid)
+                || record.scope.removed_node_ids.contains(&nid);
+        }
+        return false;
+    }
+    if let Some(node_id) = uri.strip_prefix("ket://node/") {
+        if !record.scope.changed_node_ids.is_empty() || !record.scope.removed_node_ids.is_empty() {
+            return record.scope.changed_node_ids.contains(node_id)
+                || record.scope.removed_node_ids.contains(node_id);
+        }
+        return affected(uri, event_type);
+    }
+    affected(uri, event_type)
+}
+
 #[cfg(test)]
 mod tests {
     use super::affected;
@@ -150,6 +579,9 @@ mod tests {
                 "ket://superpositions",
                 "ket://tracks",
                 "ket://node/a",
+                "ket://symbol/pricing::calc",
+                "ket://goal/goal-1",
+                "ket://track/dev",
             ] {
                 assert!(!affected(uri, &event), "{event} invalidated {uri}");
             }
@@ -170,8 +602,12 @@ mod tests {
             "ket://superpositions",
             "ket://tracks",
             "ket://node/a",
+            "ket://symbol/pricing::calc",
+            "ket://goal/goal-1",
+            "ket://track/dev",
         ] {
             assert!(affected(uri, "security.excision"));
+            assert!(affected(uri, "security.access_changed"));
             assert!(affected(uri, "crl.excision"));
             assert!(affected(uri, "stream.reset"));
         }

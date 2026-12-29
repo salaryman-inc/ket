@@ -27,9 +27,13 @@ pub(super) fn subscribe(
             let mut delay = 1;
             while hub.strong_count() > 0 {
                 let before = cursor;
-                if auth(&url).map_err(|_| ()).and_then(|credentials| {
-                    listen(&hub, &agent, &endpoint, credentials.as_ref(), &mut cursor)
-                }).is_err() {
+                if auth(&url)
+                    .map_err(|_| ())
+                    .and_then(|credentials| {
+                        listen(&hub, &agent, &endpoint, credentials.as_ref(), &mut cursor)
+                    })
+                    .is_err()
+                {
                     eprintln!("Origin event stream unavailable, retrying");
                 }
                 std::thread::sleep(Duration::from_secs(delay));
@@ -78,20 +82,52 @@ fn listen(
             continue;
         };
         let event: Value = serde_json::from_str(data).map_err(|_| ())?;
-        *cursor = event["seq"].as_u64();
+        let event_type = event["type"].as_str().unwrap_or_default();
         let payload = &event["payload"];
+        if event_type == ket_core::event_types::STREAM_RESET {
+            *cursor = payload["latestSeq"]
+                .as_u64()
+                .or_else(|| event["seq"].as_u64());
+            let Some(hub) = hub.upgrade() else {
+                return Ok(());
+            };
+            hub.publish(
+                ket_core::event_types::STREAM_RESET,
+                None,
+                None,
+                json!({
+                    "remote": "origin",
+                    "earliestAvailableSeq": payload["earliestAvailableSeq"],
+                    "latestSeq": payload["latestSeq"],
+                    "reason": payload["reason"],
+                }),
+            );
+            continue;
+        }
+        *cursor = event["seq"].as_u64();
+        let Some(hub) = hub.upgrade() else {
+            return Ok(());
+        };
         if let Some(frontier) = payload["frontier"]
             .as_str()
             .or_else(|| payload["frontierId"].as_str())
         {
-            let Some(hub) = hub.upgrade() else {
-                return Ok(());
-            };
             hub.publish(
                 "upstream.frontier",
                 event["actorId"].as_str().map(str::to_owned),
                 ket_core::PatchCorrelation::from_args(&event).ok(),
                 json!({"remote":"origin", "frontier":frontier, "seq":cursor}),
+            );
+        } else if event_type.starts_with("proposal.")
+            || event_type.starts_with("finality.")
+            || event_type.starts_with("security.")
+            || event_type.starts_with("crl.")
+        {
+            hub.publish(
+                event_type,
+                event["actorId"].as_str().map(str::to_owned),
+                ket_core::PatchCorrelation::from_args(&event).ok(),
+                payload.clone(),
             );
         }
     }

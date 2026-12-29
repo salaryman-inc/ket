@@ -259,6 +259,7 @@ mod tests {
                 "ket_explore",
                 "ket_search",
                 "ket_read",
+                "ket_changes",
                 "ket_check",
                 "ket_land",
                 "ket_resolve"

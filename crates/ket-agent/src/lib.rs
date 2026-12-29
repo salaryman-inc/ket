@@ -2,11 +2,15 @@
 
 mod client;
 mod renewal;
+mod subscription;
 pub use client::{AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD};
 pub use renewal::{
     fetch_ca_public_key, parse_renewed_credential_json, split_command_args,
     verify_non_widened_scope, CertRenewalConfig, CertRenewalContext, CertRenewalError, CertRenewer,
     CommandCertRenewer, DelegatedCaRenewer, HostedCaRenewer, OidcTokenSource, RenewedCredential,
+};
+pub use subscription::{
+    CanonicalScopedView, CatchUpOutcome, ConsumerState, ScopedConsumer, SubscriptionScope,
 };
 
 use ket_core::{
@@ -89,6 +93,9 @@ fn rewrite_proxy_tool(tool: &mut Value) {
         }
         Some("ket_read") => {
             tool["description"] = json!("Read a single semantic node (nodeId or symbol), a grouped multi-symbol/node context at one consistent Frontier with bounded dependency expansion and snapshot-pinned pagination (symbols, nodeIds, depth, direction, codeMode, limit, maxBytes, cursor, pinSnapshot), or a line-numbered projected file/module view (file or module); read tracking and authentication are handled automatically.");
+        }
+        Some("ket_changes") => {
+            tool["description"] = json!("Resume scoped Goal, Track, symbol, or module subscriptions with bounded paginated authorized deltas since an event cursor and/or semantic Frontier, including verification and Proposal changes without Frontier advance, or reconcile via includeSnapshot: true; authentication is handled automatically.");
         }
         Some("ket_check") => {
             tool["description"] = json!("Run on-demand typechecking and tests on the live Frontier (with {} or optional symbol/nodeId/file/module/witnessId/witnessIds/testsOnly/typecheckOnly filters) or dry-run check a proposed edit/changes batch with compiler-style diagnostics without mutating the workspace.");
@@ -469,7 +476,7 @@ impl AgentSigner {
         let resolve = matches!(name, "ket_resolve" | "ket_resolve_superposition");
         let edit = matches!(name, "ket_land" | "ket_edit");
         let read = name == "ket_read";
-        let discovery = matches!(name, "ket_explore" | "ket_search");
+        let discovery = matches!(name, "ket_explore" | "ket_search" | "ket_changes");
         let check = name == "ket_check";
         if !edit && !resolve && !read && !discovery && !check && !proposal {
             let resp = timed_send(&request, &mut timings)?;

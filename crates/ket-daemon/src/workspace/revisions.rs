@@ -175,6 +175,14 @@ impl KetWorkspaceServer {
         self.proposal_journal.values().map(|h| h.events.len()).sum()
     }
 
+    /// Snapshot per-proposal feedback events for change-feed diffing without locking history internals.
+    pub(crate) fn proposal_journal_snapshot(&self) -> BTreeMap<String, Vec<KetEvent>> {
+        self.proposal_journal
+            .iter()
+            .map(|(slug, history)| (slug.clone(), history.events.clone()))
+            .collect()
+    }
+
     pub(super) fn capture_legacy_proposals(&mut self) {
         let legacy: Vec<_> = self
             .tracks
