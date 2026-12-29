@@ -23,9 +23,11 @@ pub use binding::{
     BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use tracks::{
-    proposal_patch_ids_digest, validate_track_name, ComposedProposalResult, PersistedTrackState,
-    Proposal, ProposalApprovalRecord, ProposalEvent, ProposalEventKind, ProposalHook,
-    SecretScopeConfig, TrackDefinition, TrackManager, TrackState, TrackUpdate, TracksConfig,
+    proposal_patch_ids_digest, validate_track_name, ComposedProposalResult,
+    IncompleteProposalRefresh, IncompleteRefreshReason, PersistedTrackState, Proposal,
+    ProposalApprovalRecord, ProposalEvent, ProposalEventKind, ProposalHook, RefreshOptions,
+    RefreshReport, RefreshStateKind, SecretScopeConfig, SpeculativeProposalResult,
+    SpeculativeRefreshReport, TrackDefinition, TrackManager, TrackState, TrackUpdate, TracksConfig,
     VerificationTier,
 };
 pub use events::{

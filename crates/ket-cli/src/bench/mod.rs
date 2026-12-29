@@ -1,6 +1,7 @@
 mod agents;
 mod mcp;
 mod mcp_relay;
+mod proposals;
 mod scale;
 mod vcs;
 
@@ -25,6 +26,7 @@ pub(super) enum Suite {
     A,
     B,
     Mcp,
+    Proposals,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
@@ -133,7 +135,7 @@ impl Report<'_> {
             writeln!(md, "- {name} = {value}")?;
         }
         writeln!(md, "- Samples per node tier = {}", self.options.samples)?;
-        for suite in [Suite::A, Suite::B, Suite::Mcp] {
+        for suite in [Suite::A, Suite::B, Suite::Mcp, Suite::Proposals] {
             let mut rows: Vec<_> = self.rows.iter().filter(|r| r.suite == suite).collect();
             if rows.is_empty() {
                 continue;
@@ -143,6 +145,7 @@ impl Report<'_> {
                 Suite::A => "Suite A",
                 Suite::B => "Suite B",
                 Suite::Mcp => "Suite MCP",
+                Suite::Proposals => "Suite Proposals",
                 Suite::All => "Suite All",
             };
             writeln!(md, "\n## {suite_heading}\n")?;
@@ -162,6 +165,7 @@ impl Report<'_> {
                         let v = &row.metrics[*key];
                         match v {
                             Value::String(s) => write!(md, " {s} |")?,
+                            Value::Bool(b) => write!(md, " {b} |")?,
                             _ => match v.as_f64() {
                                 Some(x) if v.is_f64() => write!(md, " {x:.3} |")?,
                                 Some(_) => write!(md, " {v} |")?,
@@ -202,7 +206,7 @@ impl Options {
                 environment.insert("jj + Mergiraf", "skipped (enable with --jj)".into());
             }
         }
-        if self.suite == Suite::Mcp {
+        if matches!(self.suite, Suite::Mcp | Suite::Proposals) {
             environment.insert(
                 "build profile",
                 if cfg!(debug_assertions) {
@@ -238,6 +242,9 @@ impl Options {
         }
         if self.suite == Suite::Mcp {
             mcp::run(&mut report)?;
+        }
+        if self.suite == Suite::Proposals {
+            proposals::run(&mut report)?;
         }
         let json = serde_json::to_string_pretty(&report)?;
         let markdown = report.markdown()?;

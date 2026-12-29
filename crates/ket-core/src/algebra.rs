@@ -40,10 +40,14 @@ pub fn classify_op_pair(op1: &GraphOp, op2: &GraphOp) -> PairRelation {
         | (GraphOp::RenameSymbol { .. }, GraphOp::SetProjection { .. })
         | (GraphOp::SetProjection { .. }, GraphOp::RenameSymbol { .. })
         | (GraphOp::MoveNode { .. }, GraphOp::RenameSymbol { .. }) => PairRelation::Commutes,
-        (GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. }, _)
-        | (_, GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. }) => {
-            PairRelation::StructuralConflict
-        }
+        (
+            GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. },
+            _,
+        )
+        | (
+            _,
+            GraphOp::AddNode { .. } | GraphOp::RemoveNode { .. } | GraphOp::SetProjection { .. },
+        ) => PairRelation::StructuralConflict,
         (GraphOp::RenameSymbol { new_name: a, .. }, GraphOp::RenameSymbol { new_name: b, .. }) => {
             if a == b {
                 PairRelation::Commutes
@@ -171,6 +175,22 @@ fn try_commute_secret_env_mutations(
 /// - Concurrent `MutateBody`/`ChangeContract` on the same node form an explicit `A ⊕ B` `SuperpositionNode`.
 /// - Broken `Assumption`s (including cross-language `tauri_command` IPC contracts!) surface as `CausalConflict`s.
 pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatchSetResult {
+    apply_patch_set_with_mode(base, patches, true)
+}
+
+/// Evaluate conflicts for `patches` onto `base` without recomputing Merkle trie hashes.
+pub(crate) fn apply_patch_set_conflicts_only(
+    base: &SemanticGraph,
+    patches: &[CausalPatch],
+) -> ApplyPatchSetResult {
+    apply_patch_set_with_mode(base, patches, false)
+}
+
+fn apply_patch_set_with_mode(
+    base: &SemanticGraph,
+    patches: &[CausalPatch],
+    compute_merkle: bool,
+) -> ApplyPatchSetResult {
     if let Some(patch) = patches
         .iter()
         .find(|p| p.intent.starts_with(crate::schema_change::PREFIX))
@@ -182,7 +202,7 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
                 return Err("migration needs an isolated transaction".into());
             }
             receipt.prepare(&mut staged, &mut normalized)?;
-            let mut result = apply_operations(&staged, &[normalized]);
+            let mut result = apply_operations(&staged, &[normalized], compute_merkle);
             if !result.structural_conflicts.is_empty()
                 || !result.causal_conflicts.is_empty()
                 || !result.superpositions.is_empty()
@@ -209,10 +229,14 @@ pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPa
             }],
         });
     }
-    apply_operations(base, patches)
+    apply_operations(base, patches, compute_merkle)
 }
 
-fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatchSetResult {
+fn apply_operations(
+    base: &SemanticGraph,
+    patches: &[CausalPatch],
+    compute_merkle: bool,
+) -> ApplyPatchSetResult {
     let mut graph = base.clone();
     let mut structural_conflicts = Vec::new();
     let mut superpositions = Vec::new();
@@ -404,10 +428,11 @@ fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatch
         }
     }
 
-    let defer_merkle = indexed_ops.len() > 1;
+    let defer_merkle = !compute_merkle || indexed_ops.len() > 1;
     if indexed_ops.len() == 1 && superposed_nodes.is_empty() {
         let (p, op) = indexed_ops[0];
-        if let Err(err) = graph.apply_op_with_mode(op, false) {
+        let single_defer = !compute_merkle && !matches!(op, GraphOp::RemoveNode { .. });
+        if let Err(err) = graph.apply_op_with_mode(op, single_defer) {
             let kind = if matches!(op, GraphOp::AddNode { .. }) {
                 StructuralConflictKind::DuplicateName
             } else {
@@ -496,7 +521,7 @@ fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatch
                 }
             }
         }
-        if defer_merkle {
+        if defer_merkle && (compute_merkle || has_remove) {
             graph.rehash_dirty();
         }
         if has_remove {
@@ -647,8 +672,9 @@ fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatch
     }
 
     if has_add || has_body_write {
-        let mut needs_full_dangling_scan =
-            has_duplicate_target || !superposed_nodes.is_empty() || !structural_conflicts.is_empty();
+        let mut needs_full_dangling_scan = has_duplicate_target
+            || !superposed_nodes.is_empty()
+            || !structural_conflicts.is_empty();
         if !needs_full_dangling_scan {
             for &(_, op) in &indexed_ops {
                 let target_and_refs = match op {
@@ -829,14 +855,12 @@ fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatch
                                 }
                                 map
                             });
-                            writers
-                                .get(node_id.as_str())
-                                .map_or_default(|ids| {
-                                    ids.iter()
-                                        .filter(|&&pid| pid != p.id.as_str())
-                                        .map(|&pid| pid.to_string())
-                                        .collect()
-                                })
+                            writers.get(node_id.as_str()).map_or_default(|ids| {
+                                ids.iter()
+                                    .filter(|&&pid| pid != p.id.as_str())
+                                    .map(|&pid| pid.to_string())
+                                    .collect()
+                            })
                         }
                         crate::types::Assumption::Query { .. } => {
                             if all_patches_active {

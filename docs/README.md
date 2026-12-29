@@ -43,3 +43,4 @@ If you want command-by-command usage instructions rather than architecture expla
 - [Git bridge and native filesystem sync](../SYNC.md)
 - [Running and interpreting benchmarks](../BENCHMARKS.md)
 - [Authenticated MCP latency & verified-change benchmark study](mcp-latency-benchmark.md)
+- [Live Proposal auto-rebase scale & latency study](proposal-refresh-benchmark.md)

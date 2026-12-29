@@ -3887,6 +3887,30 @@ impl KetWorkspaceServer {
         )
     }
 
+    /// Speculatively evaluate refreshing active proposals against `candidate_patches` on `target_track`
+    /// without mutating confirmed workspace tracks, proposals, approvals, or emitted events.
+    pub fn preview_proposal_refresh(
+        &self,
+        target_track: &str,
+        candidate_patches: &[CausalPatch],
+    ) -> ket_core::SpeculativeRefreshReport {
+        let mut candidate_track_patches = BTreeMap::new();
+        if let Some(track) = self.tracks.tracks.get(target_track) {
+            let mut next_ids = track.patch_ids.clone();
+            for patch in candidate_patches {
+                if !next_ids.contains(&patch.id) {
+                    next_ids.push(patch.id.clone());
+                }
+            }
+            candidate_track_patches.insert(target_track.to_string(), next_ids);
+        }
+        self.tracks.speculative_refresh_proposals(
+            &candidate_track_patches,
+            candidate_patches,
+            ket_core::RefreshOptions::default(),
+        )
+    }
+
     fn verify_track_transition_for_track(
         &self,
         base_ids: &[String],
@@ -3898,9 +3922,32 @@ impl KetWorkspaceServer {
             self.registry.relink_incremental(graph, &touched).map(|_| ())
         };
         let base_graph = self.tracks.materialize_graph_with(base_ids, relink_step)?;
-        let candidate_graph = self
-            .tracks
-            .materialize_graph_with(merged_ids, relink_step)?;
+        let candidate_graph = if merged_ids.starts_with(base_ids) {
+            let mut graph = base_graph.clone();
+            for pid in &merged_ids[base_ids.len()..] {
+                let Some(patch) = self.tracks.patch_catalog.get(pid) else {
+                    continue;
+                };
+                let res = ket_core::apply_patch_set(&graph, std::slice::from_ref(patch));
+                if !res.structural_conflicts.is_empty()
+                    || !res.superpositions.is_empty()
+                    || !res.causal_conflicts.is_empty()
+                {
+                    return Err(format!(
+                        "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                        res.structural_conflicts.len(),
+                        res.superpositions.len(),
+                        res.causal_conflicts.len()
+                    ));
+                }
+                graph = res.graph;
+                relink_step(&mut graph, patch)?;
+            }
+            graph
+        } else {
+            self.tracks
+                .materialize_graph_with(merged_ids, relink_step)?
+        };
         self.verify_selected_graph(&base_graph, &candidate_graph, merged_ids, target_track)
     }
 

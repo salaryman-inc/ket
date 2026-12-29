@@ -49,6 +49,18 @@ KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs --mock --latency 
 node benchmarks/mcp-latency/verify.mjs target/mcp-task
 ```
 
+## Suite Proposals (Live Proposal Auto-Rebase Scale Ladder)
+
+[Live Proposal auto-rebase scale and latency study](docs/proposal-refresh-benchmark.md) benchmarks `TrackManager::refresh_all_proposals` and hosted cold-hydration refresh across `10`, `100`, `1,000`, and `10,000` active Proposals, single and multi-Track (`4` Tracks) topologies, disjoint/mixed/overlapping changes, verification cache reuse (`#98`), speculative previews vs confirmed state, and provisional local (`50 ms`) and hosted (`100 ms`) engine p95 goals:
+
+```sh
+# Deterministic CI smoke fixture (10 & 100 Proposals)
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p ket-cli --test bench_proposals
+
+# Full 10 / 100 / 1,000 / 10,000 Proposal release ladder
+target/release/ket bench --suite proposals --samples 7 --out target/release-proposals
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.
