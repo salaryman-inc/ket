@@ -847,7 +847,7 @@ pub struct SemanticGraph {
     reverse_edges: PersistentMap<PersistentNodeSet>,
     by_assumed_resource: PersistentMap<PersistentNodeSet>,
     nodes_with_assumptions: PersistentNodeSet,
-    tombstones: PersistentMap<bool>,
+    tombstones: PersistentMap<Option<String>>,
     dependency_roots: BTreeMap<String, Arc<std::path::Path>>,
     project_root: Option<Arc<std::path::Path>>,
     store_root: Option<Arc<std::path::Path>>,
@@ -1042,14 +1042,28 @@ impl SemanticGraph {
         };
         self.unindex_node(&old);
         self.tombstones.mutate_entry(id, |slot| {
-            *slot = Some(Arc::new(true));
+            *slot = Some(Arc::new(None));
         });
         self.nodes.remove_with_hash(id, &kh)
     }
 
     /// Returns `true` if `id` was previously removed and reserved as a tombstone.
     pub fn is_tombstoned(&self, id: &str) -> bool {
-        self.tombstones.get(id).copied().unwrap_or(false)
+        self.tombstones.get(id).is_some()
+    }
+
+    pub(crate) fn reserve_migration_id(&mut self, id: &str, digest: &str) {
+        self.tombstones
+            .mutate_entry(id, |slot| *slot = Some(Arc::new(Some(digest.to_owned()))));
+    }
+
+    pub(crate) fn can_restore_migration(&self, n: &SemanticNode) -> bool {
+        self.tombstones.get(&n.id).and_then(Option::as_ref)
+            == Some(&crate::schema_change::digest(n))
+    }
+
+    pub(crate) fn release_migration_id(&mut self, id: &str) {
+        self.tombstones.mutate_entry(id, |slot| *slot = None);
     }
 
     /// Allocate a fresh, unique opaque `NodeId` that collides with neither live nodes nor tombstones.

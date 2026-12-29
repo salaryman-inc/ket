@@ -321,6 +321,29 @@ fn assign(n: &mut SemanticNode, id: &str, path: &str, key: &str, kind: NodeKind)
     n.contract.behavior_tags = vec![id.into()];
 }
 
+/// A promoted document keeps its original opaque root across subsequent handler changes.
+fn document<'a>(graph: &'a SemanticGraph, id: &str, path: &str) -> Option<&'a SemanticNode> {
+    let language = crate::resource_language_for_adapter(id);
+    let mut found = graph.find_by_name(path).into_iter().filter(|n| {
+        n.kind == NodeKind::ResourceDocument
+            && n.language == language
+            && n.file_path.as_deref() == Some(path)
+    });
+    let root = found.next()?;
+    (found.next().is_none() && (root.id == node_id(id, path, "") || root.id.starts_with("asset_")))
+        .then_some(root)
+}
+
+fn retain_root(graph: &SemanticGraph, id: &str, path: &str, parsed: &mut ResourceIngestOutput) {
+    if let Some(root) = document(graph, id, path) {
+        for n in &mut parsed.nodes {
+            if n.kind == NodeKind::ResourceDocument {
+                n.id.clone_from(&root.id);
+            }
+        }
+    }
+}
+
 fn layout(node: &SemanticNode) -> Result<Layout, String> {
     let doc: Layout = serde_json::from_str(&node.body).map_err(|e| e.to_string())?;
     doc.validate()?;
@@ -337,15 +360,18 @@ pub fn restore(
 ) -> Result<ProjectedResource, String> {
     let language = crate::resource_language_for_adapter(id);
     let get = |key: &str, kind: NodeKind| {
-        graph
-            .get_node(&node_id(id, path, key))
-            .filter(|n| {
-                n.language == language
-                    && n.file_path.as_deref() == Some(path)
-                    && n.kind == kind
-                    && (key.is_empty() || n.name == key)
-            })
-            .ok_or_else(|| format!("Missing or invalid resource entity {path}#{key}"))
+        (if key.is_empty() {
+            document(graph, id, path)
+        } else {
+            graph.get_node(&node_id(id, path, key))
+        })
+        .filter(|n| {
+            n.language == language
+                && n.file_path.as_deref() == Some(path)
+                && n.kind == kind
+                && (key.is_empty() || n.name == key)
+        })
+        .ok_or_else(|| format!("Missing or invalid resource entity {path}#{key}"))
     };
     let doc = layout(get("", NodeKind::ResourceDocument)?)?;
     let mut bytes = Vec::new();
@@ -386,7 +412,7 @@ pub fn contracts(
         }
         let path = node.file_path.as_deref().ok_or("Missing document path")?;
         ket_core::validate_node_paths(node)?;
-        if node.id != node_id(id, path, "") || node.name != path {
+        if document(graph, id, path) != Some(node) || node.name != path {
             return Err("Invalid resource document identity".into());
         }
         let doc = layout(node)?;
@@ -457,7 +483,7 @@ impl Handler {
                 return Err(format!("{} rejected {path}", self.id));
             }
             {
-                let parsed = self.partition(
+                let mut parsed = self.partition(
                     "ingest",
                     &ResourceIngestInput {
                         relative_path: path,
@@ -467,6 +493,7 @@ impl Handler {
                         codec_registry: &codecs,
                     },
                 )?;
+                retain_root(graph, &self.id, path, &mut parsed);
                 if parsed.nodes.len()
                     != graph
                         .nodes
@@ -567,7 +594,7 @@ impl ResourceAdapter for Handler {
             let codecs = StorageCodecRegistry::default();
             if let Some(n) = g.find_asset_by_path(path) {
                 crate::asset_bytes_with_store(n, store.as_ref(), &codecs)
-            } else if g.get_node(&node_id(&self.id, path, "")).is_some() {
+            } else if document(g, &self.id, path).is_some() {
                 restore(g, &self.id, path, store.as_ref(), &codecs).map(|f| f.bytes)
             } else {
                 Ok(vec![])
@@ -615,13 +642,14 @@ impl ResourceAdapter for Handler {
         };
         if !old.is_empty() {
             let current = restore(graph, &self.id, path, store, codecs)?;
-            let original = self.partition(
+            let mut original = self.partition(
                 "ingest",
                 &ResourceIngestInput {
                     bytes: &current.bytes,
                     ..input
                 },
             )?;
+            retain_root(graph, &self.id, path, &mut original);
             if original.nodes.len() != old.len()
                 || original.nodes.iter().any(|n| {
                     old.get(&n.id)
@@ -633,7 +661,8 @@ impl ResourceAdapter for Handler {
                 );
             }
         }
-        let parsed = self.partition(if old.is_empty() { "ingest" } else { "bind" }, &input)?;
+        let mut parsed = self.partition(if old.is_empty() { "ingest" } else { "bind" }, &input)?;
+        retain_root(graph, &self.id, path, &mut parsed);
         let mut candidate = graph.clone();
         let mut ops = vec![];
         let mut diff = ResourceDiffSummary {

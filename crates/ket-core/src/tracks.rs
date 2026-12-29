@@ -1736,6 +1736,12 @@ impl TrackManager {
                             )
                         })
                     {
+                        if [in_patch, dst_patch]
+                            .iter()
+                            .any(|p| p.intent.starts_with(crate::schema_change::PREFIX))
+                        {
+                            return Err(format!("Migration conflict on {target} between {in_pid} and {dst_pid}. Reconcile against the original base"));
+                        }
                         return Err(format!(
                             "Cannot integrate cleanly: incoming patch {in_pid} conflicts with destination-only patch {dst_pid} on node {target}"
                         ));

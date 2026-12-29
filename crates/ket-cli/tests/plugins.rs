@@ -574,3 +574,438 @@ fn signed_resource_edit_optional_view_and_disconnected_restore() {
         original.as_bytes()
     );
 }
+
+fn migration_workspace(
+    id: &str,
+    ext: &str,
+    bytes: &[u8],
+    files: &[(&str, &[u8])],
+) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let src = dir.path().join("catalog");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&src).unwrap();
+    for (path, data) in files {
+        fs::write(root.join(path), data).unwrap();
+    }
+    ket(&root, &["init"], true);
+    ket(&root, &["track", "create", "frozen"], true);
+    let key = ActorKeyPair::generate("publisher").unwrap();
+    fs::write(src.join("handler.py"), bytes).unwrap();
+    let one = release(&key, id, "1.0.0", ext, "handler.py", bytes);
+    let mut three = release(&key, id, "3.0.0", ext, "handler.py", bytes);
+    three.package.semantic_schema = 3;
+    three.signature = key.sign_bytes(&three.package.payload().unwrap()).unwrap();
+    let mut catalog = vec![one, three];
+    if id == "toy" {
+        for (version, code) in [
+            ("1.1.0", [bytes, b"\n"].concat()),
+            (
+                "1.2.0",
+                std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace("exported=True", "exported=False")
+                    .into_bytes(),
+            ),
+            (
+                "1.3.0",
+                std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace("]) for f in p[\"files\"]]", "]*2) for f in p[\"files\"]]")
+                    .into_bytes(),
+            ),
+        ] {
+            let file = format!("toy-{version}.py");
+            fs::write(src.join(&file), &code).unwrap();
+            catalog.push(release(&key, id, version, ext, &file, &code));
+        }
+    }
+    if id == "records" {
+        let replacement = std::str::from_utf8(bytes)
+            .unwrap()
+            .replace("id=\"records\"", "id=\"ledger\"")
+            .replace("semanticSchema=1", "semanticSchema=4")
+            .replace("    data = b", r#"    if method == "plugin/migrate":
+        return {n["id"]: [m["id"] for m in params["after"] if n["name"] == m["name"]] for n in params["before"]}
+    data = b"#);
+        fs::write(src.join("ledger.py"), &replacement).unwrap();
+        let mut ledger = release(
+            &key,
+            "ledger",
+            "4.0.0",
+            ext,
+            "ledger.py",
+            replacement.as_bytes(),
+        );
+        ledger.package.semantic_schema = 4;
+        ledger.package.capabilities.insert("migrate".into());
+        ledger.signature = key.sign_bytes(&ledger.package.payload().unwrap()).unwrap();
+        catalog.push(ledger);
+    }
+    fs::write(
+        src.join("index.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+    ket(
+        &root,
+        &[
+            "plugin",
+            "source",
+            "add",
+            "local",
+            src.to_str().unwrap(),
+            "--public-key",
+            &key.public_key_b64,
+        ],
+        true,
+    );
+    ket(&root, &["plugin", "install", &format!("{id}@1.0.0")], true);
+    dir
+}
+
+fn migrate(root: &Path, args: &[&str]) -> serde_json::Value {
+    let mut cmd = vec!["plugin", "migrate"];
+    cmd.extend_from_slice(args);
+    serde_json::from_str(&ket(root, &cmd, true)).unwrap()
+}
+
+#[test]
+fn language_migration_preview_and_compensation() {
+    let bytes = b"fn foo() {}\n";
+    let dir = migration_workspace("toy", ".toy", TOY, &[("foo.toy", bytes)]);
+    let root = dir.path().join("repo");
+    let log = || fs::read(root.join(".ket/log.jsonl")).unwrap_or_default();
+    let before = log();
+    let preview = migrate(&root, &[]);
+    assert_eq!(preview, migrate(&root, &[]));
+    assert_eq!(log(), before);
+    let plan = preview["plan"].as_str().unwrap();
+    assert!(ket(&root, &["plugin", "migrate", "--apply", "bad"], false).contains("Stale"));
+    assert_eq!(log(), before);
+    let landed = migrate(&root, &["--apply", plan]);
+    assert!(landed["patch"].is_string());
+    assert!(ket(&root, &["plugin", "show", "--track", "frozen"], true).contains("null"));
+    assert!(ket(&root, &["plugin", "show", "--frontier", "F0"], true).contains("null"));
+    ket(&root, &["plugin", "install", "toy@3.0.0"], true);
+    let preview = migrate(&root, &[]);
+    let landed = migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    let patch = landed["patch"].as_str().unwrap();
+    let rollback = migrate(&root, &["--rollback", patch]);
+    let signed = log();
+    migrate(
+        &root,
+        &[
+            "--rollback",
+            patch,
+            "--apply",
+            rollback["plan"].as_str().unwrap(),
+        ],
+    );
+    assert!(log().starts_with(&signed));
+    assert!(ket(&root, &["plugin", "show"], true).contains("1.0.0"));
+    assert_eq!(fs::read(root.join("foo.toy")).unwrap(), bytes);
+}
+
+#[test]
+fn opaque_resource_migration_and_rollback() {
+    let bytes = b"key=@items.records#price\r\n";
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[("demo.records", bytes), ("items.records", b"price=42\n")],
+    );
+    let root = dir.path().join("repo");
+    let preview = migrate(&root, &[]);
+    let file = &preview["files"][0];
+    assert!(file["after"]
+        .as_array()
+        .unwrap()
+        .contains(&file["before"][0]));
+    let landed = migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    let patch = landed["patch"].as_str().unwrap();
+    let rollback = migrate(&root, &["--rollback", patch]);
+    migrate(
+        &root,
+        &[
+            "--rollback",
+            patch,
+            "--apply",
+            rollback["plan"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(fs::read(root.join("demo.records")).unwrap(), bytes);
+}
+
+#[test]
+fn migration_failures_preserve_state_and_resume() {
+    let dir = migration_workspace(
+        "toy",
+        ".toy",
+        TOY,
+        &[
+            ("a.toy", b"fn a() {}\n"),
+            ("broken.toy", b"missing function\n"),
+        ],
+    );
+    let root = dir.path().join("repo");
+    let log = || fs::read(root.join(".ket/log.jsonl")).unwrap_or_default();
+    let before = log();
+    assert!(ket(&root, &["plugin", "migrate"], false).contains("broken.toy"));
+    let cache = fs::read_dir(root.join(".ket/schema-prep"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(cache, b"corrupt").unwrap();
+    ket(&root, &["plugin", "migrate"], false);
+    let policy = dir.path().join("home/plugins/policy.json");
+    fs::write(&policy, r#"{"denyMigrationExclusions":true}"#).unwrap();
+    let args = ["plugin", "migrate", "--exclude", "broken.toy"];
+    assert!(ket(&root, &args, false).contains("denies"));
+    fs::remove_file(&policy).unwrap();
+    let preview = migrate(&root, &["--exclude", "broken.toy"]);
+    let plan = preview["plan"].as_str().unwrap();
+    let apply = [
+        "plugin",
+        "migrate",
+        "--exclude",
+        "broken.toy",
+        "--apply",
+        plan,
+    ];
+    fs::write(&policy, r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    assert!(ket(&root, &apply, false).contains("revoked"));
+    fs::remove_file(&policy).unwrap();
+    let worker = dir
+        .path()
+        .join("home/plugins/toy")
+        .join(ket_lang::sha512_hex(TOY))
+        .join("handler.py");
+    fs::write(&worker, b"corrupt").unwrap();
+    assert!(ket(&root, &apply, false).contains("SHA-512"));
+    fs::remove_file(&worker).unwrap();
+    ket(&root, &apply, false);
+    fs::write(&worker, TOY).unwrap();
+    assert_eq!(log(), before);
+    ket(&root, &apply, true);
+    assert_eq!(
+        fs::read(root.join("broken.toy")).unwrap(),
+        b"missing function\n"
+    );
+}
+
+#[test]
+fn migration_resource_replacement_and_plugin_free_replay() {
+    let data = b"key=\0\xff\n";
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[("demo.records", data)],
+    );
+    let root = dir.path().join("repo");
+    let preview = migrate(&root, &[]);
+    migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    ket(&root, &["plugin", "remove", "records"], true);
+    ket(&root, &["plugin", "install", "ledger"], true);
+    let preview = migrate(&root, &[]);
+    assert_eq!(preview["files"][0]["to"], "resource:plugin/ledger/4");
+    migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    fs::remove_dir_all(dir.path().join("home/plugins")).unwrap();
+    ket(
+        &root,
+        &[
+            "checkout",
+            "F2",
+            "--path",
+            "demo.records",
+            "--out",
+            "../restored",
+        ],
+        true,
+    );
+    assert_eq!(
+        fs::read(dir.path().join("restored/demo.records")).unwrap(),
+        data
+    );
+    assert!(ket(&root, &["plugin", "show", "--frontier", "F1"], true).contains("records"));
+}
+
+#[test]
+fn migration_rejects_failed_resource_check() {
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[
+            ("good.records", b"one=1\n"),
+            ("reject.records", b"two=INVALID\n"),
+        ],
+    );
+    let root = dir.path().join("repo");
+    let state = || fs::read(root.join(".ket/state.json")).unwrap();
+    let before = state();
+    assert!(ket(&root, &["plugin", "migrate"], false).contains("verification failed"));
+    assert_eq!(before, state());
+}
+
+#[test]
+fn migration_explicit_demotion_and_unsafe_rollback() {
+    let dir = migration_workspace("toy", ".toy", TOY, &[("foo.toy", b"fn foo() {}\n")]);
+    let root = dir.path().join("repo");
+    let preview = migrate(&root, &[]);
+    let landed = migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    fs::write(root.join("foo.toy"), "fn foo() { green }\n").unwrap();
+    ket(&root, &["land", "-m", "subsequent edit"], true);
+    assert!(ket(
+        &root,
+        &[
+            "plugin",
+            "migrate",
+            "--rollback",
+            landed["patch"].as_str().unwrap()
+        ],
+        false
+    )
+    .contains("Unsafe rollback"));
+    ket(&root, &["plugin", "remove", "toy"], true);
+    let policy = dir.path().join("home/plugins/policy.json");
+    fs::write(&policy, r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    assert!(ket(&root, &["plugin", "migrate"], false).contains("revoked"));
+    assert!(ket(&root, &["plugin", "show"], true).contains("toy"));
+    fs::remove_file(policy).unwrap();
+    let preview = migrate(&root, &[]);
+    assert_eq!(preview["files"][0]["to"], "asset");
+    migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    assert_eq!(
+        fs::read(root.join("foo.toy")).unwrap(),
+        b"fn foo() { green }\n"
+    );
+}
+
+#[test]
+fn migration_signed_track_replay_and_outstanding_line_edits() {
+    use ket_core::{GraphOp, SemanticGraph, TrackDefinition, TrackManager};
+    let bytes = b"fn foo() {}\n";
+    let dir = migration_workspace(
+        "toy",
+        ".toy",
+        TOY,
+        &[("foo.toy", bytes), ("notes.txt", b"start\n")],
+    );
+    let root = dir.path().join("repo");
+    let preview = migrate(&root, &[]);
+    let plan = preview["plan"].as_str().unwrap();
+    ket(&root, &["track", "create", "later"], true);
+    assert!(ket(&root, &["plugin", "migrate", "--apply", plan], false).contains("Stale"));
+    let preview = migrate(&root, &[]);
+    let migrated = migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    let ws = ket_daemon::KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        ket_daemon::McpProfile::Full,
+        Some(dir.path().join("home")),
+    )
+    .unwrap();
+    let signer = ws.local_signer().unwrap();
+    let migration = ws.tracks.patch_catalog[migrated["patch"].as_str().unwrap()].clone();
+    assert!(ket_crypto::verify_patch_signature(&migration, &signer));
+    let original = ket_lang::asset_node("foo.toy", bytes);
+    let notes = ket_lang::asset_node("notes.txt", b"start\n");
+    let base = SemanticGraph::new([original.clone(), notes.clone()]);
+    assert_eq!(base.merkle_root_hex(), preview["baseRoot"]);
+    let replay = ket_core::apply_patch_set(&base, std::slice::from_ref(&migration));
+    assert_eq!(replay.graph.merkle_root_hex(), preview["targetRoot"]);
+    let mut broken = migration.clone();
+    let mut receipt = ket_core::schema_change::Receipt::read(&broken).unwrap();
+    receipt
+        .lineage
+        .insert(original.id.clone(), [notes.id.clone()].into());
+    broken.intent = receipt.encode().unwrap();
+    let rejected = ket_core::apply_patch_set(&base, &[broken]);
+    assert!(!rejected.structural_conflicts.is_empty());
+    assert_eq!(rejected.graph, base);
+    let mut tracks = TrackManager::new(base);
+    for name in ["old-lines", "migrated", "compatible"] {
+        tracks
+            .create_track(name, None, TrackDefinition::default())
+            .unwrap();
+    }
+    tracks
+        .tracks
+        .get_mut("migrated")
+        .unwrap()
+        .patch_ids
+        .push(migration.id.clone());
+    tracks.record_patch(migration.clone());
+    for (name, node_id) in [("old-lines", original.id), ("compatible", notes.id)] {
+        let mut incoming = migration.clone();
+        incoming.id = name.into();
+        incoming.intent = "Line change".into();
+        incoming.mutates = vec![GraphOp::MutateBody {
+            node_id,
+            new_body: "later\n".into(),
+            new_edges: vec![],
+            new_blob_ref: None,
+            new_symbol_spans: Some(vec![]),
+        }];
+        incoming.authorization = None;
+        ket_crypto::sign_patch(&mut incoming, &signer).unwrap();
+        tracks.record_patch(incoming.clone());
+        tracks
+            .tracks
+            .get_mut(name)
+            .unwrap()
+            .patch_ids
+            .push(name.into());
+        let result = tracks.track_integration_plan(name, "migrated");
+        if name == "old-lines" {
+            assert!(result.unwrap_err().contains("Migration conflict"));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(tracks.patch_catalog[name], incoming);
+    }
+}
+
+#[test]
+fn migration_compatibility_fixtures_and_reused_schema() {
+    let bytes = b"fn foo() {}\n";
+    let dir = migration_workspace("toy", ".toy", TOY, &[("foo.toy", bytes)]);
+    let root = dir.path().join("repo");
+    let preview = migrate(&root, &[]);
+    fs::write(root.join("foo.toy"), "pending\n").unwrap();
+    assert!(ket(
+        &root,
+        &[
+            "plugin",
+            "migrate",
+            "--apply",
+            preview["plan"].as_str().unwrap()
+        ],
+        false
+    )
+    .contains("Migration conflict"));
+    fs::write(root.join("foo.toy"), bytes).unwrap();
+    migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
+    ket(&root, &["plugin", "install", "toy@1.1.0"], true);
+    let next = migrate(&root, &[]);
+    assert_eq!(next["pinOnly"], true);
+    migrate(&root, &["--apply", next["plan"].as_str().unwrap()]);
+    ket(&root, &["plugin", "install", "toy@1.3.0"], true);
+    assert!(ket(&root, &["plugin", "migrate"], false).contains("Ambiguous duplicate"));
+    ket(&root, &["plugin", "install", "toy@1.2.0"], true);
+    let next = migrate(&root, &[]);
+    assert_eq!(next["pinOnly"], false);
+    let log = || fs::read(root.join(".ket/log.jsonl")).unwrap();
+    let before = log();
+    ket(&root, &["land", "-m", "incorrect pin-only change"], false);
+    assert_eq!(before, log());
+    let next = migrate(&root, &["--refresh"]);
+    migrate(&root, &["--apply", next["plan"].as_str().unwrap()]);
+    assert_eq!(fs::read(root.join("foo.toy")).unwrap(), bytes);
+}

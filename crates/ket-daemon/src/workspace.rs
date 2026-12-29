@@ -19,6 +19,7 @@ mod probes;
 mod read;
 mod readonly;
 mod response;
+mod schema_change;
 mod secrets;
 mod superposition;
 mod text;
@@ -1575,6 +1576,9 @@ impl Checks<'_> {
                 || self.deps.has_dependencies(graph))
         {
             return deps::failure("Verification failed (fail-closed): isolated runner unavailable".into());
+        }
+        if let Err(reason) = schema_change::check_pin_edit(&repo.graph, graph, patches) {
+            return deps::failure(reason);
         }
         let portable = match crate::plugins::verification_registry(&repo.graph, graph) {
             Ok(value) => value,
@@ -4047,6 +4051,7 @@ impl KetWorkspaceServer {
                 self.unsafe_unsandboxed_witnesses,
             )
         };
+        schema_change::check_pin_edit(base_graph, candidate_graph, &track_patches)?;
         let portable = match crate::plugins::verification_registry(base_graph, candidate_graph) {
             Ok(value) => value,
             Err(reason) => return Ok((deps::failure(reason), true)),

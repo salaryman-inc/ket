@@ -10,6 +10,7 @@ pub mod merkle;
 pub mod migration;
 pub mod path_safety;
 pub mod redaction;
+pub mod schema_change;
 pub mod secrets;
 pub mod solver;
 pub mod telemetry;

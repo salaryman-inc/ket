@@ -310,6 +310,18 @@ impl ExternalPluginAdapter {
         Ok((scratch, program, owned_args))
     }
 
+    /// A migration worker may propose lineage only. The host validates both ends.
+    pub fn migration_lineage(
+        &self,
+        params: &Value,
+    ) -> Result<std::collections::BTreeMap<String, BTreeSet<String>>, String> {
+        if self.capabilities()?.protocol != V2 {
+            return Err("Migration requires v2".into());
+        }
+        let (reply, _) = self.invoke_rpc("plugin/migrate", params, None)?;
+        serde_json::from_value(reply).map_err(|e| e.to_string())
+    }
+
     fn invoke_rpc(
         &self,
         method: &str,
@@ -576,7 +588,11 @@ impl LanguageAdapter for ExternalPluginAdapter {
             }
         }
 
+        let count = nodes.len();
         let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
+        if graph.nodes.len() != count {
+            return Err("Ambiguous duplicate declaration identity".into());
+        }
         Ok(LanguageIngestOutput {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -916,7 +932,12 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
     };
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = crate::files::write_output_file(dir.path(), &format!("example{ext}"), &source)?;
-    let mut graph = adapter.ingest_files(dir.path(), &[path])?.graph;
+    let mut graph = adapter
+        .ingest_files(dir.path(), std::slice::from_ref(&path))?
+        .graph;
+    if adapter.ingest_files(dir.path(), &[path])?.graph != graph {
+        return Err("Nondeterministic language identities or interpretation".into());
+    }
     let node = graph.nodes.values().next().ok_or("No declaration")?.clone();
     if graph.nodes.len() != 1
         || !node.is_span_indexed()
