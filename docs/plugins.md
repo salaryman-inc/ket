@@ -80,3 +80,5 @@ Use JSON-RPC 2.0 with numeric IDs. The initial `plugin/capabilities` probe close
 * Advertise `structuralMerge: "ket.merge/v1"` to receive `plugin/merge` with `protocol`, verified `base` and sorted `variants`. Return a `status` of `abstain`, `incompatible` or `candidate`. Candidates include `code` and `units`, one array of ordered, nonempty UTF-8 byte ranges (`start`, exclusive `end`) for the base, each variant and the candidate. The host reconstructs bytes from the inputs, checks boundaries and rebinds the declaration before resolution. Unsupported or invalid replies leave the conflict unresolved.
 
 Measure steady-state IPC with `cargo test -p ket-lang --test plugin_v2 -- --nocapture`. It prints the mean of 500 bind calls on a generated 500-file repository after warmup.
+
+See [Changing a tracked handler](plugin-migrations.md) for preview, schema upgrades, retirement and compensating rollback.

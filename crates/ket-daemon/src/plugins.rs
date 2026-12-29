@@ -192,7 +192,7 @@ impl Package {
             .or_else(|| self.platforms.get("any"))
             .ok_or_else(|| format!("No {platform} build of {}", self.id))
     }
-    fn matches(&self, path: &str, bytes: &[u8]) -> bool {
+    pub(crate) fn matches(&self, path: &str, bytes: &[u8]) -> bool {
         self.extensions
             .iter()
             .any(|ext| path.to_ascii_lowercase().ends_with(ext))
@@ -243,7 +243,12 @@ impl Source {
             || p.capabilities.iter().any(|c| {
                 !matches!(
                     c.as_str(),
-                    "language" | "resource" | "resource.diff" | "resource.inspect" | "codec"
+                    "language"
+                        | "resource"
+                        | "resource.diff"
+                        | "resource.inspect"
+                        | "codec"
+                        | "migrate"
                 )
             })
             || (p.capabilities.contains("language") && p.extensions.is_empty())
@@ -305,9 +310,53 @@ struct Policy {
     revoked: BTreeSet<String>,
     publishers: Option<BTreeSet<String>>,
     capabilities: Option<BTreeSet<String>>,
+    deny_migration_exclusions: bool,
 }
 
 impl Manager {
+    pub(crate) fn migration_worker(
+        &self,
+        req: &Requirement,
+    ) -> Result<ket_lang::ExternalPluginAdapter> {
+        let p = &req.release.package;
+        if !p.capabilities.contains("migrate") {
+            return Err("Migration hook not approved".into());
+        }
+        ket_lang::ExternalPluginAdapter::new_resource(
+            ExternalLanguagePluginPin {
+                id: p.id.clone(),
+                extensions: p.extensions.clone(),
+                expected_sha512: p.artifact()?.sha512.clone(),
+                entry_path: self.validate(req)?.display().to_string(),
+            },
+            ket_lang::SandboxPolicy::default().with_unsafe_allow_unsandboxed(false),
+        )
+    }
+
+    pub(crate) fn migration_policy(&self, exclusions: bool) -> Result<String> {
+        let mut bytes = Vec::new();
+        let mut files = vec![self.home.join("policy.json")];
+        if let Some(path) = env::var_os("KET_ORG_PLUGIN_POLICY") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("Expected absolute organization policy path".into());
+            }
+            files.push(path);
+        }
+        for (i, path) in files.iter().enumerate() {
+            if i == 0 && !path.exists() {
+                continue;
+            }
+            let data = fs::read(path).map_err(err)?;
+            let policy: Policy = serde_json::from_slice(&data).map_err(err)?;
+            if exclusions && policy.deny_migration_exclusions {
+                return Err("Policy denies migration exclusions".into());
+            }
+            bytes.push(sha512_hex(&data));
+        }
+        Ok(sha512_hex(bytes.join(",").as_bytes()))
+    }
+
     fn publisher(&self, source: &str) -> Result<String> {
         Ok(sha512_hex(
             self.sources
@@ -492,7 +541,8 @@ impl Manager {
         }
         let p = &req.release.package;
         if !matches!(p.protocol.as_str(), "ket.plugin/v1" | "ket.plugin/v2")
-            || p.semantic_schema != 1
+            || p.semantic_schema == 0
+            || (p.semantic_schema != 1 && p.protocol != ket_lang::plugin::V2)
             || p.storage_version != 1
         {
             return Err(format!("Incompatible plugin pin {}", p.id));

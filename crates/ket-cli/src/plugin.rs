@@ -21,6 +21,8 @@ pub(super) struct Args {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Preview a schema transition or apply the exact reviewed digest.
+    Migrate(Box<Migration>),
     Source {
         #[command(subcommand)]
         action: Source,
@@ -65,6 +67,20 @@ enum Command {
         #[arg(long)]
         fixture: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args)]
+struct Migration {
+    #[arg(long)]
+    apply: Option<String>,
+    #[arg(long,conflicts_with_all=["exclude","lineage"])]
+    rollback: Option<String>,
+    #[arg(long)]
+    exclude: Vec<String>,
+    #[arg(long)]
+    lineage: Option<PathBuf>,
+    #[arg(long)]
+    refresh: bool,
 }
 
 #[derive(clap::Subcommand)]
@@ -228,6 +244,35 @@ impl Args {
         }
         let syncing = matches!(self.command, Command::Sync { .. });
         match self.command {
+            Command::Migrate(args) => {
+                if !workspace {
+                    return Err("Expected an initialized workspace".into());
+                }
+                let mut ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
+                let proposal = if args.rollback.is_none() {
+                    let mut c = read_contract(root)?;
+                    c.opaque.extend(args.exclude);
+                    Some(c)
+                } else {
+                    None
+                };
+                let lineage = if let Some(file) = args.lineage {
+                    serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+                let result = ws.migrate_plugins(
+                    proposal,
+                    args.rollback.as_deref(),
+                    lineage,
+                    self.offline,
+                    args.refresh,
+                    args.apply.as_deref(),
+                )?;
+                println!("{result}");
+                return Ok(());
+            }
             Command::Show {
                 frontier,
                 since,

@@ -1171,6 +1171,22 @@ impl KetRepo {
 
             for op in &p.mutates {
                 let target_id = op.target_node_id();
+                if let Some(writer) = self
+                    .dag
+                    .concurrent_body_writer(target_id, p, current_frontier)
+                    .filter(|w| w.intent.starts_with(crate::schema_change::PREFIX))
+                {
+                    stale_structural.push(StructuralConflict {
+                        kind: StructuralConflictKind::DeleteVsModify,
+                        node_id: target_id.into(),
+                        patch_ids: vec![p.id.clone(), writer.id.clone()],
+                        reason: format!(
+                            "Migration conflict on {target_id}. Reconcile against {}",
+                            p.base_frontier
+                        ),
+                    });
+                    continue;
+                }
                 if !superseded_node_ops.is_empty()
                     && superseded_node_ops.contains(&(p.id.as_str(), target_id))
                 {

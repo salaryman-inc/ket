@@ -68,6 +68,9 @@ impl Contract {
             if op != Operation::Project && p.capabilities.contains("resource") {
                 grants.insert("resource".into());
             }
+            if op == Operation::Edit && p.capabilities.contains("migrate") {
+                grants.insert("migrate".into());
+            }
             if op == Operation::Edit && p.capabilities.contains("codec") {
                 grants.insert("codec".into());
             }

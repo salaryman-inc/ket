@@ -171,6 +171,48 @@ fn try_commute_secret_env_mutations(
 /// - Concurrent `MutateBody`/`ChangeContract` on the same node form an explicit `A ⊕ B` `SuperpositionNode`.
 /// - Broken `Assumption`s (including cross-language `tauri_command` IPC contracts!) surface as `CausalConflict`s.
 pub fn apply_patch_set(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatchSetResult {
+    if let Some(patch) = patches
+        .iter()
+        .find(|p| p.intent.starts_with(crate::schema_change::PREFIX))
+    {
+        let mut staged = base.clone();
+        let mut normalized = patch.clone();
+        let result = crate::schema_change::Receipt::read(patch).and_then(|receipt| {
+            if patches.len() != 1 {
+                return Err("migration needs an isolated transaction".into());
+            }
+            receipt.prepare(&mut staged, &mut normalized)?;
+            let mut result = apply_operations(&staged, &[normalized]);
+            if !result.structural_conflicts.is_empty()
+                || !result.causal_conflicts.is_empty()
+                || !result.superpositions.is_empty()
+            {
+                result.graph = base.clone();
+                return Ok(result);
+            }
+            for (id, digest) in receipt.before {
+                if result.graph.get_node(&id).is_none() {
+                    result.graph.reserve_migration_id(&id, &digest);
+                }
+            }
+            Ok(result)
+        });
+        return result.unwrap_or_else(|reason| ApplyPatchSetResult {
+            graph: base.clone(),
+            superpositions: vec![],
+            causal_conflicts: vec![],
+            structural_conflicts: vec![StructuralConflict {
+                kind: StructuralConflictKind::DeleteVsModify,
+                node_id: "ket.plugins".into(),
+                patch_ids: vec![patch.id.clone()],
+                reason: format!("Migration conflict: {reason}"),
+            }],
+        });
+    }
+    apply_operations(base, patches)
+}
+
+fn apply_operations(base: &SemanticGraph, patches: &[CausalPatch]) -> ApplyPatchSetResult {
     let mut graph = base.clone();
     let mut structural_conflicts = Vec::new();
     let mut superpositions = Vec::new();

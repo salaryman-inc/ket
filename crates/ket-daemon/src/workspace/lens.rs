@@ -1436,3 +1436,73 @@ fn reconcile(
     next.save(work_dir)?;
     Ok((updated, preserved))
 }
+
+/// Advance the local lens after a byte-preserving migration without rewriting any source.
+pub(super) fn advance_schema(
+    server: &KetWorkspaceServer,
+    previous: &str,
+    reviewed: Option<&str>,
+    receipt: &ket_core::schema_change::Receipt,
+) -> Result<(), String> {
+    fn replace<T>(path: &str, previous: &mut BTreeMap<String, T>, next: &mut BTreeMap<String, T>) {
+        previous.remove(path);
+        if let Some(value) = next.remove(path) {
+            previous.insert(path.into(), value);
+        }
+    }
+    let root = &server.source_dir;
+    if !root.join(".ket-lens/manifest.json").exists() {
+        return Ok(());
+    }
+    let mut manifest = LocalLensManifest::load(root)?;
+    if manifest.base_frontier != previous {
+        return Err("Lens has another base. Run ket sync".into());
+    }
+    let file = crate::plugins::FILE;
+    if file_sha512_streaming(root, file)?.as_deref() != reviewed {
+        return Err("Local plugin proposal changed during apply".into());
+    }
+    let frontier = server.repo.frontier_id();
+    let (mut next, files, _) = project(
+        &server.registry,
+        &server.repo.graph,
+        root,
+        &frontier,
+        &LensMaterializationMode::Eager,
+    )?;
+    for path in receipt.content.keys().map(String::as_str).chain([file]) {
+        if path != file
+            && (manifest.has_preserved_for(path)
+                || file_sha512_streaming(root, path)?.as_ref() != next.file_hashes.get(path))
+        {
+            return Err(format!(
+                "Migration conflict on local {path}. Reconcile against {previous}"
+            ));
+        }
+        replace(path, &mut manifest.file_hashes, &mut next.file_hashes);
+        replace(
+            path,
+            &mut manifest.base_declarations,
+            &mut next.base_declarations,
+        );
+        replace(
+            path,
+            &mut manifest.base_file_nodes,
+            &mut next.base_file_nodes,
+        );
+        replace(
+            path,
+            &mut manifest.base_node_names,
+            &mut next.base_node_names,
+        );
+        manifest.projection_hashes.remove(path);
+        manifest.lazy_assets.remove(path);
+    }
+    match files.get(file) {
+        Some(bytes) => write_file(root, file, bytes)?,
+        None if reviewed.is_some() => remove_file(root, file)?,
+        None => {}
+    }
+    manifest.base_frontier = frontier;
+    manifest.save(root)
+}
