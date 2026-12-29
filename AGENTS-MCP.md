@@ -43,6 +43,25 @@ Call `ket_read` before editing so Ket tracks your causal read dependencies at on
 
 The proxy requests a preparation including the binding graph. It runs the language adapter locally on the requested source, reconstructs the expected typed patch and compares it with the proposal before signing. This depends on the daemon's workspace view, including graph contents, default parents and read history. Use an explicit node ID, base Frontier and parents for a pinned edit. The signer trusts the configured local workspace for that context. The graph is transferred on each preparation, with a 128 MiB response limit. A rejected stale signature allows up to two fresh preparations. A lost response can mean the edit committed. Check history before resubmitting.
 
+## Bounded concurrent reads and serialized fallback
+
+`ket agent-proxy` overlaps independent read-only requests up to `--max-concurrent-reads` (default `4`, max `64`) while preserving exact JSON-RPC `id`s, complete newline-delimited framing, `notifications/progress` (when `params._meta.progressToken` is supplied), `notifications/cancelled` (which drops queued calls before dispatch and forwards cancellation upstream for active calls), and SSE resource subscription notifications.
+
+- **Overlapping reads (`ParallelRead`):** `ping`, `tools/list`, `prompts/*`, `resources/list`, `resources/templates/list`, `resources/read`, and read-only tools (`ket_read` single/file/module and grouped multi-symbol `#300` reads, `ket_explore`, `ket_search`, `ket_status`, `ket_list_nodes`, `ket_diff`, `ket_story`, `ket_tracks`, `ket_track_show`, `ket_releases`, `ket_metrics`, and dry-run `ket_check` without `depsSignature`).
+- **Strict ordering barriers (`Barrier`):** `initialize`, `resources/subscribe`, `resources/unsubscribe`, all mutating or signed-write tools (`ket_land`, `ket_edit`, `ket_resolve`, `ket_resolve_superposition`, `ket_solve`, `ket_withdraw`, `ket_goal_*`, `ket_proposal_*`, `ket_track_*`, `ket_excise_actor`), unknown tools/methods (fail-closed), credential rotation, and session teardown. Barriers drain all prior in-flight reads (so causal read sets are recorded before any edit prepares) and block subsequent reads until the barrier finishes.
+- **Bounds, backpressure, and isolation:** Inbound queue depth (`--max-queued-requests`, default `64`), inbound frame size (`--max-request-bytes`, default `16 MiB`), outbound frame queue (`--max-outbound-messages`, default `128`, `--max-outbound-bytes`, default `32 MiB`), per-request timeout (`--request-timeout-ms`, default `120000`, returning `-32001` and cancelling upstream), and slow-client timeout (`--slow-client-timeout-ms`, default `30000`) are bounded. Excess queued requests return retryable JSON-RPC `-32029` (`data.code = "overloaded"`, `data.status = "backpressure"`) without blocking stdin cancellation handling. The daemon also enforces per-session concurrency limits (`KET_MCP_MAX_CONCURRENT_PER_SESSION`, default `16`, HTTP `429` / `-32029`). Each proxy owns an isolated MCP session, signer, and binding cache cleared on rotation, revocation, or teardown.
+
+### Client compatibility and serialized fallback
+
+| Client / Host | Out-of-order JSON-RPC IDs | Recommended `ket agent-proxy` flag |
+| --- | --- | --- |
+| `@ket/agent` (`sdk/typescript`) | Supported (`Map<id, Pending>`) | Default (`--max-concurrent-reads 4`); `serialized: true` available |
+| Rust `ket_agent::AgentClient` | Supported (`request_shared`) | Direct Streamable HTTP (`request_shared_with_timings`) |
+| Claude Code / Cursor / Codex (MCP stdio) | Supported (JSON-RPC 2.0 ID matching) | Default (`--max-concurrent-reads 4`); pass `--serialized` if a host pins 1-in-flight |
+| Strict sequential / legacy stdio hosts | Assumes FIFO 1:1 request-response order | `--serialized` (or `--max-concurrent-reads 1` or `KET_PROXY_SERIALIZED=1`) |
+
+To force strict serialized execution for hosts that require FIFO responses, pass `--serialized` (equivalent to `--max-concurrent-reads 1`) or set `KET_PROXY_SERIALIZED=1` in the MCP server environment. See [Authenticated MCP Latency & Concurrency Study](docs/mcp-latency-benchmark.md) for release-mode throughput and tail latency by concurrency level.
+
 ## Waiting for behavioral verification
 
 When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, a successful `ket_land` can return `status: "collapsed"` with `finality.state: "tentative"`. Subscribe to `ket://status` before landing. Read it after the response and again on each update. Look up the returned patch ID in `finality`. A `settled` entry passed verification. An `excised` entry has been removed from the active graph, so refresh the affected nodes before continuing. If a worker cannot run, the record stays tentative and its reason describes the problem.

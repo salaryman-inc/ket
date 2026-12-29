@@ -290,7 +290,7 @@ impl BindingContextCache {
 pub struct AgentSigner {
     key: Arc<ActorKeyPair>,
     credentials: Arc<CredentialManager>,
-    cache: Mutex<BindingContextCache>,
+    cache: Arc<Mutex<BindingContextCache>>,
     renewal_stop: Arc<(Mutex<bool>, Condvar)>,
     renewal_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -337,7 +337,7 @@ impl AgentSigner {
         Ok(Self {
             key,
             credentials,
-            cache: Mutex::new(BindingContextCache::default()),
+            cache: Arc::new(Mutex::new(BindingContextCache::default())),
             renewal_stop: Arc::new((Mutex::new(false), Condvar::new())),
             renewal_thread: Mutex::new(None),
         })
@@ -361,11 +361,19 @@ impl AgentSigner {
             let _ = handle.join();
         }
         let current_cert = self.credentials.current_cert();
+        let cache_for_rotation = Arc::clone(&self.cache);
+        let on_rotated: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            *cache_for_rotation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                BindingContextCache::default();
+        });
         let manager = Arc::new(CredentialManager::new_renewable(
             Arc::clone(&self.key),
             current_cert,
             renewer,
             config,
+            Some(on_rotated),
         ));
         let (stop, handle) = manager.spawn_background_loop();
         self.credentials = manager;
@@ -375,6 +383,22 @@ impl AgentSigner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
         self
+    }
+
+    /// Return whether proactive or expiry-driven certificate renewal is due now.
+    pub fn needs_renewal_now(&self) -> bool {
+        self.credentials.needs_renewal_now()
+    }
+
+    /// Ensure an active, verified certificate is available, running serialized renewal if due.
+    pub fn ensure_fresh_cert(&self) -> Result<ShortLivedCert, String> {
+        self.credentials.active_cert_for_request()
+    }
+
+    /// Fail-close this signer locally when revocation is observed.
+    pub fn mark_revoked(&self, reason: impl Into<String>) {
+        self.credentials.mark_revoked(reason.into());
+        self.clear_cache();
     }
 
     /// Return the currently active short-lived certificate.
@@ -579,21 +603,55 @@ impl AgentSigner {
             return Ok((resp, timings));
         }
         if read {
-            let target = canonical_read_target(args).unwrap_or_default();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let sign_start = Instant::now();
-            let read_payload = canonical_read_payload(&active_cert.actor_id, &target, now)?;
-            let sig = self.key.sign_bytes(&read_payload)?;
-            timings.signing_us += PhaseTimings::elapsed_us(sign_start);
-            args["timestamp"] = json!(now);
-            args["readSignature"] = json!(sig);
-            let resp = timed_send(&request, &mut timings)?;
+            let resp = loop {
+                let active_cert = self.credentials.active_cert_for_request()?;
+                let _gate = self.credentials.acquire_in_flight_guard();
+                if let Some(err) = self.credentials.terminal_error() {
+                    return Err(err.format_diagnostic());
+                }
+                if self.credentials.current_cert().cert_id != active_cert.cert_id {
+                    continue;
+                }
+                let args = &mut request["params"]["arguments"];
+                args["actorId"] = json!(active_cert.actor_id);
+                args["cert"] = json!(active_cert);
+                args.as_object_mut().unwrap().remove("timestamp");
+                args.as_object_mut().unwrap().remove("readSignature");
+                let target = canonical_read_target(args).unwrap_or_default();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let sign_start = Instant::now();
+                let read_payload = canonical_read_payload(&active_cert.actor_id, &target, now)?;
+                let sig = self.key.sign_bytes(&read_payload)?;
+                timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+                args["timestamp"] = json!(now);
+                args["readSignature"] = json!(sig);
+                break timed_send(&request, &mut timings)?;
+            };
+            if response_indicates_revocation(&resp) {
+                self.clear_cache();
+            }
             return Ok((resp, timings));
         }
         if !edit && !resolve {
-            let resp = timed_send(&request, &mut timings)?;
+            let resp = loop {
+                let active_cert = self.credentials.active_cert_for_request()?;
+                let _gate = self.credentials.acquire_in_flight_guard();
+                if let Some(err) = self.credentials.terminal_error() {
+                    return Err(err.format_diagnostic());
+                }
+                if self.credentials.current_cert().cert_id != active_cert.cert_id {
+                    continue;
+                }
+                let args = &mut request["params"]["arguments"];
+                args["actorId"] = json!(active_cert.actor_id);
+                args["cert"] = json!(active_cert);
+                break timed_send(&request, &mut timings)?;
+            };
+            if response_indicates_revocation(&resp) {
+                self.clear_cache();
+            }
             return Ok((resp, timings));
         }
         for attempt in 0..3 {
@@ -1232,6 +1290,24 @@ fn tool_result(response: &Value) -> Result<Value, String> {
             .ok_or("Missing tool result")?,
     )
     .map_err(|e| format!("Malformed tool response: {e}"))
+}
+
+fn response_indicates_revocation(response: &Value) -> bool {
+    let Ok(payload) = tool_result(response) else {
+        return false;
+    };
+    if payload["status"] != "security_rejected" {
+        return false;
+    }
+    payload["reason"].as_str() == Some("actor_revoked")
+        || payload
+            .pointer("/certDecision/status")
+            .and_then(Value::as_str)
+            == Some("denied_revoked")
+        || payload
+            .get("certDecision")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.contains_key("DeniedRevoked"))
 }
 
 #[cfg(test)]

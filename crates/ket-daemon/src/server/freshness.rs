@@ -34,6 +34,34 @@ impl SessionWatermark {
             excised_patch_ids: ws.excised_patch_ids.clone(),
         }
     }
+
+    const fn monotonic_key(&self) -> (usize, usize, usize) {
+        (
+            self.excised_patch_ids.len(),
+            self.frontier_index,
+            self.log_entry_count,
+        )
+    }
+
+    /// Returns `true` when `self` is at the same or a newer workspace epoch than `other`.
+    pub(super) const fn is_at_least(&self, other: &Self) -> bool {
+        let a = self.monotonic_key();
+        let b = other.monotonic_key();
+        a.0 > b.0 || (a.0 == b.0 && (a.1 > b.1 || (a.1 == b.1 && a.2 >= b.2)))
+    }
+
+    /// Monotonically advance `self` to `candidate` without regressing under concurrent reads.
+    pub(super) fn advance_to(&mut self, candidate: &Self) {
+        let cur = self.monotonic_key();
+        let next = candidate.monotonic_key();
+        if next > cur
+            || (next == cur
+                && (candidate.superposition_ids != self.superposition_ids
+                    || candidate.excised_patch_ids != self.excised_patch_ids))
+        {
+            *self = candidate.clone();
+        }
+    }
 }
 
 fn node_is_visible(

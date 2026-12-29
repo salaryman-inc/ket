@@ -5,13 +5,16 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 
 const SESSION: &str = "Mcp-Session-Id";
 const PROTOCOL: &str = "MCP-Protocol-Version";
+const MAX_POST_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_POOL_IDLE_PER_HOST: usize = 32;
+const DEFAULT_POOL_IDLE_TOTAL: usize = 64;
 
 /// JSON-RPC notification method emitted when the MCP SSE stream changes connection state.
 pub const CONNECTION_NOTIFICATION_METHOD: &str = "notifications/ket/connection";
@@ -102,6 +105,14 @@ fn sleep_interruptible(shutdown: &AtomicBool, total: Duration) -> bool {
     !shutdown.load(Ordering::SeqCst)
 }
 
+fn is_forwardable_notification(event: &Value) -> bool {
+    event["jsonrpc"] == "2.0"
+        && event.get("id").is_none()
+        && event["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("notifications/"))
+}
+
 fn consume_sse_stream(
     response: ureq::http::Response<ureq::Body>,
     notify: &dyn Fn(Value),
@@ -125,7 +136,7 @@ fn consume_sse_stream(
         let payload = lines.join("\n");
         lines.clear();
         if let Ok(event) = serde_json::from_str::<Value>(&payload) {
-            if event["method"] == "notifications/resources/updated" {
+            if is_forwardable_notification(&event) {
                 notify(event);
             }
         }
@@ -161,6 +172,78 @@ fn consume_sse_stream(
     }
 }
 
+#[derive(Debug, Clone)]
+struct SessionInfo {
+    id: String,
+    version: String,
+}
+
+type SharedListener = Arc<Mutex<Box<dyn Fn(Value) + Send>>>;
+
+fn emit_notification(listener: &SharedListener, event: Value) {
+    let guard = listener
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard(event);
+}
+
+fn read_post_sse_response(
+    response: ureq::http::Response<ureq::Body>,
+    expected_id: &Value,
+    listener: &SharedListener,
+    cancelled: Option<&AtomicBool>,
+    response_bytes: &mut u64,
+) -> Result<Value, String> {
+    let mut reader = BufReader::new(response.into_body().into_reader());
+    let mut line = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    let mut final_rpc: Option<Value> = None;
+    let process_frame =
+        |lines: &mut Vec<String>, final_rpc: &mut Option<Value>| -> Result<(), String> {
+            if lines.is_empty() {
+                return Ok(());
+            }
+            let payload = lines.join("\n");
+            lines.clear();
+            let parsed: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+            if is_forwardable_notification(&parsed) {
+                if cancelled.is_none_or(|flag| !flag.load(Ordering::SeqCst)) {
+                    emit_notification(listener, parsed);
+                }
+                return Ok(());
+            }
+            if parsed["jsonrpc"] == "2.0" && &parsed["id"] == expected_id {
+                *final_rpc = Some(parsed);
+            }
+            Ok(())
+        };
+    loop {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err("Request cancelled".into());
+        }
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        *response_bytes = response_bytes.saturating_add(n as u64);
+        if *response_bytes > MAX_POST_RESPONSE_BYTES {
+            return Err("MCP response stream exceeded size limit".into());
+        }
+        if n == 0 {
+            process_frame(&mut data_lines, &mut final_rpc)?;
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            process_frame(&mut data_lines, &mut final_rpc)?;
+            if final_rpc.is_some() {
+                break;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("data:") {
+            data_lines.push(rest.trim_start().to_string());
+        }
+    }
+    final_rpc.ok_or_else(|| "Missing JSON-RPC response in MCP event stream".into())
+}
+
 /// One authenticated Streamable HTTP session. Drop the client to terminate its event stream.
 pub struct AgentClient {
     http: Agent,
@@ -168,9 +251,9 @@ pub struct AgentClient {
     url: String,
     auth: String,
     signer: AgentSigner,
-    session: Option<String>,
-    version: String,
-    listener: Option<Box<dyn Fn(Value) + Send>>,
+    session: RwLock<Option<SessionInfo>>,
+    init_lock: Mutex<()>,
+    listener: SharedListener,
     connection_state: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
     subscriptions: Arc<Mutex<BTreeSet<String>>>,
@@ -208,6 +291,9 @@ impl AgentClient {
         let config = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
+            .http_status_as_error(false)
+            .max_idle_connections(DEFAULT_POOL_IDLE_TOTAL)
+            .max_idle_connections_per_host(DEFAULT_POOL_IDLE_PER_HOST)
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_mins(2)))
             .build();
@@ -224,9 +310,9 @@ impl AgentClient {
             url: format!("http://127.0.0.1:{port}/mcp"),
             auth: format!("Bearer {token}"),
             signer,
-            session: None,
-            version: String::new(),
-            listener: Some(Box::new(notify)),
+            session: RwLock::new(None),
+            init_lock: Mutex::new(()),
+            listener: Arc::new(Mutex::new(Box::new(notify))),
             connection_state: Arc::new(AtomicU8::new(ConnectionState::Disconnected.to_u8())),
             shutdown: Arc::new(AtomicBool::new(false)),
             subscriptions: Arc::new(Mutex::new(BTreeSet::new())),
@@ -247,11 +333,22 @@ impl AgentClient {
         let config = Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
+            .http_status_as_error(false)
+            .max_idle_connections(DEFAULT_POOL_IDLE_TOTAL)
+            .max_idle_connections_per_host(DEFAULT_POOL_IDLE_PER_HOST)
             .timeout_connect(Some(timeout.min(Duration::from_secs(5))))
             .timeout_global(Some(timeout))
             .build();
         self.http = config.into();
         self
+    }
+
+    /// Return whether `initialize` has established an active MCP session.
+    pub fn is_initialized(&self) -> bool {
+        self.session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Clear cached frontier binding context so the next preparation runs cold.
@@ -308,8 +405,7 @@ impl AgentClient {
 
     /// Send JSON-RPC requests starting with initialize. Notifications return JSON null.
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
-        self.request_with_timings(request)
-            .map(|(response, _)| response)
+        self.request_shared(request)
     }
 
     /// Send one JSON-RPC request and return merged client and optional server phase timings.
@@ -317,6 +413,68 @@ impl AgentClient {
         &mut self,
         request: Value,
     ) -> Result<(Value, PhaseTimings), String> {
+        self.request_shared_with_timings(request)
+    }
+
+    /// Send a JSON-RPC request concurrently from a shared `&self` reference after `initialize`.
+    pub fn request_shared(&self, request: Value) -> Result<Value, String> {
+        self.request_shared_with_timings(request)
+            .map(|(response, _)| response)
+    }
+
+    /// Send one JSON-RPC request from `&self` and return merged phase timings.
+    pub fn request_shared_with_timings(
+        &self,
+        request: Value,
+    ) -> Result<(Value, PhaseTimings), String> {
+        self.request_shared_with_timings_controlled(request, None, None)
+    }
+
+    /// Forward a JSON-RPC notification (such as `notifications/cancelled`) with a short timeout.
+    pub fn send_notification(&self, notification: &Value) -> Result<(), String> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("Agent session closed".into());
+        }
+        let session = self
+            .session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or("Expected initialized agent session")?;
+        let body = serde_json::to_vec(notification).map_err(|e| e.to_string())?;
+        let response = self
+            .http
+            .post(&self.url)
+            .header("Authorization", &self.auth)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header(SESSION, &session.id)
+            .header(PROTOCOL, &session.version)
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .send(&body)
+            .map_err(|e| e.to_string())?;
+        if matches!(response.status().as_u16(), 200 | 202 | 204) {
+            Ok(())
+        } else {
+            Err(format!("Unexpected daemon response: {}", response.status()))
+        }
+    }
+
+    /// Send one JSON-RPC request from `&self` with optional per-request timeout and cancellation flag.
+    pub fn request_shared_with_timings_controlled(
+        &self,
+        request: Value,
+        timeout: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(Value, PhaseTimings), String> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("Agent session closed".into());
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err("Request cancelled".into());
+        }
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         let sub_uri = if matches!(
             method.as_str(),
@@ -327,11 +485,32 @@ impl AgentClient {
             None
         };
         let init = method == "initialize";
-        if init == self.session.is_some() {
+        let _init_guard = if init {
+            Some(
+                self.init_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        } else {
+            None
+        };
+        let active_session = self
+            .session
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if init == active_session.is_some() {
             return Err("Expected one initialization per agent session".into());
         }
+        let mut newly_initialized: Option<SessionInfo> = None;
         let mut wire_timings = PhaseTimings::default();
         let (result, mut timings) = self.signer.forward_with_timings(request, |message| {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return Err("Agent session closed".into());
+            }
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err("Request cancelled".into());
+            }
             let ser_start = Instant::now();
             let body = serde_json::to_vec(message).map_err(|e| e.to_string())?;
             wire_timings.serialization_us += PhaseTimings::elapsed_us(ser_start);
@@ -344,10 +523,21 @@ impl AgentClient {
                 .header("Authorization", &self.auth)
                 .header("Accept", "application/json, text/event-stream")
                 .header("Content-Type", "application/json");
-            if let Some(id) = &self.session {
-                post = post.header(SESSION, id).header(PROTOCOL, &self.version);
+            if let Some(ref session) = active_session {
+                post = post
+                    .header(SESSION, &session.id)
+                    .header(PROTOCOL, &session.version);
             }
-            let mut response = post.send(&body).map_err(|e| e.to_string())?;
+            let mut response = if let Some(limit) = timeout {
+                post.config()
+                    .timeout_connect(Some(limit.min(Duration::from_secs(5))))
+                    .timeout_global(Some(limit))
+                    .build()
+                    .send(&body)
+                    .map_err(|e| e.to_string())?
+            } else {
+                post.send(&body).map_err(|e| e.to_string())?
+            };
             if let Some(header_val) = response
                 .headers()
                 .get(PHASE_TIMINGS_HEADER)
@@ -357,40 +547,82 @@ impl AgentClient {
                     wire_timings.add_assign(&server_t);
                 }
             }
-            if response.status() == 202 && message.get("id").is_none() {
+            let status_code = response.status().as_u16();
+            if status_code == 202 && message.get("id").is_none() {
                 return Ok(Value::Null);
             }
-            if response.status() != 200 {
+            if status_code == 429 {
+                let raw_body = response
+                    .body_mut()
+                    .with_config()
+                    .limit(1024 * 1024)
+                    .read_to_vec()
+                    .unwrap_or_default();
+                if let Ok(rpc) = serde_json::from_slice::<Value>(&raw_body) {
+                    if rpc["jsonrpc"] == "2.0" && rpc["id"] == message["id"] {
+                        return Ok(rpc);
+                    }
+                }
+                return Err("overloaded: daemon session concurrent request limit exceeded".into());
+            }
+            if status_code != 200 {
                 return Err(format!("Unexpected daemon response: {}", response.status()));
             }
-            let raw_body = response
-                .body_mut()
-                .with_config()
-                .limit(128 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|e| e.to_string())?;
-            wire_timings.response_bytes = wire_timings
-                .response_bytes
-                .saturating_add(raw_body.len() as u64);
-            let deser_start = Instant::now();
-            let rpc: Value = serde_json::from_slice(&raw_body).map_err(|e| e.to_string())?;
-            wire_timings.serialization_us += PhaseTimings::elapsed_us(deser_start);
-            if rpc["id"] != message["id"] || rpc["jsonrpc"] != "2.0" {
-                return Err("Unexpected JSON-RPC response".into());
-            }
-            if init && rpc["error"].is_null() {
-                self.version = rpc["result"]["protocolVersion"]
-                    .as_str()
-                    .ok_or("Missing protocol version")?
-                    .into();
-                self.session = Some(
+            let is_sse = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+            let rpc = if is_sse {
+                let expected_id = message.get("id").cloned().unwrap_or(Value::Null);
+                let mut stream_bytes = 0u64;
+                let rpc = read_post_sse_response(
+                    response,
+                    &expected_id,
+                    &self.listener,
+                    cancelled,
+                    &mut stream_bytes,
+                )?;
+                wire_timings.response_bytes =
+                    wire_timings.response_bytes.saturating_add(stream_bytes);
+                rpc
+            } else {
+                let session_header_id = if init {
                     response
                         .headers()
                         .get(SESSION)
                         .and_then(|v| v.to_str().ok())
-                        .ok_or("Missing MCP session ID")?
-                        .to_owned(),
-                );
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                let raw_body = response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_POST_RESPONSE_BYTES)
+                    .read_to_vec()
+                    .map_err(|e| e.to_string())?;
+                wire_timings.response_bytes = wire_timings
+                    .response_bytes
+                    .saturating_add(raw_body.len() as u64);
+                let deser_start = Instant::now();
+                let rpc: Value = serde_json::from_slice(&raw_body).map_err(|e| e.to_string())?;
+                wire_timings.serialization_us += PhaseTimings::elapsed_us(deser_start);
+                if rpc["id"] != message["id"] || rpc["jsonrpc"] != "2.0" {
+                    return Err("Unexpected JSON-RPC response".into());
+                }
+                if init && rpc["error"].is_null() {
+                    let version = rpc["result"]["protocolVersion"]
+                        .as_str()
+                        .ok_or("Missing protocol version")?
+                        .to_owned();
+                    let id = session_header_id.ok_or("Missing MCP session ID")?;
+                    newly_initialized = Some(SessionInfo { id, version });
+                }
+                rpc
+            };
+            if rpc["id"] != message["id"] || rpc["jsonrpc"] != "2.0" {
+                return Err("Unexpected JSON-RPC response".into());
             }
             Ok(rpc)
         })?;
@@ -425,29 +657,32 @@ impl AgentClient {
             }
         }
         if init {
-            if let Some(id) = self.session.clone() {
+            if let Some(session_info) = newly_initialized {
                 let initial_stream = self
                     .sse_http
                     .get(&self.url)
                     .header("Authorization", &self.auth)
                     .header("Accept", "text/event-stream")
-                    .header(SESSION, &id)
-                    .header(PROTOCOL, &self.version)
+                    .header(SESSION, &session_info.id)
+                    .header(PROTOCOL, &session_info.version)
                     .call()
                     .map_err(|e| e.to_string())?;
                 if initial_stream.status() != 200 {
                     return Err("Unable to open MCP event stream".into());
                 }
+                *self
+                    .session
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(session_info.clone());
                 self.connection_state
                     .store(ConnectionState::Connected.to_u8(), Ordering::SeqCst);
-                let notify = self
-                    .listener
-                    .take()
-                    .ok_or("Missing notification callback")?;
+                let listener = Arc::clone(&self.listener);
                 let sse_http = self.sse_http.clone();
                 let url = self.url.clone();
                 let auth = self.auth.clone();
-                let version = self.version.clone();
+                let id = session_info.id;
+                let version = session_info.version;
                 let state = Arc::clone(&self.connection_state);
                 let shutdown = Arc::clone(&self.shutdown);
                 let subscriptions = Arc::clone(&self.subscriptions);
@@ -456,6 +691,7 @@ impl AgentClient {
                 let _ = thread::Builder::new()
                     .name("ket-agent-sse".into())
                     .spawn(move || {
+                        let notify = |event: Value| emit_notification(&listener, event);
                         let mut current_stream = Some(initial_stream);
                         let mut last_event_id: Option<String> = None;
                         loop {
@@ -464,7 +700,7 @@ impl AgentClient {
                             };
                             let disconnect_reason = match consume_sse_stream(
                                 stream,
-                                notify.as_ref(),
+                                &notify,
                                 &shutdown,
                                 &mut last_event_id,
                             ) {
@@ -622,25 +858,36 @@ impl AgentClient {
         }
         Ok((result, timings))
     }
-}
 
-impl Drop for AgentClient {
-    fn drop(&mut self) {
+    /// Idempotently terminate the MCP session, stop the SSE stream, and clear cached state.
+    pub fn close_session(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.connection_state
             .store(ConnectionState::Disconnected.to_u8(), Ordering::SeqCst);
-        if let Some(id) = &self.session {
+        self.signer.clear_cache();
+        let session = self
+            .session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(session) = session {
             let _ = self
                 .http
                 .delete(&self.url)
                 .header("Authorization", &self.auth)
-                .header(SESSION, id)
-                .header(PROTOCOL, &self.version)
+                .header(SESSION, &session.id)
+                .header(PROTOCOL, &session.version)
                 .config()
                 .timeout_global(Some(Duration::from_secs(2)))
                 .build()
                 .call();
         }
+    }
+}
+
+impl Drop for AgentClient {
+    fn drop(&mut self) {
+        self.close_session();
     }
 }
 

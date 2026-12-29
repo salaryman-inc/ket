@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
@@ -1077,15 +1077,25 @@ struct ActiveCredentials {
     renewal_count: u64,
 }
 
-#[derive(Debug)]
 pub(crate) struct CredentialManager {
     key: Arc<ActorKeyPair>,
     baseline_cert: ShortLivedCert,
     baseline_chain: Vec<ShortLivedCert>,
     state: RwLock<ActiveCredentials>,
     renew_lock: Mutex<()>,
+    rotation_gate: RwLock<()>,
+    on_rotated: Option<Arc<dyn Fn() + Send + Sync>>,
     renewer: Option<Arc<dyn CertRenewer>>,
     config: CertRenewalConfig,
+}
+
+impl fmt::Debug for CredentialManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialManager")
+            .field("actor", &self.key.actor_id)
+            .field("renewal_count", &self.renewal_count())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1111,6 +1121,8 @@ impl CredentialManager {
                 renewal_count: 0,
             }),
             renew_lock: Mutex::new(()),
+            rotation_gate: RwLock::new(()),
+            on_rotated: None,
             renewer: None,
             config: CertRenewalConfig::default(),
         }
@@ -1121,6 +1133,7 @@ impl CredentialManager {
         cert: ShortLivedCert,
         renewer: Arc<dyn CertRenewer>,
         config: CertRenewalConfig,
+        on_rotated: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let initial_chain = config.initial_chain.clone();
         let trusted_cas = config.trusted_cas.clone();
@@ -1138,8 +1151,40 @@ impl CredentialManager {
                 renewal_count: 0,
             }),
             renew_lock: Mutex::new(()),
+            rotation_gate: RwLock::new(()),
+            on_rotated,
             renewer: Some(renewer),
             config,
+        }
+    }
+
+    pub(crate) fn acquire_in_flight_guard(&self) -> RwLockReadGuard<'_, ()> {
+        self.rotation_gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn needs_renewal_now(&self) -> bool {
+        if self.renewer.is_none() {
+            return false;
+        }
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.terminal_error.is_some() {
+            return false;
+        }
+        let now = SystemTime::now();
+        let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let due_at = renewal_deadline(&guard.cert, &self.config, false);
+        now >= due_at || now_secs > guard.cert.not_after
+    }
+
+    pub(crate) fn mark_revoked(&self, reason: String) {
+        self.record_terminal_error(CertRenewalError::Revoked(reason));
+        if let Some(ref on_rotated) = self.on_rotated {
+            on_rotated();
         }
     }
 
@@ -1297,6 +1342,10 @@ impl CredentialManager {
             }
         };
 
+        let _rotation_barrier = self
+            .rotation_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self
             .state
             .write()
@@ -1313,6 +1362,10 @@ impl CredentialManager {
             guard.crls.push(crl);
         }
         guard.renewal_count = guard.renewal_count.saturating_add(1);
+        drop(guard);
+        if let Some(ref on_rotated) = self.on_rotated {
+            on_rotated();
+        }
         Ok(RenewOutcome::Renewed)
     }
 
@@ -1361,11 +1414,12 @@ impl CredentialManager {
                             transient_attempts = transient_attempts.saturating_add(1);
                             if let Some(max) = mgr.config.max_retries {
                                 if transient_attempts > max {
-                                    mgr
-                                        .record_terminal_error(CertRenewalError::Permanent(format!(
+                                    mgr.record_terminal_error(CertRenewalError::Permanent(
+                                        format!(
                                         "Exceeded maximum certificate renewal retries ({max}): {}",
                                         err.message()
-                                    )));
+                                    ),
+                                    ));
                                     return;
                                 }
                             }

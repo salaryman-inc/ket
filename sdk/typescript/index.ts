@@ -12,6 +12,13 @@ export interface ConnectionStateEvent {
   retryAfterMs?: number;
 }
 
+export interface ProgressEvent {
+  progressToken: string | number;
+  progress: number;
+  total?: number;
+  message?: string;
+}
+
 export interface AgentOptions {
   /** Loopback origin printed by ket daemon start. */
   daemon: string;
@@ -21,7 +28,15 @@ export interface AgentOptions {
   token?: string;
   /** Path to the ket executable. */
   ket?: string;
+  /** Maximum overlapping independent read requests per proxy process (defaults to 4; set 1 for serialized mode). */
+  maxConcurrentReads?: number;
+  /** Force strict serialized request-response dispatch for hosts that do not accept out-of-order replies. */
+  serialized?: boolean;
+  /** Per-request timeout in milliseconds enforced by ket agent-proxy. */
+  requestTimeoutMs?: number;
   onUpdate?: (uri: string) => void;
+  /** Invoked when the server emits MCP `notifications/progress` events. */
+  onProgress?: (event: ProgressEvent) => void;
   /** Invoked whenever the MCP SSE event stream transitions between connected, reconnecting, and disconnected. */
   onConnectionStateChange?: (event: ConnectionStateEvent) => void;
 }
@@ -149,9 +164,18 @@ type Pending = { resolve: (value: any) => void; reject: (error: Error) => void }
 
 /** Keep one stdio proxy per agent so independent swarms never share a key or session. */
 export async function connectAgent(options: AgentOptions) {
-  const child = spawn(options.ket ?? "ket", [
+  const args = [
     "agent-proxy", "--daemon", options.daemon, "--key", options.key, "--cert", options.cert,
-  ], {
+  ];
+  if (options.serialized) {
+    args.push("--serialized");
+  } else if (typeof options.maxConcurrentReads === "number") {
+    args.push("--max-concurrent-reads", String(options.maxConcurrentReads));
+  }
+  if (typeof options.requestTimeoutMs === "number") {
+    args.push("--request-timeout-ms", String(options.requestTimeoutMs));
+  }
+  const child = spawn(options.ket ?? "ket", args, {
     stdio: ["pipe", "pipe", "inherit"],
     env: { ...process.env, KET_DAEMON_TOKEN: options.token ?? process.env.KET_DAEMON_TOKEN },
     windowsHide: true,
@@ -188,6 +212,21 @@ export async function connectAgent(options: AgentOptions) {
     }
     if (message.method === "notifications/resources/updated") {
       options.onUpdate?.(message.params.uri);
+      return;
+    }
+    if (message.method === "notifications/progress") {
+      const params = message.params ?? {};
+      if (
+        (typeof params.progressToken === "string" || typeof params.progressToken === "number") &&
+        typeof params.progress === "number"
+      ) {
+        options.onProgress?.({
+          progressToken: params.progressToken,
+          progress: params.progress,
+          total: typeof params.total === "number" ? params.total : undefined,
+          message: typeof params.message === "string" ? params.message : undefined,
+        });
+      }
       return;
     }
     if (message.method === "notifications/ket/connection") {

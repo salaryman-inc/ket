@@ -111,6 +111,10 @@ args = [
 
 On Windows, use forward slashes or escaped backslashes in paths (e.g. `C:/Users/you/.ket/agents/coder-1.cert`) and ensure `ket.exe` is on `PATH` (or specify the full path to `%LOCALAPPDATA%\ket\bin\ket.exe`).
 
+### Concurrency and Serialized Fallback
+
+By default, `ket agent-proxy` allows up to `4` overlapping independent read-only requests (`--max-concurrent-reads 4`) while enforcing strict ordering barriers around `ket_land`, `ket_resolve`, causal read sets, `resources/subscribe`, credential rotation, and session teardown. Standard JSON-RPC 2.0 MCP hosts (Claude Code, Cursor, Codex, and `@ket/agent`) correlate replies by `id`. For any custom or legacy stdio host that requires strict FIFO request-response ordering, add `"--serialized"` (or `"--max-concurrent-reads", "1"`) to the proxy `args` or set `KET_PROXY_SERIALIZED=1`. See [AGENTS-MCP.md](../AGENTS-MCP.md#bounded-concurrent-reads-and-serialized-fallback) for queue limits, cancellation, progress notifications, and compatibility details.
+
 ## 4. How the Agent Workflow Runs
 
 1. **Explore & read:** The agent calls `ket_explore`, `ket_search` (with snapshot-pinned `cursor` pagination), and `ket_read` to inspect the semantic graph and record causal read dependencies. For multi-symbol or cross-file refactors, call `ket_read` with `symbols` / `nodeIds` and bounded `depth` (`0..=3`), `direction` (`both` / `callees` / `callers`), `codeMode` (`all` / `seeds` / `none`), `limit`, and `maxBytes` to fetch related declarations, contracts, callers, and verification context at one consistent Frontier (continuing pages with `cursor`, which fails closed with `status: "stale_cursor"` if the Frontier moves unless `pinSnapshot: true` is passed).

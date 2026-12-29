@@ -87,10 +87,9 @@ impl Access {
     }
 
     fn is_allowed_origin(&self, raw: &str, host: &str) -> bool {
-        raw.strip_prefix("http://")
-            .is_some_and(|authority| {
-                self.is_allowed_host(authority) && authority.eq_ignore_ascii_case(host)
-            })
+        raw.strip_prefix("http://").is_some_and(|authority| {
+            self.is_allowed_host(authority) && authority.eq_ignore_ascii_case(host)
+        })
     }
 }
 
@@ -112,7 +111,8 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
     }
     if headers.get_all(header::ORIGIN).iter().any(|v| {
         v.to_str().is_err_and(|_| true)
-            || v.to_str().is_ok_and(|o| !access.is_allowed_origin(o, host_val))
+            || v.to_str()
+                .is_ok_and(|o| !access.is_allowed_origin(o, host_val))
     }) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -135,10 +135,12 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
     access.activity.lock().unwrap().active += 1;
     let guard = RequestGuard(access.activity.clone());
     let response = next.run(req).await;
-    let mut response = response.map(|inner| axum::body::Body::new(ActiveBody {
-        inner,
-        _guard: guard,
-    }));
+    let mut response = response.map(|inner| {
+        axum::body::Body::new(ActiveBody {
+            inner,
+            _guard: guard,
+        })
+    });
     let res_headers = response.headers_mut();
     res_headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -215,11 +217,7 @@ async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     Json(json!({"status":view.status,"tracks":view.tracks,"upstream":state.events.upstream()}))
 }
 
-async fn events(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> impl IntoResponse {
+async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> impl IntoResponse {
     let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
     let since_query = extract_since_query_param(uri.query());
     let cursor = parse_sse_cursor(last_event_id, since_query);
@@ -377,8 +375,10 @@ impl KetHttpDaemon {
                 bearer: format!("Bearer {token}"),
             }),
         );
+        let worker_threads =
+            std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;

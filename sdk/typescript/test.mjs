@@ -97,6 +97,14 @@ test("signed SDK edits notify subscribers of settlement and rollback", {
     assert.equal(grouped.readTracked, true);
     assert.equal(grouped.items.length, 1);
     assert.match(grouped.items[0].code, /return 2/);
+    const [r1, r2, r3] = await Promise.all([
+      agent.call("ket_read", { symbol: "price" }),
+      agent.readContext({ symbols: ["m::price"], depth: 0 }),
+      agent.request("ping", {}),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.deepEqual(r3, {});
     assert.match(run("fsck").toString(), /signed entries 2/);
   } finally {
     await statusUpdates.return();

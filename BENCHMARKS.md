@@ -47,6 +47,10 @@ target/release/ket bench --suite mcp --tiers 1000000 --samples 3 \
 # Fixed-task fine-grained vs grouped replay and @ket/agent microbenchmarks
 KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs --mock --latency 0,10,50 --samples 5 --runs 3 --out target/mcp-task
 node benchmarks/mcp-latency/verify.mjs target/mcp-task
+
+# Single-client agent-proxy bounded concurrent reads sweep (c=1 serialized vs c=2,4,8)
+target/release/ket bench --suite proxy-concurrency --tiers 1000,10000 --samples 5 \
+  --latency-ms 0,10,50 --concurrency 1,2,4,8 --out target/release-proxy-concurrency
 ```
 
 ## Suite Proposals (Live Proposal Auto-Rebase Scale Ladder)

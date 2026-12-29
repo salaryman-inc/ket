@@ -16,24 +16,105 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use futures_util::stream;
 use ket_core::{PhaseTimings, PHASE_TIMINGS_HEADER};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 
 const SESSION_ID: &str = "mcp-session-id";
 const VERSION: &str = "mcp-protocol-version";
+const DEFAULT_MAX_CONCURRENT_PER_SESSION: usize = 16;
+const SERVER_NOTIFICATION_CAPACITY: usize = 64;
+
+fn configured_max_concurrent_per_session() -> usize {
+    std::env::var("KET_MCP_MAX_CONCURRENT_PER_SESSION")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_PER_SESSION)
+        .clamp(1, 128)
+}
+
+#[derive(Default)]
+struct CancelHandle {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl CancelHandle {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+struct InFlightGuard {
+    session: Arc<Session>,
+    request_key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.session
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.request_key);
+    }
+}
+
+fn canonical_request_id(id: &Value) -> Option<String> {
+    if id.is_string() || id.is_number() {
+        serde_json::to_string(id).ok()
+    } else {
+        None
+    }
+}
+
+fn progress_notification(token: &Value, progress: u64, total: u64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": token,
+            "progress": progress,
+            "total": total,
+            "message": message,
+        }
+    })
+}
 
 struct Session {
     version: String,
     subscriptions: Mutex<Subscriptions>,
     receiver: Arc<AsyncMutex<broadcast::Receiver<Update>>>,
+    server_notifications_tx: mpsc::Sender<Value>,
+    server_notifications_rx: Arc<AsyncMutex<mpsc::Receiver<Value>>>,
     watermark: Mutex<SessionWatermark>,
     owned_patches: Mutex<BTreeSet<String>>,
+    in_flight_permits: Arc<Semaphore>,
+    in_flight: Mutex<HashMap<String, Arc<CancelHandle>>>,
+    closed_flag: AtomicBool,
     closed: Notify,
+}
+
+impl Session {
+    fn is_closed(&self) -> bool {
+        self.closed_flag.load(Ordering::SeqCst)
+    }
+
+    fn emit_notification(&self, payload: Value) {
+        if !self.is_closed() {
+            let _ = self.server_notifications_tx.try_send(payload);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,12 +134,18 @@ impl Sessions {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let initial_watermark = dispatcher.snapshot().watermark();
+        let (notif_tx, notif_rx) = mpsc::channel(SERVER_NOTIFICATION_CAPACITY);
         let session = Session {
             version: version.into(),
             subscriptions: Mutex::default(),
             receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe_live())),
+            server_notifications_tx: notif_tx,
+            server_notifications_rx: Arc::new(AsyncMutex::new(notif_rx)),
             watermark: Mutex::new(initial_watermark),
             owned_patches: Mutex::default(),
+            in_flight_permits: Arc::new(Semaphore::new(configured_max_concurrent_per_session())),
+            in_flight: Mutex::default(),
+            closed_flag: AtomicBool::new(false),
             closed: Notify::new(),
         };
         sessions.insert(id.clone(), (Instant::now(), Arc::new(session)));
@@ -108,6 +195,148 @@ fn bench_timings_enabled() -> bool {
         || std::env::var_os("KET_BENCH_TIMINGS").is_some_and(|v| v == "1")
 }
 
+async fn execute_session_request(
+    state: Arc<Dispatcher>,
+    session: Arc<Session>,
+    req: Value,
+    cancel: Arc<CancelHandle>,
+    progress_token: Option<Value>,
+) -> Result<(Value, PhaseTimings), StatusCode> {
+    let method = req["method"].as_str().unwrap_or_default().to_owned();
+    let prepare_only = is_prepare_only_tool_call(&req);
+    if let Some(ref token) = progress_token {
+        if !prepare_only && !cancel.is_cancelled() {
+            session.emit_notification(progress_notification(token, 0, 1, "started"));
+        }
+    }
+    let result = if method.starts_with("resources/") {
+        let ser_start = Instant::now();
+        let resp = resources::rpc(
+            &state.snapshot(),
+            &req,
+            &mut session
+                .subscriptions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut t = PhaseTimings::default();
+        t.serialization_us += PhaseTimings::elapsed_us(ser_start);
+        (resp, t)
+    } else if method == "tools/call" {
+        if !prepare_only && state.snapshot().disk_changed() {
+            let _ = state.poll_external_refresh().await;
+        }
+        if cancel.is_cancelled() || session.is_closed() {
+            return Ok((
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32800, "message": "Request cancelled" }
+                }),
+                PhaseTimings::default(),
+            ));
+        }
+        let pre_snapshot = state.snapshot();
+        let pre_watermark = pre_snapshot.watermark();
+        let tool_name = req["params"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let req_args = req["params"]["arguments"].clone();
+        let (mut rpc_resp, t) = state
+            .rpc_timed(req)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !prepare_only
+            && !cancel.is_cancelled()
+            && !session.is_closed()
+            && response_allows_notice(&rpc_resp)
+        {
+            let post_snapshot = state.snapshot();
+            if matches!(tool_name.as_str(), "ket_land" | "ket_edit") {
+                if let Some(result) = rpc_resp
+                    .pointer("/result/content/0/text")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(|r| r["status"] == "superposition" && r["canSelfResolve"] == true)
+                {
+                    if let Some(id) = result["patchId"].as_str() {
+                        let mut owned = session
+                            .owned_patches
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        owned.retain(|pid| {
+                            post_snapshot
+                                .active_superpositions
+                                .iter()
+                                .any(|s| s.variants.iter().any(|v| &v.patch_id == pid))
+                        });
+                        owned.insert(id.to_owned());
+                    }
+                }
+            }
+            let post_watermark = post_snapshot.watermark();
+            let last_observed = {
+                let mut guard = session
+                    .watermark
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let previous = guard.clone();
+                guard.advance_to(&post_watermark);
+                previous
+            };
+            let policy_opt = match resolve_caller_policy(&post_snapshot, &req_args) {
+                CallerReadPolicy::Anonymous => Some(None),
+                CallerReadPolicy::Policy(policy) => Some(Some(policy)),
+                CallerReadPolicy::Denied => None,
+            };
+            if let Some(policy_opt) = policy_opt {
+                let notice = if pre_watermark != last_observed
+                    && pre_watermark.is_at_least(&last_observed)
+                {
+                    format_frontier_notice(
+                        &last_observed,
+                        &pre_watermark,
+                        &pre_snapshot.graph,
+                        &pre_snapshot.active_superpositions,
+                        policy_opt.as_ref(),
+                    )
+                } else if had_concurrent_external_drift_during_call(
+                    &tool_name,
+                    &pre_watermark,
+                    &post_watermark,
+                ) && post_watermark.is_at_least(&last_observed)
+                {
+                    format_frontier_notice(
+                        &last_observed,
+                        &post_watermark,
+                        &post_snapshot.graph,
+                        &post_snapshot.active_superpositions,
+                        policy_opt.as_ref(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(notice) = notice {
+                    attach_frontier_notice(&mut rpc_resp, &notice);
+                }
+            }
+        }
+        (rpc_resp, t)
+    } else {
+        state
+            .rpc_timed(req)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    if let Some(ref token) = progress_token {
+        if !prepare_only && !cancel.is_cancelled() && !session.is_closed() {
+            session.emit_notification(progress_notification(token, 1, 1, "completed"));
+        }
+    }
+    Ok(result)
+}
+
 async fn request(
     State(state): State<Arc<Dispatcher>>,
     Extension(sessions): Extension<Arc<Sessions>>,
@@ -145,112 +374,81 @@ async fn request(
         (rpc, t)
     } else {
         let session = sessions.get(&headers, false)?;
+        if session.is_closed() {
+            return Err(StatusCode::NOT_FOUND);
+        }
         if req.get("id").is_none() || req.get("result").is_some() || req.get("error").is_some() {
+            if method == "notifications/cancelled" {
+                if let Some(target_key) = req
+                    .pointer("/params/requestId")
+                    .and_then(canonical_request_id)
+                {
+                    let handle = session
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&target_key)
+                        .cloned();
+                    if let Some(handle) = handle {
+                        handle.cancel();
+                    }
+                }
+            }
             return Ok(StatusCode::ACCEPTED.into_response());
         }
-        if method.starts_with("resources/") {
-            let ser_start = Instant::now();
-            let resp = resources::rpc(
-                &state.snapshot(),
-                &req,
-                &mut session
-                    .subscriptions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            let mut t = PhaseTimings::default();
-            t.serialization_us += PhaseTimings::elapsed_us(ser_start);
-            (resp, t)
-        } else if method == "tools/call" {
-            let prepare_only = is_prepare_only_tool_call(&req);
-            if !prepare_only && state.snapshot().disk_changed() {
-                let _ = state.poll_external_refresh().await;
-            }
-            let pre_snapshot = state.snapshot();
-            let pre_watermark = pre_snapshot.watermark();
-            let tool_name = req["params"]["name"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let req_args = req["params"]["arguments"].clone();
-            let (mut rpc_resp, t) = state
-                .rpc_timed(req)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            if !prepare_only && response_allows_notice(&rpc_resp) {
-                let post_snapshot = state.snapshot();
-                if matches!(tool_name.as_str(), "ket_land" | "ket_edit") {
-                    if let Some(result) = rpc_resp
-                        .pointer("/result/content/0/text")
-                        .and_then(Value::as_str)
-                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                        .filter(|r| r["status"] == "superposition" && r["canSelfResolve"] == true)
-                    {
-                        if let Some(id) = result["patchId"].as_str() {
-                            let mut owned = session
-                                .owned_patches
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            owned.retain(|pid| {
-                                post_snapshot
-                                    .active_superpositions
-                                    .iter()
-                                    .any(|s| s.variants.iter().any(|v| &v.patch_id == pid))
-                            });
-                            owned.insert(id.to_owned());
-                        }
+        let Ok(_permit) = session.in_flight_permits.clone().try_acquire_owned() else {
+            let overloaded = json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {
+                    "code": -32029,
+                    "message": "Session concurrent request limit exceeded",
+                    "data": {
+                        "code": "overloaded",
+                        "status": "backpressure",
+                        "retryable": true,
                     }
                 }
-                let post_watermark = post_snapshot.watermark();
-                let last_observed = {
-                    let mut guard = session
-                        .watermark
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let previous = guard.clone();
-                    *guard = post_watermark.clone();
-                    previous
-                };
-                let policy_opt = match resolve_caller_policy(&post_snapshot, &req_args) {
-                    CallerReadPolicy::Anonymous => Some(None),
-                    CallerReadPolicy::Policy(policy) => Some(Some(policy)),
-                    CallerReadPolicy::Denied => None,
-                };
-                if let Some(policy_opt) = policy_opt {
-                    let notice = if pre_watermark != last_observed {
-                        format_frontier_notice(
-                            &last_observed,
-                            &pre_watermark,
-                            &pre_snapshot.graph,
-                            &pre_snapshot.active_superpositions,
-                            policy_opt.as_ref(),
-                        )
-                    } else if had_concurrent_external_drift_during_call(
-                        &tool_name,
-                        &pre_watermark,
-                        &post_watermark,
-                    ) {
-                        format_frontier_notice(
-                            &last_observed,
-                            &post_watermark,
-                            &post_snapshot.graph,
-                            &post_snapshot.active_superpositions,
-                            policy_opt.as_ref(),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(notice) = notice {
-                        attach_frontier_notice(&mut rpc_resp, &notice);
-                    }
-                }
+            });
+            return Ok((StatusCode::TOO_MANY_REQUESTS, Json(overloaded)).into_response());
+        };
+        let req_id = req["id"].clone();
+        let cancel = Arc::new(CancelHandle::default());
+        let _in_flight_guard = canonical_request_id(&req_id).map(|request_key| {
+            session
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(request_key.clone(), Arc::clone(&cancel));
+            InFlightGuard {
+                session: Arc::clone(&session),
+                request_key,
             }
-            (rpc_resp, t)
-        } else {
-            state
-                .rpc_timed(req)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        });
+        let progress_token = req
+            .pointer("/params/_meta/progressToken")
+            .filter(|v| v.is_string() || v.is_number())
+            .cloned();
+        let cancel_wait = Arc::clone(&cancel);
+        let session_wait = Arc::clone(&session);
+        tokio::select! {
+            biased;
+            () = session_wait.closed.notified() => {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            () = cancel_wait.notify.notified() => {
+                (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32800, "message": "Request cancelled" }
+                    }),
+                    PhaseTimings::default(),
+                )
+            }
+            res = execute_session_request(state, session, req, cancel, progress_token) => {
+                res?
+            }
         }
     };
     if emit_timings {
@@ -300,7 +498,18 @@ async fn terminate(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     let session = sessions.get(&headers, true)?;
-    session.closed.notify_one();
+    session.closed_flag.store(true, Ordering::SeqCst);
+    let active_handles: Vec<Arc<CancelHandle>> = session
+        .in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    for handle in active_handles {
+        handle.cancel();
+    }
+    session.closed.notify_waiters();
     let owned = session
         .owned_patches
         .lock()
@@ -320,15 +529,26 @@ async fn events(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let session = sessions.get(&headers, false)?;
+    if session.is_closed() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let rx = session
         .receiver
         .clone()
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
+    let notif_rx = session
+        .server_notifications_rx
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| StatusCode::CONFLICT)?;
     let updates = stream::unfold(
-        (rx, session, Vec::<(Option<u64>, String)>::new()),
-        |(mut rx, session, mut pending)| async move {
+        (rx, notif_rx, session, Vec::<(Option<u64>, String)>::new()),
+        |(mut rx, mut notif_rx, session, mut pending)| async move {
             loop {
+                if session.is_closed() {
+                    return None;
+                }
                 if let Some((seq, uri)) = pending.pop() {
                     if session
                         .subscriptions
@@ -341,27 +561,41 @@ async fn events(
                         if let Some(seq) = seq {
                             message = message.id(seq.to_string());
                         }
-                        return Some((Ok::<_, Infallible>(message), (rx, session, pending)));
+                        return Some((
+                            Ok::<_, Infallible>(message),
+                            (rx, notif_rx, session, pending),
+                        ));
                     }
                     continue;
                 }
-                let (seq, event) = tokio::select! {
+                tokio::select! {
                     () = session.closed.notified() => return None,
-                    received = rx.recv() => match received {
-                        Ok(ket_event) => (Some(ket_event.seq), ket_event.event_type),
-                        Err(broadcast::error::RecvError::Lagged(_)) => (None, ket_core::event_types::STREAM_RESET.to_string()),
-                        Err(broadcast::error::RecvError::Closed) => return None,
+                    maybe_notif = notif_rx.recv() => {
+                        if let Some(notif) = maybe_notif {
+                            let message = Event::default().data(notif.to_string());
+                            return Some((
+                                Ok::<_, Infallible>(message),
+                                (rx, notif_rx, session, pending),
+                            ));
+                        }
                     }
-                };
-                pending.extend(
-                    session
-                        .subscriptions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .filter(|uri| resources::affected(uri, &event))
-                        .map(|uri| (seq, uri.clone())),
-                );
+                    received = rx.recv() => {
+                        let (seq, event) = match received {
+                            Ok(ket_event) => (Some(ket_event.seq), ket_event.event_type),
+                            Err(broadcast::error::RecvError::Lagged(_)) => (None, ket_core::event_types::STREAM_RESET.to_string()),
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        };
+                        pending.extend(
+                            session
+                                .subscriptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .iter()
+                                .filter(|uri| resources::affected(uri, &event))
+                                .map(|uri| (seq, uri.clone())),
+                        );
+                    }
+                }
             }
         },
     );
