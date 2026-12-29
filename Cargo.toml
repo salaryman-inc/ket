@@ -5,6 +5,8 @@ members = [
     "plugins/resources/database",
     "plugins/resources/dataset",
     "plugins/resources/model",
+    "plugins/resources/archive",
+    "plugins/resources/pdf",
     "plugins/resources/markdown",
     "plugins/resources/structured",
     "crates/ket-agent",

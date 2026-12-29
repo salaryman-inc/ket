@@ -1,6 +1,6 @@
 # Resource plugins
 
-See [structured data and prose](official-resources.md) for the public layout extension, on-demand installation, migration and native release builds.
+See [ZIP and PDF](container-resources.md) for container limits and recovery. See [structured data and prose](official-resources.md) for the public layout extension, on-demand installation, migration and native release builds.
 
 Run the two self-contained Python 3 fixtures from the repository root. The test command stages the selected file and uses Ket's normal process sandbox.
 
@@ -35,6 +35,8 @@ Each method starts with the repository path, input lengths and an empty list of 
 {"jsonrpc":"2.0","id":2,"result":{"header":"4b455431"}}
 ```
 
+Workers can add `batch` to their operations to receive all input ranges in order in the first call. This marker grants no operation by itself. The same read budget applies, with no further reads after a batch.
+
 Offsets are zero-based bytes. Each operation permits 16 reads of 1 through 65,536 bytes, shared across both sides. No path or handle can be requested. Invalid indices, overflow, out-of-bounds reads and exhausted budgets fail the call. A worker can recompute the next request entirely from the supplied ranges. The host can seek directly in authorized files for large diffs. The CLI falls back to a text or binary view if a summary is unavailable.
 
 | Method under `resource/` | Example final result |
@@ -57,7 +59,9 @@ Ket resolves each relationship to a unique accessible resource node by path and 
 
 ## Recovery limits
 
-Recipe v1 accepts only ordered cuts in the original bytes. Each chunk is at most 1 MiB and there are at most 4,096 cuts. The encoder must attest the original digest and length. Ket computes each leaf digest, builds the Merkle tree and runs the built-in ordered FastCDC chunk decoder to verify length and SHA-512 before publishing. Invalid, unsupported or custom-decoder recipes fall back to ordinary storage. This version accepts no executable decoder dependencies. A future extension would need a versioned, archived decoder and an offline recovery test.
+Recipe v1 accepts ordered cuts in the original bytes. Each chunk is at most 1 MiB and there are at most 4,096 cuts. The encoder must attest the original digest and length. Ket computes each leaf digest, builds the Merkle tree and runs the built-in ordered FastCDC chunk decoder to verify length and SHA-512 before publishing. Invalid, unsupported or custom-decoder recipes fall back to ordinary storage. This version accepts no executable decoder dependencies. A future extension would need a versioned, archived decoder and an offline recovery test.
+
+A v1 recipe can also include `deflated`, an ordered subset of `ends` marking raw DEFLATE spans. The host inflates these under the [container limits](container-resources.md#bounds-and-fallback) and builds `ket.deflate-spans/v1`. Copy spans reference one verbatim chunk. A DEFLATE span references the expanded chunk and records its compressed length. The built-in decoder uses miniz_oxide 0.8.9 at level 6 to recreate the stream. If the stream differs, Ket adds a Zstandard dictionary delta against the canonical stream, or copies the original span when the delta would be at least as large. The same pinned encoder and decoder are required for the lifetime of this recipe ID. Older hosts reject the extra field and fall back during ingest.
 
 Keep the graph, manifests and referenced chunks together. Checkout reconstructs the ordered bytes without the publisher, registry or authoring executable. Missing or corrupt stored objects fail recovery. The records example reads the entire input and is limited to 1 MiB per call. Larger formats can sample headers and indices within the same budget. The Rust API exposes `plugin::resource::{MAX_READ, MAX_READS, MAX_PARTS, restore}` and `storage_codec::FASTCDC_MAX_SIZE`.
 

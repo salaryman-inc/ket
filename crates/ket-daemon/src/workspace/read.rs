@@ -364,6 +364,7 @@ pub(crate) fn filter_ui_state_for_policy(
                     if let Some(variants) = sup.get_mut("variants").and_then(Value::as_array_mut) {
                         for v in variants {
                             v["renderedCode"] = json!("<REDACTED>");
+                            v["resourceSummary"] = Value::Null;
                         }
                     }
                     true
@@ -393,6 +394,16 @@ pub(crate) fn filter_ui_state_for_policy(
                 || !policy.allowed_nodes.iter().any(|s| s == "*")
             {
                 entry["resourceChanges"] = json!([]);
+            }
+            if let Some(summaries) = entry
+                .get_mut("resourceSummaries")
+                .and_then(Value::as_object_mut)
+            {
+                summaries.retain(|id, _| {
+                    graph.get_node(id).is_some_and(|n| {
+                        classify_node_read_access(n, Some(policy)) == NodeReadAccess::Full
+                    })
+                });
             }
             let visible = entry["mutatedNodes"]
                 .as_array()

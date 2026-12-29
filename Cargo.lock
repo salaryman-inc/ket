@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -526,6 +532,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -1514,6 +1529,7 @@ dependencies = [
  "ignore",
  "junction",
  "ket-core",
+ "miniz_oxide",
  "nix",
  "rand_core 0.6.4",
  "serde",
@@ -1588,6 +1604,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-resource-archive"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "ket-lang",
+ "miniz_oxide",
+ "serde_json",
+]
+
+[[package]]
 name = "ket-resource-database"
 version = "1.0.0"
 dependencies = [
@@ -1619,6 +1646,16 @@ name = "ket-resource-model"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "serde_json",
+]
+
+[[package]]
+name = "ket-resource-pdf"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "ket-lang",
+ "miniz_oxide",
  "serde_json",
 ]
 
@@ -1754,6 +1791,15 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "mio"

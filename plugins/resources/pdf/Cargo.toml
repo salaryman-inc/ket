@@ -1,0 +1,18 @@
+[package]
+name = "ket-resource-pdf"
+version = "1.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "pdf"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = "=0.8.9"
+ket-lang.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true

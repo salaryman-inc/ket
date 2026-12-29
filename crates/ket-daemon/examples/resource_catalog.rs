@@ -16,7 +16,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metadata: serde_json::Value = serde_json::from_reader(io::stdin())?;
     fs::create_dir(&out)?;
     let mut index = vec![];
-    for id in ["markdown", "structured", "database", "dataset", "model"] {
+    for id in [
+        "markdown",
+        "structured",
+        "database",
+        "dataset",
+        "model",
+        "archive",
+        "pdf",
+    ] {
         let name = format!("ket-resource-{id}");
         let version = metadata["packages"]
             .as_array()
@@ -31,6 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "database" => (vec![".db", ".sqlite", ".sqlite3"], "codec"),
             "dataset" => (vec![".parquet"], "codec"),
             "model" => (vec![".onnx", ".safetensors", ".npy", ".gguf"], "codec"),
+            "archive" => (
+                vec![
+                    ".zip", ".docx", ".xlsx", ".pptx", ".epub", ".jar", ".apk", ".odt", ".sketch",
+                    ".usdz", ".kmz",
+                ],
+                "codec",
+            ),
+            "pdf" => (vec![".pdf"], "codec"),
             _ => {
                 adapter = registry.get_adapter(id)?;
                 (adapter.extensions(), ket_lang::plugin::resource::LAYOUT)
@@ -45,7 +61,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             extensions: extensions.into_iter().map(str::to_string).collect(),
             media_types: vec![],
             signatures: vec![],
-            capabilities: ["resource".into(), capability.into()].into(),
+            capabilities: if matches!(id, "archive" | "pdf") {
+                [
+                    "codec".into(),
+                    "resource.inspect".into(),
+                    "resource.diff".into(),
+                ]
+                .into()
+            } else {
+                ["resource".into(), capability.into()].into()
+            },
             platforms: std::collections::BTreeMap::new(),
         };
         for input in &inputs {

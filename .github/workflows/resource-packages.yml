@@ -22,7 +22,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --locked --release --target ${{ matrix.target }} -p ket-resource-markdown -p ket-resource-structured -p ket-resource-database -p ket-resource-dataset -p ket-resource-model
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p ket-resource-markdown -p ket-resource-structured -p ket-resource-database -p ket-resource-dataset -p ket-resource-model -p ket-resource-archive -p ket-resource-pdf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.platform }}
@@ -38,6 +38,10 @@ jobs:
             target/${{ matrix.target }}/release/model.exe
             target/${{ matrix.target }}/release/dataset.exe
             target/${{ matrix.target }}/release/database.exe
+            target/${{ matrix.target }}/release/archive
+            target/${{ matrix.target }}/release/pdf
+            target/${{ matrix.target }}/release/archive.exe
+            target/${{ matrix.target }}/release/pdf.exe
 
   prepare:
     needs: build
