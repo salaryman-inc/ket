@@ -1936,6 +1936,18 @@ fn parse_witnesses_arg(args: &Value) -> Result<Vec<Witness>, String> {
     Ok(witnesses)
 }
 
+const MAX_RECENT_SUBMISSIONS: usize = 512;
+
+#[derive(Debug, Clone)]
+struct RecordedSubmission {
+    actor_id: String,
+    patch_id: String,
+    patch_digest_sha512: String,
+    signature: String,
+    operation_id: Option<String>,
+    response: Value,
+}
+
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
     pub auto_install_plugins: bool,
@@ -1999,6 +2011,9 @@ pub struct KetWorkspaceServer {
     pub security: Forwarder,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
+    pub(crate) verified_certs: access::VerifiedCertCache,
+    recent_submissions: std::collections::VecDeque<RecordedSubmission>,
+    cached_discovered_witnesses: RefCell<Option<(String, Vec<ket_core::Witness>)>>,
     pub(crate) read_tracking: ReadTracking,
     warm_verifiers: Arc<WarmVerificationPool>,
     pub verification_cache: VerificationCache,
@@ -2377,6 +2392,9 @@ impl KetWorkspaceServer {
             security: Forwarder::default(),
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
+            verified_certs: access::VerifiedCertCache::default(),
+            recent_submissions: std::collections::VecDeque::new(),
+            cached_discovered_witnesses: RefCell::new(None),
             read_tracking: ReadTracking::default(),
             warm_verifiers: Arc::new(WarmVerificationPool::new()),
             verification_cache,
@@ -3275,7 +3293,9 @@ impl KetWorkspaceServer {
         args: &Value,
     ) -> Option<SpeculativeSolveJob> {
         let base_revision = self.disk_revision.get()?;
-        if args["prepareOnly"].as_bool() == Some(true) {
+        if args["prepareOnly"].as_bool() == Some(true)
+            || args["reconcileOnly"].as_bool() == Some(true)
+        {
             return None;
         }
         match name {
@@ -3295,8 +3315,9 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .map(String::from)?;
-                let (key, effective_policy) =
-                    self.resolve_actor_authority(&actor_id, &args["cert"]).ok()?;
+                let (key, effective_policy, _) = self
+                    .resolve_actor_authority_from_args(&actor_id, args)
+                    .ok()?;
                 let specs = ket_lang::surgical::parse_change_specs(args, name).ok()?;
                 let default_track = self.default_landing_track();
                 let target_track = args["targetTrack"]
@@ -3452,7 +3473,7 @@ impl KetWorkspaceServer {
                     .or_else(|| args["requesterId"].as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())?;
-                let (kp, _) = self.resolve_actor_authority(actor_id, &args["cert"]).ok()?;
+                let (kp, _, _) = self.resolve_actor_authority_from_args(actor_id, args).ok()?;
                 let sig = args["signature"]
                     .as_str()
                     .or_else(|| args["clientSignature"].as_str())
@@ -3490,8 +3511,8 @@ impl KetWorkspaceServer {
             }
             "ket_resolve" | "ket_resolve_superposition" => {
                 let synth_actor = args["actorId"].as_str().filter(|id| !id.is_empty())?;
-                let (key, policy) = self
-                    .resolve_actor_authority(synth_actor, &args["cert"])
+                let (key, policy, _) = self
+                    .resolve_actor_authority_from_args(synth_actor, args)
                     .ok()?;
                 let node_id = args["nodeId"]
                     .as_str()
@@ -6932,7 +6953,8 @@ impl KetWorkspaceServer {
         ) {
             self.refresh_superpositions()?;
         }
-        if args["prepareOnly"].as_bool() == Some(true)
+        if (args["prepareOnly"].as_bool() == Some(true)
+            || args["reconcileOnly"].as_bool() == Some(true))
             && matches!(
                 name,
                 "ket_edit"
@@ -7016,6 +7038,197 @@ impl KetWorkspaceServer {
         }
     }
 
+    pub(crate) fn discovered_witnesses_cached(&self) -> Result<Vec<Witness>, String> {
+        let root = self.repo.graph.merkle_root_hex();
+        if let Some((cached_root, cached)) = self.cached_discovered_witnesses.borrow().as_ref() {
+            if cached_root == &root {
+                return Ok(cached.clone());
+            }
+        }
+        let discovered = ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)?;
+        self.cached_discovered_witnesses
+            .replace(Some((root, discovered.clone())));
+        Ok(discovered)
+    }
+
+    fn record_submission_outcome(
+        &mut self,
+        actor_id: &str,
+        patch_id: &str,
+        patch_digest_sha512: &str,
+        signature: Option<&str>,
+        operation_id: Option<&str>,
+        response: &Value,
+    ) {
+        let Some(sig) = signature.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.recent_submissions.len() >= MAX_RECENT_SUBMISSIONS {
+            self.recent_submissions.pop_front();
+        }
+        self.recent_submissions.push_back(RecordedSubmission {
+            actor_id: actor_id.to_owned(),
+            patch_id: patch_id.to_owned(),
+            patch_digest_sha512: patch_digest_sha512.to_owned(),
+            signature: sig.to_owned(),
+            operation_id: operation_id.map(str::to_owned),
+            response: response.clone(),
+        });
+    }
+
+    fn reconcile_submission_locked(
+        &self,
+        actor_id: &str,
+        expected_patch_id: Option<&str>,
+        expected_patch_digest: Option<&str>,
+        client_sig: Option<&str>,
+        operation_id: Option<&str>,
+        resolve: bool,
+    ) -> Result<Option<Value>, Value> {
+        if let Some(op_id) = operation_id {
+            if let Some(rec) = self
+                .recent_submissions
+                .iter()
+                .rev()
+                .find(|r| r.actor_id == actor_id && r.operation_id.as_deref() == Some(op_id))
+            {
+                if expected_patch_digest.is_some_and(|d| d != rec.patch_digest_sha512) {
+                    return Err(json!({
+                        "ok": false,
+                        "status": "security_rejected",
+                        "reason": "operation_id_conflict",
+                        "operationId": op_id,
+                    }));
+                }
+                let mut out = rec.response.clone();
+                out["reconciled"] = json!(true);
+                out["reconciledFrom"] = json!("recent_submissions");
+                return Ok(Some(out));
+            }
+        }
+
+        if let (Some(pid), Some(digest), Some(sig)) =
+            (expected_patch_id, expected_patch_digest, client_sig)
+        {
+            if let Some(rec) = self.recent_submissions.iter().rev().find(|r| {
+                r.actor_id == actor_id
+                    && r.patch_id == pid
+                    && r.patch_digest_sha512 == digest
+                    && r.signature == sig
+            }) {
+                let mut out = rec.response.clone();
+                out["reconciled"] = json!(true);
+                out["reconciledFrom"] = json!("recent_submissions");
+                return Ok(Some(out));
+            }
+
+            if let Ok(entries) = self.log.entries.try_as_slice() {
+                if let Some(entry) = entries.iter().rev().find(|e| {
+                    e.patch.author == actor_id
+                        && e.patch.id == pid
+                        && e.patch.signature.as_deref() == Some(sig)
+                        && patch_digest_sha512(&e.patch).ok().as_deref() == Some(digest)
+                }) {
+                    let frontier = self.repo.frontier_id();
+                    let mut out = if resolve {
+                        json!({
+                            "ok": true,
+                            "resolutionPatchId": entry.patch.id,
+                            "resolverActorId": actor_id,
+                            "supersedes": entry.patch.parents,
+                            "frontier": frontier,
+                            "remainingSuperpositions": self.repo.active_superpositions.len(),
+                            "reconciled": true,
+                            "reconciledFrom": "authoritative_log",
+                        })
+                    } else {
+                        json!({
+                            "ok": true,
+                            "status": "collapsed",
+                            "patchId": entry.patch.id,
+                            "frontier": frontier,
+                            "finality": self.finality.records.get(&entry.patch.id),
+                            "reconciled": true,
+                            "reconciledFrom": "authoritative_log",
+                        })
+                    };
+                    if let Some(ref gid) = entry.patch.goal_id {
+                        out["goalId"] = json!(gid);
+                    }
+                    return Ok(Some(out));
+                }
+            }
+
+            if let Some(sup) = self.repo.active_superpositions.iter().find(|s| {
+                s.variants
+                    .iter()
+                    .any(|v| v.patch_id == pid && v.author == actor_id)
+            }) {
+                return Ok(Some(json!({
+                    "ok": false,
+                    "status": "superposition",
+                    "patchId": pid,
+                    "nodeId": sup.node_id,
+                    "frontier": self.repo.frontier_id(),
+                    "reconciled": true,
+                    "reconciledFrom": "active_superpositions",
+                })));
+            }
+
+            if let Some(pending) = self.repo.pending_patches.iter().find(|p| {
+                p.id == pid
+                    && p.author == actor_id
+                    && p.signature.as_deref() == Some(sig)
+                    && patch_digest_sha512(p).ok().as_deref() == Some(digest)
+            }) {
+                return Ok(Some(json!({
+                    "ok": true,
+                    "status": "queued",
+                    "patchId": pending.id,
+                    "frontier": self.repo.frontier_id(),
+                    "reconciled": true,
+                    "reconciledFrom": "pending_patches",
+                })));
+            }
+        }
+
+        if let Some(op_id) = operation_id {
+            if let Ok(entries) = self.log.entries.try_as_slice() {
+                if let Some(entry) = entries.iter().rev().find(|e| {
+                    e.patch.author == actor_id
+                        && e.patch
+                            .metadata
+                            .get("ket.operationId")
+                            .map(String::as_str)
+                            == Some(op_id)
+                }) {
+                    let recorded_digest = patch_digest_sha512(&entry.patch).ok();
+                    if expected_patch_digest.is_some()
+                        && recorded_digest.as_deref() != expected_patch_digest
+                    {
+                        return Err(json!({
+                            "ok": false,
+                            "status": "security_rejected",
+                            "reason": "operation_id_conflict",
+                            "operationId": op_id,
+                        }));
+                    }
+                    return Ok(Some(json!({
+                        "ok": true,
+                        "status": "collapsed",
+                        "patchId": entry.patch.id,
+                        "frontier": self.repo.frontier_id(),
+                        "finality": self.finality.records.get(&entry.patch.id),
+                        "reconciled": true,
+                        "reconciledFrom": "authoritative_log",
+                    })));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
     pub(crate) fn build_read_context_data(&self) -> Result<ReadContextData, String> {
         let mut witnesses: Vec<WitnessSummary> = self
             .repo
@@ -7029,7 +7242,7 @@ impl KetWorkspaceServer {
                 status: "verified",
             })
             .collect();
-        for w in ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)? {
+        for w in self.discovered_witnesses_cached()? {
             witnesses.push(WitnessSummary {
                 id: w.id,
                 description: w.description,
@@ -7054,8 +7267,8 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
-                        Ok((_, eff)) => Some(eff.policy),
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
                         Err((reason, cert_decision)) => {
                             self.metrics.record("security_rejected", None, actor_id);
                             return Ok(reject_read(&reason, cert_decision));
@@ -7159,8 +7372,23 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
-                        Ok((_, eff)) => Some(eff.policy),
+                    let cred_start = Instant::now();
+                    let auth_res = self.resolve_actor_authority_from_args(actor_id, args);
+                    self.last_phase_timings.credential_us +=
+                        ket_core::PhaseTimings::elapsed_us(cred_start);
+                    match auth_res {
+                        Ok((_, eff, hit)) => {
+                            if eff.cert.is_some() {
+                                if hit {
+                                    self.last_phase_timings.cache_hits =
+                                        self.last_phase_timings.cache_hits.saturating_add(1);
+                                } else {
+                                    self.last_phase_timings.cache_misses =
+                                        self.last_phase_timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(eff.policy)
+                        }
                         Err((reason, cert_decision)) => {
                             self.last_phase_timings.access_check_us +=
                                 ket_core::PhaseTimings::elapsed_us(access_start);
@@ -7199,8 +7427,8 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
-                        Ok((_, eff)) => Some(eff.policy),
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
                         Err((reason, cert_decision)) => {
                             self.metrics.record("security_rejected", None, actor_id);
                             return Ok(reject_read(&reason, cert_decision));
@@ -7245,18 +7473,37 @@ impl KetWorkspaceServer {
                 let frontier = self.repo.frontier_id();
                 let context_data = self.build_read_context_data()?;
                 let access_start = Instant::now();
+                let mut cred_us = 0.0;
+                let mut cert_hit = None;
                 let res = self.read_tracking.read_authenticated(
                     &self.repo.graph,
                     &frontier,
                     args,
                     unix_now_secs(),
                     &context_data,
-                    |actor, cert| {
-                        self.resolve_actor_authority(actor, cert)
-                            .map(|(kp, eff)| (kp, eff.policy))
+                    |actor, req_args| {
+                        let cred_start = Instant::now();
+                        let r = self.resolve_actor_authority_from_args(actor, req_args);
+                        cred_us += ket_core::PhaseTimings::elapsed_us(cred_start);
+                        r.map(|(kp, eff, hit)| {
+                            if eff.cert.is_some() {
+                                cert_hit = Some(hit);
+                            }
+                            (kp, eff.policy)
+                        })
                     },
                     |fid| self.repo.graph_at_frontier(fid),
                 )?;
+                self.last_phase_timings.credential_us += cred_us;
+                if let Some(hit) = cert_hit {
+                    if hit {
+                        self.last_phase_timings.cache_hits =
+                            self.last_phase_timings.cache_hits.saturating_add(1);
+                    } else {
+                        self.last_phase_timings.cache_misses =
+                            self.last_phase_timings.cache_misses.saturating_add(1);
+                    }
+                }
                 if args["actorId"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                     self.last_phase_timings.access_check_us +=
                         ket_core::PhaseTimings::elapsed_us(access_start);
@@ -7279,8 +7526,8 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
-                        Ok((_, eff)) => Some(eff.policy),
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
                         Err((reason, cert_decision)) => {
                             self.metrics.record("security_rejected", None, actor_id);
                             return Ok(reject_read(&reason, cert_decision));
@@ -7387,6 +7634,62 @@ impl KetWorkspaceServer {
                 };
                 self.last_phase_timings.access_check_us +=
                     ket_core::PhaseTimings::elapsed_us(access_start);
+
+                let expected_patch_id = args["expectedPatchId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let expected_patch_digest = args["expectedPatchDigest"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let operation_id = args["operationId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let client_sig = args["clientSignature"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if args["reconcileOnly"].as_bool() == Some(true) {
+                    return match self.reconcile_submission_locked(
+                        &actor_id,
+                        expected_patch_id,
+                        expected_patch_digest,
+                        client_sig,
+                        operation_id,
+                        false,
+                    ) {
+                        Ok(Some(reconciled)) => Ok(reconciled),
+                        Ok(None) => Ok(json!({
+                            "ok": true,
+                            "reconciled": false,
+                            "found": false,
+                            "safeToRetry": true,
+                            "frontier": self.repo.frontier_id(),
+                        })),
+                        Err(conflict) => Ok(conflict),
+                    };
+                }
+                if args["prepareOnly"].as_bool() != Some(true)
+                    && (operation_id.is_some()
+                        || (expected_patch_id.is_some()
+                            && expected_patch_digest.is_some()
+                            && client_sig.is_some()))
+                {
+                    match self.reconcile_submission_locked(
+                        &actor_id,
+                        expected_patch_id,
+                        expected_patch_digest,
+                        client_sig,
+                        operation_id,
+                        false,
+                    ) {
+                        Ok(Some(reconciled)) => return Ok(reconciled),
+                        Ok(None) => {}
+                        Err(conflict) => return Ok(conflict),
+                    }
+                }
 
                 let specs = ket_lang::surgical::parse_change_specs(args, name)?;
                 let intent = args["intent"]
@@ -7505,7 +7808,9 @@ impl KetWorkspaceServer {
 
                 self.validate_patch_paths(&patch)?;
                 self.validate_causal_parents(&patch)?;
-                self.inspect_effects(&patch, effective_policy.cert.as_ref())?;
+                if !prepare_only {
+                    self.inspect_effects(&patch, effective_policy.cert.as_ref())?;
+                }
                 if let Err(detail) = self
                     .validate_patch_info_flow_against(&bind_graph, &patch)
                     .and_then(|()| self.validate_patch_info_flow_against(&self.repo.graph, &patch))
@@ -7595,6 +7900,9 @@ impl KetWorkspaceServer {
                             &bind_graph,
                             &workspace_id,
                             &patch.base_frontier,
+                            &actor_id,
+                            effective_policy.cert.as_ref().map(|c| c.cert_id.as_str()),
+                            &effective_policy.policy,
                             &compiled.touched_base_node_ids,
                             &patch.mutates,
                             &patch.assumes,
@@ -7602,6 +7910,21 @@ impl KetWorkspaceServer {
                             &compiled.rendered_codes,
                             args,
                         )?;
+                        self.last_phase_timings.cache_hits = self
+                            .last_phase_timings
+                            .cache_hits
+                            .saturating_add(
+                                (binding_context.omitted_target_ids.len()
+                                    + binding_context.omitted_stub_ids.len())
+                                    as u64,
+                            );
+                        self.last_phase_timings.cache_misses = self
+                            .last_phase_timings
+                            .cache_misses
+                            .saturating_add(
+                                (binding_context.targets.len() + binding_context.stubs.len())
+                                    as u64,
+                            );
                         self.last_phase_timings.preparation_us +=
                             ket_core::PhaseTimings::elapsed_us(ctx_start);
                         return Ok(json!({
@@ -7646,11 +7969,13 @@ impl KetWorkspaceServer {
                 }
                 let actor_policy = effective_policy.policy.clone();
                 effective_policy.record_cert(self, &patch_id, target_track);
+                let submitted_digest = auth.patch_digest_sha512;
+                let submitted_sig = patch.signature.clone();
                 self.tracks.record_patch(patch.clone());
 
                 if solve_mode == "queue" {
                     self.repo.submit_patch(patch);
-                    return Ok(json!({
+                    let response = json!({
                         "ok": true,
                         "goalId": args["goalId"],
                         "sessionId": args["sessionId"],
@@ -7659,7 +7984,16 @@ impl KetWorkspaceServer {
                         "patchId": patch_id,
                         "frontier": self.repo.frontier_id(),
                         "boundSymbols": compiled.bound_symbols,
-                    }));
+                    });
+                    self.record_submission_outcome(
+                        &actor_id,
+                        &patch_id,
+                        &submitted_digest,
+                        submitted_sig.as_deref(),
+                        operation_id,
+                        &response,
+                    );
+                    return Ok(response);
                 }
 
                 self.repo.submit_patch(patch);
@@ -7739,6 +8073,14 @@ impl KetWorkspaceServer {
                         .iter()
                         .all(|r| r.can_self_resolve && r.owner_actor_id == actor_id));
                 }
+                self.record_submission_outcome(
+                    &actor_id,
+                    &patch_id,
+                    &submitted_digest,
+                    submitted_sig.as_deref(),
+                    operation_id,
+                    &response,
+                );
                 Ok(response)
             }
             "ket_solve" => {
@@ -7789,6 +8131,61 @@ impl KetWorkspaceServer {
                     Ok(credentials) => credentials,
                     Err(rejection) => return Ok(rejection),
                 };
+                let expected_patch_id = args["expectedPatchId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let expected_patch_digest = args["expectedPatchDigest"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let operation_id = args["operationId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let client_sig = args["clientSignature"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if args["reconcileOnly"].as_bool() == Some(true) {
+                    return match self.reconcile_submission_locked(
+                        synth_actor,
+                        expected_patch_id,
+                        expected_patch_digest,
+                        client_sig,
+                        operation_id,
+                        true,
+                    ) {
+                        Ok(Some(reconciled)) => Ok(reconciled),
+                        Ok(None) => Ok(json!({
+                            "ok": true,
+                            "reconciled": false,
+                            "found": false,
+                            "safeToRetry": true,
+                            "frontier": self.repo.frontier_id(),
+                        })),
+                        Err(conflict) => Ok(conflict),
+                    };
+                }
+                if args["prepareOnly"].as_bool() != Some(true)
+                    && (operation_id.is_some()
+                        || (expected_patch_id.is_some()
+                            && expected_patch_digest.is_some()
+                            && client_sig.is_some()))
+                {
+                    match self.reconcile_submission_locked(
+                        synth_actor,
+                        expected_patch_id,
+                        expected_patch_digest,
+                        client_sig,
+                        operation_id,
+                        true,
+                    ) {
+                        Ok(Some(reconciled)) => return Ok(reconciled),
+                        Ok(None) => {}
+                        Err(conflict) => return Ok(conflict),
+                    }
+                }
                 let node_id = args["nodeId"]
                     .as_str()
                     .or_else(|| args["symbol"].as_str())
@@ -8091,6 +8488,9 @@ impl KetWorkspaceServer {
                             &self.repo.graph,
                             &workspace_id,
                             &frontier,
+                            synth_actor,
+                            policy.cert.as_ref().map(|c| c.cert_id.as_str()),
+                            &policy.policy,
                             &target_set,
                             &synth_patch.mutates,
                             &synth_patch.assumes,
@@ -8137,6 +8537,8 @@ impl KetWorkspaceServer {
                     }
                 }
                 policy.record_cert(self, &synth_id, &default_track);
+                let synth_digest = auth.patch_digest_sha512;
+                let synth_sig = synth_patch.signature.clone();
                 let supersedes_for_response = synth_patch.parents.clone();
                 self.repo.submit_patch(synth_patch);
                 let (report, quarantined) = self.solve_and_commit_repo(
@@ -8211,6 +8613,16 @@ impl KetWorkspaceServer {
                     .collect::<BTreeSet<_>>());
                 if let Some(ver) = verification {
                     payload["verification"] = json!(ver);
+                }
+                if ok {
+                    self.record_submission_outcome(
+                        synth_actor,
+                        &synth_id,
+                        &synth_digest,
+                        synth_sig.as_deref(),
+                        operation_id,
+                        &payload,
+                    );
                 }
                 Ok(payload)
             }
@@ -8302,8 +8714,8 @@ impl KetWorkspaceServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.resolve_actor_authority(actor_id, &args["cert"]) {
-                        Ok((_, eff)) => Some(eff.policy),
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
                         Err((reason, cert_decision)) => {
                             self.metrics.record("security_rejected", None, actor_id);
                             return Ok(reject_read(&reason, cert_decision));

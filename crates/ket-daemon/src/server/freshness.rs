@@ -182,10 +182,11 @@ pub(super) fn format_frontier_notice(
     }
 }
 
-/// Returns `true` when `req` is a `tools/call` request with `prepareOnly: true`.
+/// Returns `true` when `req` is a `tools/call` request with `prepareOnly: true` or `reconcileOnly: true`.
 pub(super) fn is_prepare_only_tool_call(req: &Value) -> bool {
     req["method"].as_str() == Some("tools/call")
-        && req["params"]["arguments"]["prepareOnly"].as_bool() == Some(true)
+        && (req["params"]["arguments"]["prepareOnly"].as_bool() == Some(true)
+            || req["params"]["arguments"]["reconcileOnly"].as_bool() == Some(true))
 }
 
 /// Detect whether concurrent external mutations occurred while a single-patch mutating tool ran.

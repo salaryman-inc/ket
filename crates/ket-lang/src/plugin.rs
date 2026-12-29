@@ -9,9 +9,9 @@ use crate::registry::{
 };
 use crate::sandbox::{run_sandboxed_stdio_with_policy, SandboxPolicy};
 use ket_core::{
-    render_node_body, Assumption, Edge, GraphOp, ModuleName, NodeId, ProjectedModule,
-    SandboxTelemetry, SemanticGraph, SemanticNode, VerificationResult, VerificationTimings,
-    Witness, WitnessResult,
+    extract_contract_refs, extract_node_refs, render_node_body, Assumption, Edge, GraphOp,
+    ModuleName, NodeId, NodeKind, ProjectedModule, SandboxTelemetry, SemanticGraph, SemanticNode,
+    VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -556,6 +556,179 @@ pub(crate) fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[Strin
         .collect()
 }
 
+fn extract_code_identifiers(code: &str) -> BTreeSet<String> {
+    let mut idents = BTreeSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start <= 128 {
+                idents.insert(code[start..i].to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+fn python_import_module_names(code: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    for line in code.lines() {
+        let trimmed = line.trim();
+        let spec = if let Some(rest) = trimmed.strip_prefix("from ") {
+            rest.split_once(" import ").map(|(s, _)| s.trim())
+        } else {
+            trimmed.strip_prefix("import ").map(str::trim)
+        };
+        if let Some(spec) = spec {
+            let norm = spec.trim_start_matches('.').replace('.', "__");
+            if !norm.is_empty() {
+                modules.push(norm);
+            }
+        }
+    }
+    modules
+}
+
+fn include_node_with_direct_refs(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    selected: &mut BTreeMap<NodeId, SemanticNode>,
+) {
+    if node.kind.is_secret() || node.is_opaque_scope() || selected.contains_key(&node.id) {
+        return;
+    }
+    selected.insert(node.id.clone(), node.clone());
+    for ref_id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
+        if let Some(target) = graph.get_node(&ref_id) {
+            if !target.kind.is_secret() && !target.is_opaque_scope() {
+                selected
+                    .entry(target.id.clone())
+                    .or_insert_with(|| target.clone());
+            }
+        }
+    }
+    for ref_id in extract_node_refs(node) {
+        if let Some(target) = graph.get_node(&ref_id) {
+            if !target.kind.is_secret() && !target.is_opaque_scope() {
+                selected
+                    .entry(target.id.clone())
+                    .or_insert_with(|| target.clone());
+            }
+        }
+    }
+    for edge in &node.edges {
+        if !edge.to.starts_with("effect:") {
+            if let Some(target) = graph.get_node(&edge.to) {
+                if !target.kind.is_secret() && !target.is_opaque_scope() {
+                    selected
+                        .entry(target.id.clone())
+                        .or_insert_with(|| target.clone());
+                }
+            }
+        }
+    }
+}
+
+fn build_minimal_bind_subgraph(
+    graph: &SemanticGraph,
+    lang_id: &str,
+    input: &LanguageBindRequest,
+) -> SemanticGraph {
+    let mut selected: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+
+    if let Some(tid) = input.target_node_id.as_deref() {
+        if let Some(node) = graph.get_node(tid) {
+            include_node_with_direct_refs(graph, node, &mut selected);
+        }
+    }
+
+    if let Some(sibling) = graph
+        .get_nodes_by_module(&input.module)
+        .into_iter()
+        .find(|n| n.language == lang_id && !n.kind.is_secret() && !n.is_opaque_scope())
+    {
+        selected
+            .entry(sibling.id.clone())
+            .or_insert_with(|| sibling.clone());
+    }
+
+    let idents = extract_code_identifiers(&input.code);
+    for ident in &idents {
+        let candidates = graph.find_by_name(ident);
+        if candidates.is_empty() {
+            continue;
+        }
+        let mut added_fallback = false;
+        for cand in candidates {
+            if cand.kind.is_secret() || cand.is_opaque_scope() {
+                continue;
+            }
+            if cand.kind == NodeKind::TauriCommand && matches!(lang_id, "ts" | "svelte") {
+                selected
+                    .entry(cand.id.clone())
+                    .or_insert_with(|| cand.clone());
+                continue;
+            }
+            let lang_match = match lang_id {
+                "ts" => cand.language == "ts" && cand.kind != NodeKind::Asset,
+                "svelte" => {
+                    (cand.language == "svelte" || cand.language == "ts")
+                        && cand.kind != NodeKind::Statement
+                }
+                _ => cand.language == lang_id,
+            };
+            if !lang_match {
+                continue;
+            }
+            let rust_mod_hint = lang_id == "rs"
+                && (idents.contains(&cand.module)
+                    || cand
+                        .module
+                        .rsplit_once("__src__")
+                        .is_some_and(|(_, tail)| idents.contains(tail)));
+            if cand.module == input.module || rust_mod_hint {
+                include_node_with_direct_refs(graph, cand, &mut selected);
+            } else if !added_fallback {
+                selected
+                    .entry(cand.id.clone())
+                    .or_insert_with(|| cand.clone());
+                added_fallback = true;
+            }
+        }
+    }
+
+    if lang_id == "py" {
+        for norm in python_import_module_names(&input.code) {
+            if let Some(first) = graph
+                .get_nodes_by_module(&norm)
+                .into_iter()
+                .find(|n| !n.kind.is_secret() && !n.is_opaque_scope())
+            {
+                selected
+                    .entry(first.id.clone())
+                    .or_insert_with(|| first.clone());
+            }
+        }
+    }
+
+    for res in graph.polyglot_resource_nodes() {
+        if !res.kind.is_secret() && !res.is_opaque_scope() {
+            selected
+                .entry(res.id.clone())
+                .or_insert_with(|| res.clone());
+        }
+    }
+
+    SemanticGraph::new(selected.into_values())
+}
+
 impl LanguageAdapter for ExternalPluginAdapter {
     fn source_worker(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<Self>> {
         Some(self)
@@ -724,6 +897,10 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let mut request = json!({
                 "module":input.module,"code":input.code,"targetNodeId":input.target_node_id,"behaviorTags":input.behavior_tags
         });
+        let compact_subgraph = (graph.nodes.len() > 256
+            && matches!(self.pin.id.as_str(), "py" | "ts" | "rs" | "svelte"))
+        .then(|| build_minimal_bind_subgraph(graph, &self.pin.id, input));
+        let effective_graph = compact_subgraph.as_ref().unwrap_or(graph);
         let (res_val, _) =
             if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
                 self.session.exchange(
@@ -731,10 +908,10 @@ impl LanguageAdapter for ExternalPluginAdapter {
                     "plugin/bind_edit",
                     &request,
                     &self.sandbox_policy,
-                    Some(graph),
+                    Some(effective_graph),
                 )?
             } else {
-                let context_nodes: Vec<_> = graph
+                let context_nodes: Vec<_> = effective_graph
                     .nodes
                     .values()
                     .filter(|n| {

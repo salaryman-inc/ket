@@ -780,8 +780,8 @@ pub(super) fn execute_changes(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        match view.resolve_actor_policy(actor_id, &args["cert"]) {
-            Ok((_, pol)) => Some(pol),
+        match view.resolve_actor_policy_from_args(actor_id, args) {
+            Ok((_, pol, _)) => Some(pol),
             Err((reason, cert_decision)) => {
                 let mut rej = reject_read(&reason, cert_decision);
                 rej["stale"] = json!(true);

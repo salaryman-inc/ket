@@ -847,6 +847,8 @@ pub struct SemanticGraph {
     reverse_edges: PersistentMap<PersistentNodeSet>,
     by_assumed_resource: PersistentMap<PersistentNodeSet>,
     nodes_with_assumptions: PersistentNodeSet,
+    polyglot_resources: PersistentNodeSet,
+    restricted_nodes: PersistentNodeSet,
     tombstones: PersistentMap<Option<String>>,
     dependency_roots: BTreeMap<String, Arc<std::path::Path>>,
     project_root: Option<Arc<std::path::Path>>,
@@ -944,8 +946,13 @@ impl SemanticGraph {
         let unique_nodes: Vec<Arc<SemanticNode>> = deduped.into_values().collect();
         let slice = unique_nodes.as_slice();
 
-        let (mut primary, by_module, by_name, reverse_edges, (by_assumed_resource, nodes_with_assumptions)) =
-            thread::scope(|scope| {
+        let (
+            mut primary,
+            by_module,
+            by_name,
+            reverse_edges,
+            (by_assumed_resource, nodes_with_assumptions, polyglot_resources, restricted_nodes),
+        ) = thread::scope(|scope| {
                 let h_mod = scope.spawn(|| {
                     let mut map = PersistentMap::new();
                     for n in slice {
@@ -975,6 +982,8 @@ impl SemanticGraph {
                 let h_assumes = scope.spawn(|| {
                     let mut by_res = PersistentMap::new();
                     let mut with_assumes = PersistentMap::new();
+                    let mut polyglot = PersistentMap::new();
+                    let mut restricted = PersistentMap::new();
                     for n in slice {
                         if !n.assumptions.is_empty() {
                             with_assumes.insert_key(&n.id);
@@ -984,8 +993,14 @@ impl SemanticGraph {
                                 }
                             }
                         }
+                        if n.kind.is_polyglot_resource() {
+                            polyglot.insert_key(&n.id);
+                        }
+                        if crate::info_flow::node_confidentiality_level(n).is_restricted_target() {
+                            restricted.insert_key(&n.id);
+                        }
                     }
-                    (by_res, with_assumes)
+                    (by_res, with_assumes, polyglot, restricted)
                 });
                 let mut primary = MerkleNodeMap::new();
                 for n in slice {
@@ -1009,6 +1024,8 @@ impl SemanticGraph {
             reverse_edges,
             by_assumed_resource,
             nodes_with_assumptions,
+            polyglot_resources,
+            restricted_nodes,
             tombstones: PersistentMap::new(),
             dependency_roots: BTreeMap::new(),
             project_root: None,
@@ -1306,6 +1323,12 @@ impl SemanticGraph {
                 }
             }
         }
+        if node.kind.is_polyglot_resource() {
+            self.polyglot_resources.insert_key(&node.id);
+        }
+        if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
+            self.restricted_nodes.insert_key(&node.id);
+        }
     }
 
     fn unindex_node(&mut self, node: &SemanticNode) {
@@ -1324,6 +1347,12 @@ impl SemanticGraph {
                     set_remove(&mut self.by_assumed_resource, target, &node.id);
                 }
             }
+        }
+        if node.kind.is_polyglot_resource() {
+            self.polyglot_resources.remove_key(&node.id);
+        }
+        if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
+            self.restricted_nodes.remove_key(&node.id);
         }
     }
 
@@ -1405,6 +1434,46 @@ impl SemanticGraph {
         }
         self.update_reverse_edges_diff(&old.id, old, new);
         self.update_assumptions_index_diff(&old.id, &old.assumptions, &new.assumptions);
+        let old_poly = old.kind.is_polyglot_resource();
+        let new_poly = new.kind.is_polyglot_resource();
+        if old_poly != new_poly {
+            if new_poly {
+                self.polyglot_resources.insert_key(&new.id);
+            } else {
+                self.polyglot_resources.remove_key(&old.id);
+            }
+        }
+        let old_restricted =
+            crate::info_flow::node_confidentiality_level(old).is_restricted_target();
+        let new_restricted =
+            crate::info_flow::node_confidentiality_level(new).is_restricted_target();
+        if old_restricted != new_restricted {
+            if new_restricted {
+                self.restricted_nodes.insert_key(&new.id);
+            } else {
+                self.restricted_nodes.remove_key(&old.id);
+            }
+        }
+    }
+
+    /// Return all polyglot resource nodes (`HttpRoute`, `DbTable`, `DbColumn`, `GraphQlType`,
+    /// `GraphQlOperation`, `TauriCommand`) via the persistent index in `O(|resources| log N)`.
+    pub fn polyglot_resource_nodes(&self) -> Vec<&SemanticNode> {
+        self.polyglot_resources
+            .keys_sorted()
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id))
+            .collect()
+    }
+
+    /// Return all `OpaqueScope` and `PrivateLens` restricted node IDs in `O(|restricted| log N)`.
+    pub fn restricted_node_ids(&self) -> BTreeSet<NodeId> {
+        self.restricted_nodes.keys_sorted()
+    }
+
+    /// Returns `true` if the graph contains any `OpaqueScope` or `PrivateLens` restricted nodes.
+    pub const fn has_restricted_nodes(&self) -> bool {
+        !self.restricted_nodes.is_empty()
     }
 
     pub(crate) fn rehash_dirty(&mut self) {

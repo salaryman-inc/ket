@@ -71,7 +71,36 @@ impl KetWorkspaceServer {
             .iter()
             .map(|op| op.target_node_id().to_string())
             .collect::<BTreeSet<_>>();
-        self.registry.relink_incremental(&mut candidate, &touched)?;
+        if candidate.nodes.len() > 256 {
+            let mut sub_nodes = Vec::new();
+            let mut seen = BTreeSet::new();
+            for nid in &touched {
+                if let Some(node) = candidate.get_node(nid) {
+                    if seen.insert(node.id.clone()) {
+                        sub_nodes.push(node.clone());
+                    }
+                }
+            }
+            for res in candidate.polyglot_resource_nodes() {
+                if seen.insert(res.id.clone()) {
+                    sub_nodes.push(res.clone());
+                }
+            }
+            let mut sub = ket_core::SemanticGraph::new(sub_nodes);
+            let relink_report = self.registry.relink_incremental(&mut sub, &touched)?;
+            for nid in &touched {
+                if let Some(updated) = sub.get_node(nid) {
+                    candidate.upsert_node(updated.clone());
+                }
+            }
+            for rid in &relink_report.updated_resource_ids {
+                if let Some(res) = sub.get_node(rid) {
+                    candidate.upsert_node(res.clone());
+                }
+            }
+        } else {
+            self.registry.relink_incremental(&mut candidate, &touched)?;
+        }
         let mut red = self.redaction_snapshot();
         red.register_graph_opaque_nodes(&candidate);
         let mut ctx = self.security_context(&patch.author).certificate(cert);

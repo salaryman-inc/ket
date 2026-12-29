@@ -20,7 +20,8 @@ pub mod witness;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
 pub use binding::{
-    BindingContext, BindingContextCacheHint, BindingSymbolStub, BINDING_CONTEXT_VERSION,
+    binding_node_digest, binding_stub_digest, BindingContext, BindingContextCacheHint,
+    BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use tracks::{
     proposal_patch_ids_digest, validate_track_name, ComposedProposalResult,

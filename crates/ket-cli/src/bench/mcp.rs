@@ -223,8 +223,37 @@ fn record_row(
         json!(agg.serialization_us / denom),
     );
     map.insert("access_check_us".into(), json!(agg.access_check_us / denom));
+    map.insert("credential_us".into(), json!(agg.credential_us / denom));
     map.insert("signing_us".into(), json!(agg.signing_us / denom));
     map.insert("preparation_us".into(), json!(agg.preparation_us / denom));
+    map.insert("local_rebind_us".into(), json!(agg.local_rebind_us / denom));
+    map.insert("prepare_call_us".into(), json!(agg.prepare_call_us / denom));
+    map.insert("submit_call_us".into(), json!(agg.submit_call_us / denom));
+    map.insert(
+        "prepare_request_bytes".into(),
+        json!(agg.prepare_request_bytes as f64 / denom),
+    );
+    map.insert(
+        "prepare_response_bytes".into(),
+        json!(agg.prepare_response_bytes as f64 / denom),
+    );
+    map.insert(
+        "submit_request_bytes".into(),
+        json!(agg.submit_request_bytes as f64 / denom),
+    );
+    map.insert(
+        "submit_response_bytes".into(),
+        json!(agg.submit_response_bytes as f64 / denom),
+    );
+    map.insert("cache_hits".into(), json!(agg.cache_hits as f64 / denom));
+    map.insert(
+        "cache_misses".into(),
+        json!(agg.cache_misses as f64 / denom),
+    );
+    map.insert(
+        "reconciliations".into(),
+        json!(agg.reconciliations as f64 / denom),
+    );
     map.insert("verification_us".into(), json!(agg.verification_us / denom));
     map.insert("retry_us".into(), json!(agg.retry_us / denom));
     map.insert("retries".into(), json!(agg.retries as f64 / denom));
@@ -809,12 +838,18 @@ impl DirectHttpSession {
                 signer_t.queue_us += wire.queue_us;
                 signer_t.serialization_us += wire.serialization_us;
                 signer_t.access_check_us += wire.access_check_us;
+                signer_t.credential_us += wire.credential_us;
                 signer_t.preparation_us += wire.preparation_us;
                 signer_t.verification_us += wire.verification_us;
                 signer_t.retry_us += wire.retry_us;
                 signer_t.storage_us += wire.storage_us;
                 signer_t.snapshot_publish_us += wire.snapshot_publish_us;
                 signer_t.retries = signer_t.retries.saturating_add(wire.retries);
+                signer_t.cache_hits = signer_t.cache_hits.saturating_add(wire.cache_hits);
+                signer_t.cache_misses = signer_t.cache_misses.saturating_add(wire.cache_misses);
+                signer_t.reconciliations = signer_t
+                    .reconciliations
+                    .saturating_add(wire.reconciliations);
                 signer_t.request_bytes = wire.request_bytes;
                 signer_t.response_bytes = wire.response_bytes;
                 signer_t.round_trips = wire.round_trips.max(signer_t.round_trips);
@@ -862,12 +897,18 @@ fn send_signed_pipe(
             signer_t.queue_us += wire.queue_us;
             signer_t.serialization_us += wire.serialization_us;
             signer_t.access_check_us += wire.access_check_us;
+            signer_t.credential_us += wire.credential_us;
             signer_t.preparation_us += wire.preparation_us;
             signer_t.verification_us += wire.verification_us;
             signer_t.retry_us += wire.retry_us;
             signer_t.storage_us += wire.storage_us;
             signer_t.snapshot_publish_us += wire.snapshot_publish_us;
             signer_t.retries = signer_t.retries.saturating_add(wire.retries);
+            signer_t.cache_hits = signer_t.cache_hits.saturating_add(wire.cache_hits);
+            signer_t.cache_misses = signer_t.cache_misses.saturating_add(wire.cache_misses);
+            signer_t.reconciliations = signer_t
+                .reconciliations
+                .saturating_add(wire.reconciliations);
             signer_t.request_bytes = wire.request_bytes;
             signer_t.response_bytes = wire.response_bytes;
             signer_t.round_trips = wire.round_trips.max(signer_t.round_trips);
@@ -1327,6 +1368,7 @@ fn measure_warm_operations(
         None
     };
     let stdio_ctrl_signer = fixture.primary.signer()?;
+    stdio_ctrl_signer.enable_compact_protocol();
 
     let mut stdio_signed = if fixture.disk_seeded {
         let mut c = spawn_stdio_client(fixture, &format!("warm-signed-{size}"), stdio_timeout)?;
@@ -1338,6 +1380,7 @@ fn measure_warm_operations(
         None
     };
     let stdio_signing_ctx = fixture.primary.signer()?;
+    stdio_signing_ctx.enable_compact_protocol();
 
     let mut http_ctrl =
         DirectHttpSession::new(&fixture.relay.origin(), fixture.daemon.token(), timeout);
@@ -1351,6 +1394,7 @@ fn measure_warm_operations(
         .initialize()
         .map_err(|(e, _)| format!("http-signed init failed: {e}"))?;
     let http_signing_ctx = fixture.primary.signer()?;
+    http_signing_ctx.enable_compact_protocol();
 
     let mut proxy =
         spawn_proxy_client(fixture, &fixture.primary, &format!("warm-{size}"), timeout)?;
@@ -1897,6 +1941,62 @@ fn measure_warm_operations(
                     BTreeMap::from([("seed_mode", json!("memory"))]),
                 );
             }
+            if size >= 3 {
+                let batch_prep_req = |id: u64, ver: usize| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ket_land",
+                            "arguments": {
+                                "changes": [
+                                    { "symbol": "m0::f0", "code": fn_chain_code(0, ver) },
+                                    { "symbol": "m0::f1", "code": fn_chain_code(1, ver) },
+                                    { "symbol": "m0::f2", "code": fn_chain_code(2, ver) }
+                                ],
+                                "solve": false,
+                                "intent": format!("bench signed batch queue {ver}")
+                            }
+                        }
+                    })
+                };
+                for &cs in cache_states_to_run(cache_state) {
+                    let out = run_single_op_trials(prep_samples, |_| {
+                        if cs == "cold" {
+                            sdk.clear_signer_cache();
+                        }
+                        sdk_id += 1;
+                        let ver = next_version();
+                        let start = Instant::now();
+                        match sdk.request_with_timings(batch_prep_req(sdk_id, ver)) {
+                            Ok((resp, t)) => match check_tool_ok(&resp, Some("queued")) {
+                                Ok(_) => SampleOutcome::success(micros(start), t),
+                                Err(e) => SampleOutcome::error(micros(start), e, false, t),
+                            },
+                            Err(e) => {
+                                let to = e.to_ascii_lowercase().contains("timeout");
+                                SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
+                            }
+                        }
+                    });
+                    record_row(
+                        report,
+                        raw_samples,
+                        size,
+                        "Atomic batch prepare+queue",
+                        "sdk-rust",
+                        AUTH_SDK_RUST,
+                        cs,
+                        rtt_ms,
+                        &out,
+                        BTreeMap::from([
+                            ("seed_mode", json!("memory")),
+                            ("batch_symbols", json!(3)),
+                        ]),
+                    );
+                }
+            }
             continue;
         }
 
@@ -2270,17 +2370,96 @@ fn measure_warm_operations(
                 })
             };
 
-            if rtt_ms == 0 {
-                if let Some(ss) = stdio_signed.as_mut() {
+            for &cs in cache_states_to_run(cache_state) {
+                if rtt_ms == 0 {
+                    if let Some(ss) = stdio_signed.as_mut() {
+                        let out = run_single_op_trials(write_samples, |_| {
+                            if cs == "cold" {
+                                stdio_signing_ctx.clear_cache();
+                            }
+                            let id = ss.next_id();
+                            let ver = next_version();
+                            let start = Instant::now();
+                            match send_signed_pipe(
+                                ss,
+                                &stdio_signing_ctx,
+                                batch_req(id, ver, &current_frontier),
+                            ) {
+                                Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
+                                    Ok(payload) => {
+                                        if let Some(f) = payload["frontier"].as_str() {
+                                            f.clone_into(&mut current_frontier);
+                                        }
+                                        SampleOutcome::success(micros(start), t)
+                                    }
+                                    Err(e) => SampleOutcome::error(micros(start), e, false, t),
+                                },
+                                Err((e, to)) => SampleOutcome::error(
+                                    micros(start),
+                                    e,
+                                    to,
+                                    PhaseTimings::default(),
+                                ),
+                            }
+                        });
+                        record_row(
+                            report,
+                            raw_samples,
+                            size,
+                            "Atomic batch",
+                            "stdio-signed",
+                            AUTH_STDIO_SIGNED,
+                            cs,
+                            0,
+                            &out,
+                            BTreeMap::from([("batch_symbols", json!(3))]),
+                        );
+                    }
+                }
+
+                let out = run_single_op_trials(write_samples, |_| {
+                    if cs == "cold" {
+                        http_signing_ctx.clear_cache();
+                    }
+                    let id = http_signed.next_id();
+                    let ver = next_version();
+                    let start = Instant::now();
+                    match http_signed
+                        .send_signed(&http_signing_ctx, batch_req(id, ver, &current_frontier))
+                    {
+                        Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
+                            Ok(payload) => {
+                                if let Some(f) = payload["frontier"].as_str() {
+                                    f.clone_into(&mut current_frontier);
+                                }
+                                SampleOutcome::success(micros(start), t)
+                            }
+                            Err(e) => SampleOutcome::error(micros(start), e, false, t),
+                        },
+                        Err((e, to)) => {
+                            SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
+                        }
+                    }
+                });
+                record_row(
+                    report,
+                    raw_samples,
+                    size,
+                    "Atomic batch",
+                    "http-direct-signed",
+                    AUTH_HTTP_SIGNED,
+                    cs,
+                    rtt_ms,
+                    &out,
+                    BTreeMap::from([("batch_symbols", json!(3))]),
+                );
+
+                if cs == "warm" {
                     let out = run_single_op_trials(write_samples, |_| {
-                        let id = ss.next_id();
+                        let id = proxy.next_id();
                         let ver = next_version();
                         let start = Instant::now();
-                        match send_signed_pipe(
-                            ss,
-                            &stdio_signing_ctx,
-                            batch_req(id, ver, &current_frontier),
-                        ) {
+                        match proxy.send_raw_rpc(&batch_req(id, ver, &current_frontier)) {
                             Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
                                 Ok(payload) => {
                                     if let Some(f) = payload["frontier"].as_str() {
@@ -2300,114 +2479,51 @@ fn measure_warm_operations(
                         raw_samples,
                         size,
                         "Atomic batch",
-                        "stdio-signed",
-                        AUTH_STDIO_SIGNED,
+                        "agent-proxy",
+                        AUTH_PROXY_SIGNED,
                         "warm",
-                        0,
+                        rtt_ms,
                         &out,
                         BTreeMap::from([("batch_symbols", json!(3))]),
                     );
                 }
+
+                let out = run_single_op_trials(write_samples, |_| {
+                    if cs == "cold" {
+                        sdk.clear_signer_cache();
+                    }
+                    sdk_id += 1;
+                    let ver = next_version();
+                    let start = Instant::now();
+                    match sdk.request_with_timings(batch_req(sdk_id, ver, &current_frontier)) {
+                        Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
+                            Ok(payload) => {
+                                if let Some(f) = payload["frontier"].as_str() {
+                                    f.clone_into(&mut current_frontier);
+                                }
+                                SampleOutcome::success(micros(start), t)
+                            }
+                            Err(e) => SampleOutcome::error(micros(start), e, false, t),
+                        },
+                        Err(e) => {
+                            let to = e.to_ascii_lowercase().contains("timeout");
+                            SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
+                        }
+                    }
+                });
+                record_row(
+                    report,
+                    raw_samples,
+                    size,
+                    "Atomic batch",
+                    "sdk-rust",
+                    AUTH_SDK_RUST,
+                    cs,
+                    rtt_ms,
+                    &out,
+                    BTreeMap::from([("batch_symbols", json!(3))]),
+                );
             }
-
-            let out = run_single_op_trials(write_samples, |_| {
-                let id = http_signed.next_id();
-                let ver = next_version();
-                let start = Instant::now();
-                match http_signed
-                    .send_signed(&http_signing_ctx, batch_req(id, ver, &current_frontier))
-                {
-                    Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
-                        Ok(payload) => {
-                            if let Some(f) = payload["frontier"].as_str() {
-                                f.clone_into(&mut current_frontier);
-                            }
-                            SampleOutcome::success(micros(start), t)
-                        }
-                        Err(e) => SampleOutcome::error(micros(start), e, false, t),
-                    },
-                    Err((e, to)) => {
-                        SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
-                    }
-                }
-            });
-            record_row(
-                report,
-                raw_samples,
-                size,
-                "Atomic batch",
-                "http-direct-signed",
-                AUTH_HTTP_SIGNED,
-                "warm",
-                rtt_ms,
-                &out,
-                BTreeMap::from([("batch_symbols", json!(3))]),
-            );
-
-            let out = run_single_op_trials(write_samples, |_| {
-                let id = proxy.next_id();
-                let ver = next_version();
-                let start = Instant::now();
-                match proxy.send_raw_rpc(&batch_req(id, ver, &current_frontier)) {
-                    Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
-                        Ok(payload) => {
-                            if let Some(f) = payload["frontier"].as_str() {
-                                f.clone_into(&mut current_frontier);
-                            }
-                            SampleOutcome::success(micros(start), t)
-                        }
-                        Err(e) => SampleOutcome::error(micros(start), e, false, t),
-                    },
-                    Err((e, to)) => {
-                        SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
-                    }
-                }
-            });
-            record_row(
-                report,
-                raw_samples,
-                size,
-                "Atomic batch",
-                "agent-proxy",
-                AUTH_PROXY_SIGNED,
-                "warm",
-                rtt_ms,
-                &out,
-                BTreeMap::from([("batch_symbols", json!(3))]),
-            );
-
-            let out = run_single_op_trials(write_samples, |_| {
-                sdk_id += 1;
-                let ver = next_version();
-                let start = Instant::now();
-                match sdk.request_with_timings(batch_req(sdk_id, ver, &current_frontier)) {
-                    Ok((resp, t)) => match check_tool_ok(&resp, Some("collapsed")) {
-                        Ok(payload) => {
-                            if let Some(f) = payload["frontier"].as_str() {
-                                f.clone_into(&mut current_frontier);
-                            }
-                            SampleOutcome::success(micros(start), t)
-                        }
-                        Err(e) => SampleOutcome::error(micros(start), e, false, t),
-                    },
-                    Err(e) => {
-                        let to = e.to_ascii_lowercase().contains("timeout");
-                        SampleOutcome::error(micros(start), e, to, PhaseTimings::default())
-                    }
-                }
-            });
-            record_row(
-                report,
-                raw_samples,
-                size,
-                "Atomic batch",
-                "sdk-rust",
-                AUTH_SDK_RUST,
-                "warm",
-                rtt_ms,
-                &out,
-                BTreeMap::from([("batch_symbols", json!(3))]),
-            );
         }
     }
 

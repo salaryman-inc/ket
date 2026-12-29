@@ -2,16 +2,259 @@
 use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
-    allows_pattern, authorize_patch_with_context, intersect_capability_policies,
-    intersect_patterns, sign_cert, verify_cert_attenuation, verify_signed_cert_with_crl,
-    ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision, CertScope, KeyRegistry,
-    ShortLivedCert, SignedCrl,
+    allows_pattern, authorize_patch_with_context, cert_digest_sha256,
+    intersect_capability_policies, intersect_patterns, sign_cert, verify_cert_attenuation,
+    verify_signed_cert_with_crl, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
+    CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_MAX_VERIFIED_CERTS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct VerifiedCertEntry {
+    cert: ShortLivedCert,
+    subject_key: ActorKeyPair,
+    policy: CapabilityPolicy,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct VerifiedCertCacheInner {
+    max_entries: usize,
+    tick: u64,
+    entries: BTreeMap<(String, String, String), VerifiedCertEntry>,
+}
+
+impl Default for VerifiedCertCacheInner {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_VERIFIED_CERTS,
+            tick: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+/// Bounded verified-certificate cache keyed by `(authorityFingerprint, certId, certDigest)`.
+///
+/// Time validity (`notBefore`/`notAfter`), revocation lists, and active-cert pinning are
+/// always re-checked live on every lookup so expired or revoked credentials never hit.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VerifiedCertCache(Arc<Mutex<VerifiedCertCacheInner>>);
+
+impl VerifiedCertCache {
+    pub(crate) fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+
+    pub(crate) fn set_max_entries(&self, max_entries: usize) {
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.max_entries = max_entries.max(1);
+        while inner.entries.len() > inner.max_entries {
+            if let Some(oldest) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    fn get(
+        &self,
+        authority_fp: &str,
+        cert_id: &str,
+        cert_digest: &str,
+    ) -> Option<(ShortLivedCert, ActorKeyPair, CapabilityPolicy)> {
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.saturating_add(1);
+        let tick = inner.tick;
+        let key = (
+            authority_fp.to_owned(),
+            cert_id.to_owned(),
+            cert_digest.to_owned(),
+        );
+        let entry = inner.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some((
+            entry.cert.clone(),
+            entry.subject_key.clone(),
+            entry.policy.clone(),
+        ))
+    }
+
+    fn remove(&self, authority_fp: &str, cert_id: &str, cert_digest: &str) {
+        let key = (
+            authority_fp.to_owned(),
+            cert_id.to_owned(),
+            cert_digest.to_owned(),
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .remove(&key);
+    }
+
+    fn insert(
+        &self,
+        authority_fp: String,
+        cert: ShortLivedCert,
+        cert_digest: String,
+        subject_key: ActorKeyPair,
+        policy: CapabilityPolicy,
+    ) {
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.tick = inner.tick.saturating_add(1);
+        let tick = inner.tick;
+        let key = (authority_fp, cert.cert_id.clone(), cert_digest);
+        if !inner.entries.contains_key(&key) && inner.entries.len() >= inner.max_entries {
+            if let Some(oldest) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                inner.entries.remove(&oldest);
+            }
+        }
+        inner.entries.insert(
+            key,
+            VerifiedCertEntry {
+                cert,
+                subject_key,
+                policy,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+fn parse_cert_ref(val: &Value) -> Result<(&str, &str), (String, Option<CertDecision>)> {
+    let cert_id = val["certId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ("invalid_certificate".to_owned(), None))?;
+    let cert_digest = val["certDigest"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| ("invalid_certificate".to_owned(), None))?;
+    Ok((cert_id, cert_digest))
+}
+
+fn check_cached_cert_live(
+    access: &AccessControl,
+    revoked_cert_ids: &[String],
+    signed_crls: &[SignedCrl],
+    cert: &ShortLivedCert,
+    now: u64,
+) -> Result<(), CertDecision> {
+    if now < cert.not_before {
+        return Err(CertDecision::DeniedNotYetValid {
+            now,
+            not_before: cert.not_before,
+        });
+    }
+    if now >= cert.not_after {
+        return Err(CertDecision::DeniedExpired {
+            now,
+            not_after: cert.not_after,
+        });
+    }
+    if access.revoked_actors.contains_key(&cert.actor_id)
+        || access.revoked_actors.contains_key(&cert.issuer_id)
+        || is_actor_revoked_by_crl(signed_crls, &cert.actor_id, now)
+        || is_actor_revoked_by_crl(signed_crls, &cert.issuer_id, now)
+        || revoked_cert_ids.iter().any(|id| id == &cert.cert_id)
+        || signed_crls.iter().any(|crl| {
+            crl.entries.iter().any(|entry| {
+                now >= entry.revoked_at
+                    && (entry.cert_id == cert.cert_id
+                        || entry.actor_id.as_deref() == Some(cert.actor_id.as_str()))
+            })
+        })
+        || access
+            .active_certs
+            .get(&cert.actor_id)
+            .is_some_and(|id| id != &cert.cert_id)
+    {
+        return Err(CertDecision::DeniedRevoked {
+            cert_id: cert.cert_id.clone(),
+        });
+    }
+    if let Some(parent_id) = &cert.issuer_cert_id {
+        let Some(parent) = access.issued_certs.get(parent_id) else {
+            return Err(CertDecision::DeniedRevoked {
+                cert_id: cert.cert_id.clone(),
+            });
+        };
+        check_cached_cert_live(access, revoked_cert_ids, signed_crls, parent, now)?;
+    }
+    Ok(())
+}
+
+fn compute_authority_fingerprint(
+    keys: &KeyRegistry,
+    policies: &BTreeMap<String, CapabilityPolicy>,
+    access: &AccessControl,
+    trusted_cas: &BTreeMap<String, ActorKeyPair>,
+    revoked_cert_ids: &[String],
+    signed_crls: &[SignedCrl],
+) -> String {
+    let key_pubs: BTreeMap<&str, &str> = keys
+        .keys
+        .iter()
+        .map(|(id, kp)| (id.as_str(), kp.public_key_b64.as_str()))
+        .collect();
+    let ca_pubs: BTreeMap<&str, &str> = trusted_cas
+        .iter()
+        .map(|(id, kp)| (id.as_str(), kp.public_key_b64.as_str()))
+        .collect();
+    let payload = serde_json::to_vec(&json!({
+        "keys": key_pubs,
+        "trustedCas": ca_pubs,
+        "policies": policies,
+        "revokedActors": &access.revoked_actors,
+        "activeCerts": &access.active_certs,
+        "revokedCertIds": revoked_cert_ids,
+        "signedCrls": signed_crls,
+    }))
+    .unwrap_or_default();
+    hex::encode(Sha256::digest(&payload))
+}
 
 /// Lightweight snapshot of actor keys, policies, and CA revocation state for lock-free authenticated reads.
 #[derive(Debug, Clone)]
@@ -22,10 +265,20 @@ pub(crate) struct ReadAuthoritySnapshot {
     trusted_cas: BTreeMap<String, ActorKeyPair>,
     revoked_cert_ids: Vec<String>,
     signed_crls: Vec<SignedCrl>,
+    authority_fingerprint: String,
+    verified_certs: VerifiedCertCache,
 }
 
 impl ReadAuthoritySnapshot {
     pub(crate) fn from_workspace(ws: &KetWorkspaceServer) -> Self {
+        let authority_fingerprint = compute_authority_fingerprint(
+            &ws.keys,
+            &ws.policies,
+            &ws.access,
+            &ws.trusted_cas,
+            &ws.revoked_cert_ids,
+            &ws.signed_crls,
+        );
         Self {
             keys: ws.keys.clone(),
             policies: ws.policies.clone(),
@@ -33,6 +286,8 @@ impl ReadAuthoritySnapshot {
             trusted_cas: ws.trusted_cas.clone(),
             revoked_cert_ids: ws.revoked_cert_ids.clone(),
             signed_crls: ws.signed_crls.clone(),
+            authority_fingerprint,
+            verified_certs: ws.verified_certs.clone(),
         }
     }
 
@@ -41,6 +296,24 @@ impl ReadAuthoritySnapshot {
         actor: &str,
         cert_val: &Value,
     ) -> Result<(ActorKeyPair, CapabilityPolicy), (String, Option<CertDecision>)> {
+        self.resolve_actor_policy_with_ref(actor, cert_val, &Value::Null)
+            .map(|(key, policy, _)| (key, policy))
+    }
+
+    pub(crate) fn resolve_actor_policy_from_args(
+        &self,
+        actor: &str,
+        args: &Value,
+    ) -> Result<(ActorKeyPair, CapabilityPolicy, bool), (String, Option<CertDecision>)> {
+        self.resolve_actor_policy_with_ref(actor, &args["cert"], &args["certRef"])
+    }
+
+    fn resolve_actor_policy_with_ref(
+        &self,
+        actor: &str,
+        cert_val: &Value,
+        cert_ref_val: &Value,
+    ) -> Result<(ActorKeyPair, CapabilityPolicy, bool), (String, Option<CertDecision>)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -49,12 +322,47 @@ impl ReadAuthoritySnapshot {
         {
             return Err(("actor_revoked".into(), None));
         }
+        if !cert_val.is_null() && !cert_ref_val.is_null() {
+            return Err(("ambiguous_credentials".into(), None));
+        }
+        if !cert_ref_val.is_null() {
+            let (cert_id, cert_digest) = parse_cert_ref(cert_ref_val)?;
+            if self.revoked_cert_ids.iter().any(|id| id == cert_id) {
+                return Err((
+                    "invalid_certificate".into(),
+                    Some(CertDecision::DeniedRevoked {
+                        cert_id: cert_id.to_owned(),
+                    }),
+                ));
+            }
+            if let Some((cert, subject_key, policy)) =
+                self.verified_certs
+                    .get(&self.authority_fingerprint, cert_id, cert_digest)
+            {
+                if cert.actor_id != actor {
+                    return Err(("cert_actor_mismatch".into(), None));
+                }
+                if let Err(decision) = check_cached_cert_live(
+                    &self.access,
+                    &self.revoked_cert_ids,
+                    &self.signed_crls,
+                    &cert,
+                    now,
+                ) {
+                    self.verified_certs
+                        .remove(&self.authority_fingerprint, cert_id, cert_digest);
+                    return Err(("invalid_certificate".into(), Some(decision)));
+                }
+                return Ok((subject_key, policy, true));
+            }
+            return Err(("cert_ref_unknown".into(), None));
+        }
         if cert_val.is_null() {
             if self.access.active_certs.contains_key(actor) {
                 return Err(("certificate_required".into(), None));
             }
             return match (self.keys.get(actor), self.policies.get(actor)) {
-                (Some(key), Some(policy)) => Ok((key.clone(), policy.clone())),
+                (Some(key), Some(policy)) => Ok((key.clone(), policy.clone(), false)),
                 _ => Err(("unknown_actor_not_registered".into(), None)),
             };
         }
@@ -63,6 +371,29 @@ impl ReadAuthoritySnapshot {
         };
         if cert.actor_id != actor {
             return Err(("cert_actor_mismatch".into(), None));
+        }
+        let cert_digest = cert_digest_sha256(&cert);
+        if let Some((cached_cert, subject_key, policy)) =
+            self.verified_certs
+                .get(&self.authority_fingerprint, &cert.cert_id, &cert_digest)
+        {
+            if cached_cert == cert {
+                if let Err(decision) = check_cached_cert_live(
+                    &self.access,
+                    &self.revoked_cert_ids,
+                    &self.signed_crls,
+                    &cached_cert,
+                    now,
+                ) {
+                    self.verified_certs.remove(
+                        &self.authority_fingerprint,
+                        &cert.cert_id,
+                        &cert_digest,
+                    );
+                    return Err(("invalid_certificate".into(), Some(decision)));
+                }
+                return Ok((subject_key, policy, true));
+            }
         }
         if let Err(decision) = verify_cert_chain_with(
             &self.trusted_cas,
@@ -84,28 +415,25 @@ impl ReadAuthoritySnapshot {
             &cert,
             &mut BTreeSet::new(),
         );
-        Ok((
-            ActorKeyPair {
-                actor_id: cert.actor_id,
-                algorithm: "ML-DSA-87".to_string(),
-                public_key_b64: cert.subject_public_key_b64,
-                private_key_b64: None,
-            },
-            policy,
-        ))
+        let subject_key = ActorKeyPair {
+            actor_id: cert.actor_id.clone(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: cert.subject_public_key_b64.clone(),
+            private_key_b64: None,
+        };
+        self.verified_certs.insert(
+            self.authority_fingerprint.clone(),
+            cert,
+            cert_digest,
+            subject_key.clone(),
+            policy.clone(),
+        );
+        Ok((subject_key, policy, false))
     }
 
     /// Compute a stable hex digest of policy, certificate, revocation, and CRL state.
     pub(crate) fn fingerprint(&self) -> String {
-        let payload = serde_json::to_vec(&json!({
-            "policies": &self.policies,
-            "revokedActors": &self.access.revoked_actors,
-            "activeCerts": &self.access.active_certs,
-            "revokedCertIds": &self.revoked_cert_ids,
-            "signedCrls": &self.signed_crls,
-        }))
-        .unwrap_or_default();
-        hex::encode(Sha256::digest(&payload))
+        self.authority_fingerprint.clone()
     }
 }
 
@@ -763,11 +1091,55 @@ impl KetWorkspaceServer {
         )
     }
 
+    pub(crate) fn authority_fingerprint(&self) -> String {
+        compute_authority_fingerprint(
+            &self.keys,
+            &self.policies,
+            &self.access,
+            &self.trusted_cas,
+            &self.revoked_cert_ids,
+            &self.signed_crls,
+        )
+    }
+
+    /// Clear the in-memory verified-certificate cache so subsequent requests run full verification.
+    pub fn clear_verified_cert_cache(&self) {
+        self.verified_certs.clear();
+    }
+
+    /// Configure the bounded capacity of the verified-certificate cache (useful for eviction testing).
+    pub fn set_verified_cert_cache_capacity(&self, max_entries: usize) {
+        self.verified_certs.set_max_entries(max_entries);
+    }
+
+    /// Current entry count in the bounded verified-certificate cache.
+    pub fn verified_cert_cache_len(&self) -> usize {
+        self.verified_certs.len()
+    }
+
     pub(crate) fn resolve_actor_authority(
         &self,
         actor: &str,
         cert_val: &Value,
     ) -> Result<(ActorKeyPair, EffectivePolicy), (String, Option<CertDecision>)> {
+        self.resolve_actor_authority_with_ref(actor, cert_val, &Value::Null)
+            .map(|(kp, eff, _)| (kp, eff))
+    }
+
+    pub(crate) fn resolve_actor_authority_from_args(
+        &self,
+        actor: &str,
+        args: &Value,
+    ) -> Result<(ActorKeyPair, EffectivePolicy, bool), (String, Option<CertDecision>)> {
+        self.resolve_actor_authority_with_ref(actor, &args["cert"], &args["certRef"])
+    }
+
+    fn resolve_actor_authority_with_ref(
+        &self,
+        actor: &str,
+        cert_val: &Value,
+        cert_ref_val: &Value,
+    ) -> Result<(ActorKeyPair, EffectivePolicy, bool), (String, Option<CertDecision>)> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -775,6 +1147,48 @@ impl KetWorkspaceServer {
             || is_actor_revoked_by_crl(&self.signed_crls, actor, now)
         {
             return Err(("actor_revoked".into(), None));
+        }
+        if !cert_val.is_null() && !cert_ref_val.is_null() {
+            return Err(("ambiguous_credentials".into(), None));
+        }
+        let authority_fp = self.authority_fingerprint();
+        if !cert_ref_val.is_null() {
+            let (cert_id, cert_digest) = parse_cert_ref(cert_ref_val)?;
+            if self.revoked_cert_ids.iter().any(|id| id == cert_id) {
+                return Err((
+                    "invalid_certificate".into(),
+                    Some(CertDecision::DeniedRevoked {
+                        cert_id: cert_id.to_owned(),
+                    }),
+                ));
+            }
+            if let Some((cert, subject_key, policy)) =
+                self.verified_certs.get(&authority_fp, cert_id, cert_digest)
+            {
+                if cert.actor_id != actor {
+                    return Err(("cert_actor_mismatch".into(), None));
+                }
+                if let Err(decision) = check_cached_cert_live(
+                    &self.access,
+                    &self.revoked_cert_ids,
+                    &self.signed_crls,
+                    &cert,
+                    now,
+                ) {
+                    self.verified_certs
+                        .remove(&authority_fp, cert_id, cert_digest);
+                    return Err(("invalid_certificate".into(), Some(decision)));
+                }
+                return Ok((
+                    subject_key,
+                    EffectivePolicy {
+                        policy,
+                        cert: Some(cert),
+                    },
+                    true,
+                ));
+            }
+            return Err(("cert_ref_unknown".into(), None));
         }
         if cert_val.is_null() {
             if self.access.active_certs.contains_key(actor) {
@@ -787,6 +1201,7 @@ impl KetWorkspaceServer {
                         policy: policy.clone(),
                         cert: None,
                     },
+                    false,
                 )),
                 _ => Err(("unknown_actor_not_registered".into(), None)),
             };
@@ -797,6 +1212,33 @@ impl KetWorkspaceServer {
         if cert.actor_id != actor {
             return Err(("cert_actor_mismatch".into(), None));
         }
+        let cert_digest = cert_digest_sha256(&cert);
+        if let Some((cached_cert, subject_key, policy)) =
+            self.verified_certs
+                .get(&authority_fp, &cert.cert_id, &cert_digest)
+        {
+            if cached_cert == cert {
+                if let Err(decision) = check_cached_cert_live(
+                    &self.access,
+                    &self.revoked_cert_ids,
+                    &self.signed_crls,
+                    &cached_cert,
+                    now,
+                ) {
+                    self.verified_certs
+                        .remove(&authority_fp, &cert.cert_id, &cert_digest);
+                    return Err(("invalid_certificate".into(), Some(decision)));
+                }
+                return Ok((
+                    subject_key,
+                    EffectivePolicy {
+                        policy,
+                        cert: Some(cached_cert),
+                    },
+                    true,
+                ));
+            }
+        }
         if let Err(decision) = self.verify_agent_cert(&cert) {
             return Err(("invalid_certificate".into(), Some(decision)));
         }
@@ -806,7 +1248,15 @@ impl KetWorkspaceServer {
             public_key_b64: cert.subject_public_key_b64.clone(),
             private_key_b64: None,
         };
-        Ok((key, self.cert_policy(cert)))
+        let eff = self.cert_policy(cert.clone());
+        self.verified_certs.insert(
+            authority_fp,
+            cert,
+            cert_digest,
+            key.clone(),
+            eff.policy.clone(),
+        );
+        Ok((key, eff, false))
     }
 
     /// Resolve an actor's current effective policy for inspection/UI, intersecting active
@@ -833,10 +1283,31 @@ impl KetWorkspaceServer {
         actor: &str,
         args: &Value,
     ) -> Result<(ActorKeyPair, EffectivePolicy), Value> {
-        match self.resolve_actor_authority(actor, &args["cert"]) {
-            Ok(ok) => Ok(ok),
+        let cred_start = std::time::Instant::now();
+        let res = self.resolve_actor_authority_from_args(actor, args);
+        self.last_phase_timings.credential_us += ket_core::PhaseTimings::elapsed_us(cred_start);
+        match res {
+            Ok((kp, eff, hit)) => {
+                if eff.cert.is_some() {
+                    if hit {
+                        self.last_phase_timings.cache_hits =
+                            self.last_phase_timings.cache_hits.saturating_add(1);
+                    } else {
+                        self.last_phase_timings.cache_misses =
+                            self.last_phase_timings.cache_misses.saturating_add(1);
+                    }
+                }
+                Ok((kp, eff))
+            }
             Err((reason, cert_decision)) => {
+                if reason == "cert_ref_unknown" {
+                    self.last_phase_timings.cache_misses =
+                        self.last_phase_timings.cache_misses.saturating_add(1);
+                }
                 let mut rejection = self.reject(actor, &reason);
+                if reason == "cert_ref_unknown" {
+                    rejection["retryWithFullCert"] = json!(true);
+                }
                 if let Some(decision) = cert_decision {
                     rejection["certDecision"] = json!(decision);
                 }

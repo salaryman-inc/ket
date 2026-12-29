@@ -1,13 +1,17 @@
 //! Minimal, frontier-validated binding context construction for local agent signing.
 
+use super::access::policy_fingerprint;
+use super::read::{classify_node_read_access, NodeReadAccess};
 use ket_core::{
-    extract_contract_refs, extract_node_refs, extract_span_refs, extract_template_refs, Assumption,
-    BindingContext, BindingContextCacheHint, BindingSymbolStub, Contract, GraphOp, NodeId, NodeKind,
-    SemanticGraph, SuperpositionVariant, SymbolSpanRef, BINDING_CONTEXT_VERSION,
+    binding_node_digest, binding_stub_digest, extract_contract_refs, extract_node_refs,
+    extract_span_refs, extract_template_refs, Assumption, BindingContext, BindingContextCacheHint,
+    BindingSymbolStub, Contract, GraphOp, NodeId, NodeKind, SemanticGraph, SuperpositionVariant,
+    SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
+use ket_crypto::CapabilityPolicy;
 use ket_lang::BoundSymbol;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn parse_binding_context_version(args: &Value) -> Result<u32, String> {
     let Some(raw) = args.get("bindingContextVersion").filter(|v| !v.is_null()) else {
@@ -105,12 +109,16 @@ pub(super) fn collect_variant_stub_ids(
 }
 
 /// Build a versioned, minimal binding context for a prepared patch and omit entries
-/// that the client already holds for the exact `(workspaceId, frontier, frontierRoot)`.
+/// that the client already holds for the exact `(workspaceId, actorId, certId, policyFingerprint)`
+/// on either the same frontier or as digest-verified compact deltas across frontier advances.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_binding_context(
     graph: &SemanticGraph,
     workspace_id: &str,
     frontier: &str,
+    actor_id: &str,
+    cert_id: Option<&str>,
+    policy: &CapabilityPolicy,
     target_node_ids: &BTreeSet<NodeId>,
     ops: &[GraphOp],
     assumes: &[Assumption],
@@ -122,6 +130,9 @@ pub(super) fn build_binding_context(
         graph,
         workspace_id,
         frontier,
+        actor_id,
+        cert_id,
+        policy,
         target_node_ids,
         ops,
         assumes,
@@ -139,6 +150,9 @@ pub(super) fn build_binding_context_with_extra_stubs(
     graph: &SemanticGraph,
     workspace_id: &str,
     frontier: &str,
+    actor_id: &str,
+    cert_id: Option<&str>,
+    policy: &CapabilityPolicy,
     target_node_ids: &BTreeSet<NodeId>,
     ops: &[GraphOp],
     assumes: &[Assumption],
@@ -149,6 +163,7 @@ pub(super) fn build_binding_context_with_extra_stubs(
 ) -> Result<BindingContext, String> {
     let version = parse_binding_context_version(args)?;
     let frontier_root = graph.merkle_root_hex();
+    let policy_fp = policy_fingerprint(Some(policy));
     let mut target_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut stub_ids: BTreeSet<NodeId> = BTreeSet::new();
 
@@ -318,7 +333,12 @@ pub(super) fn build_binding_context_with_extra_stubs(
         }
     }
 
-    stub_ids.retain(|id| !target_ids.contains(id));
+    stub_ids.retain(|id| {
+        !target_ids.contains(id)
+            && graph
+                .get_node(id)
+                .is_some_and(|n| classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied)
+    });
 
     let cache_hint = args
         .get("bindingContextCache")
@@ -326,37 +346,96 @@ pub(super) fn build_binding_context_with_extra_stubs(
         .and_then(|v| serde_json::from_value::<BindingContextCacheHint>(v.clone()).ok())
         .filter(|hint| {
             hint.version == version
-                && hint.frontier == frontier
-                && hint.frontier_root == frontier_root
                 && hint
                     .workspace_id
                     .as_deref()
                     .is_none_or(|id| id == workspace_id)
+                && hint.actor_id.as_deref().is_none_or(|a| a == actor_id)
+                && hint.cert_id.as_deref().is_none_or(|c| Some(c) == cert_id)
+                && hint
+                    .policy_fingerprint
+                    .as_deref()
+                    .is_none_or(|fp| fp == policy_fp)
         });
-    let cached_full: BTreeSet<&str> = cache_hint
+    let same_frontier = cache_hint
         .as_ref()
-        .map_or_default(|hint| hint.full_node_ids.iter().map(String::as_str).collect());
-    let cached_stubs: BTreeSet<&str> = cache_hint
-        .as_ref()
-        .map_or_default(|hint| hint.stub_node_ids.iter().map(String::as_str).collect());
+        .is_some_and(|hint| hint.frontier == frontier && hint.frontier_root == frontier_root);
+    let cross_frontier_delta = cache_hint.as_ref().is_some_and(|hint| {
+        !same_frontier
+            && hint.frontier != frontier
+            && hint.policy_fingerprint.as_deref() == Some(policy_fp.as_str())
+            && hint.actor_id.as_deref() == Some(actor_id)
+            && hint.cert_id.as_deref() == cert_id
+            && (!hint.full_node_digests.is_empty() || !hint.stub_node_digests.is_empty())
+    });
+
+    let cached_full: BTreeSet<&str> = if same_frontier {
+        cache_hint
+            .as_ref()
+            .map_or_default(|hint| hint.full_node_ids.iter().map(String::as_str).collect())
+    } else {
+        BTreeSet::new()
+    };
+    let cached_stubs: BTreeSet<&str> = if same_frontier {
+        cache_hint
+            .as_ref()
+            .map_or_default(|hint| hint.stub_node_ids.iter().map(String::as_str).collect())
+    } else {
+        BTreeSet::new()
+    };
 
     let mut targets = Vec::new();
     let mut omitted_target_ids = Vec::new();
+    let mut omitted_target_digests = BTreeMap::new();
     for id in target_ids {
-        if cached_full.contains(id.as_str()) {
-            omitted_target_ids.push(id);
-        } else if let Some(node) = graph.get_node(&id) {
+        let Some(node) = graph.get_node(&id) else {
+            continue;
+        };
+        let digest = binding_node_digest(node);
+        let can_omit_same = same_frontier
+            && cached_full.contains(id.as_str())
+            && cache_hint
+                .as_ref()
+                .and_then(|h| h.full_node_digests.get(&id))
+                .is_none_or(|d| d == &digest);
+        let can_omit_delta = cross_frontier_delta
+            && cache_hint
+                .as_ref()
+                .and_then(|h| h.full_node_digests.get(&id))
+                .is_some_and(|d| d == &digest);
+        if can_omit_same || can_omit_delta {
+            omitted_target_ids.push(id.clone());
+            omitted_target_digests.insert(id, digest);
+        } else {
             targets.push(node.clone());
         }
     }
 
     let mut stubs = Vec::new();
     let mut omitted_stub_ids = Vec::new();
+    let mut omitted_stub_digests = BTreeMap::new();
     for id in stub_ids {
-        if cached_full.contains(id.as_str()) || cached_stubs.contains(id.as_str()) {
-            omitted_stub_ids.push(id);
-        } else if let Some(node) = graph.get_node(&id) {
-            stubs.push(BindingSymbolStub::from_node(node));
+        let Some(node) = graph.get_node(&id) else {
+            continue;
+        };
+        let stub = BindingSymbolStub::from_node(node);
+        let stub_dig = binding_stub_digest(&stub);
+        let can_omit_same = same_frontier
+            && (cached_full.contains(id.as_str()) || cached_stubs.contains(id.as_str()))
+            && cache_hint
+                .as_ref()
+                .and_then(|h| h.stub_node_digests.get(&id))
+                .is_none_or(|d| d == &stub_dig);
+        let can_omit_delta = cross_frontier_delta
+            && cache_hint.as_ref().is_some_and(|h| {
+                h.stub_node_digests.get(&id) == Some(&stub_dig)
+                    || h.full_node_digests.get(&id) == Some(&binding_node_digest(node))
+            });
+        if can_omit_same || can_omit_delta {
+            omitted_stub_ids.push(id.clone());
+            omitted_stub_digests.insert(id, stub_dig);
+        } else {
+            stubs.push(stub);
         }
     }
 
@@ -364,9 +443,12 @@ pub(super) fn build_binding_context_with_extra_stubs(
         version,
         frontier: frontier.to_owned(),
         frontier_root,
+        policy_fingerprint: Some(policy_fp),
         targets,
         stubs,
         omitted_target_ids,
         omitted_stub_ids,
+        omitted_target_digests,
+        omitted_stub_digests,
     })
 }
