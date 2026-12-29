@@ -62,6 +62,25 @@ fn batch_discovery_transplant_and_warm_edits() {
     assert!(adapter.bind_edit(&graph, &input).is_err());
     input.code = "fn green() {}".into();
     adapter.bind_edit(&graph, &input).unwrap();
+}
+
+#[test]
+fn plugin_warm_edits_with_five_hundred_files() {
+    let mut registry = create_default_language_registry();
+    registry
+        .register_external_plugin(pin(), SandboxPolicy::default())
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("impl.toy"), "fn green() {}\n").unwrap();
+    fs::write(root.join("test.toy"), "fn case() {}\n").unwrap();
+    let adapter = registry.get_adapter("toy").unwrap();
+    let input = LanguageBindRequest {
+        module: "impl".into(),
+        code: "fn green() {}".into(),
+        target_node_id: None,
+        behavior_tags: vec![],
+    };
     for i in 0..498 {
         fs::write(
             root.join(format!("more{i}.toy")),

@@ -227,6 +227,10 @@ fn git_snapshot_uses_committed_context_and_default_stage() {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
                 "user.name=fixture",
                 "-c",
                 "user.email=fixture@example.invalid"

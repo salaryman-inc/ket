@@ -332,12 +332,10 @@ fn background_refresh_streams_external_commits_and_rejects_replayed_lens_edits()
 }
 
 #[test]
-fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() {
+fn outbound_webhook_signs_hmac_and_retries_503() {
     use ket_daemon::{deliver_webhook_json, verify_webhook_signature, WebhookConfig};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::time::Instant;
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
@@ -427,6 +425,13 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
 
     let bad_scheme = deliver_webhook_json("ftp://127.0.0.1/hook", "created", body, None, &config);
     assert!(bad_scheme.unwrap_err().contains("https://"));
+}
+
+#[test]
+fn outbound_webhook_enforces_timeout() {
+    use ket_daemon::{deliver_webhook_json, WebhookConfig};
+    use std::net::TcpListener;
+    use std::time::Instant;
 
     let stall_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stall_addr = stall_listener.local_addr().unwrap();
@@ -446,36 +451,63 @@ fn outbound_webhook_signs_hmac_retries_503_enforces_timeout_and_accepts_https() 
     let timed_out = deliver_webhook_json(
         &format!("http://{stall_addr}/slow"),
         "created",
-        body,
+        b"{}",
         None,
         &fast_timeout,
     );
     assert!(timed_out.is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
+}
 
-    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let plain_addr = plain_listener.local_addr().unwrap();
-    let tls_probe = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = plain_listener.accept() {
-            let mut first = [0u8; 3];
-            let _ = stream.read(&mut first);
-            first
-        } else {
-            [0u8; 3]
-        }
+#[test]
+fn outbound_webhook_sends_tls_client_hello() {
+    use ket_daemon::{deliver_webhook_json, WebhookConfig};
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let deadline = Duration::from_secs(5);
+    let (tx, rx) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let config = WebhookConfig {
+            connect_timeout: deadline,
+            request_timeout: deadline,
+            max_attempts: 1,
+            ..WebhookConfig::default()
+        };
+        let result = deliver_webhook_json(
+            &format!("https://{addr}/tls"),
+            "created",
+            b"{}",
+            Some("test-secret"),
+            &config,
+        );
+        tx.send(result).unwrap();
     });
-    let https_res = deliver_webhook_json(
-        &format!("https://{plain_addr}/tls"),
-        "created",
-        body,
-        Some(secret),
-        &fast_timeout,
-    );
-    assert!(https_res.is_err());
-    let err = https_res.unwrap_err();
+    listener.set_nonblocking(true).unwrap();
+    let start = std::time::Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < deadline, "TLS accept timed out: {:?}", rx.try_recv());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("TLS accept failed: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(deadline)).unwrap();
+    let mut handshake = [0u8; 6];
+    let read = stream.read_exact(&mut handshake);
+    drop(stream);
+    let err = rx.recv_timeout(deadline).unwrap().unwrap_err();
+    client.join().unwrap();
     assert!(!err.contains("Only http://"), "{err}");
-    let handshake = tls_probe.join().unwrap();
-    assert_eq!(handshake[0], 0x16, "Expected TLS ClientHello record");
+    read.unwrap_or_else(|e| panic!("TLS header read failed: {e}, client: {err}"));
+    assert_eq!(handshake[0], 0x16, "Expected TLS handshake record");
+    assert_eq!(handshake[5], 0x01, "Expected ClientHello");
 }
 
 fn parse_sse_frame(raw: &str) -> (Option<u64>, String, ket_core::KetEvent) {

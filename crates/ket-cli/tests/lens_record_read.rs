@@ -106,10 +106,7 @@ fn record_read_tracks_stale_read_dep_conflict_on_check_and_land_consistent_with_
     let lens_b = h.spawn_lens("agent-b", "agent-b");
 
     h.ket(&h.root, &["daemon", "stop"]);
-    let lock_path = h.root.join(".ket/lock");
-    if lock_path.exists() {
-        fs::remove_file(&lock_path).unwrap();
-    }
+    let backing_lock = ket_crypto::persistence::WorkspaceLock::acquire(&h.root.join(".ket")).unwrap();
     let fp_before = WorkspaceDirFingerprint::capture(&h.root);
 
     let out = h.invoke(
@@ -129,10 +126,7 @@ fn record_read_tracks_stale_read_dep_conflict_on_check_and_land_consistent_with_
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        !lock_path.exists(),
-        "record-read must not acquire .ket/lock"
-    );
+    drop(backing_lock);
     assert_eq!(
         WorkspaceDirFingerprint::capture(&h.root),
         fp_before,

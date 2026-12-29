@@ -7,6 +7,30 @@ use std::process::{Command, Stdio};
 
 const INVALID: io::ErrorKind = io::ErrorKind::InvalidData;
 
+fn diagnostics_enabled() -> bool {
+    std::env::var_os("KET_CI_DIAGNOSTICS").is_some_and(|value| value == "1")
+}
+
+fn trace_error(stage: &str, error: &io::Error) {
+    if diagnostics_enabled() {
+        eprintln!(
+            "inventory Git {stage} failed (kind={:?}, os_code={:?})",
+            error.kind(),
+            error.raw_os_error()
+        );
+    }
+}
+
+fn check_status(stage: &str, status: std::process::ExitStatus) -> io::Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    if diagnostics_enabled() {
+        eprintln!("inventory Git {stage} failed ({status})");
+    }
+    Err(INVALID.into())
+}
+
 fn regular(path: &Path) -> io::Result<bool> {
     let kind = path.symlink_metadata()?.file_type();
     if !kind.is_dir() && !kind.is_file() {
@@ -97,7 +121,7 @@ fn extract(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
-    let result = (|| {
+    let result: io::Result<()> = (|| {
         let mut stdin = child.stdin.take().ok_or(INVALID)?;
         let mut stdout = BufReader::new(child.stdout.take().ok_or(INVALID)?);
         let mut ignores = ProjectIgnores::new(root);
@@ -132,10 +156,9 @@ fn extract(
         }
         Ok(())
     })();
-    if !child.wait()?.success() {
-        return Err(INVALID.into());
-    }
-    result
+    let status = child.wait()?;
+    result?;
+    check_status("cat-file", status)
 }
 
 pub(super) fn export(
@@ -159,7 +182,7 @@ pub(super) fn export(
         source.to_owned()
     };
     let bare = scratch.join("repo");
-    prepare(&git, &bare)?;
+    prepare(&git, &bare).inspect_err(|e| trace_error("prepare", e))?;
     let command = || {
         let mut cmd = Command::new("git");
         cmd.current_dir(scratch)
@@ -178,10 +201,11 @@ pub(super) fn export(
         cmd
     };
     let read = |args: &[&str]| {
-        let output = command().args(args).output()?;
-        if !output.status.success() {
-            return Err(io::Error::from(INVALID));
-        }
+        let output = command()
+            .args(args)
+            .output()
+            .inspect_err(|e| trace_error(args[0], e))?;
+        check_status(args[0], output.status)?;
         Ok(output.stdout)
     };
     let resolve = |spec: String| {
@@ -192,6 +216,6 @@ pub(super) fn export(
     let tree = resolve(format!("{object}^{{tree}}"))?;
     let commit = (object != tree).then_some(object);
     let files = entries(&read(&["ls-tree", "-rz", &tree])?, counts)?;
-    extract(&mut command(), root, &files, counts)?;
+    extract(&mut command(), root, &files, counts).inspect_err(|e| trace_error("cat-file", e))?;
     Ok((commit, tree))
 }

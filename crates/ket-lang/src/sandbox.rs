@@ -3932,6 +3932,7 @@ mod win_impl {
         caps: &SandboxCapabilities,
         unsafe_unsandboxed: bool,
     ) -> io::Result<WitnessExecOutput> {
+        let setup_start = Instant::now();
         let mut use_app_container =
             caps.backend == SandboxBackend::WindowsAppContainerJob && !unsafe_unsandboxed;
         let use_job = matches!(
@@ -4058,7 +4059,9 @@ mod win_impl {
         let err_reader = BoundedPipeReader::spawn(File::from(err_read), policy.max_output_bytes);
 
         let start = Instant::now();
+        let setup_elapsed = setup_start.elapsed();
         let outcome = proc.wait(Some(policy.timeout))?;
+        let wait_elapsed = start.elapsed();
         let timed_out = outcome == WaitOutcome::TimedOut;
         let exit_code = if timed_out {
             if let Some(ref j) = job {
@@ -4119,6 +4122,15 @@ mod win_impl {
         };
 
         if timed_out {
+            if std::env::var_os("KET_CI_DIAGNOSTICS").is_some_and(|value| value == "1") {
+                eprintln!(
+                    "Windows witness timeout: setup={setup_elapsed:?}, wait={wait_elapsed:?}, cleanup={:?}, budget={:?}, stdout_bytes={}, stderr_bytes={}",
+                    start.elapsed().saturating_sub(wait_elapsed),
+                    policy.timeout,
+                    out_cap.total_bytes,
+                    err_cap.total_bytes
+                );
+            }
             return Ok(WitnessExecOutput {
                 success: false,
                 exit_code: None,
