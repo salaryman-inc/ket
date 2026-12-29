@@ -7,7 +7,7 @@
 use ket_agent::AgentClient;
 use ket_core::PhaseTimings;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -169,6 +169,7 @@ fn is_parallel_safe_read(request: &Value, method: &str) -> bool {
     if matches!(
         name,
         "ket_read"
+            | "ket_changes"
             | "ket_explore"
             | "ket_search"
             | "ket_status"
@@ -399,11 +400,51 @@ struct SequencedFrame {
     line: String,
 }
 
+fn merge_resource_update_params(existing: &mut Value, incoming: &Value) {
+    let Some(dst) = existing.as_object_mut() else {
+        return;
+    };
+    let Some(src) = incoming.as_object() else {
+        return;
+    };
+    let prev_count = dst
+        .get("coalescedCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let add_count = src
+        .get("coalescedCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    dst.insert(
+        "coalescedCount".to_owned(),
+        json!(prev_count.saturating_add(add_count)),
+    );
+    if let Some(seq) = src.get("cursorSeq").and_then(Value::as_u64) {
+        let next_seq = dst
+            .get("cursorSeq")
+            .and_then(Value::as_u64)
+            .map_or(seq, |prev| prev.max(seq));
+        dst.insert("cursorSeq".to_owned(), json!(next_seq));
+    }
+    if let Some(epoch) = src.get("streamEpoch").and_then(Value::as_str) {
+        dst.insert("streamEpoch".to_owned(), json!(epoch));
+    }
+    if src.get("stale").and_then(Value::as_bool) == Some(true) {
+        dst.insert("stale".to_owned(), json!(true));
+    }
+    if src.get("resetRequired").and_then(Value::as_bool) == Some(true) {
+        dst.insert("resetRequired".to_owned(), json!(true));
+    }
+    if let Some(reason) = src.get("reason").and_then(Value::as_str) {
+        dst.insert("reason".to_owned(), json!(reason));
+    }
+}
+
 struct OutboundState {
     next_seq: u64,
     responses: VecDeque<SequencedFrame>,
     notifications: VecDeque<SequencedFrame>,
-    coalesced_resource_updates: BTreeSet<String>,
+    coalesced_resource_updates: BTreeMap<String, Value>,
     queued_bytes: usize,
     eof: bool,
     closed: bool,
@@ -429,7 +470,7 @@ impl OutboundHub {
                 next_seq: 0,
                 responses: VecDeque::new(),
                 notifications: VecDeque::new(),
-                coalesced_resource_updates: BTreeSet::new(),
+                coalesced_resource_updates: BTreeMap::new(),
                 queued_bytes: 0,
                 eof: false,
                 closed: false,
@@ -495,11 +536,11 @@ impl OutboundHub {
                             hub.cvar.notify_all();
                             break Some(frame.line);
                         }
-                        if let Some(uri) = guard.coalesced_resource_updates.pop_first() {
+                        if let Some((_uri, params)) = guard.coalesced_resource_updates.pop_first() {
                             let line = json!({
                                 "jsonrpc": "2.0",
                                 "method": "notifications/resources/updated",
-                                "params": { "uri": uri }
+                                "params": params
                             })
                             .to_string();
                             break Some(line);
@@ -572,8 +613,18 @@ impl OutboundHub {
         }
         if message["method"] == "notifications/resources/updated" {
             if let Some(uri) = message.pointer("/params/uri").and_then(Value::as_str) {
-                if guard.coalesced_resource_updates.len() < MAX_COALESCED_RESOURCE_URIS {
-                    guard.coalesced_resource_updates.insert(uri.to_owned());
+                let incoming_params = message
+                    .get("params")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "uri": uri }));
+                if let Some(existing) = guard.coalesced_resource_updates.get_mut(uri) {
+                    merge_resource_update_params(existing, &incoming_params);
+                    self.cvar.notify_all();
+                } else if guard.coalesced_resource_updates.len() < MAX_COALESCED_RESOURCE_URIS {
+                    guard
+                        .coalesced_resource_updates
+                        .insert(uri.to_owned(), incoming_params);
                     self.cvar.notify_all();
                 }
             }
@@ -1526,6 +1577,7 @@ mod tests {
         let ping = json!({"jsonrpc":"2.0","id":1,"method":"ping"});
         let read = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"a"}}});
         let grouped = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbols":["a","b"],"depth":1}}});
+        let changes = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ket_changes","arguments":{"symbol":"a"}}});
         let check = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ket_check","arguments":{}}});
         let check_deps = json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ket_check","arguments":{"depsSignature":"sig"}}});
         let land = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ket_land","arguments":{"symbol":"a","code":"x"}}});
@@ -1540,6 +1592,10 @@ mod tests {
             classify_request(&grouped, false),
             DispatchClass::ParallelRead
         );
+        assert_eq!(
+            classify_request(&changes, false),
+            DispatchClass::ParallelRead
+        );
         assert_eq!(classify_request(&check, false), DispatchClass::ParallelRead);
         assert_eq!(classify_request(&check_deps, false), DispatchClass::Barrier);
         assert_eq!(classify_request(&land, false), DispatchClass::Barrier);
@@ -1547,6 +1603,7 @@ mod tests {
         assert_eq!(classify_request(&unknown, false), DispatchClass::Barrier);
 
         assert_eq!(classify_request(&read, true), DispatchClass::Barrier);
+        assert_eq!(classify_request(&changes, true), DispatchClass::Barrier);
         assert_eq!(classify_request(&ping, true), DispatchClass::Barrier);
     }
 
@@ -1706,5 +1763,59 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(transport.session_closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn outbound_coalescing_preserves_resumable_update_metadata() {
+        let hub = OutboundHub::new(4, 16 * 1024);
+        for i in 0..4 {
+            hub.send_notification(&json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": { "progressToken": format!("p{i}"), "progress": i, "total": 4 }
+            }));
+        }
+        hub.send_notification(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {
+                "uri": "ket://symbol/m::price",
+                "cursorSeq": 10,
+                "streamEpoch": "ep1",
+                "coalescedCount": 2
+            }
+        }));
+        hub.send_notification(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/resources/updated",
+            "params": {
+                "uri": "ket://symbol/m::price",
+                "cursorSeq": 14,
+                "streamEpoch": "ep1",
+                "stale": true,
+                "resetRequired": true,
+                "reason": "history_excised"
+            }
+        }));
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = hub.spawn_writer(SharedBuf(Arc::clone(&output))).unwrap();
+        hub.finish();
+        writer.join().unwrap();
+
+        let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let updates: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v["method"] == "notifications/resources/updated")
+            .collect();
+        assert_eq!(updates.len(), 1);
+        let params = &updates[0]["params"];
+        assert_eq!(params["uri"], "ket://symbol/m::price");
+        assert_eq!(params["cursorSeq"], 14);
+        assert_eq!(params["streamEpoch"], "ep1");
+        assert_eq!(params["coalescedCount"], 3);
+        assert_eq!(params["stale"], true);
+        assert_eq!(params["resetRequired"], true);
+        assert_eq!(params["reason"], "history_excised");
     }
 }

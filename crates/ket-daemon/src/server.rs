@@ -1,3 +1,4 @@
+mod changes;
 mod descriptor;
 mod freshness;
 mod http;
@@ -161,11 +162,32 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                     let snap_us = snap_start.elapsed().as_secs_f64() * 1e6;
                     req_timings.snapshot_publish_us += snap_us;
                     req_timings.storage_us += snap_us;
-                    let result = resources::rpc(&view, &req, &mut subscriptions);
+                    let result = resources::rpc(&view, Some(&events), &req, &mut subscriptions);
                     if previous.is_none() && !subscriptions.is_empty() {
                         previous = Some(view);
                     }
                     result
+                } else if method == "tools/call"
+                    && req["params"]["name"].as_str() == Some("ket_changes")
+                {
+                    let lock_start = Instant::now();
+                    let _lock = server.lock_current()?;
+                    req_timings.queue_us += ket_core::PhaseTimings::elapsed_us(lock_start);
+                    let snap_start = Instant::now();
+                    let view = Snapshot::capture(server)?;
+                    let snap_us = snap_start.elapsed().as_secs_f64() * 1e6;
+                    req_timings.snapshot_publish_us += snap_us;
+                    req_timings.storage_us += snap_us;
+                    if let Some(prev) = &previous {
+                        if prev.revision != view.revision {
+                            view.changes(prev, &events);
+                        }
+                    }
+                    let resp = handle_json_rpc(&req, &server.get_tool_definitions(), |_, args| {
+                        changes::execute_changes(&view, &events, args)
+                    });
+                    previous = Some(view);
+                    resp
                 } else if method == "initialize" {
                     if !saw_tool_call {
                         let _lock = server.lock_current()?;
@@ -258,11 +280,11 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                 }
             }
             let mut pending = std::collections::BTreeSet::new();
-            while let Ok(event) = changes.try_recv() {
+            while let Ok(record) = changes.try_recv() {
                 pending.extend(
                     subscriptions
                         .iter()
-                        .filter(|uri| resources::affected(uri, &event.event_type)),
+                        .filter(|uri| resources::affected_record(uri, &record, view)),
                 );
             }
             for uri in pending {

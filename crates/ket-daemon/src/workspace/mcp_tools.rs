@@ -459,6 +459,41 @@ fn goal_tool(action: &str) -> Value {
     })
 }
 
+fn changes_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "goalId": { "type": "string", "description": "Optional Goal ID scope filter for changes and snapshots" },
+            "track": { "type": "string", "description": "Optional Track name scope filter for changes and snapshots" },
+            "symbol": { "type": "string", "description": "Optional single symbol alias (module::name or name) scope filter" },
+            "symbols": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional list of symbol aliases (module::name or name) to scope changes and snapshots"
+            },
+            "nodeId": { "type": "string", "description": "Optional single semantic node ID scope filter" },
+            "nodeIds": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional list of semantic node IDs to scope changes and snapshots"
+            },
+            "module": { "type": "string", "description": "Optional module prefix or glob scope filter" },
+            "sinceCursor": { "type": "string", "description": "Opaque resumable event cursor (evt:v1:<streamEpoch>:<policyHash>:<seq>) returned by a previous ket_changes or resource read; distinct from a semantic Frontier" },
+            "sinceSeq": { "type": "integer", "minimum": 0, "description": "Optional numeric event sequence cursor when resuming within the current streamEpoch" },
+            "sinceFrontier": { "type": "string", "description": "Optional known semantic Frontier ID (e.g. F1) to compute authorized changed nodes since that Frontier" },
+            "sinceMerkleRoot": { "type": "string", "description": "Optional Merkle root of sinceFrontier used to detect rewritten or incompatible history" },
+            "includeCode": { "type": "boolean", "description": "Include caller-safe rendered code for changed or snapshot nodes (defaults to true)" },
+            "includeEvents": { "type": "boolean", "description": "Include scoped verification, Proposal, Goal, Track, and superposition event records (defaults to true)" },
+            "includeSnapshot": { "type": "boolean", "description": "Return a bounded paginated authorized snapshot of the watched scope at the current Frontier and event cursor for bootstrap or reset recovery" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum changed nodes, snapshot nodes, or events per page (defaults to 32, max 200)" },
+            "maxBytes": { "type": "integer", "minimum": 512, "maximum": 262_144, "description": "Approximate byte budget per response page (defaults to 65536)" },
+            "pageCursor": { "type": "string", "description": "Snapshot-pinned continuation cursor returned in nextPageCursor for bounded pagination" },
+            "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered changes (rechecked on every call)" },
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+        }
+    })
+}
+
 /// Return MCP tool definitions with strict JSON Schema `inputSchema` for `profile`.
 pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
     if profile == McpProfile::Agent {
@@ -477,6 +512,11 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                 "name": "ket_read",
                 "description": "Read a single node (nodeId/symbol), a grouped multi-symbol/node context with bounded dependency expansion and snapshot-pinned pagination (symbols/nodeIds/depth/cursor), or a projected file/module view (file/module)",
                 "inputSchema": read_schema()
+            }),
+            json!({
+                "name": "ket_changes",
+                "description": "Fetch bounded, paginated, capability-filtered deltas or recovery snapshots scoped by Goal, Track, symbol, or module since an event cursor and/or semantic Frontier, including verification and Proposal changes without Frontier advance",
+                "inputSchema": changes_schema()
             }),
             json!({
                 "name": "ket_check",
@@ -525,6 +565,11 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             "name": "ket_read",
             "description": "Read a single node (nodeId/symbol), a grouped multi-symbol/node context with bounded dependency expansion and snapshot-pinned pagination (symbols/nodeIds/depth/cursor), or a projected file/module view (file/module)",
             "inputSchema": read_schema()
+        }),
+        json!({
+            "name": "ket_changes",
+            "description": "Fetch bounded, paginated, capability-filtered deltas or recovery snapshots scoped by Goal, Track, symbol, or module since an event cursor and/or semantic Frontier, including verification and Proposal changes without Frontier advance",
+            "inputSchema": changes_schema()
         }),
         json!({
             "name": "ket_diff",

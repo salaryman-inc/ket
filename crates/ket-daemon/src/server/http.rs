@@ -229,7 +229,8 @@ async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> im
         (sub.initial, sub.rx, sub.last_seq, hub),
         |(mut pending, mut rx, mut last_seq, hub)| async move {
             loop {
-                if let Some(ev) = pending.pop_front() {
+                if let Some(record) = pending.pop_front() {
+                    let ev = record.event;
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
                     let sse_ev = Event::default()
                         .id(ev.seq.to_string())
@@ -238,7 +239,8 @@ async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> im
                     return Some((Ok::<_, Infallible>(sse_ev), (pending, rx, last_seq, hub)));
                 }
                 match rx.recv().await {
-                    Ok(ev) => {
+                    Ok(record) => {
+                        let ev = record.event;
                         if ev.seq <= last_seq {
                             continue;
                         }

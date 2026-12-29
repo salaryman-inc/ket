@@ -39,6 +39,7 @@ If you want command-by-command usage instructions rather than architecture expla
 - [Quick start & CLI overview](../README.md)
 - [Keys, certificates, capabilities, and delegation](../ACCESS.md)
 - [Connecting coding agents via MCP & `ket agent-proxy`](../AGENTS-MCP.md)
+- [Resumable scoped agent subscriptions (`ket_changes`, event cursors vs Frontiers)](resumable-subscriptions.md)
 - [Storage format, `ket fsck`, upgrades, and recovery](../STORAGE.md)
 - [Git bridge and native filesystem sync](../SYNC.md)
 - [Running and interpreting benchmarks](../BENCHMARKS.md)

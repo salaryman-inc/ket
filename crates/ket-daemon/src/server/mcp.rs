@@ -5,8 +5,8 @@ use super::freshness::{
     attach_frontier_notice, format_frontier_notice, had_concurrent_external_drift_during_call,
     is_prepare_only_tool_call, response_allows_notice, SessionWatermark,
 };
-use super::resources::{self, Subscriptions};
-use super::state::{Dispatcher, Snapshot, Update};
+use super::resources::{self, Subscriptions, UpdateMeta};
+use super::state::{Dispatcher, EventRecord, Snapshot};
 use super::VERSIONS;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -15,9 +15,9 @@ use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use futures_util::stream;
-use ket_core::{PhaseTimings, PHASE_TIMINGS_HEADER};
+use ket_core::{event_types, parse_sse_cursor, PhaseTimings, SseCursor, PHASE_TIMINGS_HEADER};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, Notify, Semaphore};
 
 const SESSION_ID: &str = "mcp-session-id";
 const VERSION: &str = "mcp-protocol-version";
+const MAX_COALESCE_BATCH: usize = 64;
 const DEFAULT_MAX_CONCURRENT_PER_SESSION: usize = 16;
 const SERVER_NOTIFICATION_CAPACITY: usize = 64;
 
@@ -94,7 +95,8 @@ fn progress_notification(token: &Value, progress: u64, total: u64, message: &str
 struct Session {
     version: String,
     subscriptions: Mutex<Subscriptions>,
-    receiver: Arc<AsyncMutex<broadcast::Receiver<Update>>>,
+    stream_guard: Arc<AsyncMutex<()>>,
+    last_delivered_seq: Mutex<u64>,
     server_notifications_tx: mpsc::Sender<Value>,
     server_notifications_rx: Arc<AsyncMutex<mpsc::Receiver<Value>>>,
     watermark: Mutex<SessionWatermark>,
@@ -134,11 +136,13 @@ impl Sessions {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let initial_watermark = dispatcher.snapshot().watermark();
+        let (_, _, latest_seq) = dispatcher.events.cursor_window();
         let (notif_tx, notif_rx) = mpsc::channel(SERVER_NOTIFICATION_CAPACITY);
         let session = Session {
             version: version.into(),
             subscriptions: Mutex::default(),
-            receiver: Arc::new(AsyncMutex::new(dispatcher.events.subscribe_live())),
+            stream_guard: Arc::new(AsyncMutex::new(())),
+            last_delivered_seq: Mutex::new(latest_seq),
             server_notifications_tx: notif_tx,
             server_notifications_rx: Arc::new(AsyncMutex::new(notif_rx)),
             watermark: Mutex::new(initial_watermark),
@@ -210,9 +214,23 @@ async fn execute_session_request(
         }
     }
     let result = if method.starts_with("resources/") {
+        if state.snapshot().disk_changed() {
+            let _ = state.poll_external_refresh().await;
+        }
+        if cancel.is_cancelled() || session.is_closed() {
+            return Ok((
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": { "code": -32800, "message": "Request cancelled" }
+                }),
+                PhaseTimings::default(),
+            ));
+        }
         let ser_start = Instant::now();
         let resp = resources::rpc(
             &state.snapshot(),
+            Some(&state.events),
             &req,
             &mut session
                 .subscriptions
@@ -524,7 +542,75 @@ async fn terminate(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn coalesce_records(
+    records: &[EventRecord],
+    subscriptions: &Subscriptions,
+    snapshot: &Snapshot,
+    stream_epoch: &str,
+    pending: &mut VecDeque<(String, UpdateMeta)>,
+) {
+    let mut merged: BTreeMap<String, UpdateMeta> = BTreeMap::new();
+    for record in records {
+        let et = record.event.event_type.as_str();
+        if et == event_types::STREAM_CONNECTED {
+            continue;
+        }
+        let is_reset = et == event_types::STREAM_RESET;
+        let is_stale_signal = is_reset
+            || record.scope.history_rewritten
+            || record.scope.access_changed
+            || et == event_types::SECURITY_EXCISION
+            || et == event_types::SECURITY_ACCESS_CHANGED
+            || et.starts_with("crl.");
+        let reason = if is_reset {
+            record.event.payload["reason"]
+                .as_str()
+                .map(|r| match r {
+                    "cursor_evicted" => "cursor_expired".to_owned(),
+                    other => other.to_owned(),
+                })
+                .or_else(|| Some("stream_reset".to_owned()))
+        } else if record.scope.history_rewritten || et == event_types::SECURITY_EXCISION {
+            Some("history_excised".to_owned())
+        } else if record.scope.access_changed || et == event_types::SECURITY_ACCESS_CHANGED {
+            Some("access_changed".to_owned())
+        } else {
+            None
+        };
+        for uri in subscriptions {
+            if !resources::affected_record(uri, record, snapshot) {
+                continue;
+            }
+            let entry = merged.entry(uri.clone()).or_insert_with(|| UpdateMeta {
+                seq: Some(record.event.seq),
+                stream_epoch: Some(stream_epoch.to_owned()),
+                coalesced_count: 0,
+                stale: false,
+                reset_required: false,
+                reason: None,
+            });
+            entry.coalesced_count = entry.coalesced_count.saturating_add(1);
+            entry.seq = Some(
+                entry
+                    .seq
+                    .map_or(record.event.seq, |prev| prev.max(record.event.seq)),
+            );
+            if is_stale_signal {
+                entry.stale = true;
+                entry.reset_required = true;
+                if let Some(ref r) = reason {
+                    entry.reason = Some(r.clone());
+                }
+            }
+        }
+    }
+    for (uri, meta) in merged {
+        pending.push_back((uri, meta));
+    }
+}
+
 async fn events(
+    State(state): State<Arc<Dispatcher>>,
     Extension(sessions): Extension<Arc<Sessions>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
@@ -532,8 +618,8 @@ async fn events(
     if session.is_closed() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let rx = session
-        .receiver
+    let stream_guard = session
+        .stream_guard
         .clone()
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
@@ -542,32 +628,105 @@ async fn events(
         .clone()
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
+    let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+    let resume_cursor = match parse_sse_cursor(last_event_id, None) {
+        SseCursor::None => {
+            let last_seen = *session
+                .last_delivered_seq
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            SseCursor::Seq(last_seen)
+        }
+        other => other,
+    };
+    let snapshot = state.snapshot();
+    let sub = state
+        .events
+        .subscribe_with_cursor(resume_cursor, snapshot.frontier.clone());
+    let stream_epoch = state.events.stream_epoch().to_owned();
+    let mut initial_pending: VecDeque<(String, UpdateMeta)> = VecDeque::new();
+    let initial_records: Vec<EventRecord> = sub.initial.into_iter().collect();
+    if !initial_records.is_empty() {
+        let subs = session
+            .subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        coalesce_records(
+            &initial_records,
+            &subs,
+            &snapshot,
+            &stream_epoch,
+            &mut initial_pending,
+        );
+    }
+    let rx = sub.rx;
+    let last_seq = sub.last_seq;
+
     let updates = stream::unfold(
-        (rx, notif_rx, session, Vec::<(Option<u64>, String)>::new()),
-        |(mut rx, mut notif_rx, session, mut pending)| async move {
+        (
+            stream_guard,
+            rx,
+            notif_rx,
+            session,
+            state,
+            stream_epoch,
+            last_seq,
+            initial_pending,
+        ),
+        |(
+            stream_guard,
+            mut rx,
+            mut notif_rx,
+            session,
+            state,
+            stream_epoch,
+            mut last_seq,
+            mut pending,
+        )| async move {
             loop {
                 if session.is_closed() {
                     return None;
                 }
-                if let Some((seq, uri)) = pending.pop() {
-                    if session
+                if let Some((uri, meta)) = pending.pop_front() {
+                    let still_sub = session
                         .subscriptions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .contains(&uri)
-                    {
-                        let mut message =
-                            Event::default().data(resources::updated(&uri).to_string());
-                        if let Some(seq) = seq {
+                        .contains(&uri);
+                    if still_sub {
+                        if let Some(seq) = meta.seq {
+                            let mut guard = session
+                                .last_delivered_seq
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if seq > *guard {
+                                *guard = seq;
+                            }
+                        }
+                        let mut message = Event::default()
+                            .data(resources::updated_with_meta(&uri, &meta).to_string());
+                        if let Some(seq) = meta.seq {
                             message = message.id(seq.to_string());
                         }
                         return Some((
                             Ok::<_, Infallible>(message),
-                            (rx, notif_rx, session, pending),
+                            (
+                                stream_guard,
+                                rx,
+                                notif_rx,
+                                session,
+                                state,
+                                stream_epoch,
+                                last_seq,
+                                pending,
+                            ),
                         ));
                     }
                     continue;
                 }
+                let mut batch: Vec<EventRecord> = Vec::new();
+                let mut lagged = false;
                 tokio::select! {
                     () = session.closed.notified() => return None,
                     maybe_notif = notif_rx.recv() => {
@@ -575,26 +734,65 @@ async fn events(
                             let message = Event::default().data(notif.to_string());
                             return Some((
                                 Ok::<_, Infallible>(message),
-                                (rx, notif_rx, session, pending),
+                                (
+                                    stream_guard,
+                                    rx,
+                                    notif_rx,
+                                    session,
+                                    state,
+                                    stream_epoch,
+                                    last_seq,
+                                    pending,
+                                ),
                             ));
                         }
                     }
-                    received = rx.recv() => {
-                        let (seq, event) = match received {
-                            Ok(ket_event) => (Some(ket_event.seq), ket_event.event_type),
-                            Err(broadcast::error::RecvError::Lagged(_)) => (None, ket_core::event_types::STREAM_RESET.to_string()),
-                            Err(broadcast::error::RecvError::Closed) => return None,
-                        };
-                        pending.extend(
-                            session
-                                .subscriptions
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .iter()
-                                .filter(|uri| resources::affected(uri, &event))
-                                .map(|uri| (seq, uri.clone())),
-                        );
+                    received = rx.recv() => match received {
+                        Ok(record) => {
+                            if record.event.seq > last_seq {
+                                last_seq = record.event.seq;
+                                batch.push(record);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            lagged = true;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
                     }
+                }
+                if !lagged {
+                    while batch.len() < MAX_COALESCE_BATCH {
+                        match rx.try_recv() {
+                            Ok(record) => {
+                                if record.event.seq > last_seq {
+                                    last_seq = record.event.seq;
+                                    batch.push(record);
+                                }
+                            }
+                            Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                lagged = true;
+                                break;
+                            }
+                            Err(
+                                broadcast::error::TryRecvError::Empty
+                                | broadcast::error::TryRecvError::Closed,
+                            ) => break,
+                        }
+                    }
+                }
+                if lagged {
+                    let (recovered, next_last) = state.events.recover_after_lag(last_seq);
+                    last_seq = next_last;
+                    batch.extend(recovered);
+                }
+                if !batch.is_empty() {
+                    let snapshot = state.snapshot();
+                    let subs = session
+                        .subscriptions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    coalesce_records(&batch, &subs, &snapshot, &stream_epoch, &mut pending);
                 }
             }
         },

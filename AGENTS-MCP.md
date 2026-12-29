@@ -47,7 +47,7 @@ The proxy requests a preparation including the binding graph. It runs the langua
 
 `ket agent-proxy` overlaps independent read-only requests up to `--max-concurrent-reads` (default `4`, max `64`) while preserving exact JSON-RPC `id`s, complete newline-delimited framing, `notifications/progress` (when `params._meta.progressToken` is supplied), `notifications/cancelled` (which drops queued calls before dispatch and forwards cancellation upstream for active calls), and SSE resource subscription notifications.
 
-- **Overlapping reads (`ParallelRead`):** `ping`, `tools/list`, `prompts/*`, `resources/list`, `resources/templates/list`, `resources/read`, and read-only tools (`ket_read` single/file/module and grouped multi-symbol `#300` reads, `ket_explore`, `ket_search`, `ket_status`, `ket_list_nodes`, `ket_diff`, `ket_story`, `ket_tracks`, `ket_track_show`, `ket_releases`, `ket_metrics`, and dry-run `ket_check` without `depsSignature`).
+- **Overlapping reads (`ParallelRead`):** `ping`, `tools/list`, `prompts/*`, `resources/list`, `resources/templates/list`, `resources/read`, and read-only tools (`ket_read` single/file/module and grouped multi-symbol `#300` reads, `ket_changes`, `ket_explore`, `ket_search`, `ket_status`, `ket_list_nodes`, `ket_diff`, `ket_story`, `ket_tracks`, `ket_track_show`, `ket_releases`, `ket_metrics`, and dry-run `ket_check` without `depsSignature`).
 - **Strict ordering barriers (`Barrier`):** `initialize`, `resources/subscribe`, `resources/unsubscribe`, all mutating or signed-write tools (`ket_land`, `ket_edit`, `ket_resolve`, `ket_resolve_superposition`, `ket_solve`, `ket_withdraw`, `ket_goal_*`, `ket_proposal_*`, `ket_track_*`, `ket_excise_actor`), unknown tools/methods (fail-closed), credential rotation, and session teardown. Barriers drain all prior in-flight reads (so causal read sets are recorded before any edit prepares) and block subsequent reads until the barrier finishes.
 - **Bounds, backpressure, and isolation:** Inbound queue depth (`--max-queued-requests`, default `64`), inbound frame size (`--max-request-bytes`, default `16 MiB`), outbound frame queue (`--max-outbound-messages`, default `128`, `--max-outbound-bytes`, default `32 MiB`), per-request timeout (`--request-timeout-ms`, default `120000`, returning `-32001` and cancelling upstream), and slow-client timeout (`--slow-client-timeout-ms`, default `30000`) are bounded. Excess queued requests return retryable JSON-RPC `-32029` (`data.code = "overloaded"`, `data.status = "backpressure"`) without blocking stdin cancellation handling. The daemon also enforces per-session concurrency limits (`KET_MCP_MAX_CONCURRENT_PER_SESSION`, default `16`, HTTP `429` / `-32029`). Each proxy owns an isolated MCP session, signer, and binding cache cleared on rotation, revocation, or teardown.
 
@@ -77,12 +77,17 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 
 | URI | Contents |
 | --- | --- |
-| `ket://frontier` | Frontier ID, tip patch IDs and graph Merkle root |
+| `ket://frontier` | Frontier ID, tip patch IDs, graph Merkle root, and resumable event cursor (`cursor`, `cursorSeq`, `streamEpoch`) |
 | `ket://status` | Nodes, pending patches, conflicts, test witnesses, patch finality and audit integrity |
 | `ket://superpositions` | Active superpositions and causal conflicts |
 | `ket://node/{id}` | Semantic node and rendered code, without changing tracked reads |
+| `ket://symbol/{symbol}` | Symbol-scoped node view and push notifications only when that symbol changes |
+| `ket://goal/{goalId}` | Goal-scoped status, finality, proposals, and push notifications for that Goal |
+| `ket://track/{track}` | Track-scoped state, proposals, and push notifications for that Track |
 | `ket://releases` | Signed release summaries and withdrawal status. Use `ket_releases` with an optional `label` for inspection. |
 | `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
+
+To resume after missed updates without reloading the repository on every event, subscribe to a scoped URI (`ket://goal/{goalId}`, `ket://track/{track}`, or `ket://symbol/{symbol}`) and call `ket_changes` with your last event `sinceCursor` and semantic `sinceFrontier` / `sinceMerkleRoot`. Event cursors advance on both Frontier changes and non-Frontier verification/Proposal updates (`frontierChanged: false`). On lag, reconnect gaps, cursor expiry, excision, incompatible history, or permission changes, `ket_changes` sets `stale: true` and `resetRequired: true`; reconcile to a fresh authorized snapshot with `includeSnapshot: true`. See [Resumable scoped subscriptions](docs/resumable-subscriptions.md) and the zero-poll headless example in [examples/resumable-scoped-watcher](examples/resumable-scoped-watcher/README.md).
 
 Each HTTP session supports one live GET stream. At most 256 sessions are retained. Idle sessions with no stream are eligible for cleanup after 30 minutes. Direct stdio checks for external commits every half second while subscribed. The legacy `POST /rpc` endpoint supports one-shot reads and tool calls. Use `/mcp` for subscriptions.
 

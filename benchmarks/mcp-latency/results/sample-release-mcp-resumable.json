@@ -1,0 +1,517 @@
+{
+  "schemaVersion": 1,
+  "issue": 303,
+  "pinned": {
+    "mode": "scripted-ci",
+    "provider": "mock",
+    "model": "script",
+    "billedTokens": 0,
+    "usdCost": 0,
+    "runs": 3,
+    "latencyMs": [
+      0,
+      10,
+      50
+    ],
+    "gitCommit": "4e0f7216943b",
+    "node": "v26.15.1",
+    "platform": "darwin-arm64"
+  },
+  "outcomeEquivalence": {
+    "allIdentical": true,
+    "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479"
+  },
+  "summary": [
+    {
+      "injectedRttMs": 0,
+      "runs": 3,
+      "baselineDeliveryP50Ms": 2.8745419999995647,
+      "baselineDeliveryP95Ms": 3.2767090000006647,
+      "scopedDeliveryP50Ms": 1.0677080000004935,
+      "scopedDeliveryP95Ms": 1.1929170000003069,
+      "baselineTotalBytes": 211147,
+      "scopedTotalBytes": 26880,
+      "bytesSavedPct": 87.3,
+      "baselineResponseBytes": 51110,
+      "scopedResponseBytes": 5799,
+      "responseBytesSavedPct": 88.7,
+      "baselineModelCalls": 6,
+      "scopedModelCalls": 2,
+      "modelCallsSavedPct": 66.7,
+      "baselineScriptedTokens": 11124,
+      "scopedScriptedTokens": 178,
+      "tokensSavedPct": 98.4,
+      "recoveryP50Ms": 0.77,
+      "recoveryBytes": 11798,
+      "polls": 0,
+      "billedTokens": 0,
+      "usdCost": 0
+    },
+    {
+      "injectedRttMs": 10,
+      "runs": 3,
+      "baselineDeliveryP50Ms": 33.28812499999913,
+      "baselineDeliveryP95Ms": 34.90954099999908,
+      "scopedDeliveryP50Ms": 19.42491699999664,
+      "scopedDeliveryP95Ms": 20.825832999998966,
+      "baselineTotalBytes": 211147,
+      "scopedTotalBytes": 26880,
+      "bytesSavedPct": 87.3,
+      "baselineResponseBytes": 51110,
+      "scopedResponseBytes": 5799,
+      "responseBytesSavedPct": 88.7,
+      "baselineModelCalls": 6,
+      "scopedModelCalls": 2,
+      "modelCallsSavedPct": 66.7,
+      "baselineScriptedTokens": 11124,
+      "scopedScriptedTokens": 178,
+      "tokensSavedPct": 98.4,
+      "recoveryP50Ms": 13.62,
+      "recoveryBytes": 11798,
+      "polls": 0,
+      "billedTokens": 0,
+      "usdCost": 0
+    },
+    {
+      "injectedRttMs": 50,
+      "runs": 3,
+      "baselineDeliveryP50Ms": 139.86791600000288,
+      "baselineDeliveryP95Ms": 141.20541700000103,
+      "scopedDeliveryP50Ms": 82.70695800000249,
+      "scopedDeliveryP95Ms": 83.5542079999941,
+      "baselineTotalBytes": 211147,
+      "scopedTotalBytes": 26880,
+      "bytesSavedPct": 87.3,
+      "baselineResponseBytes": 51110,
+      "scopedResponseBytes": 5799,
+      "responseBytesSavedPct": 88.7,
+      "baselineModelCalls": 6,
+      "scopedModelCalls": 2,
+      "modelCallsSavedPct": 66.7,
+      "baselineScriptedTokens": 11124,
+      "scopedScriptedTokens": 178,
+      "tokensSavedPct": 98.4,
+      "recoveryP50Ms": 57.87,
+      "recoveryBytes": 11798,
+      "polls": 0,
+      "billedTokens": 0,
+      "usdCost": 0
+    }
+  ],
+  "trials": [
+    {
+      "injectedRttMs": 0,
+      "runIndex": 0,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          3.15637500000048,
+          2.7719579999993584
+        ],
+        "meanDeliveryToActionableMs": 2.9641664999999193
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          1.1654159999998228,
+          1.014791000000514
+        ],
+        "meanDeliveryToActionableMs": 1.0901035000001684,
+        "recoveryMs": 0.7930419999993319,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 0,
+      "runIndex": 1,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          3.2767090000006647,
+          2.8745419999995647
+        ],
+        "meanDeliveryToActionableMs": 3.0756255000001147
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          1.1611659999998665,
+          1.0677080000004935
+        ],
+        "meanDeliveryToActionableMs": 1.11443700000018,
+        "recoveryMs": 0.8182500000002619,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 0,
+      "runIndex": 2,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          2.940959000001385,
+          2.5425000000013824
+        ],
+        "meanDeliveryToActionableMs": 2.7417295000013837
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          1.1929170000003069,
+          1.0260830000006536
+        ],
+        "meanDeliveryToActionableMs": 1.1095000000004802,
+        "recoveryMs": 0.6976670000003651,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 10,
+      "runIndex": 0,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          32.24079100000017,
+          34.90954099999908
+        ],
+        "meanDeliveryToActionableMs": 33.575165999999626
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          18.139165999999022,
+          20.825832999998966
+        ],
+        "meanDeliveryToActionableMs": 19.482499499998994,
+        "recoveryMs": 13.69012499999917,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 10,
+      "runIndex": 1,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          33.50554099999863,
+          33.28812499999913
+        ],
+        "meanDeliveryToActionableMs": 33.39683299999888
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          19.541832999999315,
+          19.42491699999664
+        ],
+        "meanDeliveryToActionableMs": 19.483374999997977,
+        "recoveryMs": 13.674875000000611,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 10,
+      "runIndex": 2,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          34.26091699999961,
+          33.043416999997135
+        ],
+        "meanDeliveryToActionableMs": 33.65216699999837
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          19.73920899999939,
+          19.18595799999821
+        ],
+        "meanDeliveryToActionableMs": 19.4625834999988,
+        "recoveryMs": 13.498917000000802,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 50,
+      "runIndex": 0,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          140.02733399999852,
+          137.4334170000002
+        ],
+        "meanDeliveryToActionableMs": 138.73037549999935
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          81.86824999999953,
+          83.41795799999818
+        ],
+        "meanDeliveryToActionableMs": 82.64310399999886,
+        "recoveryMs": 55.62470799999937,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 50,
+      "runIndex": 1,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          139.86791600000288,
+          141.20541700000103
+        ],
+        "meanDeliveryToActionableMs": 140.53666650000196
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          82.70695800000249,
+          83.48558400000184
+        ],
+        "meanDeliveryToActionableMs": 83.09627100000216,
+        "recoveryMs": 59.40100000000166,
+        "recoveryBytes": 11798
+      }
+    },
+    {
+      "injectedRttMs": 50,
+      "runIndex": 2,
+      "outcomeHash": "596da10945b673c08be751a8454460fb9e4b2c9f87a44a2c9aa7e79a79ebc479",
+      "identicalAuthorizedOutcome": true,
+      "frontier": "F6",
+      "merkleRoot": "d850f54ffc398e7b8a5a8e25c36d09edc8fff6d899baf9a1c9c6e42ba854dcedf5aa3814c517df66589659812f2849e944caad0b0c92e277a5de4dc6a6404c22",
+      "baselineReload": {
+        "strategy": "full-reload-on-event",
+        "modelCalls": 6,
+        "toolCalls": 12,
+        "roundTrips": 12,
+        "requestBytes": 160037,
+        "responseBytes": 51110,
+        "totalBytes": 211147,
+        "scriptedTokens": 11124,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          137.43816700000025,
+          140.3748329999944
+        ],
+        "meanDeliveryToActionableMs": 138.90649999999732
+      },
+      "resumableScoped": {
+        "strategy": "resumable-scoped-delta",
+        "polls": 0,
+        "pushNotifications": 2,
+        "modelCalls": 2,
+        "toolCalls": 2,
+        "roundTrips": 2,
+        "requestBytes": 21081,
+        "responseBytes": 5799,
+        "totalBytes": 26880,
+        "scriptedTokens": 178,
+        "billedTokens": 0,
+        "usdCost": 0,
+        "deliveryToActionableMs": [
+          82.04145900000003,
+          83.5542079999941
+        ],
+        "meanDeliveryToActionableMs": 82.79783349999707,
+        "recoveryMs": 58.5934999999954,
+        "recoveryBytes": 11798
+      }
+    }
+  ]
+}

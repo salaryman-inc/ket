@@ -1445,7 +1445,8 @@ fn agent_proxy_and_stdio_expose_clean_schemas_descriptions_and_prompts() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(proxy_tools.len(), 6);
+    assert_eq!(proxy_tools.len(), 7);
+    assert!(proxy_tools.iter().any(|t| t["name"] == "ket_changes"));
     assert!(proxy_tools.iter().any(|t| t["name"] == "ket_search"));
     let proxy_read = proxy_tools.iter().find(|t| t["name"] == "ket_read").unwrap();
     let proxy_read_props = proxy_read["inputSchema"]["properties"].as_object().unwrap();
