@@ -133,7 +133,6 @@ impl Filter {
     }
 
     fn visible(&self, n: &SemanticNode) -> bool {
-        // Synthetic resources can inherit names from an unrelated denied source file.
         if self.restricted() && n.kind.is_polyglot_resource() {
             return false;
         }
@@ -246,7 +245,6 @@ impl Index {
             }
         }
         if restricted {
-            // A missing link must not distinguish a denied target from no target.
             out.gaps.remove("incomplete_links");
         }
         out
@@ -283,7 +281,6 @@ impl History<'_> {
                 graph: self.genesis.clone(),
                 patches: BTreeMap::new(),
             };
-            // A pin selects a prefix, even if a later request sees an appended Track.
             for id in &track.patch_ids {
                 if expected.is_some_and(|p| p.starts_with(&prefix)) {
                     break;
@@ -317,7 +314,6 @@ impl History<'_> {
             inspect(n);
         }
         let contract = filter.contract(&endpoint.graph)?;
-        // Consult the last recorded edge set for each identity before built-in relinking.
         let mut recorded: BTreeMap<_, _> = self
             .genesis
             .nodes
