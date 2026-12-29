@@ -491,6 +491,7 @@
           "<div>" + diffBadge + " " + effects.join(" ") + "</div>" +
           '<div class="sig-bar mono">' + escapeHtml(v.signature || "") + "</div>" +
           witnessInfo +
+          (v.resourceSummary ? '<div class="resource-summary">' + escapeHtml(v.resourceSummary) + "</div>" : "") +
           '<pre class="code-block">' + escapeHtml(v.renderedCode || "") + "</pre>" +
           "</div>"
         );
@@ -543,7 +544,8 @@
           '<td class="mono">' + escapeHtml(e.author) + "</td>" +
           "<td>" + escapeHtml(e.intent) + (e.goalId ? ' <span class="pill pill-muted">' + escapeHtml(e.goalId) + "</span>" : "") + "</td>" +
           '<td class="mono">' + escapeHtml((e.parents || []).join(", ") || "root") + "</td>" +
-          '<td class="mono">' + escapeHtml((e.mutatedNodes || []).join(", ")) + "</td>" +
+          '<td class="mono">' + escapeHtml((e.mutatedNodes || []).join(", ")) +
+          Object.values(e.resourceSummaries || {}).map((s) => '<div class="resource-summary">' + escapeHtml(s) + "</div>").join("") + "</td>" +
           "<td>" + sigPill + coPill + "</td>" +
           '<td><span class="pill ' + finCls + '">' + escapeHtml(fin) + "</span></td>" +
           "</tr>"

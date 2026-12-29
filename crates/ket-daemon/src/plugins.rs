@@ -843,6 +843,9 @@ fn register_resources(
         } else {
             identity(id, p.semantic_schema)
         };
+        if author && !p.capabilities.contains("resource") {
+            resources.mark_codec_only(&owner);
+        }
         resources.register_plugin(
             owner,
             author,

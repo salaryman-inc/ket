@@ -1594,6 +1594,7 @@ dependencies = [
  "image",
  "junction",
  "ket-core",
+ "miniz_oxide 0.8.9",
  "nix",
  "rand_core 0.6.4",
  "serde",
@@ -1668,6 +1669,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-resource-archive"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "ket-lang",
+ "miniz_oxide 0.8.9",
+ "serde_json",
+]
+
+[[package]]
 name = "ket-resource-markdown"
 version = "1.0.0"
 dependencies = [
@@ -1684,6 +1696,16 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "ket-resource-pdf"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "ket-lang",
+ "miniz_oxide 0.8.9",
+ "serde_json",
 ]
 
 [[package]]

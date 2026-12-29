@@ -23,6 +23,7 @@ mod codec;
 pub(crate) mod raster;
 pub use assets::plan_media_moves;
 pub use raster::tile_preview;
+pub(crate) mod deflate;
 
 /// Signed capability for the existing host-decodable structured and prose layouts.
 pub const LAYOUT: &str = "resource.layout";
@@ -130,6 +131,7 @@ impl Handler {
             identity(&reply.id, schema)
         };
         caps.operations.retain(|op| match op.as_str() {
+            "batch" => true,
             "decompose" => grants.contains("codec") && storage == 1,
             "inspect" | "diff" => {
                 grants.contains("resource") || grants.contains(&format!("resource.{op}"))
@@ -137,7 +139,7 @@ impl Handler {
             "ingest" | "bind" | "contracts" | "project" | "verify" => grants.contains("resource"),
             _ => false,
         });
-        if caps.operations.is_empty() {
+        if caps.operations.iter().all(|op| op == "batch") {
             return Err("No negotiated resource operations".into());
         }
         Ok(Self {
@@ -221,6 +223,24 @@ impl Handler {
         if let Some(digest) = digest {
             params["sha512"] = json!(digest);
         }
+        if self.supports("batch") {
+            let mut ranges = Vec::new();
+            for (input, &size) in sizes.iter().enumerate() {
+                for offset in (0..size).step_by(MAX_READ) {
+                    if ranges.len() == MAX_READS {
+                        return Err("Resource read budget exceeded".into());
+                    }
+                    let length = MAX_READ.min(size - offset);
+                    let data = read_range(&Read {
+                        input,
+                        offset,
+                        length,
+                    })?;
+                    ranges.push(json!({"read":{"input":input,"offset":offset,"length":length},"base64":data}));
+                }
+            }
+            params["ranges"] = Value::Array(ranges);
+        }
         for round in 0..=MAX_READS {
             let (reply, telemetry) =
                 self.worker
@@ -235,7 +255,8 @@ impl Handler {
                 return Ok(reply);
             };
             let r: Read = serde_json::from_value(read.clone()).map_err(|e| e.to_string())?;
-            if round == MAX_READS || r.length == 0 || r.length > MAX_READ {
+            if self.supports("batch") || round == MAX_READS || r.length == 0 || r.length > MAX_READ
+            {
                 return Err("Resource read budget exceeded".into());
             }
             let end = r
@@ -824,6 +845,9 @@ impl ResourceAdapter for Handler {
         store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<ResourceBindResult, String> {
+        if !self.supports("ingest") {
+            return OpaqueBlobResourceAdapter.bind_edit(graph, path, bytes, store, codecs);
+        }
         match self.id.as_str() {
             "structured" => {
                 return StructuredDataResourceAdapter::default().bind_with(

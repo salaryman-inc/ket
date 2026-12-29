@@ -516,6 +516,11 @@ pub trait StorageCodec: Send + Sync + fmt::Debug {
     /// Returns `true` when this codec should be attempted for `(media_type, relative_path)`.
     fn matches(&self, media_type: &str, relative_path: Option<&str>) -> bool;
 
+    /// Permit a binary-only handler to offload even an ASCII-only container.
+    fn requires_blob(&self) -> bool {
+        false
+    }
+
     /// Decompose `bytes` into content-addressed chunks, a Merkle [`ChunkTree`], and a [`StorageRecipe`].
     fn decompose(
         &self,
@@ -920,6 +925,12 @@ impl StorageCodecRegistry {
             .any(|c| c.matches(media_type, relative_path))
     }
 
+    pub(crate) fn requires_blob(&self, path: &str, bytes: &[u8]) -> bool {
+        self.custom_codecs
+            .iter()
+            .any(|c| c.requires_blob() && c.matches(&infer_media_type(path, bytes), Some(path)))
+    }
+
     /// Look up a codec by `codec_id` (checking custom hooks and built-ins).
     fn find_custom_codec(&self, codec_id: &str) -> Option<&Arc<dyn StorageCodec>> {
         self.custom_codecs
@@ -1151,6 +1162,11 @@ impl StorageCodecRegistry {
             StorageRecipe::ZstdCausalDelta { .. } => self.zstd_delta.reconstruct(recipe, resolver),
             StorageRecipe::Custom { .. } if codec_id == crate::plugin::resource::raster::ID => {
                 crate::plugin::resource::raster::reconstruct(recipe, resolver)
+            }
+            StorageRecipe::Custom {
+                chunks, metadata, ..
+            } if codec_id == crate::plugin::resource::deflate::ID => {
+                crate::plugin::resource::deflate::decode(chunks, metadata, resolver)
             }
             StorageRecipe::Custom { .. } => {
                 let codec = self

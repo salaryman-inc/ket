@@ -16,6 +16,8 @@ struct Recipe {
     version: u32,
     ends: Vec<usize>,
     raster: Option<String>,
+    #[serde(default)]
+    deflated: Vec<usize>,
     sha512: String,
     length: usize,
 }
@@ -24,6 +26,9 @@ impl StorageCodec for Encoder {
     fn codec_id(&self) -> &str {
         self.0.id.as_str()
     }
+    fn requires_blob(&self) -> bool {
+        !self.0.supports("ingest")
+    }
     fn matches(&self, _: &str, path: Option<&str>) -> bool {
         path.is_some_and(|p| {
             self.0
@@ -31,7 +36,7 @@ impl StorageCodec for Encoder {
                 .pin()
                 .extensions
                 .iter()
-                .any(|e| p.ends_with(e))
+                .any(|e| p.to_ascii_lowercase().ends_with(e))
         })
     }
     fn decompose(
@@ -51,10 +56,13 @@ impl StorageCodec for Encoder {
             return Err("Invalid recipe version, length or SHA-512".into());
         }
         if let Some(format) = recipe.raster {
-            if !recipe.ends.is_empty() {
+            if !recipe.ends.is_empty() || !recipe.deflated.is_empty() {
                 return Err("Ambiguous raster recipe".into());
             }
             return super::raster::decompose(bytes, format);
+        }
+        if !recipe.deflated.is_empty() {
+            return super::deflate::encode(bytes, &recipe.ends, &recipe.deflated);
         }
         let mut leaves = vec![];
         let mut chunks = vec![];
@@ -94,6 +102,16 @@ impl StorageCodec for Encoder {
     ) -> Result<Vec<u8>, String> {
         if matches!(recipe,StorageRecipe::Custom{codec_id,..} if codec_id==super::raster::ID) {
             return super::raster::reconstruct(recipe, resolver);
+        }
+        if let StorageRecipe::Custom {
+            codec_id,
+            chunks,
+            metadata,
+        } = recipe
+        {
+            if codec_id == super::deflate::ID {
+                return super::deflate::decode(chunks, metadata, resolver);
+            }
         }
         FastCdcCodec::default().reconstruct(recipe, resolver)
     }

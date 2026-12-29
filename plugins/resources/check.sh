@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export KET_RESOURCE_BIN_DIR="${CARGO_TARGET_DIR:-$PWD/target}/release"
-cargo build --locked --release -p ket-resource-markdown -p ket-resource-structured -p ket-resource-media -p ket-resource-vector
+cargo build --locked --release -p ket-resource-markdown -p ket-resource-structured -p ket-resource-media -p ket-resource-vector -p ket-resource-archive -p ket-resource-pdf
 cargo build --locked -p ket-cli
 ket="${CARGO_TARGET_DIR:-$PWD/target}/debug/ket"
 scratch=$(mktemp -d)
@@ -10,6 +10,7 @@ export KET_HOME="$scratch/home"
 platform=$(rustc -vV | awk '/^host:/ {print $2}' | awk -F- '{print ($3 == "darwin" ? "macos" : $3) "-" $1}')
 key=$(cargo metadata --locked --format-version 1 --no-deps |
   cargo run --locked --quiet -p ket-daemon --example resource_catalog -- test "$scratch/catalog" "$platform=$KET_RESOURCE_BIN_DIR")
+python3 plugins/resources/containers.py "$ket" "$scratch" "$key" "$KET_RESOURCE_BIN_DIR"
 mkdir "$scratch/repo"
 "$ket" plugin --root "$scratch/repo" source add fixture "$scratch/catalog" --public-key "$key"
 for id in markdown structured vector media; do
@@ -18,6 +19,8 @@ for id in markdown structured vector media; do
   else
     "$ket" plugin test "$KET_RESOURCE_BIN_DIR/$id"
   fi
+done
+for id in markdown structured vector media archive pdf; do
   "$ket" plugin --root "$scratch/repo" install "$id"
 done
 "$ket" plugin --root "$scratch/repo" --offline bundle "$scratch/bundle"
