@@ -290,11 +290,17 @@ mod tests {
         let tag_out = fs::read_to_string(out_dir.path().join("components/PriceTag.tsx")).unwrap();
         let page_out =
             fs::read_to_string(out_dir.path().join("app/orders/[id]/page.tsx")).unwrap();
-        assert!(tag_out.starts_with("\"use client\";"));
-        assert!(tag_out.contains("formatMoney(props.cents)"));
-        assert!(tag_out.contains("from \"../lib/format.ts\""));
-        assert!(page_out.contains("formatMoney(cents)"));
-        assert!(page_out.contains("from \"../../../components/PriceTag.tsx\""));
+        for (path, projected) in [
+            ("src/components/PriceTag.tsx", tag_out),
+            ("src/app/orders/[id]/page.tsx", page_out),
+        ] {
+            let original = fs::read_to_string(root.join(path)).unwrap();
+            assert_eq!(
+                projected,
+                original.replace("formatCents", "formatMoney"),
+                "{path}"
+            );
+        }
         assert_eq!(
             fs::read_to_string(out_dir.path().join("styles/globals.css")).unwrap(),
             css

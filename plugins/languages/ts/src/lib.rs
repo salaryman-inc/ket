@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod cases;
+mod incremental;
 pub mod ts;
 pub mod ts_scope;
 include!("../../worker.rs");

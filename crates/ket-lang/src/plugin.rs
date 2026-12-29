@@ -1075,9 +1075,13 @@ impl LanguageAdapter for ExternalPluginAdapter {
                     .filter(|n| n.language == self.pin.id && !n.is_opaque_scope())
                     .map(|n| {
                         n.body.len()
-                            + n.source_layout
-                                .as_ref()
-                                .map_or(0, |l| l.prefix.len() + l.suffix.len())
+                            + n.source_layout.as_ref().map_or(0, |l| {
+                                l.prefix.len()
+                                    + l.suffix.len()
+                                    + l.file_header.as_ref().map_or(0, String::len)
+                                    + l.header_sep.as_ref().map_or(0, String::len)
+                                    + l.file_suffix.as_ref().map_or(0, String::len)
+                            })
                     })
                     .sum();
                 if !batch.is_empty()

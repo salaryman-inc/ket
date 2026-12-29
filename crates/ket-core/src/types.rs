@@ -213,6 +213,11 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Target of a resolved identifier span inside lossless source text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -358,22 +363,43 @@ pub struct SourceImportDep {
     pub used: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub target_is_body_only: bool,
+    /// Local binding name when aliased (e.g. `helper as runHelper` -> `Some("runHelper")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+    /// Original import specifier in the file header (`./util`, `@/util`, `crate::util`).
+    /// `None` when referenced only via a qualified path without an import statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub specifier: Option<String>,
+    /// Whether the original import binding was type-only (e.g. TypeScript `import type`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_type_only: bool,
+    /// Whether the original import binding used default-import syntax.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_default: bool,
 }
 
 /// Lossless source-layout frame for a single [`SemanticNode`] in its originating file.
 ///
-/// Partitions all non-declaration bytes of a source file across its nodes (`prefix` before
-/// each node's `body`, plus `suffix` after the final node) without duplicating any
-/// declaration body. Module-level metadata is stored on the first node in file order so
-/// projection can verify that the layout is still current before splicing rendered bodies
-/// back into the original frame.
+/// Partitions all non-declaration bytes of a source file across module-level header/tail
+/// fields (`file_header`, `header_sep`, `file_suffix`) and per-node inter-declaration gaps
+/// plus attached trivia (`prefix`, split at `prefix_sep_len`) without duplicating any
+/// declaration body. Module-level metadata is carried on one node in the module and handed
+/// off to the next surviving peer when that node is removed or moved out.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceLayout {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prefix: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prefix_sep_len: usize,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_sep: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_suffix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module: Option<ModuleName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +410,8 @@ pub struct SourceLayout {
     pub import_deps: Vec<SourceImportDep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projection_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_projection_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

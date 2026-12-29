@@ -106,7 +106,11 @@ impl MerkleValue for SemanticNode {
 
 fn feed_source_layout(h: &mut Sha512, layout: &SourceLayout) {
     feed_str(h, &layout.prefix);
+    h.update((layout.prefix_sep_len as u64).to_be_bytes());
     feed_str(h, &layout.suffix);
+    feed_opt_str(h, layout.file_header.as_deref());
+    feed_opt_str(h, layout.header_sep.as_deref());
+    feed_opt_str(h, layout.file_suffix.as_deref());
     feed_opt_str(h, layout.module.as_deref());
     feed_opt_str(h, layout.file_path.as_deref());
     h.update((layout.module_node_ids.len() as u64).to_be_bytes());
@@ -120,9 +124,17 @@ fn feed_source_layout(h: &mut Sha512, layout: &SourceLayout) {
         feed_opt_str(h, dep.file_path.as_deref());
         feed_str(h, &dep.name);
         h.update([dep.kind.rank()]);
-        h.update([u8::from(dep.used), u8::from(dep.target_is_body_only)]);
+        h.update([
+            u8::from(dep.used),
+            u8::from(dep.target_is_body_only),
+            u8::from(dep.is_type_only),
+            u8::from(dep.is_default),
+        ]);
+        feed_opt_str(h, dep.local_name.as_deref());
+        feed_opt_str(h, dep.specifier.as_deref());
     }
     feed_opt_str(h, layout.projection_digest.as_deref());
+    feed_opt_str(h, layout.node_projection_digest.as_deref());
 }
 
 fn feed_encrypted_env_value(h: &mut Sha512, ev: &crate::secrets::EncryptedEnvValue) {
@@ -585,10 +597,7 @@ pub fn remap_source_layout(
     layout.import_deps.dedup();
 }
 
-/// Compute a deterministic SHA-384 digest over the ordered `NodeProjection` metadata of all
-/// nodes in a module so direct `SetProjection` or struct updates invalidate stale layouts.
-pub fn compute_module_projection_digest(nodes: &[&SemanticNode]) -> String {
-    let mut h = Sha384::new();
+fn feed_node_projection_sha384(h: &mut Sha384, n: &SemanticNode) {
     let feed_s = |h: &mut Sha384, s: &str| {
         h.update((s.len() as u64).to_be_bytes());
         h.update(s.as_bytes());
@@ -600,26 +609,44 @@ pub fn compute_module_projection_digest(nodes: &[&SemanticNode]) -> String {
         }
         None => h.update([0u8]),
     };
+    feed_opt(h, n.file_path.as_deref());
+    feed_opt(h, n.directive.as_deref());
+    match n.order_rank {
+        Some(r) => {
+            h.update([1u8]);
+            h.update(r.to_be_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    feed_opt(h, n.leading_trivia.as_deref());
+    h.update([u8::from(n.exported), u8::from(n.is_default_export)]);
+    h.update((n.external_imports.len() as u64).to_be_bytes());
+    for ei in &n.external_imports {
+        feed_s(h, &ei.specifier);
+        feed_s(h, &ei.clause);
+        h.update([u8::from(ei.is_type_only)]);
+    }
+}
+
+/// Compute a SHA-384 digest over a single node's `NodeProjection` metadata.
+///
+/// Used by incremental projection to detect `SetProjection` updates on surviving nodes
+/// even after sibling declarations are added or removed.
+pub fn compute_node_projection_digest(node: &SemanticNode) -> String {
+    let mut h = Sha384::new();
+    h.update(b"ket-node-proj-v1:");
+    feed_node_projection_sha384(&mut h, node);
+    hex::encode(h.finalize())
+}
+
+/// Compute a deterministic SHA-384 digest over the ordered `NodeProjection` metadata of all
+/// nodes in a module so direct `SetProjection` or struct updates invalidate stale layouts.
+pub fn compute_module_projection_digest(nodes: &[&SemanticNode]) -> String {
+    let mut h = Sha384::new();
     h.update(b"ket-mod-proj-v1:");
     h.update((nodes.len() as u64).to_be_bytes());
     for n in nodes {
-        feed_opt(&mut h, n.file_path.as_deref());
-        feed_opt(&mut h, n.directive.as_deref());
-        match n.order_rank {
-            Some(r) => {
-                h.update([1u8]);
-                h.update(r.to_be_bytes());
-            }
-            None => h.update([0u8]),
-        }
-        feed_opt(&mut h, n.leading_trivia.as_deref());
-        h.update([u8::from(n.exported), u8::from(n.is_default_export)]);
-        h.update((n.external_imports.len() as u64).to_be_bytes());
-        for ei in &n.external_imports {
-            feed_s(&mut h, &ei.specifier);
-            feed_s(&mut h, &ei.clause);
-            h.update([u8::from(ei.is_type_only)]);
-        }
+        feed_node_projection_sha384(&mut h, n);
     }
     hex::encode(h.finalize())
 }
@@ -1138,6 +1165,49 @@ impl SemanticGraph {
         self.nodes.insert_with_hash(&id, kh, node);
     }
 
+    fn transfer_module_source_layout(&mut self, departing: &SemanticNode, defer_merkle_hash: bool) {
+        let Some(ref dep_layout) = departing.source_layout else {
+            return;
+        };
+        if dep_layout.module_node_ids.is_empty() {
+            return;
+        }
+        let target_id = dep_layout.module_node_ids.iter().find(|cand_id| {
+            cand_id.as_str() != departing.id.as_str()
+                && self.nodes.get(cand_id.as_str()).is_some_and(|cand| {
+                    cand.module == departing.module
+                        && cand.file_path == departing.file_path
+                        && !cand.is_confidential()
+                        && cand.source_layout.is_some()
+                })
+        });
+        let Some(target_id) = target_id.cloned() else {
+            return;
+        };
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(&target_id);
+        let Some(existing) = self.nodes.get_arc_with_hash(&target_id, &kh) else {
+            return;
+        };
+        let mut updated = (*existing).clone();
+        if let Some(ref mut target_layout) = updated.source_layout {
+            target_layout.file_header.clone_from(&dep_layout.file_header);
+            target_layout.header_sep.clone_from(&dep_layout.header_sep);
+            target_layout.file_suffix.clone_from(&dep_layout.file_suffix);
+            target_layout.module.clone_from(&dep_layout.module);
+            target_layout.file_path.clone_from(&dep_layout.file_path);
+            target_layout
+                .module_node_ids
+                .clone_from(&dep_layout.module_node_ids);
+            target_layout
+                .import_deps
+                .clone_from(&dep_layout.import_deps);
+            target_layout
+                .projection_digest
+                .clone_from(&dep_layout.projection_digest);
+        }
+        self.insert_node_with_mode(&target_id, kh, updated, defer_merkle_hash);
+    }
+
     /// Remove a node by ID while updating all persistent indexes and reserving its ID tombstone.
     pub fn remove_node(&mut self, id: &str) -> bool {
         let kh = MerkleNodeMap::<SemanticNode>::key_hash(id);
@@ -1148,7 +1218,11 @@ impl SemanticGraph {
         self.tombstones.mutate_entry(id, |slot| {
             *slot = Some(Arc::new(None));
         });
-        self.nodes.remove_with_hash(id, &kh)
+        let removed = self.nodes.remove_with_hash(id, &kh);
+        if removed {
+            self.transfer_module_source_layout(&old, false);
+        }
+        removed
     }
 
     /// Returns `true` if `id` was previously removed and reserved as a tombstone.
@@ -1988,11 +2062,7 @@ impl SemanticGraph {
                 node_id,
                 projection,
             } => {
-                let source_layout = if old.projection() == *projection {
-                    old.source_layout.clone()
-                } else {
-                    None
-                };
+                let source_layout = old.source_layout.clone();
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -2225,6 +2295,9 @@ impl SemanticGraph {
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
                 let mut node = (*old).clone();
                 let moved = old.module != *target_module || old.file_path != *target_file_path;
+                if moved {
+                    self.transfer_module_source_layout(&old, defer_merkle_hash);
+                }
                 node.module.clone_from(target_module);
                 node.file_path.clone_from(target_file_path);
                 if moved {
