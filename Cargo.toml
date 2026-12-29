@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "plugins/languages/*",
+    "plugins/resources/archive",
+    "plugins/resources/pdf",
     "plugins/resources/markdown",
     "plugins/resources/structured",
     "crates/ket-agent",

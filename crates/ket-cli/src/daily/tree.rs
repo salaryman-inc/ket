@@ -376,7 +376,7 @@ pub(super) fn inspect(
                         }
                         bytes
                     } else if let Some(node) = base.find_asset_by_path(&rel) {
-                        let bytes = ws.text_asset(node)?.into_bytes();
+                        let bytes = ws.review_asset_bytes(node)?;
                         if hash(&bytes) != digest {
                             return Err("Base hash mismatch".into());
                         }

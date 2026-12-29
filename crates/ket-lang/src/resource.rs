@@ -432,6 +432,7 @@ type MagicByteMatcher = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 /// and magic bytes with zero instantiation overhead for unused resource classes.
 pub struct ResourceRegistry {
     plugins: BTreeMap<String, PluginRoute>,
+    codec_only: std::collections::BTreeSet<String>,
     factories: BTreeMap<String, ResourceAdapterFactory>,
     ext_to_adapter: BTreeMap<String, String>,
     media_to_adapter: BTreeMap<String, String>,
@@ -464,6 +465,7 @@ impl ResourceRegistry {
     pub fn new() -> Self {
         Self {
             plugins: BTreeMap::new(),
+            codec_only: std::collections::BTreeSet::new(),
             factories: BTreeMap::new(),
             ext_to_adapter: BTreeMap::new(),
             media_to_adapter: BTreeMap::new(),
@@ -674,6 +676,28 @@ impl ResourceRegistry {
         None
     }
 
+    pub fn mark_codec_only(&mut self, id: &str) {
+        self.codec_only.insert(id.into());
+    }
+
+    pub fn asset_codecs(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        base: &StorageCodecRegistry,
+    ) -> Result<StorageCodecRegistry, String> {
+        if let Some(id) = self
+            .route(path, bytes, true)?
+            .filter(|id| self.codec_only.contains(*id))
+        {
+            return Ok(Self::effective_codecs_for_adapter(
+                self.get_adapter(id)?.as_ref(),
+                base,
+            ));
+        }
+        Ok(base.clone())
+    }
+
     /// Probe an unrepresented file without buffering a large opaque asset.
     pub fn claims_file(&self, path: &Path, relative: &str) -> Result<bool, String> {
         use std::io::Read;
@@ -681,6 +705,14 @@ impl ResourceRegistry {
         fs::File::open(path)
             .and_then(|file| file.take(4096).read_to_end(&mut prefix))
             .map_err(|e| e.to_string())?;
+        if self
+            .route(relative, &prefix, true)?
+            .is_some_and(|id| self.codec_only.contains(id))
+            && path.metadata().map_err(|e| e.to_string())?.len()
+                > crate::BINARY_INLINE_THRESHOLD as u64
+        {
+            return Ok(false);
+        }
         self.claims_input(relative, &prefix)
     }
 
@@ -842,7 +874,11 @@ impl ResourceRegistry {
             let media_type = infer_media_type(file_path, new_bytes);
             self.resolve_adapter(file_path, &media_type, new_bytes)?
         };
-        let effective_codecs = Self::effective_codecs_for_adapter(adapter.as_ref(), codecs);
+        let effective_codecs = if adapter.id() == RESOURCE_ADAPTER_OPAQUE {
+            self.asset_codecs(file_path, new_bytes, codecs)?
+        } else {
+            Self::effective_codecs_for_adapter(adapter.as_ref(), codecs)
+        };
         adapter.bind_edit(graph, file_path, new_bytes, chunk_store, &effective_codecs)
     }
 

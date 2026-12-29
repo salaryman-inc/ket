@@ -516,6 +516,11 @@ pub trait StorageCodec: Send + Sync + fmt::Debug {
     /// Returns `true` when this codec should be attempted for `(media_type, relative_path)`.
     fn matches(&self, media_type: &str, relative_path: Option<&str>) -> bool;
 
+    /// Permit a binary-only handler to offload even an ASCII-only container.
+    fn requires_blob(&self) -> bool {
+        false
+    }
+
     /// Decompose `bytes` into content-addressed chunks, a Merkle [`ChunkTree`], and a [`StorageRecipe`].
     fn decompose(
         &self,
@@ -739,6 +744,7 @@ pub fn zstd_decompress_delta(
         .map_err(|e| format!("Failed to set Zstd delta window_log_max: {e}"))?;
     let mut out = Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0));
     decoder
+        .take(expected_len.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| format!("Failed to decompress Zstd causal delta: {e}"))?;
     if out.len() as u64 != expected_len {
@@ -917,6 +923,12 @@ impl StorageCodecRegistry {
         self.custom_codecs
             .iter()
             .any(|c| c.matches(media_type, relative_path))
+    }
+
+    pub(crate) fn requires_blob(&self, path: &str, bytes: &[u8]) -> bool {
+        self.custom_codecs
+            .iter()
+            .any(|c| c.requires_blob() && c.matches(&infer_media_type(path, bytes), Some(path)))
     }
 
     /// Look up a codec by `codec_id` (checking custom hooks and built-ins).
@@ -1148,6 +1160,11 @@ impl StorageCodecRegistry {
             StorageRecipe::Raw { .. } => RawBlobCodec.reconstruct(recipe, resolver),
             StorageRecipe::FastCdc { .. } => self.fastcdc.reconstruct(recipe, resolver),
             StorageRecipe::ZstdCausalDelta { .. } => self.zstd_delta.reconstruct(recipe, resolver),
+            StorageRecipe::Custom {
+                chunks, metadata, ..
+            } if codec_id == crate::plugin::resource::deflate::ID => {
+                crate::plugin::resource::deflate::decode(chunks, metadata, resolver)
+            }
             StorageRecipe::Custom { .. } => {
                 let codec = self
                     .find_custom_codec(codec_id)

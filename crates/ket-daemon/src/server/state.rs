@@ -213,6 +213,8 @@ const fn op_kind_name(op: &GraphOp) -> &'static str {
     }
 }
 
+mod resource_review;
+
 fn build_ui_state(
     ws: &KetWorkspaceServer,
     status: &Value,
@@ -225,7 +227,8 @@ fn build_ui_state(
     let entries = ws.log.entries.try_as_slice()?;
     let mut audit_entries = Vec::with_capacity(entries.len());
 
-    for entry in entries {
+    let mut review_budget = 8;
+    for (position, entry) in entries.iter().enumerate() {
         let patch = &entry.patch;
         let has_signature = patch.signature.is_some();
         let author_sig_ok = ws
@@ -279,7 +282,13 @@ fn build_ui_state(
             }
         }
 
+        let summaries = if !excised && entries.len() - position <= 8 {
+            resource_review::history(ws, patch, &mut review_budget)
+        } else {
+            BTreeMap::new()
+        };
         audit_entries.push(json!({
+            "resourceSummaries": summaries,
             "index": entry.index,
             "prevHash": entry.prev_hash,
             "entryHash": entry.entry_hash,
@@ -302,6 +311,7 @@ fn build_ui_state(
         }));
     }
 
+    let mut variant_budget = 8;
     let superpositions: Vec<Value> = ws
         .repo
         .active_superpositions
@@ -319,6 +329,9 @@ fn build_ui_state(
                         || v.contract.behavior_tags != sup.base.contract.behavior_tags;
                     let has_effect_net = v.edges.iter().any(|e| e.kind == EdgeKind::EffectNet);
                     let has_effect_db = v.edges.iter().any(|e| e.kind == EdgeKind::EffectDb);
+                    let summary = resource_review::summarize(
+                        ws, &sup.base, &v.body, v.blob_ref.as_ref(), &mut variant_budget,
+                    );
                     json!({
                         "patchId": v.patch_id,
                         "author": v.author,
@@ -328,6 +341,7 @@ fn build_ui_state(
                         "behaviorTags": v.contract.behavior_tags,
                         "contractChanged": contract_changed,
                         "renderedCode": rendered,
+                        "resourceSummary": summary,
                         "edges": v.edges,
                         "hasEffectNet": has_effect_net,
                         "hasEffectDb": has_effect_db,

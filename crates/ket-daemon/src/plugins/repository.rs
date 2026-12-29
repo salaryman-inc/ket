@@ -77,6 +77,12 @@ impl Contract {
             }
             if op == Operation::Edit && p.capabilities.contains("codec") {
                 grants.insert("codec".into());
+                grants.extend(
+                    p.capabilities
+                        .iter()
+                        .filter(|c| matches!(c.as_str(), "resource.diff" | "resource.inspect"))
+                        .cloned(),
+                );
             }
             if !grants.is_empty() {
                 operations.insert(op, grants);
