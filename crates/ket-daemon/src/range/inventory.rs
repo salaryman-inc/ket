@@ -17,6 +17,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 
+mod packages;
+
 pub const UNAVAILABLE: &str =
     "Inventory unavailable or stale. Discard the index and take a fresh snapshot.";
 const VERSION: u8 = 1;
@@ -145,6 +147,11 @@ fn entity_id(id: &str) -> String {
     format!("n-{}", sha512_hex(id.as_bytes()))
 }
 
+fn external_id(id: &str, specifier: &str, type_only: bool) -> String {
+    let key = sha512_hex(&serde_json::to_vec(&(id, specifier, type_only)).expect("import key"));
+    format!("x-{key}")
+}
+
 impl Index {
     fn build(
         graph: &SemanticGraph,
@@ -233,11 +240,8 @@ impl Index {
                     out.gaps.insert("incomplete_links");
                     continue;
                 }
-                let key = sha512_hex(
-                    &serde_json::to_vec(&(&id, s, import.is_type_only)).expect("import key"),
-                );
                 out.rows.insert(
-                    format!("x-{key}"),
+                    external_id(&id, s, import.is_type_only),
                     json!({
                         "type": "external", "source": id, "specifier": s,
                         "typeOnly": import.is_type_only, "origin": "recorded",
@@ -247,6 +251,8 @@ impl Index {
         }
         if restricted {
             out.gaps.remove("incomplete_links");
+        } else {
+            packages::extend(graph, &mut out);
         }
         out
     }

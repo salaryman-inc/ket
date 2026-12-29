@@ -11,7 +11,7 @@
     "nextCursor": {"type": ["null", "string"], "minLength": 1},
     "gaps": {
       "type": "array", "uniqueItems": true,
-      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links"]}
+      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links", "package_unavailable", "package_unsupported", "package_unresolved", "package_ambiguous"]}
     },
     "changes": {
       "type": "array", "maxItems": 500,
@@ -19,9 +19,9 @@
         "type": "object", "additionalProperties": false,
         "required": ["id", "op"],
         "properties": {
-          "id": {"type": "string", "pattern": "^[nrx]-[a-f0-9]{128}$"},
+          "id": {"type": "string", "pattern": "^[nrxp]-[a-f0-9]{128}$"},
           "op": {"enum": ["put", "remove"]},
-          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}]}
+          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}]}
         },
         "if": {"properties": {"op": {"const": "put"}}},
         "then": {"required": ["value"]},
@@ -75,6 +75,61 @@
         "specifier": {"type": "string", "maxLength": 513},
         "typeOnly": {"type": "boolean"},
         "origin": {"const": "recorded"}
+      }
+    },
+    "product": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "file", "ecosystem", "name", "version"],
+      "properties": {
+        "type": {"const": "product"},
+        "file": {"type": "string", "minLength": 1, "maxLength": 513},
+        "ecosystem": {"enum": ["npm", "python", "cargo"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 513},
+        "version": {"$ref": "#/$defs/field"}
+      }
+    },
+    "resolution": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "file", "ecosystem", "name", "source", "revision", "resolved", "dependencies"],
+      "properties": {
+        "type": {"const": "resolution"},
+        "file": {"type": "string", "minLength": 1, "maxLength": 513},
+        "ecosystem": {"enum": ["npm", "python", "cargo"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 513},
+        "source": {"$ref": "#/$defs/field"},
+        "revision": {"$ref": "#/$defs/field"},
+        "resolved": {"type": "string", "minLength": 1, "maxLength": 513},
+        "dependencies": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 513}}
+      }
+    },
+    "declaration": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "file", "ecosystem", "name", "source", "revision", "requested", "alias", "scope", "optional", "inheritedFrom", "products", "resolutions", "status"],
+      "properties": {
+        "type": {"const": "declaration"},
+        "file": {"type": "string", "minLength": 1, "maxLength": 513},
+        "ecosystem": {"enum": ["npm", "python", "cargo"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 513},
+        "source": {"$ref": "#/$defs/field"},
+        "revision": {"$ref": "#/$defs/field"},
+        "requested": {"$ref": "#/$defs/field"},
+        "alias": {"type": "string", "minLength": 1, "maxLength": 513},
+        "scope": {"enum": ["runtime", "development", "build", "optional", "peer"]},
+        "optional": {"type": "boolean"},
+        "inheritedFrom": {"$ref": "#/$defs/field"},
+        "products": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^p-[a-f0-9]{128}$"}},
+        "resolutions": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^p-[a-f0-9]{128}$"}},
+        "status": {"enum": ["unresolved", "unique", "ambiguous"]}
+      }
+    },
+    "packageImport": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "external", "declarations", "status"],
+      "properties": {
+        "type": {"const": "packageImport"},
+        "external": {"type": "string", "pattern": "^x-[a-f0-9]{128}$"},
+        "declarations": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^p-[a-f0-9]{128}$"}},
+        "status": {"enum": ["unresolved", "unique", "ambiguous"]}
       }
     }
   }

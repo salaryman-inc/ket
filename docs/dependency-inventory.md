@@ -32,6 +32,8 @@ The server compares the two materialized states, so reverse changes, merges and 
 
 ## Interpreting rows
 
+See [offline package evidence](package-evidence.md) for product, declaration, resolution and package import rows, supported file versions and package coverage gaps.
+
 - An `entity` has a repository-local ID stable while Ket preserves the underlying identity across moves and renames. File locations are repository-relative paths when available. No line numbers are inferred from projected source. A null name, file or handler means unavailable or unsafe metadata.
 - A `relationship` points from `source` to `target`. For example, `calls` goes from caller to callee. Its identity covers both endpoints and the kind.
 - An `external` represents a recorded unresolved package-style import from `source`. Identity covers the specifier and type-only flag. Import clauses, URLs, local paths and credential patterns are excluded. Cross-repository resolution belongs to the consumer.

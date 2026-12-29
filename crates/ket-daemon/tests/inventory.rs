@@ -229,3 +229,272 @@ fn restricted_edges_missing_handler_and_missing_history() {
     q.limit = Some(501);
     assert!(read(&tracks, &[], &policy, &q).is_err());
 }
+
+fn importer(path: &str, spec: &str) -> SemanticNode {
+    let mut n = node("consumer");
+    n.file_path = Some(path.into());
+    n.external_imports.push(ket_core::ExternalImport {
+        specifier: spec.into(),
+        clause: "do not expose".into(),
+        is_type_only: false,
+    });
+    n
+}
+
+fn snapshot(files: &[(&str, &str)], consumer: SemanticNode) -> Page {
+    let nodes = files
+        .iter()
+        .map(|(path, body)| ket_lang::asset_node(path, body.as_bytes()))
+        .chain([consumer]);
+    let tracks = TrackManager::new(SemanticGraph::new(nodes));
+    read(
+        &tracks,
+        &[],
+        &CapabilityPolicy::operator_full(),
+        &Query {
+            at: "F0".into(),
+            ..Query::default()
+        },
+    )
+    .unwrap()
+}
+
+fn rows<'a>(page: &'a Page, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    page.changes
+        .iter()
+        .map(|c| &c["value"])
+        .filter(move |v| v["type"] == kind)
+}
+
+#[test]
+fn npm_workspace_lock_delta_and_restrictions() {
+    use ket_lang::{ResourceAdapter, ResourceIngestInput, StructuredDataResourceAdapter};
+    let manifest=StructuredDataResourceAdapter::default().ingest(&ResourceIngestInput{
+        relative_path:"apps/client/package.json",media_type:"application/json",chunk_store:None,
+        codec_registry:&ket_lang::StorageCodecRegistry::default(),
+        bytes:br#"{"name":"client","dependencies":{"alias":"npm:real@^2"},"devDependencies":{"unused":"1"}}"#,
+    }).unwrap();
+    let body = r#"{"lockfileVersion":3,"packages":{"node_modules/alias":{"name":"real","version":"1.0.0"},"apps/client/node_modules/alias":{"name":"real","version":"2.0.0","resolved":"https://user:password@host.test/real?token=private","dependencies":{"child":"*"}}}}"#;
+    let lock = ket_lang::asset_node("package-lock.json", body.as_bytes());
+    let id = lock.id.clone();
+    let mut tracks = TrackManager::new(SemanticGraph::new(manifest.nodes.into_iter().chain([
+        lock,
+        ket_lang::asset_node(
+            "package.json",
+            br#"{"workspaces":["apps/client"],"dependencies":{"alias":"npm:real@1"}}"#,
+        ),
+        importer("apps/client/src/main.ts", "alias/subpath"),
+    ])));
+    let q = Query {
+        at: "F0".into(),
+        ..Query::default()
+    };
+    let policy = CapabilityPolicy::operator_full();
+    let first = read(&tracks, &[], &policy, &q).unwrap();
+    assert_eq!(
+        first.changes,
+        read(&tracks, &[], &policy, &q).unwrap().changes
+    );
+    let mut index = BTreeMap::new();
+    apply(&mut index, &first);
+    let usage = rows(&first, "packageImport").next().unwrap();
+    let decl = usage["declarations"][0].as_str().unwrap();
+    assert_eq!(index[decl]["file"], "apps/client/package.json");
+    assert_eq!(index[decl]["name"], "real");
+    let resolved = &index[index[decl]["resolutions"][0].as_str().unwrap()];
+    assert_eq!(resolved["resolved"], "2.0.0");
+    assert_eq!(resolved["dependencies"], json!(["child"]));
+    assert_eq!(resolved["source"], "https://host.test/real");
+    assert_eq!(rows(&first, "resolution").count(), 2);
+    assert!(rows(&first, "declaration").any(|v| v["name"] == "unused"
+        && v["scope"] == "development"
+        && v["status"] == "unresolved"));
+    assert!(first.gaps.contains("package_unresolved"));
+    let wire = serde_json::to_string(&first).unwrap();
+    for secret in ["user:", "password", "token=", "private", "do not expose"] {
+        assert!(!wire.contains(secret));
+    }
+    let mut limited = policy.clone();
+    limited.allowed_read_modules = vec!["consumer".into(), "__assets__".into()];
+    let redacted = read(&tracks, &[], &limited, &q).unwrap();
+    assert!(redacted.gaps.contains("restricted"));
+    assert!(redacted
+        .changes
+        .iter()
+        .all(|c| !c["id"].as_str().unwrap().starts_with("p-")));
+    let patch=entry("lock",0,&[],&json!([{"kind":"MutateBody","nodeId":id,"newBody":body.replace("2.0.0","2.1.0"),"newEdges":[]}])).patch;
+    tracks
+        .tracks
+        .get_mut("dev")
+        .unwrap()
+        .patch_ids
+        .push("lock".into());
+    tracks.patch_catalog.insert("lock".into(), patch);
+    let delta = read(
+        &tracks,
+        &[],
+        &policy,
+        &Query {
+            at: "track:dev".into(),
+            from: Some("F0".into()),
+            base_pin: Some(first.pin.clone()),
+            ..Query::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(delta.changes.len(), 3);
+    assert!(delta.changes.iter().any(|c| c["id"] == decl));
+    apply(&mut index, &delta);
+    assert_eq!(
+        index[index[decl]["resolutions"][0].as_str().unwrap()]["resolved"],
+        "2.1.0"
+    );
+}
+
+#[test]
+fn pnpm_and_yarn_selectors() {
+    for (path,body) in [
+        ("pnpm-lock.yaml","lockfileVersion: '9.0'\nimporters:\n  app:\n    dependencies:\n      foo: {specifier: '*', version: 2.1.0}\npackages:\n  foo@1.0.0: {}\n  foo@2.1.0: {}"),
+        ("yarn.lock","# yarn lockfile v1\n\nfoo@^1:\n  version \"1.0.0\"\n\n\"foo@*\":\n  version \"2.1.0\""),
+    ]{
+        let page=snapshot(&[("app/package.json",r#"{"dependencies":{"foo":"*"}}"#),(path,body)],importer("app/a.ts","foo"));
+        let selected=&rows(&page,"declaration").next().unwrap()["resolutions"];
+        let target=page.changes.iter().find(|c|c["id"]==selected[0]).unwrap();
+        assert_eq!(target["value"]["resolved"],"2.1.0");
+        assert_eq!(selected.as_array().unwrap().len(),1);
+    }
+}
+
+#[test]
+fn cargo_git_alias_and_path() {
+    let page = snapshot(
+        &[
+            (
+                "Cargo.toml",
+                r#"[package]
+name="demo"
+version="1.0.0"
+[build-dependencies]
+rename={package="real",git="https://alice:secret@example.org/lib",rev="deadbeef",optional=true}
+[dependencies]
+local={path="../local"}
+"#,
+            ),
+            (
+                "Cargo.lock",
+                r#"version=4
+[[package]]
+name="real"
+version="1.0.0"
+source="git+https://example.org/lib?rev=deadbeef#deadbeef12345678"
+[[package]]
+name="real"
+version="1.0.0"
+source="registry+https://registry.org/index"
+"#,
+            ),
+        ],
+        importer("src/lib.rs", "rename"),
+    );
+    assert_eq!(rows(&page, "resolution").count(), 2);
+    let dep = rows(&page, "declaration")
+        .find(|d| d["alias"] == "rename")
+        .unwrap();
+    assert_eq!(dep["scope"], "build");
+    assert_eq!(dep["optional"], true);
+    assert_eq!(dep["revision"], "deadbeef");
+    assert_eq!(dep["status"], "unique");
+    assert!(rows(&page, "declaration").any(|d| d["source"] == "../local"));
+    assert!(!serde_json::to_string(&page).unwrap().contains("alice"));
+}
+
+#[test]
+fn python_distribution_candidates_and_missing_evidence() {
+    let files = [
+        (
+            "pyproject.toml",
+            r#"[project]
+name="client"
+dependencies=["Pillow>=9", "opencv-python", "opencv-python-headless"]
+"#,
+        ),
+        (
+            "uv.lock",
+            r#"version=1
+[[package]]
+name="pillow"
+version="10.1.0"
+source={registry="https://pypi.org/simple"}
+"#,
+        ),
+    ];
+    let page = snapshot(&files, importer("main.py", "PIL.Image"));
+    assert_eq!(
+        rows(&page, "packageImport").next().unwrap()["status"],
+        "unique"
+    );
+    assert!(rows(&page, "declaration").any(|d| d["name"] == "Pillow" && d["status"] == "unique"));
+    let page = snapshot(&files, importer("main.py", "cv2"));
+    assert!(page.gaps.contains("package_ambiguous"));
+    assert_eq!(
+        rows(&page, "packageImport").next().unwrap()["declarations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let page = snapshot(
+        &[("requirements.txt", "PyYAML==6.0")],
+        importer("main.py", "yaml"),
+    );
+    assert!(page.gaps.contains("package_unresolved"));
+    assert_eq!(rows(&page, "resolution").count(), 0);
+    let page = snapshot(
+        &[("package-lock.json", r#"{"lockfileVersion":99}"#)],
+        node("x"),
+    );
+    assert!(page.gaps.contains("package_unsupported"));
+}
+
+#[test]
+fn workspace_products_and_inherited_declarations() {
+    let page = snapshot(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace.dependencies]\nshared = { package='utility', path='lib', version='1' }",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname='app'\n[dependencies]\nshared.workspace=true",
+            ),
+            (
+                "lib/Cargo.toml",
+                "[package]\nname='utility'\nversion='1.1.0'",
+            ),
+            (
+                "package.json",
+                r#"{"name":"site","dependencies":{"helper":"workspace:*"}}"#,
+            ),
+            (
+                "helper/package.json",
+                r#"{"name":"helper","version":"1.0.0"}"#,
+            ),
+        ],
+        importer("app/src/main.rs", "shared"),
+    );
+    assert_eq!(rows(&page, "declaration").count(), 2);
+    for d in rows(&page, "declaration") {
+        let target = page
+            .changes
+            .iter()
+            .find(|c| c["id"] == d["products"][0])
+            .unwrap();
+        assert_eq!(target["value"]["name"], d["name"]);
+        if d["alias"] == "shared" {
+            assert_eq!(d["requested"], "1");
+            assert_eq!(d["inheritedFrom"], "Cargo.toml");
+            assert_eq!(d["file"], "app/Cargo.toml");
+        }
+    }
+}
