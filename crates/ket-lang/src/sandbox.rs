@@ -664,6 +664,7 @@ pub struct SandboxedChild {
     stdin: Option<Box<dyn Write + Send>>,
     writer: Option<WorkerWriter>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
+    stderr_reader: Option<BoundedPipeReader>,
     _reader_thread: Option<thread::JoinHandle<()>>,
     telemetry: SandboxTelemetry,
 }
@@ -734,6 +735,58 @@ impl SandboxedChild {
         self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
     }
 
+    fn unexpected_exit_error(&mut self, base: &str) -> String {
+        let mut parts = Vec::new();
+        #[cfg(not(windows))]
+        {
+            let SandboxedChildInner::Unix { child, .. } = &mut self.inner;
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt as _;
+                            if let Some(sig) = status.signal() {
+                                parts.push(format!("signal {sig}"));
+                            } else if let Some(code) = status.code() {
+                                parts.push(format!("exit code {code}"));
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        if let Some(code) = status.code() {
+                            parts.push(format!("exit code {code}"));
+                        }
+                        break;
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let captured = reader.finish(Duration::from_millis(50));
+            let snippet: String = captured
+                .text
+                .trim()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(256)
+                .collect();
+            let snippet = snippet.trim();
+            if !snippet.is_empty() {
+                parts.push(snippet.to_string());
+            }
+        }
+        if parts.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base} ({})", parts.join(": "))
+        }
+    }
+
     /// Read the next line from the sandboxed worker's stdout with a strict wall-clock deadline.
     ///
     /// On timeout, terminates the sandboxed worker process tree immediately so no wedged
@@ -742,7 +795,7 @@ impl SandboxedChild {
         match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) => {
                 if line.is_empty() {
-                    Err("sandboxed worker exited unexpectedly".to_string())
+                    Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
                 } else {
                     Ok(line)
                 }
@@ -756,7 +809,7 @@ impl SandboxedChild {
                 ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("sandboxed worker closed stdout unexpectedly".to_string())
+                Err(self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly"))
             }
         }
     }
@@ -765,6 +818,7 @@ impl SandboxedChild {
     pub fn kill(&mut self) {
         self.stdin = None;
         self.writer = None;
+        self.stderr_reader = None;
         match &mut self.inner {
             #[cfg(not(windows))]
             SandboxedChildInner::Unix { child, killed } => {
@@ -906,7 +960,7 @@ pub fn spawn_sandboxed_interactive(
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
         apply_scrubbed_env(&mut cmd, program, cwd, &policy.extra_env);
@@ -917,6 +971,10 @@ pub fn spawn_sandboxed_interactive(
         let stdout = child.stdout.take().ok_or_else(|| {
             SandboxSpawnError::Io(std::io::Error::other("missing child stdout pipe"))
         })?;
+        let stderr_reader = child
+            .stderr
+            .take()
+            .map(|stderr| BoundedPipeReader::spawn(stderr, 4096));
         let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
         Ok(SandboxedChild {
             inner: SandboxedChildInner::Unix {
@@ -926,6 +984,7 @@ pub fn spawn_sandboxed_interactive(
             stdin: Some(Box::new(stdin)),
             writer: None,
             stdout_rx,
+            stderr_reader,
             _reader_thread: Some(reader_thread),
             telemetry: SandboxTelemetry {
                 backend: SandboxBackend::UnsandboxedFallback.as_str().to_string(),
@@ -2337,7 +2396,7 @@ fn spawn_linux_interactive(
             .map_err(SandboxSpawnError::Io)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
     let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
@@ -2346,6 +2405,10 @@ fn spawn_linux_interactive(
     let stdout = child.stdout.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdout pipe"))
     })?;
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| BoundedPipeReader::spawn(stderr, 4096));
     let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
     Ok(SandboxedChild {
         inner: SandboxedChildInner::Unix {
@@ -2355,6 +2418,7 @@ fn spawn_linux_interactive(
         stdin: Some(Box::new(stdin)),
         writer: None,
         stdout_rx,
+        stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
     })
@@ -2722,7 +2786,7 @@ fn spawn_macos_interactive(
             .map_err(SandboxSpawnError::Io)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0);
     let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
@@ -2731,6 +2795,10 @@ fn spawn_macos_interactive(
     let stdout = child.stdout.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdout pipe"))
     })?;
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| BoundedPipeReader::spawn(stderr, 4096));
     let (stdout_rx, reader_thread) = spawn_stdout_line_reader(stdout);
     Ok(SandboxedChild {
         inner: SandboxedChildInner::Unix {
@@ -2740,6 +2808,7 @@ fn spawn_macos_interactive(
         stdin: Some(Box::new(stdin)),
         writer: None,
         stdout_rx,
+        stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
     })
@@ -3848,6 +3917,7 @@ mod win_impl {
             stdin: Some(Box::new(stdin_file)),
             writer: None,
             stdout_rx,
+            stderr_reader: None,
             _reader_thread: Some(reader_thread),
             telemetry,
         })

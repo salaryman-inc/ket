@@ -36,65 +36,196 @@ pub(crate) struct ParsedRustFile {
     pub items: Vec<ParsedRustItem>,
 }
 
+const MAX_SYN_NESTING_DEPTH: usize = 4096;
+
+/// O(N), O(1)-stack pre-check for extreme delimiter/angle nesting depth before invoking
+/// recursive `syn` parsers so pathological fixtures never overflow the worker stack.
+pub(crate) fn exceeds_safe_syn_depth(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut group_depth = 0usize;
+    let mut angle_depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut comment_depth = 1usize;
+            while i + 1 < len && comment_depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    comment_depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && i + 1 < len
+        {
+            let mut p = if b == b'r' { i + 1 } else { i + 2 };
+            let mut hashes = 0usize;
+            while p < len && bytes[p] == b'#' {
+                hashes += 1;
+                p += 1;
+            }
+            if p < len && bytes[p] == b'"' {
+                p += 1;
+                while p < len {
+                    if bytes[p] == b'"' {
+                        let mut end = p + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && end < len && bytes[end] == b'#' {
+                            matched += 1;
+                            end += 1;
+                        }
+                        if matched == hashes {
+                            p = end;
+                            break;
+                        }
+                    }
+                    p += 1;
+                }
+                i = p;
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            if i + 2 < len && bytes[i + 1] == b'\\' {
+                i += 2;
+                while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 2 < len && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                group_depth += 1;
+                if b == b'{' {
+                    angle_depth = 0;
+                }
+                if group_depth > MAX_SYN_NESTING_DEPTH {
+                    return true;
+                }
+            }
+            b')' | b']' | b'}' => {
+                group_depth = group_depth.saturating_sub(1);
+                if b == b'}' {
+                    angle_depth = 0;
+                }
+            }
+            b';' => {
+                angle_depth = 0;
+            }
+            b'<' => {
+                let next = bytes.get(i + 1).copied();
+                if next != Some(b'=') && next != Some(b'<') && next != Some(b'-') {
+                    angle_depth += 1;
+                    if angle_depth > MAX_SYN_NESTING_DEPTH {
+                        return true;
+                    }
+                }
+            }
+            b'>' => {
+                let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+                if prev != Some(b'-') && prev != Some(b'=') {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn token_stream_bounds(stream: TokenStream) -> Option<(usize, usize)> {
-    fn walk(stream: TokenStream, min_start: &mut usize, max_end: &mut usize, found: &mut bool) {
-        for tt in stream {
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    let mut found = false;
+    let mut stack = vec![stream];
+
+    while let Some(current) = stack.pop() {
+        for tt in current {
             let range = tt.span().byte_range();
-            *min_start = (*min_start).min(range.start);
-            *max_end = (*max_end).max(range.end);
-            *found = true;
+            min_start = min_start.min(range.start);
+            max_end = max_end.max(range.end);
+            found = true;
             if let TokenTree::Group(g) = tt {
                 let open = g.span_open().byte_range();
                 let close = g.span_close().byte_range();
-                *min_start = (*min_start).min(open.start);
-                *max_end = (*max_end).max(close.end);
-                walk(g.stream(), min_start, max_end, found);
+                min_start = min_start.min(open.start);
+                max_end = max_end.max(close.end);
+                stack.push(g.stream());
             }
         }
     }
 
-    let mut min_start = usize::MAX;
-    let mut max_end = 0usize;
-    let mut found = false;
-
-    walk(stream, &mut min_start, &mut max_end, &mut found);
     found.then_some((min_start, max_end))
 }
 
 fn token_stream_bounds_after(stream: TokenStream, min_allowed: usize) -> Option<(usize, usize)> {
-    fn walk(
-        stream: TokenStream,
-        min_allowed: usize,
-        min_start: &mut usize,
-        max_end: &mut usize,
-        found: &mut bool,
-    ) {
-        for tt in stream {
-            if let TokenTree::Group(g) = &tt {
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    let mut found = false;
+    let mut stack = vec![stream];
+
+    while let Some(current) = stack.pop() {
+        for tt in current {
+            if let TokenTree::Group(g) = tt {
                 let open = g.span_open().byte_range();
                 let close = g.span_close().byte_range();
                 if open.start >= min_allowed {
-                    *min_start = (*min_start).min(open.start);
-                    *max_end = (*max_end).max(close.end);
-                    *found = true;
+                    min_start = min_start.min(open.start);
+                    max_end = max_end.max(close.end);
+                    found = true;
                 }
-                walk(g.stream(), min_allowed, min_start, max_end, found);
+                stack.push(g.stream());
             } else {
                 let range = tt.span().byte_range();
                 if range.start >= min_allowed {
-                    *min_start = (*min_start).min(range.start);
-                    *max_end = (*max_end).max(range.end);
-                    *found = true;
+                    min_start = min_start.min(range.start);
+                    max_end = max_end.max(range.end);
+                    found = true;
                 }
             }
         }
     }
 
-    let mut min_start = usize::MAX;
-    let mut max_end = 0usize;
-    let mut found = false;
-
-    walk(stream, min_allowed, &mut min_start, &mut max_end, &mut found);
     found.then_some((min_start, max_end))
 }
 
@@ -184,6 +315,9 @@ fn unique_impl_name(base: String, used: &mut BTreeSet<String>) -> String {
 
 /// Parse a Rust source file losslessly using `syn` + `proc-macro2` byte spans.
 pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, String> {
+    if exceeds_safe_syn_depth(source) {
+        return Err("source exceeds safe syn nesting depth".into());
+    }
     let file = syn::parse_file(source).map_err(|e| e.to_string())?;
     let mut out = ParsedRustFile::default();
     let mut used_names = BTreeSet::new();
@@ -1137,6 +1271,9 @@ pub(crate) fn bind_rust_body_scoped<F>(
 where
     F: Fn(&str, Option<&str>) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
+    if exceeds_safe_syn_depth(body) {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
     let Ok(item) = syn::parse_str::<Item>(body) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };

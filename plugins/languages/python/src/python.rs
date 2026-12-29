@@ -1,6 +1,6 @@
 use crate::py_scope::{
     bind_py_body_scoped, extract_py_contract, parse_py_imports_detailed, parse_py_items,
-    render_py_node_capture_safe, resolve_py_import_module,
+    render_py_node_capture_safe, resolve_py_import_module, ParsedPyImport, ParsedPyItem,
 };
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Edge,
@@ -11,7 +11,7 @@ use ket_lang::registry::{
     BoundSymbol, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn normalize_py_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -28,6 +28,292 @@ pub(crate) fn parse_py_imports(
         }
     }
     (map, raw)
+}
+
+const fn py_item_prefix(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Class => "py_cls",
+        NodeKind::Const => "py_const",
+        NodeKind::Statement => "py_stmt",
+        _ => "py_fn",
+    }
+}
+
+type ParsedPyEntry = (
+    String,
+    ModuleName,
+    Vec<ParsedPyImport>,
+    Vec<ExternalImport>,
+    Vec<ParsedPyItem>,
+);
+
+struct PythonStagedParse {
+    root: PathBuf,
+    mod_lookup: BTreeMap<ModuleName, BTreeMap<String, (NodeId, ModuleName, NodeKind)>>,
+    init_files: Vec<(String, ModuleName, Vec<ParsedPyImport>)>,
+    pkg_reexports: BTreeMap<ModuleName, BTreeMap<String, (NodeId, ModuleName, NodeKind)>>,
+    finalized: bool,
+    used_ids: BTreeSet<NodeId>,
+    override_ids: BTreeMap<(String, usize), NodeId>,
+}
+
+impl PythonStagedParse {
+    const fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            mod_lookup: BTreeMap::new(),
+            init_files: Vec::new(),
+            pkg_reexports: BTreeMap::new(),
+            finalized: false,
+            used_ids: BTreeSet::new(),
+            override_ids: BTreeMap::new(),
+        }
+    }
+
+    fn parse_chunk(
+        &self,
+        files: &[PathBuf],
+        sources: &crate::Sources<'_>,
+    ) -> Result<Vec<ParsedPyEntry>, String> {
+        let mut parsed = Vec::with_capacity(files.len());
+        for abs in files {
+            let rel = abs
+                .strip_prefix(&self.root)
+                .unwrap_or(abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let module = rel.strip_suffix(".py").unwrap_or(&rel).replace('/', "__");
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let (parsed_imports, raw_imports) = parse_py_imports_detailed(src);
+            let defs = parse_py_items(src);
+            parsed.push((rel, module, parsed_imports, raw_imports, defs));
+        }
+        Ok(parsed)
+    }
+
+    fn alloc_id(&mut self, rel: &str, idx: usize, base_id: String) -> NodeId {
+        if self.used_ids.insert(base_id.clone()) {
+            return base_id;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base_id}__{suffix}");
+            if self.used_ids.insert(candidate.clone()) {
+                self.override_ids
+                    .insert((rel.to_owned(), idx), candidate.clone());
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn index_parsed(&mut self, parsed_files: &[ParsedPyEntry]) {
+        for (rel, module, parsed_imports, _, defs) in parsed_files {
+            if defs.is_empty() && rel.ends_with("__init__.py") {
+                let _ = self.alloc_id(rel, usize::MAX, format!("py_pkg_{module}"));
+            }
+            for (idx, item) in defs.iter().enumerate() {
+                let prefix = py_item_prefix(&item.kind);
+                let id = self.alloc_id(rel, idx, format!("{prefix}_{module}_{}", item.name));
+                if item.kind == NodeKind::Statement && item.name.starts_with("__stmt_") {
+                    continue;
+                }
+                self.mod_lookup
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(item.name.clone(), (id, module.clone(), item.kind.clone()));
+            }
+            if rel.ends_with("__init__.py") {
+                self.init_files
+                    .push((rel.clone(), module.clone(), parsed_imports.clone()));
+            }
+        }
+    }
+
+    fn ensure_finalized(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        for (rel, module, parsed_imports) in std::mem::take(&mut self.init_files) {
+            let pkg_mod = module
+                .strip_suffix("____init__")
+                .unwrap_or(&module)
+                .to_string();
+            for imp in parsed_imports {
+                if imp.is_bare_import {
+                    continue;
+                }
+                let target_mod = resolve_py_import_module(&rel, &imp.specifier);
+                let found = self
+                    .mod_lookup
+                    .get(&target_mod)
+                    .and_then(|m| m.get(&imp.imported_name))
+                    .cloned();
+                if let Some(entry) = found {
+                    self.pkg_reexports
+                        .entry(pkg_mod.clone())
+                        .or_default()
+                        .insert(imp.local_name, entry);
+                }
+            }
+        }
+    }
+
+    fn bind_parsed(&self, parsed_files: Vec<ParsedPyEntry>) -> Vec<Vec<SemanticNode>> {
+        let mut per_file = Vec::with_capacity(parsed_files.len());
+        for (rel, module, parsed_imports, raw_imports, defs) in parsed_files {
+            let mut file_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
+                self.mod_lookup.get(&module).cloned().unwrap_or_default();
+
+            let mut external_imports = Vec::new();
+            let mut reexport_edges = Vec::new();
+            for imp in &parsed_imports {
+                if imp.is_bare_import {
+                    continue;
+                }
+                let target_mod = resolve_py_import_module(&rel, &imp.specifier);
+                if let Some(target) = self
+                    .mod_lookup
+                    .get(&target_mod)
+                    .and_then(|m| m.get(&imp.imported_name))
+                    .or_else(|| {
+                        self.pkg_reexports
+                            .get(&target_mod)
+                            .and_then(|m| m.get(&imp.imported_name))
+                    })
+                {
+                    file_lookup.insert(imp.local_name.clone(), target.clone());
+                    if rel.ends_with("__init__.py") {
+                        reexport_edges.push(Edge {
+                            to: target.0.clone(),
+                            kind: ket_core::EdgeKind::Reads,
+                        });
+                    }
+                }
+            }
+            for imp in raw_imports {
+                let resolved_mod = resolve_py_import_module(&rel, &imp.specifier);
+                let is_internal = self.mod_lookup.contains_key(&resolved_mod)
+                    || self.pkg_reexports.contains_key(&resolved_mod);
+                if !is_internal {
+                    external_imports.push(imp);
+                }
+            }
+
+            if defs.is_empty()
+                && (!external_imports.is_empty() || !reexport_edges.is_empty())
+                && rel.ends_with("__init__.py")
+            {
+                let id = self
+                    .override_ids
+                    .get(&(rel.clone(), usize::MAX))
+                    .cloned()
+                    .unwrap_or_else(|| format!("py_pkg_{module}"));
+                per_file.push(vec![SemanticNode {
+                    id,
+                    module,
+                    kind: NodeKind::Statement,
+                    name: "__pkg_init__".to_string(),
+                    language: "py".to_string(),
+                    file_path: Some(rel),
+                    directive: None,
+                    order_rank: Some(100),
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: true,
+                    is_default_export: false,
+                    contract: ket_core::Contract {
+                        signature: "py:init".to_string(),
+                        behavior_tags: vec!["py_package_init".to_string()],
+                        signature_spans: vec![],
+                    },
+                    body: String::new(),
+                    edges: reexport_edges,
+                    external_imports,
+                    symbol_spans: vec![],
+                    span_indexed: true,
+                    assumptions: vec![],
+                    blob_ref: None,
+                    secret_metadata: None,
+                    confidentiality: None,
+                }]);
+                continue;
+            }
+
+            let mut attach_reexports = reexport_edges;
+            let mut file_nodes = Vec::with_capacity(defs.len());
+            for (idx, item) in defs.into_iter().enumerate() {
+                let prefix = py_item_prefix(&item.kind);
+                let id = self
+                    .override_ids
+                    .get(&(rel.clone(), idx))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{prefix}_{module}_{}", item.name));
+                let (symbol_spans, mut edges, _) = bind_py_body_scoped(
+                    &item.body,
+                    &id,
+                    &item.name,
+                    item.allow_self_bind,
+                    |ident| file_lookup.get(ident).cloned(),
+                );
+                if !attach_reexports.is_empty() {
+                    for re in std::mem::take(&mut attach_reexports) {
+                        if !edges.iter().any(|e| e.to == re.to && e.kind == re.kind) {
+                            edges.push(re);
+                        }
+                    }
+                }
+                let contract = extract_py_contract(&item.kind, &item.body, &symbol_spans, vec![]);
+                let exported =
+                    !(item.kind == NodeKind::Statement && item.name.starts_with("__stmt_"));
+                file_nodes.push(SemanticNode {
+                    id,
+                    module: module.clone(),
+                    kind: item.kind,
+                    name: item.name,
+                    language: "py".to_string(),
+                    file_path: Some(rel.clone()),
+                    directive: None,
+                    order_rank: Some(item.order_rank),
+                    leading_trivia: item.leading_trivia,
+                    previous_names: vec![],
+                    exported,
+                    is_default_export: false,
+                    contract,
+                    body: item.body,
+                    edges,
+                    external_imports: external_imports.clone(),
+                    symbol_spans,
+                    span_indexed: true,
+                    assumptions: vec![],
+                    blob_ref: None,
+                    secret_metadata: None,
+                    confidentiality: None,
+                });
+            }
+            per_file.push(file_nodes);
+        }
+        per_file
+    }
+}
+
+impl crate::StagedParse for PythonStagedParse {
+    fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
+        let parsed = self.parse_chunk(files, sources)?;
+        self.index_parsed(&parsed);
+        Ok(())
+    }
+
+    fn emit_files(
+        &mut self,
+        files: &[PathBuf],
+        sources: &crate::Sources<'_>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        self.ensure_finalized();
+        let parsed = self.parse_chunk(files, sources)?;
+        Ok(self.bind_parsed(parsed))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -77,205 +363,34 @@ impl crate::Adapter for PythonLanguageAdapter {
         vec![".py"]
     }
 
+    fn begin_parse(
+        &self,
+        root: PathBuf,
+        _config: Option<String>,
+    ) -> Result<Box<dyn crate::StagedParse>, String> {
+        Ok(Box::new(PythonStagedParse::new(root)))
+    }
+
     fn ingest_files(
         &self,
         source_dir: &Path,
         files: &[std::path::PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
-        let mut parsed_files = Vec::new();
-        let mut mod_lookup: BTreeMap<ModuleName, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
-            BTreeMap::new();
-        let mut modules = BTreeSet::new();
-
-        for abs in files {
-            let rel = abs
-                .strip_prefix(source_dir)
-                .unwrap_or(abs)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let module = rel.strip_suffix(".py").unwrap_or(&rel).replace('/', "__");
-            modules.insert(module.clone());
-            let src = *sources.get(abs).ok_or("Missing source")?;
-            let (parsed_imports, raw_imports) = parse_py_imports_detailed(src);
-            let defs = parse_py_items(src);
-            for item in &defs {
-                if item.kind == NodeKind::Statement && item.name.starts_with("__stmt_") {
-                    continue;
-                }
-                let prefix = match item.kind {
-                    NodeKind::Class => "py_cls",
-                    NodeKind::Const => "py_const",
-                    NodeKind::Statement => "py_stmt",
-                    _ => "py_fn",
-                };
-                let id = format!("{prefix}_{module}_{}", item.name);
-                mod_lookup
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(item.name.clone(), (id, module.clone(), item.kind.clone()));
-            }
-            parsed_files.push((rel, module, parsed_imports, raw_imports, defs));
-        }
-
-        let mut pkg_reexports: BTreeMap<
-            ModuleName,
-            BTreeMap<String, (NodeId, ModuleName, NodeKind)>,
-        > = BTreeMap::new();
-        for (rel, module, parsed_imports, _, _) in &parsed_files {
-            if !rel.ends_with("__init__.py") {
-                continue;
-            }
-            let pkg_mod = module
-                .strip_suffix("____init__")
-                .unwrap_or(module)
-                .to_string();
-            for imp in parsed_imports {
-                if imp.is_bare_import {
-                    continue;
-                }
-                let target_mod = resolve_py_import_module(rel, &imp.specifier);
-                let found = mod_lookup
-                    .get(&target_mod)
-                    .and_then(|m| m.get(&imp.imported_name))
-                    .cloned();
-                if let Some(entry) = found {
-                    pkg_reexports
-                        .entry(pkg_mod.clone())
-                        .or_default()
-                        .insert(imp.local_name.clone(), entry);
-                }
-            }
-        }
+        let mut staged = PythonStagedParse::new(source_dir.to_path_buf());
+        let parsed = staged.parse_chunk(files, sources)?;
+        staged.index_parsed(&parsed);
+        staged.ensure_finalized();
+        let per_file = staged.bind_parsed(parsed);
 
         let mut nodes = Vec::new();
         let mut total_edges = 0;
-
-        for (rel, module, parsed_imports, raw_imports, defs) in parsed_files {
-            let mut file_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
-                mod_lookup.get(&module).cloned().unwrap_or_default();
-
-            let mut external_imports = Vec::new();
-            let mut reexport_edges = Vec::new();
-            for imp in &parsed_imports {
-                if imp.is_bare_import {
-                    continue;
-                }
-                let target_mod = resolve_py_import_module(&rel, &imp.specifier);
-                if let Some(target) = mod_lookup
-                    .get(&target_mod)
-                    .and_then(|m| m.get(&imp.imported_name))
-                    .or_else(|| {
-                        pkg_reexports
-                            .get(&target_mod)
-                            .and_then(|m| m.get(&imp.imported_name))
-                    })
-                {
-                    file_lookup.insert(imp.local_name.clone(), target.clone());
-                    if rel.ends_with("__init__.py") {
-                        reexport_edges.push(Edge {
-                            to: target.0.clone(),
-                            kind: ket_core::EdgeKind::Reads,
-                        });
-                    }
-                }
-            }
-            for imp in raw_imports {
-                let resolved_mod = resolve_py_import_module(&rel, &imp.specifier);
-                let is_internal = mod_lookup.contains_key(&resolved_mod)
-                    || pkg_reexports.contains_key(&resolved_mod);
-                if !is_internal {
-                    external_imports.push(imp);
-                }
-            }
-
-            if defs.is_empty()
-                && (!external_imports.is_empty() || !reexport_edges.is_empty())
-                && rel.ends_with("__init__.py")
-            {
-                total_edges += reexport_edges.len();
-                nodes.push(SemanticNode {
-                    id: format!("py_pkg_{module}"),
-                    module,
-                    kind: NodeKind::Statement,
-                    name: "__pkg_init__".to_string(),
-                    language: "py".to_string(),
-                    file_path: Some(rel),
-                    directive: None,
-                    order_rank: Some(100),
-                    leading_trivia: None,
-                    previous_names: vec![],
-                    exported: true,
-                    is_default_export: false,
-                    contract: ket_core::Contract {
-                        signature: "py:init".to_string(),
-                        behavior_tags: vec!["py_package_init".to_string()],
-                        signature_spans: vec![],
-                    },
-                    body: String::new(),
-                    edges: reexport_edges,
-                    external_imports,
-                    symbol_spans: vec![],
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
-                continue;
-            }
-
-            let mut attach_reexports = reexport_edges;
-            for item in defs {
-                let prefix = match item.kind {
-                    NodeKind::Class => "py_cls",
-                    NodeKind::Const => "py_const",
-                    NodeKind::Statement => "py_stmt",
-                    _ => "py_fn",
-                };
-                let id = format!("{prefix}_{module}_{}", item.name);
-                let (symbol_spans, mut edges, _) = bind_py_body_scoped(
-                    &item.body,
-                    &id,
-                    &item.name,
-                    item.allow_self_bind,
-                    |ident| file_lookup.get(ident).cloned(),
-                );
-                if !attach_reexports.is_empty() {
-                    for re in std::mem::take(&mut attach_reexports) {
-                        if !edges.iter().any(|e| e.to == re.to && e.kind == re.kind) {
-                            edges.push(re);
-                        }
-                    }
-                }
-                total_edges += edges.len();
-                let contract = extract_py_contract(&item.kind, &item.body, &symbol_spans, vec![]);
-                let exported =
-                    !(item.kind == NodeKind::Statement && item.name.starts_with("__stmt_"));
-                nodes.push(SemanticNode {
-                    id,
-                    module: module.clone(),
-                    kind: item.kind,
-                    name: item.name,
-                    language: "py".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: None,
-                    order_rank: Some(item.order_rank),
-                    leading_trivia: item.leading_trivia,
-                    previous_names: vec![],
-                    exported,
-                    is_default_export: false,
-                    contract,
-                    body: item.body,
-                    edges,
-                    external_imports: external_imports.clone(),
-                    symbol_spans,
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
+        let mut modules = BTreeSet::new();
+        for file_nodes in per_file {
+            for node in file_nodes {
+                modules.insert(node.module.clone());
+                total_edges += node.edges.len();
+                nodes.push(node);
             }
         }
 

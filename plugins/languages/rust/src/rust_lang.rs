@@ -9,10 +9,12 @@ use ket_core::{
 };
 use ket_lang::registry::{LanguageBindRequest, LanguageBindResult, LanguageIngestOutput};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
+const MAX_PARALLEL_WORKERS: usize = 8;
+const PARSE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
     abs.strip_prefix(root)
@@ -400,6 +402,284 @@ pub(crate) fn test_cases(source: &str) -> Vec<(String, String)> {
     tests
 }
 
+const fn rust_item_prefix(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Type => "ty",
+        NodeKind::Const => "const",
+        NodeKind::Statement => "impl",
+        _ => "fn",
+    }
+}
+
+fn parse_rust_batch(
+    source_dir: &Path,
+    files: &[PathBuf],
+    sources: &crate::Sources<'_>,
+) -> Result<Vec<(String, ModuleName, ParsedRustFile)>, String> {
+    let parse_one = |abs: &Path| -> Result<(String, ModuleName, ParsedRustFile), String> {
+        let rel = rel_posix(source_dir, abs);
+        let module = file_to_rust_mod(source_dir, abs);
+        let src = *sources.get(abs).ok_or("Missing source")?;
+        let parsed = parse_rust_source(src);
+        Ok((rel, module, parsed))
+    };
+
+    if files.len() >= PARALLEL_FILE_THRESHOLD {
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_WORKERS)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in files.chunks(chunk_size) {
+                let handle = thread::Builder::new()
+                    .name("ket-rs-parse".into())
+                    .stack_size(PARSE_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|p| parse_one(p))
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .map_err(|e| format!("Failed to spawn rust parse worker: {e}"))?;
+                handles.push(handle);
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .map_err(|_| "rust parse worker panicked".to_string())?,
+                );
+            }
+            Ok::<_, String>(out)
+        })?;
+        let mut combined = Vec::with_capacity(files.len());
+        for res in chunk_results {
+            combined.extend(res?);
+        }
+        Ok(combined)
+    } else {
+        files.iter().map(|p| parse_one(p)).collect()
+    }
+}
+
+struct RustStagedParse {
+    root: PathBuf,
+    global_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)>,
+    mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>>,
+    used_ids: BTreeSet<NodeId>,
+    override_ids: BTreeMap<(String, usize), NodeId>,
+}
+
+impl RustStagedParse {
+    const fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            global_lookup: BTreeMap::new(),
+            mod_lookup: BTreeMap::new(),
+            used_ids: BTreeSet::new(),
+            override_ids: BTreeMap::new(),
+        }
+    }
+
+    fn index_parsed(&mut self, parsed_files: &[(String, ModuleName, ParsedRustFile)]) {
+        for (rel, module, parsed) in parsed_files {
+            for (idx, item) in parsed.items.iter().enumerate() {
+                let prefix = rust_item_prefix(&item.kind);
+                let base_id = format!("rs_{prefix}_{module}_{}", item.name);
+                let id = if self.used_ids.insert(base_id.clone()) {
+                    base_id
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{base_id}__{suffix}");
+                        if self.used_ids.insert(candidate.clone()) {
+                            self.override_ids
+                                .insert((rel.clone(), idx), candidate.clone());
+                            break candidate;
+                        }
+                        suffix += 1;
+                    }
+                };
+                let entry = (id, module.clone(), item.kind.clone());
+                self.mod_lookup
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(item.name.clone(), entry.clone());
+                self.global_lookup
+                    .insert(format!("{module}::{}", item.name), entry);
+            }
+        }
+    }
+
+    fn bind_parsed_file(
+        &self,
+        rel: &str,
+        module: &str,
+        parsed: ParsedRustFile,
+    ) -> Vec<SemanticNode> {
+        if parsed.items.is_empty() {
+            return Vec::new();
+        }
+        let local_map = self.mod_lookup.get(module);
+        let prefix = module
+            .rsplit_once("__src__")
+            .map_or_else(String::new, |(dir, _)| format!("{dir}__src__"));
+        let mut nodes = Vec::with_capacity(parsed.items.len());
+        for (idx, item) in parsed.items.into_iter().enumerate() {
+            let self_id = self
+                .override_ids
+                .get(&(rel.to_owned(), idx))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let pfx = rust_item_prefix(&item.kind);
+                    format!("rs_{pfx}_{module}_{}", item.name)
+                });
+            let (symbol_spans, edges, _) = bind_rust_body_scoped(
+                &item.body,
+                &self_id,
+                &item.name,
+                item.allow_self_bind,
+                |ident, mod_hint| {
+                    if let Some(mh) = mod_hint {
+                        if let Some(v) = self.global_lookup.get(&format!("{prefix}{mh}::{ident}")) {
+                            return Some(v.clone());
+                        }
+                        if let Some(v) = self.global_lookup.get(&format!("{mh}::{ident}")) {
+                            return Some(v.clone());
+                        }
+                        return None;
+                    }
+                    if let Some(v) = local_map.and_then(|m| m.get(ident)) {
+                        return Some(v.clone());
+                    }
+                    if let Some((im, isym)) = parsed.internal_imports.get(ident) {
+                        return self
+                            .global_lookup
+                            .get(&format!("{prefix}{im}::{isym}"))
+                            .cloned();
+                    }
+                    None
+                },
+            );
+            let is_tauri_cmd = item
+                .leading_trivia
+                .as_deref()
+                .is_some_and(|t| t.contains("tauri::command"));
+            let behavior_tags = if is_tauri_cmd {
+                vec!["tauri_command".to_string()]
+            } else {
+                vec![]
+            };
+            let contract = extract_rust_contract(&item.body, &symbol_spans, behavior_tags);
+
+            nodes.push(SemanticNode {
+                id: self_id,
+                module: module.to_owned(),
+                kind: item.kind,
+                name: item.name,
+                language: "rs".to_string(),
+                file_path: Some(rel.to_owned()),
+                directive: None,
+                order_rank: Some(item.order_rank),
+                leading_trivia: item.leading_trivia,
+                previous_names: vec![],
+                exported: item.exported,
+                is_default_export: false,
+                contract,
+                body: item.body,
+                edges,
+                external_imports: parsed.external_imports.clone(),
+                symbol_spans,
+                span_indexed: true,
+                assumptions: vec![],
+                blob_ref: None,
+                secret_metadata: None,
+                confidentiality: None,
+            });
+        }
+        nodes
+    }
+
+    fn bind_parsed_batch(
+        &self,
+        parsed_files: Vec<(String, ModuleName, ParsedRustFile)>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        if parsed_files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(parsed_files.len());
+            let chunk_size = parsed_files.len().div_ceil(workers);
+            let mut iter = parsed_files.into_iter();
+            let mut buckets = Vec::new();
+            loop {
+                let bucket: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if bucket.is_empty() {
+                    break;
+                }
+                buckets.push(bucket);
+            }
+            let chunk_results: Vec<Vec<Vec<SemanticNode>>> = thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for bucket in buckets {
+                    let handle = thread::Builder::new()
+                        .name("ket-rs-bind".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            bucket
+                                .into_iter()
+                                .map(|(rel, module, parsed)| {
+                                    self.bind_parsed_file(&rel, &module, parsed)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| format!("Failed to spawn rust bind worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "rust bind worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+            let mut combined = Vec::new();
+            for chunk in chunk_results {
+                combined.extend(chunk);
+            }
+            Ok(combined)
+        } else {
+            Ok(parsed_files
+                .into_iter()
+                .map(|(rel, module, parsed)| self.bind_parsed_file(&rel, &module, parsed))
+                .collect())
+        }
+    }
+}
+
+impl crate::StagedParse for RustStagedParse {
+    fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
+        let parsed = parse_rust_batch(&self.root, files, sources)?;
+        self.index_parsed(&parsed);
+        Ok(())
+    }
+
+    fn emit_files(
+        &mut self,
+        files: &[PathBuf],
+        sources: &crate::Sources<'_>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        let parsed = parse_rust_batch(&self.root, files, sources)?;
+        self.bind_parsed_batch(parsed)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RustLanguageAdapter;
 
@@ -418,151 +698,33 @@ impl crate::Adapter for RustLanguageAdapter {
         vec![".rs"]
     }
 
+    fn begin_parse(
+        &self,
+        root: PathBuf,
+        _config: Option<String>,
+    ) -> Result<Box<dyn crate::StagedParse>, String> {
+        Ok(Box::new(RustStagedParse::new(root)))
+    }
+
     fn ingest_files(
         &self,
         source_dir: &Path,
         files: &[std::path::PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
-        let parse_one = |abs: &Path| -> Result<(String, ModuleName, ParsedRustFile), String> {
-            let rel = rel_posix(source_dir, abs);
-            let module = file_to_rust_mod(source_dir, abs);
-            let src = *sources.get(abs).ok_or("Missing source")?;
-            let parsed = parse_rust_source(src);
-            Ok((rel, module, parsed))
-        };
-
-        let parsed_files: Vec<(String, ModuleName, ParsedRustFile)> =
-            if files.len() >= PARALLEL_FILE_THRESHOLD {
-                let workers = thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(files.len());
-                let chunk_size = files.len().div_ceil(workers);
-                let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in files.chunks(chunk_size) {
-                        handles.push(scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|p| parse_one(p))
-                                .collect::<Result<Vec<_>, String>>()
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("rust parse worker"))
-                        .collect()
-                });
-                let mut combined = Vec::with_capacity(files.len());
-                for res in chunk_results {
-                    combined.extend(res?);
-                }
-                combined
-            } else {
-                files
-                    .iter()
-                    .map(|p| parse_one(p))
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-
-        let mut global_lookup: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
-        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
-            BTreeMap::new();
-
-        for (_, module, parsed) in &parsed_files {
-            for item in &parsed.items {
-                let prefix = match item.kind {
-                    NodeKind::Type => "ty",
-                    NodeKind::Const => "const",
-                    NodeKind::Statement => "impl",
-                    _ => "fn",
-                };
-                let id = format!("rs_{prefix}_{module}_{}", item.name);
-                let entry = (id, module.clone(), item.kind.clone());
-                mod_lookup
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(item.name.clone(), entry.clone());
-                global_lookup.insert(format!("{module}::{}", item.name), entry);
-            }
-        }
+        let parsed_files = parse_rust_batch(source_dir, files, sources)?;
+        let mut staged = RustStagedParse::new(source_dir.to_path_buf());
+        staged.index_parsed(&parsed_files);
+        let per_file = staged.bind_parsed_batch(parsed_files)?;
 
         let mut nodes = Vec::new();
         let mut total_edges = 0;
         let mut modules = BTreeSet::new();
-
-        for (rel, module, parsed) in parsed_files {
-            if parsed.items.is_empty() {
-                continue;
-            }
-            modules.insert(module.clone());
-            let local_map = &mod_lookup[&module];
-            let prefix = module
-                .rsplit_once("__src__")
-                .map_or_else(String::new, |(dir, _)| format!("{dir}__src__"));
-
-            for item in parsed.items {
-                let (self_id, _, _) = local_map[&item.name].clone();
-                let (symbol_spans, edges, _) = bind_rust_body_scoped(
-                    &item.body,
-                    &self_id,
-                    &item.name,
-                    item.allow_self_bind,
-                    |ident, mod_hint| {
-                        if let Some(mh) = mod_hint {
-                            if let Some(v) = global_lookup.get(&format!("{prefix}{mh}::{ident}")) {
-                                return Some(v.clone());
-                            }
-                            if let Some(v) = global_lookup.get(&format!("{mh}::{ident}")) {
-                                return Some(v.clone());
-                            }
-                            return None;
-                        }
-                        if let Some(v) = local_map.get(ident) {
-                            return Some(v.clone());
-                        }
-                        if let Some((im, isym)) = parsed.internal_imports.get(ident) {
-                            return global_lookup.get(&format!("{prefix}{im}::{isym}")).cloned();
-                        }
-                        None
-                    },
-                );
-                total_edges += edges.len();
-                let is_tauri_cmd = item
-                    .leading_trivia
-                    .as_deref()
-                    .is_some_and(|t| t.contains("tauri::command"));
-                let behavior_tags = if is_tauri_cmd {
-                    vec!["tauri_command".to_string()]
-                } else {
-                    vec![]
-                };
-                let contract = extract_rust_contract(&item.body, &symbol_spans, behavior_tags);
-
-                nodes.push(SemanticNode {
-                    id: self_id,
-                    module: module.clone(),
-                    kind: item.kind,
-                    name: item.name,
-                    language: "rs".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: None,
-                    order_rank: Some(item.order_rank),
-                    leading_trivia: item.leading_trivia,
-                    previous_names: vec![],
-                    exported: item.exported,
-                    is_default_export: false,
-                    contract,
-                    body: item.body,
-                    edges,
-                    external_imports: parsed.external_imports.clone(),
-                    symbol_spans,
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
+        for file_nodes in per_file {
+            for node in file_nodes {
+                modules.insert(node.module.clone());
+                total_edges += node.edges.len();
+                nodes.push(node);
             }
         }
 
