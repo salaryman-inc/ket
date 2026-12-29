@@ -1,4 +1,6 @@
 mod assets;
+mod blood;
+pub use blood::BloodLanguageAdapter;
 pub mod cache;
 pub mod chunk_store;
 pub mod contracts;
@@ -141,7 +143,7 @@ use std::sync::Arc;
 
 /// Create the default lazy-loading `LanguageRegistry`.
 ///
-/// Registers Tier-1 built-in adapters (`ts`, `py`, `svelte`, `rs`) lazily so pure TS repos
+/// Registers Tier-1 built-in adapters (`ts`, `py`, `svelte`, `rs`, `blood`) lazily so pure TS repos
 /// never instantiate Rust/Svelte/Python adapters, while polyglot repos (such as Tauri)
 /// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges.
 pub fn create_default_language_registry() -> LanguageRegistry {
@@ -149,6 +151,7 @@ pub fn create_default_language_registry() -> LanguageRegistry {
     registry.register_lazy("ts", &[".ts", ".tsx"], || Arc::new(TypeScriptLanguageAdapter));
     registry.register_lazy("py", &[".py"], || Arc::new(PythonLanguageAdapter));
     registry.register_lazy("svelte", &[".svelte"], || Arc::new(SvelteLanguageAdapter));
+    registry.register_lazy("blood", &[".blood"], || Arc::new(BloodLanguageAdapter));
     registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
     registry.register_resource_linker(link_tauri_commands);
     registry.register_resource_linker(link_openapi_contracts);
@@ -203,6 +206,7 @@ mod tests {
         assert!(!reg.is_loaded("rs"));
         assert!(!reg.is_loaded("svelte"));
         assert!(!reg.is_loaded("py"));
+        assert!(!reg.is_loaded("blood"));
         assert!(ingested.nodes_extracted >= 10);
 
         let tmp = tempfile::tempdir().unwrap();

@@ -1062,6 +1062,14 @@ fn node_allowed(policy: &CapabilityPolicy, node_id: &str) -> bool {
         .any(|pat| pat == "*" || pat == node_id)
 }
 
+/// Filesystem effects have no unilateral grant in the current policy schema.
+fn requires_filesystem_approval(patch: &CausalPatch) -> bool {
+    patch
+        .mutates
+        .iter()
+        .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectFs))
+}
+
 pub fn authorize_patch(policy: &CapabilityPolicy, patch: &CausalPatch) -> AuthDecision {
     authorize_patch_with_context(policy, patch, &[], &[])
 }
@@ -1105,6 +1113,12 @@ pub fn authorize_patch_with_context(
     if !policy.allow_new_db_effect && !patch.co_signed && has_db {
         return AuthDecision::DeniedEscalation {
             reason: "new_db_effect_requires_cosign".to_string(),
+        };
+    }
+
+    if !patch.co_signed && requires_filesystem_approval(patch) {
+        return AuthDecision::DeniedEscalation {
+            reason: "new_fs_effect_requires_cosign".to_string(),
         };
     }
 
@@ -1180,7 +1194,8 @@ pub fn authorize_cosigner_with_context(
         .iter()
         .any(|op| op.edges().iter().any(|e| e.kind == EdgeKind::EffectDb));
     let needs_effect_approval = (!author_policy.allow_new_network_effect && has_net)
-        || (!author_policy.allow_new_db_effect && has_db);
+        || (!author_policy.allow_new_db_effect && has_db)
+        || requires_filesystem_approval(patch);
     if needs_effect_approval && !cosigner_policy.can_approve_effects {
         return Err(format!(
             "Co-signer {cosigner_id} lacks effect approval capability (canApproveEffects)"

@@ -425,7 +425,7 @@ fn rel_posix(root: &Path, abs: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[String]) -> ModuleName {
+pub(crate) fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[String]) -> ModuleName {
     let rel = rel_posix(root, abs);
     let mut stripped = rel.as_str();
     for ext in extensions {

@@ -41,11 +41,17 @@ pub enum ProbeRunnerKind {
     Hypothesis,
     Proptest,
     Kani,
+    BloodModel,
+    BloodProperty,
     Json,
     Command,
 }
 
 impl ProbeRunnerKind {
+    pub(crate) const fn blood(self) -> bool {
+        matches!(self, Self::BloodModel | Self::BloodProperty)
+    }
+
     /// Canonical kebab-case identifier for serialized traces and probe metadata.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -54,6 +60,8 @@ impl ProbeRunnerKind {
             Self::FastCheck => "fast-check",
             Self::Hypothesis => "hypothesis",
             Self::Proptest => "proptest",
+            Self::BloodModel => "blood-model",
+            Self::BloodProperty => "blood-property",
             Self::Kani => "kani",
             Self::Json => "json",
             Self::Command => "command",
@@ -153,6 +161,9 @@ impl BehavioralProbeConfig {
     /// Build the command argv to execute inside the sandbox, expanding placeholders or using
     /// runner defaults when `command` is omitted.
     pub fn resolved_command(&self) -> Result<Vec<String>, String> {
+        if self.kind.blood() {
+            return crate::blood::probe(self);
+        }
         if !self.command.is_empty() {
             if self.command[0].is_empty() {
                 return Err(format!("Behavioral probe '{}' has empty executable", self.id));
@@ -177,6 +188,7 @@ impl BehavioralProbeConfig {
         }
 
         let mut argv = match self.kind {
+            ProbeRunnerKind::BloodModel | ProbeRunnerKind::BloodProperty => unreachable!(),
             ProbeRunnerKind::Quint => {
                 let mut cmd = vec!["quint".to_string(), "run".to_string()];
                 if let Some(seed) = self.seed {
@@ -979,6 +991,9 @@ pub fn parse_counterexample(
         ProbeRunnerKind::Hypothesis => parse_hypothesis(&combined),
         ProbeRunnerKind::Proptest => parse_proptest(&combined),
         ProbeRunnerKind::FastCheck => parse_fast_check(&combined),
+        ProbeRunnerKind::BloodModel | ProbeRunnerKind::BloodProperty => {
+            crate::blood::trace(&parse_json_value(stdout).unwrap_or_default())
+        }
         ProbeRunnerKind::Kani => parse_kani(&combined),
         ProbeRunnerKind::Json => CounterexampleTrace {
             runner_kind: ProbeRunnerKind::Json.as_str().to_string(),
@@ -1076,6 +1091,9 @@ fn probe_cache_key_if_eligible(
     let salt = cache.fingerprint_salt();
     let mut spec_hasher = Sha256::new();
     spec_hasher.update(b"ket-behavioral-probe-v1:");
+    if probe.kind.blood() {
+        spec_hasher.update(crate::cache::compiler_digest("blood")?.as_bytes());
+    }
     spec_hasher.update(probe.id.as_bytes());
     spec_hasher.update([0]);
     spec_hasher.update(probe.kind.as_str().as_bytes());
@@ -1146,18 +1164,27 @@ pub fn execute_behavioral_probe(
         }
     }
 
-    let output = execute_probe_process(workspace_root, &argv, &probe_policy)?;
-    let json_passed = parse_json_value(&output.stdout)
-        .and_then(|v| v.get("passed").and_then(Value::as_bool));
-    let passed = output.success && json_passed != Some(false);
+    let output = if probe.kind.blood() {
+        crate::blood::run_probe(graph, &argv, &probe_policy)?
+    } else {
+        execute_probe_process(workspace_root, &argv, &probe_policy)?
+    };
+    let (passed, failure) = if probe.kind.blood() {
+        crate::blood::verdict(&output, &probe.id, &probe.spec_files[0])?
+    } else {
+        let json_passed =
+            parse_json_value(&output.stdout).and_then(|v| v.get("passed").and_then(Value::as_bool));
+        (output.success && json_passed != Some(false), None)
+    };
     let (error, counterexample) = if passed {
         (None, None)
     } else {
-        let trace = enrich_trace(
-            parse_counterexample(probe.kind, &output.stdout, &output.stderr),
-            probe,
-            graph,
-        );
+        let mut trace = failure
+            .unwrap_or_else(|| parse_counterexample(probe.kind, &output.stdout, &output.stderr));
+        if probe.kind.blood() {
+            trace.runner_kind = probe.kind.as_str().into();
+        }
+        let trace = enrich_trace(trace, probe, graph);
         let summary = format_counterexample_summary(&probe.id, &trace, &output.status_desc);
         (Some(summary), Some(trace))
     };

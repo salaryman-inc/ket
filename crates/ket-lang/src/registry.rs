@@ -308,6 +308,10 @@ impl LanguageRegistry {
         policy: crate::SandboxPolicy,
     ) -> Result<(), String> {
         let adapter = Arc::new(crate::ExternalPluginAdapter::new(pin.clone(), policy)?);
+        self.loaded
+            .get_mut()
+            .map_err(|_| "Adapter registry poisoned")?
+            .remove(&pin.id);
         self.external.insert(pin.id.clone());
         let id = pin.id;
         let exts = pin.extensions;
@@ -335,6 +339,10 @@ impl LanguageRegistry {
         let adapter = Arc::new(
             crate::ExternalPluginAdapter::new(pin.clone(), policy)?.with_runtime(runtime, args),
         );
+        self.loaded
+            .get_mut()
+            .map_err(|_| "Adapter registry poisoned")?
+            .remove(&pin.id);
         self.external.insert(pin.id.clone());
         let id = pin.id;
         let exts = pin.extensions;
@@ -437,6 +445,10 @@ impl LanguageRegistry {
 
     pub const fn has_format_matchers(&self) -> bool {
         !self.matchers.is_empty()
+    }
+
+    pub(crate) fn native_blood(&self) -> bool {
+        !self.external.contains("blood") && self.has_adapter("blood")
     }
 
     pub const fn has_external_plugins(&self) -> bool {
