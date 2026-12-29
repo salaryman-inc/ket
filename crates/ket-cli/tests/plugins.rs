@@ -1009,3 +1009,301 @@ fn migration_compatibility_fixtures_and_reused_schema() {
     migrate(&root, &["--apply", next["plan"].as_str().unwrap()]);
     assert_eq!(fs::read(root.join("foo.toy")).unwrap(), bytes);
 }
+
+#[path = "plugins/official_resources.rs"]
+mod official_resources;
+
+fn historical(root: &Path, args: &[&str]) -> serde_json::Value {
+    serde_json::from_str(&ket(root, args, true)).unwrap()
+}
+
+#[test]
+fn historical_text_promotion_attribution_and_rebuild() {
+    let dir = migration_workspace("toy", ".toy", TOY, &[("foo.toy", b"fn first() {}\n")]);
+    let root = dir.path().join("repo");
+    let lock = root.join("ket.plugins");
+    let draft = fs::read(&lock).unwrap();
+    fs::remove_file(&lock).unwrap();
+    for body in ["fn first() { change }\n", "fn second() { change }\n"] {
+        fs::write(root.join("foo.toy"), body).unwrap();
+        ket(&root, &["land", "-m", "edit unsupported source"], true);
+    }
+    fs::write(&lock, &draft).unwrap();
+    let plan = migrate(&root, &[]);
+    let migration = migrate(&root, &["--apply", plan["plan"].as_str().unwrap()]);
+    let snapshot = || {
+        [
+            ".ket/log.jsonl",
+            ".ket/state.json",
+            ".ket/config.json",
+            "ket.plugins",
+            ".ket/plugins.lock.json",
+        ]
+        .map(|p| fs::read(root.join(p)).ok())
+    };
+    let before = snapshot();
+    let audit = || historical(&root, &["log", "--json"]);
+    let log = audit();
+    assert!(log["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|e| e["signatureVerified"] == true));
+    let open = || {
+        ket_daemon::KetWorkspaceServer::new_with_key_home(
+            &root,
+            None,
+            ket_daemon::McpProfile::Full,
+            Some(dir.path().join("home")),
+        )
+        .unwrap()
+    };
+    let revisions = || {
+        let ws = open();
+        let roots: Vec<_> = (0..=ws.repo.frontier_index)
+            .map(|i| {
+                ws.load_frontier_snapshot_readonly(&format!("F{i}"))
+                    .unwrap()
+                    .unwrap()
+                    .merkle_root_hex()
+            })
+            .collect();
+        (ws.revision_id().unwrap(), roots)
+    };
+    let roots = revisions();
+    let diff = |range: &str| historical(&root, &["diff", range, "--json"]);
+    let baseline = diff("F2..F3");
+    assert_eq!(baseline["changes"], serde_json::json!([]), "{baseline}");
+    assert_eq!(baseline["migrations"][0], migration["patch"]);
+    assert_eq!(baseline["authors"], serde_json::json!([]));
+    assert_eq!(
+        baseline["interpretation"][0]["view"], "derived",
+        "{baseline}"
+    );
+    let recorded = historical(&root, &["diff", "F2..F3", "--recorded", "--json"]);
+    assert!(!recorded["changes"].as_array().unwrap().is_empty());
+    let edited = diff("F0..F3");
+    assert_eq!(edited["patchIds"].as_array().unwrap().len(), 2, "{edited}");
+    assert_eq!(
+        edited["interpretation"][0]["lineage"][0]["evidence"],
+        "inferred"
+    );
+    assert!(edited.to_string().contains("+fn second"));
+    let lazy = historical(
+        &root,
+        &["plugin", "history", "--at", "F1", "--path", "foo.toy"],
+    );
+    let batch = || historical(&root, &["plugin", "index", "--format", "toy"]);
+    let all = batch();
+    assert_eq!(lazy[0], all[1]);
+    assert_eq!(
+        all[0]["interpretation"][0]["to"]["derived"][0]["name"],
+        "first"
+    );
+    assert_eq!(
+        all[1]["interpretation"][0]["recordedPatches"][0]["id"],
+        edited["patchIds"][0]
+    );
+    assert_ne!(
+        all[2]["interpretation"][0]["context"],
+        all[3]["interpretation"][0]["context"]
+    );
+    let cache = root.join(".ket/history");
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 3);
+    fs::write(
+        fs::read_dir(&cache)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path(),
+        b"partial",
+    )
+    .unwrap();
+    assert_eq!(batch(), all);
+    fs::remove_dir_all(&cache).unwrap();
+    assert_eq!(batch(), all);
+    assert_eq!(before, snapshot());
+    assert_eq!(audit(), log);
+    assert_eq!(revisions(), roots);
+    let mut restricted = open();
+    let signer = restricted.local_signer().unwrap();
+    restricted
+        .policies
+        .get_mut(&signer.actor_id)
+        .unwrap()
+        .allowed_read_modules
+        .clear();
+    let denied = restricted.plugin_history(None, None, None, None).unwrap();
+    assert!(denied.iter().all(|row| row.interpretation.is_empty()
+        && row.diff.changes.is_empty()
+        && row.diff.restricted_content_omitted));
+    let policy = dir.path().join("home/plugins/policy.json");
+    fs::write(&policy, r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    let fallback = diff("F0..F2");
+    assert_eq!(fallback["interpretation"][0]["view"], "text", "{fallback}");
+    assert!(fallback["changes"][0]["hunks"]
+        .to_string()
+        .contains("+fn second"));
+    let across = diff("F0..F3");
+    assert_eq!(across["interpretation"][0]["view"], "text", "{across}");
+    assert_eq!(
+        across["interpretation"][0]["to"]["recovery"],
+        "receiptProjection"
+    );
+    assert!(across["changes"][0]["hunks"]
+        .to_string()
+        .contains("+fn second"));
+    fs::remove_file(&policy).unwrap();
+    let worker = dir
+        .path()
+        .join("home/plugins/toy")
+        .join(ket_lang::sha512_hex(TOY))
+        .join("handler.py");
+    fs::remove_file(worker).unwrap();
+    assert_eq!(diff("F0..F2")["interpretation"][0]["view"], "text");
+    assert_eq!(before, snapshot());
+}
+
+#[test]
+fn historical_resource_promotion_and_revoked_projection() {
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[("items.records", b"price=1\n")],
+    );
+    let root = dir.path().join("repo");
+    let plan = migrate(&root, &[]);
+    migrate(&root, &["--apply", plan["plan"].as_str().unwrap()]);
+    let diff = || historical(&root, &["diff", "F0..F1", "--json"]);
+    let promoted = diff();
+    assert_eq!(promoted["changes"], serde_json::json!([]), "{promoted}");
+    assert_eq!(
+        promoted["interpretation"][0]["view"], "derived",
+        "{promoted}"
+    );
+    fs::write(
+        dir.path().join("home/plugins/policy.json"),
+        r#"{"revoked":["records@1.0.0"]}"#,
+    )
+    .unwrap();
+    let fallback = diff();
+    assert_eq!(fallback["interpretation"][0]["view"], "text", "{fallback}");
+    assert_eq!(fallback["changes"], serde_json::json!([]));
+}
+
+#[test]
+fn historical_upgrade_tracks_evidence_and_unrecoverable_edits() {
+    let dir = migration_workspace("toy", ".toy", TOY, &[("foo.toy", b"fn foo() {}\n")]);
+    let root = dir.path().join("repo");
+    let apply = || {
+        let plan = migrate(&root, &[]);
+        migrate(&root, &["--apply", plan["plan"].as_str().unwrap()])
+    };
+    apply();
+    ket(&root, &["plugin", "install", "toy@3.0.0"], true);
+    let upgrade = apply();
+    let diff = |range: &str| historical(&root, &["diff", range, "--json"]);
+    let only = diff("F1..F2");
+    assert_eq!(only["changes"], serde_json::json!([]), "{only}");
+    let file = &only["interpretation"][0];
+    assert_eq!(file["from"]["schema"], 1);
+    assert_eq!(file["to"]["schema"], 3);
+    assert_eq!(file["handler"]["schema"], 3);
+    assert_eq!(file["mappings"][0]["patch"], upgrade["patch"]);
+    fs::write(root.join("foo.toy"), "fn foo() { green }\n").unwrap();
+    ket(&root, &["land", "-m", "real edit"], true);
+    let edited = diff("F1..F3");
+    assert_eq!(edited["changes"].as_array().unwrap().len(), 1, "{edited}");
+    assert_eq!(edited["patchIds"].as_array().unwrap().len(), 1);
+    assert!(edited["interpretation"][0]["hunks"]
+        .to_string()
+        .contains("+fn foo() { green }"));
+    let policy = dir.path().join("home/plugins/policy.json");
+    fs::write(&policy, r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    let resumed = diff("F1..F3");
+    assert_eq!(
+        resumed["interpretation"][0]["from"]["recovery"], "receiptProjection",
+        "{resumed}"
+    );
+    assert_eq!(resumed["changes"], edited["changes"]);
+    fs::remove_dir_all(root.join(".ket/schema-prep/projections")).unwrap();
+    let gap = diff("F1..F3");
+    assert_eq!(gap["interpretation"][0]["view"], "gap");
+    assert_eq!(gap["changes"], serde_json::json!([]));
+    let audit = historical(&root, &["diff", "F1..F3", "--recorded", "--json"]);
+    assert!(!audit["changes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn historical_ambiguous_rename_across_tracks() {
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[("items.records", b"old=1\n")],
+    );
+    let root = dir.path().join("repo");
+    let plan = migrate(&root, &[]);
+    migrate(&root, &["--apply", plan["plan"].as_str().unwrap()]);
+    fs::write(root.join("items.records"), "a=1\nb=1\n").unwrap();
+    ket(&root, &["land", "-m", "split"], true);
+    let diff = historical(&root, &["diff", "track:frozen..F2", "--json"]);
+    let candidate = &diff["interpretation"][0]["lineage"][0];
+    assert_eq!(candidate["ambiguous"], true, "{diff}");
+    assert_eq!(candidate["candidates"].as_array().unwrap().len(), 2);
+    assert!(candidate.get("author").is_none());
+    assert_eq!(
+        diff["interpretation"][0]["recordedPatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn historical_relinks_cached_files_in_each_revision() {
+    let dir = migration_workspace(
+        "records",
+        ".records",
+        include_bytes!("../../../plugins/resources/records.py"),
+        &[
+            ("demo.records", b"ref=@items.records#price\n"),
+            ("items.records", b"cost=1\n"),
+        ],
+    );
+    let root = dir.path().join("repo");
+    let lock = root.join("ket.plugins");
+    let draft = fs::read(&lock).unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::write(root.join("items.records"), "price=1\n").unwrap();
+    ket(&root, &["land", "-m", "introduce price"], true);
+    fs::write(lock, draft).unwrap();
+    let plan = migrate(&root, &[]);
+    migrate(&root, &["--apply", plan["plan"].as_str().unwrap()]);
+    let history = historical(&root, &["plugin", "history", "--from", "F0", "--to", "F1"]);
+    let before = &history[0]["interpretation"][0]["to"];
+    let after = &history[1]["interpretation"][0]["to"];
+    assert_eq!(before["sha512"], after["sha512"]);
+    assert!(before["linkGap"].is_string(), "{history}");
+    assert!(
+        after["derived"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["links"].as_array().is_some_and(|links| !links.is_empty())),
+        "{history}"
+    );
+    let lazy = historical(
+        &root,
+        &["plugin", "history", "--at", "F1", "--path", "demo.records"],
+    );
+    assert_eq!(
+        lazy[0]["interpretation"][0],
+        history[1]["interpretation"][0]
+    );
+    let promotion = historical(&root, &["diff", "F1..F2", "--json"]);
+    assert_eq!(promotion["changes"], serde_json::json!([]), "{promotion}");
+}

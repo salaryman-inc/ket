@@ -1,0 +1,17 @@
+[package]
+name = "ket-resource-markdown"
+version = "1.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "markdown"
+path = "src/main.rs"
+
+[dependencies]
+ket-lang.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true

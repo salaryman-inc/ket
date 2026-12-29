@@ -120,7 +120,8 @@ pub struct ExtractedDocLink {
     pub path_end: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ParsedBlock {
     kind: NodeKind,
     key: String,
@@ -213,20 +214,52 @@ impl MarkdownProseResourceAdapter {
     }
 }
 
-impl ResourceAdapter for MarkdownProseResourceAdapter {
-    fn id(&self) -> &'static str {
-        RESOURCE_ADAPTER_MARKDOWN
-    }
+/// Encode prose v1 records for a resource/ingest or resource/bind response.
+pub fn prose_records(path: &str, text: &str) -> Result<serde_json::Value, String> {
+    let format = ProseFormat::detect(path, "").ok_or("Unknown prose format")?;
+    serde_json::to_value(parse_prose_blocks(format, text)).map_err(|e| e.to_string())
+}
 
-    fn media_types(&self) -> Vec<&str> {
-        vec!["text/markdown", "text/mdx", "text/plain"]
+fn blocks_for(
+    worker: Option<&crate::plugin::resource::Handler>,
+    op: &str,
+    path: &str,
+    format: ProseFormat,
+    text: &str,
+) -> Result<Vec<ParsedBlock>, String> {
+    let Some(worker) = worker else {
+        return Ok(parse_prose_blocks(format, text));
+    };
+    let blocks: Vec<ParsedBlock> = worker.records(op, path, text)?;
+    let mut keys = BTreeSet::new();
+    let mut remaining = text;
+    for (index, block) in blocks.iter().enumerate() {
+        if !matches!(
+            block.kind,
+            NodeKind::Section | NodeKind::Heading | NodeKind::CodeBlock
+        ) || block.body.is_empty()
+            || block.order_rank != (index + 1) as i64 * 100
+            || !crate::plugin::resource::valid_key(&block.key)
+            || !keys.insert(&block.key)
+            || block.signature.is_empty()
+        {
+            return Err("Invalid prose record".into());
+        }
+        remaining = remaining
+            .strip_prefix(&block.body)
+            .ok_or("Invalid prose partition")?;
     }
-
-    fn extensions(&self) -> Vec<&str> {
-        vec![".md", ".mdx", ".txt"]
+    if !remaining.is_empty() {
+        return Err("Incomplete prose partition".into());
     }
+    Ok(blocks)
+}
 
-    fn ingest(&self, input: &ResourceIngestInput<'_>) -> Result<ResourceIngestOutput, String> {
+impl MarkdownProseResourceAdapter {
+    pub(crate) fn ingest_with(
+        worker: Option<&crate::plugin::resource::Handler>,
+        input: &ResourceIngestInput<'_>,
+    ) -> Result<ResourceIngestOutput, String> {
         let format = ProseFormat::detect(input.relative_path, input.media_type)
             .ok_or_else(|| format!("Unsupported prose resource '{}'", input.relative_path))?;
         let text = std::str::from_utf8(input.bytes).map_err(|e| {
@@ -235,7 +268,7 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
                 input.relative_path
             )
         })?;
-        let blocks = parse_prose_blocks(format, text);
+        let blocks = blocks_for(worker, "ingest", input.relative_path, format, text)?;
         let mut nodes = Vec::with_capacity(blocks.len() + 1);
         nodes.push(Self::make_doc_node(input.relative_path, format, blocks.len()));
         for block in &blocks {
@@ -250,8 +283,8 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
         })
     }
 
-    fn bind_edit(
-        &self,
+    pub(crate) fn bind_with(
+        worker: Option<&crate::plugin::resource::Handler>,
         graph: &SemanticGraph,
         file_path: &str,
         new_bytes: &[u8],
@@ -262,8 +295,13 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
             .ok_or_else(|| format!("Unsupported prose resource '{file_path}'"))?;
         let text = std::str::from_utf8(new_bytes)
             .map_err(|e| format!("Invalid UTF-8 in prose resource '{file_path}': {e}"))?;
-        let new_blocks = parse_prose_blocks(format, text);
-        let doc_id = markdown_doc_id(file_path);
+        let new_blocks = blocks_for(worker, "bind", file_path, format, text)?;
+        let doc_id = crate::resource::document_id(
+            graph,
+            file_path,
+            RESOURCE_ADAPTER_MARKDOWN,
+            markdown_doc_id(file_path),
+        );
 
         let mut ops = Vec::new();
         let mut added = Vec::new();
@@ -385,6 +423,35 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
             },
         })
     }
+}
+
+impl ResourceAdapter for MarkdownProseResourceAdapter {
+    fn id(&self) -> &'static str {
+        RESOURCE_ADAPTER_MARKDOWN
+    }
+
+    fn media_types(&self) -> Vec<&str> {
+        vec!["text/markdown", "text/mdx", "text/plain"]
+    }
+
+    fn extensions(&self) -> Vec<&str> {
+        vec![".md", ".mdx", ".txt"]
+    }
+
+    fn ingest(&self, input: &ResourceIngestInput<'_>) -> Result<ResourceIngestOutput, String> {
+        Self::ingest_with(None, input)
+    }
+
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        path: &str,
+        bytes: &[u8],
+        store: Option<&ChunkStore>,
+        codecs: &StorageCodecRegistry,
+    ) -> Result<ResourceBindResult, String> {
+        Self::bind_with(None, graph, path, bytes, store, codecs)
+    }
 
     fn project(
         &self,
@@ -393,7 +460,12 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
         _chunk_store: Option<&ChunkStore>,
         _codecs: &StorageCodecRegistry,
     ) -> Result<Option<ProjectedResource>, String> {
-        let doc_id = markdown_doc_id(file_path);
+        let doc_id = crate::resource::document_id(
+            graph,
+            file_path,
+            RESOURCE_ADAPTER_MARKDOWN,
+            markdown_doc_id(file_path),
+        );
         let Some(doc) = graph.get_node(&doc_id) else {
             return Ok(None);
         };

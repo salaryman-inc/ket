@@ -19,7 +19,7 @@ mod probes;
 mod read;
 mod readonly;
 mod response;
-mod schema_change;
+pub(crate) mod schema_change;
 mod secrets;
 mod superposition;
 mod text;

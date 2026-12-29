@@ -84,3 +84,5 @@ Use JSON-RPC 2.0 with numeric IDs. The initial `plugin/capabilities` probe close
 Measure steady-state IPC with `cargo test -p ket-lang --test plugin_v2 -- --nocapture`. It prints the mean of 500 bind calls on a generated 500-file repository after warmup.
 
 See [Changing a tracked handler](plugin-migrations.md) for preview, schema upgrades, retirement and compensating rollback.
+
+See [Reading history across plugin changes](plugin-history.md) for historical diffs, attribution and disposable indexing.

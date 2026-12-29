@@ -383,6 +383,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     }
     let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
     let inert = match &command {
+        Command::Diff(args) => args.is_range(),
         Command::Proposal { action } => action.inert(),
         Command::Track { action } => {
             matches!(action.as_deref(),Some(track::Action::Proposal{action}) if action.inert())
