@@ -355,7 +355,20 @@ fn check_edit_warns_on_callee_contract_drift_and_active_superposition() {
 }
 
 #[test]
-fn check_edit_via_live_daemon_is_fast_under_50ms_and_supports_harness_stdin_payloads() {
+fn check_edit_via_live_daemon_supports_harness_stdin_payloads() {
+    let _ = exercise_daemon_check_edit();
+}
+
+#[test]
+fn daemon_check_edit_under_50ms() {
+    let elapsed = exercise_daemon_check_edit();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "daemon check-edit took {elapsed:?}, exceeding 50ms budget"
+    );
+}
+
+fn exercise_daemon_check_edit() -> Duration {
     let h = Harness::new();
     let shared = Arc::new(Mutex::new(h.server()));
     let daemon = KetHttpDaemon::start(shared, 0).unwrap();
@@ -397,10 +410,6 @@ fn check_edit_via_live_daemon_is_fast_under_50ms_and_supports_harness_stdin_payl
     let elapsed = start.elapsed();
     assert!(fast_report.via_daemon);
     assert_eq!(fast_report.concurrent_modifications.len(), 1);
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "daemon check-edit took {elapsed:?}, exceeding 50ms budget"
-    );
 
     let pricing_abs = lens_b.join("pricing.py");
     let claude_payload = json!({
@@ -468,6 +477,7 @@ fn check_edit_via_live_daemon_is_fast_under_50ms_and_supports_harness_stdin_payl
     assert!(ignored_out.stdout.is_empty() && ignored_out.stderr.is_empty());
 
     drop(daemon);
+    elapsed
 }
 
 #[test]

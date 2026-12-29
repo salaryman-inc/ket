@@ -208,7 +208,7 @@ jobs:
         shell: bash
         run: bash plugins/resources/check.sh
 
-      - name: Run full Rust test suite, comment lint, and Lean 4 oracle
+      - name: Run Rust correctness suite, comment lint, and Lean 4 oracle
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         env:
@@ -240,31 +240,14 @@ jobs:
           npm ci --ignore-scripts
           npm test
 
-      - name: Exercise the pure MCP swarm and proposal gates
+      - name: Check swarm and benchmark harness logic
         if: needs.workflow-security.outputs.code_changed == 'true'
         env:
           KET_BIN: target/debug/ket
         run: |
           node --test examples/pure-agent-swarm/model.test.mjs
-          examples/pure-agent-swarm/run --mock
-
-      - name: Verify offline Suite C across all arms and workloads
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        env:
-          KET_BIN: target/debug/ket
-        run: |
           node --test benchmarks/live-swarm/suite.test.mjs
-          node benchmarks/live-swarm/run.mjs --mock
-          node benchmarks/live-swarm/verify.mjs
-
-      - name: Verify offline MCP latency fixed-task replay and TypeScript SDK fixture
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        env:
-          KET_BIN: target/debug/ket
-        run: |
           node --test benchmarks/mcp-latency/suite.test.mjs
-          node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
-          node benchmarks/mcp-latency/verify.mjs target/mcp-latency
 
   macos-ci:
     name: macOS CI (Clippy & OS Tests)

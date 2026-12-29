@@ -1131,7 +1131,20 @@ fn preserved_base_caller_after_sync_still_pins_callee_assumption_to_original_bas
 }
 
 #[test]
-fn lens_record_read_is_fast_lock_free_caps_bulk_reads_and_resets_only_on_successful_land() {
+fn lens_record_read_is_lock_free_caps_bulk_reads_and_resets_only_on_successful_land() {
+    let _ = exercise_lens_record_read();
+}
+
+#[test]
+fn lens_record_read_under_50ms() {
+    let elapsed = exercise_lens_record_read();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "record_lens_file_read took {elapsed:?}, exceeding 50ms budget"
+    );
+}
+
+fn exercise_lens_record_read() -> Duration {
     let tmp = tempdir().unwrap();
     let root = tmp.path().join("project");
     let home = tmp.path().join("ket-home");
@@ -1158,10 +1171,6 @@ fn lens_record_read_is_fast_lock_free_caps_bulk_reads_and_resets_only_on_success
         record_lens_file_read(lens.path(), &m, "m.ts", Some("a"), DEFAULT_MAX_LENS_READ_ENTRIES)
             .unwrap();
     let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(50),
-        "record_lens_file_read should be sub-10ms fast (took {elapsed:?})"
-    );
     assert!(!lock_path.exists(), "record_lens_file_read must not lock .ket/");
     assert_eq!(sym_rep.recorded.len(), 1);
     assert_eq!(sym_rep.recorded[0].node_id, "fn_m_a");
@@ -1220,6 +1229,7 @@ fn lens_record_read_is_fast_lock_free_caps_bulk_reads_and_resets_only_on_success
     assert_eq!(last_patch.read_deps.len(), cap);
     assert!(last_patch.read_deps.contains(&"fn_bulk_f_39".to_string()));
     assert!(!clear_lens_reads(lens.path()).unwrap());
+    elapsed
 }
 
 #[test]
