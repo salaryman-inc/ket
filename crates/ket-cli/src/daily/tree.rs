@@ -175,6 +175,27 @@ fn summarize_entries(base: &SemanticGraph, ops: &[GraphOp]) -> Vec<(String, Valu
     lines
 }
 
+fn large_resource_diff(
+    root: &Path,
+    rel: &str,
+    old: Option<&str>,
+    registry: &ket_lang::ResourceRegistry,
+) -> Option<String> {
+    use std::io::Read;
+    let digest = old.filter(|h| h.len() == 128 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let mut after = fs::File::open(ket_lang::resolve_output_file(root, rel).ok()?).ok()?;
+    let mut prefix = Vec::new();
+    after.by_ref().take(4096).read_to_end(&mut prefix).ok()?;
+    let viewer = registry.viewer(rel, &prefix)?;
+    let mut before = fs::File::open(root.join(".ket-lens/base").join(digest)).ok()?;
+    let mut hasher = Sha512::new();
+    std::io::copy(&mut before, &mut hasher).ok()?;
+    if hex::encode(hasher.finalize()) != digest {
+        return None;
+    }
+    viewer.summarize_files(rel, [before, after]).ok()
+}
+
 pub(super) fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
@@ -292,6 +313,7 @@ pub(super) fn inspect(
             .transpose();
         let mut unavailable = None;
         let mut unified_diff_text = None;
+        let mut resource_summary = None;
         if let Ok(current) = &current {
             match m.file_ops(&ws.registry, &base, &rel, current.as_deref()) {
                 Ok(file_ops) => ops.extend(file_ops),
@@ -300,7 +322,10 @@ pub(super) fn inspect(
                         && ket_daemon::plugins::Contract::read(&base)?.is_some_and(|c| {
                             c.lock.packages.keys().any(|id| {
                                 base.nodes.values().any(|n| {
-                                    n.language == *id && n.file_path.as_ref() == Some(&rel)
+                                    (n.language == *id
+                                        || n.language
+                                            .starts_with(ket_lang::plugin::resource::PREFIX))
+                                        && n.file_path.as_ref() == Some(&rel)
                                 })
                             })
                         }) =>
@@ -330,8 +355,15 @@ pub(super) fn inspect(
                 {
                     return Err("Protected content".into());
                 }
+                if current.is_err() && ws.registry.allows_resource(&rel) {
+                    resource_summary =
+                        large_resource_diff(root, &rel, old, &ws.registry.resources());
+                    if let Some(summary) = resource_summary.as_ref().filter(|_| !emit_json) {
+                        println!("{summary}");
+                    }
+                }
                 let current = current.as_ref().map_err(Clone::clone)?;
-                let after = ket_lang::text_merge::validate(current.as_deref().unwrap_or_default())?;
+                let after = current.as_deref().unwrap_or_default();
                 let bytes = if let Some(digest) = old {
                     if digest.len() != 128 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(format!("Invalid base hash for {rel}"));
@@ -360,6 +392,13 @@ pub(super) fn inspect(
                 } else {
                     vec![]
                 };
+                if ws.registry.allows_resource(&rel) {
+                    resource_summary = ws.registry.resources().summarize_bytes(&rel, &bytes, after);
+                    if let Some(summary) = resource_summary.as_ref().filter(|_| !emit_json) {
+                        println!("{summary}");
+                    }
+                }
+                let after = ket_lang::text_merge::validate(after)?;
                 let before = ket_lang::text_merge::validate(&bytes)?;
                 Ok(TextDiff::configure()
                     .timeout(std::time::Duration::from_millis(300))
@@ -388,6 +427,9 @@ pub(super) fn inspect(
                 item["preservedBaseFrontier"] = json!(m.effective_file_base_frontier(&rel));
             }
             if diff {
+                if let Some(summary) = resource_summary {
+                    item["resourceSummary"] = json!(summary);
+                }
                 item["binary"] = json!(unavailable.is_some());
                 if let Some(reason) = unavailable {
                     item["textUnavailable"] = json!(reason);

@@ -1,4 +1,5 @@
 //! Signed, staged language adapters. V1 uses EOF framing and v2 uses persistent JSON lines.
+pub mod resource;
 mod session;
 
 use crate::python::python_interpreter_in;
@@ -54,6 +55,8 @@ pub struct ExternalPluginCapabilities {
     /// Optional compiler basename on PATH whose presence and bytes affect verification.
     #[serde(default)]
     pub verifier_executable: Option<String>,
+    #[serde(default)]
+    pub resource: Option<resource::Capabilities>,
     #[serde(default)]
     pub structural_merge: Option<String>,
 }
@@ -125,14 +128,22 @@ pub struct ExternalPluginAdapter {
 impl ExternalPluginAdapter {
     /// Construct a new Tier-2 plugin adapter after verifying the pinned `SHA-512` digest.
     pub fn new(pin: ExternalLanguagePluginPin, policy: SandboxPolicy) -> Result<Self, String> {
-        if pin.id.trim().is_empty() {
-            return Err("External language plugin id must be non-empty".to_string());
-        }
         if pin.extensions.is_empty() {
             return Err(format!(
                 "External language plugin \"{}\" must declare at least one extension",
                 pin.id
             ));
+        }
+        Self::new_resource(pin, policy)
+    }
+
+    /// Resource pins can be selected solely by signed media types or magic bytes.
+    pub fn new_resource(
+        pin: ExternalLanguagePluginPin,
+        policy: SandboxPolicy,
+    ) -> Result<Self, String> {
+        if pin.id.trim().is_empty() {
+            return Err("External plugin id must be non-empty".into());
         }
         verify_external_plugin_digest(&pin)?;
         Ok(Self {
@@ -883,6 +894,11 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
     let (reply, telemetry) = adapter.invoke_rpc("plugin/capabilities", &json!({}), None)?;
     let caps: ExternalPluginCapabilities =
         serde_json::from_value(reply.clone()).map_err(|e| e.to_string())?;
+    if caps.resource.is_some() {
+        adapter.pin.id.clone_from(&caps.id);
+        adapter.pin.extensions.clone_from(&caps.extensions);
+        return resource::conformance(adapter, fixture, &reply);
+    }
     if !caps.span_indexed || !telemetry.violations.is_empty() {
         return Err("Expected sandboxed span indexing".into());
     }

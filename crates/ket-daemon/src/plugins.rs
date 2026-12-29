@@ -240,9 +240,12 @@ impl Source {
                 .values()
                 .any(|a| !safe(&a.file) || a.sha512.len() != 128 || hex::decode(&a.sha512).is_err())
             || p.capabilities.is_empty()
-            || p.capabilities
-                .iter()
-                .any(|c| !matches!(c.as_str(), "language" | "resource" | "codec"))
+            || p.capabilities.iter().any(|c| {
+                !matches!(
+                    c.as_str(),
+                    "language" | "resource" | "resource.diff" | "resource.inspect" | "codec"
+                )
+            })
             || (p.capabilities.contains("language") && p.extensions.is_empty())
         {
             return Err(format!("Malformed package {}", p.id));
@@ -669,12 +672,106 @@ pub fn register_lock(
     register_packages(registry, lock, offline, None)
 }
 
+fn register_resources(
+    registry: &mut ket_lang::LanguageRegistry,
+    lock: &Lock,
+    offline: bool,
+    contract: Option<&(std::sync::Arc<Contract>, Operation)>,
+) -> Result<()> {
+    use ket_lang::plugin::resource::{identity, Handler};
+    use std::sync::{Arc, Mutex};
+    let mut resources = None;
+    for (id, req) in &lock.packages {
+        let p = &req.release.package;
+        if !p
+            .capabilities
+            .iter()
+            .any(|c| c.starts_with("resource") || c == "codec")
+        {
+            continue;
+        }
+        let op = contract.map_or(Operation::Edit, |(_, op)| *op);
+        if matches!(op, Operation::Project | Operation::Decode) {
+            continue;
+        }
+        let mut grants = p.capabilities.clone();
+        let mut selected = op;
+        if let Some((c, _)) = contract {
+            let d = &c.manifest[id];
+            if !d.operations.contains_key(&op) && op == Operation::Edit {
+                selected = Operation::View;
+            }
+            let Some(allowed) = d.operations.get(&selected) else {
+                continue;
+            };
+            grants.clone_from(allowed);
+        }
+        let author = selected != Operation::View
+            && (grants.contains("resource") || grants.contains("codec"));
+        if p.protocol != ket_lang::plugin::V2 {
+            return Err(format!("Resource {id} requires ket.plugin/v2"));
+        }
+        let route = p.clone();
+        let req = req.clone();
+        let binding = contract.map(|(c, _)| Arc::clone(c));
+        let cache: Mutex<Option<Arc<Handler>>> = Mutex::new(None);
+        let resources = resources.get_or_insert_with(ket_lang::create_default_resource_registry);
+        let load = move || {
+            let p = &req.release.package;
+            let mut cached = cache.lock().map_err(err)?;
+            let manager = Manager::open()?;
+            if let Some(c) = &binding {
+                c.acquire_id(&p.id, selected, offline || cached.is_some())?;
+                manager.check_publisher(&req.source, &c.manifest[&p.id].publisher)?;
+            }
+            let mut one = Lock::default();
+            one.add(req.clone());
+            manager.resolve(&one, offline || cached.is_some())?;
+            if let Some(h) = cached.as_ref() {
+                return Ok(Arc::clone(h));
+            }
+            let pin = ExternalLanguagePluginPin {
+                id: p.id.clone(),
+                extensions: p.extensions.clone(),
+                expected_sha512: p.artifact()?.sha512.clone(),
+                entry_path: manager.validate(&req)?.display().to_string(),
+            };
+            let worker = ket_lang::ExternalPluginAdapter::new_resource(
+                pin,
+                ket_lang::SandboxPolicy::default(),
+            )?;
+            let h = Arc::new(Handler::new(
+                worker,
+                p.semantic_schema,
+                p.storage_version,
+                &grants,
+            )?);
+            if author && grants.contains("resource") && !h.supports("ingest") {
+                return Err("Semantic pin requires ingest. Declare resource.diff or resource.inspect for optional views".into());
+            }
+            *cached = Some(Arc::clone(&h));
+            Ok(h)
+        };
+        resources.register_plugin(
+            identity(id, p.semantic_schema),
+            author,
+            move |path, bytes| route.matches(path, bytes),
+            load,
+        );
+    }
+    if let Some(resources) = resources {
+        registry.set_resource_registry(Arc::new(resources));
+    }
+    Ok(())
+}
+
 fn register_packages(
     registry: &mut ket_lang::LanguageRegistry,
     lock: &Lock,
     offline: bool,
     contract: Option<&(std::sync::Arc<Contract>, Operation)>,
 ) -> Result<()> {
+    register_resources(registry, lock, offline, contract)?;
     for (id, req) in &lock.packages {
         let p = &req.release.package;
         if id != &p.id {

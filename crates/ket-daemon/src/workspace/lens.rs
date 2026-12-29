@@ -588,7 +588,7 @@ fn project(
     if has_semantic_resources {
         let store = graph.store_root().map(ChunkStore::open_readonly);
         let codecs = StorageCodecRegistry::default();
-        let res_reg = ket_lang::create_default_resource_registry();
+        let res_reg = registry.resources();
         for proj in res_reg.project_semantic_resources(graph, store.as_ref(), &codecs)? {
             ket_core::validate_relative_path(&proj.file_path)
                 .map_err(|e| format!("Unsafe lens path {}: {e}", proj.file_path))?;

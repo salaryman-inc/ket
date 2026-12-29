@@ -132,7 +132,16 @@ pub fn validate_node_paths(node: &SemanticNode) -> Result<(), String> {
     if node.kind == NodeKind::Asset {
         validate_relative_path(&node.name)?;
     } else if !node.kind.is_polyglot_resource() && !node.kind.is_secret() {
-        validate_relative_path(&node.module)?;
+        let module = if node.kind.is_resource_semantic() {
+            node.module
+                .strip_prefix("__res_markdown__::")
+                .or_else(|| node.module.strip_prefix("__res_structured__::"))
+                .filter(|path| Some(*path) == node.file_path.as_deref())
+                .unwrap_or(&node.module)
+        } else {
+            &node.module
+        };
+        validate_relative_path(module)?;
     }
     Ok(())
 }

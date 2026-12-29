@@ -22,6 +22,8 @@ fn release(
         media_types: vec![],
         capabilities: if id == "toy" {
             ["language".into()].into()
+        } else if matches!(id, "header" | "data") {
+            ["resource.diff".into(), "resource.inspect".into()].into()
         } else {
             ["resource".into(), "codec".into()].into()
         },
@@ -466,4 +468,109 @@ fn portable_text_opaque_and_forged_contract() {
     assert!(out.contains("Opaque"), "{out}");
     c.schema_version = 2;
     assert!(c.propose(&root).is_err());
+}
+
+#[test]
+fn signed_resource_edit_optional_view_and_disconnected_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let src = dir.path().join("catalog");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&src).unwrap();
+    let key = ActorKeyPair::generate("publisher").unwrap();
+    let mut releases = vec![];
+    for (id, ext, bytes) in [
+        (
+            "records",
+            ".records",
+            include_bytes!("../../../plugins/resources/records.py").as_slice(),
+        ),
+        (
+            "header",
+            ".hdr",
+            include_bytes!("../../../plugins/resources/header.py").as_slice(),
+        ),
+    ] {
+        let file = format!("{id}.py");
+        fs::write(src.join(&file), bytes).unwrap();
+        ket(
+            &root,
+            &["plugin", "test", src.join(&file).to_str().unwrap()],
+            true,
+        );
+        releases.push(release(&key, id, "1.0.0", ext, &file, bytes));
+    }
+    fs::write(
+        src.join("index.json"),
+        serde_json::to_vec(&releases).unwrap(),
+    )
+    .unwrap();
+    ket(
+        &root,
+        &[
+            "plugin",
+            "source",
+            "add",
+            "local",
+            src.to_str().unwrap(),
+            "--public-key",
+            &key.public_key_b64,
+        ],
+        true,
+    );
+    let original = "a=1\r\nb=@items.json#price\r\n";
+    fs::write(root.join("demo.records"), original).unwrap();
+    let binary = b"blob=\0\xff\x01";
+    fs::write(root.join("binary.records"), binary).unwrap();
+    fs::write(root.join("items.json"), "{\"price\": 1}\n").unwrap();
+    fs::write(root.join("doc.md"), "# Hello\n\n[Catalog](items.json)\n").unwrap();
+    fs::write(root.join("sample.hdr"), "KET1").unwrap();
+    ket(&root, &["init", "--auto-install-plugins"], true);
+    let mut large = vec![0u8; ket_lang::text_merge::MAX_BYTES + 1];
+    large[..4].copy_from_slice(b"KET9");
+    fs::write(root.join("sample.hdr"), large).unwrap();
+    let diff = ket(&root, &["diff"], true);
+    assert!(diff.contains("Header 4b455431 -> 4b455439"), "{diff}");
+    fs::write(root.join("sample.hdr"), "KET2").unwrap();
+    let diff = ket(&root, &["diff"], true);
+    assert!(diff.contains("Header 4b455431 -> 4b455432"), "{diff}");
+    fs::write(
+        root.join("demo.records"),
+        original.replace("a=1", "a=INVALID"),
+    )
+    .unwrap();
+    ket(&root, &["land", "-m", "invalid"], false);
+    fs::write(root.join("demo.records"), original.replace("a=1", "a=2")).unwrap();
+    ket(&root, &["land", "-m", "change"], true);
+    fs::rename(&src, dir.path().join("gone")).unwrap();
+    for release in &releases {
+        let artifact = &release.package.platforms["any"];
+        fs::remove_file(
+            dir.path()
+                .join("home/plugins")
+                .join(&release.package.id)
+                .join(&artifact.sha512)
+                .join(&artifact.file),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("sample.hdr"), "KET3").unwrap();
+    let diff = ket(&root, &["diff"], true);
+    assert!(diff.contains("KET3") && !diff.contains("Header "), "{diff}");
+    fs::write(root.join("demo.records"), original.replace("a=1", "a=3")).unwrap();
+    let error = ket(&root, &["land", "-m", "blocked"], false);
+    assert!(error.contains("plugin sync"), "{error}");
+    ket(
+        &root,
+        &["checkout", "F0", "--out", "../restored", "--offline"],
+        true,
+    );
+    assert_eq!(
+        fs::read(dir.path().join("restored/binary.records")).unwrap(),
+        binary
+    );
+    assert_eq!(
+        fs::read(dir.path().join("restored/demo.records")).unwrap(),
+        original.as_bytes()
+    );
 }

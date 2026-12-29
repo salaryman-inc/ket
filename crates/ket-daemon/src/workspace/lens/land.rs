@@ -886,6 +886,9 @@ pub(super) fn plan_file_with_store(
             .flatten()
     });
     let Some(bytes) = bytes else {
+        if let Some(id) = first.and_then(|n| ket_lang::adapter_id_from_language(&n.language)) {
+            registry.resources().get_adapter(id)?;
+        }
         let mut ids: BTreeSet<_> = nodes.keys().cloned().collect();
         if let Some(node) = first {
             ids.insert(node.id.clone());
@@ -900,6 +903,21 @@ pub(super) fn plan_file_with_store(
             assumes: vec![],
         });
     };
+    if first.is_some_and(|n| n.kind.is_resource_semantic())
+        || (first.is_none()
+            && registry.allows_resource(rel)
+            && registry.language_for_content(rel, bytes)?.is_none()
+            && registry.resources().claims_input(rel, bytes)?)
+    {
+        let bound = registry
+            .resources()
+            .bind_edit(graph, rel, bytes, chunk_store, codecs)?;
+        return Ok(Edit {
+            rel: Some(rel.to_owned()),
+            ops: bound.ops,
+            assumes: bound.assumes,
+        });
+    }
     let handler = match first {
         Some(n) if n.kind == NodeKind::Asset || n.kind.is_resource_semantic() => None,
         Some(n) if registry.has_adapter(&n.language) => Some(n.language.as_str()),
@@ -1085,11 +1103,17 @@ fn plan_lens_path_streaming(
             .then(|| graph.find_asset_by_path(rel))
             .flatten()
     });
-    let treat_as_asset = meta.len() >= BINARY_INLINE_THRESHOLD as u64
-        || (first.is_none()
-            && language(registry, rel).is_none()
-            && !registry.has_format_matchers())
-        || first.is_some_and(|n| n.kind == NodeKind::Asset);
+    let resource = if let Some(node) = first {
+        node.kind.is_resource_semantic()
+    } else {
+        registry.allows_resource(rel) && registry.resources().claims_file(&path, rel)?
+    };
+    let treat_as_asset = !resource
+        && (meta.len() >= BINARY_INLINE_THRESHOLD as u64
+            || (first.is_none()
+                && language(registry, rel).is_none()
+                && !registry.has_format_matchers())
+            || first.is_some_and(|n| n.kind == NodeKind::Asset));
     if treat_as_asset {
         let node = try_asset_node_from_file(
             &path,

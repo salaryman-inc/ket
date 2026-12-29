@@ -1,6 +1,6 @@
 # Installable plugins
 
-A single signed release can provide language, resource and storage codec capabilities. The package lifecycle is shared. Language execution uses the sandboxed ABI below. Resource and codec execution are separate protocol work in #240. Installing a package never migrates a graph or changes the representation of an existing asset.
+A single signed release can provide language, resource and storage codec capabilities. The package lifecycle is shared. Language execution uses the sandboxed ABI below. See [resource plugins](resource-plugins.md) for bounded reads, semantic edits and recoverable chunk recipes. Installing a package never migrates a graph or changes the representation of an existing asset.
 
 ## Local trust and installation
 
