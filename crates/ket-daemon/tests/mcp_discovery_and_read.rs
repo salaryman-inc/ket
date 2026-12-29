@@ -853,3 +853,181 @@ fn ket_read_neighborhood_context_projected_files_and_signed_read_deps() {
         "expected signed file read dep {tracked_first} in prepared patch: {prep}"
     );
 }
+
+#[test]
+fn reopened_rust_workspace_reads_discover_tests_accurately_with_acl_and_freshness() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("src")).unwrap();
+    fs::write(
+        root.path().join("src/math.rs"),
+        "pub fn compute(x: i64) -> i64 { x + 1 }\n\
+         pub fn unrelated(x: i64) -> i64 { x * 3 }\n\
+         /// Allows `#[test]` functions where return type implements Termination.\n\
+         pub fn doc_mentions_test() -> &'static str { \"#[test] fn fake() {}\" }\n\
+         macro_rules! mk_test { ($n:ident) => { #[test] fn $n() { assert_eq!(compute(1), 2); } }; }\n\
+         #[test]\n\
+         fn test_compute_top() { assert_eq!(compute(4), 5); }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::compute;\n\
+             #[test]\n\
+             fn test_compute_nested() { assert_eq!(compute(9), 10); }\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("src/internal_only.rs"),
+        "use crate::math::compute;\n\
+         #[test]\n\
+         fn test_internal_compute() { assert_eq!(compute(2), 3); }\n",
+    )
+    .unwrap();
+
+    {
+        let mut initial = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
+        let bob = ActorKeyPair::generate("bob").unwrap();
+        initial.register_public_key_agent(
+            "bob",
+            &bob.public_key_b64,
+            CapabilityPolicy {
+                allowed_read_modules: vec!["math".to_string()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        initial.persist_all().unwrap();
+    }
+
+    let mut reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
+    attach_fast_verifier(&mut reopened);
+
+    let full_read = reopened
+        .call_tool("ket_read", &json!({ "symbol": "math::compute" }))
+        .unwrap();
+    assert_eq!(full_read["ok"], true, "{full_read}");
+    let full_ids: BTreeSet<&str> = full_read["context"]["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        full_ids,
+        BTreeSet::from([
+            "suite:src/internal_only.rs:test_internal_compute",
+            "suite:src/math.rs:test_compute_top",
+            "suite:src/math.rs:tests::test_compute_nested",
+        ]),
+        "expected exact top-level + nested Rust test witnesses without doc/macro false positives: {full_read}"
+    );
+
+    let bob_read = reopened
+        .call_tool(
+            "ket_read",
+            &json!({ "actorId": "bob", "symbol": "math::compute" }),
+        )
+        .unwrap();
+    let bob_ids: BTreeSet<&str> = bob_read["context"]["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bob_ids,
+        BTreeSet::from([
+            "suite:src/math.rs:test_compute_top",
+            "suite:src/math.rs:tests::test_compute_nested",
+        ]),
+        "restricted actor must not see witnesses from denied Rust module: {bob_read}"
+    );
+
+    let unrelated_read = reopened
+        .call_tool("ket_read", &json!({ "symbol": "math::unrelated" }))
+        .unwrap();
+    assert_eq!(unrelated_read["ok"], true);
+    assert_eq!(
+        unrelated_read["context"]["witnesses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let grouped = reopened
+        .call_tool(
+            "ket_read",
+            &json!({
+                "actorId": "bob",
+                "symbols": ["math::compute", "math::unrelated"],
+                "depth": 0
+            }),
+        )
+        .unwrap();
+    assert_eq!(grouped["ok"], true, "{grouped}");
+    let grouped_ids: Vec<&str> = grouped["verification"]["witnessIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        grouped_ids,
+        vec![
+            "suite:src/math.rs:test_compute_top",
+            "suite:src/math.rs:tests::test_compute_nested",
+        ]
+    );
+
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    reopened.register_public_key_agent("alice", &alice.public_key_b64, CapabilityPolicy::default());
+    let f0 = reopened.repo.frontier_id();
+    let land = signed_land(
+        &mut reopened,
+        json!({
+            "actorId": "alice",
+            "symbol": "math::test_compute_top",
+            "baseFrontier": f0,
+            "intent": "Cover unrelated helper in Rust test",
+            "code": "fn test_compute_top() { assert_eq!(compute(4), 5); assert_eq!(unrelated(2), 6); }"
+        }),
+        &alice,
+    );
+    assert_eq!(land["ok"], true, "{land}");
+
+    let fresh_unrelated = reopened
+        .call_tool("ket_read", &json!({ "symbol": "math::unrelated" }))
+        .unwrap();
+    let fresh_ids: Vec<&str> = fresh_unrelated["context"]["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(fresh_ids, vec!["suite:src/math.rs:test_compute_top"]);
+
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(reopened)), 0).unwrap();
+    let (client, url, auth, session) = http_mcp_session(&daemon);
+    let http_read = http_call_tool(
+        &client,
+        &url,
+        &auth,
+        &session,
+        2,
+        "ket_read",
+        &json!({ "actorId": "bob", "symbol": "math::compute" }),
+    );
+    let http_ids: BTreeSet<&str> = http_read["context"]["witnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        http_ids,
+        BTreeSet::from([
+            "suite:src/math.rs:test_compute_top",
+            "suite:src/math.rs:tests::test_compute_nested",
+        ]),
+        "HTTP Snapshot read must preserve Rust witnesses and ACL filtering: {http_read}"
+    );
+}

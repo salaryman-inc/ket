@@ -57,8 +57,557 @@ pub fn extract_rust_signature(item_text: &str) -> String {
 #[derive(Debug, Default)]
 pub struct RustLanguageAdapter;
 
-pub(super) fn test_cases(source: &str) -> Result<Vec<(String, String)>, String> {
-    crate::official::analyze("rs", "cases", "", source)
+const MAX_TEST_MOD_DEPTH: usize = 64;
+
+const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+const fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+const fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = skip_block_comment(bytes, i);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+const fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < len && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 {
+        len
+    } else {
+        i
+    }
+}
+
+const fn skip_quoted_string(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == b'\\' {
+            if i + 2 < len {
+                i += 2;
+            } else {
+                return len;
+            }
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    len
+}
+
+fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start > 0 && is_ident_continue(bytes[start - 1]) {
+        return None;
+    }
+    let r_pos = match bytes.get(start).copied() {
+        Some(b'r') => start,
+        Some(b'b' | b'c') if bytes.get(start + 1) == Some(&b'r') => start + 1,
+        _ => return None,
+    };
+    let mut p = r_pos + 1;
+    let mut hashes = 0usize;
+    while p < len && bytes[p] == b'#' {
+        hashes += 1;
+        p += 1;
+    }
+    if p >= len || bytes[p] != b'"' {
+        return None;
+    }
+    p += 1;
+    while p < len {
+        if bytes[p] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes && p + 1 + matched < len && bytes[p + 1 + matched] == b'#' {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(p + 1 + hashes);
+            }
+        }
+        p += 1;
+    }
+    Some(len)
+}
+
+fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let quote_pos = if bytes.get(start) == Some(&b'\'') {
+        start
+    } else if bytes.get(start) == Some(&b'b')
+        && (start == 0 || !is_ident_continue(bytes[start - 1]))
+        && bytes.get(start + 1) == Some(&b'\'')
+    {
+        start + 1
+    } else {
+        return None;
+    };
+    let after = quote_pos + 1;
+    if after >= len {
+        return None;
+    }
+    if bytes[after] == b'\\' {
+        let mut p = (after + 2).min(len);
+        while p < len && bytes[p] != b'\'' && bytes[p] != b'\n' {
+            p += 1;
+        }
+        return (p < len && bytes[p] == b'\'').then_some(p + 1);
+    }
+    if bytes[after] == b'\'' || bytes[after] == b'\n' {
+        return None;
+    }
+    let ch_len = match bytes[after] {
+        0..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        _ => return None,
+    };
+    let close = after + ch_len;
+    (close < len && bytes[close] == b'\'').then_some(close + 1)
+}
+
+fn skip_token_step(bytes: &[u8], i: usize) -> usize {
+    let len = bytes.len();
+    if i >= len {
+        return len;
+    }
+    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        let mut p = i + 2;
+        while p < len && bytes[p] != b'\n' {
+            p += 1;
+        }
+        return p;
+    }
+    if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        return skip_block_comment(bytes, i);
+    }
+    if let Some(next) = try_skip_raw_string(bytes, i) {
+        return next;
+    }
+    if bytes[i] == b'"' {
+        return skip_quoted_string(bytes, i);
+    }
+    if matches!(bytes[i], b'b' | b'c')
+        && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        && bytes.get(i + 1) == Some(&b'"')
+    {
+        return skip_quoted_string(bytes, i + 1);
+    }
+    if let Some(next) = try_skip_char_literal(bytes, i) {
+        return next;
+    }
+    i + 1
+}
+
+fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < len {
+        let next = skip_token_step(bytes, i);
+        if next > i + 1 {
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        i += 1;
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    len
+}
+
+fn read_rust_ident(source: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if start >= len {
+        return None;
+    }
+    let ident_start = if bytes[start] == b'r'
+        && start + 2 < len
+        && bytes[start + 1] == b'#'
+        && is_ident_start(bytes[start + 2])
+    {
+        start + 2
+    } else if is_ident_start(bytes[start]) {
+        start
+    } else {
+        return None;
+    };
+    let mut end = ident_start + 1;
+    while end < len && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    Some((&source[ident_start..end], end))
+}
+
+fn is_test_attribute_inner(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let start = skip_ws_and_comments(bytes, 0);
+    let Some((ident, after_ident)) = read_rust_ident(inner, start) else {
+        return false;
+    };
+    ident == "test" && skip_ws_and_comments(bytes, after_ident) == bytes.len()
+}
+
+/// Return `true` when `trivia` contains a real outer `#[test]` attribute outside comments and literals.
+pub(crate) fn has_test_attribute(trivia: &str) -> bool {
+    if !trivia.contains("test") {
+        return false;
+    }
+    let bytes = trivia.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let end = skip_balanced(bytes, i + 1, b'[', b']');
+            if end >= i + 3 && bytes[end - 1] == b']' && is_test_attribute_inner(&trivia[i + 2..end - 1])
+            {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'#' && i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            i = skip_balanced(bytes, i + 2, b'[', b']');
+            continue;
+        }
+        i = skip_token_step(bytes, i);
+    }
+    false
+}
+
+fn consume_visibility(source: &str, i: usize) -> usize {
+    let bytes = source.as_bytes();
+    if let Some(("pub", after_pub)) = read_rust_ident(source, i) {
+        let next = skip_ws_and_comments(bytes, after_pub);
+        if next < bytes.len() && bytes[next] == b'(' {
+            return skip_ws_and_comments(bytes, skip_balanced(bytes, next, b'(', b')'));
+        }
+        return next;
+    }
+    i
+}
+
+fn peek_keyword(source: &str, i: usize) -> Option<(&str, usize)> {
+    let bytes = source.as_bytes();
+    let pos = skip_ws_and_comments(bytes, i);
+    read_rust_ident(source, pos)
+}
+
+fn scan_fn_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut seen_params = false;
+    while i < len {
+        let next = skip_token_step(bytes, i);
+        if next > i + 1 {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    if paren_depth == 0 && bracket_depth == 0 {
+                        seen_params = true;
+                    }
+                }
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' if paren_depth == 0 && bracket_depth == 0 => {
+                return i + 1;
+            }
+            b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                let after = skip_balanced(bytes, i, b'{', b'}');
+                if !seen_params {
+                    i = after;
+                    continue;
+                }
+                let look = skip_ws_and_comments(bytes, after);
+                if look < len && matches!(bytes[look], b'>' | b',') {
+                    i = after;
+                    continue;
+                }
+                return after;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    len
+}
+
+fn skip_statement_until_semicolon(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i < len {
+        let next = skip_token_step(bytes, i);
+        if next > i + 1 {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b';' if paren == 0 && bracket == 0 && brace == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    len
+}
+
+fn skip_other_item(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < len {
+        let next = skip_token_step(bytes, i);
+        if next > i + 1 {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                i += 1;
+            }
+            b';' if paren == 0 && bracket == 0 => return i + 1,
+            b'{' if paren == 0 && bracket == 0 => {
+                return skip_balanced(bytes, i, b'{', b'}');
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    len
+}
+
+fn extract_test_cases_in_source(source: &str, depth: usize, out: &mut Vec<(String, String)>) {
+    if depth >= MAX_TEST_MOD_DEPTH || !source.contains("test") {
+        return;
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut has_test_attr = false;
+
+    while i < len {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= len {
+            break;
+        }
+        let prev_i = i;
+        if bytes[i] == b';' {
+            has_test_attr = false;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' && i + 2 < len && bytes[i + 1] == b'!' && bytes[i + 2] == b'[' {
+            i = skip_balanced(bytes, i + 2, b'[', b']');
+            continue;
+        }
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let end = skip_balanced(bytes, i + 1, b'[', b']');
+            if end >= i + 3 && bytes[end - 1] == b']' && is_test_attribute_inner(&source[i + 2..end - 1])
+            {
+                has_test_attr = true;
+            }
+            i = end;
+            continue;
+        }
+
+        let item_start = i;
+        let mut cursor = consume_visibility(source, item_start);
+        while let Some((kw, after_kw)) = peek_keyword(source, cursor) {
+            match kw {
+                "default" | "async" => {
+                    if let Some((next_kw, _)) = peek_keyword(source, after_kw) {
+                        if matches!(next_kw, "fn" | "unsafe" | "async" | "const" | "extern") {
+                            cursor = skip_ws_and_comments(bytes, after_kw);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                "const" => {
+                    if let Some((next_kw, _)) = peek_keyword(source, after_kw) {
+                        if matches!(next_kw, "fn" | "unsafe" | "async" | "extern") {
+                            cursor = skip_ws_and_comments(bytes, after_kw);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                "unsafe" => {
+                    if let Some((next_kw, _)) = peek_keyword(source, after_kw) {
+                        if matches!(next_kw, "fn" | "extern" | "mod") {
+                            cursor = skip_ws_and_comments(bytes, after_kw);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                "extern" => {
+                    let mut after_abi = skip_ws_and_comments(bytes, after_kw);
+                    if after_abi < len && bytes[after_abi] == b'"' {
+                        after_abi = skip_ws_and_comments(bytes, skip_quoted_string(bytes, after_abi));
+                    }
+                    if let Some(("fn", _)) = peek_keyword(source, after_abi) {
+                        cursor = after_abi;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some((kw, after_kw)) = peek_keyword(source, cursor) {
+            if kw == "fn" {
+                let name_pos = skip_ws_and_comments(bytes, after_kw);
+                if let Some((name, after_name)) = read_rust_ident(source, name_pos) {
+                    let item_end = scan_fn_end(bytes, after_name);
+                    if has_test_attr {
+                        out.push((
+                            name.to_string(),
+                            source[item_start..item_end].trim().to_string(),
+                        ));
+                    }
+                    has_test_attr = false;
+                    i = item_end;
+                    continue;
+                }
+            } else if kw == "mod" {
+                let name_pos = skip_ws_and_comments(bytes, after_kw);
+                if let Some((mod_name, after_name)) = read_rust_ident(source, name_pos) {
+                    let body_pos = skip_ws_and_comments(bytes, after_name);
+                    if body_pos < len && bytes[body_pos] == b'{' {
+                        let after_brace = skip_balanced(bytes, body_pos, b'{', b'}');
+                        if after_brace > body_pos + 1 && bytes[after_brace - 1] == b'}' {
+                            let inner = &source[body_pos + 1..after_brace - 1];
+                            let mut nested = Vec::new();
+                            extract_test_cases_in_source(inner, depth + 1, &mut nested);
+                            for (sub_name, sub_code) in nested {
+                                out.push((format!("{mod_name}::{sub_name}"), sub_code));
+                            }
+                        }
+                        has_test_attr = false;
+                        i = after_brace;
+                        continue;
+                    }
+                    if body_pos < len && bytes[body_pos] == b';' {
+                        has_test_attr = false;
+                        i = body_pos + 1;
+                        continue;
+                    }
+                }
+            } else if matches!(kw, "use" | "const" | "static" | "type") {
+                has_test_attr = false;
+                i = skip_statement_until_semicolon(bytes, after_kw);
+                continue;
+            }
+        }
+
+        has_test_attr = false;
+        i = skip_other_item(bytes, item_start);
+        if i <= prev_i {
+            i = prev_i + 1;
+        }
+    }
+}
+
+/// Extract Rust `#[test]` functions (including nested inline `mod` blocks) in-process
+/// without spawning an external language worker.
+pub(crate) fn test_cases(source: &str) -> Vec<(String, String)> {
+    let mut tests = Vec::new();
+    extract_test_cases_in_source(source, 0, &mut tests);
+    tests
 }
 
 impl LanguageAdapter for RustLanguageAdapter {
@@ -704,4 +1253,90 @@ fn verify_cargo(
         },
         sandbox,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_test_attribute, test_cases};
+
+    #[test]
+    fn has_test_attribute_distinguishes_real_attrs_from_comments_and_other_attrs() {
+        assert!(has_test_attribute("#[test]"));
+        assert!(has_test_attribute("/// doc\n#[cfg(test)]\n#[ test ]\n#[should_panic]"));
+        assert!(!has_test_attribute("/// Allows `#[test]` functions"));
+        assert!(!has_test_attribute("/* /* #[test] */ #[test] */"));
+        assert!(!has_test_attribute("#[test_case]\n#[cfg(test)]\n#[tokio::test]"));
+        assert!(!has_test_attribute("#![test]"));
+    }
+
+    #[test]
+    fn in_process_rust_test_cases_handles_nested_mods_and_ignores_false_positives() {
+        let source = r##"
+#![allow(unused)]
+
+/// Allows `#[test]` functions where return type implements Termination.
+pub fn doc_only_mention() -> &'static str {
+    "#[test]\nfn inside_string() {}"
+}
+
+/* nested /* #[test] fn commented_out() {} */ #[test] */
+pub const RAW_SAMPLE: &str = r#"#[test]
+fn inside_raw_string() {}"#;
+
+macro_rules! gen_tests {
+    ($name:ident) => {
+        #[test]
+        fn $name() {}
+    };
+}
+
+#[test]
+fn top_level_basic() {
+    let ch = '\'';
+    assert_eq!(ch, '\'');
+}
+
+#[cfg(test)]
+#[should_panic(expected = "boom #[test]")]
+#[ test ]
+pub async unsafe extern "C" fn qualified_test<'a>(_x: &'a [u8; { 1 }]) -> Result<(), ()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper() {}
+
+    #[test]
+    fn nested_one() {
+        helper();
+    }
+
+    pub mod inner {
+        #[test]
+        fn deeply_nested() {
+            assert_eq!(1, 1);
+        }
+    }
+}
+"##;
+
+        let cases = test_cases(source);
+        let names: Vec<&str> = cases.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "top_level_basic",
+                "qualified_test",
+                "tests::nested_one",
+                "tests::inner::deeply_nested",
+            ]
+        );
+        assert!(cases[0].1.starts_with("fn top_level_basic()"));
+        assert!(cases[1].1.starts_with("pub async unsafe extern \"C\" fn qualified_test"));
+        assert!(cases[2].1.starts_with("fn nested_one()"));
+        assert!(cases[3].1.starts_with("fn deeply_nested()"));
+    }
 }

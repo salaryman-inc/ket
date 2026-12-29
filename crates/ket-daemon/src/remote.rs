@@ -3099,6 +3099,7 @@ fn pull_from_store_locked(
                 std::slice::from_ref(&pin),
                 false,
             )?;
+            ws.invalidate_discovered_witnesses_cache();
             ws.external_plugins.push(pin);
         }
         let pin = ws.external_plugins.iter()

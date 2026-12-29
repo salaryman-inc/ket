@@ -675,9 +675,9 @@ impl Snapshot {
             .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
             .collect::<Vec<_>>());
         let discovered_witnesses = json!(read_context
-            .witnesses
+            .discovered_witnesses
+            .summaries
             .iter()
-            .filter(|w| w.kind == "discovered")
             .map(|w| json!({"id": w.id, "targetNodes": w.target_nodes}))
             .collect::<Vec<_>>());
         Ok(Self {
@@ -1559,7 +1559,8 @@ impl Snapshot {
                     &self.frontier,
                     args,
                     unix_now_secs(),
-                    &self.read_context,
+                    self.read_context.as_ref(),
+                    || Ok(Arc::clone(&self.read_context.discovered_witnesses)),
                     |actor, req_args| {
                         let cred_start = Instant::now();
                         let r = self.authority.resolve_actor_policy_from_args(actor, req_args);

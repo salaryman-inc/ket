@@ -227,15 +227,21 @@ fn targets_for(
             }
         }
     }
+    let mut seen_idents: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for ident in code
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
-        .filter(|word| !word.is_empty() && !bound.contains(*word))
+        .filter(|word| {
+            !word.is_empty()
+                && !word.as_bytes()[0].is_ascii_digit()
+                && !bound.contains(*word)
+                && seen_idents.insert(*word)
+        })
     {
-        for symbol in graph.find_by_name(ident) {
+        graph.visit_nodes_by_name(ident, |symbol| {
             if symbol.language == language {
                 targets.insert(symbol.id.clone());
             }
-        }
+        });
     }
     Ok(targets)
 }
@@ -254,19 +260,43 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
                 if python_file(path) { "py" } else { "ts" },
                 vec![(format!("./{path}"), source)],
             )
-        } else if node.language == "rs"
-            && (node.body.contains("#[test]")
-                || node
-                    .leading_trivia
-                    .as_deref()
-                    .is_some_and(|s| s.contains("#[test]")))
-        {
-            let text = format!(
-                "{}\n{}",
-                node.leading_trivia.as_deref().unwrap_or_default(),
-                render_node_body(node, graph)?
-            );
-            ("rs", crate::rust_lang::test_cases(&text)?)
+        } else if node.language == "rs" {
+            let cases = match node.kind {
+                NodeKind::Function => {
+                    let trivia_has_test = node
+                        .leading_trivia
+                        .as_deref()
+                        .is_some_and(crate::rust_lang::has_test_attribute);
+                    if trivia_has_test && !node.body.trim_start().starts_with('#') {
+                        vec![(
+                            node.name.clone(),
+                            render_node_body(node, graph)?.trim().to_string(),
+                        )]
+                    } else if trivia_has_test || node.body.contains("#[test]") {
+                        let text = format!(
+                            "{}\n{}",
+                            node.leading_trivia.as_deref().unwrap_or_default(),
+                            render_node_body(node, graph)?
+                        );
+                        crate::rust_lang::test_cases(&text)
+                    } else {
+                        continue;
+                    }
+                }
+                NodeKind::Statement if node.body.contains("#[test]") => {
+                    let text = format!(
+                        "{}\n{}",
+                        node.leading_trivia.as_deref().unwrap_or_default(),
+                        render_node_body(node, graph)?
+                    );
+                    crate::rust_lang::test_cases(&text)
+                }
+                _ => continue,
+            };
+            if cases.is_empty() {
+                continue;
+            }
+            ("rs", cases)
         } else {
             continue;
         };
