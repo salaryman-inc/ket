@@ -1,6 +1,7 @@
 //! A normal tracked Asset carries both halves of the reviewed contract.
 use super::{err, register_packages, safe, write_atomic, Lock, Manager, Requirement, Result};
 use ket_core::SemanticGraph;
+use ket_lang::plugin::resource::LAYOUT;
 use ket_lang::LanguageRegistry;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -67,6 +68,9 @@ impl Contract {
             }
             if op != Operation::Project && p.capabilities.contains("resource") {
                 grants.insert("resource".into());
+                if p.capabilities.contains(LAYOUT) {
+                    grants.insert(LAYOUT.into());
+                }
             }
             if op == Operation::Edit && p.capabilities.contains("migrate") {
                 grants.insert("migrate".into());
@@ -171,6 +175,16 @@ impl Contract {
                 || p.extensions.iter().any(|e| e == ".plugins")
                 || (p.capabilities.contains("language") && p.extensions.is_empty())
                 || p.id != *id
+                || (p.capabilities.contains(LAYOUT)
+                    && (!p.valid_layout()
+                        || [Operation::Edit, Operation::Verify].iter().any(|op| {
+                            !d.operations.get(op).is_some_and(|caps| {
+                                caps.contains(LAYOUT) && caps.contains("resource")
+                            })
+                        })
+                        || d.operations.get(&Operation::View).is_some_and(|caps| {
+                            !caps.contains(LAYOUT) || !caps.contains("resource")
+                        })))
                 || d.source != r.source
                 || d.version != p.version
                 || d.protocol != p.protocol
@@ -257,6 +271,9 @@ impl Contract {
                         .iter()
                         .any(|prefix| Path::new(path).starts_with(prefix)))
                     && (n.language == *id
+                        || (p.capabilities.contains(LAYOUT)
+                            && ket_lang::adapter_id_from_language(&n.language)
+                                == Some(id.as_str()))
                         || n.language
                             == format!(
                                 "{}{id}/{}",

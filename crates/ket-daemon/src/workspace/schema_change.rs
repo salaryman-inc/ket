@@ -131,6 +131,10 @@ pub(crate) fn ingest(
 }
 
 pub(crate) fn owner(n: &SemanticNode) -> &str {
+    if let Some(id @ ("markdown" | "structured")) = ket_lang::adapter_id_from_language(&n.language)
+    {
+        return id;
+    }
     n.language
         .strip_prefix(ket_lang::plugin::resource::PREFIX)
         .and_then(|s| s.split_once('/'))
@@ -416,10 +420,7 @@ impl KetWorkspaceServer {
                         || n.kind == NodeKind::ResourceDocument && n.id.starts_with("asset_")
                 }) {
                     for n in &mut next {
-                        if n.kind == NodeKind::Asset
-                            || n.kind == NodeKind::ResourceDocument
-                                && n.language.starts_with(ket_lang::plugin::resource::PREFIX)
-                        {
+                        if n.kind == NodeKind::Asset || n.kind == NodeKind::ResourceDocument {
                             n.id.clone_from(&root.id);
                             if n.kind == NodeKind::Asset && root.kind == NodeKind::Asset {
                                 *n = root.clone();

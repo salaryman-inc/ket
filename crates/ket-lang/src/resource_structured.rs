@@ -107,11 +107,15 @@ pub fn structured_entry_id(file_path: &str, key_path: &str) -> NodeId {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+type ValueType = &'static str;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ParsedEntry {
     key_path: String,
     value_raw: String,
-    value_type: &'static str,
+    #[serde(deserialize_with = "decode_type")]
+    value_type: ValueType,
     order: i64,
 }
 
@@ -296,28 +300,73 @@ impl StructuredDataResourceAdapter {
     }
 }
 
-impl ResourceAdapter for StructuredDataResourceAdapter {
-    fn id(&self) -> &'static str {
-        RESOURCE_ADAPTER_STRUCTURED
+fn decode_type<'de, D: serde::Deserializer<'de>>(de: D) -> Result<&'static str, D::Error> {
+    let raw: String = serde::Deserialize::deserialize(de)?;
+    let ty = normalize_static_value_type(&raw);
+    if ty != raw {
+        return Err(serde::de::Error::custom("Invalid value type"));
     }
+    Ok(ty)
+}
 
-    fn media_types(&self) -> Vec<&str> {
-        vec![
-            "application/json",
-            "application/yaml",
-            "text/yaml",
-            "application/x-yaml",
-            "application/toml",
-            "text/toml",
-            "text/csv",
-        ]
+/// Encode structured v1 records for a resource/ingest or resource/bind response.
+pub fn structured_records(path: &str, text: &str, bind: bool) -> Result<Value, String> {
+    let format = StructuredFormat::detect(path, "").ok_or("Unknown structured format")?;
+    let entries = match StructuredDataResourceAdapter::parse_entries(format, text) {
+        Err(_) if !bind => vec![],
+        other => other?,
+    };
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
+fn remote_entries(
+    worker: &crate::plugin::resource::Handler,
+    op: &str,
+    path: &str,
+    text: &str,
+) -> Result<Vec<ParsedEntry>, String> {
+    let entries: Vec<ParsedEntry> = worker.records(op, path, text)?;
+    let mut keys = BTreeSet::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.order != (index + 1) as i64
+            || !crate::plugin::resource::valid_key(&entry.key_path)
+            || !keys.insert(&entry.key_path)
+        {
+            return Err("Invalid structured record".into());
+        }
     }
-
-    fn extensions(&self) -> Vec<&str> {
-        vec![".json", ".yaml", ".yml", ".toml", ".csv"]
+    if !entries.is_empty() {
+        let format = StructuredFormat::detect(path, "").ok_or("Unknown structured format")?;
+        let values = entries
+            .iter()
+            .map(|e| (e.key_path.clone(), e.value_raw.clone()))
+            .collect();
+        if project_text(format, text, &values)? != text {
+            return Err("Structured records changed the input".into());
+        }
     }
+    Ok(entries)
+}
 
-    fn ingest(&self, input: &ResourceIngestInput<'_>) -> Result<ResourceIngestOutput, String> {
+fn project_text(
+    format: StructuredFormat,
+    text: &str,
+    entries: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    match format {
+        StructuredFormat::Json => project_json_lossless(text, entries),
+        StructuredFormat::Toml => project_toml_lossless(text, entries),
+        StructuredFormat::Yaml => project_yaml_lossless(text, entries),
+        StructuredFormat::Csv => project_csv_lossless(text, entries),
+    }
+}
+
+impl StructuredDataResourceAdapter {
+    pub(crate) fn ingest_with(
+        &self,
+        worker: Option<&crate::plugin::resource::Handler>,
+        input: &ResourceIngestInput<'_>,
+    ) -> Result<ResourceIngestOutput, String> {
         let format = StructuredFormat::detect(input.relative_path, input.media_type)
             .ok_or_else(|| format!("Unsupported structured resource '{}'", input.relative_path))?;
 
@@ -343,17 +392,11 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         }
 
         let text = std::str::from_utf8(input.bytes).map_err(|e| e.to_string())?;
-        let Ok(entries) = Self::parse_entries(format, text) else {
-            let doc = Self::make_doc_node(input.relative_path, format, text, 0);
-            return Ok(ResourceIngestOutput {
-                adapter_id: RESOURCE_ADAPTER_STRUCTURED.to_string(),
-                nodes: vec![doc],
-                edges: Vec::new(),
-                contracts: PolyglotResourceLinkResult::default(),
-                blob_ref: None,
-            });
+        let entries = if let Some(worker) = worker {
+            remote_entries(worker, "ingest", input.relative_path, text)?
+        } else {
+            Self::parse_entries(format, text).unwrap_or_default()
         };
-
         let doc = Self::make_doc_node(input.relative_path, format, text, entries.len());
         let mut nodes = Vec::with_capacity(entries.len() + 1);
         nodes.push(doc);
@@ -369,8 +412,9 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         })
     }
 
-    fn bind_edit(
+    pub(crate) fn bind_with(
         &self,
+        worker: Option<&crate::plugin::resource::Handler>,
         graph: &SemanticGraph,
         file_path: &str,
         new_bytes: &[u8],
@@ -380,7 +424,12 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         let media_type = infer_media_type(file_path, new_bytes);
         let format = StructuredFormat::detect(file_path, &media_type)
             .ok_or_else(|| format!("Unsupported structured resource '{file_path}'"))?;
-        let doc_id = structured_doc_id(file_path);
+        let doc_id = crate::resource::document_id(
+            graph,
+            file_path,
+            RESOURCE_ADAPTER_STRUCTURED,
+            structured_doc_id(file_path),
+        );
         let existing_doc = graph.get_node(&doc_id);
 
         if new_bytes.len() >= self.blob_offload_threshold
@@ -432,7 +481,11 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         }
 
         let new_text = std::str::from_utf8(new_bytes).map_err(|e| e.to_string())?;
-        let new_entries = Self::parse_entries(format, new_text)?;
+        let new_entries = if let Some(worker) = worker {
+            remote_entries(worker, "bind", file_path, new_text)?
+        } else {
+            Self::parse_entries(format, new_text)?
+        };
 
         let mut ops = Vec::new();
         let mut added = Vec::new();
@@ -549,6 +602,43 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
             },
         })
     }
+}
+
+impl ResourceAdapter for StructuredDataResourceAdapter {
+    fn id(&self) -> &'static str {
+        RESOURCE_ADAPTER_STRUCTURED
+    }
+
+    fn media_types(&self) -> Vec<&str> {
+        vec![
+            "application/json",
+            "application/yaml",
+            "text/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "text/toml",
+            "text/csv",
+        ]
+    }
+
+    fn extensions(&self) -> Vec<&str> {
+        vec![".json", ".yaml", ".yml", ".toml", ".csv"]
+    }
+
+    fn ingest(&self, input: &ResourceIngestInput<'_>) -> Result<ResourceIngestOutput, String> {
+        self.ingest_with(None, input)
+    }
+
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        path: &str,
+        bytes: &[u8],
+        store: Option<&ChunkStore>,
+        codecs: &StorageCodecRegistry,
+    ) -> Result<ResourceBindResult, String> {
+        self.bind_with(None, graph, path, bytes, store, codecs)
+    }
 
     fn project(
         &self,
@@ -557,7 +647,12 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         chunk_store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<Option<ProjectedResource>, String> {
-        let doc_id = structured_doc_id(file_path);
+        let doc_id = crate::resource::document_id(
+            graph,
+            file_path,
+            RESOURCE_ADAPTER_STRUCTURED,
+            structured_doc_id(file_path),
+        );
         let Some(doc) = graph.get_node(&doc_id) else {
             return Ok(None);
         };
@@ -592,12 +687,7 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
         {
             doc.body.clone()
         } else {
-            match format {
-                StructuredFormat::Json => project_json_lossless(&doc.body, &current_entries)?,
-                StructuredFormat::Toml => project_toml_lossless(&doc.body, &current_entries)?,
-                StructuredFormat::Yaml => project_yaml_lossless(&doc.body, &current_entries)?,
-                StructuredFormat::Csv => project_csv_lossless(&doc.body, &current_entries)?,
-            }
+            project_text(format, &doc.body, &current_entries)?
         };
 
         Ok(Some(ProjectedResource {

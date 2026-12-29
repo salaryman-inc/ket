@@ -207,6 +207,10 @@ impl ExternalPluginAdapter {
             return Ok(caps.clone());
         }
         let (val, _) = self.invoke_rpc("plugin/capabilities", &json!({}), None)?;
+        self.accept_capabilities(val)
+    }
+
+    fn accept_capabilities(&self, val: Value) -> Result<ExternalPluginCapabilities, String> {
         let caps: ExternalPluginCapabilities = serde_json::from_value(val).map_err(|e| {
             format!(
                 "Invalid plugin/capabilities response for {}: {e}",

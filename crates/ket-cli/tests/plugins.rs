@@ -1010,6 +1010,9 @@ fn migration_compatibility_fixtures_and_reused_schema() {
     assert_eq!(fs::read(root.join("foo.toy")).unwrap(), bytes);
 }
 
+#[path = "plugins/official_resources.rs"]
+mod official_resources;
+
 fn historical(root: &Path, args: &[&str]) -> serde_json::Value {
     serde_json::from_str(&ket(root, args, true)).unwrap()
 }

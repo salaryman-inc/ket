@@ -752,11 +752,7 @@ fn replay_signed_resource_edit_without_the_authoring_plugin() {
         ExternalLanguagePluginPin, ExternalPluginAdapter, ResourceAdapter, SandboxPolicy,
         StorageCodecRegistry,
     };
-    let mgr = make_manager("admin-240");
-    let alice = ActorKeyPair::generate("alice").unwrap();
-    let caller = setup_tenant(&mgr, "acme", "resources", &[&alice]);
-    let ns = "acme/resources";
-    let (mut graph, bound) = {
+    let (graph, bound) = {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("records.py");
         let source = include_bytes!("../../../plugins/resources/records.py");
@@ -797,6 +793,70 @@ fn replay_signed_resource_edit_without_the_authoring_plugin() {
             .unwrap();
         (graph, bound)
     };
+    replay_resource(graph, bound);
+}
+
+#[test]
+#[ignore = "requires release resource workers"]
+fn official_resource_server_replay() {
+    use ket_lang::{
+        ExternalLanguagePluginPin, ExternalPluginAdapter, ResourceAdapter, SandboxPolicy,
+        StorageCodecRegistry,
+    };
+    use std::{env, fs, path::Path};
+    for (id, ext, original, edited) in [
+        ("markdown", ".md", "# Title\n\nOld\n", "# Title\n\nNew\n"),
+        ("structured", ".json", "{\"price\":1}\n", "{\"price\":2}\n"),
+    ] {
+        let (graph, bound) = {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = format!("{id}{}", env::consts::EXE_SUFFIX);
+            let source = Path::new(&env::var_os("KET_RESOURCE_BIN_DIR").unwrap()).join(&bin);
+            let path = tmp.path().join(&bin);
+            fs::copy(source, &path).unwrap();
+            let pin = ExternalLanguagePluginPin {
+                id: id.into(),
+                extensions: vec![ext.into()],
+                entry_path: path.display().to_string(),
+                expected_sha512: ket_lang::sha512_hex(&fs::read(&path).unwrap()),
+            };
+            let worker =
+                ExternalPluginAdapter::new_resource(pin, SandboxPolicy::default()).unwrap();
+            let handler = ket_lang::plugin::resource::Handler::new(
+                worker,
+                1,
+                1,
+                &["resource".into(), "resource.layout".into()].into(),
+            )
+            .unwrap();
+            let codecs = StorageCodecRegistry::default();
+            let file = format!("test{ext}");
+            let graph = SemanticGraph::new(
+                handler
+                    .ingest(&ket_lang::ResourceIngestInput {
+                        relative_path: &file,
+                        bytes: original.as_bytes(),
+                        media_type: "",
+                        chunk_store: None,
+                        codec_registry: &codecs,
+                    })
+                    .unwrap()
+                    .nodes,
+            );
+            let bound = handler
+                .bind_edit(&graph, &file, edited.as_bytes(), None, &codecs)
+                .unwrap();
+            (graph, bound)
+        };
+        replay_resource(graph, bound);
+    }
+}
+
+fn replay_resource(mut graph: SemanticGraph, bound: ket_lang::ResourceBindResult) {
+    let mgr = make_manager("admin-240");
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let caller = setup_tenant(&mgr, "acme", "resources", &[&alice]);
+    let ns = "acme/resources";
     let genesis = make_checkpoint(&mgr.objects, ns, 0, 0, &graph);
     let mut entry = make_signed_entry(
         0,

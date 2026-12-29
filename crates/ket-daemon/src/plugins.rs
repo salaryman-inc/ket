@@ -192,6 +192,31 @@ impl Package {
             .or_else(|| self.platforms.get("any"))
             .ok_or_else(|| format!("No {platform} build of {}", self.id))
     }
+    fn valid_layout(&self) -> bool {
+        if !self
+            .capabilities
+            .contains(ket_lang::plugin::resource::LAYOUT)
+        {
+            return true;
+        }
+        self.capabilities.contains("resource")
+            && self.protocol == ket_lang::plugin::V2
+            && self.semantic_schema == 1
+            && self.storage_version == 1
+            && self.media_types.is_empty()
+            && self.signatures.is_empty()
+            && matches!(self.id.as_str(), "markdown" | "structured")
+            && ket_lang::create_default_resource_registry()
+                .get_adapter(&self.id)
+                .is_ok_and(|adapter| {
+                    let extensions = adapter.extensions();
+                    extensions.len() == self.extensions.len()
+                        && extensions
+                            .iter()
+                            .all(|ext| self.extensions.iter().any(|e| e == ext))
+                })
+    }
+
     pub(crate) fn matches(&self, path: &str, bytes: &[u8]) -> bool {
         self.extensions
             .iter()
@@ -230,6 +255,7 @@ impl Source {
             return Err(format!("Invalid publisher signature for {}", p.id));
         }
         if !safe(&p.id)
+            || !p.valid_layout()
             || p.extensions
                 .iter()
                 .any(|e| !e.starts_with('.') || !safe(&e[1..]) || e.contains(char::is_uppercase))
@@ -245,6 +271,7 @@ impl Source {
                     c.as_str(),
                     "language"
                         | "resource"
+                        | ket_lang::plugin::resource::LAYOUT
                         | "resource.diff"
                         | "resource.inspect"
                         | "codec"
@@ -774,9 +801,11 @@ fn register_resources(
                 c.acquire_id(&p.id, selected, offline || cached.is_some())?;
                 manager.check_publisher(&req.source, &c.manifest[&p.id].publisher)?;
             }
-            let mut one = Lock::default();
-            one.add(req.clone());
-            manager.resolve(&one, offline || cached.is_some())?;
+            if binding.is_none() || selected == Operation::View {
+                let mut one = Lock::default();
+                one.add(req.clone());
+                manager.resolve(&one, offline || cached.is_some())?;
+            }
             if let Some(h) = cached.as_ref() {
                 return Ok(Arc::clone(h));
             }
@@ -802,8 +831,13 @@ fn register_resources(
             *cached = Some(Arc::clone(&h));
             Ok(h)
         };
+        let owner = if p.capabilities.contains(ket_lang::plugin::resource::LAYOUT) {
+            id.clone()
+        } else {
+            identity(id, p.semantic_schema)
+        };
         resources.register_plugin(
-            identity(id, p.semantic_schema),
+            owner,
             author,
             move |path, bytes| route.matches(path, bytes),
             load,

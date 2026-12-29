@@ -1,0 +1,61 @@
+name: Prepare resource packages
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, platform: linux-aarch64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, platform: macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, platform: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: windows-x86_64 }
+    permissions:
+      contents: read
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }} -p ket-resource-markdown -p ket-resource-structured
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            target/${{ matrix.target }}/release/markdown
+            target/${{ matrix.target }}/release/structured
+            target/${{ matrix.target }}/release/markdown.exe
+            target/${{ matrix.target }}/release/structured.exe
+
+  prepare:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: workers
+      - name: Assemble detached signing inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --no-deps |
+            cargo run --locked -p ket-daemon --example resource_catalog -- prepare unsigned \
+              linux-x86_64=workers/linux-x86_64 linux-aarch64=workers/linux-aarch64 \
+              macos-x86_64=workers/macos-x86_64 macos-aarch64=workers/macos-aarch64 \
+              windows-x86_64=workers/windows-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-resource-packages
+          path: unsigned/
+          if-no-files-found: error
