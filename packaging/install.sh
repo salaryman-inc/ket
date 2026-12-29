@@ -338,6 +338,12 @@ STAGED_BIN="${INSTALL_DIR}/.ket.tmp.$$"
 cp "${EXTRACT_DIR}/ket" "$STAGED_BIN"
 chmod 0755 "$STAGED_BIN"
 mv -f "$STAGED_BIN" "${INSTALL_DIR}/ket"
+if tar -tzf "$ARCHIVE_PATH" | grep -qx ket-lang-hcl; then
+    tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" ket-lang-hcl
+    cp "${EXTRACT_DIR}/ket-lang-hcl" "$STAGED_BIN"
+    chmod 0755 "$STAGED_BIN"
+    mv -f "$STAGED_BIN" "${INSTALL_DIR}/ket-lang-hcl"
+fi
 
 printf 'Installed ket (%s) to %s/ket\n' "$VERSION" "$INSTALL_DIR"
 

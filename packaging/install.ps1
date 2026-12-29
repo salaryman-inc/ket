@@ -315,6 +315,11 @@ try {
     $destBin = Join-Path $InstallDir "ket.exe"
     Copy-Item -LiteralPath $extractedBin -Destination $destBin -Force
 
+    $hclWorker = Join-Path $extractDir "ket-lang-hcl.exe"
+    if (Test-Path -LiteralPath $hclWorker -PathType Leaf) {
+        Copy-Item -LiteralPath $hclWorker -Destination $InstallDir -Force
+    }
+
     Write-Host "Installed ket ($Version) to $destBin"
 
     if (-not $NoPathUpdate) {

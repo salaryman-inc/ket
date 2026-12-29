@@ -78,7 +78,12 @@ fn excluded(path: &str, counts: &mut Counts) -> bool {
         "plugin_request"
     } else if path.split('/').any(|part| {
         let name = part.to_ascii_lowercase();
-        protected(&name)
+        matches!(
+            name.as_str(),
+            ".terraform" | "terraform.tfstate.d" | "tfplan"
+        ) || name.contains(".tfstate")
+            || name.ends_with(".tfplan")
+            || protected(&name)
             || matches!(
                 name.as_str(),
                 ".ssh"
@@ -147,6 +152,22 @@ fn directory(source: &Path, root: &Path, counts: &mut Counts) -> io::Result<()> 
 }
 
 fn coverage(registry: &LanguageRegistry, path: &str) -> Coverage {
+    if super::hcl::supported(path) {
+        let digest = official::hcl_worker()
+            .ok()
+            .map(|w| w.pin().expected_sha512.clone());
+        return Coverage {
+            files: 0,
+            binary_files: 0,
+            handler: Some("hcl".into()),
+            scope: if digest.is_some() {
+                "static"
+            } else {
+                "worker_unavailable"
+            },
+            worker_sha512: digest,
+        };
+    }
     let handler = registry.language_for_path(path);
     let worker_sha512 = handler
         .filter(|&id| id != "blood")
@@ -189,7 +210,7 @@ fn analyze(
             .filter(|e| e.len() <= 16 && super::safe(e))
             .unwrap_or("other")
             .to_ascii_lowercase();
-        let format = if registry.language_for_path(&rel).is_none() {
+        let format = if registry.language_for_path(&rel).is_none() && !super::hcl::supported(&rel) {
             format!("asset/{format}")
         } else {
             format

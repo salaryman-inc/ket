@@ -1,0 +1,13 @@
+[package]
+name = "ket-lang-hcl"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hcl-edit = "0.10.3"
+serde_json.workspace = true
+sha2.workspace = true
