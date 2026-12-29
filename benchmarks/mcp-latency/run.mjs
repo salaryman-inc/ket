@@ -397,7 +397,7 @@ async function runTsSdkMicrobenchmarks(ket, config) {
   return rows;
 }
 
-export function buildReport(config, microRows, replayRows) {
+export function buildReport(config, microRows, replayRows, recorded = {}) {
   const summaryGroups = [];
   const grouped = new Map();
   for (const row of replayRows) {
@@ -444,9 +444,9 @@ export function buildReport(config, microRows, replayRows) {
   const data = {
     schemaVersion: 1,
     pinned: {
-      gitCommit: gitHead(),
-      node: process.version,
-      platform: `${process.platform}-${process.arch}`,
+      gitCommit: recorded.gitCommit ?? gitHead(),
+      node: recorded.node ?? process.version,
+      platform: recorded.platform ?? `${process.platform}-${process.arch}`,
       mode: config.mock ? "scripted-ci" : "live-budgeted",
       provider: config.provider,
       model: config.model,

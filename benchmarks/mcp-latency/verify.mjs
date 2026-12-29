@@ -39,7 +39,7 @@ const config = {
   input: 0,
   output: 0,
 };
-const regenerated = buildReport(config, data.tsSdkMicrobenchmarks, data.fixedTaskTrials);
+const regenerated = buildReport(config, data.tsSdkMicrobenchmarks, data.fixedTaskTrials, data.pinned);
 assert.deepEqual(regenerated.json.fixedTaskSummary, data.fixedTaskSummary);
 assert.equal(regenerated.markdown, rawMd);
 

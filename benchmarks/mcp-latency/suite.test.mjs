@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
-import { parseOptions, percentile } from "./run.mjs";
+import { buildReport, parseOptions, percentile } from "./run.mjs";
 import { startLoopbackRelay } from "./relay.mjs";
 import { TARGET_IMPLEMENTATIONS, createTaskModel, verifyOutcomeOracle } from "./task.mjs";
 
@@ -112,4 +112,10 @@ test("percentile computes nearest-rank p50/p95/p99 cleanly", () => {
   assert.equal(percentile(vals, 95), 95);
   assert.equal(percentile(vals, 99), 99);
   assert.equal(percentile([], 50), null);
+});
+
+test("replaying a report preserves the original build environment", () => {
+  const recorded = { gitCommit: "0123456789ab", node: "v22.1.0", platform: "linux-arm64" };
+  const report = buildReport(parseOptions(["--mock"]), [], [], recorded);
+  assert(report.markdown.includes("linux-arm64, Node v22.1.0, Commit 0123456789ab"));
 });
