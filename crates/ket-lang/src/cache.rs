@@ -1214,6 +1214,18 @@ fn file_content_sha256(path: &Path) -> Option<String> {
     Some(digest)
 }
 
+/// Fingerprint a plugin compiler without executing any plugin-selected program on the host.
+pub(crate) fn compiler_digest(name: &str) -> Option<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return None;
+    }
+    file_content_sha256(&resolve_executable(name, None)?)
+}
+
 fn resolve_executable(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let candidate = Path::new(program);
     if candidate.components().count() > 1 {

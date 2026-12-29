@@ -65,7 +65,9 @@ Each invocation writes one JSON-RPC 2.0 request line to plugin `stdin` and reads
 | `plugin/verify` | `{ "files": [{ "moduleName", "filePath", "code" }], "witnesses": [ Witness... ] }` | `{ "ok": true, "typeErrors": [...], "witnessResults": [ WitnessResult... ] }`. Ket attaches OS sandbox telemetry to `VerificationResult.sandbox`. |
 | `plugin/extract_resources` | `{ "nodes": [ SemanticNode... ] }` | `{ "addedNodes": [...], "addedEdges": [{ "from", "edge" }], "addedAssumptions": [{ "nodeId", "assumption" }] }` (invoked when `supportsResources: true`). |
 
-This protocol enables external adapters for Go, Java, C#, Ruby, and [Blood (`blood-lang`)](https://blood-lang.org/) (#100) without forking Ket.
+### Tier-2 Blood adapter
+
+The [Blood plugin](../plugins/blood/README.md) includes a reviewed SHA-512 pin, a v2 adapter and compiler-backed witness tests. It uses two optional v2 handshake fields. With `packageContext: true`, Ket supplies the language's complete parse input in one batch and same-language nodes during binding so callers can resolve across files. Other adapters keep the 32-file batch size. With `verifierExecutable`, the host fingerprints a compiler basename on PATH without executing the named program outside the sandbox.
 
 ### Plugin lifecycle roadmap
 

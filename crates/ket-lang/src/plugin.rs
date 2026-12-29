@@ -48,6 +48,12 @@ pub struct ExternalPluginCapabilities {
     pub supports_resources: bool,
     #[serde(default)]
     pub discover_tests: bool,
+    /// Resolve declarations across files in one parse batch and include same-language bind context.
+    #[serde(default)]
+    pub package_context: bool,
+    /// Optional compiler basename on PATH whose presence and bytes affect verification.
+    #[serde(default)]
+    pub verifier_executable: Option<String>,
     #[serde(default)]
     pub structural_merge: Option<String>,
 }
@@ -394,7 +400,12 @@ impl ExternalPluginAdapter {
                 .collect();
         }
         let mut results = Vec::new();
-        for chunk in files.chunks(32) {
+        let batch_size = if method == "plugin/parse_file" && self.capabilities()?.package_context {
+            files.len().max(1)
+        } else {
+            32
+        };
+        for chunk in files.chunks(batch_size) {
             let (value, _) =
                 self.invoke_rpc(&format!("{method}s"), &json!({"files":chunk}), None)?;
             let items = value["files"]
@@ -575,7 +586,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
             .nodes
             .values()
             .filter(|n| {
-                (caps.protocol != V2 && n.language == self.pin.id)
+                ((caps.protocol != V2 || caps.package_context) && n.language == self.pin.id)
                     || n.module == input.module
                     || input.target_node_id.as_deref() == Some(n.id.as_str())
                     || n.kind.is_polyglot_resource()
@@ -815,6 +826,19 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 .get()
                 .map_or(PLUGIN_PROTOCOL_VERSION, |caps| caps.protocol.as_str()),
         );
+        if let Some(tool) = self
+            .capabilities
+            .get()
+            .and_then(|c| c.verifier_executable.as_deref())
+        {
+            feed(&mut h, tool);
+            feed(
+                &mut h,
+                crate::cache::compiler_digest(tool)
+                    .as_deref()
+                    .unwrap_or("missing"),
+            );
+        }
         feed(&mut h, &self.pin.id);
         feed(&mut h, &self.pin.expected_sha512.to_ascii_lowercase());
         let mut exts: Vec<String> = self
