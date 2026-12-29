@@ -23,6 +23,9 @@ pub(super) struct Args {
 enum Command {
     /// Preview a schema transition or apply the exact reviewed digest.
     Migrate(Box<Migration>),
+    /// Trace historical files and warm the disposable parse index.
+    #[command(visible_alias = "index")]
+    History(Box<History>),
     Source {
         #[command(subcommand)]
         action: Source,
@@ -67,6 +70,21 @@ enum Command {
         #[arg(long)]
         fixture: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args)]
+struct History {
+    /// Interpret only this Frontier and its predecessor.
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    at: Option<String>,
+    #[arg(long)]
+    from: Option<String>,
+    #[arg(long)]
+    to: Option<String>,
+    #[arg(long)]
+    format: Option<String>,
+    #[arg(long)]
+    path: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -244,6 +262,23 @@ impl Args {
         }
         let syncing = matches!(self.command, Command::Sync { .. });
         match self.command {
+            Command::History(args) => {
+                if !workspace {
+                    return Err("Expected an initialized workspace".into());
+                }
+                let ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
+                let rows = ws.plugin_history(
+                    args.at.as_deref().or(args.from.as_deref()),
+                    args.at.as_deref().or(args.to.as_deref()),
+                    args.format.as_deref(),
+                    args.path.as_deref(),
+                )?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&rows).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             Command::Migrate(args) => {
                 if !workspace {
                     return Err("Expected an initialized workspace".into());
