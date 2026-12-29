@@ -16,7 +16,6 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -81,45 +80,51 @@ pub fn file_to_ts_module(root: &Path, abs: &Path) -> ModuleName {
         .collect()
 }
 
-fn load_tsconfig_paths(source_dir: &Path) -> Vec<(String, PathBuf)> {
+fn load_tsconfig_paths(sources: &crate::Sources<'_>) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    let mut cur = Some(source_dir);
-    for _ in 0..4 {
-        let Some(dir) = cur else { break };
-        let cfg = dir.join("tsconfig.json");
-        if cfg.exists() {
-            if let Ok(raw) = fs::read_to_string(&cfg) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let base_url = json
-                        .get("compilerOptions")
-                        .and_then(|c| c.get("baseUrl"))
-                        .and_then(|b| b.as_str())
-                        .unwrap_or(".");
-                    let base_dir = dir.join(base_url);
-                    if let Some(paths) = json
-                        .get("compilerOptions")
-                        .and_then(|c| c.get("paths"))
-                        .and_then(|p| p.as_object())
-                    {
-                        for (alias, targets) in paths {
-                            if let Some(first) = targets
-                                .as_array()
-                                .and_then(|a| a.first())
-                                .and_then(|v| v.as_str())
-                            {
-                                let alias_prefix = alias.trim_end_matches('*').to_string();
-                                let target_prefix = first.trim_end_matches('*');
-                                out.push((alias_prefix, base_dir.join(target_prefix)));
-                            }
-                        }
-                    }
+    let Some(raw) = sources.get(Path::new("tsconfig.json")) else {
+        return out;
+    };
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) {
+        let base_url = json
+            .get("compilerOptions")
+            .and_then(|c| c.get("baseUrl"))
+            .and_then(|b| b.as_str())
+            .unwrap_or(".");
+        let base_dir = Path::new(base_url);
+        if let Some(paths) = json
+            .get("compilerOptions")
+            .and_then(|c| c.get("paths"))
+            .and_then(|p| p.as_object())
+        {
+            for (alias, targets) in paths {
+                if let Some(first) = targets
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                {
+                    let alias_prefix = alias.trim_end_matches('*').to_string();
+                    let target_prefix = first.trim_end_matches('*');
+                    out.push((alias_prefix, base_dir.join(target_prefix)));
                 }
             }
-            break;
         }
-        cur = dir.parent();
     }
     out
+}
+
+fn package_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut result = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => result.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if result.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(result)
 }
 
 fn resolve_import_target_module(
@@ -158,7 +163,7 @@ fn resolve_import_target_module(
         }
 
         for t in tries {
-            if let Ok(canon) = fs::canonicalize(&t) {
+            if let Some(canon) = package_path(&t) {
                 if let Some(m) = known_files.get(&canon) {
                     return Some(m.clone());
                 }
@@ -572,21 +577,20 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         &self,
         source_dir: &Path,
         ts_files: &[PathBuf],
+        sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
-        let tsconfig_paths = load_tsconfig_paths(source_dir);
+        let tsconfig_paths = load_tsconfig_paths(sources);
         let mut known_files = BTreeMap::new();
         for f in ts_files {
-            if let Ok(c) = fs::canonicalize(f) {
-                known_files.insert(c, file_to_ts_module(source_dir, f));
-            }
+            known_files.insert(f.clone(), file_to_ts_module(source_dir, f));
         }
 
         let parse_one =
             |abs: &Path| -> Result<(PathBuf, String, ModuleName, ParsedTsFile), String> {
                 let rel = rel_posix(source_dir, abs);
                 let module = file_to_ts_module(source_dir, abs);
-                let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-                let parsed = parse_ts_with_oxc(&rel, &src);
+                let src = *sources.get(abs).ok_or("Missing source")?;
+                let parsed = parse_ts_with_oxc(&rel, src);
                 Ok((abs.to_path_buf(), rel, module, parsed))
             };
 
@@ -1151,4 +1155,28 @@ pub fn merge_script_units(source: &str) -> Result<ket_lang::source_merge::Units,
         },
         _ => Units::Lines,
     })
+}
+
+#[test]
+fn resolves_only_in_memory_package_imports() {
+    let config = crate::Sources::from([(
+        PathBuf::from("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    )]);
+    let aliases = load_tsconfig_paths(&config);
+    let known = BTreeMap::from([(PathBuf::from("src/lib/index.ts"), String::from("lib"))]);
+    let resolve = |specifier| {
+        resolve_import_target_module(
+            Path::new("src"),
+            Path::new("src/pages/home.ts"),
+            specifier,
+            &aliases,
+            &known,
+        )
+    };
+    for path in ["@/lib", "../lib", "../lib/index.js"] {
+        assert_eq!(resolve(path).as_deref(), Some("lib"));
+    }
+    assert_eq!(resolve("../../../src/lib"), None);
+    assert_eq!(resolve("@/missing"), None);
 }

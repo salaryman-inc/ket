@@ -9,7 +9,6 @@ use ket_core::{
 };
 use ket_lang::registry::{LanguageBindRequest, LanguageBindResult, LanguageIngestOutput};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::thread;
 
@@ -423,12 +422,13 @@ impl crate::Adapter for RustLanguageAdapter {
         &self,
         source_dir: &Path,
         files: &[std::path::PathBuf],
+        sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
         let parse_one = |abs: &Path| -> Result<(String, ModuleName, ParsedRustFile), String> {
             let rel = rel_posix(source_dir, abs);
             let module = file_to_rust_mod(source_dir, abs);
-            let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-            let parsed = parse_rust_source(&src);
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let parsed = parse_rust_source(src);
             Ok((rel, module, parsed))
         };
 

@@ -1533,7 +1533,6 @@ dependencies = [
  "ket-lang",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -1547,7 +1546,6 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
- "tempfile",
 ]
 
 [[package]]
@@ -1559,7 +1557,6 @@ dependencies = [
  "ket-lang-ts",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -1574,7 +1571,6 @@ dependencies = [
  "oxc_span",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

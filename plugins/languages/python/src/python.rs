@@ -11,7 +11,6 @@ use ket_lang::registry::{
     BoundSymbol, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 fn normalize_py_ws(s: &str) -> String {
@@ -82,6 +81,7 @@ impl crate::Adapter for PythonLanguageAdapter {
         &self,
         source_dir: &Path,
         files: &[std::path::PathBuf],
+        sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
         let mut parsed_files = Vec::new();
         let mut mod_lookup: BTreeMap<ModuleName, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
@@ -96,9 +96,9 @@ impl crate::Adapter for PythonLanguageAdapter {
                 .replace('\\', "/");
             let module = rel.strip_suffix(".py").unwrap_or(&rel).replace('/', "__");
             modules.insert(module.clone());
-            let src = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-            let (parsed_imports, raw_imports) = parse_py_imports_detailed(&src);
-            let defs = parse_py_items(&src);
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let (parsed_imports, raw_imports) = parse_py_imports_detailed(src);
+            let defs = parse_py_items(src);
             for item in &defs {
                 if item.kind == NodeKind::Statement && item.name.starts_with("__stmt_") {
                     continue;

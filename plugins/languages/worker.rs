@@ -7,10 +7,17 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+type Sources<'a> = std::collections::BTreeMap<PathBuf, &'a str>;
+
 trait Adapter {
     fn id(&self) -> &str;
     fn extensions(&self) -> Vec<&str>;
-    fn ingest_files(&self, root: &Path, files: &[PathBuf]) -> Result<LanguageIngestOutput, String>;
+    fn ingest_files(
+        &self,
+        root: &Path,
+        files: &[PathBuf],
+        sources: &Sources<'_>,
+    ) -> Result<LanguageIngestOutput, String>;
     fn bind_edit(
         &self,
         graph: &SemanticGraph,
@@ -63,25 +70,28 @@ fn dispatch(
         }
         "plugin/parse_next" if !pending.is_empty() => Ok(parse_page(pending)),
         "plugin/parse_files" => {
-            let dir = tempfile::tempdir_in(".").map_err(|e| e.to_string())?;
             let files = p["files"].as_array().ok_or("Missing files")?;
-            let mut root = dir.path().to_owned();
+            let mut sources = Sources::new();
+            let mut root = PathBuf::new();
             if let Some(config) = p["config"]["text"].as_str() {
-                ket_lang::write_output_file(dir.path(), "tsconfig.json", config)?;
+                sources.insert(PathBuf::from("tsconfig.json"), config);
                 if let Some(prefix) = p["config"]["root"].as_str().filter(|s| !s.is_empty()) {
-                    root = ket_lang::output_path(dir.path(), prefix)?;
+                    ket_core::validate_relative_path(prefix)?;
+                    root.push(prefix);
                 }
             }
-            let mut paths = Vec::new();
+            let mut paths = Vec::with_capacity(files.len());
             for f in files {
-                paths.push(ket_lang::write_output_file(
-                    &root,
-                    f["filePath"].as_str().ok_or("Missing path")?,
-                    f["source"].as_str().ok_or("Missing source")?,
-                )?);
+                let name = f["filePath"].as_str().ok_or("Missing path")?;
+                ket_core::validate_relative_path(name)?;
+                let path = root.join(name);
+                let source = f["source"].as_str().ok_or("Missing source")?;
+                if sources.insert(path.clone(), source).is_some() {
+                    return Err(format!("Duplicate source path: {name}"));
+                }
+                paths.push(path);
             }
-
-            let result = adapter.ingest_files(&root, &paths)?;
+            let result = adapter.ingest_files(&root, &paths, &sources)?;
             let mut by_file = std::collections::BTreeMap::new();
             for n in result.graph.nodes.values() {
                 by_file

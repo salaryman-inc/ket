@@ -11,7 +11,6 @@ use ket_lang::tauri_bridge::extract_tauri_invoke_calls;
 use ket_lang_ts::ts::{bind_ts_body, extract_ts_contract, parse_ts_with_oxc};
 use ket_lang_ts::ts_scope::render_ts_node_capture_safe;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 pub(crate) struct ParsedSvelteSfc {
@@ -280,6 +279,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
         &self,
         source_dir: &Path,
         files: &[std::path::PathBuf],
+        sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
         let mut nodes = Vec::new();
         let mut total_edges = 0;
@@ -290,8 +290,8 @@ impl crate::Adapter for SvelteLanguageAdapter {
             let module = file_to_svelte_mod(source_dir, abs);
             modules.push(module.clone());
 
-            let raw = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-            let sfc = split_svelte_sfc(&raw);
+            let raw = *sources.get(abs).ok_or("Missing source")?;
+            let sfc = split_svelte_sfc(raw);
             let parsed = parse_ts_with_oxc("__svelte__.ts", &sfc.script_content);
 
             let external_imports: Vec<ExternalImport> = parsed
