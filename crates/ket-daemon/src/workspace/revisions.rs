@@ -326,6 +326,35 @@ impl KetWorkspaceServer {
                 self.conflict_feedback(&p);
             }
         }
+        for incomplete in self.tracks.incomplete_proposals() {
+            let needs_emit = if let Some(h) = self.proposal_journal.get_mut(&incomplete.slug) {
+                if h.verification == "passed" {
+                    h.verification = "pending".into();
+                }
+                let already_reported = h.events.last().is_some_and(|ev| {
+                    ev.event_type == "proposal.refresh_incomplete"
+                        && ev.payload["targetBaseFrontier"]
+                            == json!(incomplete.target_base_frontier)
+                });
+                !already_reported
+            } else {
+                false
+            };
+            if needs_emit {
+                self.feedback(
+                    &incomplete.slug,
+                    "refresh_incomplete",
+                    json!({
+                        "gate": "compatibility",
+                        "refreshComplete": false,
+                        "currentBaseFrontier": incomplete.current_base_frontier,
+                        "targetBaseFrontier": incomplete.target_base_frontier,
+                        "reason": incomplete.reason,
+                        "retryGuidance": "Resolve the Track materialization or budget issue and refresh again"
+                    }),
+                );
+            }
+        }
     }
 
     pub(super) fn record_approval(&mut self, slug: &str, record: ProposalApprovalRecord) {
@@ -540,15 +569,23 @@ impl KetWorkspaceServer {
         let h = &self.proposal_journal[slug];
         let current = h.current();
         let mut gates = vec![];
+        let incomplete_refresh = self
+            .tracks
+            .incomplete_proposals()
+            .into_iter()
+            .find(|item| item.slug == slug);
+        let refresh_complete = incomplete_refresh.is_none();
         let state = if let Some(p) = self.tracks.proposals.get(slug) {
-            let track = &self.tracks.tracks[&p.base_track];
+            let track = self.tracks.tracks.get(&p.base_track);
             if !p.clean
                 || p.patch_ids != current.patch_ids
-                || self.tracks.check_proposal_integrate_from(p, track).is_err()
+                || !refresh_complete
+                || track.is_none_or(|t| self.tracks.check_proposal_integrate_from(p, t).is_err())
             {
                 gates.push("compatibility");
             }
-            if h.changes_requested || (track.require_approval && self.eligible_review(p).is_none())
+            if h.changes_requested
+                || track.is_some_and(|t| t.require_approval && self.eligible_review(p).is_none())
             {
                 gates.push("review");
             }
@@ -584,10 +621,15 @@ impl KetWorkspaceServer {
         let cursor = events.last().map_or(offset as u64, |e| e.seq);
         let mut value = json!({
             "ok":true, "slug":slug, "outcome":h.outcome, "state":state,
+            "stateKind": ket_core::RefreshStateKind::Confirmed,
+            "refreshComplete": refresh_complete,
             "currentRevision":current.revision, "targetFrontier":h.frontier,
             "timings":h.decision.timings(),"outstandingGates":gates, "verification":h.verification, "revisions":h.revisions,
             "events":events, "cursor":cursor, "hasMore":cursor<h.events.len() as u64
         });
+        if let Some(incomplete) = incomplete_refresh {
+            value["incompleteRefresh"] = json!(incomplete);
+        }
         self.redaction_snapshot().redact_json_value(&mut value);
         value
     }

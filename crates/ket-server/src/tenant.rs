@@ -4531,21 +4531,17 @@ impl TenantManager {
             )));
         }
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
-        mgr.restore_persisted_state(repo.track_state.clone());
+        mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
         let base_track = mgr.default_proposal_base(req.base_track.as_deref());
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
-            !i.goals.is_empty()
-                || repo
-                    .track_state
-                    .patch_catalog
-                    .values()
-                    .any(|p| p.goal_id.is_some())
+            !i.goals.is_empty() || mgr.patch_catalog.values().any(|p| p.goal_id.is_some())
         }) {
             let entries = self.load_repo_audit_entries(&ns, &repo)?;
             let patches: Vec<_> = entries
                 .iter()
-                .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
+                .filter(|e| !excised.contains(&e.patch.id))
                 .map(|e| &e.patch)
                 .collect();
             inv.guard_selection(&req.patch_ids, &base_track, &patches, &mgr.base_graph)
@@ -4571,7 +4567,7 @@ impl TenantManager {
             if repo.restrictions.held.contains_key(pid) {
                 return Err(TenantError::Forbidden("Patch held".into()));
             }
-            if repo.track_state.excised_patch_ids.contains(pid) {
+            if excised.contains(pid) {
                 return Err(TenantError::BadRequest(format!(
                     "Patch '{pid}' has been excised in '{ns}'"
                 )));
@@ -4612,7 +4608,8 @@ impl TenantManager {
                 req.patch_ids,
             )
             .map_err(TenantError::BadRequest)?;
-        repo.track_state = mgr.export_persisted_state();
+        repo.track_state = mgr.into_persisted_state();
+        repo.track_state.excised_patch_ids = excised;
         repo.invalidate_changed_submissions();
         let staged = vec![PendingRepoEvent::public(
             ns,
@@ -4969,12 +4966,14 @@ impl TenantManager {
         };
 
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
-        mgr.restore_persisted_state(repo.track_state.clone());
+        mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
         let prop = mgr
             .record_proposal_approval(slug, record)
             .map_err(TenantError::Forbidden)?;
-        repo.track_state = mgr.export_persisted_state();
+        repo.track_state = mgr.into_persisted_state();
+        repo.track_state.excised_patch_ids = excised;
         repo.intake.feedback(slug, "approved");
         let integrated = self.finish_verified_proposal(&mut repo, slug)?;
         let mut staged = Vec::new();

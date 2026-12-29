@@ -928,6 +928,7 @@ impl TenantManager {
         let crl = self.ca.checked_crl()?;
         let keys = proposal_keys(repo, slug);
         let workspace = super::hosted_workspace_id(&repo.org, &repo.repo);
+        let mut approved_by: Option<(String, String)> = None;
         for r in &p.approvals {
             let who = &r.approver_id;
             let Some(key) = keys.get(who) else { continue };
@@ -967,20 +968,26 @@ impl TenantManager {
             if !key.verify_bytes(&bytes, &r.signature) {
                 continue;
             }
-            let mut mgr = TrackManager::new(genesis);
-            mgr.restore_persisted_state(repo.track_state.clone());
-            if let Some(item) = repo.intake.items.get(slug) {
-                for patch in &item.patches {
-                    mgr.record_patch(patch.clone());
-                }
-            }
-            mgr.integrate_proposal(slug, &p.base_track, who)
-                .map_err(TenantError::Conflict)?;
-            repo.track_state = mgr.into_persisted_state();
-            repo.intake.feedback(slug, "integrated");
-            repo.invalidate_changed_submissions();
-            return Ok(true);
+            approved_by = Some((p.base_track.clone(), who.clone()));
+            break;
         }
-        Ok(false)
+        let Some((base_track, who)) = approved_by else {
+            return Ok(false);
+        };
+        let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
+        let mut mgr = TrackManager::new(genesis);
+        mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
+        if let Some(item) = repo.intake.items.get(slug) {
+            for patch in &item.patches {
+                mgr.record_patch(patch.clone());
+            }
+        }
+        mgr.integrate_proposal(slug, &base_track, &who)
+            .map_err(TenantError::Conflict)?;
+        repo.track_state = mgr.into_persisted_state();
+        repo.track_state.excised_patch_ids = excised;
+        repo.intake.feedback(slug, "integrated");
+        repo.invalidate_changed_submissions();
+        Ok(true)
     }
 }

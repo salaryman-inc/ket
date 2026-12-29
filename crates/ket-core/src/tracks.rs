@@ -1,12 +1,20 @@
-use crate::algebra::apply_patch_set;
-use crate::graph::SemanticGraph;
+use crate::algebra::{apply_patch_set, apply_patch_set_conflicts_only};
+use crate::graph::{visit_contract_refs, visit_graph_op_refs, visit_node_refs, SemanticGraph};
 use crate::secrets::validate_scope_id;
 use crate::types::{
-    CausalConflict, CausalPatch, FrontierId, PatchId, StructuralConflict, SuperpositionNode,
+    Assumption, CausalConflict, CausalPatch, FrontierId, GraphOp, NodeId, PatchId, QueryKind,
+    StructuralConflict, SuperpositionNode,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use std::thread;
+
+const MAX_TRACK_SNAPSHOT_CACHE_ENTRIES: usize = 64;
+const PARALLEL_REFRESH_THRESHOLD: usize = 256;
+const MIN_PARALLEL_PROPOSALS_PER_WORKER: usize = 128;
+const DEFAULT_MAX_REFRESH_PARALLELISM: usize = 8;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(v: &bool) -> bool {
@@ -637,6 +645,444 @@ impl PersistedTrackState {
     }
 }
 
+/// Whether a proposal refresh result reflects confirmed Track state or a local speculative preview.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshStateKind {
+    #[default]
+    Confirmed,
+    Speculative,
+}
+
+/// Execution strategy and safety bounds for [`TrackManager::refresh_all_proposals_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshOptions {
+    pub reuse_shared_base: bool,
+    pub dependency_scoped: bool,
+    pub max_parallelism: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_proposals_budget: Option<usize>,
+}
+
+impl Default for RefreshOptions {
+    fn default() -> Self {
+        Self {
+            reuse_shared_base: true,
+            dependency_scoped: true,
+            max_parallelism: DEFAULT_MAX_REFRESH_PARALLELISM,
+            max_proposals_budget: None,
+        }
+    }
+}
+
+impl RefreshOptions {
+    /// Reference strategy without shared-base caching, dependency skipping, or parallelism.
+    pub const fn reference() -> Self {
+        Self {
+            reuse_shared_base: false,
+            dependency_scoped: false,
+            max_parallelism: 1,
+            max_proposals_budget: None,
+        }
+    }
+
+    /// Strategy reusing a shared base per identical snapshot while evaluating all proposals sequentially.
+    pub const fn shared_base_only() -> Self {
+        Self {
+            reuse_shared_base: true,
+            dependency_scoped: false,
+            max_parallelism: 1,
+            max_proposals_budget: None,
+        }
+    }
+
+    /// Strategy combining shared base reuse and dependency-scoped skipping sequentially.
+    pub const fn dependency_scoped_serial() -> Self {
+        Self {
+            reuse_shared_base: true,
+            dependency_scoped: true,
+            max_parallelism: 1,
+            max_proposals_budget: None,
+        }
+    }
+}
+
+/// Reason a proposal could not be refreshed to its target Track frontier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "detail")]
+pub enum IncompleteRefreshReason {
+    UnknownBaseTrack,
+    BaseMaterializationFailed(String),
+    BudgetExceeded,
+}
+
+/// Explicit record for a proposal whose refresh did not complete to the current Track frontier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncompleteProposalRefresh {
+    pub slug: String,
+    pub base_track: String,
+    pub current_base_frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_base_frontier: Option<FrontierId>,
+    pub reason: IncompleteRefreshReason,
+}
+
+/// Structured telemetry and completeness report emitted by a proposal refresh pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshReport {
+    pub state_kind: RefreshStateKind,
+    pub complete: bool,
+    pub total_proposals: usize,
+    pub refreshed_count: usize,
+    pub unchanged_count: usize,
+    pub dependency_reused_count: usize,
+    pub recomputed_count: usize,
+    pub base_materializations: usize,
+    pub base_cache_hits: usize,
+    pub proposal_evaluations: usize,
+    pub parallel_workers_used: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_proposals: Vec<IncompleteProposalRefresh>,
+}
+
+/// Speculative per-proposal evaluation preview against a candidate Track state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeculativeProposalResult {
+    pub slug: String,
+    pub base_track: String,
+    pub confirmed_base_frontier: FrontierId,
+    pub speculative_base_frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub patch_ids_digest: String,
+    pub clean: bool,
+    pub conflict_count: usize,
+    pub structural_conflicts: usize,
+    pub superpositions: usize,
+    pub causal_conflicts: usize,
+    pub would_invalidate_approvals: bool,
+    pub dependency_reused: bool,
+    pub state_kind: RefreshStateKind,
+}
+
+/// Speculative refresh report computed without mutating confirmed [`TrackManager`] state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeculativeRefreshReport {
+    pub state_kind: RefreshStateKind,
+    pub complete: bool,
+    pub candidate_frontiers: BTreeMap<String, FrontierId>,
+    pub results: Vec<SpeculativeProposalResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete_proposals: Vec<IncompleteProposalRefresh>,
+    pub base_materializations: usize,
+    pub base_cache_hits: usize,
+    pub dependency_reused_count: usize,
+    pub recomputed_count: usize,
+    pub proposal_evaluations: usize,
+    pub parallel_workers_used: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ProposalDependencyFootprint {
+    force_recompute: bool,
+    has_query_assumption: bool,
+    has_remove: bool,
+    dep_nodes: Vec<NodeId>,
+    dep_modules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TrackDeltaImpact {
+    force_recompute_all: bool,
+    delta_patch_ids: HashSet<PatchId>,
+    mutated_nodes: HashSet<NodeId>,
+    referenced_nodes: HashSet<NodeId>,
+    touched_modules: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ProposalEvalCache {
+    base_track: String,
+    evaluated_frontier: FrontierId,
+    evaluated_patch_ids: Vec<PatchId>,
+    catalog_epoch: u64,
+    clean: bool,
+    conflict_count: usize,
+    footprint: ProposalDependencyFootprint,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSnapshot {
+    hash: [u8; 64],
+    patch_ids: Vec<PatchId>,
+    graph: SemanticGraph,
+}
+
+#[derive(Debug, Default)]
+struct TrackRuntimeCache {
+    catalog_epoch: u64,
+    snapshots: Vec<CachedSnapshot>,
+    last_known_tracks: BTreeMap<String, (FrontierId, Vec<PatchId>)>,
+    eval_cache: HashMap<String, ProposalEvalCache>,
+    missing_proposal_patches: BTreeSet<PatchId>,
+    last_refresh_report: Option<RefreshReport>,
+}
+
+fn patch_ids_digest_bytes(patch_ids: &[PatchId]) -> [u8; 64] {
+    let mut h = Sha512::new();
+    h.update(b"ket-track-snapshot-v1:");
+    h.update((patch_ids.len() as u64).to_be_bytes());
+    for pid in patch_ids {
+        h.update((pid.len() as u64).to_be_bytes());
+        h.update(pid.as_bytes());
+    }
+    h.finalize().into()
+}
+
+impl TrackRuntimeCache {
+    fn invalidate_all(&mut self) {
+        self.catalog_epoch = self.catalog_epoch.saturating_add(1);
+        self.snapshots.clear();
+        self.last_known_tracks.clear();
+        self.eval_cache.clear();
+        self.missing_proposal_patches.clear();
+    }
+
+    fn get_exact(&mut self, patch_ids: &[PatchId]) -> Option<SemanticGraph> {
+        let hash = patch_ids_digest_bytes(patch_ids);
+        let idx = self
+            .snapshots
+            .iter()
+            .position(|entry| entry.hash == hash && entry.patch_ids == patch_ids)?;
+        let entry = self.snapshots.remove(idx);
+        let graph = entry.graph.clone();
+        self.snapshots.push(entry);
+        Some(graph)
+    }
+
+    fn peek_exact(&self, patch_ids: &[PatchId]) -> Option<SemanticGraph> {
+        let hash = patch_ids_digest_bytes(patch_ids);
+        self.snapshots
+            .iter()
+            .find(|entry| entry.hash == hash && entry.patch_ids == patch_ids)
+            .map(|entry| entry.graph.clone())
+    }
+
+    fn longest_prefix(&self, patch_ids: &[PatchId]) -> Option<(usize, SemanticGraph)> {
+        let mut best: Option<(usize, &SemanticGraph)> = None;
+        for entry in &self.snapshots {
+            let len = entry.patch_ids.len();
+            if len < patch_ids.len()
+                && best.is_none_or(|(best_len, _)| len > best_len)
+                && patch_ids.starts_with(&entry.patch_ids)
+            {
+                best = Some((len, &entry.graph));
+            }
+        }
+        best.map(|(len, g)| (len, g.clone()))
+    }
+
+    fn put_snapshot(&mut self, patch_ids: &[PatchId], graph: SemanticGraph) {
+        let hash = patch_ids_digest_bytes(patch_ids);
+        if let Some(idx) = self
+            .snapshots
+            .iter()
+            .position(|entry| entry.hash == hash && entry.patch_ids == patch_ids)
+        {
+            self.snapshots.remove(idx);
+        } else if self.snapshots.len() >= MAX_TRACK_SNAPSHOT_CACHE_ENTRIES {
+            self.snapshots.remove(0);
+        }
+        self.snapshots.push(CachedSnapshot {
+            hash,
+            patch_ids: patch_ids.to_vec(),
+            graph,
+        });
+    }
+}
+
+fn compute_proposal_footprint(
+    prop_patch_ids: &[PatchId],
+    base_set: &HashSet<PatchId>,
+    catalog: &BTreeMap<PatchId, CausalPatch>,
+    base_graph: Option<&SemanticGraph>,
+) -> (ProposalDependencyFootprint, Vec<PatchId>) {
+    let mut dep_nodes = BTreeSet::new();
+    let mut dep_modules = BTreeSet::new();
+    let mut missing_patches = Vec::new();
+    let mut force_recompute = false;
+    let mut has_query_assumption = false;
+    let mut has_remove = false;
+
+    for pid in prop_patch_ids {
+        if base_set.contains(pid) {
+            continue;
+        }
+        let Some(patch) = catalog.get(pid) else {
+            force_recompute = true;
+            missing_patches.push(pid.clone());
+            continue;
+        };
+        if patch.intent.starts_with(crate::schema_change::PREFIX) {
+            force_recompute = true;
+        }
+        for op in &patch.mutates {
+            let target = op.target_node_id();
+            dep_nodes.insert(target.to_string());
+            visit_graph_op_refs(op, |ref_id| {
+                dep_nodes.insert(ref_id.to_string());
+            });
+            match op {
+                GraphOp::AddNode { node } => {
+                    dep_modules.insert(node.module.clone());
+                }
+                GraphOp::MoveNode { target_module, .. } => {
+                    dep_modules.insert(target_module.clone());
+                }
+                GraphOp::RenameSymbol { node_id, .. } => {
+                    if let Some(node) = base_graph.and_then(|g| g.get_node(node_id)) {
+                        dep_modules.insert(node.module.clone());
+                    } else if base_graph.is_none() {
+                        force_recompute = true;
+                    }
+                }
+                GraphOp::RemoveNode { .. } => {
+                    has_remove = true;
+                }
+                GraphOp::MutateBody { .. }
+                | GraphOp::ChangeContract { .. }
+                | GraphOp::SetProjection { .. }
+                | GraphOp::ResolveSuperposition { .. } => {}
+            }
+        }
+        for assumption in &patch.assumes {
+            match assumption {
+                Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                    dep_nodes.insert(node_id.clone());
+                }
+                Assumption::Query { query, target, .. } => {
+                    has_query_assumption = true;
+                    match query {
+                        QueryKind::ModuleNodes => {
+                            dep_modules.insert(target.clone());
+                        }
+                        QueryKind::Implementors | QueryKind::Callers => {
+                            dep_nodes.insert(target.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (
+        ProposalDependencyFootprint {
+            force_recompute,
+            has_query_assumption,
+            has_remove,
+            dep_nodes: dep_nodes.into_iter().collect(),
+            dep_modules: dep_modules.into_iter().collect(),
+        },
+        missing_patches,
+    )
+}
+
+fn record_patch_delta_impact(
+    impact: &mut TrackDeltaImpact,
+    current_graph: &SemanticGraph,
+    patch: &CausalPatch,
+) {
+    impact.delta_patch_ids.insert(patch.id.clone());
+    if patch.intent.starts_with(crate::schema_change::PREFIX) {
+        impact.force_recompute_all = true;
+        return;
+    }
+    for op in &patch.mutates {
+        let target = op.target_node_id();
+        impact.mutated_nodes.insert(target.to_string());
+        if let Some(old_node) = current_graph.get_node(target) {
+            if matches!(
+                op,
+                GraphOp::RemoveNode { .. }
+                    | GraphOp::RenameSymbol { .. }
+                    | GraphOp::MoveNode { .. }
+            ) {
+                impact.touched_modules.insert(old_node.module.clone());
+            }
+            for edge in &old_node.edges {
+                impact.referenced_nodes.insert(edge.to.clone());
+            }
+            visit_node_refs(old_node, |r| {
+                impact.referenced_nodes.insert(r.to_string());
+            });
+            visit_contract_refs(&old_node.contract, old_node.is_span_indexed(), |r| {
+                impact.referenced_nodes.insert(r.to_string());
+            });
+        }
+        visit_graph_op_refs(op, |r| {
+            impact.referenced_nodes.insert(r.to_string());
+        });
+        match op {
+            GraphOp::AddNode { node } => {
+                impact.touched_modules.insert(node.module.clone());
+            }
+            GraphOp::MoveNode { target_module, .. } => {
+                impact.touched_modules.insert(target_module.clone());
+            }
+            GraphOp::RemoveNode { .. }
+            | GraphOp::MutateBody { .. }
+            | GraphOp::ChangeContract { .. }
+            | GraphOp::RenameSymbol { .. }
+            | GraphOp::SetProjection { .. }
+            | GraphOp::ResolveSuperposition { .. } => {}
+        }
+    }
+}
+
+fn footprint_affected_by_delta(
+    prop_patch_ids: &[PatchId],
+    footprint: &ProposalDependencyFootprint,
+    delta: &TrackDeltaImpact,
+) -> bool {
+    if delta.force_recompute_all || footprint.force_recompute {
+        return true;
+    }
+    if prop_patch_ids
+        .iter()
+        .any(|pid| delta.delta_patch_ids.contains(pid))
+    {
+        return true;
+    }
+    if footprint
+        .dep_nodes
+        .iter()
+        .any(|nid| delta.mutated_nodes.contains(nid))
+    {
+        return true;
+    }
+    if footprint
+        .dep_modules
+        .iter()
+        .any(|m| delta.touched_modules.contains(m))
+    {
+        return true;
+    }
+    if (footprint.has_remove || footprint.has_query_assumption)
+        && footprint
+            .dep_nodes
+            .iter()
+            .any(|nid| delta.referenced_nodes.contains(nid))
+    {
+        return true;
+    }
+    false
+}
+
 pub struct TrackManager {
     pub base_graph: SemanticGraph,
     pub tracks: BTreeMap<String, TrackState>,
@@ -646,6 +1092,7 @@ pub struct TrackManager {
     pub default_proposal_base: Option<String>,
     proposal_hooks: Vec<Box<dyn ProposalHook>>,
     pub emitted_events: Vec<ProposalEvent>,
+    runtime_cache: RwLock<TrackRuntimeCache>,
 }
 
 impl std::fmt::Debug for TrackManager {
@@ -685,6 +1132,13 @@ impl TrackManager {
         for (name, def) in &effective.definitions {
             tracks.insert(name.clone(), TrackState::from_definition(name, def));
         }
+        let mut last_known_tracks = BTreeMap::new();
+        for (name, state) in &tracks {
+            last_known_tracks.insert(
+                name.clone(),
+                (state.frontier_label(), state.patch_ids.clone()),
+            );
+        }
         let mut mgr = Self {
             base_graph,
             tracks,
@@ -694,6 +1148,10 @@ impl TrackManager {
             default_proposal_base: effective.default_proposal_base,
             proposal_hooks: Vec::new(),
             emitted_events: Vec::new(),
+            runtime_cache: RwLock::new(TrackRuntimeCache {
+                last_known_tracks,
+                ..TrackRuntimeCache::default()
+            }),
         };
         mgr.normalize_defaults();
         Ok(mgr)
@@ -736,8 +1194,7 @@ impl TrackManager {
             .collect();
         TracksConfig {
             default_landing: Some(self.default_landing(None)).filter(|s| !s.is_empty()),
-            default_proposal_base: Some(self.default_proposal_base(None))
-                .filter(|s| !s.is_empty()),
+            default_proposal_base: Some(self.default_proposal_base(None)).filter(|s| !s.is_empty()),
             definitions,
         }
     }
@@ -835,11 +1292,7 @@ impl TrackManager {
         if let Some(gated) = self.tracks.values().find(|t| t.require_approval) {
             return gated.name.clone();
         }
-        self.tracks
-            .keys()
-            .next_back()
-            .cloned()
-            .unwrap_or_default()
+        self.tracks.keys().next_back().cloned().unwrap_or_default()
     }
 
     /// Return the tracks whose `integrateFrom` references `name`.
@@ -881,16 +1334,18 @@ impl TrackManager {
             state.frontier_index = state.patch_ids.len();
         }
         self.tracks.insert(name.to_string(), state.clone());
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            cache.last_known_tracks.insert(
+                name.to_string(),
+                (state.frontier_label(), state.patch_ids.clone()),
+            );
+        }
         self.normalize_defaults();
         Ok(state)
     }
 
     /// Update declarative gate fields on an existing track, failing closed on cycles or bad refs.
-    pub fn update_track(
-        &mut self,
-        name: &str,
-        update: TrackUpdate,
-    ) -> Result<TrackState, String> {
+    pub fn update_track(&mut self, name: &str, update: TrackUpdate) -> Result<TrackState, String> {
         let existing = self
             .tracks
             .get(name)
@@ -1012,7 +1467,85 @@ impl TrackManager {
     }
 
     pub fn record_patch(&mut self, patch: CausalPatch) {
-        self.patch_catalog.insert(patch.id.clone(), patch);
+        let id = patch.id.clone();
+        let overwritten = self
+            .patch_catalog
+            .get(&id)
+            .is_some_and(|existing| existing != &patch);
+        self.patch_catalog.insert(id.clone(), patch);
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            if overwritten || cache.missing_proposal_patches.contains(&id) {
+                cache.invalidate_all();
+            }
+        }
+    }
+
+    /// Clear runtime snapshot and dependency caches without altering persisted Track state.
+    pub fn clear_runtime_cache(&mut self) {
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            cache.snapshots.clear();
+            cache.eval_cache.clear();
+            cache.missing_proposal_patches.clear();
+        }
+    }
+
+    /// Return the report recorded by the most recent proposal refresh pass, if any.
+    pub fn last_refresh_report(&self) -> Option<RefreshReport> {
+        self.runtime_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.last_refresh_report.clone())
+    }
+
+    /// Return every active proposal currently behind its base Track frontier or referencing a missing Track.
+    pub fn incomplete_proposals(&self) -> Vec<IncompleteProposalRefresh> {
+        let cached_reasons: HashMap<String, IncompleteRefreshReason> = self
+            .runtime_cache
+            .read()
+            .ok()
+            .and_then(|cache| {
+                cache.last_refresh_report.as_ref().map(|r| {
+                    r.incomplete_proposals
+                        .iter()
+                        .map(|item| (item.slug.clone(), item.reason.clone()))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (slug, prop) in &self.proposals {
+            match self.tracks.get(&prop.base_track) {
+                None => out.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: None,
+                    reason: IncompleteRefreshReason::UnknownBaseTrack,
+                }),
+                Some(track) => {
+                    let target = track.frontier_label();
+                    if prop.base_frontier != target {
+                        let reason =
+                            cached_reasons.get(slug).cloned().unwrap_or_else(|| {
+                                match self.materialize_graph(&track.patch_ids) {
+                                    Ok(_) => IncompleteRefreshReason::BudgetExceeded,
+                                    Err(err) => {
+                                        IncompleteRefreshReason::BaseMaterializationFailed(err)
+                                    }
+                                }
+                            });
+                        out.push(IncompleteProposalRefresh {
+                            slug: slug.clone(),
+                            base_track: prop.base_track.clone(),
+                            current_base_frontier: prop.base_frontier.clone(),
+                            target_base_frontier: Some(target),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn set_require_approval(
@@ -1119,7 +1652,36 @@ impl TrackManager {
         track_name: &str,
         patch: CausalPatch,
     ) -> Result<String, String> {
-        self.land_in_track_with(track_name, patch, |_, _| Ok(()))
+        let track_ref = self
+            .tracks
+            .get(track_name)
+            .ok_or_else(|| format!("Unknown track: {track_name}"))?;
+        if track_ref.require_approval && !patch.co_signed {
+            return Err(format!(
+                "Direct landing into {track_name} requires independent approval; use proposal integration or a verified co-signature"
+            ));
+        }
+        let existing_ids = track_ref.patch_ids.clone();
+        let patch_id = patch.id.clone();
+        self.record_patch(patch);
+        if !existing_ids.contains(&patch_id) {
+            let mut candidate_ids = existing_ids;
+            candidate_ids.push(patch_id);
+            let _ = self.materialize_graph(&candidate_ids)?;
+            let track = self
+                .tracks
+                .get_mut(track_name)
+                .ok_or_else(|| format!("Unknown track: {track_name}"))?;
+            track.patch_ids = candidate_ids;
+            track.frontier_index += 1;
+        }
+        let label = self
+            .tracks
+            .get(track_name)
+            .ok_or_else(|| format!("Unknown track: {track_name}"))?
+            .frontier_label();
+        self.refresh_all_proposals();
+        Ok(label)
     }
 
     /// Land `patch` into `track_name`, invoking `after_step` after each replayed patch
@@ -1199,13 +1761,212 @@ impl TrackManager {
             .frontier_label();
         if !self.proposals.is_empty() {
             self.refresh_all_proposals();
+        } else if let Some(track) = self.tracks.get(track_name) {
+            let frontier = track.frontier_label();
+            let ids = track.patch_ids.clone();
+            if let Ok(cache) = self.runtime_cache.get_mut() {
+                cache
+                    .last_known_tracks
+                    .insert(track_name.to_string(), (frontier, ids));
+            }
         }
         Ok(label)
     }
 
-    /// Materialize a track graph by applying its ordered patch history sequentially.
+    /// Materialize a track graph by applying its ordered patch history sequentially,
+    /// reusing cached prefix and exact snapshots when available.
     pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
+        self.materialize_graph_counted(patch_ids, true)
+            .map(|(graph, _, _)| graph)
+    }
+
+    fn materialize_graph_fresh(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
         self.materialize_graph_with(patch_ids, |_, _| Ok(()))
+    }
+
+    fn materialize_graph_counted(
+        &self,
+        patch_ids: &[PatchId],
+        use_cache: bool,
+    ) -> Result<(SemanticGraph, bool, bool), String> {
+        if !use_cache {
+            let graph = self.materialize_graph_fresh(patch_ids)?;
+            return Ok((graph, true, false));
+        }
+        if patch_ids.is_empty() {
+            return Ok((self.base_graph.clone(), false, true));
+        }
+        if let Ok(mut cache) = self.runtime_cache.write() {
+            if let Some(hit) = cache.get_exact(patch_ids) {
+                return Ok((hit, false, true));
+            }
+        }
+        let prefix = self
+            .runtime_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.longest_prefix(patch_ids));
+        let (mut graph, start_idx) = match prefix {
+            Some((len, cached)) => (cached, len),
+            None => (self.base_graph.clone(), 0),
+        };
+        for pid in &patch_ids[start_idx..] {
+            let Some(p) = self.patch_catalog.get(pid) else {
+                continue;
+            };
+            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            if !res.structural_conflicts.is_empty()
+                || !res.superpositions.is_empty()
+                || !res.causal_conflicts.is_empty()
+            {
+                return Err(format!(
+                    "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                    res.structural_conflicts.len(),
+                    res.superpositions.len(),
+                    res.causal_conflicts.len()
+                ));
+            }
+            graph = res.graph;
+        }
+        if let Ok(mut cache) = self.runtime_cache.write() {
+            cache.put_snapshot(patch_ids, graph.clone());
+        }
+        Ok((graph, true, false))
+    }
+
+    fn materialize_graph_with_overlay(
+        &self,
+        patch_ids: &[PatchId],
+        overlay: &HashMap<&str, &CausalPatch>,
+        use_cache: bool,
+    ) -> Result<(SemanticGraph, bool, bool), String> {
+        let touches_overlay = patch_ids
+            .iter()
+            .any(|pid| overlay.contains_key(pid.as_str()));
+        if !touches_overlay {
+            return self.materialize_graph_counted(patch_ids, use_cache);
+        }
+        let prefix = if use_cache {
+            let first_overlay = patch_ids
+                .iter()
+                .position(|pid| overlay.contains_key(pid.as_str()))
+                .unwrap_or(0);
+            let clean_prefix = &patch_ids[..first_overlay];
+            if clean_prefix.is_empty() {
+                None
+            } else {
+                self.runtime_cache.read().ok().and_then(|cache| {
+                    cache
+                        .peek_exact(clean_prefix)
+                        .map(|g| (clean_prefix.len(), g))
+                        .or_else(|| cache.longest_prefix(clean_prefix))
+                })
+            }
+        } else {
+            None
+        };
+        let (mut graph, start_idx) = match prefix {
+            Some((len, cached)) => (cached, len),
+            None => (self.base_graph.clone(), 0),
+        };
+        for pid in &patch_ids[start_idx..] {
+            let patch = overlay
+                .get(pid.as_str())
+                .copied()
+                .or_else(|| self.patch_catalog.get(pid));
+            let Some(p) = patch else {
+                continue;
+            };
+            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            if !res.structural_conflicts.is_empty()
+                || !res.superpositions.is_empty()
+                || !res.causal_conflicts.is_empty()
+            {
+                return Err(format!(
+                    "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                    res.structural_conflicts.len(),
+                    res.superpositions.len(),
+                    res.causal_conflicts.len()
+                ));
+            }
+            graph = res.graph;
+        }
+        Ok((graph, true, false))
+    }
+
+    fn compute_delta_impact_overlay(
+        &self,
+        prev_patch_ids: &[PatchId],
+        new_patch_ids: &[PatchId],
+        overlay: &HashMap<&str, &CausalPatch>,
+        use_cache: bool,
+    ) -> Result<(SemanticGraph, SemanticGraph, TrackDeltaImpact, usize, usize), String> {
+        let (prev_graph, prev_mat, prev_hit) =
+            self.materialize_graph_with_overlay(prev_patch_ids, overlay, use_cache)?;
+        let delta_ids = &new_patch_ids[prev_patch_ids.len()..];
+        let mut impact = TrackDeltaImpact::default();
+        let mut mats = usize::from(prev_mat);
+        let mut hits = usize::from(prev_hit);
+
+        if delta_ids.is_empty() {
+            return Ok((prev_graph.clone(), prev_graph, impact, mats, hits));
+        }
+
+        if delta_ids.len() == 1 {
+            let pid = &delta_ids[0];
+            if let Some(patch) = overlay
+                .get(pid.as_str())
+                .copied()
+                .or_else(|| self.patch_catalog.get(pid))
+            {
+                record_patch_delta_impact(&mut impact, &prev_graph, patch);
+            } else {
+                impact.delta_patch_ids.insert(pid.clone());
+                impact.force_recompute_all = true;
+            }
+            let (new_graph, new_mat, new_hit) =
+                self.materialize_graph_with_overlay(new_patch_ids, overlay, use_cache)?;
+            mats += usize::from(new_mat);
+            hits += usize::from(new_hit);
+            return Ok((prev_graph, new_graph, impact, mats, hits));
+        }
+
+        let mut cur_graph = prev_graph.clone();
+        for pid in delta_ids {
+            let patch = overlay
+                .get(pid.as_str())
+                .copied()
+                .or_else(|| self.patch_catalog.get(pid));
+            let Some(p) = patch else {
+                impact.delta_patch_ids.insert(pid.clone());
+                impact.force_recompute_all = true;
+                continue;
+            };
+            record_patch_delta_impact(&mut impact, &cur_graph, p);
+            let res = apply_patch_set(&cur_graph, std::slice::from_ref(p));
+            if !res.structural_conflicts.is_empty()
+                || !res.superpositions.is_empty()
+                || !res.causal_conflicts.is_empty()
+            {
+                return Err(format!(
+                    "Cannot materialize graph cleanly at patch {pid}: {} structural, {} superpositions, {} causal conflicts",
+                    res.structural_conflicts.len(),
+                    res.superpositions.len(),
+                    res.causal_conflicts.len()
+                ));
+            }
+            cur_graph = res.graph;
+        }
+        mats += 1;
+        let touches_overlay = new_patch_ids
+            .iter()
+            .any(|pid| overlay.contains_key(pid.as_str()));
+        if use_cache && !touches_overlay {
+            if let Ok(mut cache) = self.runtime_cache.write() {
+                cache.put_snapshot(new_patch_ids, cur_graph.clone());
+            }
+        }
+        Ok((prev_graph, cur_graph, impact, mats, hits))
     }
 
     /// Materialize a track graph sequentially while invoking `after_step` after each patch.
@@ -1308,16 +2069,21 @@ impl TrackManager {
             .clone();
 
         let base_track_graph = self.materialize_graph(&track.patch_ids)?;
-        let base_set: BTreeSet<&str> = track.patch_ids.iter().map(String::as_str).collect();
+        let base_set: HashSet<PatchId> = track.patch_ids.iter().cloned().collect();
         let proposal_patches: Vec<CausalPatch> = patch_ids
             .iter()
-            .filter(|id| !base_set.contains(id.as_str()))
+            .filter(|id| !base_set.contains(*id))
             .filter_map(|id| self.patch_catalog.get(id).cloned())
             .collect();
-        let res = apply_patch_set(&base_track_graph, &proposal_patches);
-        let conflicts = res.structural_conflicts.len()
-            + res.superpositions.len()
-            + res.causal_conflicts.len();
+        let res = apply_patch_set_conflicts_only(&base_track_graph, &proposal_patches);
+        let conflicts =
+            res.structural_conflicts.len() + res.superpositions.len() + res.causal_conflicts.len();
+        let (footprint, missing) = compute_proposal_footprint(
+            &patch_ids,
+            &base_set,
+            &self.patch_catalog,
+            Some(&base_track_graph),
+        );
 
         let normalized_authors: Vec<String> = authors
             .into_iter()
@@ -1343,6 +2109,28 @@ impl TrackManager {
             conflict_count: conflicts,
         };
         self.proposals.insert(slug.to_string(), prop.clone());
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            let epoch = cache.catalog_epoch;
+            for pid in missing {
+                cache.missing_proposal_patches.insert(pid);
+            }
+            cache
+                .last_known_tracks
+                .entry(base_track.to_string())
+                .or_insert_with(|| (track.frontier_label(), track.patch_ids.clone()));
+            cache.eval_cache.insert(
+                slug.to_string(),
+                ProposalEvalCache {
+                    base_track: prop.base_track.clone(),
+                    evaluated_frontier: prop.base_frontier.clone(),
+                    evaluated_patch_ids: prop.patch_ids.clone(),
+                    catalog_epoch: epoch,
+                    clean: prop.clean,
+                    conflict_count: prop.conflict_count,
+                    footprint,
+                },
+            );
+        }
         self.emit_event(ProposalEvent {
             kind: if revision.is_some() {
                 ProposalEventKind::Revised
@@ -1432,16 +2220,21 @@ impl TrackManager {
         }
 
         let base_track_graph = self.materialize_graph(&track.patch_ids)?;
-        let base_set: BTreeSet<&str> = track.patch_ids.iter().map(String::as_str).collect();
+        let base_set: HashSet<PatchId> = track.patch_ids.iter().cloned().collect();
         let combined_patches: Vec<CausalPatch> = combined_ids
             .iter()
-            .filter(|id| !base_set.contains(id.as_str()))
+            .filter(|id| !base_set.contains(*id))
             .filter_map(|id| self.patch_catalog.get(id).cloned())
             .collect();
-        let res = apply_patch_set(&base_track_graph, &combined_patches);
-        let conflicts = res.structural_conflicts.len()
-            + res.superpositions.len()
-            + res.causal_conflicts.len();
+        let res = apply_patch_set_conflicts_only(&base_track_graph, &combined_patches);
+        let conflicts =
+            res.structural_conflicts.len() + res.superpositions.len() + res.causal_conflicts.len();
+        let (footprint, missing) = compute_proposal_footprint(
+            &combined_ids,
+            &base_set,
+            &self.patch_catalog,
+            Some(&base_track_graph),
+        );
 
         let derived_authors: Vec<String> = if let Some(explicit) = verified_authors {
             explicit
@@ -1481,6 +2274,28 @@ impl TrackManager {
             conflict_count: conflicts,
         };
         self.proposals.insert(slug.to_string(), prop.clone());
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            let epoch = cache.catalog_epoch;
+            for pid in missing {
+                cache.missing_proposal_patches.insert(pid);
+            }
+            cache
+                .last_known_tracks
+                .entry(prop.base_track.clone())
+                .or_insert_with(|| (track.frontier_label(), track.patch_ids.clone()));
+            cache.eval_cache.insert(
+                slug.to_string(),
+                ProposalEvalCache {
+                    base_track: prop.base_track.clone(),
+                    evaluated_frontier: prop.base_frontier.clone(),
+                    evaluated_patch_ids: prop.patch_ids.clone(),
+                    catalog_epoch: epoch,
+                    clean: prop.clean,
+                    conflict_count: prop.conflict_count,
+                    footprint,
+                },
+            );
+        }
         self.emit_event(ProposalEvent {
             kind: ProposalEventKind::Created,
             slug: prop.slug.clone(),
@@ -1697,15 +2512,12 @@ impl TrackManager {
         if dst_ids.is_empty() || incoming_new_ids.is_empty() {
             return Ok(());
         }
-        let dst_ancestors: BTreeMap<&str, BTreeSet<PatchId>> = dst_ids
-            .iter()
-            .map(|id| (id.as_str(), self.causal_ancestors(id)))
-            .collect();
+        let mut dst_ancestors: HashMap<&str, BTreeSet<PatchId>> = HashMap::new();
         for in_pid in incoming_new_ids {
             let Some(in_patch) = self.patch_catalog.get(in_pid) else {
                 continue;
             };
-            let in_targets: BTreeSet<&str> = in_patch
+            let in_targets: HashSet<&str> = in_patch
                 .mutates
                 .iter()
                 .map(super::types::GraphOp::target_node_id)
@@ -1713,14 +2525,9 @@ impl TrackManager {
             if in_targets.is_empty() {
                 continue;
             }
-            let in_anc = self.causal_ancestors(in_pid);
+            let mut in_anc: Option<BTreeSet<PatchId>> = None;
             for dst_pid in dst_ids {
-                if dst_pid == in_pid
-                    || in_anc.contains(dst_pid)
-                    || dst_ancestors
-                        .get(dst_pid.as_str())
-                        .is_some_and(|anc| anc.contains(in_pid))
-                {
+                if dst_pid == in_pid {
                     continue;
                 }
                 let Some(dst_patch) = self.patch_catalog.get(dst_pid) else {
@@ -1736,6 +2543,17 @@ impl TrackManager {
                             )
                         })
                     {
+                        let resolved_in_anc =
+                            in_anc.get_or_insert_with(|| self.causal_ancestors(in_pid));
+                        if resolved_in_anc.contains(dst_pid) {
+                            break;
+                        }
+                        let resolved_dst_anc = dst_ancestors
+                            .entry(dst_pid.as_str())
+                            .or_insert_with(|| self.causal_ancestors(dst_pid));
+                        if resolved_dst_anc.contains(in_pid) {
+                            break;
+                        }
                         if [in_patch, dst_patch]
                             .iter()
                             .any(|p| p.intent.starts_with(crate::schema_change::PREFIX))
@@ -1909,6 +2727,9 @@ impl TrackManager {
         };
 
         self.proposals.remove(slug);
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            cache.eval_cache.remove(slug);
+        }
         self.emit_event(ProposalEvent {
             kind: ProposalEventKind::Integrated,
             slug: slug.to_string(),
@@ -1946,40 +2767,492 @@ impl TrackManager {
 
     /// Algebraically rebase all active proposals onto the latest `base_track` Frontier.
     pub fn refresh_all_proposals(&mut self) {
-        let slugs: Vec<String> = self.proposals.keys().cloned().collect();
-        let mut events = Vec::new();
-        for slug in slugs {
-            let Some(prop) = self.proposals.get(&slug).cloned() else {
+        let _ = self.refresh_all_proposals_with_options(RefreshOptions::default());
+    }
+
+    /// Algebraically rebase all active proposals using the default optimized engine and return a structured report.
+    pub fn refresh_all_proposals_report(&mut self) -> RefreshReport {
+        self.refresh_all_proposals_with_options(RefreshOptions::default())
+    }
+
+    /// Reference implementation of proposal refresh without shared-base caching, dependency skipping, or parallelism.
+    pub fn refresh_all_proposals_reference(&mut self) -> RefreshReport {
+        self.refresh_all_proposals_with_options(RefreshOptions::reference())
+    }
+
+    /// Algebraically rebase all active proposals using explicit [`RefreshOptions`], preserving
+    /// deterministic application and event order while surfacing any incomplete refreshes explicitly.
+    pub fn refresh_all_proposals_with_options(&mut self, options: RefreshOptions) -> RefreshReport {
+        struct ResolvedTrackSnapshot {
+            graph: Arc<SemanticGraph>,
+            prev_graph: Option<Arc<SemanticGraph>>,
+            prev_base_set: Option<HashSet<PatchId>>,
+            base_set: Arc<HashSet<PatchId>>,
+            prev_frontier: Option<FrontierId>,
+            delta_impact: Option<TrackDeltaImpact>,
+        }
+
+        struct PreparedRefreshItem {
+            slug: String,
+            base_track: String,
+            target_frontier: FrontierId,
+            snapshot_idx: usize,
+            reused_result: Option<(bool, usize, ProposalDependencyFootprint)>,
+        }
+
+        struct RecomputeResult {
+            clean: bool,
+            conflict_count: usize,
+            footprint: ProposalDependencyFootprint,
+            missing_patches: Vec<PatchId>,
+        }
+
+        struct DistinctSnapshot {
+            patch_ids: Vec<PatchId>,
+            result: Result<Arc<SemanticGraph>, String>,
+        }
+
+        let mut report = RefreshReport {
+            state_kind: RefreshStateKind::Confirmed,
+            complete: true,
+            total_proposals: self.proposals.len(),
+            ..RefreshReport::default()
+        };
+
+        if !options.reuse_shared_base && !options.dependency_scoped && options.max_parallelism <= 1
+        {
+            let slugs: Vec<String> = self.proposals.keys().cloned().collect();
+            let mut events = Vec::new();
+            let mut processed_stale = 0usize;
+            for slug in slugs {
+                let Some(prop) = self.proposals.get(&slug).cloned() else {
+                    continue;
+                };
+                let Some(base_track) = self.tracks.get(&prop.base_track).cloned() else {
+                    report.incomplete_proposals.push(IncompleteProposalRefresh {
+                        slug,
+                        base_track: prop.base_track,
+                        current_base_frontier: prop.base_frontier,
+                        target_base_frontier: None,
+                        reason: IncompleteRefreshReason::UnknownBaseTrack,
+                    });
+                    continue;
+                };
+                let target_frontier = base_track.frontier_label();
+                if prop.base_frontier == target_frontier {
+                    report.unchanged_count += 1;
+                    continue;
+                }
+                if options
+                    .max_proposals_budget
+                    .is_some_and(|limit| processed_stale >= limit)
+                {
+                    report.incomplete_proposals.push(IncompleteProposalRefresh {
+                        slug,
+                        base_track: prop.base_track,
+                        current_base_frontier: prop.base_frontier,
+                        target_base_frontier: Some(target_frontier),
+                        reason: IncompleteRefreshReason::BudgetExceeded,
+                    });
+                    continue;
+                }
+                processed_stale += 1;
+                report.base_materializations += 1;
+                let base_track_graph = match self.materialize_graph_fresh(&base_track.patch_ids) {
+                    Ok(graph) => graph,
+                    Err(err) => {
+                        report.incomplete_proposals.push(IncompleteProposalRefresh {
+                            slug,
+                            base_track: prop.base_track,
+                            current_base_frontier: prop.base_frontier,
+                            target_base_frontier: Some(target_frontier),
+                            reason: IncompleteRefreshReason::BaseMaterializationFailed(err),
+                        });
+                        continue;
+                    }
+                };
+                let base_set: HashSet<&str> =
+                    base_track.patch_ids.iter().map(String::as_str).collect();
+                let proposal_patches: Vec<CausalPatch> = prop
+                    .patch_ids
+                    .iter()
+                    .filter(|id| !base_set.contains(id.as_str()))
+                    .filter_map(|id| self.patch_catalog.get(id).cloned())
+                    .collect();
+                let res = apply_patch_set(&base_track_graph, &proposal_patches);
+                report.proposal_evaluations += 1;
+                report.recomputed_count += 1;
+                let conflicts = res.structural_conflicts.len()
+                    + res.superpositions.len()
+                    + res.causal_conflicts.len();
+
+                if let Some(entry) = self.proposals.get_mut(&slug) {
+                    entry.base_frontier = target_frontier;
+                    entry.rebase_count += 1;
+                    entry.clear_approvals();
+                    entry.clean = conflicts == 0;
+                    entry.conflict_count = conflicts;
+                    report.refreshed_count += 1;
+                    events.push(ProposalEvent {
+                        kind: ProposalEventKind::Refreshed,
+                        slug: entry.slug.clone(),
+                        base_track: entry.base_track.clone(),
+                        base_frontier: entry.base_frontier.clone(),
+                        patch_ids: entry.patch_ids.clone(),
+                        rebase_count: entry.rebase_count,
+                        git_ref: Some(format!("refs/ket/proposals/{}", entry.slug)),
+                    });
+                }
+            }
+            report.complete = report.incomplete_proposals.is_empty();
+            report.parallel_workers_used = usize::from(report.recomputed_count > 0);
+            for ev in events {
+                self.emit_event(ev);
+            }
+            if let Ok(cache) = self.runtime_cache.get_mut() {
+                for (name, track) in &self.tracks {
+                    cache.last_known_tracks.insert(
+                        name.clone(),
+                        (track.frontier_label(), track.patch_ids.clone()),
+                    );
+                }
+                cache.last_refresh_report = Some(report.clone());
+            }
+            return report;
+        }
+
+        let empty_overlay: HashMap<&str, &CausalPatch> = HashMap::new();
+        let (catalog_epoch, prev_tracks_snapshot, mut prev_eval_cache) = {
+            let cache = self
+                .runtime_cache
+                .get_mut()
+                .expect("runtime cache lock poisoned");
+            (
+                cache.catalog_epoch,
+                cache.last_known_tracks.clone(),
+                std::mem::take(&mut cache.eval_cache),
+            )
+        };
+
+        let mut distinct_snapshots: Vec<DistinctSnapshot> = Vec::new();
+        let mut snapshot_key_to_idx: HashMap<([u8; 64], usize), usize> = HashMap::new();
+        let mut track_contexts: HashMap<String, Result<ResolvedTrackSnapshot, String>> =
+            HashMap::new();
+        let mut prepared_items: Vec<PreparedRefreshItem> = Vec::new();
+        let mut processed_stale = 0usize;
+
+        for (slug, prop) in &self.proposals {
+            let Some(base_track) = self.tracks.get(&prop.base_track) else {
+                report.incomplete_proposals.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: None,
+                    reason: IncompleteRefreshReason::UnknownBaseTrack,
+                });
                 continue;
             };
-            let Some(base_track) = self.tracks.get(&prop.base_track).cloned() else {
-                continue;
-            };
-            if prop.base_frontier == base_track.frontier_label() {
+            let target_frontier = base_track.frontier_label();
+            if prop.base_frontier == target_frontier {
+                report.unchanged_count += 1;
                 continue;
             }
-            let Ok(base_track_graph) = self.materialize_graph(&base_track.patch_ids) else {
+            if options
+                .max_proposals_budget
+                .is_some_and(|limit| processed_stale >= limit)
+            {
+                report.incomplete_proposals.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: Some(target_frontier),
+                    reason: IncompleteRefreshReason::BudgetExceeded,
+                });
                 continue;
+            }
+            processed_stale += 1;
+
+            if !track_contexts.contains_key(&prop.base_track) {
+                let prev_entry = prev_tracks_snapshot.get(&prop.base_track);
+                let is_append_only = options.dependency_scoped
+                    && prev_entry.is_some_and(|(_, prev_ids)| {
+                        base_track.patch_ids.len() >= prev_ids.len()
+                            && base_track.patch_ids.starts_with(prev_ids)
+                    });
+
+                let ctx_result = if is_append_only {
+                    let (prev_frontier, prev_ids) = prev_entry.unwrap();
+                    match self.compute_delta_impact_overlay(
+                        prev_ids,
+                        &base_track.patch_ids,
+                        &empty_overlay,
+                        options.reuse_shared_base,
+                    ) {
+                        Ok((prev_g, new_g, impact, mats, hits)) => {
+                            report.base_materializations += mats;
+                            report.base_cache_hits += hits;
+                            let base_set = Arc::new(base_track.patch_ids.iter().cloned().collect());
+                            let prev_base_set = Some(prev_ids.iter().cloned().collect());
+                            Ok(ResolvedTrackSnapshot {
+                                graph: Arc::new(new_g),
+                                prev_graph: Some(Arc::new(prev_g)),
+                                prev_base_set,
+                                base_set,
+                                prev_frontier: Some(prev_frontier.clone()),
+                                delta_impact: Some(impact),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    let key = (
+                        patch_ids_digest_bytes(&base_track.patch_ids),
+                        base_track.patch_ids.len(),
+                    );
+                    let snap_res = if options.reuse_shared_base {
+                        if let Some(&idx) = snapshot_key_to_idx.get(&key) {
+                            if distinct_snapshots[idx].patch_ids == base_track.patch_ids {
+                                report.base_cache_hits += 1;
+                                distinct_snapshots[idx].result.clone()
+                            } else {
+                                let res = self.materialize_graph_counted(
+                                    &base_track.patch_ids,
+                                    options.reuse_shared_base,
+                                );
+                                match res {
+                                    Ok((g, mat, hit)) => {
+                                        report.base_materializations += usize::from(mat);
+                                        report.base_cache_hits += usize::from(hit);
+                                        Ok(Arc::new(g))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                        } else {
+                            let res = self.materialize_graph_counted(
+                                &base_track.patch_ids,
+                                options.reuse_shared_base,
+                            );
+                            let arc_res = match res {
+                                Ok((g, mat, hit)) => {
+                                    report.base_materializations += usize::from(mat);
+                                    report.base_cache_hits += usize::from(hit);
+                                    Ok(Arc::new(g))
+                                }
+                                Err(err) => Err(err),
+                            };
+                            let idx = distinct_snapshots.len();
+                            distinct_snapshots.push(DistinctSnapshot {
+                                patch_ids: base_track.patch_ids.clone(),
+                                result: arc_res.clone(),
+                            });
+                            snapshot_key_to_idx.insert(key, idx);
+                            arc_res
+                        }
+                    } else {
+                        report.base_materializations += 1;
+                        self.materialize_graph_fresh(&base_track.patch_ids)
+                            .map(Arc::new)
+                    };
+                    snap_res.map(|graph| ResolvedTrackSnapshot {
+                        graph,
+                        prev_graph: None,
+                        prev_base_set: None,
+                        base_set: Arc::new(base_track.patch_ids.iter().cloned().collect()),
+                        prev_frontier: None,
+                        delta_impact: None,
+                    })
+                };
+                track_contexts.insert(prop.base_track.clone(), ctx_result);
+            }
+
+            let ctx = match track_contexts.get(&prop.base_track).unwrap() {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    report.incomplete_proposals.push(IncompleteProposalRefresh {
+                        slug: slug.clone(),
+                        base_track: prop.base_track.clone(),
+                        current_base_frontier: prop.base_frontier.clone(),
+                        target_base_frontier: Some(target_frontier),
+                        reason: IncompleteRefreshReason::BaseMaterializationFailed(err.clone()),
+                    });
+                    continue;
+                }
             };
-            let base_set: BTreeSet<&str> =
-                base_track.patch_ids.iter().map(String::as_str).collect();
+
+            let reused_result = if options.dependency_scoped {
+                if let (Some(prev_frontier), Some(delta)) =
+                    (ctx.prev_frontier.as_ref(), ctx.delta_impact.as_ref())
+                {
+                    if prop.base_frontier == *prev_frontier {
+                        let cached_fp = prev_eval_cache
+                            .get(slug)
+                            .filter(|c| {
+                                c.catalog_epoch == catalog_epoch
+                                    && c.base_track == prop.base_track
+                                    && c.evaluated_frontier == prop.base_frontier
+                                    && c.evaluated_patch_ids == prop.patch_ids
+                            })
+                            .map(|c| (c.clean, c.conflict_count, c.footprint.clone()));
+
+                        let resolved_fp = cached_fp.or_else(|| {
+                            let prev_base_set = ctx.prev_base_set.as_ref()?;
+                            let (fp, missing) = compute_proposal_footprint(
+                                &prop.patch_ids,
+                                prev_base_set,
+                                &self.patch_catalog,
+                                ctx.prev_graph.as_deref(),
+                            );
+                            if missing.is_empty() {
+                                Some((prop.clean, prop.conflict_count, fp))
+                            } else {
+                                None
+                            }
+                        });
+
+                        resolved_fp.filter(|(_, _, fp)| {
+                            !footprint_affected_by_delta(&prop.patch_ids, fp, delta)
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            prepared_items.push(PreparedRefreshItem {
+                slug: slug.clone(),
+                base_track: prop.base_track.clone(),
+                target_frontier,
+                snapshot_idx: 0,
+                reused_result,
+            });
+        }
+
+        let mut recompute_indices: Vec<usize> = Vec::new();
+        for (idx, item) in prepared_items.iter_mut().enumerate() {
+            if item.reused_result.is_none() {
+                item.snapshot_idx = recompute_indices.len();
+                recompute_indices.push(idx);
+            }
+        }
+
+        let recompute_count = recompute_indices.len();
+        let max_workers = options.max_parallelism.max(1);
+        let avail_cpus = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let workers = if recompute_count >= PARALLEL_REFRESH_THRESHOLD && max_workers > 1 {
+            max_workers
+                .min(avail_cpus)
+                .min(recompute_count.div_ceil(MIN_PARALLEL_PROPOSALS_PER_WORKER))
+                .max(1)
+        } else {
+            usize::from(recompute_count > 0)
+        };
+        report.parallel_workers_used = workers;
+
+        let eval_one = |item: &PreparedRefreshItem| -> RecomputeResult {
+            let prop = &self.proposals[&item.slug];
+            let ctx = track_contexts
+                .get(&item.base_track)
+                .expect("resolved track")
+                .as_ref()
+                .expect("clean track");
             let proposal_patches: Vec<CausalPatch> = prop
                 .patch_ids
                 .iter()
-                .filter(|id| !base_set.contains(id.as_str()))
+                .filter(|id| !ctx.base_set.contains(*id))
                 .filter_map(|id| self.patch_catalog.get(id).cloned())
                 .collect();
-            let res = apply_patch_set(&base_track_graph, &proposal_patches);
+            let res = apply_patch_set_conflicts_only(ctx.graph.as_ref(), &proposal_patches);
             let conflicts = res.structural_conflicts.len()
                 + res.superpositions.len()
                 + res.causal_conflicts.len();
+            let (footprint, missing_patches) = compute_proposal_footprint(
+                &prop.patch_ids,
+                ctx.base_set.as_ref(),
+                &self.patch_catalog,
+                Some(ctx.graph.as_ref()),
+            );
+            RecomputeResult {
+                clean: conflicts == 0,
+                conflict_count: conflicts,
+                footprint,
+                missing_patches,
+            }
+        };
 
-            if let Some(entry) = self.proposals.get_mut(&slug) {
-                entry.base_frontier = base_track.frontier_label();
+        let recompute_results: Vec<RecomputeResult> = if workers <= 1 {
+            recompute_indices
+                .iter()
+                .map(|&idx| eval_one(&prepared_items[idx]))
+                .collect()
+        } else {
+            let chunk_size = recompute_count.div_ceil(workers);
+            let prepared_ref = &prepared_items;
+            let eval_ref = &eval_one;
+            let chunk_outputs: Vec<Vec<RecomputeResult>> = thread::scope(|scope| {
+                #[allow(clippy::needless_collect)]
+                let handles: Vec<_> = recompute_indices
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&idx| eval_ref(&prepared_ref[idx]))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("proposal refresh worker thread panicked"))
+                    .collect()
+            });
+            chunk_outputs.into_iter().flatten().collect()
+        };
+
+        report.proposal_evaluations = recompute_results.len();
+        report.recomputed_count = recompute_results.len();
+
+        let mut recompute_slots: Vec<Option<RecomputeResult>> =
+            recompute_results.into_iter().map(Some).collect();
+        let mut events = Vec::with_capacity(prepared_items.len());
+        let mut newly_missing_patches: Vec<PatchId> = Vec::new();
+
+        for item in prepared_items {
+            let (clean, conflict_count, footprint) = if let Some((c, cc, fp)) = item.reused_result {
+                report.dependency_reused_count += 1;
+                (c, cc, fp)
+            } else {
+                let res = recompute_slots[item.snapshot_idx]
+                    .take()
+                    .expect("recompute slot consumed once");
+                newly_missing_patches.extend(res.missing_patches);
+                (res.clean, res.conflict_count, res.footprint)
+            };
+
+            if let Some(entry) = self.proposals.get_mut(&item.slug) {
+                entry.base_frontier = item.target_frontier;
                 entry.rebase_count += 1;
                 entry.clear_approvals();
-                entry.clean = conflicts == 0;
-                entry.conflict_count = conflicts;
+                entry.clean = clean;
+                entry.conflict_count = conflict_count;
+                report.refreshed_count += 1;
+                prev_eval_cache.insert(
+                    item.slug.clone(),
+                    ProposalEvalCache {
+                        base_track: entry.base_track.clone(),
+                        evaluated_frontier: entry.base_frontier.clone(),
+                        evaluated_patch_ids: entry.patch_ids.clone(),
+                        catalog_epoch,
+                        clean,
+                        conflict_count,
+                        footprint,
+                    },
+                );
                 events.push(ProposalEvent {
                     kind: ProposalEventKind::Refreshed,
                     slug: entry.slug.clone(),
@@ -1991,8 +3264,453 @@ impl TrackManager {
                 });
             }
         }
+
+        report.complete = report.incomplete_proposals.is_empty();
         for ev in events {
             self.emit_event(ev);
+        }
+
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            for pid in newly_missing_patches {
+                cache.missing_proposal_patches.insert(pid);
+            }
+            cache.eval_cache = prev_eval_cache;
+            for (name, track) in &self.tracks {
+                let failed = track_contexts
+                    .get(name)
+                    .is_some_and(std::result::Result::is_err);
+                if !failed {
+                    cache.last_known_tracks.insert(
+                        name.clone(),
+                        (track.frontier_label(), track.patch_ids.clone()),
+                    );
+                }
+            }
+            cache.last_refresh_report = Some(report.clone());
+        }
+
+        report
+    }
+
+    /// Evaluate refreshing active proposals against candidate Track patch lists without mutating
+    /// confirmed [`TrackManager`] state, approvals, tracks, hooks, or emitted events.
+    pub fn speculative_refresh_proposals(
+        &self,
+        candidate_track_patches: &BTreeMap<String, Vec<PatchId>>,
+        extra_patches: &[CausalPatch],
+        options: RefreshOptions,
+    ) -> SpeculativeRefreshReport {
+        struct SpecTrackCtx {
+            graph: Arc<SemanticGraph>,
+            prev_graph: Option<Arc<SemanticGraph>>,
+            prev_base_set: Option<HashSet<PatchId>>,
+            base_set: Arc<HashSet<PatchId>>,
+            confirmed_frontier: FrontierId,
+            delta_impact: Option<TrackDeltaImpact>,
+        }
+
+        struct SpecPreparedItem {
+            slug: String,
+            base_track: String,
+            confirmed_base_frontier: FrontierId,
+            speculative_base_frontier: FrontierId,
+            revision: Option<u64>,
+            patch_ids_digest: String,
+            would_invalidate_approvals: bool,
+            reused: Option<(bool, usize)>,
+            recompute_slot: usize,
+        }
+
+        struct SpecCachedSnapshot {
+            patch_ids: Vec<PatchId>,
+            graph: Arc<SemanticGraph>,
+        }
+
+        let overlay: HashMap<&str, &CausalPatch> =
+            extra_patches.iter().map(|p| (p.id.as_str(), p)).collect();
+        let mut candidate_frontiers = BTreeMap::new();
+        for (name, track) in &self.tracks {
+            if let Some(candidate_ids) = candidate_track_patches.get(name) {
+                let delta = candidate_ids.len().saturating_sub(track.patch_ids.len());
+                let next_idx = if candidate_ids == &track.patch_ids {
+                    track.frontier_index
+                } else {
+                    track.frontier_index + delta.max(1)
+                };
+                candidate_frontiers.insert(name.clone(), format!("{name}@F{next_idx}"));
+            } else {
+                candidate_frontiers.insert(name.clone(), track.frontier_label());
+            }
+        }
+
+        let mut track_ctxs: HashMap<String, Result<SpecTrackCtx, String>> = HashMap::new();
+        let mut spec_snapshots: HashMap<([u8; 64], usize), SpecCachedSnapshot> = HashMap::new();
+        let mut prepared: Vec<SpecPreparedItem> = Vec::new();
+        let mut incomplete_proposals = Vec::new();
+        let mut base_materializations = 0usize;
+        let mut base_cache_hits = 0usize;
+        let mut processed = 0usize;
+
+        for (slug, prop) in &self.proposals {
+            let Some(track) = self.tracks.get(&prop.base_track) else {
+                incomplete_proposals.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: None,
+                    reason: IncompleteRefreshReason::UnknownBaseTrack,
+                });
+                continue;
+            };
+            let target_ids = candidate_track_patches
+                .get(&prop.base_track)
+                .unwrap_or(&track.patch_ids);
+            let spec_frontier = candidate_frontiers[&prop.base_track].clone();
+            if prop.base_frontier == spec_frontier && target_ids == &track.patch_ids {
+                continue;
+            }
+            if options
+                .max_proposals_budget
+                .is_some_and(|limit| processed >= limit)
+            {
+                incomplete_proposals.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: Some(spec_frontier),
+                    reason: IncompleteRefreshReason::BudgetExceeded,
+                });
+                continue;
+            }
+            processed += 1;
+
+            if !track_ctxs.contains_key(&prop.base_track) {
+                let is_append_only = options.dependency_scoped
+                    && target_ids.len() >= track.patch_ids.len()
+                    && target_ids.starts_with(&track.patch_ids);
+                let target_key = (patch_ids_digest_bytes(target_ids), target_ids.len());
+                let cached_spec_graph = if options.reuse_shared_base {
+                    spec_snapshots
+                        .get(&target_key)
+                        .filter(|entry| entry.patch_ids == *target_ids)
+                        .map(|entry| Arc::clone(&entry.graph))
+                } else {
+                    None
+                };
+                let ctx_res = if let Some(shared_new_g) = cached_spec_graph {
+                    base_cache_hits += 1;
+                    if is_append_only {
+                        match self.materialize_graph_with_overlay(
+                            &track.patch_ids,
+                            &overlay,
+                            options.reuse_shared_base,
+                        ) {
+                            Ok((prev_g, prev_mat, prev_hit)) => {
+                                base_materializations += usize::from(prev_mat);
+                                base_cache_hits += usize::from(prev_hit);
+                                let mut impact = TrackDeltaImpact::default();
+                                let delta_ids = &target_ids[track.patch_ids.len()..];
+                                let mut cur_g = prev_g.clone();
+                                for (di, pid) in delta_ids.iter().enumerate() {
+                                    let patch = overlay
+                                        .get(pid.as_str())
+                                        .copied()
+                                        .or_else(|| self.patch_catalog.get(pid));
+                                    if let Some(p) = patch {
+                                        record_patch_delta_impact(&mut impact, &cur_g, p);
+                                        if di + 1 < delta_ids.len() {
+                                            let res =
+                                                apply_patch_set(&cur_g, std::slice::from_ref(p));
+                                            cur_g = res.graph;
+                                        }
+                                    } else {
+                                        impact.delta_patch_ids.insert(pid.clone());
+                                        impact.force_recompute_all = true;
+                                    }
+                                }
+                                Ok(SpecTrackCtx {
+                                    graph: shared_new_g,
+                                    prev_graph: Some(Arc::new(prev_g)),
+                                    prev_base_set: Some(track.patch_ids.iter().cloned().collect()),
+                                    base_set: Arc::new(target_ids.iter().cloned().collect()),
+                                    confirmed_frontier: track.frontier_label(),
+                                    delta_impact: Some(impact),
+                                })
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(SpecTrackCtx {
+                            graph: shared_new_g,
+                            prev_graph: None,
+                            prev_base_set: None,
+                            base_set: Arc::new(target_ids.iter().cloned().collect()),
+                            confirmed_frontier: track.frontier_label(),
+                            delta_impact: None,
+                        })
+                    }
+                } else if is_append_only {
+                    match self.compute_delta_impact_overlay(
+                        &track.patch_ids,
+                        target_ids,
+                        &overlay,
+                        options.reuse_shared_base,
+                    ) {
+                        Ok((prev_g, new_g, impact, mats, hits)) => {
+                            base_materializations += mats;
+                            base_cache_hits += hits;
+                            let new_arc = Arc::new(new_g);
+                            if options.reuse_shared_base {
+                                spec_snapshots.insert(
+                                    target_key,
+                                    SpecCachedSnapshot {
+                                        patch_ids: target_ids.clone(),
+                                        graph: Arc::clone(&new_arc),
+                                    },
+                                );
+                            }
+                            Ok(SpecTrackCtx {
+                                graph: new_arc,
+                                prev_graph: Some(Arc::new(prev_g)),
+                                prev_base_set: Some(track.patch_ids.iter().cloned().collect()),
+                                base_set: Arc::new(target_ids.iter().cloned().collect()),
+                                confirmed_frontier: track.frontier_label(),
+                                delta_impact: Some(impact),
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    match self.materialize_graph_with_overlay(
+                        target_ids,
+                        &overlay,
+                        options.reuse_shared_base,
+                    ) {
+                        Ok((g, mat, hit)) => {
+                            base_materializations += usize::from(mat);
+                            base_cache_hits += usize::from(hit);
+                            let new_arc = Arc::new(g);
+                            if options.reuse_shared_base {
+                                spec_snapshots.insert(
+                                    target_key,
+                                    SpecCachedSnapshot {
+                                        patch_ids: target_ids.clone(),
+                                        graph: Arc::clone(&new_arc),
+                                    },
+                                );
+                            }
+                            Ok(SpecTrackCtx {
+                                graph: new_arc,
+                                prev_graph: None,
+                                prev_base_set: None,
+                                base_set: Arc::new(target_ids.iter().cloned().collect()),
+                                confirmed_frontier: track.frontier_label(),
+                                delta_impact: None,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                track_ctxs.insert(prop.base_track.clone(), ctx_res);
+            }
+
+            if let Err(err) = track_ctxs.get(&prop.base_track).unwrap() {
+                incomplete_proposals.push(IncompleteProposalRefresh {
+                    slug: slug.clone(),
+                    base_track: prop.base_track.clone(),
+                    current_base_frontier: prop.base_frontier.clone(),
+                    target_base_frontier: Some(spec_frontier),
+                    reason: IncompleteRefreshReason::BaseMaterializationFailed(err.clone()),
+                });
+                continue;
+            }
+
+            prepared.push(SpecPreparedItem {
+                slug: slug.clone(),
+                base_track: prop.base_track.clone(),
+                confirmed_base_frontier: prop.base_frontier.clone(),
+                speculative_base_frontier: spec_frontier,
+                revision: prop.revision,
+                patch_ids_digest: prop.patch_ids_digest(),
+                would_invalidate_approvals: !prop.approved_by.is_empty()
+                    || !prop.approvals.is_empty(),
+                reused: None,
+                recompute_slot: 0,
+            });
+        }
+
+        if options.dependency_scoped {
+            let cache = self
+                .runtime_cache
+                .read()
+                .expect("runtime cache lock poisoned");
+            let catalog_epoch = cache.catalog_epoch;
+            for item in &mut prepared {
+                let prop = &self.proposals[&item.slug];
+                let ctx = track_ctxs
+                    .get(&item.base_track)
+                    .expect("resolved track")
+                    .as_ref()
+                    .expect("clean track");
+                if prop.base_frontier != ctx.confirmed_frontier {
+                    continue;
+                }
+                let Some(delta) = ctx.delta_impact.as_ref() else {
+                    continue;
+                };
+                let cached_fp = cache
+                    .eval_cache
+                    .get(&item.slug)
+                    .filter(|c| {
+                        c.catalog_epoch == catalog_epoch
+                            && c.base_track == prop.base_track
+                            && c.evaluated_frontier == prop.base_frontier
+                            && c.evaluated_patch_ids == prop.patch_ids
+                    })
+                    .map(|c| &c.footprint);
+                let owned_fp;
+                let fp = if let Some(fp) = cached_fp {
+                    fp
+                } else if let Some(prev_base_set) = ctx.prev_base_set.as_ref() {
+                    let (fp, missing) = compute_proposal_footprint(
+                        &prop.patch_ids,
+                        prev_base_set,
+                        &self.patch_catalog,
+                        ctx.prev_graph.as_deref(),
+                    );
+                    if !missing.is_empty() {
+                        continue;
+                    }
+                    owned_fp = fp;
+                    &owned_fp
+                } else {
+                    continue;
+                };
+                if !footprint_affected_by_delta(&prop.patch_ids, fp, delta) {
+                    item.reused = Some((prop.clean, prop.conflict_count));
+                }
+            }
+        }
+
+        let mut recompute_indices = Vec::new();
+        for (idx, item) in prepared.iter_mut().enumerate() {
+            if item.reused.is_none() {
+                item.recompute_slot = recompute_indices.len();
+                recompute_indices.push(idx);
+            }
+        }
+
+        let recompute_count = recompute_indices.len();
+        let max_workers = options.max_parallelism.max(1);
+        let avail_cpus = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let workers = if recompute_count >= PARALLEL_REFRESH_THRESHOLD && max_workers > 1 {
+            max_workers
+                .min(avail_cpus)
+                .min(recompute_count.div_ceil(MIN_PARALLEL_PROPOSALS_PER_WORKER))
+                .max(1)
+        } else {
+            usize::from(recompute_count > 0)
+        };
+
+        let eval_spec = |item: &SpecPreparedItem| -> (usize, usize, usize) {
+            let prop = &self.proposals[&item.slug];
+            let ctx = track_ctxs
+                .get(&item.base_track)
+                .expect("resolved track")
+                .as_ref()
+                .expect("clean track");
+            let proposal_patches: Vec<CausalPatch> = prop
+                .patch_ids
+                .iter()
+                .filter(|id| !ctx.base_set.contains(*id))
+                .filter_map(|id| {
+                    overlay
+                        .get(id.as_str())
+                        .copied()
+                        .or_else(|| self.patch_catalog.get(id))
+                        .cloned()
+                })
+                .collect();
+            let res = apply_patch_set_conflicts_only(ctx.graph.as_ref(), &proposal_patches);
+            (
+                res.structural_conflicts.len(),
+                res.superpositions.len(),
+                res.causal_conflicts.len(),
+            )
+        };
+
+        let evaluated: Vec<(usize, usize, usize)> = if workers <= 1 {
+            recompute_indices
+                .iter()
+                .map(|&idx| eval_spec(&prepared[idx]))
+                .collect()
+        } else {
+            let chunk_size = recompute_count.div_ceil(workers);
+            let prepared_ref = &prepared;
+            let eval_ref = &eval_spec;
+            let chunks: Vec<Vec<(usize, usize, usize)>> = thread::scope(|scope| {
+                #[allow(clippy::needless_collect)]
+                let handles: Vec<_> = recompute_indices
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|&idx| eval_ref(&prepared_ref[idx]))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("speculative refresh worker panicked"))
+                    .collect()
+            });
+            chunks.into_iter().flatten().collect()
+        };
+
+        let mut results = Vec::with_capacity(prepared.len());
+        let mut dependency_reused_count = 0usize;
+        for item in prepared {
+            let (clean, conflict_count, structural, superpositions, causal, dependency_reused) =
+                if let Some((c, cc)) = item.reused {
+                    dependency_reused_count += 1;
+                    (c, cc, 0, 0, 0, true)
+                } else {
+                    let (st, sup, cau) = evaluated[item.recompute_slot];
+                    let total = st + sup + cau;
+                    (total == 0, total, st, sup, cau, false)
+                };
+            results.push(SpeculativeProposalResult {
+                slug: item.slug,
+                base_track: item.base_track,
+                confirmed_base_frontier: item.confirmed_base_frontier,
+                speculative_base_frontier: item.speculative_base_frontier,
+                revision: item.revision,
+                patch_ids_digest: item.patch_ids_digest,
+                clean,
+                conflict_count,
+                structural_conflicts: structural,
+                superpositions,
+                causal_conflicts: causal,
+                would_invalidate_approvals: item.would_invalidate_approvals,
+                dependency_reused,
+                state_kind: RefreshStateKind::Speculative,
+            });
+        }
+
+        SpeculativeRefreshReport {
+            state_kind: RefreshStateKind::Speculative,
+            complete: incomplete_proposals.is_empty(),
+            candidate_frontiers,
+            results,
+            incomplete_proposals,
+            base_materializations,
+            base_cache_hits,
+            dependency_reused_count,
+            recomputed_count: evaluated.len(),
+            proposal_evaluations: evaluated.len(),
+            parallel_workers_used: workers,
         }
     }
 
@@ -2013,31 +3731,70 @@ impl TrackManager {
                 modified_slugs.push(slug.clone());
             }
         }
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            for slug in &modified_slugs {
+                cache.eval_cache.remove(slug);
+            }
+        }
         for slug in modified_slugs {
             if let Some(prop) = self.proposals.get(&slug).cloned() {
                 if let Some(base_track) = self.tracks.get(&prop.base_track).cloned() {
                     if let Ok(base_track_graph) = self.materialize_graph(&base_track.patch_ids) {
-                        let base_set: BTreeSet<&str> =
-                            base_track.patch_ids.iter().map(String::as_str).collect();
-                        let proposal_patches: Vec<CausalPatch> = prop
-                            .patch_ids
-                            .iter()
-                            .filter(|id| !base_set.contains(id.as_str()))
-                            .filter_map(|id| self.patch_catalog.get(id).cloned())
-                            .collect();
-                        let res = apply_patch_set(&base_track_graph, &proposal_patches);
-                        let conflicts = res.structural_conflicts.len()
-                            + res.superpositions.len()
-                            + res.causal_conflicts.len();
                         let updated_authors =
                             self.derive_authors_from_catalog(&prop.patch_ids, &prop.author);
-                        if let Some(entry) = self.proposals.get_mut(&slug) {
+                        if prop.base_frontier == base_track.frontier_label() {
+                            let base_set: HashSet<PatchId> =
+                                base_track.patch_ids.iter().cloned().collect();
+                            let proposal_patches: Vec<CausalPatch> = prop
+                                .patch_ids
+                                .iter()
+                                .filter(|id| !base_set.contains(*id))
+                                .filter_map(|id| self.patch_catalog.get(id).cloned())
+                                .collect();
+                            let res = apply_patch_set_conflicts_only(
+                                &base_track_graph,
+                                &proposal_patches,
+                            );
+                            let conflicts = res.structural_conflicts.len()
+                                + res.superpositions.len()
+                                + res.causal_conflicts.len();
+                            let (footprint, missing) = compute_proposal_footprint(
+                                &prop.patch_ids,
+                                &base_set,
+                                &self.patch_catalog,
+                                Some(&base_track_graph),
+                            );
+                            if let Some(entry) = self.proposals.get_mut(&slug) {
+                                entry.authors = updated_authors;
+                                if let Some(first) = entry.authors.first() {
+                                    entry.author.clone_from(first);
+                                }
+                                entry.clean = conflicts == 0;
+                                entry.conflict_count = conflicts;
+                            }
+                            if let Ok(cache) = self.runtime_cache.get_mut() {
+                                let epoch = cache.catalog_epoch;
+                                for pid in missing {
+                                    cache.missing_proposal_patches.insert(pid);
+                                }
+                                cache.eval_cache.insert(
+                                    slug.clone(),
+                                    ProposalEvalCache {
+                                        base_track: prop.base_track.clone(),
+                                        evaluated_frontier: prop.base_frontier.clone(),
+                                        evaluated_patch_ids: prop.patch_ids.clone(),
+                                        catalog_epoch: epoch,
+                                        clean: conflicts == 0,
+                                        conflict_count: conflicts,
+                                        footprint,
+                                    },
+                                );
+                            }
+                        } else if let Some(entry) = self.proposals.get_mut(&slug) {
                             entry.authors = updated_authors;
                             if let Some(first) = entry.authors.first() {
                                 entry.author.clone_from(first);
                             }
-                            entry.clean = conflicts == 0;
-                            entry.conflict_count = conflicts;
                         }
                     }
                 }
@@ -2075,5 +3832,21 @@ impl TrackManager {
         self.default_landing = state.default_landing;
         self.default_proposal_base = state.default_proposal_base;
         self.normalize_defaults();
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            cache.invalidate_all();
+            for (name, track) in &self.tracks {
+                cache.last_known_tracks.insert(
+                    name.clone(),
+                    (track.frontier_label(), track.patch_ids.clone()),
+                );
+            }
+            for prop in self.proposals.values() {
+                for pid in &prop.patch_ids {
+                    if !self.patch_catalog.contains_key(pid) {
+                        cache.missing_proposal_patches.insert(pid.clone());
+                    }
+                }
+            }
+        }
     }
 }
