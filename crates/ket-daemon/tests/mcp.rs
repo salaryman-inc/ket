@@ -341,8 +341,17 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
             for expected in [
                 "nodeId",
                 "symbol",
+                "symbols",
+                "nodeIds",
                 "file",
                 "module",
+                "depth",
+                "direction",
+                "codeMode",
+                "limit",
+                "maxBytes",
+                "cursor",
+                "pinSnapshot",
                 "includeContext",
                 "actorId",
                 "cert",
@@ -352,6 +361,22 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 assert!(
                     read_props.contains_key(expected),
                     "direct ket_read missing property {expected}"
+                );
+            }
+
+            let search = tools.iter().find(|t| t["name"] == "ket_search").unwrap();
+            let search_props = search["inputSchema"]["properties"].as_object().unwrap();
+            for expected in [
+                "query",
+                "callersOf",
+                "calleesOf",
+                "limit",
+                "cursor",
+                "pinSnapshot",
+            ] {
+                assert!(
+                    search_props.contains_key(expected),
+                    "direct ket_search missing property {expected}"
                 );
             }
         } else {

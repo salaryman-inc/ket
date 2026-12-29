@@ -360,6 +360,81 @@ pub fn canonical_proposal_approval_payload(
     canonical_domain_payload(b"ket-proposal-approve-v2:", &body)
 }
 
+/// Return `true` when `ket_read` arguments select grouped context mode (`symbols`,
+/// `nodeIds`, `cursor`, or dependency expansion `depth > 0`).
+pub fn is_grouped_read_args(args: &serde_json::Value) -> bool {
+    args.get("symbols").is_some_and(|v| !v.is_null())
+        || args.get("nodeIds").is_some_and(|v| !v.is_null())
+        || args.get("cursor").is_some_and(|v| !v.is_null())
+        || args
+            .get("depth")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|d| d > 0)
+}
+
+/// Derive the canonical target string bound inside an authenticated `ket_read` signature.
+///
+/// Legacy single-symbol, node, file, and module reads keep their exact target format;
+/// grouped context reads hash the normalized query fields with SHA-512.
+pub fn canonical_read_target(args: &serde_json::Value) -> Result<String, String> {
+    if is_grouped_read_args(args) {
+        let mut canonical = BTreeMap::new();
+        for key in [
+            "nodeId",
+            "symbol",
+            "symbols",
+            "nodeIds",
+            "depth",
+            "direction",
+            "codeMode",
+            "limit",
+            "maxBytes",
+            "cursor",
+            "pinSnapshot",
+            "includeContext",
+            "raw",
+        ] {
+            if let Some(value) = args.get(key) {
+                if !value.is_null() {
+                    canonical.insert(key, value);
+                }
+            }
+        }
+        let encoded = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
+        let digest = Sha512::digest(&encoded);
+        return Ok(format!("group:{}", &hex::encode(digest)[..64]));
+    }
+    if let Some(id) = args["nodeId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(id.to_string());
+    }
+    if let Some(sym) = args["symbol"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(sym.to_string());
+    }
+    if let Some(file) = args["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(format!("file:{file}"));
+    }
+    if let Some(module) = args["module"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(format!("module:{module}"));
+    }
+    Err("ket_read requires nodeId, symbol, symbols, nodeIds, file, module, or cursor".to_string())
+}
+
 /// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
 pub fn canonical_read_payload(
     actor_id: &str,

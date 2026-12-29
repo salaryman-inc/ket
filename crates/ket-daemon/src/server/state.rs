@@ -859,7 +859,9 @@ impl Snapshot {
                 } else {
                     None
                 };
-                execute_search(&self.graph, &self.frontier, policy.as_ref(), args)
+                execute_search(&self.graph, &self.frontier, policy.as_ref(), args, |fid| {
+                    self.frontier_snapshots.get(fid)
+                })
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
             "ket_tracks" => Ok(self.tracks.clone()),
@@ -870,6 +872,7 @@ impl Snapshot {
                 unix_now_secs(),
                 &self.read_context,
                 |actor, cert| self.authority.resolve_actor_policy(actor, cert),
+                |fid| self.frontier_snapshots.get(fid),
             ),
             _ => Err(format!("Not a snapshot tool: {name}")),
         }
@@ -1376,12 +1379,28 @@ impl Dispatcher {
                 let op_start = Instant::now();
                 let value = view.read(tool, args)?;
                 tool_us = op_start.elapsed().as_secs_f64() * 1e6;
-                if tool == "ket_read"
-                    && value["nodeId"]
+                let read_is_sensitive = tool == "ket_read"
+                    && (value["nodeId"]
                         .as_str()
                         .and_then(|id| view.graph.get_node(id))
                         .is_some_and(crate::security::sensitive_read)
-                {
+                        || value["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item["nodeId"]
+                                    .as_str()
+                                    .and_then(|id| view.graph.get_node(id))
+                                    .is_some_and(crate::security::sensitive_read)
+                            })
+                        })
+                        || value["symbols"].as_array().is_some_and(|symbols| {
+                            symbols.iter().any(|sym| {
+                                sym["nodeId"]
+                                    .as_str()
+                                    .and_then(|id| view.graph.get_node(id))
+                                    .is_some_and(crate::security::sensitive_read)
+                            })
+                        }));
+                if read_is_sensitive {
                     let ctx = crate::security::Context {
                         frontier_id: Some(view.frontier.clone()),
                         ..Default::default()

@@ -16,7 +16,8 @@ use ket_core::{
     SuperpositionNode, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::{
-    canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert,
+    canonical_read_payload, canonical_read_target, patch_digest_sha512, sign_patch, ActorKeyPair,
+    ShortLivedCert,
 };
 use ket_lang::surgical::{
     compile_change_specs, parse_change_specs, parse_resolve_payload, resolve_file_nodes,
@@ -84,10 +85,10 @@ fn rewrite_proxy_tool(tool: &mut Value) {
                 json!("Explore semantic graph nodes, active Frontier status, and superpositions with optional module/file/kind/query filters, limit/cursor pagination, or summaryOnly overview.");
         }
         Some("ket_search") => {
-            tool["description"] = json!("Search rendered code bodies, symbol names, and signatures by substring or regex, or query direct and cross-language callersOf/calleesOf references.");
+            tool["description"] = json!("Search rendered code bodies, symbol names, and signatures by substring or regex, or query direct and cross-language callersOf/calleesOf references with snapshot-pinned cursor pagination.");
         }
         Some("ket_read") => {
-            tool["description"] = json!("Read a semantic node with neighborhood context (by nodeId or symbol) or a line-numbered projected file/module view (by file or module); read tracking and authentication are handled automatically.");
+            tool["description"] = json!("Read a single semantic node (nodeId or symbol), a grouped multi-symbol/node context at one consistent Frontier with bounded dependency expansion and snapshot-pinned pagination (symbols, nodeIds, depth, direction, codeMode, limit, maxBytes, cursor, pinSnapshot), or a line-numbered projected file/module view (file or module); read tracking and authentication are handled automatically.");
         }
         Some("ket_check") => {
             tool["description"] = json!("Run on-demand typechecking and tests on the live Frontier (with {} or optional symbol/nodeId/file/module/witnessId/witnessIds/testsOnly/typecheckOnly filters) or dry-run check a proposed edit/changes batch with compiler-style diagnostics without mutating the workspace.");
@@ -578,33 +579,7 @@ impl AgentSigner {
             return Ok((resp, timings));
         }
         if read {
-            let target = if let Some(id) = args["nodeId"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                id.to_string()
-            } else if let Some(sym) = args["symbol"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sym.to_string()
-            } else if let Some(file) = args["file"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                format!("file:{file}")
-            } else if let Some(module) = args["module"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                format!("module:{module}")
-            } else {
-                String::new()
-            };
+            let target = canonical_read_target(args).unwrap_or_default();
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

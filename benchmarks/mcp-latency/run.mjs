@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { connectAgent } from "../../sdk/typescript/index.ts";
 import { startLoopbackRelay } from "./relay.mjs";
 import {
+  CROSS_MODULE_INITIAL_FILES,
   INITIAL_PRICING_SOURCE,
   TARGET_IMPLEMENTATIONS,
   addPhases,
@@ -15,6 +16,7 @@ import {
   createTaskModel,
   defaultKetBin,
   readTimingsDelta,
+  replayCrossModuleTask,
   replayFixedTask,
   zeroPhases,
 } from "./task.mjs";
@@ -110,7 +112,7 @@ function gitHead() {
   }
 }
 
-async function withWorkspace(ket, fn) {
+async function withWorkspace(ket, fn, files = { "src/pricing.ts": INITIAL_PRICING_SOURCE }) {
   const dir = mkdtempSync(join(tmpdir(), "ket-mcp-bench-"));
   const repo = join(dir, "repo");
   const cleanEnv = {
@@ -129,17 +131,19 @@ async function withWorkspace(ket, fn) {
   const savedEnv = process.env;
   try {
     mkdirSync(join(repo, "src"), { recursive: true });
-    writeFileSync(join(repo, "src/pricing.ts"), INITIAL_PRICING_SOURCE);
+    for (const [relPath, content] of Object.entries(files)) {
+      writeFileSync(join(repo, relPath), content);
+    }
     cli("init", "--tracks", "dev");
     cli("daemon", "start", ".", "--profile", "agent");
     daemon = JSON.parse(readFileSync(join(repo, ".ket/daemon.json"), "utf8"));
     relay = await startLoopbackRelay(daemon.addr, 0);
 
-    const provision = (actor, modules = "src__pricing") => {
+    const provision = (actor, modules = "src__pricing", readModules = null) => {
       const key = join(dir, `${actor}.key`);
       const cert = join(dir, `${actor}.cert`);
       cli("actor", "keygen", actor, "--key", key, "--public-out", `${key}.pub`);
-      cli(
+      const issueArgs = [
         "cert",
         "issue",
         actor,
@@ -153,7 +157,11 @@ async function withWorkspace(ket, fn) {
         "dev",
         "--ttl",
         "3600",
-      );
+      ];
+      if (readModules) {
+        issueArgs.push("--allowed-read-modules", readModules);
+      }
+      cli(...issueArgs);
       return { key, cert };
     };
 
@@ -272,6 +280,28 @@ async function runTsSdkMicrobenchmarks(ket, config) {
       await measureOp("Read", async () => {
         const res = await client.call("ket_read", { symbol: "src__pricing::subtotal" });
         assert.equal(res.ok, true);
+      });
+      await measureOp("Read (grouped 3 syms)", async () => {
+        const res = await client.call("ket_read", {
+          symbols: [
+            "src__pricing::subtotal",
+            "src__pricing::discount",
+            "src__pricing::invoiceTotal",
+          ],
+          limit: 8,
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.view, "group");
+      });
+      await measureOp("Read (bounded depth=1)", async () => {
+        const res = await client.call("ket_read", {
+          symbol: "src__pricing::invoiceTotal",
+          depth: 1,
+          direction: "both",
+          limit: 8,
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.view, "group");
       });
       await measureOp("Check", async (i) => {
         const res = await client.call("ket_check", {
@@ -397,10 +427,10 @@ async function runTsSdkMicrobenchmarks(ket, config) {
   return rows;
 }
 
-export function buildReport(config, microRows, replayRows, recorded = {}) {
+function summarizeTrials(rows) {
   const summaryGroups = [];
   const grouped = new Map();
-  for (const row of replayRows) {
+  for (const row of rows) {
     const key = `${row.transport} / ${row.granularity} / rtt=${row.injectedRttMs}ms`;
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(row);
@@ -433,13 +463,22 @@ export function buildReport(config, microRows, replayRows, recorded = {}) {
         p95: percentile(items.map((i) => i.objectiveToVerifiedChangeMs), 95),
         p99: percentile(items.map((i) => i.objectiveToVerifiedChangeMs), 99),
       },
-      identicalOutcomeHash: new Set(items.map((i) => i.outcomeHash)).size === 1 ? items[0].outcomeHash : "MISMATCH",
+      identicalOutcomeHash:
+        new Set(items.map((i) => i.outcomeHash)).size === 1 ? items[0].outcomeHash : "MISMATCH",
       phases: avgPhases,
     });
   }
+  return summaryGroups;
+}
+
+export function buildReport(config, microRows, replayRows, recorded = {}, crossModuleRows = []) {
+  const summaryGroups = summarizeTrials(replayRows);
+  const crossModuleSummary = summarizeTrials(crossModuleRows);
 
   const allOutcomeHashes = [...new Set(replayRows.map((r) => r.outcomeHash))];
   const allMerkleRoots = [...new Set(replayRows.map((r) => r.merkleRoot))];
+  const crossOutcomeHashes = [...new Set(crossModuleRows.map((r) => r.outcomeHash))];
+  const crossMerkleRoots = [...new Set(crossModuleRows.map((r) => r.merkleRoot))];
 
   const data = {
     schemaVersion: 1,
@@ -464,9 +503,18 @@ export function buildReport(config, microRows, replayRows, recorded = {}) {
       outcomeHash: allOutcomeHashes[0] ?? null,
       merkleRoot: allMerkleRoots[0] ?? null,
     },
+    crossModuleEquivalence: {
+      allPassed: crossModuleRows.every((r) => r.pass),
+      identicalAuthorizedOutcome: crossOutcomeHashes.length <= 1,
+      identicalMerkleRoot: crossMerkleRoots.length <= 1,
+      outcomeHash: crossOutcomeHashes[0] ?? null,
+      merkleRoot: crossMerkleRoots[0] ?? null,
+    },
     tsSdkMicrobenchmarks: microRows,
     fixedTaskSummary: summaryGroups,
     fixedTaskTrials: replayRows,
+    crossModuleSummary,
+    crossModuleTrials: crossModuleRows,
   };
 
   const fmt = (n) => (n == null ? "—" : Number(n).toFixed(2));
@@ -479,14 +527,30 @@ export function buildReport(config, microRows, replayRows, recorded = {}) {
     `- Identical authorized outcome hash: ${data.outcomeEquivalence.identicalAuthorizedOutcome ? "YES" : "NO"} (\`${data.outcomeEquivalence.outcomeHash}\`)`,
     `- Identical Frontier Merkle root: ${data.outcomeEquivalence.identicalMerkleRoot ? "YES" : "NO"}`,
     "",
-    "## Fixed-Task Replay: Fine-Grained vs Grouped Tools",
+    "## Fixed-Task Replay: Fine-Grained vs Grouped vs Grouped-Context Tools",
     "",
-    "| Transport | Granularity | RTT (ms) | Turns | Tool Calls | Round Trips | Scripted Tokens | Billed USD | First Feedback p50 (ms) | Verified Change p50 (ms) | Signing (ms) | Verify (ms) | Storage (ms) | Transport (ms) |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Transport | Granularity | RTT (ms) | Turns | Tool Calls | Round Trips | Scripted Tokens | Response Bytes | Billed USD | First Feedback p50 (ms) | Verified Change p50 (ms) | Signing (ms) | Verify (ms) | Storage (ms) | Transport (ms) |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...summaryGroups.map(
       (g) =>
-        `| ${g.transport} | ${g.granularity} | ${g.injectedRttMs} | ${fmt(g.modelTurns)} | ${fmt(g.toolCalls)} | ${fmt(g.underlyingRoundTrips)} | ${fmt(g.scriptedTokenEstimate)} | ${fmt(g.usdCost)} | ${fmt(g.firstUsefulFeedbackMs.p50)} | ${fmt(g.objectiveToVerifiedChangeMs.p50)} | ${fmt(g.phases.signingUs / 1000)} | ${fmt(g.phases.verificationUs / 1000)} | ${fmt(g.phases.storageUs / 1000)} | ${fmt(g.phases.transportUs / 1000)} |`,
+        `| ${g.transport} | ${g.granularity} | ${g.injectedRttMs} | ${fmt(g.modelTurns)} | ${fmt(g.toolCalls)} | ${fmt(g.underlyingRoundTrips)} | ${fmt(g.scriptedTokenEstimate)} | ${fmt(g.phases.responseBytes)} | ${fmt(g.usdCost)} | ${fmt(g.firstUsefulFeedbackMs.p50)} | ${fmt(g.objectiveToVerifiedChangeMs.p50)} | ${fmt(g.phases.signingUs / 1000)} | ${fmt(g.phases.verificationUs / 1000)} | ${fmt(g.phases.storageUs / 1000)} | ${fmt(g.phases.transportUs / 1000)} |`,
     ),
+    ...(crossModuleSummary.length
+      ? [
+          "",
+          "## Cross-Module Dependency Context Replay: Single-Item vs Grouped-Context (`depth=1`)",
+          "",
+          `- Identical cross-module outcome hash: ${data.crossModuleEquivalence.identicalAuthorizedOutcome ? "YES" : "NO"} (\`${data.crossModuleEquivalence.outcomeHash}\`)`,
+          `- Identical cross-module Merkle root: ${data.crossModuleEquivalence.identicalMerkleRoot ? "YES" : "NO"}`,
+          "",
+          "| Transport | Granularity | RTT (ms) | Turns | Tool Calls | Round Trips | Scripted Tokens | Response Bytes | Billed USD | First Feedback p50 (ms) | Verified Change p50 (ms) | Signing (ms) | Verify (ms) | Storage (ms) | Transport (ms) |",
+          "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+          ...crossModuleSummary.map(
+            (g) =>
+              `| ${g.transport} | ${g.granularity} | ${g.injectedRttMs} | ${fmt(g.modelTurns)} | ${fmt(g.toolCalls)} | ${fmt(g.underlyingRoundTrips)} | ${fmt(g.scriptedTokenEstimate)} | ${fmt(g.phases.responseBytes)} | ${fmt(g.usdCost)} | ${fmt(g.firstUsefulFeedbackMs.p50)} | ${fmt(g.objectiveToVerifiedChangeMs.p50)} | ${fmt(g.phases.signingUs / 1000)} | ${fmt(g.phases.verificationUs / 1000)} | ${fmt(g.phases.storageUs / 1000)} | ${fmt(g.phases.transportUs / 1000)} |`,
+          ),
+        ]
+      : []),
     "",
     "## TypeScript SDK (`@ket/agent`) Microbenchmarks",
     "",
@@ -505,11 +569,12 @@ export function buildReport(config, microRows, replayRows, recorded = {}) {
 export async function runHarness(config, ket = defaultKetBin()) {
   const microRows = await runTsSdkMicrobenchmarks(ket, config);
   const replayRows = [];
+  const crossModuleRows = [];
 
   for (let run = 1; run <= config.runs; run++) {
     for (const rttMs of config.latencyMs) {
       for (const transport of ["sdk-ts", "agent-proxy"]) {
-        for (const granularity of ["fine-grained", "grouped"]) {
+        for (const granularity of ["fine-grained", "grouped", "grouped-context"]) {
           await withWorkspace(ket, async ({ dir, daemon, relay, provision }) => {
             relay.setRttMs(rttMs);
             const cred = provision("task-agent");
@@ -557,10 +622,52 @@ export async function runHarness(config, ket = defaultKetBin()) {
           });
         }
       }
+      for (const granularity of ["single-item", "grouped-context"]) {
+        await withWorkspace(
+          ket,
+          async ({ dir, daemon, relay, provision }) => {
+            relay.setRttMs(rttMs);
+            const cred = provision(
+              "cross-agent",
+              "src__pricing,src__orders,src__billing",
+              "src__pricing,src__orders,src__billing",
+            );
+            const logPath = join(dir, `cross-${run}-sdk-ts-${granularity}-${rttMs}.jsonl`);
+            process.env.KET_BENCH_PROXY_TIMINGS_LOG = logPath;
+            const client = await connectAgent({
+              ket,
+              daemon: relay.origin,
+              token: daemon.token,
+              key: cred.key,
+              cert: cred.cert,
+            });
+            try {
+              const model = createTaskModel(config);
+              const result = await replayCrossModuleTask({
+                client,
+                granularity,
+                model,
+                timingsLog: logPath,
+              });
+              crossModuleRows.push({
+                run,
+                transport: "sdk-ts",
+                authLabel: "full-auth:ts-sdk->proxy-stdio->http-bearer+ml-dsa-87",
+                injectedRttMs: rttMs,
+                ...result,
+              });
+            } finally {
+              client.close();
+              delete process.env.KET_BENCH_PROXY_TIMINGS_LOG;
+            }
+          },
+          CROSS_MODULE_INITIAL_FILES,
+        );
+      }
     }
   }
 
-  const out = buildReport(config, microRows, replayRows);
+  const out = buildReport(config, microRows, replayRows, {}, crossModuleRows);
   mkdirSync(config.out, { recursive: true });
   writeFileSync(join(config.out, "bench-mcp-task.json"), JSON.stringify(out.json, null, 2) + "\n");
   writeFileSync(join(config.out, "bench-mcp-task.md"), out.markdown);
@@ -572,5 +679,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { json } = await runHarness(config);
   assert(json.outcomeEquivalence.allPassed, "Fixed-task acceptance oracle failed");
   assert(json.outcomeEquivalence.identicalAuthorizedOutcome, "Fine-grained and grouped outcomes diverged");
+  assert(json.crossModuleEquivalence.allPassed, "Cross-module acceptance oracle failed");
+  assert(
+    json.crossModuleEquivalence.identicalAuthorizedOutcome,
+    "Cross-module single-item and grouped-context outcomes diverged",
+  );
   console.log("Wrote bench-mcp-task.json and bench-mcp-task.md in", resolve(config.out));
 }

@@ -6,6 +6,7 @@ Raw redacted release-mode data for all tables below is committed in:
 
 - [`benchmarks/mcp-latency/results/sample-release-mcp-ladder.json`](../benchmarks/mcp-latency/results/sample-release-mcp-ladder.json) (1k, 10k, 50k, 100k, and 1M node release runs; 357 aggregated rows across 1,663 recorded trials)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-task.json`](../benchmarks/mcp-latency/results/sample-release-mcp-task.json) (release fixed-task fine-grained vs grouped replay and `@ket/agent` TypeScript SDK microbenchmarks across 0, 10, and 50 ms controlled loopback RTT)
+- [`benchmarks/mcp-latency/results/sample-release-mcp-context.json`](../benchmarks/mcp-latency/results/sample-release-mcp-context.json) (release comparison for issue [#300](https://github.com/salaryman-inc/ket/issues/300): grouped multi-symbol & bounded `depth=1` context `ket_read` + atomic `changes` vs single-item workflows across single-module and cross-module tasks with restricted callers hidden, zero paid LLM calls)
 
 ## 1. Pinned Environment & Reproducible Commands
 
@@ -185,6 +186,36 @@ Fixed 3-symbol TypeScript task (`subtotal`, `discount`, `invoiceTotal` in `src/p
 | `sdk-ts` (`@ket/agent`) | grouped | 50 | 3 | 3 | 4 | 1,117 | 0.00 | 757.56 | **1,234.22** (-43.4%) | 2.46 | 562.71 | 47.13 | 228.57 |
 
 At 0 ms RTT, `@ket/agent` (`sdk-ts`) cold startup is 7.92 ms, `Ping` p50 is 0.34 ms, `Read` p50 is 1.10 ms (ML-DSA-87 sign = 0.30 ms), and `Subscription catch-up` p50 is 3.12 ms (13.11 ms at 10 ms RTT, 56.21 ms at 50 ms RTT).
+
+### 5.1 Multi-Symbol & Cross-Module Context Read Comparison (Issue #300, Release, No Paid Calls)
+
+Measured with pinned release binaries (`ket` + `ket-lang-*`) via `benchmarks/mcp-latency/run.mjs --mock --latency 0,10,50 --samples 5 --runs 3` ([`sample-release-mcp-context.json`](../benchmarks/mcp-latency/results/sample-release-mcp-context.json)). Both single-module (`src/pricing.ts`, outcome SHA-256 `c8d089d0d5513df0d1eacdce8b96e448f2cd91050d4bed29153707a8b2fb268d`) and cross-module (`src/pricing.ts` + `src/orders.ts` + `src/billing.ts`, with read-restricted `src/internal_audit.ts` hidden, outcome SHA-256 `bd6e273e9dda78b5c971a94a4fc70584484245ca3424633e2360bc03e4e0dd72`) tasks passed 100% of oracle checks with identical authorized outcome hashes and Frontier Merkle roots (`billedTokens = 0`, `usdCost = 0.00`).
+
+#### Fixed 3-Symbol Task (`sdk-ts`, `@ket/agent`)
+
+| Granularity | RTT (ms) | Turns | Tool Calls | Round Trips | Scripted Tokens | Response Bytes | First Feedback p50 (ms) | Verified Change p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fine-grained` | 0 | 5 | 9 | 12 | 1,820 | 18,831 | 527.47 | 1,352.82 |
+| `grouped-context` (`ket_read(symbols)`) | 0 | 3 | 3 | 4 | 1,237 (-32.0%) | **11,445** (-39.2%) | 534.76 | **957.40** (-29.2%) |
+| `fine-grained` | 10 | 5 | 9 | 12 | 1,820 | 18,820 | 624.33 | 1,681.44 |
+| `grouped-context` (`ket_read(symbols)`) | 10 | 3 | 3 | 4 | 1,237 (-32.0%) | **11,446** (-39.2%) | 561.82 | **943.78** (-43.9%) |
+| `fine-grained` | 50 | 5 | 9 | 12 | 1,820 | 18,828 | 873.84 | 2,119.89 |
+| `grouped-context` (`ket_read(symbols)`) | 50 | 3 | 3 | 4 | 1,237 (-32.0%) | **11,453** (-39.2%) | 783.12 | **1,280.68** (-39.6%) |
+
+#### Cross-Module Dependency Context Task (`sdk-ts`, `src/pricing.ts` + `src/orders.ts` + `src/billing.ts`, restricted `src/internal_audit.ts` hidden)
+
+| Granularity | RTT (ms) | Turns | Tool Calls | Round Trips | Scripted Tokens | Response Bytes | First Feedback p50 (ms) | Verified Change p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `single-item` (`ket_search` + 4× `ket_read`) | 0 | 4 | 8 | 9 | 5,275 | 19,899 | 561.41 | 920.32 |
+| `grouped-context` (`ket_read(depth=1, limit=8)`) | 0 | 3 | 3 | 4 | **2,895** (-45.1%) | **15,839** (-20.4%) | 525.16 | **900.35** (-2.2%) |
+| `single-item` (`ket_search` + 4× `ket_read`) | 10 | 4 | 8 | 9 | 5,275 | 19,900 | 655.03 | 1,064.55 |
+| `grouped-context` (`ket_read(depth=1, limit=8)`) | 10 | 3 | 3 | 4 | **2,895** (-45.1%) | **15,841** (-20.4%) | 575.68 | **977.79** (-8.2%) |
+| `single-item` (`ket_search` + 4× `ket_read`) | 50 | 4 | 8 | 9 | 5,275 | 19,892 | 952.05 | 1,440.89 |
+| `grouped-context` (`ket_read(depth=1, limit=8)`) | 50 | 3 | 3 | 4 | **2,895** (-45.1%) | **15,850** (-20.3%) | **679.54** (-28.6%) | **1,165.87** (-19.1%) |
+
+#### Bounded Expansion Check (`@ket/agent`, 0 ms RTT, Release)
+
+Simple single-item `ket_read({ symbol })` defaults to `depth = 0` with no graph expansion, keeping single requests cheap (`1.13 ms` p50, `836` response bytes) while grouped `ket_read` amortizes round trips and wire overhead (`Read (grouped 3 syms)`: `1.18 ms` p50, `2,424` response bytes vs `3 × 836 = 2,508` bytes across 3 separate calls; `Read (bounded depth=1)`: `1.24 ms` p50, `1,469` response bytes).
 
 ## 6. Evidence-Based Recommendations (Preserving MCP Compatibility & Equivalent Security)
 

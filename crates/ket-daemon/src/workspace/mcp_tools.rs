@@ -110,7 +110,9 @@ fn search_schema() -> Value {
             "module": { "type": "string", "description": "Optional module prefix or glob filter" },
             "file": { "type": "string", "description": "Optional file path, prefix, or glob filter" },
             "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'test', 'resource')" },
-            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of matching nodes to return (defaults to 50)" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum number of matching nodes to return per page (defaults to 50)" },
+            "cursor": { "type": "string", "description": "Snapshot-pinned pagination cursor returned in nextCursor from a previous ket_search call" },
+            "pinSnapshot": { "type": "boolean", "description": "When true with cursor, continue reading the cursor's historical Frontier snapshot if still retained instead of reporting stale_cursor (defaults to false)" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered search" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
         }
@@ -121,11 +123,55 @@ fn read_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "nodeId": { "type": "string", "description": "Semantic node ID to read (provide nodeId, symbol, file, or module)" },
-            "symbol": { "type": "string", "description": "Symbol alias (name or module::name) to read (provide nodeId, symbol, file, or module)" },
+            "nodeId": { "type": "string", "description": "Semantic node ID to read (single-node read, or seed node when combined with depth > 0)" },
+            "symbol": { "type": "string", "description": "Symbol alias (name or module::name) to read (single-symbol read, or seed symbol when combined with depth > 0)" },
+            "symbols": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1,
+                "maxItems": 64,
+                "description": "Explicit list of symbol aliases (module::name or name) to read together at one consistent Frontier with contracts, callers, verification context, and per-item read tracking"
+            },
+            "nodeIds": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": 1,
+                "maxItems": 64,
+                "description": "Explicit list of semantic node IDs to read together at one consistent Frontier with contracts, callers, verification context, and per-item read tracking"
+            },
             "file": { "type": "string", "description": "Workspace-relative file path to read as a line-numbered projected file with symbol map" },
             "module": { "type": "string", "description": "Module name to read as a line-numbered projected module with symbol map" },
-            "includeContext": { "type": "boolean", "description": "When reading a single symbol, include direct caller/callee signatures, module imports/types, linked witnesses, and superposition status (defaults to true)" },
+            "depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3,
+                "description": "Bounded dependency expansion depth from requested seeds (0 = seeds only, 1..=3 = bounded BFS over visible neighbors; defaults to 0 so simple requests stay cheap)"
+            },
+            "direction": {
+                "type": "string",
+                "enum": ["both", "callees", "dependencies", "callers"],
+                "description": "Graph traversal direction for bounded dependency expansion when depth > 0 (defaults to 'both')"
+            },
+            "codeMode": {
+                "type": "string",
+                "enum": ["all", "seeds", "none"],
+                "description": "Code rendering mode for grouped reads: 'all' renders safe code for seeds and expanded neighbors (default), 'seeds' renders code only for seeds and contracts for neighbors, 'none' returns metadata/contracts only"
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64,
+                "description": "Maximum number of items per page in grouped reads (defaults to 16, max 64)"
+            },
+            "maxBytes": {
+                "type": "integer",
+                "minimum": 512,
+                "maximum": 262_144,
+                "description": "Approximate byte budget for rendered items in a grouped read page (defaults to 65536)"
+            },
+            "cursor": { "type": "string", "description": "Snapshot-pinned continuation cursor from a previous grouped ket_read nextCursor" },
+            "pinSnapshot": { "type": "boolean", "description": "When true with cursor, continue reading the cursor's historical Frontier snapshot if still retained instead of reporting stale_cursor (defaults to false)" },
+            "includeContext": { "type": "boolean", "description": "Include direct caller/callee signatures, relevant contracts, linked witnesses, and superposition status (defaults to true)" },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered or tracked reads" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
@@ -424,12 +470,12 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }),
             json!({
                 "name": "ket_search",
-                "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees",
+                "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees with snapshot-pinned pagination",
                 "inputSchema": search_schema()
             }),
             json!({
                 "name": "ket_read",
-                "description": "Read a semantic node with neighborhood context (nodeId/symbol) or a line-numbered projected file/module view (file/module)",
+                "description": "Read a single node (nodeId/symbol), a grouped multi-symbol/node context with bounded dependency expansion and snapshot-pinned pagination (symbols/nodeIds/depth/cursor), or a projected file/module view (file/module)",
                 "inputSchema": read_schema()
             }),
             json!({
@@ -472,12 +518,12 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_search",
-            "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees",
+            "description": "Search rendered code bodies, symbols, and signatures by substring/regex or traverse direct and polyglot callers/callees with snapshot-pinned pagination",
             "inputSchema": search_schema()
         }),
         json!({
             "name": "ket_read",
-            "description": "Read a semantic node with neighborhood context (nodeId/symbol) or a line-numbered projected file/module view (file/module)",
+            "description": "Read a single node (nodeId/symbol), a grouped multi-symbol/node context with bounded dependency expansion and snapshot-pinned pagination (symbols/nodeIds/depth/cursor), or a projected file/module view (file/module)",
             "inputSchema": read_schema()
         }),
         json!({

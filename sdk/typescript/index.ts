@@ -26,6 +26,95 @@ export interface AgentOptions {
   onConnectionStateChange?: (event: ConnectionStateEvent) => void;
 }
 
+export interface ReadContextOptions {
+  symbols?: string[];
+  nodeIds?: string[];
+  symbol?: string;
+  nodeId?: string;
+  depth?: 0 | 1 | 2 | 3;
+  direction?: "both" | "callees" | "dependencies" | "callers";
+  codeMode?: "all" | "seeds" | "none";
+  includeContext?: boolean;
+  limit?: number;
+  maxBytes?: number;
+  cursor?: string;
+  pinSnapshot?: boolean;
+  raw?: boolean;
+}
+
+export interface GroupedReadItem {
+  nodeId: string;
+  symbol: string;
+  module: string;
+  name: string;
+  file?: string | null;
+  kind: string;
+  language: string;
+  signature: string;
+  behaviorTags?: string[];
+  distance: number;
+  relation: "seed" | "callee" | "caller" | "caller_and_callee";
+  code?: string;
+  redacted?: boolean;
+  confidentialityMode?: string;
+  hasActiveSuperposition: boolean;
+  discoveredFrom?: string[];
+  edgeKinds?: string[];
+  viaResource?: string;
+}
+
+export type ReadContextResult =
+  | {
+      ok: false;
+      status: "stale_cursor" | "security_rejected" | string;
+      reason: string;
+      staleCursor?: boolean;
+      cursorFrontier?: string;
+      currentFrontier?: string;
+    }
+  | {
+      ok: true;
+      view: "group";
+      frontier: string;
+      baseFrontier: string;
+      merkleRoot: string;
+      pinnedSnapshot: boolean;
+      currentFrontier?: string;
+      depth: number;
+      direction: string;
+      codeMode: string;
+      count: number;
+      totalMatching: number;
+      offset: number;
+      limit: number;
+      maxBytes: number;
+      itemsBytes: number;
+      truncated: boolean;
+      truncationReason: "limit" | "maxBytes" | "expansionLimit" | null;
+      nextCursor: string | null;
+      items: GroupedReadItem[];
+      contracts?: Array<Record<string, unknown>>;
+      contractsTruncated?: boolean;
+      callers?: Array<Record<string, unknown>>;
+      callersTruncated?: boolean;
+      verification?: {
+        witnesses: Array<Record<string, unknown>>;
+        witnessIds: string[];
+        hasActiveSuperposition: boolean;
+        activeSuperpositions: Array<Record<string, unknown>>;
+        causalConflicts: Array<Record<string, unknown>>;
+        snapshotOnly?: boolean;
+      };
+      hasActiveSuperposition?: boolean;
+      readTracked: boolean;
+      trackedNodeIds: string[];
+      trackedCount: number;
+      readTrackingTruncated: boolean;
+      filtered: boolean;
+      denied?: Array<{ ref: string; reason: string }>;
+      missing?: string[];
+    };
+
 export interface ProposalEvent {
   eventId: string;
   seq: number;
@@ -149,6 +238,9 @@ export async function connectAgent(options: AgentOptions) {
   }
   return {
     request,
+    readContext(options: ReadContextOptions) {
+      return call("ket_read", options) as Promise<ReadContextResult>;
+    },
     inspectProposal(slug: string, after = 0, diffRevision?: number) {
       return call("ket_proposal_inspect", { slug, after, diffRevision }) as Promise<ProposalResult>;
     },
