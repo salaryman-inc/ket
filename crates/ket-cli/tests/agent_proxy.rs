@@ -2347,6 +2347,7 @@ fn short_ttl_hosted_ca_oidc_renewal_rotates_and_revocation_fails_closed() {
 
     let oidc_signer = Ed25519OidcSigner::generate("kid-1").unwrap();
     server.manager.ca.register_provider(OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "test-oidc".into(),
         kind: OidcProviderKind::GenericOidc,
         issuer: "https://idp.example.test".into(),
@@ -2600,6 +2601,7 @@ fn delegated_ca_renewal_via_ca_delegate_rotates_and_rejects_revoked_parent() {
 
     let oidc_signer = Ed25519OidcSigner::generate("kid-del").unwrap();
     server.manager.ca.register_provider(OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "orch-oidc".into(),
         kind: OidcProviderKind::GenericOidc,
         issuer: "https://idp.example.test".into(),

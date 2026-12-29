@@ -380,10 +380,28 @@ impl KetServerConfig {
         bind_addr: impl Into<String>,
         admin_token: impl Into<String>,
     ) -> Result<Self, String> {
+        Self::with_ca(data_dir, bind_addr, admin_token, None)
+    }
+
+    /// A supplied cell identity stays in memory and bypasses local key generation.
+    pub fn with_ca(
+        data_dir: impl Into<PathBuf>,
+        bind_addr: impl Into<String>,
+        admin_token: impl Into<String>,
+        shared: Option<ActorKeyPair>,
+    ) -> Result<Self, String> {
         let data_dir = data_dir.into();
         ensure_directory(&data_dir)?;
         let ca_key_path = data_dir.join("ca-key.json");
-        let ca_keys = if ca_key_path.try_exists().map_err(|e| e.to_string())? {
+        let ca_keys = if let Some(keys) = shared {
+            keys.validate_public()?;
+            let challenge = b"ket-server CA bootstrap";
+            let signature = keys.sign_bytes(challenge).map_err(|_| "Invalid CA signing key")?;
+            if !keys.verify_bytes(challenge, &signature) {
+                return Err("CA key pair mismatch".into());
+            }
+            keys
+        } else if ca_key_path.try_exists().map_err(|e| e.to_string())? {
             let raw = fs::read(&ca_key_path).map_err(|e| e.to_string())?;
             serde_json::from_slice(&raw).map_err(|e| e.to_string())?
         } else {

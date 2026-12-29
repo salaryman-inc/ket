@@ -217,6 +217,7 @@ fn device_login_hosted_clone_renew_and_logout() {
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let signer = Ed25519OidcSigner::generate("test").unwrap();
     server.manager.ca.register_provider(OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "test".into(),
         kind: OidcProviderKind::GenericOidc,
         issuer: issuer.clone(),

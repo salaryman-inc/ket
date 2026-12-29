@@ -282,6 +282,8 @@ pub struct OidcProviderConfig {
     pub kind: OidcProviderKind,
     pub issuer: String,
     pub audience: String,
+    /// Exact verified subject IDs. An explicit empty list denies all subjects.
+    pub allowed_subjects: Option<Vec<String>>,
     pub default_org: String,
     pub default_policy_ceiling: CapabilityPolicy,
     pub default_require_approval: bool,
@@ -324,6 +326,9 @@ pub struct OidcProviderBootstrapConfig {
     pub kind: OidcProviderKind,
     pub issuer: String,
     pub audience: String,
+    /// Exact verified subject IDs. An explicit empty list denies all subjects.
+    #[serde(default)]
+    pub allowed_subjects: Option<Vec<String>>,
     pub default_org: String,
     #[serde(default)]
     pub default_policy_ceiling: CapabilityPolicy,
@@ -410,6 +415,7 @@ impl OidcProviderBootstrapConfig {
             kind: self.kind,
             issuer: self.issuer,
             audience: self.audience,
+            allowed_subjects: self.allowed_subjects,
             default_org: self.default_org,
             default_policy_ceiling: self.default_policy_ceiling,
             default_require_approval: self.default_require_approval,
@@ -724,6 +730,11 @@ fn map_provider_claims(
 ) -> Result<MappedProviderClaims, CaError> {
     let iss = claims["iss"].as_str().unwrap_or_default().to_string();
     let sub = claims["sub"].as_str().unwrap_or_default().to_string();
+    if provider.allowed_subjects.as_ref().is_some_and(|ids| {
+        sub.trim().is_empty() || !ids.contains(&sub)
+    }) {
+        return Err(CaError::Forbidden("Subject outside provider allowlist".into()));
+    }
     let aud = match claims.get("aud") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(arr)) => arr

@@ -1,6 +1,8 @@
 //! `ket-server` binary entrypoint for hosting multi-tenant Ket repositories,
 //! OIDC/SSO short-lived CA, and observability endpoints.
 
+mod cell;
+
 use clap::Parser;
 use ket_core::KetTelemetryLayer;
 use ket_server::{
@@ -124,19 +126,29 @@ fn build_server_config(
         &cli.data_dir,
     )?;
 
-    let mut cfg = KetServerConfig::local(&cli.data_dir, &cli.listen, &resolved_token.token)?;
+    let shared = cell::identity(&env_get)?;
+    let mut cfg =
+        KetServerConfig::with_ca(&cli.data_dir, &cli.listen, &resolved_token.token, shared)?;
     let database_url = cli
         .database_url
         .clone()
         .or_else(|| env_get("KET_SERVER_DATABASE_URL"))
         .filter(|u| !u.trim().is_empty());
-    if let Some(ref db_url) = database_url {
-        let sql_meta = open_metadata_store_from_url(db_url).map_err(|e| {
-            format!(
-                "Failed to open SQL metadata store '{}': {e}",
-                redact_database_url(db_url)
-            )
-        })?;
+    let cell_db = cell::database(&env_get)?;
+    if cell_db.is_some() && database_url.is_some() {
+        return Err("Specify either a database URL or cell database settings".into());
+    }
+    if cell_db.is_some() || database_url.is_some() {
+        let db_url = database_url.as_deref().unwrap_or("PostgreSQL cell");
+        let sql_meta: Arc<dyn ket_server::MetadataStore> = if let Some(config) = cell_db {
+            let ca = env_get("KET_SERVER_DB_CA_FILE").map(PathBuf::from);
+            let backend = ket_server::PostgresSqlBackend::connect_config(config, ca.as_deref())
+                .map_err(|e| format!("Cell database: {e}"))?;
+            Arc::new(ket_server::StructuredSqlMetadataStore::new(backend))
+        } else {
+            open_metadata_store_from_url(db_url)
+                .map_err(|e| format!("Failed to open SQL metadata store: {e}"))?
+        };
         if cli.migrate_from_json {
             let json_meta_dir = cli.data_dir.join("meta");
             if json_meta_dir.exists() {
@@ -166,6 +178,8 @@ fn build_server_config(
         .or_else(|| env_get("KET_SERVER_OIDC_CONFIG").map(PathBuf::from));
     if let Some(oidc_path) = oidc_config_path {
         cfg.oidc_providers = load_oidc_providers_from_path(&oidc_path)?;
+    } else {
+        cfg.oidc_providers = cell::providers(&env_get)?;
     }
 
     if let Some(ref endpoint) = cli.s3_endpoint {
@@ -213,21 +227,8 @@ fn run(cli: &Cli) -> Result<(), String> {
         .try_init();
 
     let server = KetServerHandle::start(cfg)?;
-    if resolved_token.generated {
-        if let Some(ref path) = resolved_token.persisted_path {
-            eprintln!(
-                "Generated ket-server admin token (saved with 0600 permissions to {}): {}",
-                path.display(),
-                resolved_token.token
-            );
-        } else {
-            eprintln!("Generated ket-server admin token: {}", resolved_token.token);
-        }
-    } else if let Some(ref path) = resolved_token.persisted_path {
-        eprintln!(
-            "Loaded ket-server admin token from {}",
-            path.display()
-        );
+    if let Some(ref path) = resolved_token.persisted_path {
+        eprintln!("ket-server admin token file: {}", path.display());
     }
 
     println!("ket-server listening at {}", server.addr);

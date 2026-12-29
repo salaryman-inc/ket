@@ -628,6 +628,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
     });
 
     let gha_provider = OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "github-actions".to_string(),
         kind: OidcProviderKind::GitHubActions,
         issuer: "https://token.actions.githubusercontent.com".to_string(),
@@ -647,6 +648,7 @@ fn oidc_workload_identity_ca_minting_offline_verification_subdelegation_and_crl_
     };
 
     let okta_provider = OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "acme-okta".to_string(),
         kind: OidcProviderKind::OktaSso,
         issuer: "https://acme.okta.com/oauth2/default".to_string(),
@@ -1961,6 +1963,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
     };
 
     let gha_provider = OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "gha-strict".to_string(),
         kind: OidcProviderKind::GitHubActions,
         issuer: "https://token.actions.githubusercontent.com".to_string(),
@@ -1977,6 +1980,7 @@ fn oidc_hardening_rejects_malformed_repo_unpinned_ids_can_issue_certs_escalation
     };
 
     let okta_provider = OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "okta-monotonic".to_string(),
         kind: OidcProviderKind::OktaSso,
         issuer: "https://acme.okta.com/oauth2/default".to_string(),
@@ -2978,6 +2982,15 @@ fn oidc_bootstrap_config_file_registers_provider_and_mints_cert() {
         "allowedRepositoryOwnerIds": ["777"],
         "repoIdBindings": { "bootorg/svc": "888" },
         "staticJwks": signer.jwks()
+    }, {
+        "providerId": "kethub-better-auth",
+        "kind": "generic_oidc",
+        "issuer": "https://kethub.dev",
+        "audience": "kethub-api",
+        "defaultOrg": "bootorg",
+        "allowedSubjects": ["pilot"],
+        "allowedRepos": ["bootorg/svc"],
+        "staticJwks": signer.jwks()
     }]);
     fs::write(&oidc_path, serde_json::to_vec_pretty(&config_doc).unwrap()).unwrap();
 
@@ -3030,6 +3043,27 @@ fn oidc_bootstrap_config_file_registers_provider_and_mints_cert() {
     assert_eq!(resp.status().as_u16(), 200);
     let issued: OidcIssueResponse = resp.body_mut().read_json().unwrap();
     assert_eq!(issued.cert.actor_id, "gha:777:888:ci-bot");
+
+    for (subject, expected) in [("pilot", 200), ("other", 403)] {
+        let token = signer.sign_jwt(&json!({
+            "iss": "https://kethub.dev", "sub": subject, "aud": "kethub-api",
+            "exp": now + 300, "iat": now
+        })).unwrap();
+        let response = http_agent()
+            .post(&format!("{}/v1/ca/issue", server.addr))
+            .send_json(OidcIssueRequest {
+                id_token: token,
+                org: "bootorg".into(),
+                repo: "svc".into(),
+                subject_public_key_b64: ActorKeyPair::generate(subject).unwrap().public_key_b64,
+                actor_id_hint: None,
+                ttl_secs: 300,
+                allowed_nodes: vec!["*".into()],
+                requested_scope: CertScope::default(),
+            })
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
 
     server.stop();
 }
@@ -3186,6 +3220,7 @@ fn hosted_proposal_approval_enforces_author_derivation_slug_uniqueness_env_scope
     let oidc_signer = Es256OidcSigner::generate("kid-119").unwrap();
     let staging_bot_key = ActorKeyPair::generate("okta:staging@acme.dev").unwrap();
     let provider = OidcProviderConfig {
+        allowed_subjects: None,
         provider_id: "okta-119".to_string(),
         kind: OidcProviderKind::OktaSso,
         issuer: "https://acme.okta.com/oauth2/119".to_string(),
@@ -3807,7 +3842,7 @@ fn hosted_signed_post_excision_sync_propagates_across_peers() {
 #[ignore = "requires KET_TEST_POSTGRES_URL pointing at a disposable local database"]
 fn postgres_two_replica_pop_live_sse_and_replay() {
     let url = std::env::var("KET_TEST_POSTGRES_URL").unwrap();
-    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut client = ket_server::PostgresSqlBackend::connect(&url).unwrap().session().unwrap();
     let schema = format!(
         "ket_{}",
         ket_daemon::generate_action_nonce()
@@ -3817,7 +3852,8 @@ fn postgres_two_replica_pop_live_sse_and_replay() {
     client
         .batch_execute(&format!("CREATE SCHEMA {schema}"))
         .unwrap();
-    exercise_excision(Some(&format!("{url}?options=-csearch_path%3D{schema}")));
+    let separator = if url.contains('?') { '&' } else { '?' };
+    exercise_excision(Some(&format!("{url}{separator}options=-csearch_path%3D{schema}")));
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .unwrap();
