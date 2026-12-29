@@ -1587,6 +1587,7 @@ dependencies = [
  "fips204",
  "hex",
  "ket-core",
+ "nix",
  "proptest",
  "rand_core 0.6.4",
  "ring",
