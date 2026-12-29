@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ket dependency inventory page v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "pin", "basePin", "gaps", "changes", "nextCursor"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "pin": {"$ref": "#/$defs/pin"},
+    "basePin": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/pin"}]},
+    "nextCursor": {"type": ["null", "string"], "minLength": 1},
+    "gaps": {
+      "type": "array", "uniqueItems": true,
+      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links"]}
+    },
+    "changes": {
+      "type": "array", "maxItems": 500,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "op"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[nrx]-[a-f0-9]{128}$"},
+          "op": {"enum": ["put", "remove"]},
+          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}]}
+        },
+        "if": {"properties": {"op": {"const": "put"}}},
+        "then": {"required": ["value"]},
+        "else": {"not": {"required": ["value"]}}
+      }
+    }
+  },
+  "$defs": {
+    "pin": {"type": "string", "pattern": "^[a-f0-9]{128}$"},
+    "node": {"type": "string", "pattern": "^n-[a-f0-9]{128}$"},
+    "field": {"type": ["null", "string"], "maxLength": 512},
+    "origin": {"enum": ["recorded", "derived"]},
+    "entity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "kind", "name", "file", "handler", "handlerEvidence", "origin"],
+      "properties": {
+        "type": {"const": "entity"},
+        "kind": {"type": "string"},
+        "name": {"$ref": "#/$defs/field"},
+        "file": {"$ref": "#/$defs/field"},
+        "handler": {"$ref": "#/$defs/field"},
+        "origin": {"$ref": "#/$defs/origin"},
+        "handlerEvidence": {
+          "type": ["null", "object"], "additionalProperties": false,
+          "required": ["origin", "version"],
+          "properties": {
+            "origin": {"$ref": "#/$defs/origin"},
+            "version": {"type": "string"},
+            "schema": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "relationship": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "source", "target", "kind", "origin"],
+      "properties": {
+        "type": {"const": "relationship"},
+        "source": {"$ref": "#/$defs/node"},
+        "target": {"$ref": "#/$defs/node"},
+        "kind": {"enum": ["calls", "uses_type", "reads", "implements", "uses_resource", "ordered_after", "effect_net", "effect_db", "effect_fs", "effect_env", "references", "derived_from"]},
+        "origin": {"$ref": "#/$defs/origin"}
+      }
+    },
+    "external": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "source", "specifier", "typeOnly", "origin"],
+      "properties": {
+        "type": {"const": "external"},
+        "source": {"$ref": "#/$defs/node"},
+        "specifier": {"type": "string", "maxLength": 513},
+        "typeOnly": {"type": "boolean"},
+        "origin": {"const": "recorded"}
+      }
+    }
+  }
+}

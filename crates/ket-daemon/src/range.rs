@@ -1,5 +1,6 @@
 //! Resolve both endpoints against one immutable audit and Track snapshot.
 mod interpret;
+pub mod inventory;
 use crate::{
     releases::{self, Details, Release, Releases, Snapshot},
     KetWorkspaceServer,

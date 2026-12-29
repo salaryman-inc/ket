@@ -49,6 +49,21 @@ pub(super) enum Command {
     },
     /// Show local edits or compare two exact refs (e.g. F1..F3 or prod..dev)
     Diff(Box<range::Args>),
+    /// Export one page of the dependency inventory as JSON
+    Inventory {
+        /// F<number>, track:<name> or release:<label>
+        #[arg(long)]
+        at: String,
+        /// Previous snapshot reference for a delta
+        #[arg(long, requires = "base_pin")]
+        from: Option<String>,
+        #[arg(long, requires = "from")]
+        base_pin: Option<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// List signed audit entries and causal parents
     Log {
         #[arg(long)]
@@ -383,6 +398,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     }
     let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
     let inert = match &command {
+        Command::Inventory { .. } => true,
         Command::Diff(args) => args.is_range(),
         Command::Proposal { action } => action.inert(),
         Command::Track { action } => {
@@ -400,6 +416,26 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Status { json } => {
             ws.refresh_superpositions()?;
             tree::inspect(&ws, &lens_dir, false, None, json, None)
+        }
+        Command::Inventory {
+            at,
+            from,
+            base_pin,
+            cursor,
+            limit,
+        } => {
+            let page = ws.dependency_inventory(&ket_daemon::range::inventory::Query {
+                at,
+                from,
+                base_pin,
+                cursor,
+                limit,
+            })?;
+            println!(
+                "{}",
+                serde_json::to_string(&page).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         Command::Diff(args) => range::run(&ws, &lens_dir, &args),
         Command::Log { json } => history::print(&ws, None, json),

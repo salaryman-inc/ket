@@ -877,6 +877,12 @@ fn immutable_registry_and_withdrawal() {
     );
     run_out(root, &["checkout", "dev"], false);
     ket(root, &["checkout", "release:dev"]);
+    let inventory = |at: &str| -> Value {
+        serde_json::from_str(&ket(root, &["inventory", "--at", at])).unwrap()
+    };
+    let page = inventory("release:dev");
+    assert_eq!(page["schemaVersion"], 1);
+    assert_eq!(page["changes"], inventory("track:dev")["changes"]);
     ket(
         root,
         &["release", "verify", "dev", "--sha512sums", "SHA512SUMS"],
