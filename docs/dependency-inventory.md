@@ -32,6 +32,8 @@ The server compares the two materialized states, so reverse changes, merges and 
 
 ## Interpreting rows
 
+See [offline interface evidence](interface-evidence.md) for service calls, providers, message topics, data access and unresolved destinations.
+
 See [offline package evidence](package-evidence.md) for product, declaration, resolution and package import rows, supported file versions and package coverage gaps.
 
 - An `entity` has a repository-local ID stable while Ket preserves the underlying identity across moves and renames. File locations are repository-relative paths when available. No line numbers are inferred from projected source. A null name, file or handler means unavailable or unsafe metadata.
