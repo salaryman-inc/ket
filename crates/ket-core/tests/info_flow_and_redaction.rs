@@ -43,6 +43,7 @@ fn make_public_node(id: &str, module: &str, name: &str) -> SemanticNode {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 
@@ -102,6 +103,7 @@ fn make_opaque_node(id: &str, scope_id: &str) -> SemanticNode {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: Some(env),
+        source_layout: None,
     }
 }
 

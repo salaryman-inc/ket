@@ -27,6 +27,8 @@ pub(crate) struct ParsedRustItem {
     pub leading_trivia: Option<String>,
     pub order_rank: i64,
     pub allow_self_bind: bool,
+    pub start_offset: usize,
+    pub end_offset: usize,
 }
 
 #[derive(Debug, Default)]
@@ -348,6 +350,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
         let outer_attrs = item_outer_attrs(item);
         let attrs_end = outer_attrs
             .iter()
+            .filter(|a| matches!(a.style, syn::AttrStyle::Outer))
             .filter_map(|a| token_stream_bounds(a.to_token_stream()))
             .map(|(_, e)| e)
             .max()
@@ -361,7 +364,12 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
             ""
         };
         let leading_trivia = (!trivia_slice.is_empty()).then(|| trivia_slice.to_string());
-        let raw_body = source[body_start..full_end].trim().to_string();
+        let body_slice = &source[body_start..full_end];
+        let lead_trim = body_slice.len() - body_slice.trim_start().len();
+        let trimmed_body = body_slice.trim();
+        let item_start = body_start + lead_trim;
+        let item_end = item_start + trimmed_body.len();
+        let raw_body = trimmed_body.to_string();
         let raw_with_trivia = source[cursor..full_end].trim().to_string();
         cursor = full_end;
 
@@ -414,6 +422,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Fn(f) => {
@@ -428,6 +438,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Struct(s) => {
@@ -442,6 +454,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Enum(e) => {
@@ -456,6 +470,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Trait(t) => {
@@ -470,6 +486,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Type(t) => {
@@ -484,6 +502,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Union(u) => {
@@ -498,6 +518,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Const(c) => {
@@ -512,6 +534,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Static(s) => {
@@ -526,6 +550,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Impl(imp) => {
@@ -545,6 +571,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             Item::Macro(m) => {
@@ -568,6 +596,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: is_macro_rules,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
             _ => {
@@ -581,6 +611,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    start_offset: item_start,
+                    end_offset: item_end,
                 });
             }
         }

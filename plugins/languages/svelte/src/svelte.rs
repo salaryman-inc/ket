@@ -322,6 +322,7 @@ fn parse_svelte_file(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
     }
 
@@ -367,6 +368,7 @@ fn parse_svelte_file(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
     }
 
@@ -399,6 +401,7 @@ fn parse_svelte_file(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
     }
 
@@ -430,6 +433,7 @@ fn parse_svelte_file(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
     }
 
@@ -737,6 +741,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                         blob_ref: None,
                         secret_metadata: None,
                         confidentiality: None,
+                        source_layout: None,
                     },
                 });
             }

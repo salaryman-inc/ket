@@ -1,7 +1,7 @@
 use super::Result;
 use ket_core::{
-    normalize_self_spans, remap_symbol_spans, GraphOp, NodeId, NodeKind, SemanticGraph,
-    SemanticNode, SymbolRefTarget,
+    normalize_self_spans, remap_source_layout, remap_symbol_spans, GraphOp, NodeId, NodeKind,
+    SemanticGraph, SemanticNode, SymbolRefTarget,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,6 +137,7 @@ pub(crate) fn align(
                 edge.to.clone_from(stable);
             }
         }
+        remap_source_layout(&mut node.source_layout, &ids);
         node
     }))
 }

@@ -1208,6 +1208,7 @@ impl KetWorkspaceServer {
                 stub_node.body = String::new();
                 stub_node.symbol_spans.clear();
                 stub_node.leading_trivia = None;
+                stub_node.source_layout = None;
                 stub_node.confidentiality = Some(ket_core::ConfidentialityEnvelope {
                     mode: ConfidentialityMode::BodyOnly,
                     scope_id: format!("restricted/{}", node.module),

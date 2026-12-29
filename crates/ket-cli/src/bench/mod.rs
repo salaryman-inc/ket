@@ -326,6 +326,7 @@ fn node(i: usize, module: &str) -> SemanticNode {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 

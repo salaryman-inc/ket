@@ -166,6 +166,7 @@ impl ResourceAdapter for MagicBinResourceAdapter {
             blob_ref: Some(blob_ref.clone()),
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         Ok(ResourceIngestOutput {
             adapter_id: self.id().to_string(),

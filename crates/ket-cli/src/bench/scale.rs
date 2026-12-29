@@ -437,6 +437,7 @@ pub(super) fn py_bench_graph(size: usize) -> SemanticGraph {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }))
 }
@@ -484,6 +485,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }))
 }

@@ -491,6 +491,7 @@ fn opaque_scope_hides_names_paths_contracts_and_passes_zero_key_fsck() {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     };
 
     let rep = ws

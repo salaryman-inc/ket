@@ -72,6 +72,7 @@ pub fn asset_node_from_blob_ref(
         blob_ref: Some(blob_ref),
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 
@@ -107,6 +108,7 @@ fn text_asset_node(id: Option<String>, relative: &str, text: String) -> Semantic
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 

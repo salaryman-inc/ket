@@ -394,6 +394,7 @@ fn append_background_py_nodes(graph: &mut SemanticGraph, start_idx: usize, total
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
     }
 }

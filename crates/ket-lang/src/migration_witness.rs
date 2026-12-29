@@ -368,6 +368,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 

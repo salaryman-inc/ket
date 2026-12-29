@@ -2252,6 +2252,7 @@ impl TenantManager {
                     stub_node.symbol_spans.clear();
                     stub_node.leading_trivia = None;
                     stub_node.confidentiality = None;
+                    stub_node.source_layout = None;
                     filtered_nodes.push(stub_node);
                 }
                 TenantNodeReadAccess::Denied => {}

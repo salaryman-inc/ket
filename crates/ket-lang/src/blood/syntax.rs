@@ -276,6 +276,7 @@ pub(super) fn parse(module: &str, file: &str, source: &str) -> Result<Vec<Semant
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
         start = end;
     }

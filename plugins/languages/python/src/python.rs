@@ -237,6 +237,7 @@ impl PythonStagedParse {
                     blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
+                    source_layout: None,
                 }]);
                 continue;
             }
@@ -290,6 +291,7 @@ impl PythonStagedParse {
                     blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
+                    source_layout: None,
                 });
             }
             per_file.push(file_nodes);
@@ -598,6 +600,7 @@ impl crate::Adapter for PythonLanguageAdapter {
                         blob_ref: None,
                         secret_metadata: None,
                         confidentiality: None,
+                        source_layout: None,
                     },
                 });
             }

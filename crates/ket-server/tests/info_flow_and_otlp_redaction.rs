@@ -154,6 +154,7 @@ fn ket_server_sync_push_rejects_write_down_and_redacts_prometheus_metrics() {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     };
 
     let opaque_id = ws

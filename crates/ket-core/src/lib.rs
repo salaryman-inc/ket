@@ -42,9 +42,9 @@ pub use finality::{
     NarrativeEntry, NarrativeLedger,
 };
 pub use graph::{
-    extract_contract_refs, extract_node_refs, extract_span_refs, extract_template_refs,
-    format_contract_summary, hash_body, hash_contract, normalize_self_spans,
-    normalize_ws_with_spans, remap_symbol_spans, render_contract_signature,
+    compute_module_projection_digest, extract_contract_refs, extract_node_refs, extract_span_refs,
+    extract_template_refs, format_contract_summary, hash_body, hash_contract, normalize_self_spans,
+    normalize_ws_with_spans, remap_source_layout, remap_symbol_spans, render_contract_signature,
     render_contract_signature_normalized, render_node_body, render_span_indexed,
     render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
     visit_template_refs, SemanticGraph,
@@ -121,6 +121,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 

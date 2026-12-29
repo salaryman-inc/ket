@@ -1349,6 +1349,7 @@ mod tests {
                 blob_ref: None,
                 secret_metadata: None,
                 confidentiality: None,
+                source_layout: None,
             };
             ws.add_confidential_node(
                 "code/stealth",

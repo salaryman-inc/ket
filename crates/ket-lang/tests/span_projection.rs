@@ -1052,3 +1052,412 @@ export function helper(): number {
         );
     }
 }
+
+#[test]
+fn ts_and_rust_unchanged_roundtrip_preserves_exact_bytes_without_live_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("ts")).unwrap();
+    fs::create_dir_all(root.join("rs/src")).unwrap();
+
+    let ts_util = "/* Copyright header */\n\nexport const BASE = 10;\n\nexport function helper(n: number): number {\n  return n + BASE;\n}\n\nexport function unusedExport(): number {\n  return 0;\n}\n";
+    let ts_main = "/*\n * License header before imports\n */\n\nimport {\n  helper as runHelper,\n  unusedExport,\n} from './util';\nimport type { ExternalType } from '@acme/pkg';\n\nexport const Token = { id: 1 } as const;\n\nconst lazyRef = () => lateConst;\nconst lateConst = 42;\n\nexport type Token = typeof Token;\n\n/** Doc comment */\nexport function compute(v: number): number {\n  return runHelper(v) + lazyRef();\n}\n/* trailing EOF comment */\n";
+    let ts_crlf = "import { helper } from './util';\r\n\r\nexport function crlfFn(x: number): number {\r\n  return helper(x);\r\n}\r\n";
+    let ts_no_nl = "export const NO_NEWLINE = 7;";
+    let ts_comments_only = "/* only comments and imports */\nimport type { Missing } from '@acme/empty';\n";
+
+    let rs_lib = "// Leading comment before inner attr\n#![allow(dead_code)]\n//! Module doc line 1\n//!\n//! Module doc line 2\n\nmod sub;\n\npub use sub::compute;\n";
+    let rs_sub = "use std::fmt;\n\n#[cfg(not(test))]\nuse std::collections::BTreeMap;\n\nuse crate::util::{\n    add_base as plus_base,\n    unused_helper,\n};\nuse crate::missing_mod::ExternalStub;\n\npub struct Boxed(pub i64);\n\nimpl Boxed {\n    #![allow(unused)]\n    pub fn value(&self) -> i64 {\n        self.0\n    }\n}\n\npub fn compute(x: i64) -> i64 {\n    plus_base(x)\n}\n/* trailing rust EOF comment */\n";
+    let rs_util = "pub const BASE: i64 = 5;\r\n\r\npub fn add_base(x: i64) -> i64 {\r\n    x + BASE\r\n}\r\n\r\npub fn unused_helper() -> i64 {\r\n    0\r\n}";
+
+    let expected: Vec<(&str, Vec<u8>)> = vec![
+        ("ts/util.ts", ts_util.as_bytes().to_vec()),
+        ("ts/main.ts", ts_main.as_bytes().to_vec()),
+        ("ts/crlf.ts", ts_crlf.as_bytes().to_vec()),
+        ("ts/no_nl.ts", ts_no_nl.as_bytes().to_vec()),
+        ("ts/comments_only.ts", ts_comments_only.as_bytes().to_vec()),
+        ("rs/src/lib.rs", rs_lib.as_bytes().to_vec()),
+        ("rs/src/sub.rs", rs_sub.as_bytes().to_vec()),
+        ("rs/src/util.rs", rs_util.as_bytes().to_vec()),
+    ];
+    for (rel, bytes) in &expected {
+        fs::write(root.join(rel), bytes).unwrap();
+    }
+
+    let reg = ket_lang::create_default_language_registry();
+    let ingested = reg.ingest_polyglot_repo(root).unwrap();
+    let serialized = serde_json::to_string(&ingested.graph).unwrap();
+    drop(dir);
+
+    let persisted_graph: ket_core::SemanticGraph = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(
+        persisted_graph.merkle_root_hex(),
+        ingested.graph.merkle_root_hex()
+    );
+
+    let out = tempfile::tempdir().unwrap();
+    reg.export_polyglot_graph(&persisted_graph, out.path())
+        .unwrap();
+
+    for (rel, bytes) in &expected {
+        let actual = fs::read(out.path().join(rel)).unwrap();
+        assert_eq!(
+            actual,
+            *bytes,
+            "byte-for-byte mismatch for {rel}:\nexpected:\n{}\nactual:\n{}",
+            String::from_utf8_lossy(bytes),
+            String::from_utf8_lossy(&actual)
+        );
+    }
+}
+
+#[test]
+fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
+    let ts_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        ts_dir.path().join("util.ts"),
+        "export function helper(n: number): number {\n  return n + 1;\n}\nexport function unusedDep(): number {\n  return 0;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_dir.path().join("extra.ts"),
+        "export function extra(n: number): number {\n  return n * 2;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_dir.path().join("app.ts"),
+        "/* header */\n\nimport { helper, unusedDep } from './util';\n\nexport function run(x: number): number {\n  return helper(x);\n}\n",
+    )
+    .unwrap();
+
+    let ts = TypeScriptLanguageAdapter;
+    let base_ts = ts.ingest(ts_dir.path()).unwrap().graph;
+    let run_id = base_ts.find_by_module_and_name("app", "run").unwrap().id.clone();
+    let helper_id = base_ts
+        .find_by_module_and_name("util", "helper")
+        .unwrap()
+        .id
+        .clone();
+    let unused_id = base_ts
+        .find_by_module_and_name("util", "unusedDep")
+        .unwrap()
+        .id
+        .clone();
+
+    let in_place = ts
+        .bind_edit(
+            &base_ts,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: Some(run_id.clone()),
+                code: "export function run(x: number): number {\n  return helper(x) + 10;\n}"
+                    .to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let edited_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch("p_ts_body", "agent", in_place.assumes, in_place.ops)],
+    )
+    .graph;
+    let app_after_body = ts
+        .project(&edited_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_body,
+        "/* header */\n\nimport { helper, unusedDep } from './util';\n\nexport function run(x: number): number {\n  return helper(x) + 10;\n}\n"
+    );
+
+    let add_dep = ts
+        .bind_edit(
+            &base_ts,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: Some(run_id.clone()),
+                code: "export function run(x: number): number {\n  return helper(x) + extra(x);\n}"
+                    .to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let added_dep_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch("p_ts_add_dep", "agent", add_dep.assumes, add_dep.ops)],
+    )
+    .graph;
+    let app_after_add_dep = ts
+        .project(&added_dep_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        app_after_add_dep.contains("import { extra } from \"./extra.ts\";")
+            && app_after_add_dep.contains("import { helper } from \"./util.ts\";")
+            && app_after_add_dep.contains("return helper(x) + extra(x);"),
+        "expected new cross-module import after edit:\n{app_after_add_dep}"
+    );
+
+    let remove_dep = ts
+        .bind_edit(
+            &base_ts,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: Some(run_id.clone()),
+                code: "export function run(x: number): number {\n  return x + 1;\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let removed_dep_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch(
+            "p_ts_rm_dep",
+            "agent",
+            remove_dep.assumes,
+            remove_dep.ops,
+        )],
+    )
+    .graph;
+    let app_after_rm_dep = ts
+        .project(&removed_dep_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        !app_after_rm_dep.contains("helper") && app_after_rm_dep.contains("return x + 1;"),
+        "expected stale import dropped after removing dependency:\n{app_after_rm_dep}"
+    );
+
+    let renamed_dep_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch(
+            "p_ts_ren_dep",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: helper_id.clone(),
+                new_name: "computeHelper".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let app_after_ren_dep = ts
+        .project(&renamed_dep_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        app_after_ren_dep.contains("import { computeHelper } from \"./util.ts\";")
+            && app_after_ren_dep.contains("return computeHelper(x);")
+            && !app_after_ren_dep.contains("import { helper"),
+        "expected caller import updated after target rename:\n{app_after_ren_dep}"
+    );
+
+    let moved_dep_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch(
+            "p_ts_mv_dep",
+            "agent",
+            vec![],
+            vec![GraphOp::MoveNode {
+                node_id: helper_id,
+                target_module: "extra".to_string(),
+                target_file_path: Some("extra.ts".to_string()),
+            }],
+        )],
+    )
+    .graph;
+    let app_after_mv_dep = ts
+        .project(&moved_dep_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        app_after_mv_dep.contains("import { helper } from \"./extra.ts\";")
+            && !app_after_mv_dep.contains("./util"),
+        "expected caller import updated after target move:\n{app_after_mv_dep}"
+    );
+
+    let removed_unused_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch(
+            "p_ts_rm_unused",
+            "agent",
+            vec![],
+            vec![GraphOp::RemoveNode { node_id: unused_id }],
+        )],
+    )
+    .graph;
+    let app_after_rm_unused = ts
+        .project(&removed_unused_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        !app_after_rm_unused.contains("unusedDep"),
+        "expected deleted unused import invalidated:\n{app_after_rm_unused}"
+    );
+
+    let mut new_proj = base_ts.get_node(&run_id).unwrap().projection();
+    new_proj.leading_trivia = Some("/* updated trivia */".to_string());
+    let set_proj_ts = apply_patch_set(
+        &base_ts,
+        &[make_patch(
+            "p_ts_proj",
+            "agent",
+            vec![],
+            vec![GraphOp::SetProjection {
+                node_id: run_id,
+                projection: new_proj,
+            }],
+        )],
+    )
+    .graph;
+    let app_after_proj = ts
+        .project(&set_proj_ts)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        app_after_proj.contains("/* updated trivia */"),
+        "expected SetProjection metadata update to project:\n{app_after_proj}"
+    );
+
+    let rs_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+    fs::write(
+        rs_dir.path().join("src/util.rs"),
+        "pub fn helper(n: i64) -> i64 {\n    n + 1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_dir.path().join("src/extra.rs"),
+        "pub fn extra(n: i64) -> i64 {\n    n * 2\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_dir.path().join("src/app.rs"),
+        "// Rust file header\n\nuse crate::util::helper;\n\npub fn run(x: i64) -> i64 {\n    helper(x)\n}\n",
+    )
+    .unwrap();
+
+    let rs = RustLanguageAdapter;
+    let rust_base = rs.ingest(&rs_dir.path().join("src")).unwrap().graph;
+    let rs_run_id = rust_base
+        .find_by_module_and_name("app", "run")
+        .unwrap()
+        .id
+        .clone();
+    let rs_helper_id = rust_base
+        .find_by_module_and_name("util", "helper")
+        .unwrap()
+        .id
+        .clone();
+
+    let rs_edit = rs
+        .bind_edit(
+            &rust_base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: Some(rs_run_id.clone()),
+                code: "pub fn run(x: i64) -> i64 {\n    helper(x) + 10\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let rust_edited = apply_patch_set(
+        &rust_base,
+        &[make_patch("p_rs_body", "agent", rs_edit.assumes, rs_edit.ops)],
+    )
+    .graph;
+    let rs_app_body = rs
+        .project(&rust_edited)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        rs_app_body,
+        "// Rust file header\n\nuse crate::util::helper;\n\npub fn run(x: i64) -> i64 {\n    helper(x) + 10\n}\n"
+    );
+
+    let rs_add_dep = rs
+        .bind_edit(
+            &rust_base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: Some(rs_run_id),
+                code: "pub fn run(x: i64) -> i64 {\n    helper(x) + extra(x)\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let rust_added_dep = apply_patch_set(
+        &rust_base,
+        &[make_patch(
+            "p_rs_add_dep",
+            "agent",
+            rs_add_dep.assumes,
+            rs_add_dep.ops,
+        )],
+    )
+    .graph;
+    let rs_app_add_dep = rs
+        .project(&rust_added_dep)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        rs_app_add_dep.contains("use crate::extra::extra;")
+            && rs_app_add_dep.contains("use crate::util::helper;")
+            && rs_app_add_dep.contains("helper(x) + extra(x)"),
+        "expected Rust new dependency import to project:\n{rs_app_add_dep}"
+    );
+
+    let rust_renamed_dep = apply_patch_set(
+        &rust_base,
+        &[make_patch(
+            "p_rs_ren_dep",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: rs_helper_id,
+                new_name: "compute_helper".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let rs_app_ren_dep = rs
+        .project(&rust_renamed_dep)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        rs_app_ren_dep.contains("use crate::util::compute_helper;")
+            && rs_app_ren_dep.contains("compute_helper(x)")
+            && !rs_app_ren_dep.contains("use crate::util::helper;"),
+        "expected Rust caller import updated after target rename:\n{rs_app_ren_dep}"
+    );
+}

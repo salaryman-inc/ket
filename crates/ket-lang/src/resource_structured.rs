@@ -195,6 +195,7 @@ impl StructuredDataResourceAdapter {
             blob_ref: Some(blob_ref),
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         })
     }
 
@@ -247,6 +248,7 @@ impl StructuredDataResourceAdapter {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 
@@ -283,6 +285,7 @@ impl StructuredDataResourceAdapter {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 
@@ -2765,6 +2768,7 @@ fn extract_locale_parity_contracts(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         out.added_nodes.push(schema_node);
         out.added_edges.push((
@@ -2962,6 +2966,7 @@ fn extract_json_schema_contracts(
                 blob_ref: None,
                 secret_metadata: None,
                 confidentiality: None,
+                source_layout: None,
             });
             out.added_edges.push((
                 schema_doc.doc_node_id.clone(),
