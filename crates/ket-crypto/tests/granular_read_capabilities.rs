@@ -41,6 +41,7 @@ fn sample_code_node(id: &str, module: &str, name: &str, body: &str) -> SemanticN
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 

@@ -507,6 +507,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                     blob_ref: None,
                     secret_metadata: None,
                     confidentiality: None,
+                    source_layout: None,
                 },
             },
             1 => GraphOp::MoveNode {

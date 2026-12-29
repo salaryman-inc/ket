@@ -149,6 +149,7 @@ fn stealth_semantic_node(id: &str, module: &str, name: &str, file_path: &str, bo
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     }
 }
 

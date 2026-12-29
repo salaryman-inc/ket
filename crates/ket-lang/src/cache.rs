@@ -2784,6 +2784,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         let caller = SemanticNode {
             id: "caller".into(),
@@ -2832,6 +2833,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         let g1 = SemanticGraph::new([leaf.clone(), caller.clone()]);
         let w = Witness {
@@ -3015,6 +3017,7 @@ mod tests {
                 blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
             }
         };
 

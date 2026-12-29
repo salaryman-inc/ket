@@ -1176,6 +1176,7 @@ fn live_revocation_and_current_permissions_filter_live_and_replayed_histories_ac
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     };
     ws.add_confidential_node(
         "code/top-secret",

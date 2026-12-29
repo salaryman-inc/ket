@@ -134,6 +134,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         added_nodes.push(tauri_node.clone());
 

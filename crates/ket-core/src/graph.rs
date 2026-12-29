@@ -1,8 +1,8 @@
 use crate::merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
 use crate::types::{
     Assumption, CausalConflict, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind,
-    PatchId, QueryKind, SemanticNode, SpanBindingMode, SuperpositionVariant, SymbolRefTarget,
-    SymbolSpanKind, SymbolSpanRef, Witness,
+    PatchId, QueryKind, SemanticNode, SourceLayout, SpanBindingMode, SuperpositionVariant,
+    SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, Witness,
 };
 use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
@@ -96,8 +96,33 @@ impl MerkleValue for SemanticNode {
             h.update(b"ket-node-confidentiality-v1:");
             feed_confidentiality_envelope(&mut h, conf);
         }
+        if let Some(ref layout) = self.source_layout {
+            h.update(b"ket-node-source-layout-v1:");
+            feed_source_layout(&mut h, layout);
+        }
         h.finalize().into()
     }
+}
+
+fn feed_source_layout(h: &mut Sha512, layout: &SourceLayout) {
+    feed_str(h, &layout.prefix);
+    feed_str(h, &layout.suffix);
+    feed_opt_str(h, layout.module.as_deref());
+    feed_opt_str(h, layout.file_path.as_deref());
+    h.update((layout.module_node_ids.len() as u64).to_be_bytes());
+    for id in &layout.module_node_ids {
+        feed_str(h, id);
+    }
+    h.update((layout.import_deps.len() as u64).to_be_bytes());
+    for dep in &layout.import_deps {
+        feed_str(h, &dep.node_id);
+        feed_str(h, &dep.module);
+        feed_opt_str(h, dep.file_path.as_deref());
+        feed_str(h, &dep.name);
+        h.update([dep.kind.rank()]);
+        h.update([u8::from(dep.used), u8::from(dep.target_is_body_only)]);
+    }
+    feed_opt_str(h, layout.projection_digest.as_deref());
 }
 
 fn feed_encrypted_env_value(h: &mut Sha512, ev: &crate::secrets::EncryptedEnvValue) {
@@ -538,6 +563,67 @@ pub fn remap_symbol_spans(spans: &mut [SymbolSpanRef], id_map: &BTreeMap<NodeId,
     }
 }
 
+/// Remap node IDs recorded inside [`SourceLayout`] using `id_map`.
+pub fn remap_source_layout(
+    layout: &mut Option<SourceLayout>,
+    id_map: &BTreeMap<NodeId, NodeId>,
+) {
+    let Some(layout) = layout.as_mut() else {
+        return;
+    };
+    for id in &mut layout.module_node_ids {
+        if let Some(stable) = id_map.get(id.as_str()) {
+            id.clone_from(stable);
+        }
+    }
+    for dep in &mut layout.import_deps {
+        if let Some(stable) = id_map.get(dep.node_id.as_str()) {
+            dep.node_id.clone_from(stable);
+        }
+    }
+    layout.import_deps.sort();
+    layout.import_deps.dedup();
+}
+
+/// Compute a deterministic SHA-384 digest over the ordered `NodeProjection` metadata of all
+/// nodes in a module so direct `SetProjection` or struct updates invalidate stale layouts.
+pub fn compute_module_projection_digest(nodes: &[&SemanticNode]) -> String {
+    let mut h = Sha384::new();
+    let feed_s = |h: &mut Sha384, s: &str| {
+        h.update((s.len() as u64).to_be_bytes());
+        h.update(s.as_bytes());
+    };
+    let feed_opt = |h: &mut Sha384, opt: Option<&str>| match opt {
+        Some(s) => {
+            h.update([1u8]);
+            feed_s(h, s);
+        }
+        None => h.update([0u8]),
+    };
+    h.update(b"ket-mod-proj-v1:");
+    h.update((nodes.len() as u64).to_be_bytes());
+    for n in nodes {
+        feed_opt(&mut h, n.file_path.as_deref());
+        feed_opt(&mut h, n.directive.as_deref());
+        match n.order_rank {
+            Some(r) => {
+                h.update([1u8]);
+                h.update(r.to_be_bytes());
+            }
+            None => h.update([0u8]),
+        }
+        feed_opt(&mut h, n.leading_trivia.as_deref());
+        h.update([u8::from(n.exported), u8::from(n.is_default_export)]);
+        h.update((n.external_imports.len() as u64).to_be_bytes());
+        for ei in &n.external_imports {
+            feed_s(&mut h, &ei.specifier);
+            feed_s(&mut h, &ei.clause);
+            h.update([u8::from(ei.is_type_only)]);
+        }
+    }
+    hex::encode(h.finalize())
+}
+
 /// Normalize whitespace runs in `src` to single spaces while remapping every span inside `0..src.len()`
 /// to its exact byte range in the normalized output.
 pub fn normalize_ws_with_spans(src: &str, spans: &[SymbolSpanRef]) -> (String, Vec<SymbolSpanRef>) {
@@ -741,6 +827,7 @@ pub fn render_contract_signature_normalized(
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         dummy.name = self_placeholder.to_string();
         resolve_template(&contract.signature, graph, Some(&dummy))
@@ -1890,6 +1977,11 @@ impl SemanticGraph {
                 node_id,
                 projection,
             } => {
+                let source_layout = if old.projection() == *projection {
+                    old.source_layout.clone()
+                } else {
+                    None
+                };
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1913,6 +2005,7 @@ impl SemanticGraph {
                     blob_ref: old.blob_ref.clone(),
                     secret_metadata: old.secret_metadata.clone(),
                     confidentiality: old.confidentiality.clone(),
+                    source_layout,
                 };
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }
@@ -1936,6 +2029,7 @@ impl SemanticGraph {
                 };
                 let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
                     .or_else(|| old.confidentiality.clone());
+                let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1945,7 +2039,11 @@ impl SemanticGraph {
                     file_path: old.file_path.clone(),
                     directive: old.directive.clone(),
                     order_rank: old.order_rank,
-                    leading_trivia: old.leading_trivia.clone(),
+                    leading_trivia: if is_confidential {
+                        None
+                    } else {
+                        old.leading_trivia.clone()
+                    },
                     previous_names: old.previous_names.clone(),
                     exported: old.exported,
                     is_default_export: old.is_default_export,
@@ -1959,6 +2057,11 @@ impl SemanticGraph {
                     blob_ref: new_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
+                    source_layout: if is_confidential {
+                        None
+                    } else {
+                        old.source_layout.clone()
+                    },
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -1984,6 +2087,7 @@ impl SemanticGraph {
                 };
                 let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
                     .or_else(|| old.confidentiality.clone());
+                let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -1993,7 +2097,11 @@ impl SemanticGraph {
                     file_path: old.file_path.clone(),
                     directive: old.directive.clone(),
                     order_rank: old.order_rank,
-                    leading_trivia: old.leading_trivia.clone(),
+                    leading_trivia: if is_confidential {
+                        None
+                    } else {
+                        old.leading_trivia.clone()
+                    },
                     previous_names: old.previous_names.clone(),
                     exported: old.exported,
                     is_default_export: old.is_default_export,
@@ -2007,6 +2115,11 @@ impl SemanticGraph {
                     blob_ref: new_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
+                    source_layout: if is_confidential {
+                        None
+                    } else {
+                        old.source_layout.clone()
+                    },
                 };
                 self.update_reverse_edges_diff(node_id, old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -2100,8 +2213,12 @@ impl SemanticGraph {
                     .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
                 let mut node = (*old).clone();
+                let moved = old.module != *target_module || old.file_path != *target_file_path;
                 node.module.clone_from(target_module);
                 node.file_path.clone_from(target_file_path);
+                if moved {
+                    node.source_layout = None;
+                }
                 if old.module != node.module {
                     set_remove(&mut self.by_module, &old.module, node_id);
                     set_insert(&mut self.by_module, &node.module, node_id);
@@ -2135,6 +2252,7 @@ impl SemanticGraph {
                 };
                 let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(unified_body)
                     .or_else(|| old.confidentiality.clone());
+                let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
                     module: old.module.clone(),
@@ -2144,7 +2262,11 @@ impl SemanticGraph {
                     file_path: old.file_path.clone(),
                     directive: old.directive.clone(),
                     order_rank: old.order_rank,
-                    leading_trivia: old.leading_trivia.clone(),
+                    leading_trivia: if is_confidential {
+                        None
+                    } else {
+                        old.leading_trivia.clone()
+                    },
                     previous_names: old.previous_names.clone(),
                     exported: old.exported,
                     is_default_export: old.is_default_export,
@@ -2158,6 +2280,11 @@ impl SemanticGraph {
                     blob_ref: unified_blob_ref.clone(),
                     secret_metadata,
                     confidentiality,
+                    source_layout: if is_confidential {
+                        None
+                    } else {
+                        old.source_layout.clone()
+                    },
                 };
                 self.update_reverse_edges_diff(node_id, &old, &node);
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
@@ -2318,6 +2445,7 @@ mod verification_cone_tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 
@@ -2349,6 +2477,7 @@ mod verification_cone_tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 

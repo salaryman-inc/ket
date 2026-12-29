@@ -3,7 +3,7 @@
 
 use crate::types::{
     ActorId, Assumption, BlobRef, Contract, Edge, ExternalImport, ModuleName, NodeId, NodeKind,
-    PatchId, SemanticNode, SymbolSpanRef,
+    PatchId, SemanticNode, SourceLayout, SymbolSpanRef,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -96,6 +96,8 @@ pub struct BodyOnlyPlaintext {
     pub leading_trivia: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<Edge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_layout: Option<SourceLayout>,
 }
 
 /// Plaintext payload encrypted inside a `ConfidentialityMode::OpaqueScope` envelope.
@@ -136,6 +138,8 @@ pub struct OpaqueNodePlaintext {
     pub assumptions: Vec<Assumption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_layout: Option<SourceLayout>,
 }
 
 impl OpaqueNodePlaintext {
@@ -162,6 +166,7 @@ impl OpaqueNodePlaintext {
             span_indexed: node.span_indexed,
             assumptions: node.assumptions.clone(),
             blob_ref: node.blob_ref.clone(),
+            source_layout: node.source_layout.clone(),
         }
     }
 
@@ -190,6 +195,7 @@ impl OpaqueNodePlaintext {
             blob_ref: self.blob_ref,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: self.source_layout,
         }
     }
 }
@@ -559,6 +565,7 @@ impl SecretMetadata {
             blob_ref: None,
             secret_metadata: Some(self.clone()),
             confidentiality: None,
+            source_layout: None,
         })
     }
 }

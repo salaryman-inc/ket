@@ -86,7 +86,7 @@ pub type PatchId = String;
 pub type FrontierId = String;
 pub type ActorId = String;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Function,
@@ -341,6 +341,51 @@ pub struct Contract {
     pub signature_spans: Vec<SymbolSpanRef>,
 }
 
+/// Snapshot of a resolved import dependency recorded with a file's [`SourceLayout`].
+///
+/// Used at projection time to detect renames, moves, deletions, kind changes, or
+/// confidentiality transitions that invalidate preserved import syntax.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceImportDep {
+    pub node_id: NodeId,
+    pub module: ModuleName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub name: String,
+    pub kind: NodeKind,
+    #[serde(default)]
+    pub used: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub target_is_body_only: bool,
+}
+
+/// Lossless source-layout frame for a single [`SemanticNode`] in its originating file.
+///
+/// Partitions all non-declaration bytes of a source file across its nodes (`prefix` before
+/// each node's `body`, plus `suffix` after the final node) without duplicating any
+/// declaration body. Module-level metadata is stored on the first node in file order so
+/// projection can verify that the layout is still current before splicing rendered bodies
+/// back into the original frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceLayout {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_node_ids: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_deps: Vec<SourceImportDep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_digest: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SemanticNode {
@@ -390,6 +435,9 @@ pub struct SemanticNode {
     /// Optional confidentiality scope envelope for `BodyOnly` or `OpaqueScope` encrypted nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidentiality: Option<crate::secrets::ConfidentialityEnvelope>,
+    /// Optional lossless source-layout partition metadata for exact round-trip projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_layout: Option<SourceLayout>,
 }
 
 fn default_ts_lang() -> String {

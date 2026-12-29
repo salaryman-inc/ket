@@ -180,6 +180,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     };
     let stealth_rep = ws
         .add_confidential_node(
@@ -601,6 +602,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         blob_ref: None,
         secret_metadata: None,
         confidentiality: None,
+        source_layout: None,
     };
     ws.add_confidential_node(
         "code/stealth",

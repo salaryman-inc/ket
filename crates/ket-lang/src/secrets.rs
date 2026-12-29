@@ -562,6 +562,7 @@ fn collect_declared_env_contracts(
                 blob_ref: None,
                 secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
             };
             declared.insert(
                 meta.key_name.clone(),
@@ -1163,6 +1164,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }
     }
 

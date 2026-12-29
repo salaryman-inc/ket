@@ -459,6 +459,17 @@ impl ExternalPluginAdapter {
                         }
                     }
                 }
+                if let Some(ref layout) = node.source_layout {
+                    for dep in &layout.import_deps {
+                        if let Some(target) = graph.get_node(&dep.node_id).filter(|t| {
+                            (t.language == self.pin.id || t.kind.is_polyglot_resource())
+                                && !t.kind.is_secret()
+                                && !t.is_opaque_scope()
+                        }) {
+                            nodes.insert(&target.id, target);
+                        }
+                    }
+                }
             }
         }
         if nodes.is_empty() {
@@ -1052,9 +1063,36 @@ impl LanguageAdapter for ExternalPluginAdapter {
     ) -> Result<Vec<ProjectedModule>, String> {
         let caps = self.capabilities()?;
         if caps.source_model.as_deref() == Some("ket.source/v1") {
+            let max_batch_bytes =
+                (self.sandbox_policy.max_output_bytes / 4).clamp(64 * 1024, 512 * 1024);
             let mut projected = Vec::new();
-            for batch in modules.iter().collect::<Vec<_>>().chunks(32) {
-                projected.extend(self.project_source_batch(graph, batch)?);
+            let mut batch: Vec<&ModuleName> = Vec::new();
+            let mut batch_bytes = 0usize;
+            for module in modules {
+                let mod_bytes: usize = graph
+                    .get_nodes_by_module(module)
+                    .into_iter()
+                    .filter(|n| n.language == self.pin.id && !n.is_opaque_scope())
+                    .map(|n| {
+                        n.body.len()
+                            + n.source_layout
+                                .as_ref()
+                                .map_or(0, |l| l.prefix.len() + l.suffix.len())
+                    })
+                    .sum();
+                if !batch.is_empty()
+                    && (batch.len() >= 32
+                        || batch_bytes.saturating_add(mod_bytes) > max_batch_bytes)
+                {
+                    projected.extend(self.project_source_batch(graph, &batch)?);
+                    batch.clear();
+                    batch_bytes = 0;
+                }
+                batch.push(module);
+                batch_bytes = batch_bytes.saturating_add(mod_bytes);
+            }
+            if !batch.is_empty() {
+                projected.extend(self.project_source_batch(graph, &batch)?);
             }
             return Ok(projected);
         }

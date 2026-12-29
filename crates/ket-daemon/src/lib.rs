@@ -1981,6 +1981,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2056,6 +2057,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2115,6 +2117,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         };
         commit_signed_patch(
             &mut ws,
@@ -2435,6 +2438,7 @@ mod tests {
                 blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
             });
         }
         let graph = SemanticGraph::new(nodes);
@@ -3106,6 +3110,7 @@ mod tests {
                             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
                         },
                     }
                 } else {
@@ -3236,6 +3241,7 @@ mod tests {
                 blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
             });
         }
         let binary_payload = vec![0x00, 0xff, 0x13, 0x37, 0x42];
@@ -3301,6 +3307,7 @@ mod tests {
             blob_ref: None,
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         });
         let (s2, cp2) = store
             .write_incremental_checkpoint_with_limit("F2", 2, 2, &g1, "F1", &cp1, &g2, 3)
@@ -3667,6 +3674,7 @@ mod tests {
                 blob_ref: None,
                 secret_metadata: None,
                 confidentiality: None,
+                source_layout: None,
             });
         }
         let shared_legacy_bin = vec![0x00, 0xde, 0xad, 0xbe, 0xef, 0x42];
@@ -3699,6 +3707,7 @@ mod tests {
                 blob_ref: None,
                 secret_metadata: None,
                 confidentiality: None,
+                source_layout: None,
             });
         }
         let chunk_payload = vec![0x11, 0x22, 0x33, 0x44, 0x55];
@@ -3831,6 +3840,7 @@ mod tests {
             }),
             secret_metadata: None,
             confidentiality: None,
+            source_layout: None,
         }]);
         bad_graph.upsert_node(graph.get_node("fn_mod0_0").unwrap().clone());
         assert!(bad_store

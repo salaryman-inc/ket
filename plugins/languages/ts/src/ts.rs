@@ -1,8 +1,9 @@
 use crate::ts_scope::{bind_ts_body_scoped, render_ts_node_capture_safe};
 use ket_core::{
-    normalize_ws_with_spans, render_contract_signature_normalized, render_span_indexed,
-    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, SymbolSpanRef,
+    compute_module_projection_digest, normalize_ws_with_spans, render_contract_signature_normalized,
+    render_span_indexed, resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp,
+    ModuleName, NodeId, NodeKind, ProjectedModule, SemanticGraph, SemanticNode, SourceImportDep,
+    SourceLayout, SymbolRefTarget, SymbolSpanRef,
 };
 use ket_lang::registry::{
     BoundSymbol, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
@@ -395,25 +396,18 @@ pub fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
                 .iter()
                 .position(|d| d.kind != NodeKind::Statement && d.name == name)
             {
-                let is_contiguous = prev_idx + 1 == out.decls.len();
-                let prev = &mut out.decls[prev_idx];
-                prev.kind = merged_decl_kind(&prev.kind, &kind);
-                prev.exported = prev.exported || exported;
-                prev.is_default_export = prev.is_default_export || is_default_export;
+                let is_contiguous = prev_idx + 1 == out.decls.len()
+                    && out.decls[prev_idx].end_offset == prev_stmt_end;
                 if is_contiguous {
+                    let prev = &mut out.decls[prev_idx];
+                    prev.kind = merged_decl_kind(&prev.kind, &kind);
+                    prev.exported = prev.exported || exported;
+                    prev.is_default_export = prev.is_default_export || is_default_export;
                     prev.end_offset = s_end;
                     prev.text = source[prev.start_offset..s_end].to_string();
-                } else {
-                    prev.text.push_str("\n\n");
-                    if let Some(trivia) = leading_trivia.as_deref() {
-                        prev.text.push_str(trivia);
-                        prev.text.push('\n');
-                    }
-                    prev.text.push_str(&source[s_start..s_end]);
-                    prev.end_offset = s_end;
+                    prev_stmt_end = s_end;
+                    continue;
                 }
-                prev_stmt_end = s_end;
-                continue;
             }
         }
 
@@ -572,18 +566,21 @@ const fn ts_decl_prefix(kind: &NodeKind) -> &'static str {
     }
 }
 
-fn parse_ts_batch(
+type TsLookupEntry = (NodeId, ModuleName, NodeKind, String, String);
+type ParsedTsEntry<'a> = (PathBuf, String, ModuleName, &'a str, ParsedTsFile);
+
+fn parse_ts_batch<'a>(
     source_dir: &Path,
     ts_files: &[PathBuf],
-    sources: &crate::Sources<'_>,
-) -> Result<Vec<(PathBuf, String, ModuleName, ParsedTsFile)>, String> {
-    let parse_one = |abs: &Path| -> Result<(PathBuf, String, ModuleName, ParsedTsFile), String> {
-        let rel = rel_posix(source_dir, abs);
-        let module = file_to_ts_module(source_dir, abs);
-        let src = *sources.get(abs).ok_or("Missing source")?;
-        let parsed = parse_ts_with_oxc(&rel, src);
-        Ok((abs.to_path_buf(), rel, module, parsed))
-    };
+    sources: &crate::Sources<'a>,
+) -> Result<Vec<ParsedTsEntry<'a>>, String> {
+    let parse_one = |abs: &Path| -> Result<ParsedTsEntry<'a>, String> {
+            let rel = rel_posix(source_dir, abs);
+            let module = file_to_ts_module(source_dir, abs);
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let parsed = parse_ts_with_oxc(&rel, src);
+            Ok((abs.to_path_buf(), rel, module, src, parsed))
+        };
 
     if ts_files.len() >= PARALLEL_FILE_THRESHOLD {
         let workers = thread::available_parallelism()
@@ -630,7 +627,7 @@ struct TsStagedParse {
     root: PathBuf,
     tsconfig_paths: Vec<(String, PathBuf)>,
     known_files: BTreeMap<PathBuf, ModuleName>,
-    mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>>,
+    mod_lookup: BTreeMap<String, BTreeMap<String, TsLookupEntry>>,
     used_ids: BTreeSet<NodeId>,
     override_ids: BTreeMap<(String, usize), NodeId>,
 }
@@ -647,8 +644,8 @@ impl TsStagedParse {
         }
     }
 
-    fn index_parsed(&mut self, parsed_files: &[(PathBuf, String, ModuleName, ParsedTsFile)]) {
-        for (abs, rel, module, parsed) in parsed_files {
+    fn index_parsed(&mut self, parsed_files: &[(PathBuf, String, ModuleName, &str, ParsedTsFile)]) {
+        for (abs, rel, module, _, parsed) in parsed_files {
             self.known_files.insert(abs.clone(), module.clone());
             for (idx, d) in parsed.decls.iter().enumerate() {
                 let prefix = ts_decl_prefix(&d.kind);
@@ -667,10 +664,10 @@ impl TsStagedParse {
                         suffix += 1;
                     }
                 };
-                self.mod_lookup
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
+                self.mod_lookup.entry(module.clone()).or_default().insert(
+                    d.name.clone(),
+                    (id, module.clone(), d.kind.clone(), rel.clone(), d.name.clone()),
+                );
             }
         }
     }
@@ -680,10 +677,11 @@ impl TsStagedParse {
         abs: &Path,
         rel: &str,
         module: &str,
+        source: &str,
         parsed: ParsedTsFile,
     ) -> Vec<SemanticNode> {
-        let mut imported_symbols: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
-            BTreeMap::new();
+        let mut imported_symbols: BTreeMap<String, TsLookupEntry> = BTreeMap::new();
+        let mut resolved_targets: BTreeMap<NodeId, TsLookupEntry> = BTreeMap::new();
         let mut external_imports = Vec::new();
 
         for imp in &parsed.imports {
@@ -697,6 +695,7 @@ impl TsStagedParse {
                 if let Some(tmap) = self.mod_lookup.get(&target_mod) {
                     if let Some(entry) = tmap.get(&imp.imported_name) {
                         imported_symbols.insert(imp.local_name.clone(), entry.clone());
+                        resolved_targets.insert(entry.0.clone(), entry.clone());
                         continue;
                     }
                 }
@@ -710,6 +709,7 @@ impl TsStagedParse {
 
         let local_map = self.mod_lookup.get(module);
         let mut nodes = Vec::with_capacity(parsed.decls.len());
+        let mut offsets = Vec::with_capacity(parsed.decls.len());
         for (idx, d) in parsed.decls.into_iter().enumerate() {
             let self_id = self
                 .override_ids
@@ -722,12 +722,15 @@ impl TsStagedParse {
 
             let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
                 if let Some(v) = local_map.and_then(|m| m.get(ident)) {
-                    return Some(v.clone());
+                    return Some((v.0.clone(), v.1.clone(), v.2.clone()));
                 }
-                imported_symbols.get(ident).cloned()
+                imported_symbols
+                    .get(ident)
+                    .map(|v| (v.0.clone(), v.1.clone(), v.2.clone()))
             });
 
             let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
+            offsets.push((d.start_offset, d.end_offset));
             nodes.push(SemanticNode {
                 id: self_id,
                 module: module.to_owned(),
@@ -751,14 +754,132 @@ impl TsStagedParse {
                 blob_ref: None,
                 secret_metadata: None,
                 confidentiality: None,
+                source_layout: None,
             });
+        }
+
+        let layout_valid = !nodes.is_empty() && {
+            let mut cursor = 0usize;
+            nodes.iter().zip(offsets.iter()).all(|(n, &(s, e))| {
+                let ok = s >= cursor
+                    && s <= e
+                    && e <= source.len()
+                    && source.is_char_boundary(s)
+                    && source.is_char_boundary(e)
+                    && source[s..e] == n.body;
+                cursor = e;
+                ok
+            })
+        };
+        if layout_valid {
+            let mut used_ids = BTreeSet::new();
+            let mut dep_set = BTreeSet::new();
+            for n in &nodes {
+                for e in &n.edges {
+                    if let Some((id, target_mod, kind, fp, sym_name)) = resolved_targets.get(&e.to) {
+                        if target_mod != module {
+                            used_ids.insert(id.clone());
+                            dep_set.insert(SourceImportDep {
+                                node_id: id.clone(),
+                                module: target_mod.clone(),
+                                file_path: Some(fp.clone()),
+                                name: sym_name.clone(),
+                                kind: kind.clone(),
+                                used: true,
+                                target_is_body_only: false,
+                            });
+                        }
+                    }
+                }
+                for span in &n.symbol_spans {
+                    if let Some(target_id) = span.target_node_id() {
+                        if let Some((id, target_mod, kind, fp, sym_name)) =
+                            resolved_targets.get(target_id)
+                        {
+                            if target_mod != module {
+                                used_ids.insert(id.clone());
+                                dep_set.insert(SourceImportDep {
+                                    node_id: id.clone(),
+                                    module: target_mod.clone(),
+                                    file_path: Some(fp.clone()),
+                                    name: sym_name.clone(),
+                                    kind: kind.clone(),
+                                    used: true,
+                                    target_is_body_only: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for (id, target_mod, kind, fp, sym_name) in resolved_targets.values() {
+                if !used_ids.contains(id) {
+                    dep_set.insert(SourceImportDep {
+                        node_id: id.clone(),
+                        module: target_mod.clone(),
+                        file_path: Some(fp.clone()),
+                        name: sym_name.clone(),
+                        kind: kind.clone(),
+                        used: false,
+                        target_is_body_only: false,
+                    });
+                }
+            }
+            let import_deps: Vec<SourceImportDep> = dep_set.into_iter().collect();
+            let trivially_canonical = nodes.len() == 1
+                && offsets[0].0 == 0
+                && &source[offsets[0].1..] == "\n"
+                && nodes[0].directive.is_none()
+                && nodes[0].leading_trivia.is_none()
+                && nodes[0].external_imports.is_empty()
+                && nodes[0].edges.is_empty()
+                && import_deps.is_empty()
+                && !nodes[0].body.is_empty()
+                && nodes[0].body.trim() == nodes[0].body;
+            if !trivially_canonical {
+                let module_node_ids: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+                let node_refs: Vec<&SemanticNode> = nodes.iter().collect();
+                let projection_digest = compute_module_projection_digest(&node_refs);
+                let total = nodes.len();
+                let mut cursor = 0usize;
+                for (idx, (node, &(s, e))) in nodes.iter_mut().zip(offsets.iter()).enumerate() {
+                    let prefix = source[cursor..s].to_string();
+                    let suffix = if idx + 1 == total {
+                        source[e..].to_string()
+                    } else {
+                        String::new()
+                    };
+                    cursor = e;
+                    node.source_layout = Some(if idx == 0 {
+                        SourceLayout {
+                            prefix,
+                            suffix,
+                            module: Some(module.to_owned()),
+                            file_path: Some(rel.to_owned()),
+                            module_node_ids: module_node_ids.clone(),
+                            import_deps: import_deps.clone(),
+                            projection_digest: Some(projection_digest.clone()),
+                        }
+                    } else {
+                        SourceLayout {
+                            prefix,
+                            suffix,
+                            module: None,
+                            file_path: None,
+                            module_node_ids: Vec::new(),
+                            import_deps: Vec::new(),
+                            projection_digest: None,
+                        }
+                    });
+                }
+            }
         }
         nodes
     }
 
     fn bind_parsed_batch(
         &self,
-        parsed_files: Vec<(PathBuf, String, ModuleName, ParsedTsFile)>,
+        parsed_files: Vec<(PathBuf, String, ModuleName, &str, ParsedTsFile)>,
     ) -> Result<Vec<Vec<SemanticNode>>, String> {
         if parsed_files.len() >= PARALLEL_FILE_THRESHOLD {
             let workers = thread::available_parallelism()
@@ -784,8 +905,8 @@ impl TsStagedParse {
                         .spawn_scoped(scope, move || {
                             bucket
                                 .into_iter()
-                                .map(|(abs, rel, module, parsed)| {
-                                    self.bind_parsed_file(&abs, &rel, &module, parsed)
+                                .map(|(abs, rel, module, src, parsed)| {
+                                    self.bind_parsed_file(&abs, &rel, &module, src, parsed)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -810,7 +931,9 @@ impl TsStagedParse {
         } else {
             Ok(parsed_files
                 .into_iter()
-                .map(|(abs, rel, module, parsed)| self.bind_parsed_file(&abs, &rel, &module, parsed))
+                .map(|(abs, rel, module, src, parsed)| {
+                    self.bind_parsed_file(&abs, &rel, &module, src, parsed)
+                })
                 .collect())
         }
     }
@@ -1118,6 +1241,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         blob_ref: None,
                         secret_metadata: None,
                         confidentiality: None,
+                        source_layout: None,
                     },
                 });
             }
@@ -1153,8 +1277,24 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                 }
                 continue;
             }
-            let ordered = graph.order_module_nodes(&raw_nodes);
             let canonical_path = format!("{}.ts", module.replace("__", "/"));
+            let exact_path = raw_nodes
+                .iter()
+                .find_map(|n| n.file_path.clone())
+                .unwrap_or_else(|| canonical_path.clone());
+            if let Some(preserved_code) =
+                try_project_preserved_ts_module(graph, module, &exact_path, &raw_nodes)?
+            {
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: format!("{module}.ts"),
+                    file_path: Some(exact_path),
+                    generated_imports: Vec::new(),
+                    code: preserved_code,
+                });
+                continue;
+            }
+            let ordered = graph.order_module_nodes(&raw_nodes);
             let exact_path = ordered
                 .iter()
                 .find_map(|n| n.file_path.clone())
@@ -1268,6 +1408,190 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         }
         Ok(out)
     }
+}
+
+fn render_ts_node_with_valid_layout(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    if !node.is_span_indexed() || node.symbol_spans.is_empty() {
+        return render_ts_node_capture_safe(node, graph);
+    }
+    let has_cross_module_alias = node.symbol_spans.iter().any(|span| {
+        if let SymbolRefTarget::Node { node_id } = &span.target {
+            if let Some(target) = graph.get_node(node_id) {
+                return target.module != node.module
+                    && span.end <= node.body.len()
+                    && node.body.is_char_boundary(span.start)
+                    && node.body.is_char_boundary(span.end)
+                    && &node.body[span.start..span.end] != target.name.as_str();
+            }
+        }
+        false
+    });
+    if !has_cross_module_alias {
+        return render_ts_node_capture_safe(node, graph);
+    }
+    let mut adjusted = node.clone();
+    adjusted.symbol_spans.retain(|span| {
+        if let SymbolRefTarget::Node { node_id } = &span.target {
+            if let Some(target) = graph.get_node(node_id) {
+                if target.module != node.module
+                    && span.end <= node.body.len()
+                    && node.body.is_char_boundary(span.start)
+                    && node.body.is_char_boundary(span.end)
+                    && &node.body[span.start..span.end] != target.name.as_str()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    render_ts_node_capture_safe(&adjusted, graph)
+}
+
+fn try_project_preserved_ts_module(
+    graph: &SemanticGraph,
+    module: &str,
+    exact_path: &str,
+    raw_nodes: &[&SemanticNode],
+) -> Result<Option<String>, String> {
+    if raw_nodes.is_empty()
+        || raw_nodes
+            .iter()
+            .any(|n| n.is_body_only() || n.is_opaque_scope() || n.source_layout.is_none())
+    {
+        return Ok(None);
+    }
+    let by_id: BTreeMap<&str, &SemanticNode> =
+        raw_nodes.iter().map(|n| (n.id.as_str(), *n)).collect();
+    let Some(head_layout) = raw_nodes
+        .iter()
+        .filter_map(|n| n.source_layout.as_ref())
+        .find(|l| {
+            !l.module_node_ids.is_empty()
+                && l.module.as_deref() == Some(module)
+                && l.file_path.as_deref() == Some(exact_path)
+        })
+    else {
+        return Ok(None);
+    };
+    if head_layout.module_node_ids.len() != raw_nodes.len() {
+        return Ok(None);
+    }
+    let mut ordered_nodes = Vec::with_capacity(raw_nodes.len());
+    let mut seen_ids = BTreeSet::new();
+    for id in &head_layout.module_node_ids {
+        let Some(&node) = by_id.get(id.as_str()) else {
+            return Ok(None);
+        };
+        if !seen_ids.insert(id.as_str()) || node.file_path.as_deref() != Some(exact_path) {
+            return Ok(None);
+        }
+        ordered_nodes.push(node);
+    }
+    if head_layout.projection_digest.as_deref()
+        != Some(compute_module_projection_digest(&ordered_nodes).as_str())
+    {
+        return Ok(None);
+    }
+
+    let mut current_used_deps = BTreeSet::new();
+    for n in &ordered_nodes {
+        for e in &n.edges {
+            if e.to.starts_with("effect:") {
+                continue;
+            }
+            let Some(target) = graph.get_node(&e.to) else {
+                return Ok(None);
+            };
+            if target.is_opaque_scope() {
+                return Ok(None);
+            }
+            if target.language == "ts"
+                && target.kind != NodeKind::Asset
+                && !target.kind.is_polyglot_resource()
+                && !target.kind.is_secret()
+                && target.module != module
+            {
+                current_used_deps.insert(SourceImportDep {
+                    node_id: target.id.clone(),
+                    module: target.module.clone(),
+                    file_path: target.file_path.clone(),
+                    name: target.name.clone(),
+                    kind: target.kind.clone(),
+                    used: true,
+                    target_is_body_only: target.is_body_only(),
+                });
+            }
+        }
+        for span in &n.symbol_spans {
+            if let Some(target_id) = span.target_node_id() {
+                let Some(target) = graph.get_node(target_id) else {
+                    return Ok(None);
+                };
+                if target.is_opaque_scope() {
+                    return Ok(None);
+                }
+                if target.language == "ts"
+                    && target.kind != NodeKind::Asset
+                    && !target.kind.is_polyglot_resource()
+                    && !target.kind.is_secret()
+                    && target.module != module
+                {
+                    current_used_deps.insert(SourceImportDep {
+                        node_id: target.id.clone(),
+                        module: target.module.clone(),
+                        file_path: target.file_path.clone(),
+                        name: target.name.clone(),
+                        kind: target.kind.clone(),
+                        used: true,
+                        target_is_body_only: target.is_body_only(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut recorded_used_deps = BTreeSet::new();
+    for dep in &head_layout.import_deps {
+        if dep.used {
+            recorded_used_deps.insert(dep.clone());
+        } else {
+            let Some(target) = graph.get_node(&dep.node_id) else {
+                return Ok(None);
+            };
+            if target.is_opaque_scope()
+                || target.language != "ts"
+                || target.module != dep.module
+                || target.file_path != dep.file_path
+                || target.name != dep.name
+                || target.kind != dep.kind
+                || target.is_body_only() != dep.target_is_body_only
+            {
+                return Ok(None);
+            }
+        }
+    }
+    if current_used_deps != recorded_used_deps {
+        return Ok(None);
+    }
+
+    let mut code = String::new();
+    let total = ordered_nodes.len();
+    for (idx, node) in ordered_nodes.into_iter().enumerate() {
+        let layout = node
+            .source_layout
+            .as_ref()
+            .ok_or_else(|| "Missing source layout".to_string())?;
+        code.push_str(&layout.prefix);
+        code.push_str(&render_ts_node_with_valid_layout(node, graph)?);
+        if idx + 1 == total {
+            code.push_str(&layout.suffix);
+        }
+    }
+    Ok(Some(code))
 }
 pub fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {
     let mut errors = Vec::new();
