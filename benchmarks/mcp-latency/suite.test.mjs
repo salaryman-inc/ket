@@ -3,7 +3,13 @@ import http from "node:http";
 import test from "node:test";
 import { buildReport, parseOptions, percentile } from "./run.mjs";
 import { startLoopbackRelay } from "./relay.mjs";
-import { TARGET_IMPLEMENTATIONS, createTaskModel, verifyOutcomeOracle } from "./task.mjs";
+import {
+  CROSS_MODULE_TARGETS,
+  TARGET_IMPLEMENTATIONS,
+  createTaskModel,
+  verifyCrossModuleOracle,
+  verifyOutcomeOracle,
+} from "./task.mjs";
 
 test("CLI validation enforces explicit mock or budgeted live pricing", () => {
   assert.throws(() => parseOptions([]));
@@ -118,4 +124,24 @@ test("replaying a report preserves the original build environment", () => {
   const recorded = { gitCommit: "0123456789ab", node: "v22.1.0", platform: "linux-arm64" };
   const report = buildReport(parseOptions(["--mock"]), [], [], recorded);
   assert(report.markdown.includes("linux-arm64, Node v22.1.0, Commit 0123456789ab"));
+  assert(report.markdown.includes("Response Bytes"));
+});
+
+test("cross-module acceptance oracle validates exact authorized outcomes and rejects regressions", () => {
+  const good = verifyCrossModuleOracle({
+    subtotal: TARGET_IMPLEMENTATIONS.subtotal,
+    discount: CROSS_MODULE_TARGETS.discount,
+    invoiceTotal: CROSS_MODULE_TARGETS.invoiceTotalFixed,
+    formatReceipt: CROSS_MODULE_TARGETS.formatReceipt,
+  });
+  assert.equal(good.pass, true);
+  assert.equal(good.outcomeHash.length, 64);
+
+  const bad = verifyCrossModuleOracle({
+    subtotal: TARGET_IMPLEMENTATIONS.subtotal,
+    discount: "export function discount(amount: number, pct: number): number { return (amount * pct) / 100; }",
+    invoiceTotal: CROSS_MODULE_TARGETS.invoiceTotalFixed,
+    formatReceipt: CROSS_MODULE_TARGETS.formatReceipt,
+  });
+  assert.equal(bad.pass, false);
 });

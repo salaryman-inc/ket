@@ -29,7 +29,7 @@ KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs \
 
 ## Outcome equivalence and security invariants
 
-- Every replay runs against a fresh signed workspace with a scoped ML-DSA-87 certificate (`allowed_modules: ["src__pricing"]`, `allowed_tracks: ["dev"]`).
+- Every replay runs against a fresh signed workspace with a scoped ML-DSA-87 certificate (`allowed_modules: ["src__pricing"]` for the single-module task, and `allowed_modules` / `allowed_read_modules: ["src__pricing", "src__orders", "src__billing"]` for the cross-module task with `src/internal_audit.ts` hidden).
 - Controlled latency injection binds strictly to `127.0.0.1:0` and forwards only to `127.0.0.1:<daemon_port>`, never exposing loopback services.
-- Both `fine-grained` and `grouped` runs must pass the private TypeScript evaluation oracle and converge to the identical normalized outcome SHA-256 hash and Frontier Merkle root.
+- `fine-grained`, `grouped`, and `grouped-context` runs (plus `single-item` vs `grouped-context` cross-module runs) must pass the private TypeScript evaluation oracle and converge to the identical normalized outcome SHA-256 hash and Frontier Merkle root.
 - Outputs are strictly redacted (no tokens, private keys, or local paths).

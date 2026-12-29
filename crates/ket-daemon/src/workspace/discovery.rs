@@ -14,6 +14,7 @@ use ket_crypto::CapabilityPolicy;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
 use regex_automata::util::syntax::Config as SyntaxConfig;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_EXPLORE_LIMIT: usize = 1000;
@@ -24,6 +25,207 @@ const REGEX_NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const REGEX_NEST_LIMIT: u32 = 64;
 const MAX_CONTEXT_LINES_PER_NODE: usize = 12;
+const SNAPSHOT_CURSOR_PREFIX: &str = "snap";
+const SNAPSHOT_CURSOR_VERSION: &str = "v1";
+const SNAPSHOT_MERKLE_PREFIX_LEN: usize = 32;
+const SNAPSHOT_QUERY_HASH_LEN: usize = 16;
+
+/// Snapshot-pinned pagination cursor (`snap:v1:<frontier>:<merkle32>:<query16>:<offset>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotCursor {
+    pub(crate) frontier: String,
+    pub(crate) merkle_prefix: String,
+    pub(crate) query_hash: String,
+    pub(crate) offset: usize,
+}
+
+impl SnapshotCursor {
+    /// Encode a snapshot-pinned cursor string.
+    pub(crate) fn encode(&self) -> String {
+        format!(
+            "{SNAPSHOT_CURSOR_PREFIX}:{SNAPSHOT_CURSOR_VERSION}:{}:{}:{}:{}",
+            self.frontier, self.merkle_prefix, self.query_hash, self.offset
+        )
+    }
+
+    /// Construct a cursor pinned to `frontier`, `merkle_root`, `query_hash`, and `offset`.
+    pub(crate) fn new(frontier: &str, merkle_root: &str, query_hash: &str, offset: usize) -> Self {
+        Self {
+            frontier: frontier.to_owned(),
+            merkle_prefix: merkle_root
+                .chars()
+                .take(SNAPSHOT_MERKLE_PREFIX_LEN)
+                .collect(),
+            query_hash: query_hash.to_owned(),
+            offset,
+        }
+    }
+
+    /// Parse a snapshot-pinned cursor string, failing closed on any malformed segment.
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() != 6
+            || parts[0] != SNAPSHOT_CURSOR_PREFIX
+            || parts[1] != SNAPSHOT_CURSOR_VERSION
+        {
+            return Err(format!(
+                "Invalid cursor '{trimmed}': expected 'snap:v1:<frontier>:<merkle>:<query>:<offset>'"
+            ));
+        }
+        let frontier = parts[2];
+        let merkle_prefix = parts[3];
+        let query_hash = parts[4];
+        let offset_str = parts[5];
+        if frontier.is_empty()
+            || !frontier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!(
+                "Invalid cursor '{trimmed}': malformed frontier identifier"
+            ));
+        }
+        if merkle_prefix.len() != SNAPSHOT_MERKLE_PREFIX_LEN
+            || !merkle_prefix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "Invalid cursor '{trimmed}': malformed snapshot Merkle prefix"
+            ));
+        }
+        if query_hash.len() != SNAPSHOT_QUERY_HASH_LEN
+            || !query_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "Invalid cursor '{trimmed}': malformed query fingerprint"
+            ));
+        }
+        let offset = offset_str
+            .parse::<usize>()
+            .map_err(|_| format!("Invalid cursor '{trimmed}': malformed offset"))?;
+        Ok(Self {
+            frontier: frontier.to_owned(),
+            merkle_prefix: merkle_prefix.to_ascii_lowercase(),
+            query_hash: query_hash.to_ascii_lowercase(),
+            offset,
+        })
+    }
+
+    /// Parse an optional `cursor` argument from an MCP tool payload.
+    pub(crate) fn parse_optional(args: &Value) -> Result<Option<Self>, String> {
+        match args.get("cursor") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Self::parse(trimmed).map(Some)
+                }
+            }
+            Some(_) => Err("cursor must be a string".to_string()),
+        }
+    }
+
+    /// Compute the deterministic 16-hex query fingerprint over a canonical JSON payload.
+    pub(crate) fn query_hash(fingerprint: &Value) -> String {
+        let encoded = serde_json::to_vec(fingerprint).unwrap_or_default();
+        let digest = Sha256::digest(&encoded);
+        hex::encode(digest)[..SNAPSHOT_QUERY_HASH_LEN].to_string()
+    }
+}
+
+/// Active or pinned historical snapshot resolved for a paginated query.
+pub(crate) struct ResolvedSnapshot<'a> {
+    pub(crate) frontier: String,
+    pub(crate) graph: &'a SemanticGraph,
+    pub(crate) merkle_root: String,
+    pub(crate) pinned_snapshot: bool,
+    pub(crate) offset: usize,
+}
+
+/// Validate a snapshot-pinned cursor against the live Frontier and optional historical snapshot
+/// store, returning either the resolved snapshot, a structured `stale_cursor` reply, or an error.
+pub(crate) fn resolve_snapshot_for_cursor<'a, F>(
+    tool: &str,
+    live_frontier: &str,
+    live_graph: &'a SemanticGraph,
+    cursor: Option<&SnapshotCursor>,
+    expected_query_hash: &str,
+    pin_snapshot: bool,
+    lookup_snapshot: F,
+) -> Result<Result<ResolvedSnapshot<'a>, Value>, String>
+where
+    F: Fn(&str) -> Option<&'a SemanticGraph>,
+{
+    let live_merkle = live_graph.merkle_root_hex();
+    let Some(c) = cursor else {
+        return Ok(Ok(ResolvedSnapshot {
+            frontier: live_frontier.to_owned(),
+            graph: live_graph,
+            merkle_root: live_merkle,
+            pinned_snapshot: false,
+            offset: 0,
+        }));
+    };
+    if c.query_hash != expected_query_hash {
+        return Err(format!(
+            "Invalid {tool} cursor: query parameters do not match the cursor's original query"
+        ));
+    }
+    if c.frontier == live_frontier
+        && live_merkle
+            .to_ascii_lowercase()
+            .starts_with(c.merkle_prefix.as_str())
+    {
+        return Ok(Ok(ResolvedSnapshot {
+            frontier: live_frontier.to_owned(),
+            graph: live_graph,
+            merkle_root: live_merkle,
+            pinned_snapshot: false,
+            offset: c.offset,
+        }));
+    }
+    if pin_snapshot {
+        if let Some(hist_graph) = lookup_snapshot(&c.frontier) {
+            let hist_merkle = hist_graph.merkle_root_hex();
+            if hist_merkle
+                .to_ascii_lowercase()
+                .starts_with(c.merkle_prefix.as_str())
+            {
+                return Ok(Ok(ResolvedSnapshot {
+                    frontier: c.frontier.clone(),
+                    graph: hist_graph,
+                    merkle_root: hist_merkle,
+                    pinned_snapshot: true,
+                    offset: c.offset,
+                }));
+            }
+        }
+        return Ok(Err(json!({
+            "ok": false,
+            "status": "stale_cursor",
+            "staleCursor": true,
+            "cursorFrontier": c.frontier,
+            "currentFrontier": live_frontier,
+            "reason": format!(
+                "Cursor snapshot {} is no longer available or diverged from its recorded Merkle root (active frontier is {}); restart {tool} from the current frontier",
+                c.frontier, live_frontier
+            ),
+        })));
+    }
+    Ok(Err(json!({
+        "ok": false,
+        "status": "stale_cursor",
+        "staleCursor": true,
+        "cursorFrontier": c.frontier,
+        "currentFrontier": live_frontier,
+        "reason": format!(
+            "Cursor frontier {} is stale (active frontier is {}); restart {tool} from the current frontier or pass pinSnapshot: true to continue reading snapshot {}",
+            c.frontier, live_frontier, c.frontier
+        ),
+    })))
+}
 
 #[derive(Default)]
 struct ModuleSummaryBucket {
@@ -984,14 +1186,18 @@ fn collect_code_context_lines(code: &str, matcher: &QueryMatcher) -> (Vec<usize>
 }
 
 /// Execute `ket_search` supporting substring/regex search across rendered code, symbols, and
-/// signatures, as well as `callersOf` / `calleesOf` semantic & polyglot reference traversal,
-/// strictly enforcing read confidentiality and access control.
-pub(crate) fn execute_search(
-    graph: &SemanticGraph,
-    frontier: &str,
+/// signatures, `callersOf` / `calleesOf` semantic & polyglot reference traversal, snapshot-pinned
+/// pagination (`cursor`, `pinSnapshot`), and strict read confidentiality and access control.
+pub(crate) fn execute_search<'a, S>(
+    live_graph: &'a SemanticGraph,
+    live_frontier: &'a str,
     policy: Option<&CapabilityPolicy>,
     args: &Value,
-) -> Result<Value, String> {
+    lookup_snapshot: S,
+) -> Result<Value, String>
+where
+    S: Fn(&str) -> Option<&'a SemanticGraph>,
+{
     let query = args["query"]
         .as_str()
         .map(str::trim)
@@ -1024,10 +1230,44 @@ pub(crate) fn execute_search(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let limit = parse_positive_limit(args, MAX_SEARCH_LIMIT)?.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    let cursor = SnapshotCursor::parse_optional(args)?;
+    let pin_snapshot = match args.get("pinSnapshot") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("pinSnapshot must be a boolean".to_string()),
+    };
 
     let matcher = query
         .map(|q| QueryMatcher::compile(q, use_regex, case_sensitive))
         .transpose()?;
+
+    let query_hash = SnapshotCursor::query_hash(&json!({
+        "tool": "ket_search",
+        "query": query,
+        "regex": use_regex,
+        "caseSensitive": case_sensitive,
+        "callersOf": incoming_target,
+        "calleesOf": outgoing_source,
+        "module": module_filter,
+        "file": file_filter,
+        "kind": kind_filter,
+    }));
+
+    let resolved = match resolve_snapshot_for_cursor(
+        "ket_search",
+        live_frontier,
+        live_graph,
+        cursor.as_ref(),
+        &query_hash,
+        pin_snapshot,
+        lookup_snapshot,
+    )? {
+        Ok(snap) => snap,
+        Err(stale_reply) => return Ok(stale_reply),
+    };
+    let graph = resolved.graph;
+    let frontier = resolved.frontier.as_str();
+    let offset = resolved.offset;
 
     let mut incoming_meta: Option<Value> = None;
     let mut outgoing_meta: Option<Value> = None;
@@ -1191,8 +1431,9 @@ pub(crate) fn execute_search(
             }
         }
 
+        let match_idx = total_matching;
         total_matching += 1;
-        if results.len() >= limit {
+        if match_idx < offset || results.len() >= limit {
             continue;
         }
 
@@ -1255,16 +1496,28 @@ pub(crate) fn execute_search(
         results.push(item);
     }
 
-    let truncated = total_matching > results.len();
+    let next_offset = offset.saturating_add(results.len());
+    let truncated = next_offset < total_matching;
+    let next_cursor = truncated.then(|| {
+        SnapshotCursor::new(frontier, &resolved.merkle_root, &query_hash, next_offset).encode()
+    });
     let mut out = json!({
         "ok": true,
         "frontier": frontier,
+        "merkleRoot": resolved.merkle_root,
+        "pinnedSnapshot": resolved.pinned_snapshot,
+        "offset": offset,
+        "limit": limit,
         "count": results.len(),
         "totalMatching": total_matching,
         "truncated": truncated,
+        "nextCursor": next_cursor,
         "filtered": filtered_by_acl,
         "matches": results,
     });
+    if resolved.pinned_snapshot {
+        out["currentFrontier"] = json!(live_frontier);
+    }
     if let Some(meta) = incoming_meta {
         out["callersOf"] = meta;
     }

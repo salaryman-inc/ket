@@ -1,6 +1,6 @@
 use super::discovery::{
     collect_direct_callees, collect_direct_callers, effective_file_path, normalize_rel_path,
-    ReferenceLink,
+    resolve_snapshot_for_cursor, ReferenceLink, SnapshotCursor,
 };
 use super::superposition::{
     format_superpositions_for_mcp, render_superposition, serialize_raw_superpositions,
@@ -9,7 +9,10 @@ use ket_core::{
     extract_contract_refs, CausalConflict, FinalityController, FrontierId, NodeId, NodeKind,
     SemanticGraph, SemanticNode, SuperpositionNode,
 };
-use ket_crypto::{canonical_read_payload, ActorKeyPair, CapabilityPolicy, CertDecision};
+use ket_crypto::{
+    canonical_read_payload, canonical_read_target, is_grouped_read_args, ActorKeyPair,
+    CapabilityPolicy, CertDecision,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -19,6 +22,14 @@ pub(crate) const DEFAULT_MAX_TRACKED_NODES_PER_ACTOR: usize = 512;
 pub(crate) const READ_SIGNATURE_MAX_AGE_SECS: u64 = 300;
 pub(crate) const MAX_FILE_READ_TRACKED_SYMBOLS: usize = 64;
 const MAX_CONTEXT_REFS: usize = 32;
+const DEFAULT_GROUP_LIMIT: usize = 16;
+const MAX_GROUP_LIMIT: usize = 64;
+const DEFAULT_GROUP_MAX_BYTES: usize = 65_536;
+const MIN_GROUP_MAX_BYTES: usize = 512;
+const MAX_GROUP_MAX_BYTES: usize = 262_144;
+const MAX_GROUP_SEEDS: usize = 64;
+const MAX_EXPAND_DEPTH: usize = 3;
+const MAX_EXPAND_CANDIDATES: usize = 256;
 
 /// Compact witness summary used when assembling `ket_read` neighborhood context.
 #[derive(Debug, Clone)]
@@ -261,9 +272,9 @@ pub(crate) fn filter_status_payload_for_policy(
         conflicts.retain(|c| {
             let target_id = c["assumption"]["nodeId"].as_str();
             target_id.is_none_or(|nid| {
-                graph
-                    .get_node(nid)
-                    .is_none_or(|n| classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied)
+                graph.get_node(nid).is_none_or(|n| {
+                    classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied
+                })
             })
         });
         if conflicts.len() != before {
@@ -377,9 +388,9 @@ pub(crate) fn filter_ui_state_for_policy(
         conflicts.retain(|c| {
             let target_id = c["assumption"]["nodeId"].as_str();
             target_id.is_none_or(|nid| {
-                graph
-                    .get_node(nid)
-                    .is_none_or(|n| classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied)
+                graph.get_node(nid).is_none_or(|n| {
+                    classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied
+                })
             })
         });
     }
@@ -405,17 +416,15 @@ pub(crate) fn filter_ui_state_for_policy(
                     })
                 });
             }
-            let visible = entry["mutatedNodes"]
-                .as_array()
-                .is_none_or(|ids| {
-                    ids.iter().all(|v| {
-                        v.as_str().is_none_or(|nid| {
-                            graph.get_node(nid).is_none_or(|n| {
-                                classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied
-                            })
+            let visible = entry["mutatedNodes"].as_array().is_none_or(|ids| {
+                ids.iter().all(|v| {
+                    v.as_str().is_none_or(|nid| {
+                        graph.get_node(nid).is_none_or(|n| {
+                            classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied
                         })
                     })
-                });
+                })
+            });
             if !visible {
                 if let Some(pid) = entry["patchId"].as_str() {
                     hidden_patch_ids.insert(pid.to_string());
@@ -533,23 +542,39 @@ impl ReadTracking {
             .map_or(0, |st| st.nodes.len())
     }
 
-    pub(crate) fn read_authenticated<F>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_authenticated<'a, F, S>(
         &self,
-        graph: &SemanticGraph,
-        frontier: &str,
+        graph: &'a SemanticGraph,
+        frontier: &'a str,
         args: &Value,
         now_unix: u64,
         context_data: &ReadContextData,
         resolve_actor: F,
+        lookup_snapshot: S,
     ) -> Result<Value, String>
     where
-        F: FnOnce(&str, &Value) -> Result<(ActorKeyPair, CapabilityPolicy), (String, Option<CertDecision>)>,
+        F: FnOnce(
+            &str,
+            &Value,
+        )
+            -> Result<(ActorKeyPair, CapabilityPolicy), (String, Option<CertDecision>)>,
+        S: Fn(&str) -> Option<&'a SemanticGraph>,
     {
+        let has_depth_arg = args.get("depth").is_some_and(|v| !v.is_null());
+        let grouped_mode = is_grouped_read_args(args)
+            || (has_depth_arg && args.get("depth").and_then(Value::as_u64) != Some(0));
+
         let node_or_symbol = args["nodeId"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| args["symbol"].as_str().map(str::trim).filter(|s| !s.is_empty()));
+            .or_else(|| {
+                args["symbol"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
         let file_arg = args["file"]
             .as_str()
             .map(str::trim)
@@ -559,8 +584,11 @@ impl ReadTracking {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        if node_or_symbol.is_none() && file_arg.is_none() && module_arg.is_none() {
-            return Err("ket_read requires nodeId, symbol, file, or module".to_string());
+        if !grouped_mode && node_or_symbol.is_none() && file_arg.is_none() && module_arg.is_none() {
+            return Err(
+                "ket_read requires nodeId, symbol, symbols, nodeIds, file, module, or cursor"
+                    .to_string(),
+            );
         }
 
         let sig_opt = args["readSignature"]
@@ -597,6 +625,20 @@ impl ReadTracking {
 
         let policy_opt = resolved.as_ref().map(|(_, (_, p))| p);
 
+        if grouped_mode {
+            return self.read_grouped_context(
+                graph,
+                frontier,
+                args,
+                now_unix,
+                sig_opt,
+                resolved.as_ref(),
+                policy_opt,
+                context_data,
+                lookup_snapshot,
+            );
+        }
+
         if let Some(raw_ref) = node_or_symbol {
             return self.read_single_symbol(
                 graph,
@@ -623,6 +665,436 @@ impl ReadTracking {
             policy_opt,
             context_data,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_grouped_context<'a, S>(
+        &self,
+        live_graph: &'a SemanticGraph,
+        live_frontier: &'a str,
+        args: &Value,
+        now_unix: u64,
+        sig_opt: Option<&str>,
+        resolved: Option<&(&str, (ActorKeyPair, CapabilityPolicy))>,
+        policy_opt: Option<&CapabilityPolicy>,
+        context_data: &ReadContextData,
+        lookup_snapshot: S,
+    ) -> Result<Value, String>
+    where
+        S: Fn(&str) -> Option<&'a SemanticGraph>,
+    {
+        if args["file"].as_str().is_some_and(|s| !s.trim().is_empty())
+            || args["module"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(
+                "ket_read cannot combine grouped context options (symbols/nodeIds/depth/cursor) with file or module"
+                    .to_string(),
+            );
+        }
+
+        let verified_actor = if sig_opt.is_some() {
+            let target = canonical_read_target(args)?;
+            match verify_signed_read(sig_opt, resolved, args, now_unix, &[target.as_str()])? {
+                SignedReadOutcome::Unsigned => None,
+                SignedReadOutcome::Rejected(val) => return Ok(val),
+                SignedReadOutcome::Verified(actor_id) => Some(actor_id),
+            }
+        } else {
+            None
+        };
+
+        let single_node_id = parse_optional_trimmed_str(args, "nodeId")?;
+        let single_symbol = parse_optional_trimmed_str(args, "symbol")?;
+        let symbols_list = parse_optional_string_list(args, "symbols")?;
+        let node_ids_list = parse_optional_string_list(args, "nodeIds")?;
+
+        let mut raw_seeds: Vec<String> = Vec::new();
+        let mut seen_raw = BTreeSet::new();
+        for raw in single_node_id
+            .iter()
+            .chain(single_symbol.iter())
+            .chain(node_ids_list.iter())
+            .chain(symbols_list.iter())
+        {
+            if seen_raw.insert(raw.clone()) {
+                raw_seeds.push(raw.clone());
+            }
+        }
+        if raw_seeds.is_empty() {
+            return Err(
+                "Grouped ket_read requires at least one entry in symbols, nodeIds, symbol, or nodeId"
+                    .to_string(),
+            );
+        }
+        if raw_seeds.len() > MAX_GROUP_SEEDS {
+            return Err(format!(
+                "Grouped ket_read accepts at most {MAX_GROUP_SEEDS} seed symbols/nodeIds per request"
+            ));
+        }
+
+        let depth = parse_group_depth(args)?;
+        let direction = ExpandDirection::parse(args)?;
+        let code_mode = GroupCodeMode::parse(args)?;
+        let limit = parse_group_limit(args)?;
+        let max_bytes = parse_group_max_bytes(args)?;
+        let include_context = parse_optional_bool(args, "includeContext", true)?;
+        let raw_superpositions = parse_optional_bool(args, "raw", false)?;
+        let pin_snapshot = parse_optional_bool(args, "pinSnapshot", false)?;
+        let cursor = SnapshotCursor::parse_optional(args)?;
+
+        let query_hash = SnapshotCursor::query_hash(&json!({
+            "tool": "ket_read",
+            "nodeId": single_node_id,
+            "symbol": single_symbol,
+            "symbols": symbols_list,
+            "nodeIds": node_ids_list,
+            "depth": depth,
+            "direction": direction.as_str(),
+        }));
+
+        let snap = match resolve_snapshot_for_cursor(
+            "ket_read",
+            live_frontier,
+            live_graph,
+            cursor.as_ref(),
+            &query_hash,
+            pin_snapshot,
+            lookup_snapshot,
+        )? {
+            Ok(s) => s,
+            Err(stale_reply) => return Ok(stale_reply),
+        };
+        let snap_graph = snap.graph;
+        let snap_frontier = snap.frontier.as_str();
+
+        let mut permitted_seeds: BTreeMap<NodeId, NodeReadAccess> = BTreeMap::new();
+        let mut denied_entries: Vec<Value> = Vec::new();
+        let mut first_denied_reason: Option<&'static str> = None;
+        let mut missing_refs: Vec<String> = Vec::new();
+        let mut filtered = false;
+
+        for raw_ref in &raw_seeds {
+            let Some(node_id) = resolve_symbol_alias(snap_graph, raw_ref) else {
+                missing_refs.push(raw_ref.clone());
+                continue;
+            };
+            let Some(node) = snap_graph.get_node(&node_id) else {
+                missing_refs.push(raw_ref.clone());
+                continue;
+            };
+            let access = classify_node_read_access(node, policy_opt);
+            if access == NodeReadAccess::Denied {
+                let reason = denied_read_reason(node);
+                if first_denied_reason.is_none() {
+                    first_denied_reason = Some(reason);
+                }
+                denied_entries.push(json!({
+                    "ref": raw_ref,
+                    "reason": reason,
+                }));
+                filtered = true;
+                continue;
+            }
+            permitted_seeds.insert(node.id.clone(), access);
+        }
+
+        if permitted_seeds.is_empty() {
+            if let Some(reason) = first_denied_reason {
+                return Ok(reject_read(reason, None));
+            }
+            return Err(format!("Node not found: {}", missing_refs.join(", ")));
+        }
+
+        let mut candidates: BTreeMap<NodeId, ExpandedCandidate> = BTreeMap::new();
+        for (nid, access) in &permitted_seeds {
+            candidates.insert(
+                nid.clone(),
+                ExpandedCandidate {
+                    node_id: nid.clone(),
+                    access: *access,
+                    distance: 0,
+                    is_seed: true,
+                    as_callee: false,
+                    as_caller: false,
+                    discovered_from: BTreeSet::new(),
+                    edge_kinds: BTreeSet::new(),
+                    via_resource: None,
+                },
+            );
+        }
+
+        let mut current_layer: Vec<NodeId> = permitted_seeds.keys().cloned().collect();
+        sort_node_ids_deterministically(snap_graph, &mut current_layer);
+        let mut expansion_capped = false;
+
+        for current_depth in 0..depth {
+            let mut next_layer_set: BTreeSet<NodeId> = BTreeSet::new();
+            for uid in &current_layer {
+                let Some(u_node) = snap_graph.get_node(uid) else {
+                    continue;
+                };
+                let u_access = candidates
+                    .get(uid)
+                    .map_or(NodeReadAccess::Full, |c| c.access);
+
+                if direction.includes_callees() {
+                    if u_access == NodeReadAccess::Full
+                        && has_non_opaque_denied_callee(snap_graph, u_node, policy_opt)
+                    {
+                        filtered = true;
+                    }
+                    for link in collect_direct_callees(snap_graph, u_node, u_access, policy_opt) {
+                        let Some(neighbor) = snap_graph.get_node(&link.node_id) else {
+                            continue;
+                        };
+                        let n_access = classify_node_read_access(neighbor, policy_opt);
+                        if n_access == NodeReadAccess::Denied {
+                            continue;
+                        }
+                        if let Some(existing) = candidates.get_mut(&neighbor.id) {
+                            if existing.distance == current_depth + 1 {
+                                existing.as_callee = true;
+                                existing.discovered_from.insert(u_node.id.clone());
+                                existing.edge_kinds.extend(link.edge_kinds);
+                                if existing.via_resource.is_none() {
+                                    existing.via_resource = link.via_resource;
+                                }
+                            }
+                        } else if candidates.len() >= MAX_EXPAND_CANDIDATES {
+                            expansion_capped = true;
+                        } else {
+                            let mut from = BTreeSet::new();
+                            from.insert(u_node.id.clone());
+                            candidates.insert(
+                                neighbor.id.clone(),
+                                ExpandedCandidate {
+                                    node_id: neighbor.id.clone(),
+                                    access: n_access,
+                                    distance: current_depth + 1,
+                                    is_seed: false,
+                                    as_callee: true,
+                                    as_caller: false,
+                                    discovered_from: from,
+                                    edge_kinds: link.edge_kinds,
+                                    via_resource: link.via_resource,
+                                },
+                            );
+                            next_layer_set.insert(neighbor.id.clone());
+                        }
+                    }
+                }
+
+                if direction.includes_callers() {
+                    if has_non_opaque_denied_caller(snap_graph, u_node, policy_opt) {
+                        filtered = true;
+                    }
+                    for link in collect_direct_callers(snap_graph, u_node, policy_opt) {
+                        let Some(neighbor) = snap_graph.get_node(&link.node_id) else {
+                            continue;
+                        };
+                        let n_access = classify_node_read_access(neighbor, policy_opt);
+                        if n_access == NodeReadAccess::Denied {
+                            continue;
+                        }
+                        if let Some(existing) = candidates.get_mut(&neighbor.id) {
+                            if existing.distance == current_depth + 1 {
+                                existing.as_caller = true;
+                                existing.discovered_from.insert(u_node.id.clone());
+                                existing.edge_kinds.extend(link.edge_kinds);
+                                if existing.via_resource.is_none() {
+                                    existing.via_resource = link.via_resource;
+                                }
+                            }
+                        } else if candidates.len() >= MAX_EXPAND_CANDIDATES {
+                            expansion_capped = true;
+                        } else {
+                            let mut from = BTreeSet::new();
+                            from.insert(u_node.id.clone());
+                            candidates.insert(
+                                neighbor.id.clone(),
+                                ExpandedCandidate {
+                                    node_id: neighbor.id.clone(),
+                                    access: n_access,
+                                    distance: current_depth + 1,
+                                    is_seed: false,
+                                    as_callee: false,
+                                    as_caller: true,
+                                    discovered_from: from,
+                                    edge_kinds: link.edge_kinds,
+                                    via_resource: link.via_resource,
+                                },
+                            );
+                            next_layer_set.insert(neighbor.id.clone());
+                        }
+                    }
+                }
+            }
+
+            current_layer = next_layer_set.into_iter().collect();
+            sort_node_ids_deterministically(snap_graph, &mut current_layer);
+            if current_layer.is_empty() {
+                break;
+            }
+        }
+
+        let mut ordered: Vec<ExpandedCandidate> = candidates.into_values().collect();
+        ordered.sort_by(|a, b| {
+            let ka = snap_graph.get_node(&a.node_id).map_or(
+                (a.distance, "", "", a.node_id.as_str()),
+                |n| {
+                    (
+                        a.distance,
+                        n.module.as_str(),
+                        n.name.as_str(),
+                        n.id.as_str(),
+                    )
+                },
+            );
+            let kb = snap_graph.get_node(&b.node_id).map_or(
+                (b.distance, "", "", b.node_id.as_str()),
+                |n| {
+                    (
+                        b.distance,
+                        n.module.as_str(),
+                        n.name.as_str(),
+                        n.id.as_str(),
+                    )
+                },
+            );
+            ka.cmp(&kb)
+        });
+
+        let sup_ids: BTreeSet<&str> = if snap.pinned_snapshot {
+            BTreeSet::new()
+        } else {
+            context_data
+                .active_superpositions
+                .iter()
+                .map(|s| s.node_id.as_str())
+                .collect()
+        };
+
+        let total_matching = ordered.len();
+        let offset = snap.offset;
+        let mut page_nodes: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
+        let mut page_items: Vec<Value> = Vec::new();
+        let mut used_bytes: usize = 0;
+        let mut truncation_reason: Option<&'static str> = None;
+
+        for candidate in ordered.iter().skip(offset) {
+            if page_items.len() >= limit {
+                truncation_reason = Some("limit");
+                break;
+            }
+            let Some(node) = snap_graph.get_node(&candidate.node_id) else {
+                continue;
+            };
+            let include_item_code = match code_mode {
+                GroupCodeMode::All => true,
+                GroupCodeMode::Seeds => candidate.is_seed,
+                GroupCodeMode::None => false,
+            };
+            let item = format_grouped_item(
+                snap_graph,
+                node,
+                candidate,
+                include_item_code,
+                sup_ids.contains(node.id.as_str()),
+            )?;
+            let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len());
+            if !page_items.is_empty() && used_bytes.saturating_add(item_bytes) > max_bytes {
+                truncation_reason = Some("maxBytes");
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(item_bytes);
+            page_nodes.push((node, candidate.access));
+            page_items.push(item);
+        }
+
+        let next_offset = offset.saturating_add(page_items.len());
+        let has_more = next_offset < total_matching;
+        if has_more && truncation_reason.is_none() {
+            truncation_reason = Some("limit");
+        } else if !has_more && expansion_capped {
+            truncation_reason = Some("expansionLimit");
+        }
+        let truncated = has_more || expansion_capped;
+        let next_cursor = has_more.then(|| {
+            SnapshotCursor::new(snap_frontier, &snap.merkle_root, &query_hash, next_offset).encode()
+        });
+
+        let mut tracked_ids = Vec::new();
+        let mut read_tracking_truncated = false;
+        let read_tracked = if let Some(actor_id) = verified_actor {
+            let cap = self.max_nodes_per_actor();
+            for (node, _) in page_nodes.iter().take(cap) {
+                self.record(actor_id, node.id.clone(), snap_frontier.to_owned());
+                tracked_ids.push(node.id.clone());
+            }
+            read_tracking_truncated = page_nodes.len() > tracked_ids.len();
+            true
+        } else {
+            false
+        };
+
+        let mut out = json!({
+            "ok": true,
+            "view": "group",
+            "frontier": snap_frontier,
+            "baseFrontier": snap_frontier,
+            "merkleRoot": snap.merkle_root,
+            "pinnedSnapshot": snap.pinned_snapshot,
+            "depth": depth,
+            "direction": direction.as_str(),
+            "codeMode": code_mode.as_str(),
+            "count": page_items.len(),
+            "totalMatching": total_matching,
+            "offset": offset,
+            "limit": limit,
+            "maxBytes": max_bytes,
+            "itemsBytes": used_bytes,
+            "truncated": truncated,
+            "truncationReason": truncation_reason,
+            "nextCursor": next_cursor,
+            "items": page_items,
+            "readTracked": read_tracked,
+            "trackedNodeIds": tracked_ids,
+            "trackedCount": tracked_ids.len(),
+            "readTrackingTruncated": read_tracking_truncated,
+        });
+
+        if snap.pinned_snapshot {
+            out["currentFrontier"] = json!(live_frontier);
+        }
+
+        if include_context {
+            let group_ctx = build_grouped_context(
+                snap_graph,
+                &page_nodes,
+                policy_opt,
+                context_data,
+                snap.pinned_snapshot,
+                raw_superpositions,
+                &mut filtered,
+            );
+            out["contracts"] = group_ctx.contracts;
+            out["contractsTruncated"] = json!(group_ctx.contracts_truncated);
+            out["callers"] = group_ctx.callers;
+            out["callersTruncated"] = json!(group_ctx.callers_truncated);
+            out["verification"] = group_ctx.verification;
+            out["hasActiveSuperposition"] = json!(group_ctx.has_active_superposition);
+        }
+
+        out["filtered"] = json!(filtered);
+        if !denied_entries.is_empty() {
+            out["denied"] = Value::Array(denied_entries);
+        }
+        if !missing_refs.is_empty() {
+            out["missing"] = json!(missing_refs);
+        }
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -702,8 +1174,7 @@ impl ReadTracking {
                 out["scopeId"] = json!(meta.scope_id);
                 out["valueKind"] = json!(meta.value_kind);
                 out["requiredEnvs"] = json!(meta.required_envs);
-                out["configuredEnvs"] =
-                    json!(meta.encrypted_values.keys().collect::<Vec<_>>());
+                out["configuredEnvs"] = json!(meta.encrypted_values.keys().collect::<Vec<_>>());
                 out["clientExposed"] = json!(meta.client_exposed);
             }
         }
@@ -831,10 +1302,8 @@ impl ReadTracking {
             return Ok(reject_read(reason, None));
         }
 
-        let access_by_id: BTreeMap<&str, NodeReadAccess> = visible
-            .iter()
-            .map(|(n, a)| (n.id.as_str(), *a))
-            .collect();
+        let access_by_id: BTreeMap<&str, NodeReadAccess> =
+            visible.iter().map(|(n, a)| (n.id.as_str(), *a)).collect();
         let raw_visible_refs: Vec<&SemanticNode> = visible.iter().map(|(n, _)| *n).collect();
         let ordered = graph.order_module_nodes(&raw_visible_refs);
 
@@ -1394,7 +1863,10 @@ fn project_nodes_with_line_numbers(
         let body = if asset.blob_ref.is_some() && asset.body.is_empty() {
             format!(
                 "/* binary asset: {} ({} bytes) */",
-                asset.blob_ref.as_ref().map_or("", |b| b.media_type.as_str()),
+                asset
+                    .blob_ref
+                    .as_ref()
+                    .map_or("", |b| b.media_type.as_str()),
                 asset.blob_ref.as_ref().map_or(0, |b| b.byte_len)
             )
         } else {
@@ -1509,4 +1981,563 @@ fn project_nodes_with_line_numbers(
         any_redacted,
         any_superposition,
     ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandDirection {
+    Callees,
+    Callers,
+    Both,
+}
+
+impl ExpandDirection {
+    fn parse(args: &Value) -> Result<Self, String> {
+        match args.get("direction") {
+            None | Some(Value::Null) => Ok(Self::Both),
+            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "both" => Ok(Self::Both),
+                "callees" | "dependencies" => Ok(Self::Callees),
+                "callers" => Ok(Self::Callers),
+                other => Err(format!(
+                    "Unsupported direction '{other}': expected 'callees', 'dependencies', 'callers', or 'both'"
+                )),
+            },
+            Some(_) => Err("direction must be a string".to_string()),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Callees => "callees",
+            Self::Callers => "callers",
+            Self::Both => "both",
+        }
+    }
+
+    const fn includes_callees(self) -> bool {
+        matches!(self, Self::Callees | Self::Both)
+    }
+
+    const fn includes_callers(self) -> bool {
+        matches!(self, Self::Callers | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupCodeMode {
+    All,
+    Seeds,
+    None,
+}
+
+impl GroupCodeMode {
+    fn parse(args: &Value) -> Result<Self, String> {
+        match args.get("codeMode") {
+            None | Some(Value::Null) => Ok(Self::All),
+            Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+                "" | "all" => Ok(Self::All),
+                "seeds" => Ok(Self::Seeds),
+                "none" => Ok(Self::None),
+                other => Err(format!(
+                    "Unsupported codeMode '{other}': expected 'all', 'seeds', or 'none'"
+                )),
+            },
+            Some(_) => Err("codeMode must be a string".to_string()),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Seeds => "seeds",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExpandedCandidate {
+    node_id: NodeId,
+    access: NodeReadAccess,
+    distance: usize,
+    is_seed: bool,
+    as_callee: bool,
+    as_caller: bool,
+    discovered_from: BTreeSet<NodeId>,
+    edge_kinds: BTreeSet<String>,
+    via_resource: Option<NodeId>,
+}
+
+impl ExpandedCandidate {
+    const fn relation_label(&self) -> &'static str {
+        if self.is_seed {
+            "seed"
+        } else if self.as_caller && self.as_callee {
+            "caller_and_callee"
+        } else if self.as_caller {
+            "caller"
+        } else {
+            "callee"
+        }
+    }
+}
+
+struct GroupedContextSummary {
+    contracts: Value,
+    contracts_truncated: bool,
+    callers: Value,
+    callers_truncated: bool,
+    verification: Value,
+    has_active_superposition: bool,
+}
+
+fn parse_optional_trimmed_str(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn parse_optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(format!("{key} must not be empty"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{key}[{idx}] must be a non-empty string"))?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(format!("{key} must be an array of non-empty strings")),
+    }
+}
+
+fn parse_optional_bool(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn parse_group_depth(args: &Value) -> Result<usize, String> {
+    match args.get("depth") {
+        None | Some(Value::Null) => Ok(0),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                format!("depth must be an integer between 0 and {MAX_EXPAND_DEPTH}")
+            })?;
+            let depth = n as usize;
+            if depth > MAX_EXPAND_DEPTH {
+                return Err(format!(
+                    "depth {depth} exceeds maximum bounded expansion depth {MAX_EXPAND_DEPTH}"
+                ));
+            }
+            Ok(depth)
+        }
+    }
+}
+
+fn parse_group_limit(args: &Value) -> Result<usize, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(DEFAULT_GROUP_LIMIT),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "limit must be a positive integer".to_string())?;
+            if n == 0 {
+                return Err("limit must be at least 1".to_string());
+            }
+            Ok((n as usize).min(MAX_GROUP_LIMIT))
+        }
+    }
+}
+
+fn parse_group_max_bytes(args: &Value) -> Result<usize, String> {
+    match args.get("maxBytes") {
+        None | Some(Value::Null) => Ok(DEFAULT_GROUP_MAX_BYTES),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| {
+                    format!(
+                        "maxBytes must be an integer between {MIN_GROUP_MAX_BYTES} and {MAX_GROUP_MAX_BYTES}"
+                    )
+                })?;
+            let bytes = n as usize;
+            if !(MIN_GROUP_MAX_BYTES..=MAX_GROUP_MAX_BYTES).contains(&bytes) {
+                return Err(format!(
+                    "maxBytes must be between {MIN_GROUP_MAX_BYTES} and {MAX_GROUP_MAX_BYTES}"
+                ));
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+fn denied_read_reason(node: &SemanticNode) -> &'static str {
+    if node.is_opaque_scope() {
+        "opaque_scope_read_denied"
+    } else if node.kind.is_secret() {
+        "secret_scope_read_denied"
+    } else {
+        "read_module_denied"
+    }
+}
+
+fn sort_node_ids_deterministically(graph: &SemanticGraph, ids: &mut [NodeId]) {
+    ids.sort_by(|a, b| {
+        let ka = graph.get_node(a).map_or(("", "", a.as_str()), |n| {
+            (n.module.as_str(), n.name.as_str(), n.id.as_str())
+        });
+        let kb = graph.get_node(b).map_or(("", "", b.as_str()), |n| {
+            (n.module.as_str(), n.name.as_str(), n.id.as_str())
+        });
+        ka.cmp(&kb)
+    });
+}
+
+fn has_non_opaque_denied_callee(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    policy_opt: Option<&CapabilityPolicy>,
+) -> bool {
+    let Some(policy) = policy_opt else {
+        return false;
+    };
+    node.edges.iter().any(|e| {
+        graph.get_node(&e.to).is_some_and(|n| {
+            !n.is_opaque_scope()
+                && classify_node_read_access(n, Some(policy)) == NodeReadAccess::Denied
+        })
+    })
+}
+
+fn has_non_opaque_denied_caller(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    policy_opt: Option<&CapabilityPolicy>,
+) -> bool {
+    let Some(policy) = policy_opt else {
+        return false;
+    };
+    graph.incoming_referrers(&node.id).iter().any(|cid| {
+        graph.get_node(cid).is_some_and(|n| {
+            !n.is_opaque_scope()
+                && classify_node_read_access(n, Some(policy)) == NodeReadAccess::Denied
+        })
+    })
+}
+
+fn format_grouped_item(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    candidate: &ExpandedCandidate,
+    include_code: bool,
+    has_active_sup: bool,
+) -> Result<Value, String> {
+    let mut item = json!({
+        "nodeId": node.id,
+        "symbol": format!("{}::{}", node.module, node.name),
+        "module": node.module,
+        "name": node.name,
+        "file": effective_file_path(node),
+        "kind": node.kind,
+        "language": node.language,
+        "signature": node.contract.signature,
+        "distance": candidate.distance,
+        "relation": candidate.relation_label(),
+        "hasActiveSuperposition": has_active_sup,
+    });
+    if !node.contract.behavior_tags.is_empty() {
+        item["behaviorTags"] = json!(node.contract.behavior_tags);
+    }
+    if include_code {
+        item["code"] = json!(render_safe_node_code(node, graph)?);
+    }
+    if candidate.access == NodeReadAccess::ContractStub {
+        item["redacted"] = json!(true);
+        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        if let Some(scope_id) = node.confidentiality_scope() {
+            item["scopeId"] = json!(scope_id);
+        }
+    } else if candidate.access == NodeReadAccess::RedactedSecret {
+        item["redacted"] = json!(true);
+        if let Some(ref meta) = node.secret_metadata {
+            item["scopeId"] = json!(meta.scope_id);
+            item["valueKind"] = json!(meta.value_kind);
+            item["requiredEnvs"] = json!(meta.required_envs);
+            item["configuredEnvs"] = json!(meta.encrypted_values.keys().collect::<Vec<_>>());
+            item["clientExposed"] = json!(meta.client_exposed);
+        }
+    }
+    if !candidate.is_seed {
+        item["discoveredFrom"] = json!(candidate
+            .discovered_from
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>());
+        item["edgeKinds"] = json!(candidate.edge_kinds.iter().cloned().collect::<Vec<_>>());
+        if let Some(ref via) = candidate.via_resource {
+            item["viaResource"] = json!(via);
+        }
+    }
+    Ok(item)
+}
+
+struct MergedCaller {
+    edge_kinds: BTreeSet<String>,
+    via_resource: Option<NodeId>,
+    targets: BTreeSet<NodeId>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_grouped_context(
+    graph: &SemanticGraph,
+    page_nodes: &[(&SemanticNode, NodeReadAccess)],
+    policy_opt: Option<&CapabilityPolicy>,
+    context_data: &ReadContextData,
+    pinned_snapshot: bool,
+    raw_superpositions: bool,
+    filtered: &mut bool,
+) -> GroupedContextSummary {
+    let returned_ids: BTreeSet<&str> = page_nodes.iter().map(|(n, _)| n.id.as_str()).collect();
+
+    let mut contract_map: BTreeMap<NodeId, (&SemanticNode, NodeReadAccess)> = BTreeMap::new();
+    for &(node, access) in page_nodes {
+        if access == NodeReadAccess::Full && has_non_opaque_denied_callee(graph, node, policy_opt) {
+            *filtered = true;
+        }
+        for link in collect_direct_callees(graph, node, access, policy_opt) {
+            if returned_ids.contains(link.node_id.as_str()) {
+                continue;
+            }
+            if let Some(target) = graph.get_node(&link.node_id) {
+                let t_access = classify_node_read_access(target, policy_opt);
+                if t_access != NodeReadAccess::Denied {
+                    contract_map
+                        .entry(target.id.clone())
+                        .or_insert((target, t_access));
+                }
+            }
+        }
+    }
+    let mut contract_entries: Vec<(&SemanticNode, NodeReadAccess)> =
+        contract_map.into_values().collect();
+    contract_entries.sort_by(|(a, _), (b, _)| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let contracts_truncated = contract_entries.len() > MAX_CONTEXT_REFS;
+    let contracts: Vec<Value> = contract_entries
+        .into_iter()
+        .take(MAX_CONTEXT_REFS)
+        .map(|(n, access)| {
+            let mut entry = json!({
+                "nodeId": n.id,
+                "symbol": format!("{}::{}", n.module, n.name),
+                "module": n.module,
+                "name": n.name,
+                "kind": n.kind,
+                "signature": n.contract.signature,
+            });
+            if !n.contract.behavior_tags.is_empty() {
+                entry["behaviorTags"] = json!(n.contract.behavior_tags);
+            }
+            if access == NodeReadAccess::ContractStub {
+                entry["redacted"] = json!(true);
+                entry["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+            } else if access == NodeReadAccess::RedactedSecret {
+                entry["redacted"] = json!(true);
+            }
+            entry
+        })
+        .collect();
+
+    let mut caller_map: BTreeMap<NodeId, MergedCaller> = BTreeMap::new();
+    for &(node, _) in page_nodes {
+        if has_non_opaque_denied_caller(graph, node, policy_opt) {
+            *filtered = true;
+        }
+        for link in collect_direct_callers(graph, node, policy_opt) {
+            let entry = caller_map
+                .entry(link.node_id.clone())
+                .or_insert_with(|| MergedCaller {
+                    edge_kinds: BTreeSet::new(),
+                    via_resource: None,
+                    targets: BTreeSet::new(),
+                });
+            entry.edge_kinds.extend(link.edge_kinds);
+            if entry.via_resource.is_none() {
+                entry.via_resource = link.via_resource;
+            }
+            entry.targets.insert(node.id.clone());
+        }
+    }
+    let mut caller_ids: Vec<NodeId> = caller_map.keys().cloned().collect();
+    sort_node_ids_deterministically(graph, &mut caller_ids);
+    let callers_truncated = caller_ids.len() > MAX_CONTEXT_REFS;
+    let callers: Vec<Value> = caller_ids
+        .into_iter()
+        .take(MAX_CONTEXT_REFS)
+        .filter_map(|cid| {
+            let caller = graph.get_node(&cid)?;
+            let merged = caller_map.get(&cid)?;
+            let mut entry = json!({
+                "nodeId": caller.id,
+                "symbol": format!("{}::{}", caller.module, caller.name),
+                "module": caller.module,
+                "name": caller.name,
+                "kind": caller.kind,
+                "signature": caller.contract.signature,
+                "edgeKinds": merged.edge_kinds.iter().cloned().collect::<Vec<_>>(),
+                "targets": merged.targets.iter().cloned().collect::<Vec<_>>(),
+            });
+            if let Some(ref via) = merged.via_resource {
+                entry["viaResource"] = json!(via);
+            }
+            Some(entry)
+        })
+        .collect();
+
+    let mut visible_witnesses: Vec<&WitnessSummary> = context_data
+        .witnesses
+        .iter()
+        .filter(|w| {
+            if !w
+                .target_nodes
+                .iter()
+                .any(|t| returned_ids.contains(t.as_str()))
+            {
+                return false;
+            }
+            if let (Some(pol), Some(rest)) = (policy_opt, w.id.strip_prefix("suite:")) {
+                let path = rest.split(':').next().unwrap_or(rest);
+                let norm = normalize_rel_path(path);
+                let denied_source = graph.nodes.values().any(|candidate| {
+                    effective_file_path(candidate).as_deref() == Some(norm.as_str())
+                        && classify_node_read_access(candidate, Some(pol)) == NodeReadAccess::Denied
+                });
+                if denied_source {
+                    return false;
+                }
+            }
+            if let Some(pol) = policy_opt {
+                if w.target_nodes.iter().any(|tid| {
+                    graph.get_node(tid).is_some_and(|n| {
+                        classify_node_read_access(n, Some(pol)) == NodeReadAccess::Denied
+                    })
+                }) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    visible_witnesses.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let witness_ids: Vec<String> = visible_witnesses.iter().map(|w| w.id.clone()).collect();
+    let witnesses_json: Vec<Value> = visible_witnesses
+        .into_iter()
+        .map(|w| {
+            let visible_targets: Vec<&String> = w
+                .target_nodes
+                .iter()
+                .filter(|tid| {
+                    graph.get_node(tid).is_none_or(|n| {
+                        classify_node_read_access(n, policy_opt) != NodeReadAccess::Denied
+                    })
+                })
+                .collect();
+            json!({
+                "id": w.id,
+                "kind": w.kind,
+                "description": w.description,
+                "status": w.status,
+                "targetNodes": visible_targets,
+            })
+        })
+        .collect();
+
+    let (active_superpositions, causal_conflicts) = if pinned_snapshot {
+        (Vec::new(), Vec::new())
+    } else {
+        let matching_sups: Vec<SuperpositionNode> = context_data
+            .active_superpositions
+            .iter()
+            .filter(|s| returned_ids.contains(s.node_id.as_str()))
+            .cloned()
+            .collect();
+        let formatted_sups = format_superpositions_for_mcp(
+            &matching_sups,
+            graph,
+            policy_opt,
+            None,
+            Some(&context_data.finality),
+            raw_superpositions,
+        );
+        let returned_modules: BTreeSet<&str> =
+            page_nodes.iter().map(|(n, _)| n.module.as_str()).collect();
+        let conflicts: Vec<Value> = context_data
+            .active_causal_conflicts
+            .iter()
+            .filter(|c| {
+                c.patch_id
+                    .strip_prefix("stale_consumer:")
+                    .is_some_and(|nid| returned_ids.contains(nid))
+                    || match &c.assumption {
+                        ket_core::Assumption::Contract { node_id, .. }
+                        | ket_core::Assumption::BehaviorTag { node_id, .. } => {
+                            returned_ids.contains(node_id.as_str())
+                        }
+                        ket_core::Assumption::Query { target, .. } => {
+                            returned_ids.contains(target.as_str())
+                                || returned_modules.contains(target.as_str())
+                        }
+                    }
+            })
+            .map(|c| {
+                json!({
+                    "patchId": c.patch_id,
+                    "reason": c.reason,
+                })
+            })
+            .collect();
+        (formatted_sups, conflicts)
+    };
+
+    let has_active_superposition = !active_superpositions.is_empty();
+    let mut verification = json!({
+        "witnesses": witnesses_json,
+        "witnessIds": witness_ids,
+        "hasActiveSuperposition": has_active_superposition,
+        "activeSuperpositions": active_superpositions,
+        "causalConflicts": causal_conflicts,
+    });
+    if pinned_snapshot {
+        verification["snapshotOnly"] = json!(true);
+    }
+
+    GroupedContextSummary {
+        contracts: Value::Array(contracts),
+        contracts_truncated,
+        callers: Value::Array(callers),
+        callers_truncated,
+        verification,
+        has_active_superposition,
+    }
 }

@@ -39,7 +39,7 @@ For hosts that use a JSON server configuration, set the working directory or tok
 }
 ```
 
-Call `ket_read` with a `symbol` or `nodeId` before editing. Then call `ket_check`, `ket_land` or `ket_resolve` with that target and the complete declaration in `code`. Omit `actorId`, `cert`, `prepareOnly` and `clientSignature`. The proxy supplies the identity for read tracking and sends the full certificate on checks and writes. It also signs `ket_edit` and `ket_resolve_superposition` in the full profile. Renew an expired certificate with the operator and restart the proxy.
+Call `ket_read` before editing so Ket tracks your causal read dependencies at one consistent Frontier. For a single symbol or file, pass `symbol`, `nodeId`, `file`, or `module`. For multi-symbol or cross-file refactors, prefer a grouped context read (`symbols` / `nodeIds` plus optional bounded `depth: 1..=3`, `direction`, `codeMode`, `limit`, `maxBytes`, and snapshot-pinned `cursor` / `pinSnapshot`) so related declarations, contracts, callers, and verification context arrive in one turn, then dry-run and land atomically with `ket_check({ changes: [...] })` and `ket_land({ changes: [...] })`. Omit `actorId`, `cert`, `prepareOnly`, `readSignature`, `timestamp`, and `clientSignature`. The proxy supplies the identity for read tracking, signs grouped and single reads, and sends the full certificate on checks and writes. It also signs `ket_edit` and `ket_resolve_superposition` in the full profile. Renew an expired certificate with the operator and restart the proxy.
 
 The proxy requests a preparation including the binding graph. It runs the language adapter locally on the requested source, reconstructs the expected typed patch and compares it with the proposal before signing. This depends on the daemon's workspace view, including graph contents, default parents and read history. Use an explicit node ID, base Frontier and parents for a pinned edit. The signer trusts the configured local workspace for that context. The graph is transferred on each preparation, with a 128 MiB response limit. A rejected stale signature allows up to two fresh preparations. A lost response can mean the edit committed. Check history before resubmitting.
 
@@ -82,10 +82,21 @@ client.request(serde_json::json!({
               "clientInfo":{"name":"example","version":"1"}}
 }))?;
 client.request(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-let response = client.request(serde_json::json!({
+let context = client.request(serde_json::json!({
     "jsonrpc":"2.0","id":2,"method":"tools/call",
+    "params":{"name":"ket_read","arguments":{
+        "symbols":["pricing::price","orders::total"],
+        "depth":1,"direction":"both","limit":16
+    }}
+}))?;
+let response = client.request(serde_json::json!({
+    "jsonrpc":"2.0","id":3,"method":"tools/call",
     "params":{"name":"ket_land","arguments":{
-        "symbol":"pricing::price","code":"export function price() { return 42; }"
+        "changes":[
+            {"symbol":"pricing::price","code":"export function price() { return 42; }"},
+            {"symbol":"orders::total","edits":[{"old":"price()","new":"price() + 1"}]}
+        ],
+        "intent":"Update price and caller atomically"
     }}
 }))?;
 ```
@@ -105,9 +116,27 @@ const agent = await connectAgent({
 });
 try {
   await agent.request("resources/subscribe", { uri: "ket://frontier" });
+  const ctx = await agent.readContext({
+    symbols: ["pricing::price", "orders::total"],
+    depth: 1,
+    direction: "both",
+    limit: 16,
+  });
+  if (!ctx.ok) throw new Error(ctx.reason);
+  const check = await agent.call("ket_check", {
+    changes: [
+      { symbol: "pricing::price", code: "export function price() { return 42; }" },
+      { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
+    ],
+  });
+  if (!check.ok) throw new Error(String(check.summary ?? check.reason));
   const result = await agent.call("ket_land", {
-    symbol: "pricing::price",
-    code: "export function price() { return 42; }",
+    changes: [
+      { symbol: "pricing::price", code: "export function price() { return 42; }" },
+      { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
+    ],
+    baseFrontier: ctx.frontier,
+    intent: "Update price and caller atomically",
   });
   if (!result.ok) console.error(result);
 } finally {

@@ -232,33 +232,7 @@ pub fn sign_read_args(
     mut args: Value,
     cert: Option<&ShortLivedCert>,
 ) -> Result<Value, String> {
-    let target = if let Some(id) = args["nodeId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        id.to_string()
-    } else if let Some(sym) = args["symbol"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sym.to_string()
-    } else if let Some(file) = args["file"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("file:{file}")
-    } else if let Some(module) = args["module"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("module:{module}")
-    } else {
-        return Err("ket_read requires nodeId, symbol, file, or module".to_string());
-    };
+    let target = ket_crypto::canonical_read_target(&args)?;
     let timestamp = unix_now_secs();
     let payload = canonical_read_payload(&signer.actor_id, &target, timestamp)?;
     let sig = signer.sign_bytes(&payload)?;
@@ -7149,6 +7123,7 @@ impl KetWorkspaceServer {
                     &frontier,
                     actor_policy.as_ref(),
                     args,
+                    |fid| self.repo.graph_at_frontier(fid),
                 )?;
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
@@ -7224,6 +7199,7 @@ impl KetWorkspaceServer {
                         self.resolve_actor_authority(actor, cert)
                             .map(|(kp, eff)| (kp, eff.policy))
                     },
+                    |fid| self.repo.graph_at_frontier(fid),
                 )?;
                 if args["actorId"].as_str().is_some_and(|s| !s.trim().is_empty()) {
                     self.last_phase_timings.access_check_us +=
