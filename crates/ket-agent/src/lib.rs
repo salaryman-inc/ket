@@ -2,9 +2,7 @@
 
 mod client;
 mod renewal;
-pub use client::{
-    AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD,
-};
+pub use client::{AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD};
 pub use renewal::{
     fetch_ca_public_key, parse_renewed_credential_json, split_command_args,
     verify_non_widened_scope, CertRenewalConfig, CertRenewalContext, CertRenewalError, CertRenewer,
@@ -14,10 +12,12 @@ pub use renewal::{
 use ket_core::{
     extract_contract_refs, extract_span_refs, extract_template_refs, ActorType, Assumption,
     BindingContext, BindingContextCacheHint, BindingSymbolStub, CausalPatch, EdgeKind, GraphOp,
-    LandingAuthorization, NodeId, Principal, SemanticGraph, SemanticNode, SuperpositionNode,
-    SymbolSpanRef, BINDING_CONTEXT_VERSION,
+    LandingAuthorization, NodeId, PhaseTimings, Principal, SemanticGraph, SemanticNode,
+    SuperpositionNode, SymbolSpanRef, BINDING_CONTEXT_VERSION,
 };
-use ket_crypto::{canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert};
+use ket_crypto::{
+    canonical_read_payload, patch_digest_sha512, sign_patch, ActorKeyPair, ShortLivedCert,
+};
 use ket_lang::surgical::{
     compile_change_specs, parse_change_specs, parse_resolve_payload, resolve_file_nodes,
     resolve_symbol_alias, synthesize_resolve_code, ChangeTarget, EditPayload,
@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_FULL_NODES: usize = 256;
 const MAX_CACHED_STUBS: usize = 512;
@@ -401,16 +401,43 @@ impl AgentSigner {
         self.credentials.renew_now()
     }
 
+    /// Clear cached frontier binding context so the next preparation runs cold.
+    pub fn clear_cache(&self) {
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BindingContextCache::default();
+    }
+
     /// Forward one MCP request, preparing and signing writes. `send` must return
     /// the corresponding JSON-RPC response (null for notifications). Never retry
     /// a transport failure since the server may already have committed the edit.
     pub fn forward(
         &self,
+        request: Value,
+        send: impl FnMut(&Value) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        self.forward_with_timings(request, send)
+            .map(|(response, _)| response)
+    }
+
+    /// Forward one MCP request while returning client-side signing, preparation,
+    /// retry, and transport phase timings.
+    pub fn forward_with_timings(
+        &self,
         mut request: Value,
         mut send: impl FnMut(&Value) -> Result<Value, String>,
-    ) -> Result<Value, String> {
+    ) -> Result<(Value, PhaseTimings), String> {
+        let mut timings = PhaseTimings::default();
+        let mut timed_send = |msg: &Value, t: &mut PhaseTimings| -> Result<Value, String> {
+            let started = Instant::now();
+            let resp = send(msg)?;
+            t.transport_us += PhaseTimings::elapsed_us(started);
+            t.round_trips = t.round_trips.saturating_add(1);
+            Ok(resp)
+        };
         if request["method"] == "tools/list" {
-            let mut response = send(&request)?;
+            let mut response = timed_send(&request, &mut timings)?;
             if let Some(tools) = response
                 .pointer_mut("/result/tools")
                 .and_then(Value::as_array_mut)
@@ -419,10 +446,11 @@ impl AgentSigner {
                     rewrite_proxy_tool(tool);
                 }
             }
-            return Ok(response);
+            return Ok((response, timings));
         }
         if request["method"] != "tools/call" {
-            return send(&request);
+            let resp = timed_send(&request, &mut timings)?;
+            return Ok((resp, timings));
         }
         let name = request["params"]["name"].as_str().unwrap_or_default();
         let proposal = matches!(
@@ -443,7 +471,8 @@ impl AgentSigner {
         let discovery = matches!(name, "ket_explore" | "ket_search");
         let check = name == "ket_check";
         if !edit && !resolve && !read && !discovery && !check && !proposal {
-            return send(&request);
+            let resp = timed_send(&request, &mut timings)?;
+            return Ok((resp, timings));
         }
         let active_cert = self.credentials.active_cert_for_request()?;
         let args = &mut request["params"]["arguments"];
@@ -494,13 +523,13 @@ impl AgentSigner {
                 .unwrap()
                 .retain(|_, value| !value.is_null());
             args["prepareOnly"] = json!(true);
-            let response = send(&request)?;
+            let response = timed_send(&request, &mut timings)?;
             if !response["error"].is_null() || response["result"]["isError"] == true {
-                return Ok(response);
+                return Ok((response, timings));
             }
             let prepared = tool_result(&response)?;
             if prepared["ok"] != true {
-                return Ok(response);
+                return Ok((response, timings));
             }
             if action == "ket_proposal_create" {
                 if target["baseTrack"].is_null() {
@@ -526,6 +555,7 @@ impl AgentSigner {
             if target != prepared["target"] {
                 return Err("Proposal action changed during preparation".into());
             }
+            let sign_start = Instant::now();
             let payload = ket_crypto::canonical_rpc_action_payload(
                 &action,
                 prepared["workspaceId"]
@@ -537,12 +567,15 @@ impl AgentSigner {
                 prepared["nonce"].as_str().ok_or("Missing nonce")?,
                 prepared["timestamp"].as_u64().ok_or("Missing timestamp")?,
             )?;
+            let sig = self.key.sign_bytes(&payload)?;
+            timings.signing_us += PhaseTimings::elapsed_us(sign_start);
             let args = &mut request["params"]["arguments"];
-            args["signature"] = json!(self.key.sign_bytes(&payload)?);
+            args["signature"] = json!(sig);
             args["nonce"] = prepared["nonce"].clone();
             args["timestamp"] = prepared["timestamp"].clone();
             args["prepareOnly"] = json!(false);
-            return send(&request);
+            let resp = timed_send(&request, &mut timings)?;
+            return Ok((resp, timings));
         }
         if read {
             let target = if let Some(id) = args["nodeId"]
@@ -575,16 +608,24 @@ impl AgentSigner {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            let sign_start = Instant::now();
             let read_payload = canonical_read_payload(&active_cert.actor_id, &target, now)?;
             let sig = self.key.sign_bytes(&read_payload)?;
+            timings.signing_us += PhaseTimings::elapsed_us(sign_start);
             args["timestamp"] = json!(now);
             args["readSignature"] = json!(sig);
-            return send(&request);
+            let resp = timed_send(&request, &mut timings)?;
+            return Ok((resp, timings));
         }
         if !edit && !resolve {
-            return send(&request);
+            let resp = timed_send(&request, &mut timings)?;
+            return Ok((resp, timings));
         }
         for attempt in 0..3 {
+            let attempt_start = Instant::now();
+            if attempt > 0 {
+                timings.retries = timings.retries.saturating_add(1);
+            }
             let latest_cert = self.credentials.active_cert_for_request()?;
             let cache_hint = self.cache.lock().unwrap().hint();
             let args = &mut request["params"]["arguments"];
@@ -593,7 +634,10 @@ impl AgentSigner {
             args_map.remove("clientSignature");
             args_map.insert("prepareOnly".into(), json!(true));
             args_map.insert("includeBindingContext".into(), json!(true));
-            args_map.insert("bindingContextVersion".into(), json!(BINDING_CONTEXT_VERSION));
+            args_map.insert(
+                "bindingContextVersion".into(),
+                json!(BINDING_CONTEXT_VERSION),
+            );
             if let Some(hint) = cache_hint {
                 args_map.insert(
                     "bindingContextCache".into(),
@@ -602,10 +646,14 @@ impl AgentSigner {
             } else {
                 args_map.remove("bindingContextCache");
             }
-            let response = send(&request)?;
+            let response = timed_send(&request, &mut timings)?;
             if !response["error"].is_null() || response["result"]["isError"] == true {
-                return Ok(response);
+                if attempt > 0 {
+                    timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+                }
+                return Ok((response, timings));
             }
+            let prep_local_start = Instant::now();
             let mut prepared = tool_result(&response)?;
             if prepared["ok"] != true {
                 return Err("Expected a successful preparation".into());
@@ -615,20 +663,27 @@ impl AgentSigner {
                 .map_err(|e| format!("Invalid unsigned patch: {e}"))?;
             let next_cache = self.validate(args, &patch, &mut prepared, resolve)?;
             *self.cache.lock().unwrap() = next_cache;
+            timings.preparation_us += PhaseTimings::elapsed_us(prep_local_start);
             let commit_cert = self.credentials.active_cert_for_request()?;
+            let sign_start = Instant::now();
+            let signature = sign_patch(&mut patch, &self.key)?;
+            timings.signing_us += PhaseTimings::elapsed_us(sign_start);
             let args_map = args.as_object_mut().unwrap();
             args_map.insert("cert".into(), json!(commit_cert));
             args_map.remove("includeBindingContext");
             args_map.remove("bindingContextVersion");
             args_map.remove("bindingContextCache");
-            args_map.insert("clientSignature".into(), json!(sign_patch(&mut patch, &self.key)?));
+            args_map.insert("clientSignature".into(), json!(signature));
             args_map.insert("prepareOnly".into(), json!(false));
-            let result = send(&request)?;
+            let result = timed_send(&request, &mut timings)?;
+            if attempt > 0 {
+                timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+            }
             if attempt == 2
                 || result["result"]["isError"] != true
                 || tool_result(&result)?["retryPreparation"] != true
             {
-                return Ok(result);
+                return Ok((result, timings));
             }
         }
         Err("Stale preparation".into())
@@ -721,10 +776,7 @@ impl AgentSigner {
             ));
         }
         if context.frontier_root.len() != 128
-            || !context
-                .frontier_root
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
+            || !context.frontier_root.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err("Incomplete binding context: missing or invalid frontierRoot".into());
         }
@@ -785,7 +837,9 @@ impl AgentSigner {
                 return Err("Unexpected module or base Frontier".into());
             }
             if args["nodeId"].as_str().is_some_and(|id| node.id != id)
-                || args["language"].as_str().is_some_and(|language| language != lang)
+                || args["language"]
+                    .as_str()
+                    .is_some_and(|language| language != lang)
             {
                 return Err("Unexpected target node or language".into());
             }
@@ -926,9 +980,7 @@ impl AgentSigner {
                     }
                     ChangeTarget::File { file, .. } => {
                         let (_, file_nodes) = resolve_file_nodes(&working.graph, file);
-                        if file_nodes.is_empty()
-                            && !matches!(spec.payload, EditPayload::Code(_))
-                        {
+                        if file_nodes.is_empty() && !matches!(spec.payload, EditPayload::Code(_)) {
                             return Err(format!(
                                 "Incomplete binding context: missing target file '{file}'"
                             ));
@@ -1326,6 +1378,9 @@ mod tests {
                 omitted_stub_ids: vec![],
             })
             .unwrap_err();
-        assert!(conflict.contains("Inconsistent binding context"), "{conflict}");
+        assert!(
+            conflict.contains("Inconsistent binding context"),
+            "{conflict}"
+        );
     }
 }

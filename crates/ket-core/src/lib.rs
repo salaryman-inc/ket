@@ -76,8 +76,8 @@ pub use secrets::{
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{
-    KetTelemetryLayer, OtlpSpanRecord, SecurityDenialEvent, TelemetryCollector, TelemetrySnapshot,
-    TenantGcMetrics, TenantStorageMetrics,
+    KetTelemetryLayer, OtlpSpanRecord, PhaseTimings, SecurityDenialEvent, TelemetryCollector,
+    TelemetrySnapshot, TenantGcMetrics, TenantStorageMetrics, PHASE_TIMINGS_HEADER,
 };
 pub use types::*;
 pub use witness::{WitnessIndex, WitnessSelection};

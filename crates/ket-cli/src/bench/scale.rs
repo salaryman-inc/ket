@@ -22,7 +22,7 @@ use std::time::Instant;
 
 const WIDTH: usize = 50;
 
-fn tiers(ceiling: usize, ladder: &[usize]) -> Vec<usize> {
+pub(super) fn tiers(ceiling: usize, ladder: &[usize]) -> Vec<usize> {
     ladder
         .iter()
         .copied()
@@ -394,7 +394,7 @@ fn checkpoint_storage(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
     Ok(())
 }
 
-fn py_bench_graph(size: usize) -> SemanticGraph {
+pub(super) fn py_bench_graph(size: usize) -> SemanticGraph {
     SemanticGraph::new((0..size).map(|i| {
         let module = format!("m{}", i / WIDTH);
         let mut edges = Vec::new();
@@ -405,7 +405,10 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
                 to: format!("py_f{}", i - 1),
                 kind: EdgeKind::Calls,
             });
-            format!("def @{{self}}() -> int:\n    return @{{py_f{}}}() + 1", i - 1)
+            format!(
+                "def @{{self}}() -> int:\n    return @{{py_f{}}}() + 1",
+                i - 1
+            )
         };
         SemanticNode {
             id: format!("py_f{i}"),
@@ -432,8 +435,8 @@ fn py_bench_graph(size: usize) -> SemanticGraph {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
-        secret_metadata: None,
-        confidentiality: None,
+            secret_metadata: None,
+            confidentiality: None,
         }
     }))
 }
@@ -479,8 +482,8 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             span_indexed: false,
             assumptions: vec![],
             blob_ref: None,
-        secret_metadata: None,
-        confidentiality: None,
+            secret_metadata: None,
+            confidentiality: None,
         }
     }))
 }
@@ -499,13 +502,21 @@ fn measure_verification_lang(
     let cold_res = registry.verify_polyglot_graph(base_graph, &[])?;
     let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
     if !cold_res.ok {
-        return Err(format!("cold verification failed for {system}: {:?}", cold_res.type_errors).into());
+        return Err(format!(
+            "cold verification failed for {system}: {:?}",
+            cold_res.type_errors
+        )
+        .into());
     }
 
     let pool = WarmVerificationPool::new();
     let warmup = registry.verify_polyglot_graph_warm(&pool, scope, base_graph, &[])?;
     if !warmup.ok {
-        return Err(format!("warm-up verification failed for {system}: {:?}", warmup.type_errors).into());
+        return Err(format!(
+            "warm-up verification failed for {system}: {:?}",
+            warmup.type_errors
+        )
+        .into());
     }
 
     let samples = report.options.samples.get().clamp(1, 10);
@@ -527,7 +538,11 @@ fn measure_verification_lang(
         let res = registry.verify_polyglot_graph_warm(&pool, scope, &cur, &[])?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if !res.ok {
-            return Err(format!("warm verification failed for {system}: {:?}", res.type_errors).into());
+            return Err(format!(
+                "warm verification failed for {system}: {:?}",
+                res.type_errors
+            )
+            .into());
         }
         warm_times.push(elapsed_ms);
     }
@@ -545,9 +560,11 @@ fn measure_verification_lang(
         &cache,
     )?;
     if !seed.ok {
-        return Err(
-            format!("cache-seed verification failed for {system}: {:?}", seed.type_errors).into(),
-        );
+        return Err(format!(
+            "cache-seed verification failed for {system}: {:?}",
+            seed.type_errors
+        )
+        .into());
     }
 
     let mut cache_hit_times = Vec::with_capacity(samples);
@@ -564,10 +581,7 @@ fn measure_verification_lang(
         )?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if !res.ok || res.timings.cache_hits == 0 || res.timings.cache_misses != 0 {
-            return Err(format!(
-                "expected verification cache hit for {system}: {res:?}"
-            )
-            .into());
+            return Err(format!("expected verification cache hit for {system}: {res:?}").into());
         }
         cache_hit_times.push(elapsed_ms);
     }
@@ -609,15 +623,7 @@ fn incremental_verification(
         |v| format!("def @{{self}}() -> int:\n    return {v}"),
     )?;
 
-    measure_verification_lang(
-        report,
-        size,
-        "ket-rs",
-        "bench-rs",
-        rs_graph,
-        "f0",
-        body,
-    )?;
+    measure_verification_lang(report, size, "ket-rs", "bench-rs", rs_graph, "f0", body)?;
 
     let probe = ts_bench_graph(1);
     let registry = create_default_language_registry();
@@ -796,7 +802,7 @@ fn signer_preparation(report: &mut Report<'_>, size: usize, graph: &SemanticGrap
     Ok(())
 }
 
-fn rss() -> Option<u64> {
+pub(super) fn rss() -> Option<u64> {
     if cfg!(target_os = "linux") {
         return fs::read_to_string("/proc/self/status")
             .ok()?

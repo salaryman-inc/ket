@@ -1,4 +1,6 @@
 mod agents;
+mod mcp;
+mod mcp_relay;
 mod scale;
 mod vcs;
 
@@ -18,10 +20,27 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum Suite {
+pub(super) enum Suite {
     All,
     A,
     B,
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum CacheState {
+    Both,
+    Cold,
+    Warm,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SeedMode {
+    Auto,
+    Disk,
+    Memory,
 }
 
 #[derive(Debug, Args, Serialize)]
@@ -40,6 +59,27 @@ pub(super) struct Options {
     /// Include jj with Mergiraf for Suite A (requires both on PATH)
     #[arg(long)]
     jj: bool,
+    /// Run the small deterministic CI fixture for Suite MCP
+    #[arg(long)]
+    ci_fixture: bool,
+    /// Optional explicit node tiers for Suite MCP (overrides `--max-nodes` ladder)
+    #[arg(long, value_delimiter = ',')]
+    tiers: Vec<usize>,
+    /// Controlled loopback RTT delays in milliseconds for Suite MCP
+    #[arg(long, value_delimiter = ',', default_values_t = vec![0, 10, 50])]
+    latency_ms: Vec<u64>,
+    /// Concurrent authenticated agent counts for Suite MCP
+    #[arg(long, value_delimiter = ',', default_values_t = vec![4])]
+    concurrency: Vec<usize>,
+    /// Per-operation timeout budget in milliseconds for Suite MCP
+    #[arg(long, default_value_t = 15_000)]
+    timeout_ms: u64,
+    /// Cache state to exercise for Suite MCP (`cold`, `warm`, or `both`)
+    #[arg(long, value_enum, default_value = "both")]
+    cache_state: CacheState,
+    /// Workspace seeding mode for Suite MCP (`auto` uses disk up to 10k and in-memory daemon above 10k)
+    #[arg(long, value_enum, default_value = "auto")]
+    seed_mode: SeedMode,
     /// Write both bench.json and bench.md to this directory
     #[arg(long)]
     #[serde(skip)]
@@ -56,6 +96,8 @@ struct Report<'a> {
     options: &'a Options,
     environment: BTreeMap<&'static str, String>,
     rows: Vec<Row>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_details: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,13 +133,19 @@ impl Report<'_> {
             writeln!(md, "- {name} = {value}")?;
         }
         writeln!(md, "- Samples per node tier = {}", self.options.samples)?;
-        for suite in [Suite::A, Suite::B] {
+        for suite in [Suite::A, Suite::B, Suite::Mcp] {
             let mut rows: Vec<_> = self.rows.iter().filter(|r| r.suite == suite).collect();
             if rows.is_empty() {
                 continue;
             }
             rows.sort_by_key(|r| r.workload);
-            writeln!(md, "\n## Suite {suite:?}\n")?;
+            let suite_heading = match suite {
+                Suite::A => "Suite A",
+                Suite::B => "Suite B",
+                Suite::Mcp => "Suite MCP",
+                Suite::All => "Suite All",
+            };
+            writeln!(md, "\n## {suite_heading}\n")?;
             for group in rows.chunk_by(|a, b| a.workload == b.workload) {
                 let columns = group
                     .iter()
@@ -112,10 +160,13 @@ impl Report<'_> {
                     write!(md, "| {} | {} |", row.size, row.system)?;
                     for key in &columns {
                         let v = &row.metrics[*key];
-                        match v.as_f64() {
-                            Some(x) if v.is_f64() => write!(md, " {x:.3} |")?,
-                            Some(_) => write!(md, " {v} |")?,
-                            None => md.push_str(" — |"),
+                        match v {
+                            Value::String(s) => write!(md, " {s} |")?,
+                            _ => match v.as_f64() {
+                                Some(x) if v.is_f64() => write!(md, " {x:.3} |")?,
+                                Some(_) => write!(md, " {v} |")?,
+                                None => md.push_str(" — |"),
+                            },
                         }
                     }
                     md.push('\n');
@@ -142,7 +193,7 @@ impl Options {
             ("debug assertions", cfg!(debug_assertions).to_string()),
             ("git", version("git")?),
         ]);
-        if self.suite != Suite::B {
+        if matches!(self.suite, Suite::All | Suite::A) {
             environment.insert("rustc", version("rustc")?);
             if self.jj {
                 environment.insert("jj", version("jj")?);
@@ -151,17 +202,42 @@ impl Options {
                 environment.insert("jj + Mergiraf", "skipped (enable with --jj)".into());
             }
         }
+        if self.suite == Suite::Mcp {
+            environment.insert(
+                "build profile",
+                if cfg!(debug_assertions) {
+                    "debug".into()
+                } else {
+                    "release".into()
+                },
+            );
+            if let Ok(rustc_ver) = version("rustc") {
+                environment.insert("rustc", rustc_ver);
+            }
+            if let Ok(commit) = git_head_sha() {
+                environment.insert("git commit", commit);
+            }
+            environment.insert(
+                "cpus",
+                std::thread::available_parallelism()
+                    .map_or_else(|_| "unknown".into(), |n| n.get().to_string()),
+            );
+        }
         let mut report = Report {
             schema_version: 1,
             options: self,
             environment,
             rows: vec![],
+            mcp_details: None,
         };
-        if self.suite != Suite::B {
+        if matches!(self.suite, Suite::All | Suite::A) {
             agents::run(&mut report)?;
         }
-        if self.suite != Suite::A {
+        if matches!(self.suite, Suite::All | Suite::B) {
             scale::run(&mut report)?;
+        }
+        if self.suite == Suite::Mcp {
+            mcp::run(&mut report)?;
         }
         let json = serde_json::to_string_pretty(&report)?;
         let markdown = report.markdown()?;
@@ -182,6 +258,16 @@ fn version(program: &str) -> Result<String> {
         .map_err(|e| format!("cannot run {program} --version: {e}"))?;
     if !output.status.success() {
         return Err(format!("{program} --version failed").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+fn git_head_sha() -> Result<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()?;
+    if !output.status.success() {
+        return Err("git rev-parse failed".into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }

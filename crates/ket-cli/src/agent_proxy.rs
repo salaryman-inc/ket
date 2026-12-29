@@ -241,13 +241,22 @@ impl Options {
     }
 
     pub(super) fn run(self) -> Result<(), String> {
-        let discovered = self.daemon.is_none().then(crate::daemon::local).transpose()?;
-        let daemon = self.daemon.as_deref()
+        let discovered = self
+            .daemon
+            .is_none()
+            .then(crate::daemon::local)
+            .transpose()?;
+        let daemon = self
+            .daemon
+            .as_deref()
             .or_else(|| discovered.as_ref().map(DaemonClient::addr))
             .ok_or("Missing daemon")?;
         let origin = daemon.trim_end_matches('/').trim_end_matches("/mcp");
         let token = if let Some(client) = &discovered {
-            client.token_for(origin).ok_or("Daemon origin mismatch")?.to_owned()
+            client
+                .token_for(origin)
+                .ok_or("Daemon origin mismatch")?
+                .to_owned()
         } else if let Ok(token) = std::env::var("KET_DAEMON_TOKEN") {
             token
         } else {
@@ -273,10 +282,12 @@ impl Options {
                 crate::onboarding::agent_signer(self.renew_margin_ratio, self.renew_margin_secs)?
             }
             (Some(key), Some(cert)) => {
-                let key: ActorKeyPair = serde_json::from_slice(&fs::read(key).map_err(|e| e.to_string())?)
-                    .map_err(|_| "Invalid agent key file")?;
-                let cert: ShortLivedCert = serde_json::from_slice(&fs::read(cert).map_err(|e| e.to_string())?)
-                    .map_err(|_| "Invalid agent certificate file")?;
+                let key: ActorKeyPair =
+                    serde_json::from_slice(&fs::read(key).map_err(|e| e.to_string())?)
+                        .map_err(|_| "Invalid agent key file")?;
+                let cert: ShortLivedCert =
+                    serde_json::from_slice(&fs::read(cert).map_err(|e| e.to_string())?)
+                        .map_err(|_| "Invalid agent certificate file")?;
                 let renewal = self.build_renewal(&cert)?;
                 let mut signer = AgentSigner::new(key, cert)?;
                 if let Some((renewer, config)) = renewal {
@@ -286,6 +297,7 @@ impl Options {
             }
             _ => return Err("Specify both --cert and --key or use the workspace login".into()),
         };
+        let timings_log = std::env::var_os("KET_BENCH_PROXY_TIMINGS_LOG").map(PathBuf::from);
         let mut client = AgentClient::new(daemon, &token, signer, |message| {
             let _ = emit(&message);
         })?;
@@ -294,10 +306,12 @@ impl Options {
             if line.trim().is_empty() {
                 continue;
             }
+            let parse_start = std::time::Instant::now();
             let Ok(mut request) = serde_json::from_str::<Value>(&line) else {
                 emit(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})).map_err(|e| e.to_string())?;
                 continue;
             };
+            let parse_us = parse_start.elapsed().as_secs_f64() * 1e6;
             let id = request.get("id").cloned();
             if let Some(goal) = &self.goal {
                 if request["method"] == "tools/call"
@@ -323,9 +337,22 @@ impl Options {
                     args["goalId"] = json!(goal);
                 }
             }
-            let result = client.request(request);
+            let result = client.request_with_timings(request);
             if let Some(id) = id {
-                let response = result.unwrap_or_else(|message| format_rpc_error(&id, &message));
+                let (response, timings) = match result {
+                    Ok((resp, mut t)) => {
+                        t.serialization_us += parse_us;
+                        (resp, Some(t))
+                    }
+                    Err(message) => (format_rpc_error(&id, &message), None),
+                };
+                if let (Some(path), Some(t)) = (&timings_log, timings) {
+                    if let Ok(mut file) =
+                        fs::OpenOptions::new().create(true).append(true).open(path)
+                    {
+                        let _ = writeln!(file, "{}", json!({"id": &id, "timings": t}));
+                    }
+                }
                 emit(&response).map_err(|e| e.to_string())?;
             }
         }
