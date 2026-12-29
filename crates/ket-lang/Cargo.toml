@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+miniz_oxide = "=0.8.9"
 ket-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -130,7 +130,7 @@ pub fn try_asset_node_with_store(
 ) -> Result<SemanticNode, String> {
     ket_core::validate_relative_path(relative)
         .map_err(|e| format!("Unsafe asset path {relative}: {e}"))?;
-    if !is_binary_or_large_asset(bytes) {
+    if !is_binary_or_large_asset(bytes) && !registry.requires_blob(relative, bytes) {
         let text = std::str::from_utf8(bytes)
             .map_err(|e| format!("Invalid UTF-8 asset {relative}: {e}"))?
             .to_string();

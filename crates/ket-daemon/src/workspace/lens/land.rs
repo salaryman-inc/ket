@@ -934,6 +934,13 @@ pub(super) fn plan_file_with_store(
             |n| n.kind != NodeKind::Asset,
         )
     }) else {
+        let effective;
+        let codecs = if registry.allows_resource(rel) {
+            effective = registry.resources().asset_codecs(rel, bytes, codecs)?;
+            &effective
+        } else {
+            codecs
+        };
         return asset_edit(
             graph,
             live_graph,
@@ -1115,6 +1122,14 @@ fn plan_lens_path_streaming(
                 && !registry.has_format_matchers())
             || first.is_some_and(|n| n.kind == NodeKind::Asset));
     if treat_as_asset {
+        let effective;
+        let codecs =
+            if registry.allows_resource(rel) && meta.len() <= BINARY_INLINE_THRESHOLD as u64 {
+                effective = registry.resources().asset_codecs(rel, &[], codecs)?;
+                &effective
+            } else {
+                codecs
+            };
         let node = try_asset_node_from_file(
             &path,
             rel,

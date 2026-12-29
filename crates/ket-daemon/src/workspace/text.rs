@@ -33,6 +33,15 @@ impl KetWorkspaceServer {
     }
 
     pub fn text_asset(&self, node: &SemanticNode) -> Result<String, String> {
+        let bytes = self.review_asset_bytes(node)?;
+        let path = node.file_path.as_deref().ok_or("Missing asset path")?;
+        if self.registry.claims_tracked_asset(path, &bytes) {
+            return Err("Path belongs to another handler".into());
+        }
+        Ok(text_merge::validate(&bytes)?.to_owned())
+    }
+
+    pub fn review_asset_bytes(&self, node: &SemanticNode) -> Result<Vec<u8>, String> {
         let path = node.file_path.as_deref().ok_or("Missing asset path")?;
         self.check_text_path(path)?;
         if node.kind != NodeKind::Asset
@@ -54,10 +63,7 @@ impl KetWorkspaceServer {
         let bytes = self
             .read_asset_bytes(node)
             .map_err(|_| "Text asset bytes unavailable")?;
-        if self.registry.claims_tracked_asset(path, &bytes) {
-            return Err("Path belongs to another handler".into());
-        }
-        Ok(text_merge::validate(&bytes)?.to_owned())
+        Ok(bytes)
     }
 
     fn variant_patch(&self, id: &str) -> Result<&ket_core::CausalPatch, String> {
