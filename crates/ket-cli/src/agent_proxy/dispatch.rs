@@ -936,12 +936,20 @@ impl Scheduler {
         self.cvar.notify_all();
     }
 
-    fn finish_item(
-        &self,
-        class: DispatchClass,
-        id_key: Option<&str>,
-        progress_token: Option<&str>,
-    ) {
+    fn retire_request(&self, id_key: Option<&str>, progress_token: Option<&str>) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = id_key {
+            guard.active_by_id.remove(key);
+        }
+        if let Some(tok) = progress_token {
+            self.outbound.release_progress_token(tok);
+        }
+    }
+
+    fn finish_item(&self, class: DispatchClass) {
         let mut guard = self
             .state
             .lock()
@@ -950,12 +958,6 @@ impl Scheduler {
             guard.in_flight_reads = guard.in_flight_reads.saturating_sub(1);
         } else {
             guard.in_flight_barrier = false;
-        }
-        if let Some(key) = id_key {
-            guard.active_by_id.remove(key);
-        }
-        if let Some(tok) = progress_token {
-            self.outbound.release_progress_token(tok);
         }
         self.cvar.notify_all();
     }
@@ -1165,6 +1167,7 @@ fn execute_item<T: ProxyTransport>(
     let class = item.class;
     let id_key = item.id_key.clone();
     let progress_token = item.progress_token.clone();
+    let mut reply = None;
 
     if !item.cancel_flag.load(Ordering::SeqCst) && !scheduler.is_teardown_started() {
         let mut local_error: Option<Value> = None;
@@ -1183,11 +1186,7 @@ fn execute_item<T: ProxyTransport>(
             }
         }
         if let Some(err_resp) = local_error {
-            if !item.cancel_flag.load(Ordering::SeqCst) {
-                let _ = scheduler
-                    .outbound
-                    .send_response(&err_resp, scheduler.config.slow_client_timeout);
-            }
+            reply = Some(err_resp);
         } else {
             let timeout = if class == DispatchClass::Initialize {
                 Some(scheduler.config.request_timeout.max(Duration::from_secs(5)))
@@ -1233,17 +1232,21 @@ fn execute_item<T: ProxyTransport>(
                             let _ = writeln!(file, "{}", json!({"id": id, "timings": t}));
                         }
                     }
-                    if !item.cancel_flag.load(Ordering::SeqCst) {
-                        let _ = scheduler
-                            .outbound
-                            .send_response(&response, scheduler.config.slow_client_timeout);
-                    }
+                    reply = Some(response);
                 }
             }
         }
     }
 
-    scheduler.finish_item(class, id_key.as_deref(), progress_token.as_deref());
+    scheduler.retire_request(id_key.as_deref(), progress_token.as_deref());
+    if let Some(response) = reply {
+        if !item.cancel_flag.load(Ordering::SeqCst) {
+            let _ = scheduler
+                .outbound
+                .send_response(&response, scheduler.config.slow_client_timeout);
+        }
+    }
+    scheduler.finish_item(class);
 }
 
 /// Run the bounded concurrent stdio JSON-RPC dispatch loop over a reader factory and `writer`.

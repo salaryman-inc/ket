@@ -1053,14 +1053,15 @@ fn bounded_queues_backpressure_frame_limits_and_daemon_per_session_limits() {
             "method": "tools/call",
             "params": { "name": "ket_read", "arguments": { "symbol": format!("m::f{id}") } }
         }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.seen_request_ids.lock().unwrap().len() < id {
+            assert!(
+                Instant::now() < deadline,
+                "request {id} never reached server"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
-    let wait_start = Instant::now();
-    while server.seen_request_ids.lock().unwrap().len() < 2
-        && wait_start.elapsed() < Duration::from_secs(3)
-    {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(server.seen_request_ids.lock().unwrap().len(), 2);
 
     for id in 3..=6 {
         peer.send(&json!({
