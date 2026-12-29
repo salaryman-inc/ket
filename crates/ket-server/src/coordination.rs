@@ -71,13 +71,14 @@ impl Coordination for PostgresSqlBackend {
             item.event.seq = seq as u64;
             let payload =
                 serde_json::to_string(item).map_err(|e| StorageError::Codec(e.to_string()))?;
+            let created_at = item.event.timestamp_unix_secs as i64;
             tx.execute(
-                "INSERT INTO ket_events VALUES ($1,$2,$3)",
-                &[ns, &seq, &payload],
+                "INSERT INTO ket_event_outbox (ns,seq,event_id,created_at,payload_json) VALUES ($1,$2,$3,$4,$5)",
+                &[ns, &seq, &item.event.event_id, &created_at, &payload],
             )?;
-            let cutoff = seq.saturating_sub(i64::try_from(capacity).unwrap_or(i64::MAX));
+            let cutoff = seq.saturating_sub(i64::try_from(capacity.max(1)).unwrap_or(i64::MAX));
             tx.execute(
-                "DELETE FROM ket_events WHERE ns=$1 AND seq <= $2",
+                "DELETE FROM ket_event_outbox WHERE ns=$1 AND seq <= $2",
                 &[ns, &cutoff],
             )?;
             tx.commit()?;
@@ -89,7 +90,7 @@ impl Coordination for PostgresSqlBackend {
         self.with_client(|client| {
             client
                 .query(
-                    "SELECT seq,payload FROM ket_events WHERE ns=$1 AND seq>$2 ORDER BY seq",
+                    "SELECT seq,payload_json FROM ket_event_outbox WHERE ns=$1 AND seq>$2 ORDER BY seq",
                     &[&ns, &(seq as i64)],
                 )?
                 .into_iter()

@@ -6,14 +6,17 @@
 //! `OrgCapabilityPolicy` guardrails, and mints offline-verifiable ML-DSA-87
 //! [`ShortLivedCert`]s and [`SignedCrl`]s without ever holding client private keys.
 
-use crate::storage::{validate_identifier, validate_namespace, MetadataStore, OrgRecord, RepoRecord};
+use crate::outbox::{OutboxRetention, PendingRepoEvent, RepoSseEvent};
+use crate::storage::{
+    validate_identifier, validate_namespace, MetadataStore, OrgRecord, RepoRecord,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use ket_crypto::{
     allows_pattern, patterns_attenuate, prune_expired_crl_entries, sign_cert, sign_crl,
-    sign_slsa_provenance_bundle, verify_cert_attenuation, verify_cert_chain_with_crl,
-    ActorKeyPair, CapabilityPolicy, CertScope, CrlEntry, LogTipAttestation, PatchLogStore,
-    ShortLivedCert, SignedCrl, SlsaProvenanceBundle, StatementSignature,
+    sign_slsa_provenance_bundle, verify_cert_attenuation, verify_cert_chain_with_crl, ActorKeyPair,
+    CapabilityPolicy, CertScope, CrlEntry, LogTipAttestation, PatchLogStore, ShortLivedCert,
+    SignedCrl, SlsaProvenanceBundle, StatementSignature,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -374,8 +377,9 @@ impl OidcProviderBootstrapConfig {
                 self.provider_id
             )));
         }
-        validate_identifier(&self.default_org, "org")
-            .map_err(|e| CaError::BadRequest(format!("OIDC provider '{}': {e}", self.provider_id)))?;
+        validate_identifier(&self.default_org, "org").map_err(|e| {
+            CaError::BadRequest(format!("OIDC provider '{}': {e}", self.provider_id))
+        })?;
         let jwks_provider: Arc<dyn JwksProvider> = match (self.jwks_uri, self.static_jwks) {
             (Some(_), Some(_)) => {
                 return Err(CaError::BadRequest(format!(
@@ -440,8 +444,8 @@ enum OidcBootstrapFileFormat {
 
 /// Parse an OIDC bootstrap JSON document (either a JSON array or `{"providers": [...]}`).
 pub fn parse_oidc_providers_json(raw: &str) -> Result<Vec<OidcProviderConfig>, String> {
-    let parsed: OidcBootstrapFileFormat = serde_json::from_str(raw)
-        .map_err(|e| format!("Invalid OIDC provider config JSON: {e}"))?;
+    let parsed: OidcBootstrapFileFormat =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid OIDC provider config JSON: {e}"))?;
     let items = match parsed {
         OidcBootstrapFileFormat::List(v) | OidcBootstrapFileFormat::Wrapper { providers: v } => v,
     };
@@ -505,7 +509,9 @@ pub fn verify_jwt_with_jwks(
         return Err(CaError::InvalidToken("missing JWT signature".into()));
     };
     if parts.next().is_some() {
-        return Err(CaError::InvalidToken("unexpected trailing JWT segments".into()));
+        return Err(CaError::InvalidToken(
+            "unexpected trailing JWT segments".into(),
+        ));
     }
 
     let header_bytes = B64URL
@@ -535,7 +541,9 @@ pub fn verify_jwt_with_jwks(
         })
         .collect();
     if candidate_keys.is_empty() {
-        return Err(CaError::InvalidToken("no matching JWK found for kid".into()));
+        return Err(CaError::InvalidToken(
+            "no matching JWK found for kid".into(),
+        ));
     }
 
     let mut verified = false;
@@ -551,7 +559,9 @@ pub fn verify_jwt_with_jwks(
         }
     }
     if !verified {
-        return Err(CaError::InvalidToken("JWT cryptographic signature verification failed".into()));
+        return Err(CaError::InvalidToken(
+            "JWT cryptographic signature verification failed".into(),
+        ));
     }
 
     let payload_bytes = B64URL
@@ -579,9 +589,7 @@ pub fn verify_jwt_with_jwks(
 
     let aud_ok = match claims.get("aud") {
         Some(Value::String(a)) => a == expected_audience,
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .any(|v| v.as_str() == Some(expected_audience)),
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_audience)),
         _ => false,
     };
     if !aud_ok {
@@ -730,10 +738,14 @@ fn map_provider_claims(
 ) -> Result<MappedProviderClaims, CaError> {
     let iss = claims["iss"].as_str().unwrap_or_default().to_string();
     let sub = claims["sub"].as_str().unwrap_or_default().to_string();
-    if provider.allowed_subjects.as_ref().is_some_and(|ids| {
-        sub.trim().is_empty() || !ids.contains(&sub)
-    }) {
-        return Err(CaError::Forbidden("Subject outside provider allowlist".into()));
+    if provider
+        .allowed_subjects
+        .as_ref()
+        .is_some_and(|ids| sub.trim().is_empty() || !ids.contains(&sub))
+    {
+        return Err(CaError::Forbidden(
+            "Subject outside provider allowlist".into(),
+        ));
     }
     let aud = match claims.get("aud") {
         Some(Value::String(s)) => vec![s.clone()],
@@ -804,17 +816,13 @@ fn map_provider_claims(
                     }
                 }
             }
-            let intersected =
-                intersect_patterns(&provider.allowed_repos, &[repo_full.to_string()]);
+            let intersected = intersect_patterns(&provider.allowed_repos, &[repo_full.to_string()]);
             if intersected.is_empty() {
                 return Err(CaError::Forbidden(format!(
                     "GitHub Actions repository '{repo_full}' is outside provider allowedRepos"
                 )));
             }
-            let gha_actor = claims
-                .get("actor")
-                .and_then(Value::as_str)
-                .unwrap_or(&sub);
+            let gha_actor = claims.get("actor").and_then(Value::as_str).unwrap_or(&sub);
             let actor = format!(
                 "gha:{}:{}:{}",
                 sanitize_actor_fragment(&repo_owner_id),
@@ -845,10 +853,7 @@ fn map_provider_claims(
             )
         }
         OidcProviderKind::GoogleSso => {
-            let email = claims
-                .get("email")
-                .and_then(Value::as_str)
-                .unwrap_or(&sub);
+            let email = claims.get("email").and_then(Value::as_str).unwrap_or(&sub);
             (
                 format!("google:{}", sanitize_actor_fragment(email)),
                 provider.default_org.clone(),
@@ -1032,9 +1037,7 @@ impl CaService {
         providers: Vec<OidcProviderConfig>,
         metadata: Arc<dyn MetadataStore>,
     ) -> Result<Self, CaError> {
-        ca_keys
-            .validate_public()
-            .map_err(CaError::BadRequest)?;
+        ca_keys.validate_public().map_err(CaError::BadRequest)?;
         if ca_keys.private_key_b64.is_none() {
             return Err(CaError::Internal(
                 "CA keypair must contain a private ML-DSA-87 signing key".into(),
@@ -1193,8 +1196,12 @@ impl CaService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .any(|meta| meta.actor_id == actor && meta.certificate.scope.as_ref()
-                .is_some_and(|scope| ket_crypto::allows_pattern(&scope.allowed_repos, namespace)))
+            .any(|meta| {
+                meta.actor_id == actor
+                    && meta.certificate.scope.as_ref().is_some_and(|scope| {
+                        ket_crypto::allows_pattern(&scope.allowed_repos, namespace)
+                    })
+            })
     }
 
     /// Register an additional OIDC/SSO identity provider at runtime.
@@ -1234,15 +1241,25 @@ impl CaService {
         })
     }
 
-    fn shared_crl(&self) -> Result<Option<SignedCrl>, CaError> {
-        if self.metadata.coordination().is_none() {
-            return Ok(None);
-        }
-        let crl = self
+    fn shared_crl(&self, cached: Option<&SignedCrl>) -> Result<Option<SignedCrl>, CaError> {
+        let Some(crl) = self
             .metadata
             .load_crl()
             .map_err(|e| CaError::Internal(e.to_string()))?
-            .ok_or_else(|| CaError::Internal("missing shared CRL".into()))?;
+        else {
+            if self.metadata.coordination().is_some() {
+                return Err(CaError::Internal("missing shared CRL".into()));
+            }
+            return Ok(None);
+        };
+        if let Some(cached) = cached {
+            if crl.sequence == cached.sequence
+                && crl.issuer_signature == cached.issuer_signature
+                && crl.issuer_id == self.ca_keys.actor_id
+            {
+                return Ok(Some(cached.clone()));
+            }
+        }
         if !ket_crypto::verify_crl_signature(&self.ca_keys, &crl) {
             return Err(CaError::Internal("invalid shared CRL".into()));
         }
@@ -1250,8 +1267,19 @@ impl CaService {
     }
 
     pub(crate) fn checked_crl(&self) -> Result<SignedCrl, CaError> {
-        if let Some(latest) = self.shared_crl()? {
+        let cached_snapshot = self
+            .crl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(latest) = self.shared_crl(Some(&cached_snapshot))? {
             if latest.next_update > unix_now() && latest.next_update >= latest.issued_at {
+                if latest.sequence != cached_snapshot.sequence {
+                    *self
+                        .crl
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = latest.clone();
+                }
                 return Ok(latest);
             }
         }
@@ -1265,7 +1293,7 @@ impl CaService {
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(crl) = self.shared_crl()? {
+        if let Some(crl) = self.shared_crl(Some(&*guard))? {
             *guard = crl;
         }
         let now = unix_now();
@@ -1299,6 +1327,28 @@ impl CaService {
         repo: &RepoRecord,
         now_unix: u64,
     ) -> Result<OidcIssueResponse, CaError> {
+        self.issue_from_oidc_with_events(
+            req,
+            org,
+            repo,
+            now_unix,
+            |_| Vec::new(),
+            OutboxRetention::default(),
+        )
+        .map(|(resp, _)| resp)
+    }
+
+    /// Verify an OIDC JWT, mint a scoped [`ShortLivedCert`], and persist the certificate together
+    /// with derived outbox events atomically.
+    pub fn issue_from_oidc_with_events(
+        &self,
+        req: &OidcIssueRequest,
+        org: &OrgRecord,
+        repo: &RepoRecord,
+        now_unix: u64,
+        build_events: impl FnOnce(&ShortLivedCert) -> Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(OidcIssueResponse, Vec<RepoSseEvent>), CaError> {
         let target_namespace = format!("{}/{}", req.org, req.repo);
         if req.org != org.org_id {
             return Err(CaError::Forbidden("org mismatch".into()));
@@ -1407,7 +1457,10 @@ impl CaService {
         let mut scope = req.requested_scope.clone();
         if scope.allowed_repos.is_empty() {
             scope.allowed_repos = vec![target_namespace];
-        } else if !patterns_attenuate(std::slice::from_ref(&target_namespace), &scope.allowed_repos) {
+        } else if !patterns_attenuate(
+            std::slice::from_ref(&target_namespace),
+            &scope.allowed_repos,
+        ) {
             return Err(CaError::Forbidden(format!(
                 "Requested allowedRepos escapes target repository '{target_namespace}'"
             )));
@@ -1451,10 +1504,7 @@ impl CaService {
         let mut ca_attenuation_ceiling = effective_ceiling;
         ca_attenuation_ceiling.can_issue_certs = true;
 
-        let cert_id = self
-            .ca_keys
-            .new_cert_id()
-            .map_err(CaError::Internal)?;
+        let cert_id = self.ca_keys.new_cert_id().map_err(CaError::Internal)?;
         let unsigned = ShortLivedCert {
             cert_id,
             actor_id,
@@ -1477,11 +1527,11 @@ impl CaService {
         .map_err(CaError::Forbidden)?;
 
         let signed = sign_cert(&self.ca_keys, unsigned).map_err(CaError::Internal)?;
-        if self.metadata.coordination().is_some() {
-            self.metadata
-                .save_delegated_cert(signed.clone())
-                .map_err(|e| CaError::Internal(e.to_string()))?;
-        }
+        let staged_events = build_events(&signed);
+        let committed_events = self
+            .metadata
+            .save_delegated_cert_with_events(signed.clone(), staged_events, retention)
+            .map_err(|e| CaError::Internal(e.to_string()))?;
         self.issued_cert_meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1494,11 +1544,14 @@ impl CaService {
                     not_after: signed.not_after,
                 },
             );
-        Ok(OidcIssueResponse {
-            cert: signed,
-            ca_public_key: self.ca_public_key(),
-            crl: self.checked_crl()?,
-        })
+        Ok((
+            OidcIssueResponse {
+                cert: signed,
+                ca_public_key: self.ca_public_key(),
+                crl: self.checked_crl()?,
+            },
+            committed_events,
+        ))
     }
 
     /// Verify and persist a client-signed attenuated sub-delegation chain (`parent_cert` -> `child_cert`)
@@ -1509,11 +1562,29 @@ impl CaService {
         now_unix: u64,
         target_repo: Option<&str>,
     ) -> Result<(), CaError> {
-        let child_scope = req
-            .child_cert
-            .scope
-            .as_ref()
-            .ok_or_else(|| CaError::Forbidden("child certificate must declare explicit scope".into()))?;
+        self.verify_sub_delegation_with_events(
+            req,
+            now_unix,
+            target_repo,
+            Vec::new(),
+            OutboxRetention::default(),
+        )
+        .map(|_| ())
+    }
+
+    /// Verify and persist a sub-delegation chain while committing `events` atomically with the
+    /// leaf delegated certificate persistence.
+    pub fn verify_sub_delegation_with_events(
+        &self,
+        req: &SubDelegateRequest,
+        now_unix: u64,
+        target_repo: Option<&str>,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, CaError> {
+        let child_scope = req.child_cert.scope.as_ref().ok_or_else(|| {
+            CaError::Forbidden("child certificate must declare explicit scope".into())
+        })?;
         if child_scope.allowed_repos.is_empty() {
             return Err(CaError::Forbidden(
                 "child certificate must specify non-empty allowedRepos".into(),
@@ -1541,6 +1612,7 @@ impl CaService {
             &repos_to_check,
         )?;
 
+        let mut committed_events = Vec::new();
         {
             let mut delegated = self
                 .delegated_certs
@@ -1550,7 +1622,9 @@ impl CaService {
                 .issued_cert_meta
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for cert in &verified_chain {
+            let mut pending_events = Some(events);
+            let last_idx = verified_chain.len().saturating_sub(1);
+            for (idx, cert) in verified_chain.iter().enumerate() {
                 delegated.insert(cert.cert_id.clone(), cert.clone());
                 meta.insert(
                     cert.cert_id.clone(),
@@ -1561,13 +1635,21 @@ impl CaService {
                         not_after: cert.not_after,
                     },
                 );
-                self.metadata
-                    .save_delegated_cert(cert.clone())
-                    .map_err(|e| CaError::Internal(e.to_string()))?;
+                if idx == last_idx {
+                    let evs = pending_events.take().unwrap_or_default();
+                    committed_events = self
+                        .metadata
+                        .save_delegated_cert_with_events(cert.clone(), evs, retention)
+                        .map_err(|e| CaError::Internal(e.to_string()))?;
+                } else {
+                    self.metadata
+                        .save_delegated_cert(cert.clone())
+                        .map_err(|e| CaError::Internal(e.to_string()))?;
+                }
             }
         }
 
-        Ok(())
+        Ok(committed_events)
     }
 
     /// Revoke a certificate (and optionally excise an actor ID), publishing a freshly signed CRL.
@@ -1590,6 +1672,31 @@ impl CaService {
         expires_at: Option<u64>,
         excise_history: bool,
     ) -> Result<SignedCrl, CaError> {
+        self.revoke_cert_with_events(
+            cert_id,
+            actor_id,
+            reason,
+            expires_at,
+            excise_history,
+            |_| Vec::new(),
+            OutboxRetention::default(),
+        )
+        .map(|(crl, _)| crl)
+    }
+
+    /// Revoke a certificate and persist the signed CRL together with derived outbox events in one
+    /// atomic metadata transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn revoke_cert_with_events(
+        &self,
+        cert_id: String,
+        actor_id: Option<String>,
+        reason: String,
+        expires_at: Option<u64>,
+        excise_history: bool,
+        build_events: impl FnOnce(&SignedCrl) -> Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(SignedCrl, Vec<RepoSseEvent>), CaError> {
         if cert_id.trim().is_empty() {
             return Err(CaError::BadRequest("certId must not be empty".into()));
         }
@@ -1615,7 +1722,7 @@ impl CaService {
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(crl) = self.shared_crl()? {
+        if let Some(crl) = self.shared_crl(Some(&*guard))? {
             *guard = crl;
         }
         let now = unix_now();
@@ -1650,11 +1757,13 @@ impl CaService {
             issuer_signature: None,
         };
         let signed = sign_crl(&self.ca_keys, next).map_err(CaError::Internal)?;
-        self.metadata
-            .save_crl(signed.clone())
+        let staged_events = build_events(&signed);
+        let committed_events = self
+            .metadata
+            .save_crl_with_events(signed.clone(), staged_events, retention)
             .map_err(|e| CaError::Internal(e.to_string()))?;
         *guard = signed.clone();
-        Ok(signed)
+        Ok((signed, committed_events))
     }
 
     /// Verify a [`ShortLivedCert`] against this CA's public key, TTL, signed CRL, persisted delegation
@@ -1866,8 +1975,10 @@ impl Ed25519OidcSigner {
             "typ": "JWT",
             "kid": self.kid,
         });
-        let h_b64 = B64URL.encode(serde_json::to_vec(&header).map_err(|e| CaError::Internal(e.to_string()))?);
-        let p_b64 = B64URL.encode(serde_json::to_vec(claims).map_err(|e| CaError::Internal(e.to_string()))?);
+        let h_b64 = B64URL
+            .encode(serde_json::to_vec(&header).map_err(|e| CaError::Internal(e.to_string()))?);
+        let p_b64 = B64URL
+            .encode(serde_json::to_vec(claims).map_err(|e| CaError::Internal(e.to_string()))?);
         let signing_input = format!("{h_b64}.{p_b64}");
         let sig = self.keypair.sign(signing_input.as_bytes());
         Ok(format!("{signing_input}.{}", B64URL.encode(sig.as_ref())))
@@ -1894,9 +2005,12 @@ impl Es256OidcSigner {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .map_err(|_| CaError::Internal("ES256 keygen failed".into()))?;
-        let keypair =
-            EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                .map_err(|_| CaError::Internal("ES256 PKCS#8 parse failed".into()))?;
+        let keypair = EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8.as_ref(),
+            &rng,
+        )
+        .map_err(|_| CaError::Internal("ES256 PKCS#8 parse failed".into()))?;
         Ok(Self {
             kid: kid.into(),
             keypair,
@@ -1928,8 +2042,10 @@ impl Es256OidcSigner {
             "typ": "JWT",
             "kid": self.kid,
         });
-        let h_b64 = B64URL.encode(serde_json::to_vec(&header).map_err(|e| CaError::Internal(e.to_string()))?);
-        let p_b64 = B64URL.encode(serde_json::to_vec(claims).map_err(|e| CaError::Internal(e.to_string()))?);
+        let h_b64 = B64URL
+            .encode(serde_json::to_vec(&header).map_err(|e| CaError::Internal(e.to_string()))?);
+        let p_b64 = B64URL
+            .encode(serde_json::to_vec(claims).map_err(|e| CaError::Internal(e.to_string()))?);
         let signing_input = format!("{h_b64}.{p_b64}");
         let sig = self
             .keypair

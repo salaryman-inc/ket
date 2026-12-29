@@ -349,8 +349,12 @@ impl TenantManager {
         let objs = self.objects.list_objects_with_sizes(&ns, "")?;
         let object_count = objs.len() as u64;
         let used_bytes: u64 = objs.iter().map(|(_, s)| *s).sum();
-        self.telemetry
-            .record_storage_usage(&ns, used_bytes, object_count, effective.max_storage_bytes);
+        self.telemetry.record_storage_usage(
+            &ns,
+            used_bytes,
+            object_count,
+            effective.max_storage_bytes,
+        );
         Ok(RepoRetentionStatus {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
@@ -403,8 +407,12 @@ impl TenantManager {
         let objs = self.objects.list_objects_with_sizes(&ns, "")?;
         let object_count = objs.len() as u64;
         let used_bytes: u64 = objs.iter().map(|(_, s)| *s).sum();
-        self.telemetry
-            .record_storage_usage(&ns, used_bytes, object_count, effective.max_storage_bytes);
+        self.telemetry.record_storage_usage(
+            &ns,
+            used_bytes,
+            object_count,
+            effective.max_storage_bytes,
+        );
         Ok(RepoRetentionStatus {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
@@ -668,11 +676,8 @@ impl TenantManager {
         };
         repo.gc_state.retired_proposals.retain(|r| r.slug != slug);
         repo.gc_state.retired_proposals.push(retired.clone());
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
-        self.broadcast_repo_event(
-            &ns,
+        let staged = vec![crate::outbox::PendingRepoEvent::public(
+            ns,
             ket_core::event_types::PROPOSAL_DELETED,
             Some(caller.actor_id.clone()),
             None,
@@ -681,7 +686,17 @@ impl TenantManager {
                 "slug": retired.slug,
                 "patchIds": retired.patch_ids,
             }),
-        );
+        )];
+        let (_, committed_events) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed_events);
         Ok(retired)
     }
 
@@ -778,8 +793,15 @@ impl TenantManager {
                     }
                 }
             }
-            self.telemetry
-                .record_gc_sweep(&ns, true, 0, 0, gc_report.marked_objects as u64, gc_report.marked_bytes, 1);
+            self.telemetry.record_gc_sweep(
+                &ns,
+                true,
+                0,
+                0,
+                gc_report.marked_objects as u64,
+                gc_report.marked_bytes,
+                1,
+            );
         } else {
             self.telemetry.record_gc_sweep(&ns, true, 0, 0, 0, 0, 1);
         }

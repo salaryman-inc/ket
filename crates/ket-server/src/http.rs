@@ -7,8 +7,7 @@
 
 use crate::gc::{AcquireUploadLeaseRequest, ServerGcRequest, ServerShredScopeRequest};
 use crate::oidc::{
-    CaError, CaService, OidcIssueRequest, OidcProviderConfig, RevokeCertRequest,
-    SubDelegateRequest,
+    CaError, CaService, OidcIssueRequest, OidcProviderConfig, RevokeCertRequest, SubDelegateRequest,
 };
 use crate::storage::{
     LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
@@ -16,8 +15,7 @@ use crate::storage::{
 };
 use crate::tenant::{
     ApproveProposalRequest, AttachReleaseRequest, CertPopAuth, CreateProposalRequest,
-    IssuedTenantToken, TenantCaller, TenantError, TenantManager,
-    DEFAULT_TENANT_TOKEN_TTL_SECS,
+    IssuedTenantToken, TenantCaller, TenantError, TenantManager, DEFAULT_TENANT_TOKEN_TTL_SECS,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -145,9 +143,7 @@ pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
     let host = if let Some(rest) = bind_addr.strip_prefix('[') {
         rest.split(']').next().unwrap_or_default()
     } else {
-        bind_addr
-            .rsplit_once(':')
-            .map_or(bind_addr, |(h, _)| h)
+        bind_addr.rsplit_once(':').map_or(bind_addr, |(h, _)| h)
     };
     if host.eq_ignore_ascii_case("localhost") {
         return true;
@@ -186,9 +182,7 @@ pub fn resolve_admin_token(
     }
     if let Some(tok) = env_token {
         if token_file.is_some() {
-            return Err(
-                "Cannot specify both KET_SERVER_ADMIN_TOKEN and --admin-token-file".into(),
-            );
+            return Err("Cannot specify both KET_SERVER_ADMIN_TOKEN and --admin-token-file".into());
         }
         if tok.trim().is_empty() {
             return Err("KET_SERVER_ADMIN_TOKEN must not be empty".into());
@@ -396,7 +390,9 @@ impl KetServerConfig {
         let ca_keys = if let Some(keys) = shared {
             keys.validate_public()?;
             let challenge = b"ket-server CA bootstrap";
-            let signature = keys.sign_bytes(challenge).map_err(|_| "Invalid CA signing key")?;
+            let signature = keys
+                .sign_bytes(challenge)
+                .map_err(|_| "Invalid CA signing key")?;
             if !keys.verify_bytes(challenge, &signature) {
                 return Err("CA key pair mismatch".into());
             }
@@ -549,9 +545,8 @@ fn extract_cert_pop(headers: &HeaderMap) -> Result<Option<ExtractedCertPop>, Ten
         let chain_bytes = B64.decode(raw_chain).map_err(|e| {
             TenantError::Unauthorized(format!("invalid X-Ket-Cert-Chain base64: {e}"))
         })?;
-        serde_json::from_slice::<Vec<ShortLivedCert>>(&chain_bytes).map_err(|e| {
-            TenantError::Unauthorized(format!("invalid X-Ket-Cert-Chain JSON: {e}"))
-        })?
+        serde_json::from_slice::<Vec<ShortLivedCert>>(&chain_bytes)
+            .map_err(|e| TenantError::Unauthorized(format!("invalid X-Ket-Cert-Chain JSON: {e}")))?
     } else {
         Vec::new()
     };
@@ -564,9 +559,10 @@ fn extract_cert_pop(headers: &HeaderMap) -> Result<Option<ExtractedCertPop>, Ten
                 "X-Ket-Cert requires X-Ket-Cert-Timestamp proof-of-possession header".into(),
             )
         })?;
-    let timestamp = ts_raw.trim().parse::<u64>().map_err(|_| {
-        TenantError::Unauthorized("invalid X-Ket-Cert-Timestamp integer".into())
-    })?;
+    let timestamp = ts_raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| TenantError::Unauthorized("invalid X-Ket-Cert-Timestamp integer".into()))?;
 
     let nonce = headers
         .get("x-ket-cert-nonce")
@@ -603,7 +599,9 @@ fn extract_cert_pop(headers: &HeaderMap) -> Result<Option<ExtractedCertPop>, Ten
 
 fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), TenantError> {
     let Some(token) = extract_bearer(headers) else {
-        return Err(TenantError::Unauthorized("missing admin bearer token".into()));
+        return Err(TenantError::Unauthorized(
+            "missing admin bearer token".into(),
+        ));
     };
     if !state.manager.is_admin_token(token) {
         return Err(TenantError::Forbidden("invalid admin bearer token".into()));
@@ -683,7 +681,11 @@ fn ca_error_response(err: &CaError) -> Response {
         CaError::BadRequest(_) => StatusCode::BAD_REQUEST,
         CaError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(json!({ "ok": false, "error": err.to_string() }))).into_response()
+    (
+        status,
+        Json(json!({ "ok": false, "error": err.to_string() })),
+    )
+        .into_response()
 }
 
 async fn healthz() -> Json<Value> {
@@ -711,7 +713,13 @@ async fn metrics_handler(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|a| a.contains("text/plain"));
     if wants_prom {
-        let body = state.manager.telemetry.render_prometheus();
+        let mut body = state.manager.telemetry.render_prometheus();
+        let outbox_prom = state
+            .manager
+            .telemetry
+            .redaction_snapshot()
+            .redact_text(&state.manager.event_outbox_metrics().render_prometheus());
+        body.push_str(&outbox_prom);
         (
             StatusCode::OK,
             [(
@@ -724,11 +732,13 @@ async fn metrics_handler(
     } else {
         let snap = state.manager.telemetry.snapshot();
         let otlp = state.manager.telemetry.to_otlp_trace_json();
+        let outbox = state.manager.event_outbox_metrics();
         (
             StatusCode::OK,
             Json(json!({
                 "metrics": snap,
                 "otlpTraces": otlp,
+                "eventOutbox": outbox,
             })),
         )
             .into_response()
@@ -748,10 +758,7 @@ async fn ca_crl(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn ca_issue(
-    State(state): State<AppState>,
-    Json(req): Json<OidcIssueRequest>,
-) -> Response {
+async fn ca_issue(State(state): State<AppState>, Json(req): Json<OidcIssueRequest>) -> Response {
     let state_clone = state.clone();
     match run_blocking(&state, move || {
         let org = match state_clone.manager.metadata.get_org(&req.org) {
@@ -777,17 +784,9 @@ async fn ca_issue(
         let now = unix_now();
         match state_clone
             .manager
-            .ca
-            .issue_from_oidc(&req, &org, &repo, now)
+            .issue_cert_from_oidc(&req, &org, &repo, now)
         {
-            Ok(resp) => {
-                state_clone.manager.lifecycle(
-                    &format!("{}/{}", req.org, req.repo),
-                    &resp.cert,
-                    "issued",
-                );
-                (StatusCode::OK, Json(resp)).into_response()
-            }
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
             Err(err) => {
                 let cat = match &err {
                     CaError::InvalidToken(_) | CaError::UntrustedIssuer(_) => "oidc_invalid_token",
@@ -823,35 +822,18 @@ async fn ca_delegate(
             .as_ref()
             .and_then(|s| s.allowed_repos.first())
             .cloned();
-        match state_clone
-            .manager
-            .ca
-            .verify_sub_delegation(&req, unix_now(), None)
-        {
-            Ok(()) => {
-                for ns in req
-                    .child_cert
-                    .scope
-                    .iter()
-                    .flat_map(|s| &s.allowed_repos)
-                    .filter(|s| s.contains('/') && !s.contains('*'))
-                {
-                    state_clone
-                        .manager
-                        .lifecycle(ns, &req.child_cert, "delegated");
-                }
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "ok": true,
-                        "certId": req.child_cert.cert_id,
-                        "actorId": req.child_cert.actor_id,
-                        "issuerId": req.child_cert.issuer_id,
-                        "crl": state_clone.manager.ca.current_crl(),
-                    })),
-                )
-                    .into_response()
-            }
+        match state_clone.manager.delegate_cert(&req, unix_now()) {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "certId": req.child_cert.cert_id,
+                    "actorId": req.child_cert.actor_id,
+                    "issuerId": req.child_cert.issuer_id,
+                    "crl": state_clone.manager.ca.current_crl(),
+                })),
+            )
+                .into_response(),
             Err(err) => {
                 state_clone.manager.telemetry.record_security_denial(
                     "capability_escalation",
@@ -879,40 +861,9 @@ async fn ca_revoke(
         return error_response(&err);
     }
     let state_clone = state.clone();
-    match run_blocking(&state, move || {
-        let actor_for_broadcast = req.actor_id.clone();
-        let cert = state_clone.manager.ca.certificate(&req.cert_id);
-        let target_org = req
-            .org
-            .clone()
-            .or_else(|| state_clone.manager.ca.cert_org(&req.cert_id));
-        match state_clone.manager.ca.revoke_cert_with_options(
-            req.cert_id,
-            req.actor_id,
-            req.reason,
-            req.expires_at,
-            req.excise_history,
-        ) {
-            Ok(crl) => {
-                state_clone.manager.broadcast_crl_excision(
-                    target_org.as_deref(),
-                    &crl,
-                    actor_for_broadcast.as_deref(),
-                );
-                if let Some(cert) = cert {
-                    for ns in cert
-                        .scope
-                        .iter()
-                        .flat_map(|s| &s.allowed_repos)
-                        .filter(|s| s.contains('/') && !s.contains('*'))
-                    {
-                        state_clone.manager.lifecycle(ns, &cert, "revoked");
-                    }
-                }
-                (StatusCode::OK, Json(crl)).into_response()
-            }
-            Err(err) => ca_error_response(&err),
-        }
+    match run_blocking(&state, move || match state_clone.manager.revoke_cert(req) {
+        Ok(crl) => (StatusCode::OK, Json(crl)).into_response(),
+        Err(err) => ca_error_response(&err),
     })
     .await
     {
@@ -960,10 +911,12 @@ async fn get_org(
         return error_response(&err);
     }
     let state_clone = state.clone();
-    match run_blocking(&state, move || match state_clone.manager.metadata.get_org(&org) {
-        Ok(Some(record)) => (StatusCode::OK, Json(record)).into_response(),
-        Ok(None) => error_response(&TenantError::NotFound(format!("org '{org}' not found"))),
-        Err(err) => error_response(&TenantError::Storage(err)),
+    match run_blocking(&state, move || {
+        match state_clone.manager.metadata.get_org(&org) {
+            Ok(Some(record)) => (StatusCode::OK, Json(record)).into_response(),
+            Ok(None) => error_response(&TenantError::NotFound(format!("org '{org}' not found"))),
+            Err(err) => error_response(&TenantError::Storage(err)),
+        }
     })
     .await
     {
@@ -1248,8 +1201,13 @@ async fn revoke_repo_token_post(
     };
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone.manager.revoke_tenant_token(&org, &repo, &target) {
-            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+        match state_clone
+            .manager
+            .revoke_tenant_token(&org, &repo, &target)
+        {
+            Ok(()) => {
+                (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1274,7 +1232,9 @@ async fn revoke_repo_token_delete(
             .manager
             .revoke_tenant_token(&org, &repo, &token_id)
         {
-            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response(),
+            Ok(()) => {
+                (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1296,7 +1256,10 @@ async fn pin_release_root(
     }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone.manager.pin_release_trust_root(&org, &repo, root) {
+        match state_clone
+            .manager
+            .pin_release_trust_root(&org, &repo, root)
+        {
             Ok(pinned) => (StatusCode::CREATED, Json(pinned)).into_response(),
             Err(err) => error_response(&err),
         }
@@ -1387,7 +1350,17 @@ async fn sync_refs(
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.get_sync_refs(&caller) {
-            Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+            Ok(refs) => {
+                let seq_hdr = refs.event_seq;
+                let mut resp = (StatusCode::OK, Json(refs)).into_response();
+                if let Some(seq) = seq_hdr {
+                    if let Ok(val) = HeaderValue::from_str(&seq.to_string()) {
+                        resp.headers_mut()
+                            .insert(header::HeaderName::from_static("x-ket-event-seq"), val);
+                    }
+                }
+                resp
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1422,7 +1395,17 @@ async fn sync_pull(
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.get_sync_refs(&caller) {
-            Ok(refs) => (StatusCode::OK, Json(refs)).into_response(),
+            Ok(refs) => {
+                let seq_hdr = refs.event_seq;
+                let mut resp = (StatusCode::OK, Json(refs)).into_response();
+                if let Some(seq) = seq_hdr {
+                    if let Ok(val) = HeaderValue::from_str(&seq.to_string()) {
+                        resp.headers_mut()
+                            .insert(header::HeaderName::from_static("x-ket-event-seq"), val);
+                    }
+                }
+                resp
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1497,7 +1480,10 @@ async fn sync_get_object(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
-        match state_clone.manager.get_sync_object(&caller, &hash, &query.ext) {
+        match state_clone
+            .manager
+            .get_sync_object(&caller, &hash, &query.ext)
+        {
             Ok(bytes) => (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/octet-stream")],
@@ -1542,9 +1528,11 @@ async fn sync_put_object(
             .manager
             .put_sync_object(&caller, &hash, &query.ext, &body)
         {
-            Ok(created) => {
-                (StatusCode::OK, Json(json!({ "ok": true, "created": created }))).into_response()
-            }
+            Ok(created) => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "created": created })),
+            )
+                .into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -1825,10 +1813,8 @@ async fn sync_get_chunk(
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/octet-stream"),
                 );
-                resp.headers_mut().insert(
-                    header::ACCEPT_RANGES,
-                    HeaderValue::from_static("bytes"),
-                );
+                resp.headers_mut()
+                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
                 resp
             }
             Err(err) => error_response(&err),
@@ -2170,6 +2156,9 @@ impl StreamIdentity {
     fn policy(&self) -> Option<CapabilityPolicy> {
         let manager = &self.state.manager;
         let caller = &self.caller;
+        if caller.is_admin {
+            return manager.effective_read_policy(caller).ok();
+        }
         let mut can_manage = caller.can_manage_policy;
         if let Some(cert) = &caller.cert {
             let ns = format!("{}/{}", caller.org, caller.repo);
@@ -2240,12 +2229,10 @@ async fn repo_events(
             frontier,
             &caller_policy,
         );
-        let identity = state_clone.manager.metadata.coordination().map(|_| {
-            Arc::new(StreamIdentity {
-                state: state_clone.clone(),
-                caller,
-                token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
-            })
+        let identity = Arc::new(StreamIdentity {
+            state: state_clone.clone(),
+            caller,
+            token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
         });
         Ok((sub, caller_policy, identity))
     })
@@ -2259,13 +2246,28 @@ async fn repo_events(
             sub.initial,
             sub.rx,
             sub.last_seq,
+            sub.replay_pending,
             sub.hub,
             caller_policy,
             identity,
         ),
-        |(mut pending, mut rx, mut last_seq, hub, mut policy, identity)| async move {
+        |(mut pending, mut rx, mut last_seq, mut replay_pending, hub, mut policy, identity)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
+                    let is_control = matches!(
+                        ev.event.event_type.as_str(),
+                        ket_core::event_types::STREAM_CONNECTED
+                            | ket_core::event_types::STREAM_RESET
+                    );
+                    if !is_control {
+                        let current = identity.clone();
+                        policy = run_blocking(&identity.state, move || current.policy())
+                            .await
+                            .ok()??;
+                        if !ev.is_permitted_for(&policy) {
+                            continue;
+                        }
+                    }
                     let data =
                         serde_json::to_string(&ev.event).unwrap_or_else(|_| "{}".to_string());
                     let sse_ev = Event::default()
@@ -2274,19 +2276,63 @@ async fn repo_events(
                         .data(data);
                     return Some((
                         Ok::<_, Infallible>(sse_ev),
-                        (pending, rx, last_seq, hub, policy, identity),
+                        (pending, rx, last_seq, replay_pending, hub, policy, identity),
                     ));
                 }
-                let received = rx.recv().await;
-                if let Some(auth) = &identity {
-                    let current = auth.clone();
-                    policy = run_blocking(&auth.state, move || current.policy())
+                if replay_pending {
+                    let current = identity.clone();
+                    policy = run_blocking(&identity.state, move || current.policy())
                         .await
                         .ok()??;
+                    let hub_c = hub.clone();
+                    let pol_c = policy.clone();
+                    let (page, next_last, more) = run_blocking(&identity.state, move || {
+                        hub_c.next_replay_page(
+                            last_seq,
+                            &pol_c,
+                            crate::outbox::DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+                            None,
+                        )
+                    })
+                    .await
+                    .ok()?;
+                    pending.extend(page);
+                    last_seq = next_last;
+                    replay_pending = more;
+                    continue;
                 }
+                let received = rx.recv().await;
+                let current = identity.clone();
+                policy = run_blocking(&identity.state, move || current.policy())
+                    .await
+                    .ok()??;
                 match received {
                     Ok(ev) => {
+                        if ev.event.event_type == ket_core::event_types::STREAM_RESET {
+                            last_seq = last_seq.max(ev.event.seq);
+                            pending.push_back(ev);
+                            continue;
+                        }
                         if ev.event.seq <= last_seq {
+                            continue;
+                        }
+                        if ev.event.seq > last_seq.saturating_add(1) {
+                            let hub_c = hub.clone();
+                            let pol_c = policy.clone();
+                            let (page, next_last, more) =
+                                run_blocking(&identity.state, move || {
+                                    hub_c.next_replay_page(
+                                        last_seq,
+                                        &pol_c,
+                                        crate::outbox::DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+                                        None,
+                                    )
+                                })
+                                .await
+                                .ok()?;
+                            pending.extend(page);
+                            last_seq = next_last;
+                            replay_pending = more;
                             continue;
                         }
                         last_seq = ev.event.seq;
@@ -2295,9 +2341,17 @@ async fn repo_events(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (recovered, next_last) = hub.recover_after_lag(last_seq, &policy);
+                        let hub_c = hub.clone();
+                        let pol_c = policy.clone();
+                        let (recovered, next_last, more) =
+                            run_blocking(&identity.state, move || {
+                                hub_c.recover_after_lag(last_seq, &pol_c)
+                            })
+                            .await
+                            .ok()?;
                         pending.extend(recovered);
                         last_seq = next_last;
+                        replay_pending = more;
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
@@ -2660,7 +2714,10 @@ async fn intake_events(
                         .id(event["seq"].to_string())
                         .event(event["type"].as_str()?)
                         .data(event.to_string());
-                    return Some((Ok::<_, Infallible>(sse), (identity, batch, index + 1, permit)));
+                    return Some((
+                        Ok::<_, Infallible>(sse),
+                        (identity, batch, index + 1, permit),
+                    ));
                 }
                 if matches!(batch["status"].as_str(), Some("integrated" | "rejected")) {
                     return None;
@@ -2913,7 +2970,10 @@ async fn update_org_retention(
     }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone.manager.update_org_retention_policy(&org, policy) {
+        match state_clone
+            .manager
+            .update_org_retention_policy(&org, policy)
+        {
             Ok(record) => (StatusCode::OK, Json(record)).into_response(),
             Err(err) => error_response(&err),
         }
@@ -3095,7 +3155,11 @@ async fn sync_release_lease(
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.release_upload_lease(&caller, &lease_id) {
-            Ok(released) => (StatusCode::OK, Json(json!({ "ok": true, "released": released }))).into_response(),
+            Ok(released) => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "released": released })),
+            )
+                .into_response(),
             Err(err) => error_response(&err),
         }
     })
@@ -3235,7 +3299,9 @@ fn build_router(state: AppState) -> Router {
         .route("/v1/repos/{org}/{repo}/goals", get(list_goals))
         .route(
             "/v1/repos/{org}/{repo}/plugins/{hash}",
-            get(plugin_artifact).put(plugin_artifact).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+            get(plugin_artifact)
+                .put(plugin_artifact)
+                .layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route("/v1/repos/{org}/{repo}/sync/refs", get(sync_refs))
         .route(

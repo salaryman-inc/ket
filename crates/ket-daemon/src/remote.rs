@@ -149,6 +149,8 @@ pub struct SyncRefsResponse {
     pub filtered_nodes: Option<Vec<ket_core::SemanticNode>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_stubs: Option<Vec<ket_core::ProjectedModule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
 }
 
 /// Request payload for `POST /v1/repos/{org}/{repo}/sync/push`.
@@ -260,15 +262,8 @@ impl RemoteAuth {
             rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce_bytes)
                 .map_err(err)?;
             let nonce = hex::encode(nonce_bytes);
-            let signature = sign_cert_pop_request(
-                key,
-                cert,
-                method,
-                &path_and_query,
-                body,
-                timestamp,
-                &nonce,
-            )?;
+            let signature =
+                sign_cert_pop_request(key, cert, method, &path_and_query, body, timestamp, &nonce)?;
             req = req
                 .header("X-Ket-Cert-Timestamp", &timestamp.to_string())
                 .header("X-Ket-Cert-Nonce", &nonce)
@@ -615,15 +610,18 @@ trait RemoteStore {
 
         for br in blob_refs {
             br.validate()?;
-            let manifest_hash = br.chunk_manifest.as_deref().ok_or_else(|| {
-                format!("Remote BlobRef {} missing chunk_manifest", br.sha512)
-            })?;
+            let manifest_hash = br
+                .chunk_manifest
+                .as_deref()
+                .ok_or_else(|| format!("Remote BlobRef {} missing chunk_manifest", br.sha512))?;
             let mut stack = vec![(manifest_hash.to_string(), Some(br))];
             let mut chain_order: Vec<(String, Vec<u8>)> = Vec::new();
             let mut chain_visited = BTreeSet::new();
             while let Some((cur_hash, expected_br)) = stack.pop() {
                 if !chain_visited.insert(cur_hash.clone()) {
-                    return Err(format!("Cycle in remote chunk manifest delta chain at {cur_hash}"));
+                    return Err(format!(
+                        "Cycle in remote chunk manifest delta chain at {cur_hash}"
+                    ));
                 }
                 let (raw, manifest) = if chunk_store.has_manifest_file(&cur_hash) {
                     let mf = chunk_store.get_manifest_verified(&cur_hash)?;
@@ -665,8 +663,7 @@ trait RemoteStore {
             if chunk_store.put_chunk(ch, &bytes)? {
                 stats.new_objects += 1;
                 stats.downloaded_chunks += 1;
-                stats.transferred_chunk_bytes =
-                    stats.transferred_chunk_bytes.saturating_add(len);
+                stats.transferred_chunk_bytes = stats.transferred_chunk_bytes.saturating_add(len);
             }
         }
         for (mf_hash, raw) in staged_manifests {
@@ -807,7 +804,8 @@ impl FsStore<'_> {
 
 impl RemoteStore for FsStore<'_> {
     fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
-        let bytes = fs::read(self.path(hash, ext)?).map_err(|e| format!("remote object {hash}: {e}"))?;
+        let bytes =
+            fs::read(self.path(hash, ext)?).map_err(|e| format!("remote object {hash}: {e}"))?;
         if digest(&bytes) != hash {
             return Err(format!("corrupt remote object {hash}"));
         }
@@ -924,10 +922,7 @@ impl HttpStore {
     ) -> Result<Self> {
         validate_remote_http_url(remote_url, allow_insecure_http)?;
         let trimmed = remote_url.trim().trim_end_matches('/');
-        let base_url = trimmed
-            .strip_suffix("/sync")
-            .unwrap_or(trimmed)
-            .to_string();
+        let base_url = trimmed.strip_suffix("/sync").unwrap_or(trimmed).to_string();
         Ok(Self {
             base_url,
             packs: std::sync::atomic::AtomicBool::new(false),
@@ -1118,7 +1113,9 @@ impl RemoteStore for HttpStore {
         } else if status == 404 {
             Ok(false)
         } else {
-            Err(format!("HEAD sync/chunks/{sha512} failed with HTTP {status}"))
+            Err(format!(
+                "HEAD sync/chunks/{sha512} failed with HTTP {status}"
+            ))
         }
     }
 
@@ -1274,14 +1271,14 @@ impl RemoteStore for HttpStore {
     }
 }
 
-fn intersect_capability_policies(
-    a: &CapabilityPolicy,
-    b: &CapabilityPolicy,
-) -> CapabilityPolicy {
+fn intersect_capability_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityPolicy {
     ket_crypto::intersect_capability_policies(a, b)
 }
 
-fn policy_from_sync_cert(cert: &ShortLivedCert, local_enrolled: Option<&CapabilityPolicy>) -> CapabilityPolicy {
+fn policy_from_sync_cert(
+    cert: &ShortLivedCert,
+    local_enrolled: Option<&CapabilityPolicy>,
+) -> CapabilityPolicy {
     let mut pol = if let Some(ref scope) = cert.scope {
         CapabilityPolicy {
             allowed_nodes: if cert.allowed_nodes.is_empty() {
@@ -1377,8 +1374,7 @@ fn verify_head_and_inventory(
     }
     if ws.keys.keys.is_empty() && ws.trusted_cas.is_empty() {
         return Err(
-            "Refusing untrusted remote sync: no trusted public keys or CAs enrolled locally"
-                .into(),
+            "Refusing untrusted remote sync: no trusted public keys or CAs enrolled locally".into(),
         );
     }
 
@@ -1520,10 +1516,7 @@ pub(crate) fn is_local_pid_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        match Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .output()
-        {
+        match Command::new("kill").args(["-0", &pid.to_string()]).output() {
             Ok(out) => {
                 if out.status.success() {
                     return true;
@@ -1701,7 +1694,9 @@ where
 {
     if records.is_empty() {
         if expected_epoch != 0 {
-            return Err("Invalid excision_epoch: non-zero epoch without signed excision records".into());
+            return Err(
+                "Invalid excision_epoch: non-zero epoch without signed excision records".into(),
+            );
         }
         return Ok(BTreeSet::new());
     }
@@ -1931,9 +1926,15 @@ fn build_push_bundle(
         .iter()
         .map(|entry| encode(entry).map(|data| digest(&data)))
         .collect::<Result<_>>()?;
-    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous.iter()
-        .filter(|cert| cert.actor_id != signer.actor_id && ws.keys.get(&cert.actor_id)
-            .is_some_and(|key| key.public_key_b64 == cert.subject_public_key_b64))
+    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous
+        .iter()
+        .filter(|cert| {
+            cert.actor_id != signer.actor_id
+                && ws
+                    .keys
+                    .get(&cert.actor_id)
+                    .is_some_and(|key| key.public_key_b64 == cert.subject_public_key_b64)
+        })
         .map(|cert| (cert.cert_id.clone(), cert.clone()))
         .collect();
     if let Some(a) = auth {
@@ -2093,7 +2094,9 @@ pub fn push_with_lock_ttl(
             || prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || inventory.excision_epoch < prev.excision_epoch
-            || !inventory.excision_records.starts_with(&prev.excision_records)
+            || !inventory
+                .excision_records
+                .starts_with(&prev.excision_records)
             || (inventory.audit == prev.audit
                 && prev.latest != inventory.latest
                 && !authorized_excision_advance)
@@ -2168,7 +2171,9 @@ pub fn push_url_with_timeouts(
     request_timeout: Duration,
 ) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
-        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+        return Err(format!(
+            "Expected http:// or https:// remote URL, got '{remote_url}'"
+        ));
     }
     let resolved_auth = resolve_auth_with_workspace(ws, auth);
     let store = HttpStore::new_with_timeouts(
@@ -2182,13 +2187,17 @@ pub fn push_url_with_timeouts(
     ready(ws)?;
     let signer = authorized_push_signer(ws, resolved_auth.as_ref())?;
     let refs = store.fetch_refs()?;
-    let previous = refs.head.zip(refs.inventory)
+    let previous = refs
+        .head
+        .zip(refs.inventory)
         .map(|(head, inventory)| {
             verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())
                 .map(|(verified, _, _)| verified)
         })
         .transpose()?;
-    let previous_certs = previous.as_ref().map_or(&[][..], |inv| inv.certs.as_slice());
+    let previous_certs = previous
+        .as_ref()
+        .map_or(&[][..], |inv| inv.certs.as_slice());
     let (initial, checkpoint, inventory, head) =
         build_push_bundle(ws, resolved_auth.as_ref(), signer, previous_certs)?;
     let mut stats = Transfer {
@@ -2208,7 +2217,9 @@ pub fn push_url_with_timeouts(
             || prev.genesis != inventory.genesis
             || !inventory.audit.starts_with(&prev.audit)
             || inventory.excision_epoch < prev.excision_epoch
-            || !inventory.excision_records.starts_with(&prev.excision_records)
+            || !inventory
+                .excision_records
+                .starts_with(&prev.excision_records)
             || (inventory.audit == prev.audit
                 && prev.latest != inventory.latest
                 && !authorized_excision_advance)
@@ -2316,7 +2327,9 @@ pub fn pull_url_with_timeouts(
     request_timeout: Duration,
 ) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
-        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+        return Err(format!(
+            "Expected http:// or https:// remote URL, got '{remote_url}'"
+        ));
     }
     validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
     let remote_key = remote_anchor_key_url(remote_url);
@@ -2387,7 +2400,9 @@ fn local_audit_hashes(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
 }
 
 fn sync_backoff(attempt: usize) {
-    let base_ms = 20u64.saturating_mul((attempt as u64).saturating_add(1)).min(250);
+    let base_ms = 20u64
+        .saturating_mul((attempt as u64).saturating_add(1))
+        .min(250);
     let mut jitter_bytes = [0u8; 1];
     let jitter_ms = if OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
         u64::from(jitter_bytes[0] % 25)
@@ -2547,7 +2562,9 @@ pub fn sync_url_with_options(
     max_retries: usize,
 ) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
-        return Err(format!("Expected http:// or https:// remote URL, got '{remote_url}'"));
+        return Err(format!(
+            "Expected http:// or https:// remote URL, got '{remote_url}'"
+        ));
     }
     validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
     let retries = max_retries.max(1);
@@ -2851,9 +2868,10 @@ fn authorize_pulled_patch(
                 patch.id
             )
         })?;
-        let cosigner_id = auth.cosigner_id.as_deref().ok_or_else(|| {
-            format!("Synced co-signed patch '{}' missing cosignerId", patch.id)
-        })?;
+        let cosigner_id = auth
+            .cosigner_id
+            .as_deref()
+            .ok_or_else(|| format!("Synced co-signed patch '{}' missing cosignerId", patch.id))?;
         let cosigner_kp = keys.get(cosigner_id).ok_or_else(|| {
             format!(
                 "Synced patch '{}' co-signer '{cosigner_id}' is not trusted",
@@ -2875,10 +2893,7 @@ fn authorize_pulled_patch(
             }
             policy_from_sync_cert(cert, ws.policies.get(cosigner_id))
         } else {
-            ws.policies
-                .get(cosigner_id)
-                .cloned()
-                .unwrap_or_default()
+            ws.policies.get(cosigner_id).cloned().unwrap_or_default()
         };
         authorize_cosigner_with_context(
             &author_policy,
@@ -2891,7 +2906,12 @@ fn authorize_pulled_patch(
             &extra_protected,
             &touched,
         )
-        .map_err(|reason| format!("Synced patch '{}' co-signer policy denied: {reason}", patch.id))?;
+        .map_err(|reason| {
+            format!(
+                "Synced patch '{}' co-signer policy denied: {reason}",
+                patch.id
+            )
+        })?;
     }
     Ok(())
 }
@@ -3291,11 +3311,7 @@ fn pull_from_store_locked(
         if verified_excised.contains(&entry.patch.id) {
             continue;
         }
-        let principal_actor = entry
-            .patch
-            .principal
-            .as_ref()
-            .map(|p| p.actor_id.as_str());
+        let principal_actor = entry.patch.principal.as_ref().map(|p| p.actor_id.as_str());
         let delegator = entry
             .patch
             .principal
@@ -3376,8 +3392,15 @@ fn pull_from_store_locked(
     let tip_ids = repo.tip_patch_ids_at(&repo.frontier_id());
     repo.active_causal_conflicts = repo.graph.collect_stale_assumption_conflicts(&tip_ids);
     if ws.genesis_graph != initial {
-        ws.object_store
-            .write_checkpoint_locked(Some("genesis"), "F0", 0, 0, &initial, None, None)?;
+        ws.object_store.write_checkpoint_locked(
+            Some("genesis"),
+            "F0",
+            0,
+            0,
+            &initial,
+            None,
+            None,
+        )?;
         ws.tracks.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
@@ -3449,7 +3472,8 @@ fn pull_from_store_locked(
             }
         }
     } else {
-        let committed_ids: BTreeSet<&str> = log.entries.iter().map(|e| e.patch.id.as_str()).collect();
+        let committed_ids: BTreeSet<&str> =
+            log.entries.iter().map(|e| e.patch.id.as_str()).collect();
         for (track_name, head_ids) in &inventory.track_heads {
             if !ws.tracks.tracks.contains_key(track_name) {
                 return Err(format!(
@@ -3541,12 +3565,8 @@ fn pull_from_store_locked(
                     .unwrap_or_default();
                 let extra_protected = ws.tests.configured_spec_files();
                 let touched = touched_targets_in_graph(&ws.repo.graph, &orig);
-                let decision = authorize_patch_with_context(
-                    &signer_policy,
-                    &orig,
-                    &extra_protected,
-                    &touched,
-                );
+                let decision =
+                    authorize_patch_with_context(&signer_policy, &orig, &extra_protected, &touched);
                 if decision != AuthDecision::Allowed {
                     return Err(format!(
                         "Local reconciliation signer '{}' lacks capability to rebase patch '{}': {decision:?}",
@@ -3555,10 +3575,7 @@ fn pull_from_store_locked(
                 }
             }
 
-            let depends_on_blocked = orig
-                .parents
-                .iter()
-                .any(|p| blocked_local_ids.contains(p));
+            let depends_on_blocked = orig.parents.iter().any(|p| blocked_local_ids.contains(p));
             let remapped_parents: Vec<String> = if orig.parents.is_empty() {
                 common_tip_ids.clone()
             } else {
@@ -3572,8 +3589,8 @@ fn pull_from_store_locked(
             probe.base_frontier.clone_from(&common_frontier_id);
             probe.parents.clone_from(&remapped_parents);
 
-            let commutes = !depends_on_blocked
-                && diverged_patch_commutes_with_remote(&ws.repo, &probe);
+            let commutes =
+                !depends_on_blocked && diverged_patch_commutes_with_remote(&ws.repo, &probe);
 
             if commutes {
                 let current_frontier = ws.repo.frontier_id();
@@ -3766,14 +3783,10 @@ mod tests {
     }
 
     #[test]
-    fn remote_sync_provenance_and_crl_reject_non_loopback_http_accept_loopback_and_enforce_timeouts()
-    {
+    fn remote_sync_provenance_and_crl_reject_non_loopback_http_accept_loopback_and_enforce_timeouts(
+    ) {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("m.py"),
-            "def f():\n    return 1\n",
-        )
-        .unwrap();
+        fs::write(dir.path().join("m.py"), "def f():\n    return 1\n").unwrap();
         let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
 
         let non_loopback = "http://remote.example.invalid:4180/v1/repos/acme/app";

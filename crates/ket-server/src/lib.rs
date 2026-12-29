@@ -10,6 +10,7 @@ pub mod gc;
 pub mod http;
 pub mod oidc;
 pub mod otlp;
+pub mod outbox;
 pub mod sql_backends;
 pub mod storage;
 pub mod tenant;
@@ -24,13 +25,18 @@ pub use http::{
 };
 pub use oidc::{
     load_oidc_providers_from_path, parse_oidc_providers_json, validate_jwks_uri,
-    verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner, Es256OidcSigner,
-    HttpJwksProvider, Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule, OidcIssueRequest,
-    OidcIssueResponse, OidcProviderBootstrapConfig, OidcProviderConfig, OidcProviderKind,
-    RevokeCertRequest, StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
+    verify_jwt_with_jwks, CaError, CaService, Ed25519OidcSigner, Es256OidcSigner, HttpJwksProvider,
+    Jwk, JwksDocument, JwksProvider, OidcClaimPolicyRule, OidcIssueRequest, OidcIssueResponse,
+    OidcProviderBootstrapConfig, OidcProviderConfig, OidcProviderKind, RevokeCertRequest,
+    StaticJwksProvider, SubDelegateRequest, VerifiedOidcClaims,
 };
 pub use otlp::{
     build_redacted_otlp_payload, export_otlp_traces_http, export_otlp_traces_http_with_redaction,
+};
+pub use outbox::{
+    DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, OutboxStoreStats,
+    PendingRepoEvent, RepoEventScope, RepoEventWindow, RepoSseEvent,
+    DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
 };
 pub use storage::{
     build_s3_delete_objects_xml, content_md5_b64, escape_sql_like_literal, hash_bearer_token,
@@ -44,8 +50,8 @@ pub use storage::{
 };
 pub use tenant::{
     hosted_workspace_id, ApproveProposalRequest, AttachReleaseRequest, CertPopAuth,
-    CreateProposalRequest, IssuedTenantToken, RepoSseEvent, SyncVerificationMode, TenantCaller,
-    TenantError, TenantManager, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
+    CreateProposalRequest, IssuedTenantToken, SyncVerificationMode, TenantCaller, TenantError,
+    TenantManager, DEFAULT_TENANT_TOKEN_TTL_SECS, MAX_TENANT_TOKEN_TTL_SECS,
 };
 
 pub use sql_backends::{

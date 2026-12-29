@@ -7,18 +7,22 @@ mod advisory;
 pub(crate) mod intake;
 pub mod verifier;
 use crate::oidc::{CaError, CaService};
+pub(crate) use crate::outbox::policy_is_unrestricted_for_reads;
+pub use crate::outbox::RepoSseEvent;
+use crate::outbox::{
+    DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, PendingRepoEvent,
+    RepoEventScope, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
     RepoGcState, RepoRecord, RepoRetentionQuotaOverride, RepoTipVerificationState,
     RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
-use ket_daemon::workspace::private_lens::PrivateLens;
 use ket_core::{
-    event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode,
-    EventReplayBuffer, GraphOp, KetEvent, KetRepo, NodeKind, PersistedTrackState, Proposal,
-    ProposalApprovalRecord, ReplayPlan, SemanticGraph, SemanticNode, SseCursor,
-    StreamConnectedPayload, TelemetryCollector, TrackManager, TracksConfig,
-    DEFAULT_EVENT_REPLAY_CAPACITY,
+    event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, GraphOp,
+    KetEvent, KetRepo, NodeKind, PersistedTrackState, Proposal, ProposalApprovalRecord,
+    SemanticGraph, SemanticNode, SseCursor, StreamConnectedPayload, TelemetryCollector,
+    TrackManager, TracksConfig, DEFAULT_EVENT_REPLAY_CAPACITY,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -35,6 +39,7 @@ use ket_daemon::remote::{
     verify_excision_sync_records, MissingChunksRequest, MissingChunksResponse, SyncPushRequest,
     SyncPushResponse, SyncRefsResponse,
 };
+use ket_daemon::workspace::private_lens::PrivateLens;
 use ket_lang::{
     encode_legacy_binary_asset_body, legacy_binary_asset_digest, sha512_hex, validate_sha512_hex,
     ChunkManifest, ChunkResolver, StorageCodecRegistry, DEFAULT_MAX_DELTA_CHAIN_DEPTH,
@@ -44,13 +49,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::broadcast;
 
-const MIN_BROADCAST_CAPACITY: usize = 128;
+const LIVE_BROADCAST_CAPACITY: usize = 128;
 const CERT_POP_MAX_SKEW_SECS: u64 = 300;
 const MAX_POP_NONCE_CACHE: usize = 65_536;
 /// Default tenant bearer token lifetime in seconds (24 hours).
@@ -185,84 +190,58 @@ struct CachedRepoTip {
     committed_patch_ids: HashSet<String>,
 }
 
-/// Structured per-repository SSE event carrying a canonical [`KetEvent`] and scope metadata
-/// for defense-in-depth read filtering across both replayed and live streams.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RepoSseEvent {
-    pub event: KetEvent,
-    pub touched_modules: BTreeSet<String>,
-    pub touched_secret_scopes: BTreeSet<String>,
-    pub opaque_scopes: BTreeSet<String>,
+#[derive(Debug, Default)]
+pub(crate) struct OutboxCounters {
+    pub committed: AtomicU64,
+    pub relayed: AtomicU64,
+    pub replayed: AtomicU64,
+    pub stream_resets: AtomicU64,
+    pub subscriber_lags: AtomicU64,
 }
 
-impl RepoSseEvent {
-    /// Create a public repository event with no restricted scope metadata.
-    pub const fn public(event: KetEvent) -> Self {
-        Self {
-            event,
-            touched_modules: BTreeSet::new(),
-            touched_secret_scopes: BTreeSet::new(),
-            opaque_scopes: BTreeSet::new(),
-        }
-    }
+struct CollectingSecuritySink {
+    tenant: String,
+    events: Mutex<Vec<PendingRepoEvent>>,
+}
 
-    /// Return whether `policy` is permitted to receive this SSE event without leaking
-    /// restricted `OpaqueScope`, secret-scope, or disallowed-module activity.
-    pub fn is_permitted_for(&self, policy: &CapabilityPolicy) -> bool {
-        if self.event.event_type.starts_with("proposal.")
-            && self.event.payload["slug"]
-                .as_str()
-                .is_some_and(|slug| slug.starts_with("external-"))
-        {
-            return false;
-        }
-        if (self.event.event_type == event_types::FINALITY_EXCISED
-            || self.event.event_type == "goal.updated"
-            || self.event.event_type == "proposal.verification"
-            || self.event.event_type.starts_with("release."))
-            && !policy_is_unrestricted_for_reads(policy)
-        {
-            return false;
-        }
-        if self.event.event_type.starts_with("security.")
-            && (!policy.can_manage_policy || !policy_is_unrestricted_for_reads(policy))
-        {
-            return false;
-        }
-        if !self.opaque_scopes.is_empty()
-            && !self.opaque_scopes.iter().all(|s| policy.allows_secret_scope(s))
-        {
-            return false;
-        }
-        if !self.touched_secret_scopes.is_empty()
-            && !self
-                .touched_secret_scopes
-                .iter()
-                .all(|s| policy.allows_secret_scope(s))
-        {
-            return false;
-        }
-        if !self.touched_modules.is_empty()
-            && !self
-                .touched_modules
-                .iter()
-                .any(|m| policy.allows_read_module(m))
-        {
-            return false;
-        }
-        true
+impl ket_daemon::security::SecuritySink for CollectingSecuritySink {
+    fn emit(
+        &self,
+        kind: ket_daemon::security::Kind,
+        actor: Option<String>,
+        context: &ket_daemon::security::Context,
+        detail: &'static str,
+    ) {
+        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(PendingRepoEvent::public(
+                self.tenant.clone(),
+                name,
+                actor,
+                None,
+                payload,
+            ));
     }
 }
 
 struct RepoEventHubInner {
-    buffer: EventReplayBuffer<RepoSseEvent>,
+    last_relayed_seq: u64,
     tx: broadcast::Sender<RepoSseEvent>,
 }
 
-/// Per-repository monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
+/// Per-repository monotonic `KetEvent` relay backed by the durable [`MetadataStore`] outbox
+/// with non-blocking bounded live fanout.
 pub struct RepoEventHub {
     intake_streams: Arc<tokio::sync::Semaphore>,
     metadata: Arc<dyn MetadataStore>,
+    counters: Arc<OutboxCounters>,
+    suppress_live_broadcast: Arc<AtomicBool>,
+    retention_max_events: Arc<AtomicUsize>,
+    retention_max_age_secs: Arc<Mutex<Option<u64>>>,
+    org: String,
+    repo: String,
     tenant: String,
     inner: Mutex<RepoEventHubInner>,
 }
@@ -281,41 +260,73 @@ pub struct RepoEventSubscription {
     pub initial: VecDeque<RepoSseEvent>,
     pub rx: broadcast::Receiver<RepoSseEvent>,
     pub last_seq: u64,
+    pub replay_pending: bool,
     pub hub: Arc<RepoEventHub>,
-}
-
-#[derive(Debug, Default)]
-struct RepoEventScope {
-    touched_modules: BTreeSet<String>,
-    touched_secret_scopes: BTreeSet<String>,
-    opaque_scopes: BTreeSet<String>,
 }
 
 impl RepoEventHub {
     fn new(
         metadata: Arc<dyn MetadataStore>,
+        counters: Arc<OutboxCounters>,
+        suppress_live_broadcast: Arc<AtomicBool>,
+        retention_max_events: Arc<AtomicUsize>,
+        retention_max_age_secs: Arc<Mutex<Option<u64>>>,
         tenant: impl Into<String>,
-        replay_capacity: usize,
+        broadcast_capacity: usize,
     ) -> Self {
-        let capacity = replay_capacity.max(1);
-        let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
+        let tenant = tenant.into();
+        let (org, repo) = tenant.split_once('/').map_or_else(
+            || (tenant.clone(), String::new()),
+            |(o, r)| (o.to_string(), r.to_string()),
+        );
+        let initial_latest = if !org.is_empty() && !repo.is_empty() {
+            metadata
+                .read_repo_events_after(&org, &repo, i64::MAX as u64, 1)
+                .map_or(0, |(window, _)| window.latest_seq)
+        } else {
+            0
+        };
+        let (tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
+        let _ = broadcast_capacity;
         Self {
             metadata,
-            tenant: tenant.into(),
+            counters,
+            suppress_live_broadcast,
+            retention_max_events,
+            retention_max_age_secs,
+            org,
+            repo,
+            tenant,
             intake_streams: Arc::new(tokio::sync::Semaphore::new(32)),
             inner: Mutex::new(RepoEventHubInner {
-                buffer: EventReplayBuffer::new(capacity),
+                last_relayed_seq: initial_latest,
                 tx,
             }),
         }
     }
 
-    fn set_capacity(&self, capacity: usize) {
+    fn current_retention(&self) -> OutboxRetention {
+        let max_events = self.retention_max_events.load(Ordering::Relaxed);
+        let max_age_secs = *self
+            .retention_max_age_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        OutboxRetention::new(max_events, max_age_secs)
+    }
+
+    fn active_subscriber_count(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .buffer
-            .set_capacity(capacity);
+            .tx
+            .receiver_count()
+    }
+
+    fn last_relayed_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_relayed_seq
     }
 
     fn publish_scoped(
@@ -326,58 +337,98 @@ impl RepoEventHub {
         payload: Value,
         scope: RepoEventScope,
     ) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let build = |seq| RepoSseEvent {
-            event: KetEvent::new(seq, event_type, self.tenant.clone(), payload)
-                .with_actor_id(actor_id)
-                .with_correlation(correlation),
-            touched_modules: scope.touched_modules,
-            touched_secret_scopes: scope.touched_secret_scopes,
-            opaque_scopes: scope.opaque_scopes,
-        };
-        if let Some(shared) = self.metadata.coordination() {
-            let mut item = build(0);
-            if let Err(e) = shared.publish(&mut item, guard.buffer.capacity()) {
-                tracing::error!(%e,"shared event publication failed");
-                return;
+        let pending = PendingRepoEvent::scoped(
+            self.tenant.clone(),
+            event_type,
+            actor_id,
+            correlation,
+            payload,
+            scope,
+        );
+        match self
+            .metadata
+            .append_repo_events(vec![pending], self.current_retention())
+        {
+            Ok(committed) => {
+                self.counters
+                    .committed
+                    .fetch_add(committed.len() as u64, Ordering::Relaxed);
+                if let Err(e) = self.relay_pending(false) {
+                    tracing::error!(%e, tenant = %self.tenant, "outbox relay failed after append");
+                }
             }
-            ket_daemon::security::export(&item.event);
-        } else {
-            let (_, item) = guard.buffer.push_with(build);
-            let _ = guard.tx.send(item.clone());
-            ket_daemon::security::export(&item.event);
+            Err(e) => {
+                tracing::error!(%e, tenant = %self.tenant, "durable event append failed");
+            }
         }
     }
 
-    fn refresh(&self, active_only: bool) -> Result<(), StorageError> {
-        let Some(shared) = self.metadata.coordination() else {
-            return Ok(());
-        };
+    /// Drain committed durable outbox records strictly in sequence order into the bounded
+    /// in-memory live broadcast channel without blocking writers.
+    pub(crate) fn relay_pending(&self, active_only: bool) -> Result<usize, StorageError> {
+        if self.suppress_live_broadcast.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if self.org.is_empty() || self.repo.is_empty() {
+            return Ok(0);
+        }
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active_only && guard.tx.receiver_count() == 0 {
-            return Ok(());
+            return Ok(0);
         }
-        for item in shared.after(&self.tenant, guard.buffer.latest_seq())? {
-            if item.event.seq != guard.buffer.latest_seq() + 1 {
-                guard.buffer.resume_after(item.event.seq - 1);
-                if guard.tx.receiver_count() > 0 {
-                    let reset = guard.buffer.reset_payload("shared_history_evicted");
-                    let _ = guard.tx.send(RepoSseEvent::public(KetEvent::stream_reset(
-                        self.tenant.clone(),
-                        reset,
-                    )));
+        let mut relayed = 0usize;
+        loop {
+            let (window, batch) = self.metadata.read_repo_events_after(
+                &self.org,
+                &self.repo,
+                guard.last_relayed_seq,
+                DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+            )?;
+            if batch.is_empty() {
+                if window.latest_seq > guard.last_relayed_seq {
+                    guard.last_relayed_seq = window.latest_seq;
+                    if guard.tx.receiver_count() > 0 {
+                        let reset = window.reset_payload("shared_history_evicted");
+                        self.counters.stream_resets.fetch_add(1, Ordering::Relaxed);
+                        let _ = guard.tx.send(RepoSseEvent::public(KetEvent::stream_reset(
+                            self.tenant.clone(),
+                            reset,
+                        )));
+                    }
                 }
+                break;
             }
-            let (_, event) = guard.buffer.push_with(|_| item);
-            let _ = guard.tx.send(event);
+            if batch[0].event.seq > guard.last_relayed_seq.saturating_add(1)
+                && guard.tx.receiver_count() > 0
+            {
+                let reset = window.reset_payload("shared_history_evicted");
+                self.counters.stream_resets.fetch_add(1, Ordering::Relaxed);
+                let _ = guard.tx.send(RepoSseEvent::public(KetEvent::stream_reset(
+                    self.tenant.clone(),
+                    reset,
+                )));
+            }
+            let batch_len = batch.len();
+            for item in batch {
+                guard.last_relayed_seq = item.event.seq;
+                let _ = guard.tx.send(item.clone());
+                ket_daemon::security::export(&item.event);
+                relayed += 1;
+            }
+            let reached_head = guard.last_relayed_seq >= window.latest_seq;
+            if reached_head || batch_len < DEFAULT_OUTBOX_REPLAY_BATCH_SIZE {
+                break;
+            }
         }
-        Ok(())
+        if relayed > 0 {
+            self.counters
+                .relayed
+                .fetch_add(relayed as u64, Ordering::Relaxed);
+        }
+        Ok(relayed)
     }
 
     fn subscribe_live(&self) -> broadcast::Receiver<RepoSseEvent> {
@@ -388,101 +439,144 @@ impl RepoEventHub {
             .subscribe()
     }
 
-    /// Atomically subscribe to live broadcasts and resolve `cursor` with read-policy filtering.
+    /// Fetch the next bounded replay page strictly after `after_seq` directly from the durable
+    /// outbox, filtering every item with `policy`.
+    pub fn next_replay_page(
+        &self,
+        after_seq: u64,
+        policy: &CapabilityPolicy,
+        batch_size: usize,
+        reset_reason_override: Option<&str>,
+    ) -> (VecDeque<RepoSseEvent>, u64, bool) {
+        let Ok((window, batch)) = self.metadata.read_repo_events_after(
+            &self.org,
+            &self.repo,
+            after_seq,
+            batch_size.max(1),
+        ) else {
+            return (VecDeque::new(), after_seq, false);
+        };
+        match window.plan_replay(after_seq, batch) {
+            DurableReplayPlan::Replay {
+                events,
+                resume_after_seq,
+                has_more,
+                ..
+            } => {
+                let filtered: VecDeque<RepoSseEvent> = events
+                    .into_iter()
+                    .filter(|ev| ev.is_permitted_for(policy))
+                    .collect();
+                if !filtered.is_empty() {
+                    self.counters
+                        .replayed
+                        .fetch_add(filtered.len() as u64, Ordering::Relaxed);
+                }
+                (filtered, resume_after_seq, has_more)
+            }
+            DurableReplayPlan::Reset {
+                mut payload,
+                window,
+            } => {
+                if let Some(reason) = reset_reason_override {
+                    payload.reason = Some(reason.to_string());
+                }
+                self.counters.stream_resets.fetch_add(1, Ordering::Relaxed);
+                (
+                    VecDeque::from(vec![RepoSseEvent::public(KetEvent::stream_reset(
+                        self.tenant.clone(),
+                        payload,
+                    ))]),
+                    window.latest_seq,
+                    false,
+                )
+            }
+        }
+    }
+
+    /// Atomically subscribe to live broadcasts and resolve `cursor` against the durable outbox
+    /// using current read-policy filtering.
     pub fn subscribe_with_cursor(
         self: &Arc<Self>,
         cursor: SseCursor,
         frontier: String,
         policy: &CapabilityPolicy,
     ) -> RepoEventSubscription {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let rx = guard.tx.subscribe();
-        let latest_seq = guard.buffer.latest_seq();
-        let earliest_available_seq = guard.buffer.earliest_available_seq();
-        let (initial, last_seq) = match cursor {
-            SseCursor::None => (
-                vec![RepoSseEvent::public(KetEvent::stream_connected(
-                    self.tenant.clone(),
-                    StreamConnectedPayload {
-                        frontier,
-                        latest_seq,
-                        earliest_available_seq,
-                    },
-                ))],
-                latest_seq,
-            ),
-            SseCursor::Seq(requested) => match guard.buffer.plan_replay(requested) {
-                ReplayPlan::Replay {
-                    events,
-                    resume_after_seq,
-                } => (
-                    events
-                        .into_iter()
-                        .filter(|ev| ev.is_permitted_for(policy))
-                        .collect(),
-                    resume_after_seq,
-                ),
-                ReplayPlan::Reset(reset_payload) => (
-                    vec![RepoSseEvent::public(KetEvent::stream_reset(
+        let rx = self.subscribe_live();
+        match cursor {
+            SseCursor::None => {
+                let window = self
+                    .metadata
+                    .read_repo_events_after(&self.org, &self.repo, i64::MAX as u64, 1)
+                    .map_or_else(|_| crate::outbox::RepoEventWindow::default(), |(w, _)| w);
+                RepoEventSubscription {
+                    initial: VecDeque::from(vec![RepoSseEvent::public(
+                        KetEvent::stream_connected(
+                            self.tenant.clone(),
+                            StreamConnectedPayload {
+                                frontier,
+                                latest_seq: window.latest_seq,
+                                earliest_available_seq: window.earliest_available_seq,
+                            },
+                        ),
+                    )]),
+                    rx,
+                    last_seq: window.latest_seq,
+                    replay_pending: false,
+                    hub: Arc::clone(self),
+                }
+            }
+            SseCursor::Seq(requested) => {
+                let (initial, last_seq, replay_pending) = self.next_replay_page(
+                    requested,
+                    policy,
+                    DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+                    None,
+                );
+                RepoEventSubscription {
+                    initial,
+                    rx,
+                    last_seq,
+                    replay_pending,
+                    hub: Arc::clone(self),
+                }
+            }
+            SseCursor::Invalid => {
+                let window = self
+                    .metadata
+                    .read_repo_events_after(&self.org, &self.repo, i64::MAX as u64, 1)
+                    .map_or_else(|_| crate::outbox::RepoEventWindow::default(), |(w, _)| w);
+                self.counters.stream_resets.fetch_add(1, Ordering::Relaxed);
+                RepoEventSubscription {
+                    initial: VecDeque::from(vec![RepoSseEvent::public(KetEvent::stream_reset(
                         self.tenant.clone(),
-                        reset_payload,
-                    ))],
-                    latest_seq,
-                ),
-            },
-            SseCursor::Invalid => (
-                vec![RepoSseEvent::public(KetEvent::stream_reset(
-                    self.tenant.clone(),
-                    guard.buffer.reset_payload("invalid_cursor"),
-                ))],
-                latest_seq,
-            ),
-        };
-        RepoEventSubscription {
-            initial: VecDeque::from(initial),
-            rx,
-            last_seq,
-            hub: Arc::clone(self),
+                        window.reset_payload("invalid_cursor"),
+                    ))]),
+                    rx,
+                    last_seq: window.latest_seq,
+                    replay_pending: false,
+                    hub: Arc::clone(self),
+                }
+            }
         }
     }
 
-    /// Recover missed events after a live broadcast lag, enforcing `policy` on replayed items or
-    /// emitting a structured `stream.reset` if the cursor fell behind the retained window.
+    /// Recover missed events after a live broadcast lag directly from the durable outbox,
+    /// enforcing `policy` on replayed items or emitting a structured `stream.reset` if evicted.
     pub fn recover_after_lag(
         &self,
         last_seq: u64,
         policy: &CapabilityPolicy,
-    ) -> (VecDeque<RepoSseEvent>, u64) {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.buffer.plan_replay(last_seq) {
-            ReplayPlan::Replay {
-                events,
-                resume_after_seq,
-            } => (
-                events
-                    .into_iter()
-                    .filter(|ev| ev.is_permitted_for(policy))
-                    .collect(),
-                resume_after_seq,
-            ),
-            ReplayPlan::Reset(mut reset_payload) => {
-                reset_payload.reason = Some("broadcast_lagged".to_string());
-                let latest = reset_payload.latest_seq;
-                (
-                    VecDeque::from(vec![RepoSseEvent::public(KetEvent::stream_reset(
-                        self.tenant.clone(),
-                        reset_payload,
-                    ))]),
-                    latest,
-                )
-            }
-        }
+    ) -> (VecDeque<RepoSseEvent>, u64, bool) {
+        self.counters
+            .subscriber_lags
+            .fetch_add(1, Ordering::Relaxed);
+        self.next_replay_page(
+            last_seq,
+            policy,
+            DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+            Some("broadcast_lagged"),
+        )
     }
 }
 
@@ -534,11 +628,6 @@ fn classify_tenant_node_access(
     }
 }
 
-pub(crate) fn policy_is_unrestricted_for_reads(policy: &CapabilityPolicy) -> bool {
-    allows_pattern(&policy.allowed_read_modules, "*")
-        && allows_pattern(&policy.allowed_secret_scopes, "*")
-}
-
 pub(crate) enum WriteLock {
     Shared { _guard: Box<dyn Send> },
     Local(Arc<Mutex<()>>),
@@ -566,7 +655,10 @@ pub struct TenantManager {
     registry: ket_lang::LanguageRegistry,
     admin_token_sha256: String,
     repo_events: Arc<Mutex<BTreeMap<String, Arc<RepoEventHub>>>>,
-    event_replay_capacity: AtomicUsize,
+    event_replay_capacity: Arc<AtomicUsize>,
+    event_retention_secs: Arc<Mutex<Option<u64>>>,
+    outbox_counters: Arc<OutboxCounters>,
+    suppress_live_broadcast: Arc<AtomicBool>,
     write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
     preview_challenges: Mutex<BTreeMap<String, u64>>,
@@ -598,28 +690,34 @@ impl TenantManager {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&c| c > 0)
             .unwrap_or(DEFAULT_EVENT_REPLAY_CAPACITY);
+        let default_retention_secs = std::env::var("KET_EVENT_RETENTION_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s > 0);
         if let Some(s3) = objects.s3() {
             s3.bind_metadata(&metadata);
         }
         let repo_events = Arc::new(Mutex::new(BTreeMap::<String, Arc<RepoEventHub>>::new()));
-        if metadata.coordination().is_some() {
-            let hubs = Arc::downgrade(&repo_events);
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let Some(hubs) = hubs.upgrade() else { break };
-                let active: Vec<_> = hubs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .values()
-                    .cloned()
-                    .collect();
-                for hub in active {
-                    if let Err(e) = hub.refresh(true) {
-                        tracing::warn!(%e,"shared event refresh failed");
-                    }
+        let event_replay_capacity = Arc::new(AtomicUsize::new(default_replay_capacity));
+        let event_retention_secs = Arc::new(Mutex::new(default_retention_secs));
+        let outbox_counters = Arc::new(OutboxCounters::default());
+        let suppress_live_broadcast = Arc::new(AtomicBool::new(false));
+        let hubs = Arc::downgrade(&repo_events);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let Some(hubs) = hubs.upgrade() else { break };
+            let active: Vec<_> = hubs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            for hub in active {
+                if let Err(e) = hub.relay_pending(true) {
+                    tracing::warn!(%e, "outbox relay tick failed");
                 }
-            });
-        }
+            }
+        });
         Self {
             objects,
             metadata,
@@ -628,7 +726,10 @@ impl TenantManager {
             registry: ket_lang::create_default_language_registry(),
             admin_token_sha256: hash_bearer_token(admin_token),
             repo_events,
-            event_replay_capacity: AtomicUsize::new(default_replay_capacity),
+            event_replay_capacity,
+            event_retention_secs,
+            outbox_counters,
+            suppress_live_broadcast,
             write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
             preview_challenges: Mutex::new(BTreeMap::new()),
@@ -639,19 +740,161 @@ impl TenantManager {
         }
     }
 
-    /// Configure the bounded per-repository SSE replay ring buffer capacity.
+    /// Return the current durable outbox retention policy (count and optional age).
+    pub fn outbox_retention(&self) -> OutboxRetention {
+        let max_events = self.event_replay_capacity.load(Ordering::Relaxed);
+        let max_age_secs = *self
+            .event_retention_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        OutboxRetention::new(max_events, max_age_secs)
+    }
+
+    /// Configure the bounded per-repository outbox retention capacity and prune active hubs.
     pub fn set_event_replay_capacity(&self, capacity: usize) {
         let cap = capacity.max(1);
         self.event_replay_capacity.store(cap, Ordering::Relaxed);
-        let hubs: Vec<Arc<RepoEventHub>> = self
+        let retention = self.outbox_retention();
+        let now = unix_now();
+        let namespaces: Vec<String> = self
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
+            .keys()
             .cloned()
             .collect();
-        for hub in hubs {
-            hub.set_capacity(cap);
+        for ns in namespaces {
+            if let Some((org, repo)) = ns.split_once('/') {
+                let _ = self.metadata.prune_repo_events(org, repo, retention, now);
+            }
+        }
+    }
+
+    /// Configure optional age-based retention (in seconds) for durable repository outbox events.
+    pub fn set_event_retention_secs(&self, max_age_secs: Option<u64>) {
+        *self
+            .event_retention_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = max_age_secs.filter(|&s| s > 0);
+        let retention = self.outbox_retention();
+        let now = unix_now();
+        let namespaces: Vec<String> = self
+            .repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        for ns in namespaces {
+            if let Some((org, repo)) = ns.split_once('/') {
+                let _ = self.metadata.prune_repo_events(org, repo, retention, now);
+            }
+        }
+    }
+
+    /// Current optional age-based outbox retention window in seconds.
+    pub fn event_retention_secs(&self) -> Option<u64> {
+        *self
+            .event_retention_secs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Explicitly prune expired or over-capacity outbox records for `<org>/<repo>`.
+    pub fn prune_repo_events(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        now_unix: Option<u64>,
+    ) -> Result<usize, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        self.metadata
+            .prune_repo_events(
+                org_id,
+                repo_name,
+                self.outbox_retention(),
+                now_unix.unwrap_or_else(unix_now),
+            )
+            .map_err(map_storage_error)
+    }
+
+    /// Suppress in-process live broadcast after durable outbox commit to simulate a crash
+    /// between commit and broadcast in tests.
+    pub fn set_suppress_live_broadcast(&self, suppress: bool) {
+        self.suppress_live_broadcast
+            .store(suppress, Ordering::Release);
+    }
+
+    /// Manually relay pending committed outbox records for `<org>/<repo>` into the live channel.
+    pub fn relay_repo_events(&self, org_id: &str, repo_name: &str) -> Result<usize, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        self.repo_event_hub(&ns)
+            .relay_pending(false)
+            .map_err(map_storage_error)
+    }
+
+    /// Snapshot current outbox retention, relay backlog, and SSE delivery metrics.
+    pub fn event_outbox_metrics(&self) -> EventOutboxMetricsSnapshot {
+        let stats = self.metadata.event_outbox_stats().unwrap_or_default();
+        let hubs: BTreeMap<String, Arc<RepoEventHub>> = self
+            .repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut active_subscribers = 0u64;
+        let mut pending_relay_events = 0u64;
+        for (ns, latest_seq) in &stats.latest_seq_by_repo {
+            let relayed = hubs.get(ns).map_or(0, |hub| hub.last_relayed_seq());
+            pending_relay_events =
+                pending_relay_events.saturating_add(latest_seq.saturating_sub(relayed));
+        }
+        for hub in hubs.values() {
+            active_subscribers =
+                active_subscribers.saturating_add(hub.active_subscriber_count() as u64);
+        }
+        let now = unix_now();
+        let oldest_event_age_secs = stats
+            .oldest_event_timestamp_unix
+            .map_or(0, |ts| now.saturating_sub(ts));
+        let retention = self.outbox_retention();
+        EventOutboxMetricsSnapshot {
+            retained_events: stats.retained_events,
+            repositories_with_events: stats.repositories_with_events,
+            pending_relay_events,
+            committed_total: self.outbox_counters.committed.load(Ordering::Relaxed),
+            relayed_total: self.outbox_counters.relayed.load(Ordering::Relaxed),
+            replayed_total: self.outbox_counters.replayed.load(Ordering::Relaxed),
+            stream_resets_total: self.outbox_counters.stream_resets.load(Ordering::Relaxed),
+            subscriber_lags_total: self.outbox_counters.subscriber_lags.load(Ordering::Relaxed),
+            active_subscribers,
+            oldest_event_age_secs,
+            retention_max_events: retention.max_events,
+            retention_max_age_secs: retention.max_age_secs,
+        }
+    }
+
+    pub(crate) fn notify_committed_events(&self, committed: &[RepoSseEvent]) {
+        if committed.is_empty() {
+            return;
+        }
+        self.outbox_counters
+            .committed
+            .fetch_add(committed.len() as u64, Ordering::Relaxed);
+        if self.suppress_live_broadcast.load(Ordering::Acquire) {
+            return;
+        }
+        let mut touched = BTreeSet::new();
+        for ev in committed {
+            touched.insert(ev.event.tenant.as_str());
+        }
+        for ns in touched {
+            let hub = self.repo_event_hub(ns);
+            if let Err(e) = hub.relay_pending(false) {
+                tracing::warn!(%e, tenant = %ns, "outbox relay after commit failed");
+            }
         }
     }
 
@@ -731,6 +974,7 @@ impl TenantManager {
         }
         let now = unix_now();
         let existing_org = self.metadata.get_org(org_id)?;
+        let is_update = existing_org.is_some();
         let record = OrgRecord {
             org_id: org_id.to_string(),
             display_name: display_name.to_string(),
@@ -742,7 +986,32 @@ impl TenantManager {
                 }),
             created_at: existing_org.map_or(now, |existing| existing.created_at),
         };
-        self.metadata.upsert_org(record.clone())?;
+        let staged_events = if is_update {
+            self.metadata
+                .list_repos(org_id)?
+                .into_iter()
+                .map(|r| {
+                    PendingRepoEvent::public(
+                        r.namespace(),
+                        event_types::SECURITY_ACCESS_CHANGED,
+                        Some("admin".to_string()),
+                        None,
+                        json!({
+                            "action": "org_policy_updated",
+                            "org": org_id,
+                        }),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let committed = self.metadata.upsert_org_with_events(
+            record.clone(),
+            staged_events,
+            self.outbox_retention(),
+        )?;
+        self.notify_committed_events(&committed);
         Ok(record)
     }
 
@@ -889,16 +1158,11 @@ impl TenantManager {
             .policy
             .effective_scope_bounds(repo_name, &repo.repo_override)
             .map_err(TenantError::Forbidden)?;
-        if let Err(err) =
-            org.policy
-                .validate_tracks_config(repo_name, tracks, &allowed_tracks)
+        if let Err(err) = org
+            .policy
+            .validate_tracks_config(repo_name, tracks, &allowed_tracks)
         {
-            self.record_security_denial(
-                "capability_escalation",
-                "admin",
-                &err,
-                Some(ns),
-            );
+            self.record_security_denial("capability_escalation", "admin", &err, Some(ns));
             return Err(TenantError::Forbidden(err));
         }
         let mut mgr = TrackManager::new(SemanticGraph::default());
@@ -935,18 +1199,32 @@ impl TenantManager {
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
         if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
-            self.record_security_denial(
-                "capability_escalation",
-                "admin",
-                &err,
-                Some(ns),
-            );
+            self.record_security_denial("capability_escalation", "admin", &err, Some(ns));
             return Err(TenantError::Forbidden(err));
         }
         repo.repo_override = repo_override;
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "repo_policy_updated",
+                "org": org_id,
+                "repo": repo_name,
+            }),
+        )];
+        let (updated, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
+        Ok(updated)
     }
 
     /// Enroll an actor's public ML-DSA-87 key (and optional attenuated capability policy)
@@ -1007,13 +1285,32 @@ impl TenantManager {
                 return Err(TenantError::Forbidden(err));
             }
             let effective = intersect_policies(&repo_policy, &actor_policy);
-            repo.enrolled_policies.insert(actor_id.to_string(), effective);
+            repo.enrolled_policies
+                .insert(actor_id.to_string(), effective);
         }
         repo.enrolled_keys
             .insert(actor_id.to_string(), public_key_b64.to_string());
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "actor_enrolled",
+                "actorId": actor_id,
+            }),
+        )];
+        let (updated, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
+        Ok(updated)
     }
 
     /// List all repositories belonging to `org_id`.
@@ -1053,9 +1350,27 @@ impl TenantManager {
                 "actor '{actor_id}' is not enrolled in '{ns}'"
             )));
         }
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "actor_revoked",
+                "actorId": actor_id,
+            }),
+        )];
+        let (updated, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
+        Ok(updated)
     }
 
     /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
@@ -1107,19 +1422,38 @@ impl TenantManager {
         let token_id = format!("tok_{}", hex::encode(id_bytes));
         let now = unix_now();
         let expires_at = now.saturating_add(ttl_secs);
-        self.metadata.register_tenant_token(TenantTokenRecord {
-            token_sha256: hash_bearer_token(&token),
-            token_id: token_id.clone(),
-            org: org_id.to_string(),
-            repo: repo_name.to_string(),
-            actor_id: actor_id.to_string(),
-            can_write,
-            can_manage_policy,
-            created_at: now,
-            expires_at: Some(expires_at),
-            revoked: false,
-            revoked_at: None,
-        })?;
+        let ns = format!("{org_id}/{repo_name}");
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "token_issued",
+                "tokenId": token_id,
+                "actorId": actor_id,
+                "canWrite": can_write,
+                "canManagePolicy": can_manage_policy,
+            }),
+        )];
+        let committed = self.metadata.register_tenant_token_with_events(
+            TenantTokenRecord {
+                token_sha256: hash_bearer_token(&token),
+                token_id: token_id.clone(),
+                org: org_id.to_string(),
+                repo: repo_name.to_string(),
+                actor_id: actor_id.to_string(),
+                can_write,
+                can_manage_policy,
+                created_at: now,
+                expires_at: Some(expires_at),
+                revoked: false,
+                revoked_at: None,
+            },
+            staged,
+            self.outbox_retention(),
+        )?;
+        self.notify_committed_events(&committed);
         Ok(IssuedTenantToken {
             token,
             token_id,
@@ -1146,14 +1480,37 @@ impl TenantManager {
         } else {
             token_id_or_raw.to_string()
         };
-        let found = self
+        let ns = format!("{org_id}/{repo_name}");
+        let matched = self
             .metadata
-            .revoke_tenant_token(org_id, repo_name, &lookup, unix_now())?;
+            .list_tenant_tokens(org_id, repo_name)?
+            .into_iter()
+            .find(|t| t.token_sha256 == lookup || (!t.token_id.is_empty() && t.token_id == lookup));
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "token_revoked",
+                "tokenId": matched.as_ref().map_or("", |t| t.token_id.as_str()),
+                "actorId": matched.as_ref().map_or("", |t| t.actor_id.as_str()),
+            }),
+        )];
+        let (found, committed) = self.metadata.revoke_tenant_token_with_events(
+            org_id,
+            repo_name,
+            &lookup,
+            unix_now(),
+            staged,
+            self.outbox_retention(),
+        )?;
         if !found {
             return Err(TenantError::NotFound(format!(
                 "tenant token not found in '{org_id}/{repo_name}'"
             )));
         }
+        self.notify_committed_events(&committed);
         Ok(())
     }
 
@@ -1376,7 +1733,10 @@ impl TenantManager {
 
     /// Compute the effective read [`CapabilityPolicy`] for `caller` within `<org>/<repo>`,
     /// intersecting org/repo policy guardrails, enrolled per-actor policy, and any caller cert.
-    pub fn effective_read_policy(&self, caller: &TenantCaller) -> Result<CapabilityPolicy, TenantError> {
+    pub fn effective_read_policy(
+        &self,
+        caller: &TenantCaller,
+    ) -> Result<CapabilityPolicy, TenantError> {
         if caller.is_admin {
             return Ok(CapabilityPolicy::operator_full());
         }
@@ -1505,7 +1865,9 @@ impl TenantManager {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("{hash}.{ext}");
         let Some(bytes) = self.objects.get_object(&ns, &key)? else {
-            return Err(TenantError::NotFound(format!("object {hash}.{ext} not found")));
+            return Err(TenantError::NotFound(format!(
+                "object {hash}.{ext} not found"
+            )));
         };
         if sha384_hex(&bytes) != hash {
             return Err(TenantError::Internal(format!(
@@ -1624,11 +1986,7 @@ impl TenantManager {
     }
 
     /// Check whether a content-addressed `SHA-512` chunk exists in `<org>/<repo>`.
-    pub fn has_sync_chunk(
-        &self,
-        caller: &TenantCaller,
-        sha512: &str,
-    ) -> Result<bool, TenantError> {
+    pub fn has_sync_chunk(&self, caller: &TenantCaller, sha512: &str) -> Result<bool, TenantError> {
         validate_sha512_hex(sha512).map_err(TenantError::BadRequest)?;
         let ns = format!("{}/{}", caller.org, caller.repo);
         let key = format!("chunk-{sha512}.bin");
@@ -1738,8 +2096,9 @@ impl TenantManager {
         manifest_sha512: &str,
     ) -> Result<(ChunkManifest, Vec<u8>), TenantError> {
         let raw = self.get_sync_manifest(caller, manifest_sha512)?;
-        let manifest: ChunkManifest = serde_json::from_slice(&raw)
-            .map_err(|e| TenantError::Internal(format!("corrupt manifest {manifest_sha512}: {e}")))?;
+        let manifest: ChunkManifest = serde_json::from_slice(&raw).map_err(|e| {
+            TenantError::Internal(format!("corrupt manifest {manifest_sha512}: {e}"))
+        })?;
         let ns = format!("{}/{}", caller.org, caller.repo);
         let resolver = ObjectStoreChunkResolver {
             objects: &self.objects,
@@ -1809,9 +2168,10 @@ impl TenantManager {
             }
             for ch in manifest.referenced_chunks() {
                 let ckey = format!("chunk-{ch}.bin");
-                let cbytes = self.objects.get_object(ns, &ckey)?.ok_or_else(|| {
-                    TenantError::BadRequest(format!("missing binary chunk {ch}"))
-                })?;
+                let cbytes = self
+                    .objects
+                    .get_object(ns, &ckey)?
+                    .ok_or_else(|| TenantError::BadRequest(format!("missing binary chunk {ch}")))?;
                 if sha512_hex(&cbytes) != ch {
                     return Err(TenantError::BadRequest(format!(
                         "corrupt binary chunk {ch}"
@@ -1832,9 +2192,9 @@ impl TenantManager {
     /// Return current signed head, inventory, latest Frontier ID, and signed CRL for `<org>/<repo>`,
     /// enforcing defense-in-depth `allowed_read_modules` and `allowed_secret_scopes` read filtering.
     pub fn get_sync_refs(&self, caller: &TenantCaller) -> Result<SyncRefsResponse, TenantError> {
-        let repo = self
+        let (repo, event_window) = self
             .metadata
-            .get_repo(&caller.org, &caller.repo)?
+            .get_repo_with_event_window(&caller.org, &caller.repo)?
             .ok_or_else(|| {
                 TenantError::NotFound(format!("repo '{}/{}' not found", caller.org, caller.repo))
             })?;
@@ -1850,6 +2210,7 @@ impl TenantManager {
                 filtered: None,
                 filtered_nodes: None,
                 contract_stubs: None,
+                event_seq: Some(event_window.latest_seq),
             });
         }
 
@@ -1873,6 +2234,7 @@ impl TenantManager {
                 filtered: None,
                 filtered_nodes: None,
                 contract_stubs: None,
+                event_seq: Some(event_window.latest_seq),
             });
         }
 
@@ -1925,6 +2287,7 @@ impl TenantManager {
             filtered: Some(true),
             filtered_nodes: Some(filtered_nodes),
             contract_stubs: Some(contract_stubs),
+            event_seq: Some(event_window.latest_seq),
         })
     }
 
@@ -2028,7 +2391,8 @@ impl TenantManager {
 
         let crl = self.ca.checked_crl()?;
         let now = unix_now();
-        if let (Some(req_cert), Some(caller_cert)) = (req.signer_cert.as_ref(), caller.cert.as_ref())
+        if let (Some(req_cert), Some(caller_cert)) =
+            (req.signer_cert.as_ref(), caller.cert.as_ref())
         {
             if req_cert.cert_id != caller_cert.cert_id {
                 let msg = "Push signerCert does not match authenticated X-Ket-Cert";
@@ -2071,7 +2435,12 @@ impl TenantManager {
                     "Signer certificate '{}' lacks canSyncRemote capability",
                     cert.cert_id
                 );
-                self.record_security_denial("capability_escalation", &cert.actor_id, &msg, Some(ns));
+                self.record_security_denial(
+                    "capability_escalation",
+                    &cert.actor_id,
+                    &msg,
+                    Some(ns),
+                );
                 return Err(TenantError::Forbidden(msg));
             }
             if cert.actor_id != req.head.signer {
@@ -2105,7 +2474,12 @@ impl TenantManager {
                             "Certificate public key for '{}' conflicts with enrolled repo key",
                             cert.actor_id
                         );
-                        self.record_security_denial("invalid_signature", &cert.actor_id, &msg, Some(ns));
+                        self.record_security_denial(
+                            "invalid_signature",
+                            &cert.actor_id,
+                            &msg,
+                            Some(ns),
+                        );
                         return Err(TenantError::Conflict(msg));
                     }
                 }
@@ -2115,7 +2489,12 @@ impl TenantManager {
                             "Conflicting certificates supplied for actor '{}'",
                             cert.actor_id
                         );
-                        self.record_security_denial("invalid_signature", &cert.actor_id, &msg, Some(ns));
+                        self.record_security_denial(
+                            "invalid_signature",
+                            &cert.actor_id,
+                            &msg,
+                            Some(ns),
+                        );
                         return Err(TenantError::Forbidden(msg));
                     }
                 }
@@ -2123,9 +2502,11 @@ impl TenantManager {
             }
         }
 
-        if crl.entries.iter().any(|e| {
-            e.actor_id.as_deref() == Some(req.head.signer.as_str()) && now >= e.revoked_at
-        }) {
+        if crl
+            .entries
+            .iter()
+            .any(|e| e.actor_id.as_deref() == Some(req.head.signer.as_str()) && now >= e.revoked_at)
+        {
             let msg = format!("HEAD signer '{}' is revoked in CA CRL", req.head.signer);
             self.record_security_denial("revoked_crl", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
@@ -2136,8 +2517,8 @@ impl TenantManager {
                 "unsupported Ket sync inventory version".into(),
             ));
         }
-        let inv_bytes = serde_json::to_vec(&req.inventory)
-            .map_err(|e| TenantError::Internal(e.to_string()))?;
+        let inv_bytes =
+            serde_json::to_vec(&req.inventory).map_err(|e| TenantError::Internal(e.to_string()))?;
         let expected_manifest = sha384_hex(&inv_bytes);
         if expected_manifest != req.head.manifest {
             return Err(TenantError::BadRequest(
@@ -2217,7 +2598,12 @@ impl TenantManager {
                 "HEAD signer '{}' is not enrolled in '{ns}' or backed by a valid CA certificate",
                 req.head.signer
             );
-            self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns.clone()));
+            self.record_security_denial(
+                "invalid_signature",
+                &req.head.signer,
+                &msg,
+                Some(ns.clone()),
+            );
             TenantError::Unauthorized(msg)
         })?;
         let signer_policy = effective_sync_actor_policy(
@@ -2455,12 +2841,8 @@ impl TenantManager {
                         "cached tip checkpoint Merkle root mismatch".into(),
                     ));
                 }
-                let mut ids: HashSet<String> = prev_inv
-                    .frontier_tips
-                    .values()
-                    .flatten()
-                    .cloned()
-                    .collect();
+                let mut ids: HashSet<String> =
+                    prev_inv.frontier_tips.values().flatten().cloned().collect();
                 for rec in &prev_inv.excision_records {
                     ids.extend(rec.excised_patch_ids.iter().cloned());
                 }
@@ -2530,12 +2912,9 @@ impl TenantManager {
                     })?;
                 let mut batch = Vec::with_capacity(tips.len());
                 for pid in tips {
-                    let entry = iter
-                        .next()
-                        .filter(|e| e.patch.id == *pid)
-                        .ok_or_else(|| {
-                            TenantError::BadRequest(format!("inconsistent frontier {fid}"))
-                        })?;
+                    let entry = iter.next().filter(|e| e.patch.id == *pid).ok_or_else(|| {
+                        TenantError::BadRequest(format!("inconsistent frontier {fid}"))
+                    })?;
                     if let Err(violations) =
                         ket_core::validate_patch_info_flow(&working_graph, &entry.patch, None)
                     {
@@ -2571,9 +2950,12 @@ impl TenantManager {
                     }
                     batch.push(entry.patch.clone());
                 }
-                let (next_graph, _) =
-                    ket_lang::replay_frontier_batch_on_graph(&self.registry, &working_graph, &batch)
-                        .map_err(TenantError::BadRequest)?;
+                let (next_graph, _) = ket_lang::replay_frontier_batch_on_graph(
+                    &self.registry,
+                    &working_graph,
+                    &batch,
+                )
+                .map_err(TenantError::BadRequest)?;
                 working_graph = next_graph;
             }
 
@@ -2598,10 +2980,16 @@ impl TenantManager {
 
             let mut updated_ts = prev_ts.clone();
             updated_ts.tip_entry_count = req.inventory.audit.len();
-            updated_ts.tip_entry_hash.clone_from(&suffix_integrity.tip_hash);
+            updated_ts
+                .tip_entry_hash
+                .clone_from(&suffix_integrity.tip_hash);
             updated_ts.tip_frontier_index = latest_cp.frontier_index;
-            updated_ts.tip_checkpoint_hash.clone_from(&req.inventory.latest);
-            updated_ts.tip_merkle_root.clone_from(&latest_cp.merkle_root_hex);
+            updated_ts
+                .tip_checkpoint_hash
+                .clone_from(&req.inventory.latest);
+            updated_ts
+                .tip_merkle_root
+                .clone_from(&latest_cp.merkle_root_hex);
             for entry in &new_entries {
                 for actor in collect_entry_actors(entry) {
                     let slot = updated_ts
@@ -2774,7 +3162,10 @@ impl TenantManager {
                 PatchLogStore::from_entries(std::path::PathBuf::new(), all_entries.clone());
             let integrity = log_store.verify_integrity(Some(&historical_keys));
             if !integrity.ok {
-                let msg = format!("audit log integrity failed: {}", integrity.errors.join("; "));
+                let msg = format!(
+                    "audit log integrity failed: {}",
+                    integrity.errors.join("; ")
+                );
                 self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
                 return Err(TenantError::Unauthorized(msg));
             }
@@ -2915,8 +3306,12 @@ impl TenantManager {
                         .map_err(TenantError::BadRequest)?;
                 }
                 if node.is_confidential() {
-                    verify_confidential_node_envelope(node, Some(&expected_ws_id), &historical_keys)
-                        .map_err(TenantError::BadRequest)?;
+                    verify_confidential_node_envelope(
+                        node,
+                        Some(&expected_ws_id),
+                        &historical_keys,
+                    )
+                    .map_err(TenantError::BadRequest)?;
                 }
             }
 
@@ -2932,9 +3327,7 @@ impl TenantManager {
                     commit_now
                 };
                 for actor in collect_entry_actors(entry) {
-                    let slot = actor_max_recorded_at
-                        .entry(actor.to_string())
-                        .or_insert(0);
+                    let slot = actor_max_recorded_at.entry(actor.to_string()).or_insert(0);
                     *slot = (*slot).max(ts);
                     if !verified_excised.contains(&entry.patch.id) {
                         non_excised_actors.insert(actor.to_string());
@@ -3080,7 +3473,10 @@ impl TenantManager {
         }
         if !req.inventory.goals.is_empty()
             || (!req.inventory.track_heads.is_empty()
-                && track_mgr.patch_catalog.values().any(|patch| patch.goal_id.is_some()))
+                && track_mgr
+                    .patch_catalog
+                    .values()
+                    .any(|patch| patch.goal_id.is_some()))
         {
             let genesis: FrontierCheckpoint =
                 self.load_verified_json_object(&ns, &req.inventory.genesis)?;
@@ -3179,36 +3575,6 @@ impl TenantManager {
         repo.audit_tip_hash = Some(new_tip_hash.clone());
         repo.audit_entry_count = total_entries;
         repo.tip_state = Some(new_tip_state.clone());
-        self.metadata
-            .commit_sync_atomic(SyncCommit {
-                expected_version,
-                expected_head_manifest,
-                updated_repo: repo,
-                new_audit_entries: new_index_rows,
-            })
-            .map_err(map_storage_error)?;
-
-        if excision_advanced {
-            self.broadcast_repo_event(
-                &ns,
-                event_types::FINALITY_EXCISED,
-                Some(caller.actor_id.clone()),
-                None,
-                json!({"frontier":frontier}),
-            );
-        }
-        for (kind, actor, label) in release_events {
-            self.broadcast_repo_event(&ns, kind, Some(actor), None, json!({"label":label}));
-        }
-        for node in new_tip_graph.nodes.values() {
-            if ket_core::node_confidentiality_level(node).is_restricted_target() {
-                self.telemetry.register_opaque_identifier(&node.id);
-                if let Some(ref fp) = node.file_path {
-                    self.telemetry.register_opaque_identifier(fp);
-                }
-            }
-        }
-
         let mut touched_modules = BTreeSet::new();
         let mut touched_secret_scopes = BTreeSet::new();
         let mut opaque_scopes = BTreeSet::new();
@@ -3247,7 +3613,9 @@ impl TenantManager {
                         unified_body: new_body,
                         ..
                     } => {
-                        if let Some(conf) = ConfidentialityEnvelope::try_parse_from_body(new_body.as_str()) {
+                        if let Some(conf) =
+                            ConfidentialityEnvelope::try_parse_from_body(new_body.as_str())
+                        {
                             if conf.mode == ConfidentialityMode::OpaqueScope {
                                 opaque_scopes.insert(conf.scope_id);
                             }
@@ -3258,6 +3626,25 @@ impl TenantManager {
             }
         }
 
+        let mut staged_events = Vec::new();
+        if excision_advanced {
+            staged_events.push(PendingRepoEvent::public(
+                ns.clone(),
+                event_types::FINALITY_EXCISED,
+                Some(caller.actor_id.clone()),
+                None,
+                json!({"frontier": frontier}),
+            ));
+        }
+        for (kind, actor, label) in release_events {
+            staged_events.push(PendingRepoEvent::public(
+                ns.clone(),
+                kind,
+                Some(actor),
+                None,
+                json!({"label": label}),
+            ));
+        }
         if let Some(previous) = previous {
             let patch = if let [entry] = new_entries.as_slice() {
                 Some(&entry.patch)
@@ -3279,7 +3666,11 @@ impl TenantManager {
                 .flat_map(|e| &e.patch.mutates)
                 .map(|op| op.target_node_id().to_owned())
                 .collect();
-            self.security_forwarder(caller).graph_change(
+            let collector = Arc::new(CollectingSecuritySink {
+                tenant: ns.clone(),
+                events: Mutex::new(Vec::new()),
+            });
+            ket_daemon::security::Forwarder(Some(collector.clone())).graph_change(
                 &previous,
                 &new_tip_graph,
                 actor,
@@ -3287,6 +3678,89 @@ impl TenantManager {
                 &red,
                 &touched,
             );
+            staged_events.extend(
+                collector
+                    .events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .drain(..),
+            );
+        }
+        for (id, status) in changes {
+            staged_events.push(PendingRepoEvent::public(
+                ns.clone(),
+                "goal.updated",
+                Some(caller.actor_id.clone()),
+                Some(id),
+                json!({"status": status, "frontier": frontier}),
+            ));
+        }
+        let latest = new_entries.last().map(|entry| entry.patch.correlation());
+        if let Some(tags) = &latest {
+            if let Some(goal) = &tags.goal_id {
+                push_span.record("goalId", goal);
+            }
+            if let Some(session) = &tags.session_id {
+                push_span.record("sessionId", session);
+            }
+        }
+        if new_entries.iter().any(|e| {
+            e.patch
+                .mutates
+                .iter()
+                .any(|op| matches!(op, GraphOp::ResolveSuperposition { .. }))
+        }) {
+            staged_events.push(PendingRepoEvent::scoped(
+                ns.clone(),
+                event_types::SUPERPOSITION_RESOLVED,
+                Some(caller.actor_id.clone()),
+                latest.clone(),
+                json!({"frontier": frontier}),
+                RepoEventScope {
+                    touched_modules: touched_modules.clone(),
+                    touched_secret_scopes: touched_secret_scopes.clone(),
+                    opaque_scopes: opaque_scopes.clone(),
+                },
+            ));
+        }
+        staged_events.push(PendingRepoEvent::scoped(
+            ns.clone(),
+            event_types::FRONTIER_ADVANCED,
+            Some(caller.actor_id.clone()),
+            latest,
+            json!({
+                "frontier": frontier,
+                "newEntries": new_entries_count,
+                "auditTipHash": new_tip_hash,
+            }),
+            RepoEventScope {
+                touched_modules,
+                touched_secret_scopes,
+                opaque_scopes,
+            },
+        ));
+
+        let (_, committed_events) = self
+            .metadata
+            .commit_sync_atomic_with_events(
+                SyncCommit {
+                    expected_version,
+                    expected_head_manifest,
+                    updated_repo: repo,
+                    new_audit_entries: new_index_rows,
+                },
+                staged_events,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+
+        for node in new_tip_graph.nodes.values() {
+            if ket_core::node_confidentiality_level(node).is_restricted_target() {
+                self.telemetry.register_opaque_identifier(&node.id);
+                if let Some(ref fp) = node.file_path {
+                    self.telemetry.register_opaque_identifier(fp);
+                }
+            }
         }
         {
             let mut cache = self
@@ -3306,61 +3780,7 @@ impl TenantManager {
                 },
             );
         }
-
-        for (id, status) in changes {
-            self.broadcast_repo_event(
-                &ns,
-                "goal.updated",
-                Some(caller.actor_id.clone()),
-                Some(id),
-                json!({"status":status,"frontier":frontier}),
-            );
-        }
-        let latest = new_entries.last().map(|entry| entry.patch.correlation());
-        if let Some(tags) = &latest {
-            if let Some(goal) = &tags.goal_id {
-                push_span.record("goalId", goal);
-            }
-            if let Some(session) = &tags.session_id {
-                push_span.record("sessionId", session);
-            }
-        }
-
-        if new_entries.iter().any(|e| {
-            e.patch
-                .mutates
-                .iter()
-                .any(|op| matches!(op, GraphOp::ResolveSuperposition { .. }))
-        }) {
-            self.broadcast_repo_event_scoped(
-                &ns,
-                event_types::SUPERPOSITION_RESOLVED,
-                Some(caller.actor_id.clone()),
-                latest.clone(),
-                json!({"frontier":frontier}),
-                RepoEventScope {
-                    touched_modules: touched_modules.clone(),
-                    touched_secret_scopes: touched_secret_scopes.clone(),
-                    opaque_scopes: opaque_scopes.clone(),
-                },
-            );
-        }
-        self.broadcast_repo_event_scoped(
-            &ns,
-            event_types::FRONTIER_ADVANCED,
-            Some(caller.actor_id.clone()),
-            latest,
-            json!({
-                "frontier": frontier,
-                "newEntries": new_entries_count,
-                "auditTipHash": new_tip_hash,
-            }),
-            RepoEventScope {
-                touched_modules,
-                touched_secret_scopes,
-                opaque_scopes,
-            },
-        );
+        self.notify_committed_events(&committed_events);
 
         Ok(SyncPushResponse {
             ok: true,
@@ -3549,8 +3969,8 @@ impl TenantManager {
     ) -> broadcast::Receiver<RepoSseEvent> {
         let ns = format!("{org}/{repo}");
         let hub = self.repo_event_hub(&ns);
-        if let Err(e) = hub.refresh(false) {
-            tracing::warn!(%e,"shared subscription failed");
+        if let Err(e) = hub.relay_pending(false) {
+            tracing::warn!(%e, "outbox relay on subscribe failed");
         }
         hub.subscribe_live()
     }
@@ -3566,10 +3986,151 @@ impl TenantManager {
     ) -> RepoEventSubscription {
         let ns = format!("{org}/{repo}");
         let hub = self.repo_event_hub(&ns);
-        if let Err(e) = hub.refresh(false) {
-            tracing::warn!(%e,"shared subscription failed");
+        if let Err(e) = hub.relay_pending(false) {
+            tracing::warn!(%e, "outbox relay on cursor subscribe failed");
         }
         hub.subscribe_with_cursor(cursor, frontier, policy)
+    }
+
+    /// Verify an OIDC token, mint a scoped [`ShortLivedCert`], and commit its `cert_lifecycle`
+    /// outbox event atomically with certificate persistence.
+    pub fn issue_cert_from_oidc(
+        &self,
+        req: &crate::oidc::OidcIssueRequest,
+        org: &OrgRecord,
+        repo: &RepoRecord,
+        now_unix: u64,
+    ) -> Result<crate::oidc::OidcIssueResponse, CaError> {
+        let ns = format!("{}/{}", req.org, req.repo);
+        let (resp, committed) = self.ca.issue_from_oidc_with_events(
+            req,
+            org,
+            repo,
+            now_unix,
+            |cert| {
+                let (name, payload) = ket_daemon::security::signal(
+                    ket_daemon::security::Kind::CertLifecycle,
+                    &ket_daemon::security::Context::default().certificate(Some(cert)),
+                    "issued",
+                );
+                vec![PendingRepoEvent::public(
+                    ns.clone(),
+                    name,
+                    Some(cert.actor_id.clone()),
+                    None,
+                    payload,
+                )]
+            },
+            self.outbox_retention(),
+        )?;
+        self.notify_committed_events(&committed);
+        Ok(resp)
+    }
+
+    /// Verify and persist a delegated certificate chain together with its repo-scoped lifecycle
+    /// outbox events in one atomic transaction.
+    pub fn delegate_cert(
+        &self,
+        req: &crate::oidc::SubDelegateRequest,
+        now_unix: u64,
+    ) -> Result<(), CaError> {
+        let staged: Vec<PendingRepoEvent> = req
+            .child_cert
+            .scope
+            .iter()
+            .flat_map(|s| &s.allowed_repos)
+            .filter(|s| s.contains('/') && !s.contains('*'))
+            .map(|ns| {
+                let (name, payload) = ket_daemon::security::signal(
+                    ket_daemon::security::Kind::CertLifecycle,
+                    &ket_daemon::security::Context::default().certificate(Some(&req.child_cert)),
+                    "delegated",
+                );
+                PendingRepoEvent::public(
+                    ns.clone(),
+                    name,
+                    Some(req.child_cert.actor_id.clone()),
+                    None,
+                    payload,
+                )
+            })
+            .collect();
+        let committed = self.ca.verify_sub_delegation_with_events(
+            req,
+            now_unix,
+            None,
+            staged,
+            self.outbox_retention(),
+        )?;
+        self.notify_committed_events(&committed);
+        Ok(())
+    }
+
+    /// Revoke a certificate and persist the signed CRL together with org-scoped `crl.excision`
+    /// and repo-scoped `security.cert_lifecycle` outbox events in one atomic transaction.
+    pub fn revoke_cert(&self, req: crate::oidc::RevokeCertRequest) -> Result<SignedCrl, CaError> {
+        let actor_for_broadcast = req.actor_id.clone();
+        let cert = self.ca.certificate(&req.cert_id);
+        let target_org = req.org.clone().or_else(|| self.ca.cert_org(&req.cert_id));
+        let org_repos: Vec<String> = target_org
+            .as_deref()
+            .and_then(|org| self.metadata.list_repos(org).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.namespace())
+            .collect();
+        let (crl, committed) = self.ca.revoke_cert_with_events(
+            req.cert_id,
+            req.actor_id,
+            req.reason,
+            req.expires_at,
+            req.excise_history,
+            |signed_crl| {
+                let mut staged = Vec::new();
+                if let Some(target_org) = target_org.as_deref() {
+                    let payload = json!({
+                        "org": target_org,
+                        "sequence": signed_crl.sequence,
+                        "issuerId": signed_crl.issuer_id,
+                        "excisedActor": actor_for_broadcast.as_deref(),
+                    });
+                    for ns in &org_repos {
+                        staged.push(PendingRepoEvent::public(
+                            ns.clone(),
+                            event_types::CRL_EXCISION,
+                            Some(signed_crl.issuer_id.clone()),
+                            None,
+                            payload.clone(),
+                        ));
+                    }
+                }
+                if let Some(ref cert) = cert {
+                    let (name, payload) = ket_daemon::security::signal(
+                        ket_daemon::security::Kind::CertLifecycle,
+                        &ket_daemon::security::Context::default().certificate(Some(cert)),
+                        "revoked",
+                    );
+                    for ns in cert
+                        .scope
+                        .iter()
+                        .flat_map(|s| &s.allowed_repos)
+                        .filter(|s| s.contains('/') && !s.contains('*'))
+                    {
+                        staged.push(PendingRepoEvent::public(
+                            ns.clone(),
+                            name.clone(),
+                            Some(cert.actor_id.clone()),
+                            None,
+                            payload.clone(),
+                        ));
+                    }
+                }
+                staged
+            },
+            self.outbox_retention(),
+        )?;
+        self.notify_committed_events(&committed);
+        Ok(crl)
     }
 
     /// Broadcast an emergency actor excision / CRL update strictly scoped to channels within `org`.
@@ -3591,32 +4152,37 @@ impl TenantManager {
             "issuerId": crl.issuer_id,
             "excisedActor": excised_actor,
         });
-        if self.metadata.coordination().is_some() {
-            match self.metadata.list_repos(target_org) {
-                Ok(repos) => {
-                    for repo in repos {
-                        self.repo_event_hub(&repo.namespace());
-                    }
-                }
-                Err(e) => tracing::error!(%e,"CRL fanout failed"),
-            }
-        }
-        let hubs: Vec<Arc<RepoEventHub>> = self
+        let mut target_namespaces: BTreeSet<String> = self
             .repo_events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(ns, _)| ns.starts_with(&prefix))
-            .map(|(_, hub)| Arc::clone(hub))
+            .keys()
+            .filter(|ns| ns.starts_with(&prefix))
+            .cloned()
             .collect();
-        for hub in hubs {
-            hub.publish_scoped(
-                event_types::CRL_EXCISION,
-                Some(crl.issuer_id.clone()),
-                None,
-                payload.clone(),
-                RepoEventScope::default(),
-            );
+        if let Ok(repos) = self.metadata.list_repos(target_org) {
+            for repo in repos {
+                target_namespaces.insert(repo.namespace());
+            }
+        }
+        let staged: Vec<PendingRepoEvent> = target_namespaces
+            .into_iter()
+            .map(|ns| {
+                PendingRepoEvent::public(
+                    ns,
+                    event_types::CRL_EXCISION,
+                    Some(crl.issuer_id.clone()),
+                    None,
+                    payload.clone(),
+                )
+            })
+            .collect();
+        match self
+            .metadata
+            .append_repo_events(staged, self.outbox_retention())
+        {
+            Ok(committed) => self.notify_committed_events(&committed),
+            Err(e) => tracing::error!(%e, "CRL fanout outbox append failed"),
         }
     }
 
@@ -3970,7 +4536,11 @@ impl TenantManager {
         let base_track = mgr.default_proposal_base(req.base_track.as_deref());
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty()
-                || repo.track_state.patch_catalog.values().any(|p| p.goal_id.is_some())
+                || repo
+                    .track_state
+                    .patch_catalog
+                    .values()
+                    .any(|p| p.goal_id.is_some())
         }) {
             let entries = self.load_repo_audit_entries(&ns, &repo)?;
             let patches: Vec<_> = entries
@@ -4044,11 +4614,8 @@ impl TenantManager {
             .map_err(TenantError::BadRequest)?;
         repo.track_state = mgr.export_persisted_state();
         repo.invalidate_changed_submissions();
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
-        self.broadcast_repo_event(
-            &ns,
+        let staged = vec![PendingRepoEvent::public(
+            ns,
             event_types::PROPOSAL_CREATED,
             Some(caller.actor_id.clone()),
             None,
@@ -4060,7 +4627,17 @@ impl TenantManager {
                 "patchIds": prop.patch_ids,
                 "rebaseCount": prop.rebase_count,
             }),
-        );
+        )];
+        let (_, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
         Ok(prop)
     }
 
@@ -4132,7 +4709,11 @@ impl TenantManager {
 
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty()
-                || repo.track_state.patch_catalog.values().any(|p| p.goal_id.is_some())
+                || repo
+                    .track_state
+                    .patch_catalog
+                    .values()
+                    .any(|p| p.goal_id.is_some())
         }) {
             let entries = self.load_repo_audit_entries(&ns, &repo)?;
             let patches: Vec<_> = entries
@@ -4225,12 +4806,7 @@ impl TenantManager {
                     CaError::Forbidden(_) => "unauthorized_tenant",
                     _ => "invalid_signature",
                 };
-                self.record_security_denial(
-                    category,
-                    &cert.actor_id,
-                    &err.to_string(),
-                    Some(ns),
-                );
+                self.record_security_denial(category, &cert.actor_id, &err.to_string(), Some(ns));
                 return Err(match err {
                     CaError::Forbidden(msg) => TenantError::Forbidden(msg),
                     _ => TenantError::Unauthorized(err.to_string()),
@@ -4264,9 +4840,8 @@ impl TenantManager {
             if !allows_pattern(&scope.can_approve_tracks, &target_track)
                 || !allows_pattern(&scope.allowed_tracks, &target_track)
             {
-                let msg = format!(
-                    "approver certificate scope does not authorize track '{target_track}'"
-                );
+                let msg =
+                    format!("approver certificate scope does not authorize track '{target_track}'");
                 self.record_security_denial(
                     "capability_escalation",
                     &req.approver_id,
@@ -4402,14 +4977,18 @@ impl TenantManager {
         repo.track_state = mgr.export_persisted_state();
         repo.intake.feedback(slug, "approved");
         let integrated = self.finish_verified_proposal(&mut repo, slug)?;
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
+        let mut staged = Vec::new();
         if integrated {
-            self.integration_event(&ns, slug);
+            staged.push(PendingRepoEvent::public(
+                ns.clone(),
+                event_types::PROPOSAL_INTEGRATED,
+                None,
+                None,
+                json!({"slug": slug}),
+            ));
         }
-        self.broadcast_repo_event(
-            &ns,
+        staged.push(PendingRepoEvent::public(
+            ns,
             event_types::PROPOSAL_APPROVED,
             Some(req.approver_id.clone()),
             None,
@@ -4423,7 +5002,17 @@ impl TenantManager {
                 "patchIds": prop.patch_ids,
                 "rebaseCount": prop.rebase_count,
             }),
-        );
+        ));
+        let (_, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
         Ok(prop)
     }
 
@@ -4446,14 +5035,9 @@ impl TenantManager {
             .get_repo(org_id, repo_name)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
         let expected_version = repo.version;
-        if repo
-            .release_trust_roots
-            .iter()
-            .any(|existing| {
-                existing.key_id == root.key_id
-                    || existing.hss_public_key_hex == root.hss_public_key_hex
-            })
-        {
+        if repo.release_trust_roots.iter().any(|existing| {
+            existing.key_id == root.key_id || existing.hss_public_key_hex == root.hss_public_key_hex
+        }) {
             return Err(TenantError::Conflict(format!(
                 "Release trust root '{}' (or its public key) is already pinned on '{ns}'",
                 root.key_id
@@ -4464,9 +5048,26 @@ impl TenantManager {
         } else {
             repo.release_trust_roots.push(root.clone());
         }
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "release_root_pinned",
+                "keyId": root.key_id,
+            }),
+        )];
+        let (_, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
             .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
         Ok(root)
     }
 
@@ -4492,15 +5093,30 @@ impl TenantManager {
             .iter_mut()
             .find(|r| r.key_id == key_id)
             .ok_or_else(|| {
-                TenantError::NotFound(format!(
-                    "Release trust root '{key_id}' not found on '{ns}'"
-                ))
+                TenantError::NotFound(format!("Release trust root '{key_id}' not found on '{ns}'"))
             })?;
         target.status = ReleaseTrustRootStatus::Revoked;
         let updated = target.clone();
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
+        let staged = vec![PendingRepoEvent::public(
+            ns,
+            event_types::SECURITY_ACCESS_CHANGED,
+            Some("admin".to_string()),
+            None,
+            json!({
+                "action": "release_root_revoked",
+                "keyId": key_id,
+            }),
+        )];
+        let (_, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
             .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
         Ok(updated)
     }
 
@@ -4625,11 +5241,8 @@ impl TenantManager {
         let attestation_key_id = req.attestation.key_id.clone();
         repo.release_attestations.push(req.attestation);
         let count = repo.release_attestations.len();
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
-        self.broadcast_repo_event(
-            &ns,
+        let staged = vec![PendingRepoEvent::public(
+            ns,
             event_types::ATTESTATION_RECORDED,
             Some(caller.actor_id.clone()),
             None,
@@ -4638,7 +5251,17 @@ impl TenantManager {
                 "keyId": attestation_key_id,
                 "attestationCount": count,
             }),
-        );
+        )];
+        let (_, committed) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                expected_version,
+                repo,
+                staged,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed);
         Ok(count)
     }
 
@@ -4713,12 +5336,9 @@ impl TenantManager {
             let mut last_tip_hash = None;
             let mut batch = Vec::with_capacity(tips.len());
             for pid in tips {
-                let entry = iter
-                    .next()
-                    .filter(|e| e.patch.id == *pid)
-                    .ok_or_else(|| {
-                        TenantError::Internal(format!("inconsistent stored frontier {fid}"))
-                    })?;
+                let entry = iter.next().filter(|e| e.patch.id == *pid).ok_or_else(|| {
+                    TenantError::Internal(format!("inconsistent stored frontier {fid}"))
+                })?;
                 batch.push(entry.patch.clone());
                 last_tip_hash = Some(entry.entry_hash.as_str());
             }
@@ -4750,7 +5370,10 @@ impl TenantManager {
 
     /// Export a SLSA v1.0 / audit provenance bundle for `<org>/<repo>` linking the verified
     /// `SHA-512` audit log and RFC 8554 / SP 800-208 LMS/HSS release attestations.
-    pub fn export_provenance(&self, caller: &TenantCaller) -> Result<SlsaProvenanceBundle, TenantError> {
+    pub fn export_provenance(
+        &self,
+        caller: &TenantCaller,
+    ) -> Result<SlsaProvenanceBundle, TenantError> {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let repo = self
             .metadata
@@ -4931,7 +5554,9 @@ impl TenantManager {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
-                            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                            .ok_or_else(|| {
+                                TenantError::NotFound(format!("repo '{ns}' not found"))
+                            })?;
                         let mut filtered = false;
                         let mut visible_node_count = 0usize;
                         if repo.inventory.is_some() {
@@ -4962,7 +5587,9 @@ impl TenantManager {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
-                            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                            .ok_or_else(|| {
+                                TenantError::NotFound(format!("repo '{ns}' not found"))
+                            })?;
                         let graph = self.load_repo_latest_graph(&ns, &repo)?;
                         let mut nodes = Vec::new();
                         let mut filtered = false;
@@ -5017,7 +5644,9 @@ impl TenantManager {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
-                            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                            .ok_or_else(|| {
+                                TenantError::NotFound(format!("repo '{ns}' not found"))
+                            })?;
                         let graph = self.load_repo_latest_graph(&ns, &repo)?;
                         let node = if let Some(nid) = args["nodeId"].as_str() {
                             graph.get_node(nid)
@@ -5120,7 +5749,9 @@ impl TenantManager {
                         let repo = self
                             .metadata
                             .get_repo(&caller.org, &caller.repo)?
-                            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+                            .ok_or_else(|| {
+                                TenantError::NotFound(format!("repo '{ns}' not found"))
+                            })?;
                         let cfg = repo.track_state.to_config();
                         let mut proposals = repo.track_state.proposals;
                         proposals.retain(|slug, p| {
@@ -5310,8 +5941,14 @@ impl TenantManager {
         ))
     }
 
-    pub(crate) fn intake_stream(&self, ns: &str) -> Result<tokio::sync::OwnedSemaphorePermit, TenantError> {
-        self.repo_event_hub(ns).intake_streams.clone().try_acquire_owned()
+    pub(crate) fn intake_stream(
+        &self,
+        ns: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, TenantError> {
+        self.repo_event_hub(ns)
+            .intake_streams
+            .clone()
+            .try_acquire_owned()
             .map_err(|_| TenantError::QuotaExceeded("Proposal stream limit reached".into()))
     }
 
@@ -5325,6 +5962,10 @@ impl TenantManager {
             .or_insert_with(|| {
                 Arc::new(RepoEventHub::new(
                     self.metadata.clone(),
+                    self.outbox_counters.clone(),
+                    self.suppress_live_broadcast.clone(),
+                    self.event_replay_capacity.clone(),
+                    self.event_retention_secs.clone(),
                     ns.to_string(),
                     cap,
                 ))
@@ -5404,12 +6045,9 @@ impl TenantManager {
             } else if let Some(asset_hash) = legacy_binary_asset_digest(&node) {
                 validate_sha384(asset_hash)?;
                 let asset_key = format!("{asset_hash}.bin");
-                let asset_bytes = self
-                    .objects
-                    .get_object(ns, &asset_key)?
-                    .ok_or_else(|| {
-                        TenantError::BadRequest(format!("missing binary asset {asset_hash}"))
-                    })?;
+                let asset_bytes = self.objects.get_object(ns, &asset_key)?.ok_or_else(|| {
+                    TenantError::BadRequest(format!("missing binary asset {asset_hash}"))
+                })?;
                 if sha384_hex(&asset_bytes) != asset_hash {
                     return Err(TenantError::BadRequest(format!(
                         "corrupt binary asset {asset_hash}"
@@ -5495,8 +6133,9 @@ fn validate_release_trust_root(root: &ReleaseTrustRoot) -> Result<(), TenantErro
             root.key_id
         )));
     }
-    root.decode_wire()
-        .map_err(|e| TenantError::BadRequest(format!("Invalid release trust root wire key: {e}")))?;
+    root.decode_wire().map_err(|e| {
+        TenantError::BadRequest(format!("Invalid release trust root wire key: {e}"))
+    })?;
     Ok(())
 }
 
@@ -5760,7 +6399,9 @@ fn authorize_hosted_synced_patch(
             },
             |def| def.require_approval,
         )
-        || org_policy.effective_track_policy(target_track).require_approval;
+        || org_policy
+            .effective_track_policy(target_track)
+            .require_approval;
 
     if (author_requires_approval || track_requires_approval) && !patch.co_signed {
         return Err(format!(
@@ -5790,9 +6431,10 @@ fn authorize_hosted_synced_patch(
                 patch.id
             )
         })?;
-        let cosigner_id = auth.cosigner_id.as_deref().ok_or_else(|| {
-            format!("Co-signed patch '{}' missing cosignerId", patch.id)
-        })?;
+        let cosigner_id = auth
+            .cosigner_id
+            .as_deref()
+            .ok_or_else(|| format!("Co-signed patch '{}' missing cosignerId", patch.id))?;
         let cosigner_cert = verified_certs.get(cosigner_id);
         if let Some(scope) = cosigner_cert.and_then(|c| c.scope.as_ref()) {
             if !modules_covered(graph, &scope.allowed_modules, patch) {
@@ -5836,7 +6478,8 @@ fn collect_entry_actors(entry: &LogEntry) -> Vec<&str> {
         if !principal.actor_id.is_empty() && !actors.contains(&principal.actor_id.as_str()) {
             actors.push(principal.actor_id.as_str());
         }
-        if !principal.delegated_by.is_empty() && !actors.contains(&principal.delegated_by.as_str()) {
+        if !principal.delegated_by.is_empty() && !actors.contains(&principal.delegated_by.as_str())
+        {
             actors.push(principal.delegated_by.as_str());
         }
     }
@@ -5966,14 +6609,6 @@ impl TenantManager {
         ket_daemon::security::Forwarder(Some(
             self.repo_event_hub(&format!("{}/{}", caller.org, caller.repo)),
         ))
-    }
-    pub(crate) fn lifecycle(&self, ns: &str, c: &ShortLivedCert, code: &'static str) {
-        let (name, payload) = ket_daemon::security::signal(
-            ket_daemon::security::Kind::CertLifecycle,
-            &ket_daemon::security::Context::default().certificate(Some(c)),
-            code,
-        );
-        self.broadcast_repo_event(ns, &name, Some(c.actor_id.clone()), None, payload);
     }
 
     pub fn security_response(
@@ -6189,19 +6824,32 @@ impl TenantManager {
             json!({"ok":true,"target":target})
         };
         if !preview {
-            self.metadata
-                .compare_and_swap_repo(repo.version, repo)
+            let (name, payload) = ket_daemon::security::signal(
+                ket_daemon::security::Kind::Response,
+                &ket_daemon::security::Context {
+                    frontier_id: Some(frontier),
+                    ..Default::default()
+                },
+                "signed_response",
+            );
+            let staged = vec![PendingRepoEvent::public(
+                ns,
+                name,
+                Some(who.clone()),
+                None,
+                payload,
+            )];
+            let (_, committed) = self
+                .metadata
+                .compare_and_swap_repo_with_events(
+                    repo.version,
+                    repo,
+                    staged,
+                    self.outbox_retention(),
+                )
                 .map_err(map_storage_error)?;
+            self.notify_committed_events(&committed);
         }
-        let (name, payload) = ket_daemon::security::signal(
-            ket_daemon::security::Kind::Response,
-            &ket_daemon::security::Context {
-                frontier_id: Some(frontier),
-                ..Default::default()
-            },
-            "signed_response",
-        );
-        self.broadcast_repo_event(&ns, &name, Some(who.clone()), None, payload);
         Ok(result)
     }
 }

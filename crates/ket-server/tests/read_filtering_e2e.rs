@@ -316,7 +316,9 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert_eq!(limited_refs.filtered, Some(true));
     let filtered_nodes = limited_refs.filtered_nodes.as_ref().unwrap();
     assert!(filtered_nodes.iter().any(|n| n.module == "public_api"));
-    assert!(!filtered_nodes.iter().any(|n| n.module == "internal_billing"));
+    assert!(!filtered_nodes
+        .iter()
+        .any(|n| n.module == "internal_billing"));
     assert!(!filtered_nodes.iter().any(|n| n.id == opaque_node_id));
     assert!(!filtered_nodes.iter().any(|n| n.kind.is_secret()));
 
@@ -324,13 +326,18 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         .iter()
         .find(|n| n.module == "proprietary_algo")
         .expect("BodyOnly proprietary_algo must be present as contract stub");
-    assert!(prop_stub.confidentiality.is_none(), "ciphertext envelope must be stripped");
+    assert!(
+        prop_stub.confidentiality.is_none(),
+        "ciphertext envelope must be stripped"
+    );
     assert!(prop_stub.body.contains("secretFormula"));
     assert!(!prop_stub.body.contains("424242"));
     assert!(!prop_stub.body.contains("ciphertextB64"));
 
     let stubs = limited_refs.contract_stubs.as_ref().unwrap();
-    assert!(stubs.iter().any(|s| s.file_path.as_deref() == Some("proprietary_algo.d.ts")));
+    assert!(stubs
+        .iter()
+        .any(|s| s.file_path.as_deref() == Some("proprietary_algo.d.ts")));
 
     let mut full_pull_resp = apply_pop_headers(
         agent.post(format!("{base_url}{pull_path}")),
@@ -347,6 +354,11 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert_eq!(full_pull_resp.status().as_u16(), 200);
     let full_refs: SyncRefsResponse = full_pull_resp.body_mut().read_json().unwrap();
     assert_eq!(full_refs.filtered, None);
+    let push1_seq = full_refs
+        .event_seq
+        .expect("sync/pull must include a consistent eventSeq cursor");
+    assert!(push1_seq >= 1);
+    let push1_cursor = push1_seq.to_string();
     let full_latest_hash = full_refs.inventory.as_ref().unwrap().latest.clone();
 
     let obj_path = format!("/v1/repos/acme/vault/sync/objects/{full_latest_hash}?ext=json");
@@ -382,11 +394,18 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         .unwrap();
     assert_eq!(upload.status().as_u16(), 200);
     for offset in [100_000, 200_000] {
-        server.manager.run_repo_gc("acme", "vault", &ket_server::ServerGcRequest {
-            grace_secs: Some(0),
-            now_unix: Some(unix_now() + offset),
-            ..ket_server::ServerGcRequest::default()
-        }).unwrap();
+        server
+            .manager
+            .run_repo_gc(
+                "acme",
+                "vault",
+                &ket_server::ServerGcRequest {
+                    grace_secs: Some(0),
+                    now_unix: Some(unix_now() + offset),
+                    ..ket_server::ServerGcRequest::default()
+                },
+            )
+            .unwrap();
     }
     let blocked = apply_pop_headers(
         agent.get(&url),
@@ -481,7 +500,10 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     );
     assert_eq!(read_prop["redacted"], true);
     assert_eq!(read_prop["confidentialityMode"], "body_only");
-    assert!(read_prop["contractStub"].as_str().unwrap().contains("secretFormula"));
+    assert!(read_prop["contractStub"]
+        .as_str()
+        .unwrap()
+        .contains("secretFormula"));
     assert!(!read_prop.to_string().contains("424242"));
     assert!(!read_prop.to_string().contains("ciphertextB64"));
 
@@ -511,7 +533,10 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert!(!explore_str.contains(&opaque_node_id));
     assert!(!explore_str.contains("PROD_API_KEY"));
 
-    let open_sse = |cert: &ShortLivedCert, key: &ActorKeyPair, nonce: &str| -> BufReader<TcpStream> {
+    let open_sse = |cert: &ShortLivedCert,
+                    key: &ActorKeyPair,
+                    nonce: &str|
+     -> BufReader<TcpStream> {
         let host_port = base_url.strip_prefix("http://").unwrap();
         let path = "/v1/repos/acme/vault/events";
         let ts = unix_now();
@@ -620,7 +645,12 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         "unauthorized SSE client must NOT receive opaque-scope frontier event: {limited_got_opaque:?}"
     );
 
-    let pub_node = ws.repo.graph.get_node("fn_public_api_publicGreet").unwrap().clone();
+    let pub_node = ws
+        .repo
+        .graph
+        .get_node("fn_public_api_publicGreet")
+        .unwrap()
+        .clone();
     let op = GraphOp::MutateBody {
         node_id: pub_node.id.clone(),
         new_body: "export function @{self}(): string { return 'hello v2'; }".to_string(),
@@ -640,7 +670,10 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     ws.persist_all().unwrap();
     remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
 
-    let path = format!("/v1/repos/acme/vault/diff?from=F0&to={}", ws.repo.frontier_id());
+    let path = format!(
+        "/v1/repos/acme/vault/diff?from=F0&to={}",
+        ws.repo.frontier_id()
+    );
     let diff: Value = apply_pop_headers(
         agent.get(format!("{base_url}{path}")),
         &limited_cert,
@@ -749,14 +782,14 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         &alice_cert,
         &alice_kp,
         "nonce-replay-full-1",
-        Some("1"),
+        Some(push1_cursor.as_str()),
         None,
     );
     let (r2_id, r2_name, r2_ev) = read_ket_event_frame(&mut full_replay)
         .expect("full client must replay the opaque frontier");
     assert_eq!(r2_id, Some(r2_ev.seq));
     assert!(
-        r2_ev.seq > 2,
+        r2_ev.seq > push1_seq + 1,
         "read probes must consume shared cursor positions"
     );
     assert_eq!(r2_name, "frontier.advanced");
@@ -776,7 +809,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         &limited_cert,
         &limited_kp,
         "nonce-replay-limited-1",
-        Some("1"),
+        Some(push1_cursor.as_str()),
         None,
     );
     let (lr_id, lr_name, lr_ev) = read_ket_event_frame(&mut limited_replay)
@@ -791,7 +824,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         &limited_kp,
         "nonce-replay-limited-since",
         None,
-        Some("1"),
+        Some(push1_cursor.as_str()),
     );
     let (since_id, since_name, since_ev) = read_ket_event_frame(&mut limited_since).expect(
         "limited client ?since=1 must replay the public frontier without leaking protected events",
@@ -837,7 +870,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
         &limited_cert,
         &limited_kp,
         "nonce-replay-limited-lagged",
-        Some("1"),
+        Some(push1_cursor.as_str()),
         None,
     );
     let (rst_id, rst_name, rst_ev) =

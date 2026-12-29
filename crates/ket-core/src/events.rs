@@ -43,7 +43,9 @@ pub mod event_types {
     pub const PROPOSAL_UPDATED: &str = "proposal.updated";
 
     pub const ATTESTATION_RECORDED: &str = "attestation.recorded";
+    pub const ATTESTATION_POLICY_UPDATED: &str = "attestation.policy_updated";
 
+    pub const SECURITY_ACCESS_CHANGED: &str = "security.access_changed";
     pub const SECURITY_EXCISION: &str = "security.excision";
     pub const SECURITY_DENIAL: &str = "security.denial";
 

@@ -288,9 +288,23 @@ impl TenantManager {
                 .map_err(|e| TenantError::BadRequest(e.to_string()))?;
             repo.verifier.jobs.clear();
             repo.verifier.local.clear();
-            self.metadata
-                .compare_and_swap_repo(repo.version, repo)
+            let staged = vec![crate::outbox::PendingRepoEvent::public(
+                ns,
+                ket_core::event_types::ATTESTATION_POLICY_UPDATED,
+                Some(actor.clone()),
+                None,
+                json!({"action": "verifier_configured"}),
+            )];
+            let (_, committed_events) = self
+                .metadata
+                .compare_and_swap_repo_with_events(
+                    repo.version,
+                    repo,
+                    staged,
+                    self.outbox_retention(),
+                )
                 .map_err(map_storage_error)?;
+            self.notify_committed_events(&committed_events);
             return Ok(json!({"ok":true}));
         }
         if action == "self" && caller.can_write {
@@ -301,10 +315,31 @@ impl TenantManager {
             {
                 return Err(denied());
             }
+            let frontier_id = a.statement.subject.frontier_id.clone();
+            let merkle_root_hex = a.statement.subject.merkle_root_hex.clone();
             repo.verifier.local.insert(actor.clone(), a);
-            self.metadata
-                .compare_and_swap_repo(repo.version, repo)
+            let staged = vec![crate::outbox::PendingRepoEvent::public(
+                ns,
+                ket_core::event_types::ATTESTATION_RECORDED,
+                Some(actor.clone()),
+                None,
+                json!({
+                    "kind": "self_attested",
+                    "frontierId": frontier_id,
+                    "verifier": actor,
+                    "merkleRootHex": merkle_root_hex,
+                }),
+            )];
+            let (_, committed_events) = self
+                .metadata
+                .compare_and_swap_repo_with_events(
+                    repo.version,
+                    repo,
+                    staged,
+                    self.outbox_retention(),
+                )
                 .map_err(map_storage_error)?;
+            self.notify_committed_events(&committed_events);
             return Ok(json!({"ok":true}));
         }
         if caller.cert.is_some() || !self.enrolled(&repo, actor)? {
@@ -395,36 +430,56 @@ impl TenantManager {
             }
             _ => return Err(TenantError::BadRequest("Unknown verifier action".into())),
         }
-        self.metadata
-            .compare_and_swap_repo(repo.version, repo)
-            .map_err(map_storage_error)?;
+        let mut staged_events = Vec::new();
         if let Some((a, data)) = event {
             let ctx = ket_daemon::security::Context {
                 frontier_id: Some(a.statement.subject.frontier_id),
                 ..Default::default()
             };
             for v in a.statement.verification_result.violations {
-                use ket_daemon::security::Kind;
+                use ket_daemon::security::{signal, Kind};
                 let (kind, code) = match v {
                     ket_core::SandboxViolationKind::CanaryLeak => {
                         (Kind::CanaryLeak, "synthetic_token")
                     }
                     _ => (Kind::SandboxViolation, "runner_isolation"),
                 };
-                self.security_forwarder(caller)
-                    .send(kind, actor, &ctx, code);
+                let (name, payload) = signal(kind, &ctx, code);
+                staged_events.push(crate::outbox::PendingRepoEvent::public(
+                    ns.clone(),
+                    name,
+                    Some(actor.clone()),
+                    None,
+                    payload,
+                ));
             }
-            self.broadcast_repo_event(
-                &ns,
+            staged_events.push(crate::outbox::PendingRepoEvent::public(
+                ns.clone(),
                 "proposal.verification",
                 Some(actor.clone()),
                 None,
                 data,
-            );
+            ));
         }
         if let Some(slug) = integrated {
-            self.integration_event(&ns, &slug);
+            staged_events.push(crate::outbox::PendingRepoEvent::public(
+                ns,
+                ket_core::event_types::PROPOSAL_INTEGRATED,
+                None,
+                None,
+                json!({"slug": slug}),
+            ));
         }
+        let (_, committed_events) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                repo.version,
+                repo,
+                staged_events,
+                self.outbox_retention(),
+            )
+            .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed_events);
         Ok(response)
     }
 
@@ -821,16 +876,6 @@ impl TenantManager {
 }
 
 impl TenantManager {
-    pub(super) fn integration_event(&self, ns: &str, slug: &str) {
-        self.broadcast_repo_event(
-            ns,
-            ket_core::event_types::PROPOSAL_INTEGRATED,
-            None,
-            None,
-            json!({"slug":slug}),
-        );
-    }
-
     /// Recheck current permissions and the reviewed revision in the same CAS as the final gate.
     pub(super) fn finish_verified_proposal(
         &self,
