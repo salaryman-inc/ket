@@ -1,0 +1,8 @@
+{
+  "id": "blood",
+  "extensions": [
+    ".blood"
+  ],
+  "entryPath": "plugins/blood/blood.py",
+  "expectedSha512": "bfaf9bfa4076a7166e9c403d062162e0c4ee073e5ba8c33ec9241e5ade56a887d1f0902f92c965c0bd08a1659d218dfa670104dfbad347f3bcaee7b097bd42ef"
+}
