@@ -127,6 +127,15 @@ fn create_staged_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn sync_pending_files(pending: &[(File, &Path)]) -> Result<(), String> {
+    for (file, target) in pending {
+        file.sync_all()
+            .map_err(|e| format!("Atomic write {}: {e}", target.display()))?;
+    }
+    Ok(())
+}
+
 fn stage_group_files(staging_dir: &Path, groups: &[DirBatch<'_>]) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -152,20 +161,12 @@ fn stage_group_files(staging_dir: &Path, groups: &[DirBatch<'_>]) -> Result<(), 
                 file.write_all(bytes).map_err(err)?;
                 pending.push((file, target));
                 if pending.len() >= UNIX_SYNC_CHUNK_SIZE {
-                    for (open_file, open_target) in pending.drain(..) {
-                        open_file
-                            .sync_all()
-                            .map_err(|e| format!("Atomic write {}: {e}", open_target.display()))?;
-                    }
+                    sync_pending_files(&pending)?;
+                    pending.clear();
                 }
             }
         }
-        for (open_file, open_target) in pending.drain(..) {
-            open_file
-                .sync_all()
-                .map_err(|e| format!("Atomic write {}: {e}", open_target.display()))?;
-        }
-        Ok(())
+        sync_pending_files(&pending)
     }
     #[cfg(not(unix))]
     {
