@@ -471,6 +471,15 @@ pub(super) fn init_signer(
 }
 
 impl KetWorkspaceServer {
+    pub(crate) fn inventory_key(&self) -> Result<Vec<u8>, String> {
+        load_trust_anchor_key(
+            &self.store_root,
+            self.key_id.as_deref(),
+            self.key_home_override.as_deref(),
+        )?
+        .ok_or_else(|| "Missing local trust anchor".into())
+    }
+
     pub fn local_signer(&self) -> Result<ActorKeyPair, String> {
         let path = if let Some(home) = self.key_home_override.as_deref() {
             let dir = key_dir(&self.store_root, self.key_id.as_deref(), Some(home), false)?;

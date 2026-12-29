@@ -2475,6 +2475,45 @@ async fn list_releases(
     }
 }
 
+async fn dependency_inventory(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<ket_daemon::range::inventory::Query>,
+) -> Response {
+    let state_clone = state.clone();
+    let mut response = match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &[],
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.dependency_inventory(&caller, &query) {
+            Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    };
+    response
+        .headers_mut()
+        .insert("cache-control", "private, no-store".parse().unwrap());
+    response
+}
+
 async fn range_diff(
     State(state): State<AppState>,
     method: Method,
@@ -3157,6 +3196,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v1/repos/{org}/{repo}/advisory-leases",
             post(advisory_leases),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/inventory",
+            get(dependency_inventory),
         )
         .route("/v1/repos/{org}/{repo}/diff", get(range_diff))
         .route(

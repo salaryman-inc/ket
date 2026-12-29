@@ -867,5 +867,86 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     assert_eq!(ah_ev.payload["latestSeq"], live_seq);
     assert_eq!(ah_ev.payload["reason"], "cursor_ahead_of_stream");
 
+    let path = format!(
+        "/v1/repos/acme/vault/inventory?at={}",
+        ws.repo.frontier_id()
+    );
+    let unauthorized = agent.get(format!("{base_url}{path}")).call().unwrap();
+    assert_eq!(unauthorized.status().as_u16(), 401);
+    let inventory = |cert, key, nonce| {
+        let mut response = apply_pop_headers(
+            agent.get(format!("{base_url}{path}")),
+            cert,
+            key,
+            "GET",
+            &path,
+            b"",
+            nonce,
+        )
+        .call()
+        .unwrap();
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        response.body_mut().read_json::<Value>().unwrap()
+    };
+    let limited = inventory(&limited_cert, &limited_kp, "nonce-inventory-reader");
+    let wire = limited.to_string();
+    assert_private_absent(&wire);
+    assert!(wire.contains("publicGreet") && wire.contains("restricted"));
+    for hidden in [
+        "stealth",
+        "secretFormula",
+        "internalCalc",
+        "internal_billing",
+        "PROD_API_KEY",
+        "super_secret_prod_token_888",
+        "hello v3",
+        "ciphertext",
+    ] {
+        assert!(!wire.contains(hidden), "{wire}");
+    }
+    let full = inventory(&alice_cert, &alice_kp, "nonce-inventory-full");
+    let local = ws
+        .dependency_inventory(&ket_daemon::range::inventory::Query {
+            at: ws.repo.frontier_id(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(full["changes"], json!(local.changes));
+    assert_eq!(full["gaps"], json!(local.gaps));
+    assert!(full.to_string().contains("internalCalc"));
+    assert!(!full.to_string().contains("secretFormula"));
+
+    let first_path = format!("{path}&limit=1");
+    let first: Value = apply_pop_headers(
+        agent.get(format!("{base_url}{first_path}")),
+        &alice_cert,
+        &alice_kp,
+        "GET",
+        &first_path,
+        b"",
+        "nonce-inventory-first",
+    )
+    .call()
+    .unwrap()
+    .body_mut()
+    .read_json()
+    .unwrap();
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let next_path = format!("{first_path}&cursor={cursor}");
+    let mut denied = apply_pop_headers(
+        agent.get(format!("{base_url}{next_path}")),
+        &limited_cert,
+        &limited_kp,
+        "GET",
+        &next_path,
+        b"",
+        "nonce-inventory-replay",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(denied.status().as_u16(), 400);
+    let error = denied.body_mut().read_to_string().unwrap();
+    assert!(!error.contains(cursor) && !error.contains("internalCalc"));
+
     server.stop();
 }

@@ -3625,6 +3625,79 @@ impl TenantManager {
         caller: &TenantCaller,
         query: &ket_core::diff::DiffQuery,
     ) -> Result<ket_daemon::range::RangeDiff, TenantError> {
+        self.with_history(caller, false, |history, records, policy, opaque, _, ns| {
+            let resolver = ObjectStoreChunkResolver {
+                objects: &self.objects,
+                ns,
+            };
+            history
+                .compare_releases(
+                    query,
+                    records,
+                    |node| {
+                        classify_tenant_node_access(node, policy) == TenantNodeReadAccess::Full
+                            && policy.allows_read_module(&node.module)
+                    },
+                    &|node| {
+                        let path = node.file_path.as_deref().ok_or("opaque")?;
+                        if opaque.contains(&sha512_hex(path.as_bytes())) {
+                            return Err("opaque");
+                        }
+                        ket_daemon::range::read_text(&self.registry, &resolver, node)
+                    },
+                )
+                .map_err(TenantError::BadRequest)
+        })
+    }
+
+    pub fn dependency_inventory(
+        &self,
+        caller: &TenantCaller,
+        query: &ket_daemon::range::inventory::Query,
+    ) -> Result<ket_daemon::range::inventory::Page, TenantError> {
+        use ket_daemon::range::inventory::{Access, UNAVAILABLE};
+        use rand_core::RngCore;
+        static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+            let mut key = [0; 32];
+            rand_core::OsRng.fill_bytes(&mut key);
+            key
+        });
+        self.with_history(
+            caller,
+            true,
+            |history, records, policy, opaque, current, ns| {
+                history
+                    .inventory(
+                        query,
+                        records,
+                        &Access {
+                            key: &*KEY,
+                            namespace: ns,
+                            actor: &caller.actor_id,
+                            policy,
+                            current,
+                            opaque: &|p| opaque.contains(&sha512_hex(p.as_bytes())),
+                        },
+                    )
+                    .map_err(TenantError::BadRequest)
+            },
+        )
+        .map_err(|_| TenantError::BadRequest(UNAVAILABLE.into()))
+    }
+
+    fn with_history<T>(
+        &self,
+        caller: &TenantCaller,
+        inventory: bool,
+        read: impl FnOnce(
+            &ket_daemon::range::History<'_>,
+            &ket_daemon::releases::Releases,
+            &CapabilityPolicy,
+            &BTreeSet<String>,
+            &SemanticGraph,
+            &str,
+        ) -> Result<T, TenantError>,
+    ) -> Result<T, TenantError> {
         let policy = self.effective_read_policy(caller)?;
         let repo = self
             .metadata
@@ -3633,6 +3706,7 @@ impl TenantManager {
         let ns = format!("{}/{}", caller.org, caller.repo);
         let genesis = self.load_repo_genesis_graph(&ns, &repo)?;
         let entries = self.load_repo_audit_entries(&ns, &repo)?;
+        let mut latest_graph = SemanticGraph::default();
         let mut tracks = TrackManager::new(genesis.clone());
         tracks.restore_persisted_state(repo.track_state);
         let mut excised = BTreeSet::new();
@@ -3642,6 +3716,9 @@ impl TenantManager {
                 records = inv.releases;
             }
             let cp: FrontierCheckpoint = self.load_verified_json_object(&ns, &inv.latest)?;
+            if inventory {
+                latest_graph = self.hydrate_checkpoint_graph(&ns, &cp)?;
+            }
             for record in &inv.excision_records {
                 excised.extend(record.excised_patch_ids.iter().cloned());
             }
@@ -3658,27 +3735,7 @@ impl TenantManager {
             tips: &tips,
             excised: &excised,
         };
-        let resolver = ObjectStoreChunkResolver {
-            objects: &self.objects,
-            ns: &ns,
-        };
-        history
-            .compare_releases(
-                query,
-                &records,
-                |node| {
-                    classify_tenant_node_access(node, &policy) == TenantNodeReadAccess::Full
-                        && policy.allows_read_module(&node.module)
-                },
-                &|node| {
-                    let path = node.file_path.as_deref().ok_or("opaque")?;
-                    if opaque.contains(&sha512_hex(path.as_bytes())) {
-                        return Err("opaque");
-                    }
-                    ket_daemon::range::read_text(&self.registry, &resolver, node)
-                },
-            )
-            .map_err(TenantError::BadRequest)
+        read(&history, &records, &policy, &opaque, &latest_graph, &ns)
     }
 
     pub fn list_goals(

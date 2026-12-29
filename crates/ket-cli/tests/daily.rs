@@ -1850,6 +1850,37 @@ fn range_diff_moved_text_matches_daemon_and_hosted_reads() {
             .call()
             .unwrap()
     };
+    let inventory_url = format!("{repo}/inventory?at=F2&limit=1");
+    let mut next = None;
+    let mut cli_rows = Vec::new();
+    let mut hosted_rows = Vec::new();
+    let mut cli_cursor = None;
+    loop {
+        let mut args = vec!["inventory", "--at", "F2", "--limit", "1"];
+        if let Some(cursor) = cli_cursor.as_deref() {
+            args.extend(["--cursor", cursor]);
+        }
+        let page: Value = serde_json::from_str(&ket(root, &args)).unwrap();
+        let remote: Value = get(next.as_deref().unwrap_or(&inventory_url), &reader)
+            .body_mut()
+            .read_json()
+            .unwrap();
+        assert_eq!(page["gaps"], remote["gaps"]);
+        cli_rows.extend_from_slice(page["changes"].as_array().unwrap());
+        hosted_rows.extend_from_slice(remote["changes"].as_array().unwrap());
+        cli_cursor = page["nextCursor"].as_str().map(str::to_owned);
+        let Some(cursor) = remote["nextCursor"].as_str() else {
+            assert!(cli_cursor.is_none());
+            break;
+        };
+        next = Some(format!("{inventory_url}&cursor={cursor}"));
+    }
+    assert_eq!(cli_rows, hosted_rows);
+    let continuation = next.unwrap();
+    let temporary = mgr.issue_tenant_token("org", "one", "alice", false).unwrap();
+    assert_eq!(get(&continuation, &temporary).status().as_u16(), 200);
+    mgr.revoke_tenant_token("org", "one", &temporary).unwrap();
+    assert_eq!(get(&continuation, &temporary).status().as_u16(), 401);
     for (base, auth) in [
         (repo, reader.as_str()),
         (format!("{}/api", local.addr), local.token()),
@@ -1908,6 +1939,12 @@ fn range_diff_moved_text_matches_daemon_and_hosted_reads() {
         .read_json()
         .unwrap();
     assert_eq!(expected, hosted_diff);
+    assert_eq!(get(&continuation, &reader).status().as_u16(), 400);
+    let restricted = get(&format!("{repo}/inventory?at=F2"), &reader)
+        .body_mut()
+        .read_to_string()
+        .unwrap();
+    assert!(restricted.contains("restricted") && !restricted.contains("Moved"));
 }
 
 #[test]
