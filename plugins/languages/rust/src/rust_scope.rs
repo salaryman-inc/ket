@@ -27,6 +27,7 @@ pub(crate) struct ParsedRustItem {
     pub leading_trivia: Option<String>,
     pub order_rank: i64,
     pub allow_self_bind: bool,
+    pub full_start: usize,
     pub start_offset: usize,
     pub end_offset: usize,
 }
@@ -36,6 +37,7 @@ pub(crate) struct ParsedRustFile {
     pub internal_imports: BTreeMap<String, (String, String)>,
     pub external_imports: Vec<ExternalImport>,
     pub items: Vec<ParsedRustItem>,
+    pub header_end_floor: usize,
 }
 
 const MAX_SYN_NESTING_DEPTH: usize = 4096;
@@ -337,6 +339,9 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
             }
         }
     }
+    if cursor > 0 {
+        out.header_end_floor = crate::incremental::advance_past_line_ending(source, cursor);
+    }
 
     let mut seq = 0i64;
     for item in &file.items {
@@ -375,6 +380,10 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
 
         match item {
             Item::Use(u) => {
+                if out.items.is_empty() {
+                    out.header_end_floor =
+                        crate::incremental::advance_past_line_ending(source, full_end);
+                }
                 if matches!(u.vis, Visibility::Inherited) && outer_attrs.is_empty() {
                     let mut entries = Vec::new();
                     let mut prefix = Vec::new();
@@ -405,6 +414,10 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                 });
             }
             Item::Mod(m) if m.content.is_none() => {
+                if out.items.is_empty() {
+                    out.header_end_floor =
+                        crate::incremental::advance_past_line_ending(source, full_end);
+                }
                 out.external_imports.push(ExternalImport {
                     specifier: "mod".to_string(),
                     clause: raw_with_trivia,
@@ -422,6 +435,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -438,6 +452,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -454,6 +469,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -470,6 +486,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -486,6 +503,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -502,6 +520,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -518,6 +537,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -534,6 +554,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -550,6 +571,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: true,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -571,6 +593,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -596,6 +619,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: is_macro_rules,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });
@@ -611,6 +635,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     leading_trivia,
                     order_rank: seq * 100,
                     allow_self_bind: false,
+                    full_start,
                     start_offset: item_start,
                     end_offset: item_end,
                 });

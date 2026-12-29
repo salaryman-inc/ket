@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod incremental;
 mod rust_lang;
 mod rust_scope;
 include!("../../worker.rs");

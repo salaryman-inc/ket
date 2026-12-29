@@ -1197,11 +1197,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        app_after_add_dep.contains("import { extra } from \"./extra.ts\";")
-            && app_after_add_dep.contains("import { helper } from \"./util.ts\";")
-            && app_after_add_dep.contains("return helper(x) + extra(x);"),
-        "expected new cross-module import after edit:\n{app_after_add_dep}"
+    assert_eq!(
+        app_after_add_dep,
+        "/* header */\n\nimport { helper, unusedDep } from './util';\nimport { extra } from './extra';\n\nexport function run(x: number): number {\n  return helper(x) + extra(x);\n}\n"
     );
 
     let remove_dep = ts
@@ -1232,9 +1230,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        !app_after_rm_dep.contains("helper") && app_after_rm_dep.contains("return x + 1;"),
-        "expected stale import dropped after removing dependency:\n{app_after_rm_dep}"
+    assert_eq!(
+        app_after_rm_dep,
+        "/* header */\n\nimport { unusedDep } from './util';\n\nexport function run(x: number): number {\n  return x + 1;\n}\n"
     );
 
     let renamed_dep_ts = apply_patch_set(
@@ -1257,11 +1255,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        app_after_ren_dep.contains("import { computeHelper } from \"./util.ts\";")
-            && app_after_ren_dep.contains("return computeHelper(x);")
-            && !app_after_ren_dep.contains("import { helper"),
-        "expected caller import updated after target rename:\n{app_after_ren_dep}"
+    assert_eq!(
+        app_after_ren_dep,
+        "/* header */\n\nimport { computeHelper, unusedDep } from './util';\n\nexport function run(x: number): number {\n  return computeHelper(x);\n}\n"
     );
 
     let moved_dep_ts = apply_patch_set(
@@ -1285,10 +1281,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        app_after_mv_dep.contains("import { helper } from \"./extra.ts\";")
-            && !app_after_mv_dep.contains("./util"),
-        "expected caller import updated after target move:\n{app_after_mv_dep}"
+    assert_eq!(
+        app_after_mv_dep,
+        "/* header */\n\nimport { unusedDep } from './util';\nimport { helper } from './extra';\n\nexport function run(x: number): number {\n  return helper(x);\n}\n"
     );
 
     let removed_unused_ts = apply_patch_set(
@@ -1308,9 +1303,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        !app_after_rm_unused.contains("unusedDep"),
-        "expected deleted unused import invalidated:\n{app_after_rm_unused}"
+    assert_eq!(
+        app_after_rm_unused,
+        "/* header */\n\nimport { helper } from './util';\n\nexport function run(x: number): number {\n  return helper(x);\n}\n"
     );
 
     let mut new_proj = base_ts.get_node(&run_id).unwrap().projection();
@@ -1427,11 +1422,9 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
-    assert!(
-        rs_app_add_dep.contains("use crate::extra::extra;")
-            && rs_app_add_dep.contains("use crate::util::helper;")
-            && rs_app_add_dep.contains("helper(x) + extra(x)"),
-        "expected Rust new dependency import to project:\n{rs_app_add_dep}"
+    assert_eq!(
+        rs_app_add_dep,
+        "// Rust file header\n\nuse crate::util::helper;\nuse crate::extra::extra;\n\npub fn run(x: i64) -> i64 {\n    helper(x) + extra(x)\n}\n"
     );
 
     let rust_renamed_dep = apply_patch_set(
@@ -1454,10 +1447,704 @@ fn ts_and_rust_edits_and_dependency_changes_project_without_stale_source() {
         .find(|m| m.module_name == "app")
         .unwrap()
         .code;
+    assert_eq!(
+        rs_app_ren_dep,
+        "// Rust file header\n\nuse crate::util::compute_helper;\n\npub fn run(x: i64) -> i64 {\n    compute_helper(x)\n}\n"
+    );
+}
+
+#[test]
+fn rust_incremental_projection_exact_bytes_add_remove_first_rename_move_crlf_and_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+
+    let util_src = "// Utility header\r\n\r\npub const BASE: i64 = 5;\r\n\r\n/// Adds base offset\r\npub fn add_base(x: i64) -> i64 {\r\n    x   +   BASE\r\n}\r\n\r\npub fn scale_up(x: i64) -> i64 {\r\n    x * 3\r\n}\r\n";
+    let extra_src = "// Extra helpers\n\npub fn bonus(x: i64) -> i64 {\n    x + 10\n}\n/* extra EOF */\n";
+    let app_src = "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    add_base as plus_base,\n    scale_up,\n};\n\n/// First function doc\n#[inline]\npub fn first(x: i64) -> i64 {\n    plus_base(x)\n}\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    scale_up(x)\n}\n/* app EOF */\n";
+    let qual_src = "// Qualified caller\n\npub fn run_qual(x: i64) -> i64 {\n    crate::util::scale_up(x)\n}\n";
+
+    fs::write(dir.path().join("src/util.rs"), util_src).unwrap();
+    fs::write(dir.path().join("src/extra.rs"), extra_src).unwrap();
+    fs::write(dir.path().join("src/app.rs"), app_src).unwrap();
+    fs::write(dir.path().join("src/qual.rs"), qual_src).unwrap();
+
+    let rs = RustLanguageAdapter;
+    let base = rs.ingest(&dir.path().join("src")).unwrap().graph;
+
+    let add_fn = rs
+        .bind_edit(
+            &base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: None,
+                code: "/// Newly added\npub fn third(x: i64) -> i64 {\n    x + 1\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let with_added = apply_patch_set(
+        &base,
+        &[make_patch("p_rs_add_fn", "agent", add_fn.assumes, add_fn.ops)],
+    )
+    .graph;
+    let app_after_add = rs
+        .project(&with_added)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_add,
+        "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    add_base as plus_base,\n    scale_up,\n};\n\n/// First function doc\n#[inline]\npub fn first(x: i64) -> i64 {\n    plus_base(x)\n}\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    scale_up(x)\n}\n\n/// Newly added\npub fn third(x: i64) -> i64 {\n    x + 1\n}\n/* app EOF */\n"
+    );
+
+    let first_id = with_added
+        .find_by_module_and_name("app", "first")
+        .unwrap()
+        .id
+        .clone();
+    let after_rm_first = apply_patch_set(
+        &with_added,
+        &[make_patch(
+            "p_rs_rm_first",
+            "agent",
+            vec![],
+            vec![GraphOp::RemoveNode { node_id: first_id }],
+        )],
+    )
+    .graph;
+    let app_after_rm_first = rs
+        .project(&after_rm_first)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_rm_first,
+        "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    scale_up,\n};\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    scale_up(x)\n}\n\n/// Newly added\npub fn third(x: i64) -> i64 {\n    x + 1\n}\n/* app EOF */\n"
+    );
+
+    let add_base_id = base
+        .find_by_module_and_name("util", "add_base")
+        .unwrap()
+        .id
+        .clone();
+    let scale_up_id = base
+        .find_by_module_and_name("util", "scale_up")
+        .unwrap()
+        .id
+        .clone();
+
+    let renamed_alias = apply_patch_set(
+        &base,
+        &[make_patch(
+            "p_rs_ren_alias",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: add_base_id,
+                new_name: "sum_base".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let proj_ren = rs.project(&renamed_alias).unwrap();
+    let app_after_alias_ren = &proj_ren
+        .iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_alias_ren,
+        "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    sum_base as plus_base,\n    scale_up,\n};\n\n/// First function doc\n#[inline]\npub fn first(x: i64) -> i64 {\n    plus_base(x)\n}\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    scale_up(x)\n}\n/* app EOF */\n"
+    );
+    let util_after_ren = &proj_ren
+        .iter()
+        .find(|m| m.module_name == "util")
+        .unwrap()
+        .code;
+    assert_eq!(
+        util_after_ren,
+        "// Utility header\r\n\r\npub const BASE: i64 = 5;\r\n\r\n/// Adds base offset\r\npub fn sum_base(x: i64) -> i64 {\r\n    x   +   BASE\r\n}\r\n\r\npub fn scale_up(x: i64) -> i64 {\r\n    x * 3\r\n}\r\n"
+    );
+
+    let moved_and_renamed = apply_patch_set(
+        &renamed_alias,
+        &[make_patch(
+            "p_rs_move_scale",
+            "agent",
+            vec![],
+            vec![
+                GraphOp::MoveNode {
+                    node_id: scale_up_id.clone(),
+                    target_module: "extra".to_string(),
+                    target_file_path: Some("extra.rs".to_string()),
+                },
+                GraphOp::RenameSymbol {
+                    node_id: scale_up_id,
+                    new_name: "triple_val".to_string(),
+                },
+            ],
+        )],
+    )
+    .graph;
+    let proj_mv = rs.project(&moved_and_renamed).unwrap();
+    let util_after_mv = &proj_mv.iter().find(|m| m.module_name == "util").unwrap().code;
+    let extra_after_mv = &proj_mv.iter().find(|m| m.module_name == "extra").unwrap().code;
+    let app_after_mv = &proj_mv.iter().find(|m| m.module_name == "app").unwrap().code;
+    let qual_after_mv = &proj_mv.iter().find(|m| m.module_name == "qual").unwrap().code;
+
+    assert_eq!(
+        util_after_mv,
+        "// Utility header\r\n\r\npub const BASE: i64 = 5;\r\n\r\n/// Adds base offset\r\npub fn sum_base(x: i64) -> i64 {\r\n    x   +   BASE\r\n}\r\n"
+    );
+    assert_eq!(
+        extra_after_mv,
+        "// Extra helpers\n\npub fn bonus(x: i64) -> i64 {\n    x + 10\n}\n\npub fn triple_val(x: i64) -> i64 {\n    x * 3\n}\n/* extra EOF */\n"
+    );
+    assert_eq!(
+        app_after_mv,
+        "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    sum_base as plus_base,\n};\nuse crate::extra::triple_val;\n\n/// First function doc\n#[inline]\npub fn first(x: i64) -> i64 {\n    plus_base(x)\n}\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    triple_val(x)\n}\n/* app EOF */\n"
+    );
+    assert_eq!(
+        qual_after_mv,
+        "// Qualified caller\n\npub fn run_qual(x: i64) -> i64 {\n    crate::extra::triple_val(x)\n}\n"
+    );
+
+    let add_crlf_fn = rs
+        .bind_edit(
+            &moved_and_renamed,
+            &LanguageBindRequest {
+                module: "util".to_string(),
+                target_node_id: None,
+                code: "pub fn minus_base(x: i64) -> i64 {\n    x - BASE\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let with_crlf_fn = apply_patch_set(
+        &moved_and_renamed,
+        &[make_patch(
+            "p_rs_add_crlf",
+            "agent",
+            add_crlf_fn.assumes,
+            add_crlf_fn.ops,
+        )],
+    )
+    .graph;
+    let util_with_crlf_fn = rs
+        .project(&with_crlf_fn)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "util")
+        .unwrap()
+        .code;
+    assert_eq!(
+        util_with_crlf_fn,
+        "// Utility header\r\n\r\npub const BASE: i64 = 5;\r\n\r\n/// Adds base offset\r\npub fn sum_base(x: i64) -> i64 {\r\n    x   +   BASE\r\n}\r\n\r\npub fn minus_base(x: i64) -> i64 {\r\n    x - BASE\r\n}\r\n"
+    );
+
+    let collision_rename = apply_patch_set(
+        &base,
+        &[make_patch(
+            "p_rs_collide",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: base
+                    .find_by_module_and_name("util", "scale_up")
+                    .unwrap()
+                    .id
+                    .clone(),
+                new_name: "second".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let app_collide = rs
+        .project(&collision_rename)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_collide,
+        "// App copyright header\n#![allow(dead_code)]\n//! App module docs\n\nuse crate::util::{\n    add_base as plus_base,\n    second as scale_up,\n};\n\n/// First function doc\n#[inline]\npub fn first(x: i64) -> i64 {\n    plus_base(x)\n}\n\n/// Second function doc\npub fn second(x: i64) -> i64 {\n    scale_up(x)\n}\n/* app EOF */\n"
+    );
+
+    let ver = rs
+        .verify(
+            &with_crlf_fn,
+            &[Witness {
+                id: "w_rs_inc".to_string(),
+                description: "incrementally projected Rust crate compiles and passes witnesses"
+                    .to_string(),
+                target_nodes: vec![],
+                code: "assert_eq!(first(10), 15);\nassert_eq!(second(4), 12);\nassert_eq!(run_qual(4), 12);\nassert_eq!(minus_base(9), 4);"
+                    .to_string(),
+            }],
+        )
+        .unwrap();
+    assert!(ver.ok, "{ver:?}");
+
+    let ver_collide = rs
+        .verify(
+            &collision_rename,
+            &[Witness {
+                id: "w_rs_collide".to_string(),
+                description: "collision-avoiding import alias compiles and runs".to_string(),
+                target_nodes: vec![],
+                code: "assert_eq!(crate::app::second(4), 12);".to_string(),
+            }],
+        )
+        .unwrap();
+    assert!(ver_collide.ok, "{ver_collide:?}");
+}
+
+#[test]
+fn ts_incremental_projection_exact_bytes_add_remove_first_rename_move_crlf_and_verify() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let util_src = "/* Util copyright */\r\n\r\nexport function helper(n: number): number {\r\n  return   n + 1;\r\n}\r\n\r\nexport function formatVal(n: number): string {\r\n  return `#${n}`;\r\n}\r\n\r\nexport function extraUtil(n: number): number {\r\n  return n * 4;\r\n}\r\n";
+    let extra_src = "/* Extra header */\n\nexport function bonus(n: number): number {\n  return n + 10;\n}\n/* extra EOF */\n";
+    let polyfill_src = "export const POLYFILLED = true;\n";
+    let app_src = "/* App license */\n\"use client\";\n\nimport {\n  helper as runHelper,\n  formatVal,\n} from './util.ts';\nimport './polyfill.ts';\n\n/** First export doc */\nexport function first(x: number): number {\n  return runHelper(x);\n}\n\n/** Second export doc */\nexport function second(x: number): string {\n  return formatVal(x);\n}\n/* app EOF */\n";
+
+    fs::write(dir.path().join("util.ts"), util_src).unwrap();
+    fs::write(dir.path().join("extra.ts"), extra_src).unwrap();
+    fs::write(dir.path().join("polyfill.ts"), polyfill_src).unwrap();
+    fs::write(dir.path().join("app.ts"), app_src).unwrap();
+
+    let ts = TypeScriptLanguageAdapter;
+    let base = ts.ingest(dir.path()).unwrap().graph;
+
+    let add_fn = ts
+        .bind_edit(
+            &base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: None,
+                code: "/** Third export */\nexport function third(x: number): number {\n  return extraUtil(x);\n}"
+                    .to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let with_added = apply_patch_set(
+        &base,
+        &[make_patch("p_ts_add_fn", "agent", add_fn.assumes, add_fn.ops)],
+    )
+    .graph;
+    let app_after_add = ts
+        .project(&with_added)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_add,
+        "/* App license */\n\"use client\";\n\nimport {\n  helper as runHelper,\n  formatVal,\n  extraUtil,\n} from './util.ts';\nimport './polyfill.ts';\n\n/** First export doc */\nexport function first(x: number): number {\n  return runHelper(x);\n}\n\n/** Second export doc */\nexport function second(x: number): string {\n  return formatVal(x);\n}\n\n/** Third export */\nexport function third(x: number): number {\n  return extraUtil(x);\n}\n/* app EOF */\n"
+    );
+
+    let first_id = with_added
+        .find_by_module_and_name("app", "first")
+        .unwrap()
+        .id
+        .clone();
+    let after_rm_first = apply_patch_set(
+        &with_added,
+        &[make_patch(
+            "p_ts_rm_first",
+            "agent",
+            vec![],
+            vec![GraphOp::RemoveNode { node_id: first_id }],
+        )],
+    )
+    .graph;
+    let app_after_rm_first = ts
+        .project(&after_rm_first)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_after_rm_first,
+        "/* App license */\n\"use client\";\n\nimport {\n  formatVal,\n  extraUtil,\n} from './util.ts';\nimport './polyfill.ts';\n\n/** Second export doc */\nexport function second(x: number): string {\n  return formatVal(x);\n}\n\n/** Third export */\nexport function third(x: number): number {\n  return extraUtil(x);\n}\n/* app EOF */\n"
+    );
+
+    let helper_id = base
+        .find_by_module_and_name("util", "helper")
+        .unwrap()
+        .id
+        .clone();
+    let fmt_id = base
+        .find_by_module_and_name("util", "formatVal")
+        .unwrap()
+        .id
+        .clone();
+
+    let renamed_alias = apply_patch_set(
+        &base,
+        &[make_patch(
+            "p_ts_ren_alias",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: helper_id,
+                new_name: "computeHelper".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let proj_ren = ts.project(&renamed_alias).unwrap();
+    assert_eq!(
+        proj_ren.iter().find(|m| m.module_name == "app").unwrap().code,
+        "/* App license */\n\"use client\";\n\nimport {\n  computeHelper as runHelper,\n  formatVal,\n} from './util.ts';\nimport './polyfill.ts';\n\n/** First export doc */\nexport function first(x: number): number {\n  return runHelper(x);\n}\n\n/** Second export doc */\nexport function second(x: number): string {\n  return formatVal(x);\n}\n/* app EOF */\n"
+    );
+    assert_eq!(
+        proj_ren.iter().find(|m| m.module_name == "util").unwrap().code,
+        "/* Util copyright */\r\n\r\nexport function computeHelper(n: number): number {\r\n  return   n + 1;\r\n}\r\n\r\nexport function formatVal(n: number): string {\r\n  return `#${n}`;\r\n}\r\n\r\nexport function extraUtil(n: number): number {\r\n  return n * 4;\r\n}\r\n"
+    );
+
+    let moved_and_renamed = apply_patch_set(
+        &renamed_alias,
+        &[make_patch(
+            "p_ts_mv_fmt",
+            "agent",
+            vec![],
+            vec![
+                GraphOp::MoveNode {
+                    node_id: fmt_id.clone(),
+                    target_module: "extra".to_string(),
+                    target_file_path: Some("extra.ts".to_string()),
+                },
+                GraphOp::RenameSymbol {
+                    node_id: fmt_id,
+                    new_name: "renderTag".to_string(),
+                },
+            ],
+        )],
+    )
+    .graph;
+    let proj_mv = ts.project(&moved_and_renamed).unwrap();
+    assert_eq!(
+        proj_mv.iter().find(|m| m.module_name == "util").unwrap().code,
+        "/* Util copyright */\r\n\r\nexport function computeHelper(n: number): number {\r\n  return   n + 1;\r\n}\r\n\r\nexport function extraUtil(n: number): number {\r\n  return n * 4;\r\n}\r\n"
+    );
+    assert_eq!(
+        proj_mv.iter().find(|m| m.module_name == "extra").unwrap().code,
+        "/* Extra header */\n\nexport function bonus(n: number): number {\n  return n + 10;\n}\n\nexport function renderTag(n: number): string {\n  return `#${n}`;\n}\n/* extra EOF */\n"
+    );
+    assert_eq!(
+        proj_mv.iter().find(|m| m.module_name == "app").unwrap().code,
+        "/* App license */\n\"use client\";\n\nimport {\n  computeHelper as runHelper,\n} from './util.ts';\nimport { renderTag } from './extra.ts';\nimport './polyfill.ts';\n\n/** First export doc */\nexport function first(x: number): number {\n  return runHelper(x);\n}\n\n/** Second export doc */\nexport function second(x: number): string {\n  return renderTag(x);\n}\n/* app EOF */\n"
+    );
+
+    let collision_rename = apply_patch_set(
+        &base,
+        &[make_patch(
+            "p_ts_collide",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: base
+                    .find_by_module_and_name("util", "formatVal")
+                    .unwrap()
+                    .id
+                    .clone(),
+                new_name: "second".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let app_collide = ts
+        .project(&collision_rename)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        app_collide,
+        "/* App license */\n\"use client\";\n\nimport {\n  helper as runHelper,\n  second as formatVal,\n} from './util.ts';\nimport './polyfill.ts';\n\n/** First export doc */\nexport function first(x: number): number {\n  return runHelper(x);\n}\n\n/** Second export doc */\nexport function second(x: number): string {\n  return formatVal(x);\n}\n/* app EOF */\n"
+    );
+
+    let ver = ket_lang::verify_ts_syntax_and_witnesses(
+        &moved_and_renamed,
+        &[Witness {
+            id: "w_ts_inc".to_string(),
+            description: "incrementally projected TypeScript modules parse and run".to_string(),
+            target_nodes: vec![],
+            code: "if (first(5) !== 6 || second(7) !== '#7') { throw new Error('unexpected result'); }"
+                .to_string(),
+        }],
+    )
+    .unwrap();
+    assert!(ver.ok, "{ver:?}");
+
+    let ver_collide = ket_lang::verify_ts_syntax_and_witnesses(
+        &collision_rename,
+        &[Witness {
+            id: "w_ts_collide".to_string(),
+            description: "collision-avoiding TS import alias parses and runs".to_string(),
+            target_nodes: vec![],
+            code: "if (second(9) !== '#9') { throw new Error('unexpected collide result'); }"
+                .to_string(),
+        }],
+    )
+    .unwrap();
+    assert!(ver_collide.ok, "{ver_collide:?}");
+}
+
+#[test]
+fn ts_and_rust_incremental_legacy_fallback_and_repeated_projection_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+
+    fs::write(
+        dir.path().join("util.ts"),
+        "export function helper(n: number): number {\n  return n + 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.ts"),
+        "/* header */\nimport { helper } from './util.ts';\n\nexport function first(x: number): number {\n  return helper(x);\n}\n\nexport function second(x: number): number {\n  return x * 2;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/util.rs"),
+        "pub fn helper(n: i64) -> i64 {\n    n + 1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/app.rs"),
+        "// header\nuse crate::util::helper;\n\npub fn first(x: i64) -> i64 {\n    helper(x)\n}\n\npub fn second(x: i64) -> i64 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+
+    let ts = TypeScriptLanguageAdapter;
+    let rs = RustLanguageAdapter;
+    let ts_base = ts.ingest(dir.path()).unwrap().graph;
+    let rs_base = rs.ingest(&dir.path().join("src")).unwrap().graph;
+
+    let ts_add = ts
+        .bind_edit(
+            &ts_base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: None,
+                code: "export function third(x: number): number {\n  return x + 3;\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let ts_mut = apply_patch_set(
+        &ts_base,
+        &[make_patch("p_ts_rep", "agent", ts_add.assumes, ts_add.ops)],
+    )
+    .graph;
+
+    let ts_proj_1 = ts.project(&ts_mut).unwrap();
+    let ts_proj_2 = ts.project(&ts_mut).unwrap();
+    assert_eq!(ts_proj_1, ts_proj_2);
+
+    let reexport_ts = tempfile::tempdir().unwrap();
+    ts.export_to_dir(&ts_mut, reexport_ts.path()).unwrap();
+    let reingested_ts = ts.ingest(reexport_ts.path()).unwrap().graph;
+    let ts_proj_after_reingest = ts.project(&reingested_ts).unwrap();
+    for orig in &ts_proj_1 {
+        let again = ts_proj_after_reingest
+            .iter()
+            .find(|m| m.module_name == orig.module_name)
+            .unwrap();
+        assert_eq!(again.code, orig.code);
+    }
+
+    let rs_add = rs
+        .bind_edit(
+            &rs_base,
+            &LanguageBindRequest {
+                module: "app".to_string(),
+                target_node_id: None,
+                code: "pub fn third(x: i64) -> i64 {\n    x + 3\n}".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let rs_mut = apply_patch_set(
+        &rs_base,
+        &[make_patch("p_rs_rep", "agent", rs_add.assumes, rs_add.ops)],
+    )
+    .graph;
+    let rs_proj_1 = rs.project(&rs_mut).unwrap();
+    let rs_proj_2 = rs.project(&rs_mut).unwrap();
+    assert_eq!(rs_proj_1, rs_proj_2);
+
+    let rust_export_dir = tempfile::tempdir().unwrap();
+    rs.export_to_dir(&rs_mut, rust_export_dir.path()).unwrap();
+    let rust_reingested = rs.ingest(rust_export_dir.path()).unwrap().graph;
+    let rs_proj_after_reingest = rs.project(&rust_reingested).unwrap();
+    for orig in &rs_proj_1 {
+        let again = rs_proj_after_reingest
+            .iter()
+            .find(|m| m.module_name == orig.module_name)
+            .unwrap();
+        assert_eq!(again.code, orig.code);
+    }
+
+    let mut legacy_no_layout_nodes: Vec<ket_core::SemanticNode> =
+        ts_mut.nodes.values().cloned().collect();
+    for n in &mut legacy_no_layout_nodes {
+        n.source_layout = None;
+    }
+    let legacy_ts_graph = ket_core::SemanticGraph::new(legacy_no_layout_nodes);
+    let legacy_ts_code = ts
+        .project(&legacy_ts_graph)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
     assert!(
-        rs_app_ren_dep.contains("use crate::util::compute_helper;")
-            && rs_app_ren_dep.contains("compute_helper(x)")
-            && !rs_app_ren_dep.contains("use crate::util::helper;"),
-        "expected Rust caller import updated after target rename:\n{rs_app_ren_dep}"
+        legacy_ts_code.contains("import { helper } from \"./util.ts\";")
+            && legacy_ts_code.contains("export function third("),
+        "expected legacy no-layout fallback to project validly:\n{legacy_ts_code}"
+    );
+
+    let mut legacy_pr321_nodes: Vec<ket_core::SemanticNode> =
+        rs_base.nodes.values().cloned().collect();
+    for n in &mut legacy_pr321_nodes {
+        if let Some(ref mut layout) = n.source_layout {
+            if let Some(hdr) = layout.file_header.take() {
+                layout.prefix = format!("{hdr}{}", layout.prefix);
+            }
+            layout.header_sep = None;
+            if let Some(suf) = layout.file_suffix.take() {
+                layout.suffix = suf;
+            }
+            layout.node_projection_digest = None;
+            for dep in &mut layout.import_deps {
+                dep.local_name = None;
+                dep.specifier = None;
+            }
+        }
+    }
+    if let Some(last_id) = rs_base
+        .get_nodes_by_module("app")
+        .into_iter()
+        .max_by_key(|n| n.order_rank.unwrap_or(0))
+        .map(|n| n.id.clone())
+    {
+        if let Some(first_suf) = legacy_pr321_nodes
+            .iter_mut()
+            .find(|n| n.module == "app" && n.source_layout.as_ref().is_some_and(|l| !l.suffix.is_empty()))
+            .and_then(|n| n.source_layout.as_mut())
+            .map(|l| std::mem::take(&mut l.suffix))
+        {
+            if let Some(last_node) = legacy_pr321_nodes.iter_mut().find(|n| n.id == last_id) {
+                if let Some(ref mut l) = last_node.source_layout {
+                    l.suffix = first_suf;
+                }
+            }
+        }
+    }
+    let legacy_pr321_graph = ket_core::SemanticGraph::new(legacy_pr321_nodes);
+    let legacy_pr321_unchanged = rs
+        .project(&legacy_pr321_graph)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert_eq!(
+        legacy_pr321_unchanged,
+        "// header\nuse crate::util::helper;\n\npub fn first(x: i64) -> i64 {\n    helper(x)\n}\n\npub fn second(x: i64) -> i64 {\n    x * 2\n}\n"
+    );
+
+    let legacy_pr321_changed = apply_patch_set(
+        &legacy_pr321_graph,
+        &[make_patch(
+            "p_rs_legacy_ren",
+            "agent",
+            vec![],
+            vec![GraphOp::RenameSymbol {
+                node_id: rs_base
+                    .find_by_module_and_name("util", "helper")
+                    .unwrap()
+                    .id
+                    .clone(),
+                new_name: "calc".to_string(),
+            }],
+        )],
+    )
+    .graph;
+    let legacy_pr321_fallback = rs
+        .project(&legacy_pr321_changed)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.module_name == "app")
+        .unwrap()
+        .code;
+    assert!(
+        legacy_pr321_fallback.contains("use crate::util::calc;")
+            && legacy_pr321_fallback.contains("calc(x)"),
+        "expected legacy PR #321 layout to fall back cleanly on import change:\n{legacy_pr321_fallback}"
+    );
+
+    let tdz_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        tdz_dir.path().join("tdz.ts"),
+        "/* TDZ fixture */\n\nexport const SEED = 1;\n\nexport const DERIVED = SEED + 1;\n",
+    )
+    .unwrap();
+    let tdz_base = ts.ingest(tdz_dir.path()).unwrap().graph;
+    let seed_id = tdz_base
+        .find_by_module_and_name("tdz", "SEED")
+        .unwrap()
+        .id
+        .clone();
+    let add_const = ts
+        .bind_edit(
+            &tdz_base,
+            &LanguageBindRequest {
+                module: "tdz".to_string(),
+                target_node_id: None,
+                code: "export const OFFSET = 10;".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let with_offset = apply_patch_set(
+        &tdz_base,
+        &[make_patch("p_ts_tdz_add", "agent", add_const.assumes, add_const.ops)],
+    )
+    .graph;
+    let edit_seed = ts
+        .bind_edit(
+            &with_offset,
+            &LanguageBindRequest {
+                module: "tdz".to_string(),
+                target_node_id: Some(seed_id),
+                code: "export const SEED = OFFSET + 1;".to_string(),
+                behavior_tags: vec![],
+            },
+        )
+        .unwrap();
+    let tdz_final = apply_patch_set(
+        &with_offset,
+        &[make_patch("p_ts_tdz_edit", "agent", edit_seed.assumes, edit_seed.ops)],
+    )
+    .graph;
+    let tdz_code = ts.project(&tdz_final).unwrap()[0].code.clone();
+    let offset_pos = tdz_code.find("export const OFFSET = 10;").unwrap();
+    let seed_pos = tdz_code.find("export const SEED = OFFSET + 1;").unwrap();
+    assert!(
+        offset_pos < seed_pos,
+        "TDZ-dependent const must fall back to topological ordering before consumer:\n{tdz_code}"
     );
 }

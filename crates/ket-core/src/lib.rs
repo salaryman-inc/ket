@@ -42,12 +42,12 @@ pub use finality::{
     NarrativeEntry, NarrativeLedger,
 };
 pub use graph::{
-    compute_module_projection_digest, extract_contract_refs, extract_node_refs, extract_span_refs,
-    extract_template_refs, format_contract_summary, hash_body, hash_contract, normalize_self_spans,
-    normalize_ws_with_spans, remap_source_layout, remap_symbol_spans, render_contract_signature,
-    render_contract_signature_normalized, render_node_body, render_span_indexed,
-    render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
-    visit_template_refs, SemanticGraph,
+    compute_module_projection_digest, compute_node_projection_digest, extract_contract_refs,
+    extract_node_refs, extract_span_refs, extract_template_refs, format_contract_summary,
+    hash_body, hash_contract, normalize_self_spans, normalize_ws_with_spans, remap_source_layout,
+    remap_symbol_spans, render_contract_signature, render_contract_signature_normalized,
+    render_node_body, render_span_indexed, render_variant_body, resolve_template,
+    visit_contract_refs, visit_graph_op_refs, visit_template_refs, SemanticGraph,
 };
 pub use info_flow::{
     format_info_flow_violations, is_private_lens_node, is_private_lens_scope,
@@ -3143,5 +3143,99 @@ mod tests {
         assert!(mgr.delete_track("eu-prod").is_err());
         assert!(mgr.delete_track("dev").is_err());
         assert!(mgr.delete_track("qa").is_err());
+    }
+
+    #[test]
+    fn module_source_layout_handoff_commutes_across_remove_move_mutate_and_set_projection() {
+        let mut n0 = make_fn("n0", "mod_a", "first", "pub fn first() {}");
+        let mut n1 = make_fn("n1", "mod_a", "second", "pub fn second() {}");
+        let mut n2 = make_fn("n2", "mod_a", "third", "pub fn third() {}");
+        for n in [&mut n0, &mut n1, &mut n2] {
+            n.language = "rs".to_string();
+            n.file_path = Some("src/mod_a.rs".to_string());
+        }
+        let d0 = compute_node_projection_digest(&n0);
+        let d1 = compute_node_projection_digest(&n1);
+        let d2 = compute_node_projection_digest(&n2);
+        n0.source_layout = Some(SourceLayout {
+            prefix: "\n".to_string(),
+            prefix_sep_len: 1,
+            suffix: String::new(),
+            file_header: Some("// header\n".to_string()),
+            header_sep: Some("\n".to_string()),
+            file_suffix: Some("\n".to_string()),
+            module: Some("mod_a".to_string()),
+            file_path: Some("src/mod_a.rs".to_string()),
+            module_node_ids: vec!["n0".into(), "n1".into(), "n2".into()],
+            import_deps: vec![],
+            projection_digest: Some("p".to_string()),
+            node_projection_digest: Some(d0),
+        });
+        n1.source_layout = Some(SourceLayout {
+            prefix: "\n\n".to_string(),
+            prefix_sep_len: 2,
+            node_projection_digest: Some(d1),
+            ..SourceLayout::default()
+        });
+        n2.source_layout = Some(SourceLayout {
+            prefix: "\n\n".to_string(),
+            prefix_sep_len: 2,
+            node_projection_digest: Some(d2),
+            ..SourceLayout::default()
+        });
+        let base = SemanticGraph::new([n0, n1.clone(), n2]);
+
+        let p_rm0 = make_patch("p_rm0", "a", vec![GraphOp::RemoveNode { node_id: "n0".into() }]);
+        let p_rm1 = make_patch("p_rm1", "b", vec![GraphOp::RemoveNode { node_id: "n1".into() }]);
+        let ab = apply_patch_set(&base, &[p_rm0.clone(), p_rm1.clone()]);
+        let ba = apply_patch_set(&base, &[p_rm1, p_rm0.clone()]);
+        assert_eq!(ab.graph.merkle_root_hex(), ba.graph.merkle_root_hex());
+        assert_eq!(
+            ab.graph
+                .get_node("n2")
+                .unwrap()
+                .source_layout
+                .as_ref()
+                .and_then(|l| l.file_header.as_deref()),
+            Some("// header\n")
+        );
+
+        let mut updated_proj = n1.projection();
+        updated_proj.leading_trivia = Some("/// changed".to_string());
+        let p_proj1 = make_patch(
+            "p_proj1",
+            "b",
+            vec![GraphOp::SetProjection {
+                node_id: "n1".into(),
+                projection: updated_proj,
+            }],
+        );
+        let rp_ab = apply_patch_set(&base, &[p_rm0.clone(), p_proj1.clone()]);
+        let rp_ba = apply_patch_set(&base, &[p_proj1, p_rm0.clone()]);
+        assert_eq!(rp_ab.graph.merkle_root_hex(), rp_ba.graph.merkle_root_hex());
+
+        let p_mv1 = make_patch(
+            "p_mv1",
+            "b",
+            vec![GraphOp::MoveNode {
+                node_id: "n1".into(),
+                target_module: "mod_b".into(),
+                target_file_path: Some("src/mod_b.rs".into()),
+            }],
+        );
+        let mv_ab = apply_patch_set(&base, &[p_rm0.clone(), p_mv1.clone()]);
+        let mv_ba = apply_patch_set(&base, &[p_mv1, p_rm0]);
+        assert_eq!(mv_ab.graph.merkle_root_hex(), mv_ba.graph.merkle_root_hex());
+        assert!(mv_ab.graph.get_node("n1").unwrap().source_layout.is_none());
+        assert_eq!(
+            mv_ab
+                .graph
+                .get_node("n2")
+                .unwrap()
+                .source_layout
+                .as_ref()
+                .and_then(|l| l.file_header.as_deref()),
+            Some("// header\n")
+        );
     }
 }

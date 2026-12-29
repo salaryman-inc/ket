@@ -1,12 +1,12 @@
+use crate::incremental::{attach_rust_source_layouts, try_project_incremental_rust_module};
 use crate::rust_scope::{
     bind_rust_body_scoped, extract_rust_contract, parse_rust_source_syn,
     render_rust_node_capture_safe, ParsedRustFile, ParsedRustItem,
 };
 use ket_core::{
-    compute_module_projection_digest, render_contract_signature_normalized, render_span_indexed,
-    resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, SourceImportDep, SourceLayout,
-    SymbolRefTarget,
+    render_contract_signature_normalized, render_span_indexed, resolve_template, Contract, Edge,
+    EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule,
+    SemanticGraph, SemanticNode,
 };
 use ket_lang::registry::{LanguageBindRequest, LanguageBindResult, LanguageIngestOutput};
 use std::collections::{BTreeMap, BTreeSet};
@@ -378,6 +378,7 @@ fn parse_rust_source_fallback(source: &str) -> ParsedRustFile {
                 },
                 order_rank: seq * 100,
                 allow_self_bind,
+                full_start: trim_start,
                 start_offset: trim_start,
                 end_offset: trim_end,
             });
@@ -544,13 +545,14 @@ impl RustStagedParse {
             .rsplit_once("__src__")
             .map_or_else(String::new, |(dir, _)| format!("{dir}__src__"));
         let mut resolved_targets: BTreeMap<NodeId, RustLookupEntry> = BTreeMap::new();
-        let mut imported_targets: BTreeMap<NodeId, RustLookupEntry> = BTreeMap::new();
-        for (im, isym) in parsed.internal_imports.values() {
+        let mut imported_bindings: Vec<(String, String, RustLookupEntry)> = Vec::new();
+        for (local_name, (im, isym)) in &parsed.internal_imports {
             if let Some(entry) = self.global_lookup.get(&format!("{prefix}{im}::{isym}")) {
-                imported_targets.insert(entry.0.clone(), entry.clone());
+                imported_bindings.push((local_name.clone(), im.clone(), entry.clone()));
                 resolved_targets.insert(entry.0.clone(), entry.clone());
             }
         }
+        let header_end_floor = parsed.header_end_floor;
         let mut nodes = Vec::with_capacity(parsed.items.len());
         let mut offsets = Vec::with_capacity(parsed.items.len());
         for (idx, item) in parsed.items.into_iter().enumerate() {
@@ -608,7 +610,7 @@ impl RustStagedParse {
                 vec![]
             };
             let contract = extract_rust_contract(&item.body, &symbol_spans, behavior_tags);
-            offsets.push((item.start_offset, item.end_offset));
+            offsets.push((item.full_start, item.start_offset, item.end_offset));
 
             nodes.push(SemanticNode {
                 id: self_id,
@@ -637,122 +639,16 @@ impl RustStagedParse {
             });
         }
 
-        let layout_valid = !nodes.is_empty() && {
-            let mut cursor = 0usize;
-            nodes.iter().zip(offsets.iter()).all(|(n, &(s, e))| {
-                let ok = s >= cursor
-                    && s <= e
-                    && e <= source.len()
-                    && source.is_char_boundary(s)
-                    && source.is_char_boundary(e)
-                    && source[s..e] == n.body;
-                cursor = e;
-                ok
-            })
-        };
-        if layout_valid {
-            let mut used_ids = BTreeSet::new();
-            let mut dep_set = BTreeSet::new();
-            for n in &nodes {
-                for e in &n.edges {
-                    if let Some((id, target_mod, kind, fp, sym_name)) = resolved_targets.get(&e.to) {
-                        if target_mod != module {
-                            used_ids.insert(id.clone());
-                            dep_set.insert(SourceImportDep {
-                                node_id: id.clone(),
-                                module: target_mod.clone(),
-                                file_path: Some(fp.clone()),
-                                name: sym_name.clone(),
-                                kind: kind.clone(),
-                                used: true,
-                                target_is_body_only: false,
-                            });
-                        }
-                    }
-                }
-                for span in &n.symbol_spans {
-                    if let Some(target_id) = span.target_node_id() {
-                        if let Some((id, target_mod, kind, fp, sym_name)) =
-                            resolved_targets.get(target_id)
-                        {
-                            if target_mod != module {
-                                used_ids.insert(id.clone());
-                                dep_set.insert(SourceImportDep {
-                                    node_id: id.clone(),
-                                    module: target_mod.clone(),
-                                    file_path: Some(fp.clone()),
-                                    name: sym_name.clone(),
-                                    kind: kind.clone(),
-                                    used: true,
-                                    target_is_body_only: false,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            for (id, target_mod, kind, fp, sym_name) in imported_targets.values() {
-                if !used_ids.contains(id) {
-                    dep_set.insert(SourceImportDep {
-                        node_id: id.clone(),
-                        module: target_mod.clone(),
-                        file_path: Some(fp.clone()),
-                        name: sym_name.clone(),
-                        kind: kind.clone(),
-                        used: false,
-                        target_is_body_only: false,
-                    });
-                }
-            }
-            let import_deps: Vec<SourceImportDep> = dep_set.into_iter().collect();
-            let trivially_canonical = nodes.len() == 1
-                && offsets[0].0 == 0
-                && &source[offsets[0].1..] == "\n"
-                && nodes[0].directive.is_none()
-                && nodes[0].leading_trivia.is_none()
-                && nodes[0].external_imports.is_empty()
-                && nodes[0].edges.is_empty()
-                && import_deps.is_empty()
-                && !nodes[0].body.is_empty()
-                && nodes[0].body.trim() == nodes[0].body;
-            if !trivially_canonical {
-                let module_node_ids: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
-                let node_refs: Vec<&SemanticNode> = nodes.iter().collect();
-                let projection_digest = compute_module_projection_digest(&node_refs);
-                let total = nodes.len();
-                let mut cursor = 0usize;
-                for (idx, (node, &(s, e))) in nodes.iter_mut().zip(offsets.iter()).enumerate() {
-                    let prefix = source[cursor..s].to_string();
-                    let suffix = if idx + 1 == total {
-                        source[e..].to_string()
-                    } else {
-                        String::new()
-                    };
-                    cursor = e;
-                    node.source_layout = Some(if idx == 0 {
-                        SourceLayout {
-                            prefix,
-                            suffix,
-                            module: Some(module.to_owned()),
-                            file_path: Some(rel.to_owned()),
-                            module_node_ids: module_node_ids.clone(),
-                            import_deps: import_deps.clone(),
-                            projection_digest: Some(projection_digest.clone()),
-                        }
-                    } else {
-                        SourceLayout {
-                            prefix,
-                            suffix,
-                            module: None,
-                            file_path: None,
-                            module_node_ids: Vec::new(),
-                            import_deps: Vec::new(),
-                            projection_digest: None,
-                        }
-                    });
-                }
-            }
-        }
+        attach_rust_source_layouts(
+            source,
+            module,
+            rel,
+            header_end_floor,
+            &offsets,
+            &mut nodes,
+            &resolved_targets,
+            &imported_bindings,
+        );
         nodes
     }
 
@@ -1183,7 +1079,7 @@ impl crate::Adapter for RustLanguageAdapter {
                 .find_map(|n| n.file_path.clone())
                 .unwrap_or_else(|| format!("src/{module}.rs"));
             if let Some(preserved_code) =
-                try_project_preserved_rust_module(graph, module, &exact_path, &rs_nodes)?
+                try_project_incremental_rust_module(graph, module, &exact_path, &rs_nodes)?
             {
                 out.push(ProjectedModule {
                     module_name: module.clone(),
@@ -1266,188 +1162,4 @@ impl crate::Adapter for RustLanguageAdapter {
         }
         Ok(out)
     }
-}
-
-fn render_rust_node_with_valid_layout(
-    node: &SemanticNode,
-    graph: &SemanticGraph,
-) -> Result<String, String> {
-    if !node.is_span_indexed() || node.symbol_spans.is_empty() {
-        return render_rust_node_capture_safe(node, graph);
-    }
-    let has_cross_module_alias = node.symbol_spans.iter().any(|span| {
-        if let SymbolRefTarget::Node { node_id } = &span.target {
-            if let Some(target) = graph.get_node(node_id) {
-                return target.module != node.module
-                    && span.end <= node.body.len()
-                    && node.body.is_char_boundary(span.start)
-                    && node.body.is_char_boundary(span.end)
-                    && &node.body[span.start..span.end] != target.name.as_str();
-            }
-        }
-        false
-    });
-    if !has_cross_module_alias {
-        return render_rust_node_capture_safe(node, graph);
-    }
-    let mut adjusted = node.clone();
-    adjusted.symbol_spans.retain(|span| {
-        if let SymbolRefTarget::Node { node_id } = &span.target {
-            if let Some(target) = graph.get_node(node_id) {
-                if target.module != node.module
-                    && span.end <= node.body.len()
-                    && node.body.is_char_boundary(span.start)
-                    && node.body.is_char_boundary(span.end)
-                    && &node.body[span.start..span.end] != target.name.as_str()
-                {
-                    return false;
-                }
-            }
-        }
-        true
-    });
-    render_rust_node_capture_safe(&adjusted, graph)
-}
-
-fn try_project_preserved_rust_module(
-    graph: &SemanticGraph,
-    module: &str,
-    exact_path: &str,
-    rs_nodes: &[&SemanticNode],
-) -> Result<Option<String>, String> {
-    if rs_nodes.is_empty()
-        || rs_nodes
-            .iter()
-            .any(|n| n.is_body_only() || n.is_opaque_scope() || n.source_layout.is_none())
-    {
-        return Ok(None);
-    }
-    let by_id: BTreeMap<&str, &SemanticNode> =
-        rs_nodes.iter().map(|n| (n.id.as_str(), *n)).collect();
-    let Some(head_layout) = rs_nodes
-        .iter()
-        .filter_map(|n| n.source_layout.as_ref())
-        .find(|l| {
-            !l.module_node_ids.is_empty()
-                && l.module.as_deref() == Some(module)
-                && l.file_path.as_deref() == Some(exact_path)
-        })
-    else {
-        return Ok(None);
-    };
-    if head_layout.module_node_ids.len() != rs_nodes.len() {
-        return Ok(None);
-    }
-    let mut ordered_nodes = Vec::with_capacity(rs_nodes.len());
-    let mut seen_ids = BTreeSet::new();
-    for id in &head_layout.module_node_ids {
-        let Some(&node) = by_id.get(id.as_str()) else {
-            return Ok(None);
-        };
-        if !seen_ids.insert(id.as_str()) || node.file_path.as_deref() != Some(exact_path) {
-            return Ok(None);
-        }
-        ordered_nodes.push(node);
-    }
-    if head_layout.projection_digest.as_deref()
-        != Some(compute_module_projection_digest(&ordered_nodes).as_str())
-    {
-        return Ok(None);
-    }
-
-    let mut current_used_deps = BTreeSet::new();
-    for n in &ordered_nodes {
-        for e in &n.edges {
-            if e.to.starts_with("effect:") {
-                continue;
-            }
-            let Some(target) = graph.get_node(&e.to) else {
-                return Ok(None);
-            };
-            if target.is_opaque_scope() {
-                return Ok(None);
-            }
-            if target.language == "rs"
-                && target.kind != NodeKind::Asset
-                && !target.kind.is_polyglot_resource()
-                && !target.kind.is_secret()
-                && target.module != module
-            {
-                current_used_deps.insert(SourceImportDep {
-                    node_id: target.id.clone(),
-                    module: target.module.clone(),
-                    file_path: target.file_path.clone(),
-                    name: target.name.clone(),
-                    kind: target.kind.clone(),
-                    used: true,
-                    target_is_body_only: target.is_body_only(),
-                });
-            }
-        }
-        for span in &n.symbol_spans {
-            if let Some(target_id) = span.target_node_id() {
-                let Some(target) = graph.get_node(target_id) else {
-                    return Ok(None);
-                };
-                if target.is_opaque_scope() {
-                    return Ok(None);
-                }
-                if target.language == "rs"
-                    && target.kind != NodeKind::Asset
-                    && !target.kind.is_polyglot_resource()
-                    && !target.kind.is_secret()
-                    && target.module != module
-                {
-                    current_used_deps.insert(SourceImportDep {
-                        node_id: target.id.clone(),
-                        module: target.module.clone(),
-                        file_path: target.file_path.clone(),
-                        name: target.name.clone(),
-                        kind: target.kind.clone(),
-                        used: true,
-                        target_is_body_only: target.is_body_only(),
-                    });
-                }
-            }
-        }
-    }
-
-    let mut recorded_used_deps = BTreeSet::new();
-    for dep in &head_layout.import_deps {
-        if dep.used {
-            recorded_used_deps.insert(dep.clone());
-        } else {
-            let Some(target) = graph.get_node(&dep.node_id) else {
-                return Ok(None);
-            };
-            if target.is_opaque_scope()
-                || target.language != "rs"
-                || target.module != dep.module
-                || target.file_path != dep.file_path
-                || target.name != dep.name
-                || target.kind != dep.kind
-                || target.is_body_only() != dep.target_is_body_only
-            {
-                return Ok(None);
-            }
-        }
-    }
-    if current_used_deps != recorded_used_deps {
-        return Ok(None);
-    }
-
-    let mut code = String::new();
-    let total = ordered_nodes.len();
-    for (idx, node) in ordered_nodes.into_iter().enumerate() {
-        let layout = node
-            .source_layout
-            .as_ref()
-            .ok_or_else(|| "Missing source layout".to_string())?;
-        code.push_str(&layout.prefix);
-        code.push_str(&render_rust_node_with_valid_layout(node, graph)?);
-        if idx + 1 == total {
-            code.push_str(&layout.suffix);
-        }
-    }
-    Ok(Some(code))
 }

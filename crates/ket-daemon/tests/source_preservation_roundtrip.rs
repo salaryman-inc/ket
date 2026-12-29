@@ -206,3 +206,102 @@ fn body_only_and_opaque_confidentiality_clear_plaintext_layout_and_restore_on_de
         rs_secret_src
     );
 }
+
+#[test]
+fn persisted_checkout_without_original_files_projects_incremental_rs_and_ts_edits() {
+    let src = tempdir().unwrap();
+    let store = tempdir().unwrap();
+    let home = tempdir().unwrap();
+
+    fs::create_dir_all(src.path().join("web")).unwrap();
+    fs::create_dir_all(src.path().join("core/src")).unwrap();
+
+    let ts_util = "/* Util */\r\n\r\nexport function helper(x: number): number {\r\n  return x * 2;\r\n}\r\n";
+    let ts_main = "/* Main header */\r\n\"use client\";\r\n\r\nimport {\r\n  helper as dbl,\r\n} from './util';\r\n\r\n/** First fn */\r\nexport function first(x: number): number {\r\n  return dbl(x);\r\n}\r\n\r\n/** Second fn */\r\nexport function second(x: number): number {\r\n  return x + 1;\r\n}\r\n/* EOF */";
+    let rs_rate = "// Rate module\n\npub const RATE: i64 = 7;\n";
+    let rs_calc = "// Calc header\n#![allow(dead_code)]\n\nuse crate::rate::RATE;\n\n/// First rust fn\n#[inline]\npub fn first(x: i64) -> i64 {\n    x * RATE\n}\n\n/// Second rust fn\npub fn second(x: i64) -> i64 {\n    x + RATE\n}\n/* rs EOF */\n";
+
+    fs::write(src.path().join("web/util.ts"), ts_util).unwrap();
+    fs::write(src.path().join("web/main.ts"), ts_main).unwrap();
+    fs::write(src.path().join("core/src/rate.rs"), rs_rate).unwrap();
+    fs::write(src.path().join("core/src/calc.rs"), rs_calc).unwrap();
+
+    init_ket_workspace_in(store.path(), "alice", Some(home.path())).unwrap();
+    let ws = KetWorkspaceServer::new(src.path(), Some(store.path().to_path_buf()), McpProfile::Full)
+        .unwrap()
+        .with_key_home(home.path());
+    drop(ws);
+    drop(src);
+
+    let empty_src = tempdir().unwrap();
+    let reopened = KetWorkspaceServer::new(
+        empty_src.path(),
+        Some(store.path().to_path_buf()),
+        McpProfile::Full,
+    )
+    .unwrap()
+    .with_key_home(home.path());
+
+    let ts_first_id = reopened
+        .repo
+        .graph
+        .find_by_module_and_name("web__main", "first")
+        .unwrap()
+        .id
+        .clone();
+    let rs_first_id = reopened
+        .repo
+        .graph
+        .find_by_module_and_name("core__src__calc", "first")
+        .unwrap()
+        .id
+        .clone();
+    let rs_rate_id = reopened
+        .repo
+        .graph
+        .find_by_module_and_name("core__src__rate", "RATE")
+        .unwrap()
+        .id
+        .clone();
+
+    let mut mutated = reopened.repo.graph.clone();
+    mutated
+        .apply_op(&ket_core::GraphOp::RemoveNode {
+            node_id: ts_first_id,
+        })
+        .unwrap();
+    mutated
+        .apply_op(&ket_core::GraphOp::RemoveNode {
+            node_id: rs_first_id,
+        })
+        .unwrap();
+    mutated
+        .apply_op(&ket_core::GraphOp::RenameSymbol {
+            node_id: rs_rate_id,
+            new_name: "TAX_RATE".to_string(),
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    reopened
+        .registry
+        .export_polyglot_graph(&mutated, out.path())
+        .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(out.path().join("web/main.ts")).unwrap(),
+        "/* Main header */\r\n\"use client\";\r\n\r\n/** Second fn */\r\nexport function second(x: number): number {\r\n  return x + 1;\r\n}\r\n/* EOF */"
+    );
+    assert_eq!(
+        fs::read_to_string(out.path().join("core/src/calc.rs")).unwrap(),
+        "// Calc header\n#![allow(dead_code)]\n\nuse crate::rate::TAX_RATE;\n\n/// Second rust fn\npub fn second(x: i64) -> i64 {\n    x + TAX_RATE\n}\n/* rs EOF */\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.path().join("core/src/rate.rs")).unwrap(),
+        "// Rate module\n\npub const TAX_RATE: i64 = 7;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(out.path().join("web/util.ts")).unwrap(),
+        ts_util
+    );
+}
