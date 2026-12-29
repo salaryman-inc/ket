@@ -253,3 +253,62 @@ fn worker_cannot_escape_input_or_forge_graph_changes() {
         assert!(!outside.exists());
     }
 }
+
+#[test]
+fn layouts_require_explicit_grants_and_lossless_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (id, ext, body, records) in [
+        (
+            "structured",
+            ".json",
+            "{\"price\":1}",
+            r#"[{"keyPath":"price","order":1,"valueType":"number","valueRaw":"2"}]"#,
+        ),
+        (
+            "markdown",
+            ".md",
+            "# Title\n",
+            r#"[{"key":"intro","kind":"section","signature":"intro","body":"wrong","orderRank":100}]"#,
+        ),
+    ] {
+        let source = SOURCE
+            .replace("id=\"records\"", &format!("id=\"{id}\""))
+            .replace(".records", ext)
+            .replace("operations=[", "operations=[\"layout\", ")
+            .replace(
+                "    data = b",
+                &format!("    return {records}\n    data = b"),
+            );
+        let path = tmp.path().join(format!("{id}.py"));
+        fs::write(&path, &source).unwrap();
+        let pin = ExternalLanguagePluginPin {
+            id: id.into(),
+            extensions: vec![ext.into()],
+            entry_path: path.display().to_string(),
+            expected_sha512: sha512_hex(source.as_bytes()),
+        };
+        let worker =
+            || ExternalPluginAdapter::new_resource(pin.clone(), SandboxPolicy::default()).unwrap();
+        assert!(Handler::new(worker(), 1, 1, &["resource".into()].into()).is_err());
+        let handler = Handler::new(
+            worker(),
+            1,
+            1,
+            &["resource".into(), "resource.layout".into()].into(),
+        )
+        .unwrap();
+        let error = handler
+            .ingest(&ket_lang::ResourceIngestInput {
+                relative_path: &format!("demo{ext}"),
+                bytes: body.as_bytes(),
+                media_type: "",
+                chunk_store: None,
+                codec_registry: &StorageCodecRegistry::default(),
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("changed the input") || error.contains("Invalid prose partition"),
+            "{error}"
+        );
+    }
+}

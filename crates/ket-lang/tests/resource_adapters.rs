@@ -343,7 +343,10 @@ fn lazy_resource_registry_routes_by_ext_media_magic_storage_codec_and_opaque_fal
 
 #[test]
 fn structured_json_commutes_disjoint_keys_preserves_order_and_superposes_colliding_keys() {
-    let reg = create_default_resource_registry();
+    json_fixture(&create_default_resource_registry());
+}
+
+fn json_fixture(reg: &ResourceRegistry) {
     let codecs = StorageCodecRegistry::default();
     let original = "{\n  \"name\": \"ket-demo\",\n  \"version\": \"1.0.0\",\n  \"description\": \"initial\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\"\n  },\n  \"dependencies\": {\n    \"react\": \"^19.0.0\"\n  }\n}\n";
 
@@ -431,7 +434,10 @@ fn structured_json_commutes_disjoint_keys_preserves_order_and_superposes_collidi
 
 #[test]
 fn structured_toml_and_yaml_preserve_comments_commute_disjoint_keys_and_superpose_collisions() {
-    let reg = create_default_resource_registry();
+    toml_fixture(&create_default_resource_registry());
+}
+
+fn toml_fixture(reg: &ResourceRegistry) {
     let codecs = StorageCodecRegistry::default();
 
     let cargo_toml = "# Workspace package manifest\n[package]\nname = \"demo\" # crate name\nversion = \"0.1.0\" # release version\nedition = \"2021\"\n\n# Runtime dependencies\n[dependencies]\nserde = \"1\"\n";
@@ -565,8 +571,12 @@ fn structured_toml_and_yaml_preserve_comments_commute_disjoint_keys_and_superpos
 }
 
 #[test]
-fn structured_csv_commutes_disjoint_rows_and_columns_superposes_same_cell_and_offloads_large_datasets() {
-    let reg = create_default_resource_registry();
+fn structured_csv_commutes_disjoint_rows_and_columns_superposes_same_cell_and_offloads_large_datasets(
+) {
+    csv_fixture(&create_default_resource_registry());
+}
+
+fn csv_fixture(reg: &ResourceRegistry) {
     let codecs = StorageCodecRegistry::default();
     let csv = "sku,name,price,currency\r\nsku_1,Widget,100,USD\r\nsku_2,Gadget,250,USD\r\n";
 
@@ -665,6 +675,10 @@ fn structured_csv_commutes_disjoint_rows_and_columns_superposes_same_cell_and_of
 
 #[test]
 fn markdown_prose_commutes_disjoint_sections_links_edges_and_detects_or_rewrites_moved_refs() {
+    prose_fixture(&Arc::new(create_default_resource_registry()));
+}
+
+fn prose_fixture(res_reg: &Arc<ResourceRegistry>) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -684,7 +698,6 @@ fn markdown_prose_commutes_disjoint_sections_links_edges_and_detects_or_rewrites
 
     let store = ChunkStore::open(root).unwrap();
     let codecs = StorageCodecRegistry::default();
-    let res_reg = Arc::new(create_default_resource_registry());
     let lang_reg = create_default_language_registry().with_resource_registry(res_reg.clone());
     let ingested = lang_reg
         .ingest_polyglot_repo_with_store(root, Some(&store), &codecs)
@@ -863,7 +876,10 @@ fn markdown_prose_commutes_disjoint_sections_links_edges_and_detects_or_rewrites
 
 #[test]
 fn structured_locale_parity_and_json_schema_contracts_fail_closed_and_surface_causal_conflicts() {
-    let reg = create_default_resource_registry();
+    contracts_fixture(&create_default_resource_registry());
+}
+
+fn contracts_fixture(reg: &ResourceRegistry) {
     let codecs = StorageCodecRegistry::default();
 
     let en_json = "{\n  \"auth\": {\n    \"login\": \"Sign in\",\n    \"logout\": \"Sign out\"\n  }\n}\n";
@@ -942,4 +958,148 @@ fn structured_locale_parity_and_json_schema_contracts_fail_closed_and_surface_ca
             && w.error
                 .as_deref()
                 .is_some_and(|e| e.contains("port") && e.contains("integer"))));
+}
+
+fn external_registry(ids: &[&str]) -> ResourceRegistry {
+    use ket_lang::{
+        plugin::resource::Handler, ExternalLanguagePluginPin, ExternalPluginAdapter, SandboxPolicy,
+    };
+    use std::{env, path::Path};
+    let mut registry = create_default_resource_registry();
+    for &id in ids {
+        let path = Path::new(&env::var_os("KET_RESOURCE_BIN_DIR").unwrap())
+            .join(format!("{id}{}", env::consts::EXE_SUFFIX));
+        let extensions: Vec<String> = registry
+            .get_adapter(id)
+            .unwrap()
+            .extensions()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let pin = ExternalLanguagePluginPin {
+            id: id.into(),
+            extensions: extensions.clone(),
+            expected_sha512: sha512_hex(&fs::read(&path).unwrap()),
+            entry_path: path.display().to_string(),
+        };
+        let handler = Arc::new(
+            Handler::new(
+                ExternalPluginAdapter::new_resource(pin, SandboxPolicy::default()).unwrap(),
+                1,
+                1,
+                &["resource".into(), "resource.layout".into()].into(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(handler.id(), id);
+        registry.register_plugin(
+            id.into(),
+            true,
+            move |name, _| extensions.iter().any(|ext| name.ends_with(ext)),
+            move || Ok(Arc::clone(&handler)),
+        );
+    }
+    registry
+}
+
+#[test]
+#[ignore = "requires release resource workers"]
+fn official_resource_parity() {
+    let reg = Arc::new(external_registry(&["structured", "markdown"]));
+    json_fixture(&reg);
+    toml_fixture(&reg);
+    csv_fixture(&reg);
+    contracts_fixture(&reg);
+    prose_fixture(&reg);
+    let builtin = create_default_resource_registry();
+    let codecs = StorageCodecRegistry::default();
+    let mut nodes = vec![];
+    for (path, body) in [
+        ("i18n/en.json", "{\"hello\":1}\n"),
+        ("i18n/ja.json", "{\"missing\":2}\n"),
+        ("data.yml", "price: 1 # note\n"),
+        ("data.toml", "price = 1 # note\n"),
+        ("data.csv", "id,price\r\na,1\r\n"),
+        ("intro.md", "# Title\n\n[Missing](absent.md)\n"),
+        ("guide.mdx", "# Demo\r\n\r\n<Thing price={1}/>\r\n"),
+        ("notes.txt", "first\n\nsecond\n"),
+    ] {
+        let original = body.as_bytes();
+        let actual = reg.ingest_file(path, original, None, &codecs).unwrap();
+        let expected = builtin.ingest_file(path, original, None, &codecs).unwrap();
+        assert_eq!(actual.adapter_id, expected.adapter_id);
+        assert_eq!(actual.nodes, expected.nodes);
+        nodes.extend(actual.nodes);
+        let graph = SemanticGraph::new(nodes.clone());
+        assert_eq!(
+            reg.project_file(&graph, path, None, &codecs)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            original
+        );
+    }
+    let graph = SemanticGraph::new(nodes);
+    let expected = builtin.verify_resources(&graph);
+    assert!(!expected.is_empty());
+    assert_eq!(reg.verify_resources(&graph), expected);
+    let links =
+        |r: &ResourceRegistry| serde_json::to_value(r.extract_contracts(&graph).unwrap()).unwrap();
+    assert_eq!(links(&reg), links(&builtin));
+}
+
+#[test]
+#[ignore = "release benchmark with native workers"]
+fn official_resource_benchmark() {
+    use std::time::Instant;
+    let codecs = StorageCodecRegistry::default();
+    for (id, path, body) in [
+        (
+            "structured",
+            "data.json",
+            format!(
+                "{{{}}}\n",
+                (0..256)
+                    .map(|i| format!("\"k{i}\":{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ),
+        (
+            "markdown",
+            "guide.md",
+            (0..128).fold(String::new(), |mut text, i| {
+                use std::fmt::Write as _;
+                writeln!(text, "# Title {i}\n\nBody {i}").unwrap();
+                text
+            }),
+        ),
+    ] {
+        let edit = body.replace("127", "999");
+        for external in [false, true] {
+            let start = Instant::now();
+            let reg = if external {
+                external_registry(&[id])
+            } else {
+                create_default_resource_registry()
+            };
+            let graph = SemanticGraph::new(
+                reg.ingest_file(path, body.as_bytes(), None, &codecs)
+                    .unwrap()
+                    .nodes,
+            );
+            let cold = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(
+                    reg.bind_edit(&graph, path, edit.as_bytes(), None, &codecs)
+                        .unwrap(),
+                );
+            }
+            println!(
+                "{id} external={external} cold={cold:?} edit={:?}",
+                start.elapsed() / 100
+            );
+        }
+    }
 }

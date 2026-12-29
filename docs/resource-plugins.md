@@ -1,5 +1,7 @@
 # Resource plugins
 
+See [structured data and prose](official-resources.md) for the public layout extension, on-demand installation, migration and native release builds.
+
 Run the two self-contained Python 3 fixtures from the repository root. The test command stages the selected file and uses Ket's normal process sandbox.
 
 ```sh

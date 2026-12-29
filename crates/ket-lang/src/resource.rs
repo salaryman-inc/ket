@@ -47,6 +47,28 @@ pub(crate) fn short_hash(domain: &str, input: &str) -> String {
     hex::encode(h.finalize())[..12].to_string()
 }
 
+/// Schema migrations preserve an Asset root while retaining the layout's child identities.
+pub(crate) fn document_id(
+    graph: &SemanticGraph,
+    path: &str,
+    adapter: &str,
+    default: NodeId,
+) -> NodeId {
+    if graph.get_node(&default).is_some() {
+        return default;
+    }
+    graph
+        .find_by_name(path)
+        .into_iter()
+        .find(|n| {
+            n.kind == NodeKind::ResourceDocument
+                && n.id.starts_with("asset_")
+                && n.file_path.as_deref() == Some(path)
+                && adapter_id_from_language(&n.language) == Some(adapter)
+        })
+        .map_or(default, |n| n.id.clone())
+}
+
 /// Normalize a media type by lowercasing and stripping any `; charset=...` parameters.
 pub fn normalize_media_type(media_type: &str) -> String {
     media_type
@@ -565,6 +587,10 @@ impl ResourceRegistry {
         if id == RESOURCE_ADAPTER_OPAQUE {
             return Ok(self.opaque_fallback.clone());
         }
+        self.local_adapter(id)
+    }
+
+    fn local_adapter(&self, id: &str) -> Result<Arc<dyn ResourceAdapter>, String> {
         if let Some(existing) = self
             .loaded
             .read()
@@ -602,6 +628,24 @@ impl ResourceRegistry {
     }
 
     fn local_adapter_id(
+        &self,
+        relative_path: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Option<String> {
+        let id = self.registered_id(relative_path, media_type, bytes)?;
+        if matches!(
+            id.as_str(),
+            RESOURCE_ADAPTER_MARKDOWN | RESOURCE_ADAPTER_STRUCTURED
+        ) && (self.plugins.contains_key(RESOURCE_ADAPTER_MARKDOWN)
+            || self.plugins.contains_key(RESOURCE_ADAPTER_STRUCTURED))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn registered_id(
         &self,
         relative_path: &str,
         media_type: &str,
@@ -810,12 +854,18 @@ impl ResourceRegistry {
         chunk_store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<Option<ProjectedResource>, String> {
-        if let Some(node) = graph.nodes.values().find(|n| {
-            n.file_path.as_deref() == Some(file_path)
-                && n.language.starts_with(crate::plugin::resource::PREFIX)
-        }) {
-            let id = adapter_id_from_language(&node.language).unwrap();
-            if !self.has_adapter(id) {
+        if let Some(id) = graph
+            .nodes
+            .values()
+            .filter(|n| n.file_path.as_deref() == Some(file_path))
+            .find_map(|n| adapter_id_from_language(&n.language))
+        {
+            if self.plugins.contains_key(id) && self.factories.contains_key(id) {
+                return self
+                    .local_adapter(id)?
+                    .project(graph, file_path, chunk_store, codecs);
+            }
+            if id.starts_with("plugin/") && !self.has_adapter(id) {
                 return crate::plugin::resource::restore(graph, id, file_path, chunk_store, codecs)
                     .map(Some);
             }
@@ -893,7 +943,7 @@ impl ResourceRegistry {
                     || infer_media_type(path, node.body.as_bytes()),
                     |b| b.media_type.clone(),
                 );
-                self.local_adapter_id(path, &media, node.body.as_bytes())
+                self.registered_id(path, &media, node.body.as_bytes())
             })
             .collect()
     }
@@ -909,7 +959,7 @@ impl ResourceRegistry {
             .iter()
             .filter(|id| self.factories.contains_key(*id))
         {
-            let adapter = self.get_adapter(id)?;
+            let adapter = self.local_adapter(id)?;
             let res = adapter.extract_contracts(graph)?;
             combined.added_nodes.extend(res.added_nodes);
             combined.added_edges.extend(res.added_edges);
@@ -971,7 +1021,15 @@ impl ResourceRegistry {
         let adapter_ids = self.graph_adapters(graph);
         let mut results = Vec::new();
         for id in &adapter_ids {
-            match self.get_adapter(id) {
+            let assigned = graph.nodes.values().any(|n| {
+                adapter_id_from_language(&n.language) == Some(id.as_str())
+            });
+            let adapter = if assigned {
+                self.get_adapter(id)
+            } else {
+                self.local_adapter(id)
+            };
+            match adapter {
                 Ok(adapter) => results.extend(adapter.verify(graph)),
                 Err(e) => results.push(crate::plugin::resource::witness(id, Err(e))),
             }

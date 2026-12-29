@@ -4,7 +4,10 @@ use crate::resource::{
     OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter, ResourceBindResult,
     ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
 };
-use crate::{ChunkStore, PolyglotResourceLinkResult, StorageCodec, StorageCodecRegistry};
+use crate::{
+    ChunkStore, MarkdownProseResourceAdapter, PolyglotResourceLinkResult, StorageCodec,
+    StorageCodecRegistry, StructuredDataResourceAdapter,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ket_core::{Edge, EdgeKind, GraphOp, NodeKind, SemanticGraph, SemanticNode, WitnessResult};
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,21 @@ use std::{
 };
 
 mod codec;
+
+/// Signed capability for the existing host-decodable structured and prose layouts.
+pub const LAYOUT: &str = "resource.layout";
+
+fn decoder(id: &str) -> Option<&'static dyn ResourceAdapter> {
+    static STRUCTURED: StructuredDataResourceAdapter =
+        StructuredDataResourceAdapter::with_blob_offload_threshold(
+            crate::resource_structured::STRUCTURED_BLOB_OFFLOAD_THRESHOLD,
+        );
+    match id {
+        "structured" => Some(&STRUCTURED),
+        "markdown" => Some(&MarkdownProseResourceAdapter),
+        _ => None,
+    }
+}
 
 /// Hard bounds per operation, shared across both sides of a diff.
 pub const MAX_READ: usize = 65536;
@@ -50,7 +68,7 @@ pub fn identity(id: &str, schema: u32) -> String {
     format!("plugin/{id}/{schema}")
 }
 
-fn valid_key(s: &str) -> bool {
+pub(crate) fn valid_key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
 }
 
@@ -61,7 +79,20 @@ impl Handler {
         storage: u32,
         grants: &BTreeSet<String>,
     ) -> Result<Self, String> {
-        let reply = worker.capabilities()?;
+        let reply = if grants.contains(LAYOUT) && worker.capabilities.get().is_none() {
+            let (response, telemetry) = worker.session.invoke(
+                &worker,
+                "plugin/capabilities",
+                &json!({}),
+                &worker.sandbox_policy,
+            )?;
+            if !telemetry.violations.is_empty() {
+                return Err("Resource sandbox violation".into());
+            }
+            worker.accept_capabilities(response)?
+        } else {
+            worker.capabilities()?
+        };
         let mut caps = reply.resource.ok_or("Missing resource capabilities")?;
         if reply.protocol != V2
             || schema == 0
@@ -72,6 +103,28 @@ impl Handler {
         {
             return Err("Resource protocol or schema mismatch. Restore the pinned package or migrate explicitly".into());
         }
+        let id = if grants.contains(LAYOUT) {
+            let adapter = decoder(&reply.id).ok_or("Unknown resource layout")?;
+            if !grants.contains("resource")
+                || schema != 1
+                || !caps.operations.contains("layout")
+                || !caps.operations.contains("ingest")
+                || !caps.operations.contains("bind")
+                || worker
+                    .pin()
+                    .extensions
+                    .iter()
+                    .any(|ext| !adapter.extensions().contains(&ext.as_str()))
+            {
+                return Err("Incompatible resource layout".into());
+            }
+            reply.id
+        } else {
+            if caps.operations.contains("layout") {
+                return Err("Unsigned resource layout".into());
+            }
+            identity(&reply.id, schema)
+        };
         caps.operations.retain(|op| match op.as_str() {
             "decompose" => grants.contains("codec") && storage == 1,
             "inspect" | "diff" => {
@@ -84,7 +137,7 @@ impl Handler {
             return Err("No negotiated resource operations".into());
         }
         Ok(Self {
-            id: identity(&reply.id, schema),
+            id,
             worker: Arc::new(worker),
             caps,
         })
@@ -92,6 +145,48 @@ impl Handler {
 
     pub fn supports(&self, op: &str) -> bool {
         self.caps.operations.contains(op)
+    }
+
+    pub(crate) fn records<T: serde::de::DeserializeOwned>(
+        &self,
+        op: &str,
+        path: &str,
+        text: &str,
+    ) -> Result<Vec<T>, String> {
+        ket_core::validate_relative_path(path)?;
+        let lower = path.to_ascii_lowercase();
+        if !self
+            .worker
+            .pin()
+            .extensions
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            return Err(format!("Unassigned layout extension for {path}"));
+        }
+        if !self.supports(op) || text.len() > MAX_READ * MAX_READS {
+            return Err(format!("Unsupported or oversized resource {path}"));
+        }
+        let ranges: Vec<_> = text
+            .as_bytes()
+            .chunks(MAX_READ)
+            .enumerate()
+            .map(|(i, chunk)| {
+                json!({
+                    "read":{"input":0,"offset":i*MAX_READ,"length":chunk.len()},
+                    "base64":STANDARD.encode(chunk)
+                })
+            })
+            .collect();
+        let params = json!({"path":path,"sizes":[text.len()],"ranges":ranges});
+        let (reply, telemetry) =
+            self.worker
+                .invoke_rpc(&format!("resource/{op}"), &params, None)?;
+        if !telemetry.violations.is_empty() || reply.as_array().is_none_or(|a| a.len() > MAX_PARTS)
+        {
+            return Err("Invalid resource layout response".into());
+        }
+        serde_json::from_value(reply).map_err(|e| e.to_string())
     }
 
     fn call(&self, op: &str, path: &str, inputs: &[&[u8]]) -> Result<Value, String> {
@@ -554,7 +649,11 @@ impl ResourceAdapter for Handler {
         if !self.supports("ingest") {
             return OpaqueBlobResourceAdapter.ingest(input);
         }
-        self.partition("ingest", input)
+        match self.id.as_str() {
+            "structured" => StructuredDataResourceAdapter::default().ingest_with(Some(self), input),
+            "markdown" => MarkdownProseResourceAdapter::ingest_with(Some(self), input),
+            _ => self.partition("ingest", input),
+        }
     }
     fn project(
         &self,
@@ -563,6 +662,9 @@ impl ResourceAdapter for Handler {
         store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<Option<ProjectedResource>, String> {
+        if let Some(adapter) = decoder(&self.id) {
+            return adapter.project(graph, path, store, codecs);
+        }
         let file = restore(graph, &self.id, path, store, codecs)?;
         if self.supports("project") {
             let reply = self.call("project", path, &[&file.bytes])?;
@@ -578,9 +680,15 @@ impl ResourceAdapter for Handler {
         &self,
         graph: &SemanticGraph,
     ) -> Result<PolyglotResourceLinkResult, String> {
+        if let Some(adapter) = decoder(&self.id) {
+            return adapter.extract_contracts(graph);
+        }
         contracts(graph, Some(&self.id))
     }
     fn verify(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
+        if let Some(adapter) = decoder(&self.id) {
+            return adapter.verify(graph);
+        }
         vec![witness(&self.id, self.check(graph))]
     }
     fn diff_summary(
@@ -589,6 +697,9 @@ impl ResourceAdapter for Handler {
         after: &SemanticGraph,
         path: &str,
     ) -> Result<ResourceDiffSummary, String> {
+        if let Some(adapter) = decoder(&self.id) {
+            return adapter.diff_summary(before, after, path);
+        }
         let bytes = |g: &SemanticGraph| {
             let store = g.store_root().map(ChunkStore::open_readonly);
             let codecs = StorageCodecRegistry::default();
@@ -618,6 +729,29 @@ impl ResourceAdapter for Handler {
         store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<ResourceBindResult, String> {
+        match self.id.as_str() {
+            "structured" => {
+                return StructuredDataResourceAdapter::default().bind_with(
+                    Some(self),
+                    graph,
+                    path,
+                    bytes,
+                    store,
+                    codecs,
+                )
+            }
+            "markdown" => {
+                return MarkdownProseResourceAdapter::bind_with(
+                    Some(self),
+                    graph,
+                    path,
+                    bytes,
+                    store,
+                    codecs,
+                )
+            }
+            _ => {}
+        }
         let language = crate::resource_language_for_adapter(&self.id);
         let mut old = BTreeMap::new();
         for n in graph
@@ -738,10 +872,16 @@ pub(super) fn conformance(
 ) -> Result<(), String> {
     let caps = worker.capabilities()?;
     let resource = caps.resource.ok_or("Missing resource handshake")?;
-    let path = format!(
-        "example{}",
-        caps.extensions.first().map_or("", String::as_str)
-    );
+    let extension = fixture
+        .and_then(Path::extension)
+        .and_then(|e| e.to_str())
+        .and_then(|e| {
+            caps.extensions
+                .iter()
+                .find(|s| s.trim_start_matches('.').eq_ignore_ascii_case(e))
+        })
+        .or_else(|| caps.extensions.first());
+    let path = format!("example{}", extension.map_or("", String::as_str));
     let bytes = if let Some(file) = fixture {
         std::fs::read(file).map_err(|e| e.to_string())?
     } else {
@@ -751,11 +891,15 @@ pub(super) fn conformance(
             .as_bytes()
             .to_vec()
     };
+    let mut grants = BTreeSet::from(["resource".into(), "codec".into()]);
+    if resource.operations.contains("layout") {
+        grants.insert(LAYOUT.into());
+    }
     let handler = Handler::new(
         worker,
         resource.semantic_schema,
         resource.storage_version,
-        &["resource".into(), "codec".into()].into(),
+        &grants,
     )?;
     if handler.supports("inspect") {
         handler.inspect(&path, &bytes)?;
@@ -809,7 +953,11 @@ pub(super) fn conformance(
                 }
             }
         }
-        handler.check(&graph)?;
+        if decoder(handler.id()).is_none() {
+            handler.check(&graph)?;
+        } else if handler.verify(&graph).iter().any(|w| !w.passed) {
+            return Err("Resource verification failed".into());
+        }
         if handler
             .project(&graph, &path, Some(&store), &codecs)?
             .is_none_or(|f| f.bytes != bytes)

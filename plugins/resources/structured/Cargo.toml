@@ -1,0 +1,17 @@
+[package]
+name = "ket-resource-structured"
+version = "1.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "structured"
+path = "src/main.rs"
+
+[dependencies]
+ket-lang.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true

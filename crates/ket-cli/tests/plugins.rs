@@ -1009,3 +1009,6 @@ fn migration_compatibility_fixtures_and_reused_schema() {
     migrate(&root, &["--apply", next["plan"].as_str().unwrap()]);
     assert_eq!(fs::read(root.join("foo.toy")).unwrap(), bytes);
 }
+
+#[path = "plugins/official_resources.rs"]
+mod official_resources;
