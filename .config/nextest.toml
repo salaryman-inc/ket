@@ -1,0 +1,43 @@
+[test-groups.os-heavy]
+max-threads = 1
+
+[profile.ci]
+retries = 0
+# Nightly runs the same profile with --ignore-default-filter.
+default-filter = '''
+not (
+    binary(=bench_mcp) | binary(=bench_proposals) | binary(=bench_proxy_concurrency)
+    | (binary(=bench) & (test(=scale_ceiling_projection_witnesses_and_checkpoint) | test(=two_suite_comparison)))
+    | test(=lens_record_read_under_50ms) | test(=daemon_check_edit_under_50ms)
+    | test(=blocking_storage_work_does_not_starve_async_runtime_healthz)
+    | test(=warm_edits_with_five_hundred_files) | test(=plugin_warm_edits_with_five_hundred_files)
+    | test(=fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo)
+    | test(=tests::scales_to_ten_thousand_nodes_with_o1_clone_merkle_diff_and_dirty_cone_witnesses)
+    | test(=tests::persistent_set_indexes_preserve_snapshot_isolation_on_large_single_module)
+    | test(=tests::excision_scales_linearly_on_large_log)
+    | test(=persistence_large_initial_workspace_creation_passes_fsck_and_reopens_cleanly)
+    | test(=concurrent_local_land_and_gc_stress_preserves_all_chunks_and_fsck_integrity)
+    | test(=concurrent_http_push_and_server_gc_stress_preserves_every_chunk_and_fsck)
+)
+'''
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = false
+
+[[profile.ci.overrides]]
+filter = '''
+test(=fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo) | binary(=bench_proxy_concurrency)
+| test(=lens_record_read_under_50ms) | test(=daemon_check_edit_under_50ms)
+| test(=blocking_storage_work_does_not_starve_async_runtime_healthz)
+'''
+threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = '''
+binary(=sandbox_policy) | binary(=sandbox)
+| test(=persistence_large_initial_workspace_creation_passes_fsck_and_reopens_cleanly)
+| test(/windows_installer/) | test(/short_ttl_/)
+'''
+test-group = "os-heavy"

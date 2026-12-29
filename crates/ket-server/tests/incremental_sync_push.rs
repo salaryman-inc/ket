@@ -280,7 +280,8 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
     assert_eq!(mgr.incremental_push_count(), 0);
 
     let mut incremental_times = Vec::new();
-    for step in 2000..2005usize {
+    let mut replay_times = Vec::new();
+    for step in 2000..2008usize {
         if step == 2003 {
             mgr.clear_tip_cache();
         }
@@ -311,50 +312,32 @@ fn fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo() {
             frontier_tips.clone(),
             pub_keys.clone(),
         );
-        let t0 = Instant::now();
-        let resp = mgr.commit_sync_push(&caller, req).unwrap();
-        incremental_times.push(t0.elapsed());
+        let force_replay = matches!(step, 2002 | 2005 | 2007);
+        let mode = if force_replay {
+            SyncVerificationMode::ForceFullReplay
+        } else {
+            SyncVerificationMode::Auto
+        };
+        let start = Instant::now();
+        let resp = mgr.commit_sync_push_with_mode(&caller, req, mode).unwrap();
+        let elapsed = start.elapsed();
+        if force_replay {
+            replay_times.push(elapsed);
+        } else if !matches!(step, 2000 | 2003) {
+            incremental_times.push(elapsed);
+        }
         assert_eq!(resp.frontier, format!("F{}", step + 1));
         assert_eq!(resp.new_entries, 1);
     }
     assert_eq!(mgr.incremental_push_count(), 5);
-    assert_eq!(mgr.full_replay_push_count(), 1);
-
-    let pid = "p_2006_alice".to_string();
-    let entry = make_signed_entry(
-        2005,
-        &prev_hash,
-        &alice,
-        &pid,
-        "fn_lib_price",
-        2006,
-        last_pid.iter().cloned().collect(),
-    );
-    let entry_obj = store_json_obj(&mgr.objects, ns, &entry);
-    audit_hashes.push(entry_obj);
-    frontier_tips.insert("F2006".to_string(), vec![pid]);
-    apply_entry_to_graph(&mut graph, &entry);
-    let cp_hash = make_checkpoint(&mgr.objects, ns, 2006, 2006, &graph);
-    let full_req = build_push_request(
-        &alice,
-        genesis_hash,
-        cp_hash,
-        audit_hashes,
-        frontier_tips,
-        pub_keys,
-    );
-    let t_full = Instant::now();
-    let full_resp = mgr
-        .commit_sync_push_with_mode(&caller, full_req, SyncVerificationMode::ForceFullReplay)
-        .unwrap();
-    let full_elapsed = t_full.elapsed();
-    assert_eq!(full_resp.frontier, "F2006");
-    assert_eq!(mgr.full_replay_push_count(), 2);
-
-    let hot_inc = incremental_times[1];
+    assert_eq!(mgr.full_replay_push_count(), 4);
+    assert_eq!(incremental_times.len(), 3);
+    assert_eq!(replay_times.len(), 3);
+    incremental_times.sort_unstable();
+    replay_times.sort_unstable();
     assert!(
-        hot_inc * 5 < full_elapsed,
-        "expected incremental push ({hot_inc:?}) to be at least 5x faster than full replay ({full_elapsed:?})"
+        incremental_times[1] * 5 < replay_times[1],
+        "expected median warm push to be at least 5x faster than replay, sorted warm={incremental_times:?} replay={replay_times:?}"
     );
 }
 

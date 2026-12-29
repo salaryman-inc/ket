@@ -67,7 +67,7 @@ jobs:
             echo "code_changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if printf '%s\n' "$CHANGED" | grep -qvE '^(docs/|site/|[^/]+\.md$|\.gitignore$)'; then
+          if grep -qvE '^(docs/|site/|[^/]+\.md$|\.gitignore$)' <<< "$CHANGED"; then
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "Docs-only PR detected; skipping Rust/Lean build and test jobs."
@@ -208,13 +208,28 @@ jobs:
         shell: bash
         run: bash plugins/resources/check.sh
 
-      - name: Run full Rust test suite, comment lint, and Lean 4 oracle
+      - name: Run Rust correctness suite, comment lint, and Lean 4 oracle
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
+        env:
+          KET_CI_DIAGNOSTICS: "1"
         run: |
           set -euo pipefail
-          cargo nextest run --locked --workspace --no-fail-fast
+          cargo nextest run --profile ci --locked --workspace --no-fail-fast
           cargo test --doc --workspace --locked
+
+      - name: Collect test timings and outcomes
+        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        shell: bash
+        run: python3 .github/test_history.py
+
+      - name: Save test history
+        if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/nextest/ci/test-history.json
+          retention-days: 30
 
       - name: Test TypeScript signing SDK against the CLI
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -225,31 +240,14 @@ jobs:
           npm ci --ignore-scripts
           npm test
 
-      - name: Exercise the pure MCP swarm and proposal gates
+      - name: Check swarm and benchmark harness logic
         if: needs.workflow-security.outputs.code_changed == 'true'
         env:
           KET_BIN: target/debug/ket
         run: |
           node --test examples/pure-agent-swarm/model.test.mjs
-          examples/pure-agent-swarm/run --mock
-
-      - name: Verify offline Suite C across all arms and workloads
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        env:
-          KET_BIN: target/debug/ket
-        run: |
           node --test benchmarks/live-swarm/suite.test.mjs
-          node benchmarks/live-swarm/run.mjs --mock
-          node benchmarks/live-swarm/verify.mjs
-
-      - name: Verify offline MCP latency fixed-task replay and TypeScript SDK fixture
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        env:
-          KET_BIN: target/debug/ket
-        run: |
           node --test benchmarks/mcp-latency/suite.test.mjs
-          node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
-          node benchmarks/mcp-latency/verify.mjs target/mcp-latency
 
   macos-ci:
     name: macOS CI (Clippy & OS Tests)
@@ -346,13 +344,28 @@ jobs:
       - name: Run macOS OS-specific tests (Seatbelt sandbox, permissions, persistence, LSP, packaging)
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
+        env:
+          KET_CI_DIAGNOSTICS: "1"
         run: |
           set -euo pipefail
-          cargo nextest run --locked --no-fail-fast \
+          cargo nextest run --profile ci --locked --no-fail-fast \
             -p ket-lang --test sandbox --test path_safety \
             -p ket-daemon --test http --test sandbox_policy \
             -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci \
             -p ket-lsp --test lsp_integration
+
+      - name: Collect test timings and outcomes
+        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        shell: bash
+        run: python3 .github/test_history.py
+
+      - name: Save test history
+        if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/nextest/ci/test-history.json
+          retention-days: 30
 
   windows-ci:
     name: Windows CI (Clippy & OS Tests)
@@ -596,14 +609,29 @@ jobs:
       - name: Run Windows OS-specific tests (AppContainer sandbox, NTFS paths, DACLs, persistence, LSP, install.ps1)
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
+        env:
+          KET_CI_DIAGNOSTICS: "1"
         run: |
           $ErrorActionPreference = "Stop"
-          cargo nextest run --locked --no-fail-fast `
+          cargo nextest run --profile ci --locked --no-fail-fast `
             -p ket-lang --test sandbox --test path_safety `
             -p ket-daemon --test http --test sandbox_policy `
             -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci `
             -p ket-lsp --test lsp_integration
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect test timings and outcomes
+        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        shell: bash
+        run: python3 .github/test_history.py
+
+      - name: Save test history
+        if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/nextest/ci/test-history.json
+          retention-days: 30
 
   language-bundle:
     name: Signed offline language bundle
@@ -651,7 +679,8 @@ jobs:
             cp "platforms/$platform/$exe" "ket-full/bin/$platform/"
             chmod +x "ket-full/bin/$platform/"*
           done
-          test "$(ls platforms | wc -l)" -eq 3
+          platform_dirs=(platforms/*/)
+          test "${#platform_dirs[@]}" -eq 3
           cp platforms/linux-x86_64/ket-lang-* target/debug/
           chmod +x target/debug/ket-lang-*
           cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip

@@ -234,9 +234,48 @@ jobs:
           foreach ($p in $procs) { $p.WaitForExit() }
 
       - name: Run full Rust test suite
+        env:
+          KET_CI_DIAGNOSTICS: "1"
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
-          cargo nextest run --locked --workspace --no-fail-fast
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo nextest run --profile ci --ignore-default-filter --locked --workspace --no-fail-fast
           cargo test --doc --workspace --locked
+
+      - name: Collect test timings and outcomes
+        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+        shell: bash
+        run: python3 .github/test_history.py
+
+      - name: Save test history
+        if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-history-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/nextest/ci/test-history.json
+          retention-days: 30
+
+      - name: Exercise MCP swarm and proposal gates
+        if: always() && !cancelled() && matrix.os == 'ubuntu-latest'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          npm ci --prefix sdk/typescript --ignore-scripts
+          examples/pure-agent-swarm/run --mock
+
+      - name: Replay offline Suite C across all arms and workloads
+        if: always() && !cancelled() && matrix.os == 'ubuntu-latest'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          node benchmarks/live-swarm/run.mjs --mock
+          node benchmarks/live-swarm/verify.mjs
+
+      - name: Replay MCP latency workloads and verify the TypeScript SDK fixture
+        if: always() && !cancelled() && matrix.os == 'ubuntu-latest'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
+          node benchmarks/mcp-latency/verify.mjs target/mcp-latency
