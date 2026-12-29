@@ -23,26 +23,70 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
-pub(super) type Update = KetEvent;
 const MIN_BROADCAST_CAPACITY: usize = 128;
 const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
 
+/// Structured scope and history metadata indexed alongside each [`KetEvent`] for
+/// scoped MCP subscriptions and bounded `ket_changes` replay.
+#[derive(Debug, Clone, Default)]
+pub(super) struct EventScopeMetadata {
+    pub(super) frontier: String,
+    pub(super) previous_frontier: Option<String>,
+    pub(super) changed_node_ids: BTreeSet<NodeId>,
+    pub(super) removed_node_ids: BTreeSet<NodeId>,
+    pub(super) touched_symbols: BTreeSet<String>,
+    pub(super) touched_modules: BTreeSet<String>,
+    pub(super) touched_tracks: BTreeSet<String>,
+    pub(super) touched_goal_ids: BTreeSet<String>,
+    pub(super) touched_proposals: BTreeSet<String>,
+    pub(super) touched_patch_ids: BTreeSet<PatchId>,
+    pub(super) history_rewritten: bool,
+    pub(super) access_changed: bool,
+}
+
+/// Replayable workspace event pairing a canonical [`KetEvent`] with internal scope metadata.
+#[derive(Debug, Clone)]
+pub(super) struct EventRecord {
+    pub(super) event: KetEvent,
+    pub(super) scope: EventScopeMetadata,
+}
+
+impl EventRecord {
+    pub(super) fn unscoped(event: KetEvent) -> Self {
+        Self {
+            event,
+            scope: EventScopeMetadata::default(),
+        }
+    }
+}
+
 struct EventHubInner {
     upstream: Option<Value>,
-    buffer: EventReplayBuffer<KetEvent>,
-    tx: broadcast::Sender<KetEvent>,
+    buffer: EventReplayBuffer<EventRecord>,
+    tx: broadcast::Sender<EventRecord>,
 }
 
 /// Subscription handle capturing both initial replay/reset frames and live broadcasts atomically.
 pub(super) struct EventSubscription {
-    pub(super) initial: VecDeque<KetEvent>,
-    pub(super) rx: broadcast::Receiver<KetEvent>,
+    pub(super) initial: VecDeque<EventRecord>,
+    pub(super) rx: broadcast::Receiver<EventRecord>,
     pub(super) last_seq: u64,
+}
+
+fn generate_stream_epoch() -> String {
+    super::descriptor::random_token().map_or_else(
+        |_| {
+            let now = unix_now_secs();
+            format!("{now:016x}")
+        },
+        |tok| tok.chars().take(16).collect(),
+    )
 }
 
 /// Per-workspace monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
 pub(super) struct EventHub {
     tenant: String,
+    stream_epoch: String,
     inner: Mutex<EventHubInner>,
 }
 
@@ -52,12 +96,43 @@ impl EventHub {
         let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
         Self {
             tenant: tenant.into(),
+            stream_epoch: generate_stream_epoch(),
             inner: Mutex::new(EventHubInner {
                 upstream: None,
                 buffer: EventReplayBuffer::new(capacity),
                 tx,
             }),
         }
+    }
+
+    pub(super) fn stream_epoch(&self) -> &str {
+        &self.stream_epoch
+    }
+
+    pub(super) fn cursor_window(&self) -> (String, u64, u64) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            self.stream_epoch.clone(),
+            guard.buffer.earliest_available_seq(),
+            guard.buffer.latest_seq(),
+        )
+    }
+
+    pub(super) fn plan_replay_records(
+        &self,
+        since_seq: u64,
+    ) -> (String, u64, u64, ReplayPlan<EventRecord>) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let earliest = guard.buffer.earliest_available_seq();
+        let latest = guard.buffer.latest_seq();
+        let plan = guard.buffer.plan_replay(since_seq);
+        (self.stream_epoch.clone(), earliest, latest, plan)
     }
 
     pub(super) fn publish(
@@ -67,21 +142,39 @@ impl EventHub {
         correlation: Option<ket_core::PatchCorrelation>,
         payload: Value,
     ) -> KetEvent {
+        self.publish_scoped(
+            event_type,
+            actor_id,
+            correlation,
+            payload,
+            EventScopeMetadata::default(),
+        )
+    }
+
+    pub(super) fn publish_scoped(
+        &self,
+        event_type: impl Into<String>,
+        actor_id: Option<String>,
+        correlation: Option<ket_core::PatchCorrelation>,
+        payload: Value,
+        scope: EventScopeMetadata,
+    ) -> KetEvent {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tenant = self.tenant.clone();
-        let (_seq, event) = guard.buffer.push_with(|seq| {
-            KetEvent::new(seq, event_type, tenant, payload)
+        let (_seq, record) = guard.buffer.push_with(|seq| {
+            let event = KetEvent::new(seq, event_type, tenant, payload)
                 .with_actor_id(actor_id)
-                .with_correlation(correlation)
+                .with_correlation(correlation);
+            EventRecord { event, scope }
         });
-        if event.event_type == "upstream.frontier" {
-            guard.upstream = Some(event.payload.clone());
+        if record.event.event_type == "upstream.frontier" {
+            guard.upstream = Some(record.event.payload.clone());
         }
-        let _ = guard.tx.send(event.clone());
-        event
+        let _ = guard.tx.send(record.clone());
+        record.event
     }
 
     pub(super) fn upstream(&self) -> Option<Value> {
@@ -92,7 +185,7 @@ impl EventHub {
             .clone()
     }
 
-    pub(super) fn subscribe_live(&self) -> broadcast::Receiver<KetEvent> {
+    pub(super) fn subscribe_live(&self) -> broadcast::Receiver<EventRecord> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -114,14 +207,14 @@ impl EventHub {
         let earliest_available_seq = guard.buffer.earliest_available_seq();
         let (initial, last_seq) = match cursor {
             SseCursor::None => (
-                vec![KetEvent::stream_connected(
+                vec![EventRecord::unscoped(KetEvent::stream_connected(
                     self.tenant.clone(),
                     StreamConnectedPayload {
                         frontier,
                         latest_seq,
                         earliest_available_seq,
                     },
-                )],
+                ))],
                 latest_seq,
             ),
             SseCursor::Seq(requested) => match guard.buffer.plan_replay(requested) {
@@ -130,15 +223,18 @@ impl EventHub {
                     resume_after_seq,
                 } => (events, resume_after_seq),
                 ReplayPlan::Reset(reset_payload) => (
-                    vec![KetEvent::stream_reset(self.tenant.clone(), reset_payload)],
+                    vec![EventRecord::unscoped(KetEvent::stream_reset(
+                        self.tenant.clone(),
+                        reset_payload,
+                    ))],
                     latest_seq,
                 ),
             },
             SseCursor::Invalid => (
-                vec![KetEvent::stream_reset(
+                vec![EventRecord::unscoped(KetEvent::stream_reset(
                     self.tenant.clone(),
                     guard.buffer.reset_payload("invalid_cursor"),
-                )],
+                ))],
                 latest_seq,
             ),
         };
@@ -149,7 +245,7 @@ impl EventHub {
         }
     }
 
-    pub(super) fn recover_after_lag(&self, last_seq: u64) -> (VecDeque<KetEvent>, u64) {
+    pub(super) fn recover_after_lag(&self, last_seq: u64) -> (VecDeque<EventRecord>, u64) {
         let guard = self
             .inner
             .lock()
@@ -163,10 +259,10 @@ impl EventHub {
                 reset_payload.reason = Some("broadcast_lagged".to_string());
                 let latest = reset_payload.latest_seq;
                 (
-                    VecDeque::from(vec![KetEvent::stream_reset(
+                    VecDeque::from(vec![EventRecord::unscoped(KetEvent::stream_reset(
                         self.tenant.clone(),
                         reset_payload,
-                    )]),
+                    ))]),
                     latest,
                 )
             }
@@ -190,15 +286,18 @@ pub(super) struct Snapshot {
     tracking: ReadTracking,
     read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
-    excised: BTreeSet<String>,
-    finality: ket_core::FinalityController,
-    patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
+    pub(super) authority_fingerprint: String,
+    pub(super) excised: BTreeSet<String>,
+    pub(super) finality: ket_core::FinalityController,
+    pub(super) patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
+    pub(super) patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>>,
+    pub(super) proposal_journal_events: BTreeMap<String, Vec<KetEvent>>,
     latest_patch_id: Option<String>,
     pub(super) store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
     log_entry_count: usize,
-    frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    pub(super) frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub(super) active_superpositions: Vec<SuperpositionNode>,
     escalations: Vec<Value>,
@@ -515,17 +614,31 @@ impl Snapshot {
         let read_context = ws.build_read_context_data()?;
         let entries = ws.log.entries.try_as_slice()?;
         let mut patch_meta = BTreeMap::new();
+        let mut patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>> = BTreeMap::new();
         for entry in entries {
             patch_meta.insert(
                 entry.patch.id.clone(),
                 (entry.patch.author.clone(), entry.patch.correlation()),
             );
+            let targets: BTreeSet<NodeId> = entry
+                .patch
+                .mutates
+                .iter()
+                .map(|op| op.target_node_id().to_owned())
+                .collect();
+            patch_targets.insert(entry.patch.id.clone(), targets);
         }
         for patch in &ws.repo.pending_patches {
             patch_meta.insert(
                 patch.id.clone(),
                 (patch.author.clone(), patch.correlation()),
             );
+            let targets: BTreeSet<NodeId> = patch
+                .mutates
+                .iter()
+                .map(|op| op.target_node_id().to_owned())
+                .collect();
+            patch_targets.insert(patch.id.clone(), targets);
         }
         let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
         let log_entry_count = entries.len();
@@ -538,6 +651,8 @@ impl Snapshot {
         frontier_snapshots.insert(frontier.clone(), ws.repo.graph.clone());
         let store_root = ws.store_root.clone();
         let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
+        let authority = ReadAuthoritySnapshot::from_workspace(ws);
+        let authority_fingerprint = authority.fingerprint();
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
@@ -551,10 +666,13 @@ impl Snapshot {
             ui_state,
             tracking: ws.read_tracking.clone(),
             read_context,
-            authority: ReadAuthoritySnapshot::from_workspace(ws),
+            authority,
+            authority_fingerprint,
             excised: ws.excised_patch_ids.clone(),
             finality: ws.finality.clone(),
             patch_meta,
+            patch_targets,
+            proposal_journal_events: ws.proposal_journal_snapshot(),
             latest_patch_id,
             store_root,
             fingerprint,
@@ -574,6 +692,197 @@ impl Snapshot {
             revision: ws.revision_id()?,
         })
     }
+    fn base_scope(&self, previous: &Self) -> EventScopeMetadata {
+        EventScopeMetadata {
+            frontier: self.frontier.clone(),
+            previous_frontier: (self.frontier != previous.frontier)
+                .then(|| previous.frontier.clone()),
+            ..Default::default()
+        }
+    }
+
+    fn index_node_ids(
+        &self,
+        previous: &Self,
+        node_ids: impl IntoIterator<Item = NodeId>,
+        scope: &mut EventScopeMetadata,
+    ) {
+        for nid in node_ids {
+            let curr = self.graph.get_node(&nid);
+            let prev = previous.graph.get_node(&nid);
+            if let Some(node) = curr {
+                scope.changed_node_ids.insert(nid.clone());
+                scope.touched_modules.insert(node.module.clone());
+                scope
+                    .touched_symbols
+                    .insert(format!("{}::{}", node.module, node.name));
+                scope.touched_symbols.insert(node.name.clone());
+                for old_name in &node.previous_names {
+                    scope
+                        .touched_symbols
+                        .insert(format!("{}::{old_name}", node.module));
+                    scope.touched_symbols.insert(old_name.clone());
+                }
+            } else if prev.is_some() {
+                scope.removed_node_ids.insert(nid.clone());
+            }
+            if let Some(old) = prev {
+                scope.touched_modules.insert(old.module.clone());
+                scope
+                    .touched_symbols
+                    .insert(format!("{}::{}", old.module, old.name));
+                scope.touched_symbols.insert(old.name.clone());
+            }
+        }
+    }
+
+    fn index_patch_id(&self, previous: &Self, patch_id: &str, scope: &mut EventScopeMetadata) {
+        scope.touched_patch_ids.insert(patch_id.to_owned());
+        if let Some((_, tags)) = self
+            .patch_meta
+            .get(patch_id)
+            .or_else(|| previous.patch_meta.get(patch_id))
+        {
+            if let Some(ref goal_id) = tags.goal_id {
+                scope.touched_goal_ids.insert(goal_id.clone());
+            }
+        }
+        let targets: Vec<NodeId> = self
+            .patch_targets
+            .get(patch_id)
+            .or_else(|| previous.patch_targets.get(patch_id))
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        self.index_node_ids(previous, targets, scope);
+        for snap in [self, previous] {
+            if let Some(tracks) = snap.tracks["tracks"].as_array() {
+                for track in tracks {
+                    let Some(name) = track["name"].as_str() else {
+                        continue;
+                    };
+                    if track["patchIds"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(patch_id)))
+                    {
+                        scope.touched_tracks.insert(name.to_owned());
+                    }
+                }
+            }
+            if let Some(proposals) = snap.tracks["proposals"].as_array() {
+                for prop in proposals {
+                    if prop["patchIds"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(patch_id)))
+                    {
+                        if let Some(slug) = prop["slug"].as_str() {
+                            scope.touched_proposals.insert(slug.to_owned());
+                        }
+                        if let Some(track) = prop["baseTrack"].as_str() {
+                            scope.touched_tracks.insert(track.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn index_proposal_slug(&self, previous: &Self, slug: &str, scope: &mut EventScopeMetadata) {
+        scope.touched_proposals.insert(slug.to_owned());
+        for snap in [self, previous] {
+            if let Some(proposals) = snap.tracks["proposals"].as_array() {
+                for prop in proposals {
+                    if prop["slug"].as_str() != Some(slug) {
+                        continue;
+                    }
+                    if let Some(track) = prop["baseTrack"].as_str() {
+                        scope.touched_tracks.insert(track.to_owned());
+                    }
+                    if let Some(patch_ids) = prop["patchIds"].as_array() {
+                        for pid in patch_ids.iter().filter_map(Value::as_str) {
+                            self.index_patch_id(previous, pid, scope);
+                        }
+                    }
+                }
+            }
+            if let Some(goals) = snap.goals.as_array() {
+                for goal in goals {
+                    if goal["proposalSlugs"]
+                        .as_array()
+                        .is_some_and(|slugs| slugs.iter().any(|s| s.as_str() == Some(slug)))
+                    {
+                        if let Some(gid) = goal["goalId"].as_str() {
+                            scope.touched_goal_ids.insert(gid.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn diff_track_names(&self, previous: &Self) -> BTreeSet<String> {
+        let mut prev_map: BTreeMap<&str, &Value> = BTreeMap::new();
+        if let Some(arr) = previous.tracks["tracks"].as_array() {
+            for t in arr {
+                if let Some(name) = t["name"].as_str() {
+                    prev_map.insert(name, t);
+                }
+            }
+        }
+        let mut curr_map: BTreeMap<&str, &Value> = BTreeMap::new();
+        if let Some(arr) = self.tracks["tracks"].as_array() {
+            for t in arr {
+                if let Some(name) = t["name"].as_str() {
+                    curr_map.insert(name, t);
+                }
+            }
+        }
+        let mut changed = BTreeSet::new();
+        for (name, val) in &curr_map {
+            if prev_map.get(name) != Some(val) {
+                changed.insert((*name).to_owned());
+            }
+        }
+        for name in prev_map.keys() {
+            if !curr_map.contains_key(name) {
+                changed.insert((*name).to_owned());
+            }
+        }
+        changed
+    }
+
+    fn diff_goal_ids(&self, previous: &Self) -> BTreeSet<String> {
+        let mut prev_map: BTreeMap<&str, &Value> = BTreeMap::new();
+        if let Some(arr) = previous.goals.as_array() {
+            for g in arr {
+                if let Some(id) = g["goalId"].as_str() {
+                    prev_map.insert(id, g);
+                }
+            }
+        }
+        let mut curr_map: BTreeMap<&str, &Value> = BTreeMap::new();
+        if let Some(arr) = self.goals.as_array() {
+            for g in arr {
+                if let Some(id) = g["goalId"].as_str() {
+                    curr_map.insert(id, g);
+                }
+            }
+        }
+        let mut changed = BTreeSet::new();
+        for (id, val) in &curr_map {
+            if prev_map.get(id) != Some(val) {
+                changed.insert((*id).to_owned());
+            }
+        }
+        for id in prev_map.keys() {
+            if !curr_map.contains_key(id) {
+                changed.insert((*id).to_owned());
+            }
+        }
+        changed
+    }
+
     pub(super) fn changes(&self, previous: &Self, events: &EventHub) {
         let (latest_actor, latest_correlation) = if self.latest_patch_id == previous.latest_patch_id
         {
@@ -586,14 +895,25 @@ impl Snapshot {
                     (Some(actor.clone()), Some(tags.clone()))
                 })
         };
-        let pending = self.status["pendingPatches"]
+        let pending_id = self.status["pendingPatches"]
             .as_array()
             .into_iter()
             .flatten()
             .rev()
             .filter_map(Value::as_str)
             .find(|id| !previous.patch_meta.contains_key(*id))
-            .and_then(|id| self.patch_meta.get(id));
+            .map(str::to_owned);
+        let pending = pending_id.as_deref().and_then(|id| self.patch_meta.get(id));
+        let changed_tracks = self.diff_track_names(previous);
+        let changed_goals = self.diff_goal_ids(previous);
+        let curr_merkle = self.graph.nodes.merkle_root_hex();
+        let prev_merkle = previous.graph.nodes.merkle_root_hex();
+        let diff_node_ids = if curr_merkle == prev_merkle {
+            BTreeSet::new()
+        } else {
+            previous.graph.diff_node_ids(&self.graph)
+        };
+
         for bundle in &self.escalations {
             if !previous.escalations.iter().any(|old| {
                 old["nodeId"] == bundle["nodeId"]
@@ -609,24 +929,57 @@ impl Snapshot {
                             .flatten()
                             .map(|v| &v["patchId"]))
             }) {
-                events.publish(
+                let mut scope = self.base_scope(previous);
+                if let Some(nid) = bundle["nodeId"].as_str() {
+                    self.index_node_ids(previous, [nid.to_owned()], &mut scope);
+                }
+                if let Some(variants) = bundle["variants"].as_array() {
+                    for variant in variants {
+                        if let Some(pid) = variant["patchId"].as_str() {
+                            self.index_patch_id(previous, pid, &mut scope);
+                        }
+                        if let Some(gid) = variant["goalId"].as_str() {
+                            scope.touched_goal_ids.insert(gid.to_owned());
+                        }
+                    }
+                }
+                events.publish_scoped(
                     event_types::SUPERPOSITION_ESCALATED,
                     bundle["ownerActorId"].as_str().map(String::from),
                     None,
                     bundle.clone(),
+                    scope,
                 );
             }
         }
         if self.frontier != previous.frontier {
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            self.index_node_ids(previous, diff_node_ids.iter().cloned(), &mut scope);
+            scope.touched_tracks.extend(changed_tracks.iter().cloned());
+            scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+            for (pid, (_, tags)) in &self.patch_meta {
+                if !previous.patch_meta.contains_key(pid) {
+                    scope.touched_patch_ids.insert(pid.clone());
+                    if let Some(ref gid) = tags.goal_id {
+                        scope.touched_goal_ids.insert(gid.clone());
+                    }
+                }
+            }
+            if let Some(ref pid) = self.latest_patch_id {
+                self.index_patch_id(previous, pid, &mut scope);
+            }
+            events.publish_scoped(
                 event_types::FRONTIER_ADVANCED,
                 latest_actor.clone(),
                 latest_correlation.clone(),
                 json!({
                     "frontier": self.frontier,
                     "previousFrontier": previous.frontier,
+                    "merkleRoot": curr_merkle,
+                    "previousMerkleRoot": prev_merkle,
                     "tips": self.tips,
                 }),
+                scope,
             );
         }
         if self.active_superpositions != previous.active_superpositions
@@ -653,7 +1006,33 @@ impl Snapshot {
             } else {
                 event_types::SUPERPOSITION_UPDATED
             };
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            let mut sup_node_ids = BTreeSet::new();
+            for sup in &self.active_superpositions {
+                if !previous.active_superpositions.contains(sup) {
+                    sup_node_ids.insert(sup.node_id.clone());
+                    for variant in &sup.variants {
+                        self.index_patch_id(previous, &variant.patch_id, &mut scope);
+                        if let Some(ref gid) = variant.goal_id {
+                            scope.touched_goal_ids.insert(gid.clone());
+                        }
+                    }
+                }
+            }
+            for sup in &previous.active_superpositions {
+                if !self.active_superpositions.contains(sup) {
+                    sup_node_ids.insert(sup.node_id.clone());
+                    for variant in &sup.variants {
+                        self.index_patch_id(previous, &variant.patch_id, &mut scope);
+                        if let Some(ref gid) = variant.goal_id {
+                            scope.touched_goal_ids.insert(gid.clone());
+                        }
+                    }
+                }
+            }
+            self.index_node_ids(previous, sup_node_ids, &mut scope);
+            scope.touched_tracks.extend(changed_tracks.iter().cloned());
+            events.publish_scoped(
                 event_type,
                 pending.map(|(actor, _)| actor.clone()).or(latest_actor),
                 pending.map(|(_, tags)| tags.clone()).or(latest_correlation),
@@ -662,25 +1041,33 @@ impl Snapshot {
                     "count": curr_sup,
                     "causalConflictCount": curr_causal,
                 }),
+                scope,
             );
         }
         if self.frontier == previous.frontier
             && self.status["pendingPatches"] != previous.status["pendingPatches"]
         {
             let count = self.status["pendingPatches"].as_array().map_or(0, Vec::len);
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            if let Some(ref pid) = pending_id {
+                self.index_patch_id(previous, pid, &mut scope);
+            }
+            scope.touched_tracks.extend(changed_tracks.iter().cloned());
+            events.publish_scoped(
                 event_types::FRONTIER_PENDING,
                 pending.map(|(actor, _)| actor.clone()),
                 pending.map(|(_, tags)| tags.clone()),
                 json!({ "frontier": self.frontier, "count": count }),
+                scope,
             );
         }
         for (kind, label, proof) in crate::releases::additions(&previous.releases, &self.releases) {
-            events.publish(
+            events.publish_scoped(
                 kind,
                 Some(proof.issuer.clone()),
                 None,
                 json!({"label":label}),
+                self.base_scope(previous),
             );
         }
         let mut emitted_proposal_event = false;
@@ -699,7 +1086,59 @@ impl Snapshot {
                         Some("deleted") => event_types::PROPOSAL_DELETED,
                         _ => event_types::PROPOSAL_UPDATED,
                     };
-                    events.publish(name, None, None, ev.clone());
+                    let mut scope = self.base_scope(previous);
+                    if let Some(slug) = ev["slug"].as_str() {
+                        self.index_proposal_slug(previous, slug, &mut scope);
+                    }
+                    if let Some(track) = ev["baseTrack"]
+                        .as_str()
+                        .or_else(|| ev["track"].as_str())
+                        .or_else(|| ev["toTrack"].as_str())
+                    {
+                        scope.touched_tracks.insert(track.to_owned());
+                    }
+                    if let Some(goal_id) = ev["goalId"].as_str() {
+                        scope.touched_goal_ids.insert(goal_id.to_owned());
+                    }
+                    scope.touched_tracks.extend(changed_tracks.iter().cloned());
+                    events.publish_scoped(name, None, None, ev.clone(), scope);
+                    emitted_proposal_event = true;
+                }
+            }
+        }
+        for (slug, curr_journal) in &self.proposal_journal_events {
+            let prev_len = previous
+                .proposal_journal_events
+                .get(slug)
+                .map_or(0, Vec::len);
+            if curr_journal.len() > prev_len {
+                for ev in &curr_journal[prev_len..] {
+                    let mut scope = self.base_scope(previous);
+                    self.index_proposal_slug(previous, slug, &mut scope);
+                    if let Some(ref goal_id) = ev.goal_id {
+                        scope.touched_goal_ids.insert(goal_id.clone());
+                    }
+                    if let Some(syms) = ev.payload["affectedSymbols"].as_array() {
+                        let node_ids: Vec<NodeId> = syms
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        self.index_node_ids(previous, node_ids, &mut scope);
+                    }
+                    let mut payload = ev.payload.clone();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.entry("slug".to_owned()).or_insert_with(|| json!(slug));
+                        obj.entry("frontier".to_owned())
+                            .or_insert_with(|| json!(self.frontier));
+                    }
+                    events.publish_scoped(
+                        ev.event_type.clone(),
+                        ev.actor_id.clone(),
+                        None,
+                        payload,
+                        scope,
+                    );
                     emitted_proposal_event = true;
                 }
             }
@@ -709,40 +1148,103 @@ impl Snapshot {
             && (self.tracks != previous.tracks
                 || self.proposal_feedback_count != previous.proposal_feedback_count)
         {
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            scope.touched_tracks.extend(changed_tracks.iter().cloned());
+            scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+            events.publish_scoped(
                 event_types::PROPOSAL_UPDATED,
                 None,
                 None,
-                json!({ "frontier": self.frontier }),
+                json!({
+                    "frontier": self.frontier,
+                    "tracks": changed_tracks.iter().cloned().collect::<Vec<_>>(),
+                }),
+                scope,
             );
         }
         if self.frontier == previous.frontier && self.goals != previous.goals {
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+            events.publish_scoped(
                 "goal.updated",
                 None,
                 None,
-                json!({"frontier":self.frontier}),
+                json!({
+                    "frontier": self.frontier,
+                    "goalIds": changed_goals.iter().cloned().collect::<Vec<_>>(),
+                }),
+                scope,
             );
         }
         if self.excised != previous.excised {
-            events.publish(
+            let mut scope = self.base_scope(previous);
+            scope.history_rewritten = true;
+            let newly_excised: Vec<String> = self
+                .excised
+                .difference(&previous.excised)
+                .cloned()
+                .collect();
+            for pid in &newly_excised {
+                self.index_patch_id(previous, pid, &mut scope);
+            }
+            self.index_node_ids(previous, diff_node_ids.iter().cloned(), &mut scope);
+            scope.touched_tracks.extend(changed_tracks.iter().cloned());
+            scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+            events.publish_scoped(
                 event_types::SECURITY_EXCISION,
                 None,
                 None,
-                json!({ "frontier": self.frontier, "count": self.excised.len() }),
+                json!({
+                    "frontier": self.frontier,
+                    "count": self.excised.len(),
+                    "excisedPatchIds": newly_excised,
+                }),
+                scope,
+            );
+        }
+        let confidentiality_changed = diff_node_ids.iter().any(|nid| {
+            let prev_conf = previous
+                .graph
+                .get_node(nid)
+                .map(|n| (n.confidentiality_mode(), n.confidentiality_scope()));
+            let curr_conf = self
+                .graph
+                .get_node(nid)
+                .map(|n| (n.confidentiality_mode(), n.confidentiality_scope()));
+            prev_conf != curr_conf
+        });
+        if self.authority_fingerprint != previous.authority_fingerprint
+            || confidentiality_changed
+            || (self.frontier == previous.frontier && curr_merkle != prev_merkle)
+        {
+            let mut scope = self.base_scope(previous);
+            scope.access_changed = true;
+            self.index_node_ids(previous, diff_node_ids, &mut scope);
+            events.publish_scoped(
+                event_types::SECURITY_ACCESS_CHANGED,
+                None,
+                None,
+                json!({ "frontier": self.frontier }),
+                scope,
             );
         }
         for (event_type, payload_json) in
             crate::workspace::finality_events(&previous.finality, &self.finality)
         {
             let payload = serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
-            let (actor_id, correlation) = payload["patchId"]
-                .as_str()
-                .and_then(|pid| self.patch_meta.get(pid))
-                .map_or((None, None), |(actor, tags)| {
-                    (Some(actor.clone()), Some(tags.clone()))
-                });
-            events.publish(event_type, actor_id, correlation, payload);
+            let mut scope = self.base_scope(previous);
+            if event_type == event_types::FINALITY_EXCISED {
+                scope.history_rewritten = true;
+            }
+            let (actor_id, correlation) = payload["patchId"].as_str().map_or((None, None), |pid| {
+                self.index_patch_id(previous, pid, &mut scope);
+                self.patch_meta
+                    .get(pid)
+                    .map_or((None, None), |(actor, tags)| {
+                        (Some(actor.clone()), Some(tags.clone()))
+                    })
+            });
+            events.publish_scoped(event_type, actor_id, correlation, payload, scope);
         }
     }
     pub(super) fn resolve_actor_policy(
@@ -1348,7 +1850,12 @@ impl Dispatcher {
             Some("resources/list" | "resources/templates/list" | "resources/read")
         ) {
             let ser_start = Instant::now();
-            let resp = super::resources::rpc(&self.snapshot(), &req, &mut BTreeSet::new());
+            let resp = super::resources::rpc(
+                &self.snapshot(),
+                Some(&self.events),
+                &req,
+                &mut BTreeSet::new(),
+            );
             let mut t = PhaseTimings::default();
             t.serialization_us += PhaseTimings::elapsed_us(ser_start);
             return Ok((resp, t));
@@ -1358,6 +1865,7 @@ impl Dispatcher {
             || matches!(
                 name,
                 "ket_read"
+                    | "ket_changes"
                     | "ket_status"
                     | "ket_explore"
                     | "ket_search"
@@ -1377,7 +1885,11 @@ impl Dispatcher {
             let first = handle_json_rpc(&req, &self.tools, |tool, args| {
                 check_tool_profile(profile, tool)?;
                 let op_start = Instant::now();
-                let value = view.read(tool, args)?;
+                let value = if tool == "ket_changes" {
+                    super::changes::execute_changes(&view, &self.events, args)?
+                } else {
+                    view.read(tool, args)?
+                };
                 tool_us = op_start.elapsed().as_secs_f64() * 1e6;
                 let read_is_sensitive = tool == "ket_read"
                     && (value["nodeId"]
@@ -1439,7 +1951,11 @@ impl Dispatcher {
                 let refreshed = self.snapshot();
                 let resp = handle_json_rpc(&req, &self.tools, |tool, args| {
                     check_tool_profile(profile, tool)?;
-                    refreshed.read(tool, args)
+                    if tool == "ket_changes" {
+                        super::changes::execute_changes(&refreshed, &self.events, args)
+                    } else {
+                        refreshed.read(tool, args)
+                    }
                 });
                 return Ok((resp, t));
             }
@@ -1576,13 +2092,13 @@ mod tests {
         let (recovered, latest) = hub.recover_after_lag(1);
         assert_eq!(latest, (MIN_BROADCAST_CAPACITY + 2) as u64);
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].event_type, event_types::STREAM_RESET);
+        assert_eq!(recovered[0].event.event_type, event_types::STREAM_RESET);
         assert_eq!(
-            recovered[0].payload["earliestAvailableSeq"],
+            recovered[0].event.payload["earliestAvailableSeq"],
             (MIN_BROADCAST_CAPACITY - 1) as u64
         );
         assert_eq!(
-            recovered[0].payload["latestSeq"],
+            recovered[0].event.payload["latestSeq"],
             (MIN_BROADCAST_CAPACITY + 2) as u64
         );
     }

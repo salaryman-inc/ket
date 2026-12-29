@@ -233,6 +233,7 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                     "ket_explore",
                     "ket_search",
                     "ket_read",
+                    "ket_changes",
                     "ket_check",
                     "ket_land",
                     "ket_resolve"
@@ -254,6 +255,35 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 assert!(
                     explore_props.contains_key(expected),
                     "direct ket_explore missing property {expected}"
+                );
+            }
+
+            let changes = tools.iter().find(|t| t["name"] == "ket_changes").unwrap();
+            let changes_props = changes["inputSchema"]["properties"].as_object().unwrap();
+            for expected in [
+                "goalId",
+                "track",
+                "symbol",
+                "symbols",
+                "nodeId",
+                "nodeIds",
+                "module",
+                "sinceCursor",
+                "sinceSeq",
+                "sinceFrontier",
+                "sinceMerkleRoot",
+                "includeCode",
+                "includeEvents",
+                "includeSnapshot",
+                "limit",
+                "maxBytes",
+                "pageCursor",
+                "actorId",
+                "cert",
+            ] {
+                assert!(
+                    changes_props.contains_key(expected),
+                    "direct ket_changes missing property {expected}"
                 );
             }
 
@@ -361,6 +391,35 @@ fn http_mcp_tools_list_schemas_and_builtin_prompts() {
                 assert!(
                     read_props.contains_key(expected),
                     "direct ket_read missing property {expected}"
+                );
+            }
+
+            let changes = tools.iter().find(|t| t["name"] == "ket_changes").unwrap();
+            let changes_props = changes["inputSchema"]["properties"].as_object().unwrap();
+            for expected in [
+                "goalId",
+                "track",
+                "symbol",
+                "symbols",
+                "nodeId",
+                "nodeIds",
+                "module",
+                "sinceCursor",
+                "sinceSeq",
+                "sinceFrontier",
+                "sinceMerkleRoot",
+                "includeCode",
+                "includeEvents",
+                "includeSnapshot",
+                "limit",
+                "maxBytes",
+                "pageCursor",
+                "actorId",
+                "cert",
+            ] {
+                assert!(
+                    changes_props.contains_key(expected),
+                    "direct ket_changes missing property {expected}"
                 );
             }
 

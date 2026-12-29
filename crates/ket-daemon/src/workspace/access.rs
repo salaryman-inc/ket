@@ -2,12 +2,14 @@
 use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
-    allows_pattern, authorize_patch_with_context, intersect_capability_policies, intersect_patterns,
-    sign_cert, verify_cert_attenuation, verify_signed_cert_with_crl, ActorKeyPair, AuthDecision,
-    CapabilityPolicy, CertDecision, CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
+    allows_pattern, authorize_patch_with_context, intersect_capability_policies,
+    intersect_patterns, sign_cert, verify_cert_attenuation, verify_signed_cert_with_crl,
+    ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision, CertScope, KeyRegistry,
+    ShortLivedCert, SignedCrl,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -92,6 +94,36 @@ impl ReadAuthoritySnapshot {
             policy,
         ))
     }
+
+    /// Compute a stable hex digest of policy, certificate, revocation, and CRL state.
+    pub(crate) fn fingerprint(&self) -> String {
+        let payload = serde_json::to_vec(&json!({
+            "policies": &self.policies,
+            "revokedActors": &self.access.revoked_actors,
+            "activeCerts": &self.access.active_certs,
+            "revokedCertIds": &self.revoked_cert_ids,
+            "signedCrls": &self.signed_crls,
+        }))
+        .unwrap_or_default();
+        hex::encode(Sha256::digest(&payload))
+    }
+}
+
+/// Compute a 16-hex fingerprint of an effective read [`CapabilityPolicy`] for event cursors.
+pub(crate) fn policy_fingerprint(policy: Option<&CapabilityPolicy>) -> String {
+    let Some(p) = policy else {
+        return "anon000000000000".to_owned();
+    };
+    let payload = serde_json::to_vec(&json!({
+        "allowedNodes": &p.allowed_nodes,
+        "allowedReadModules": &p.allowed_read_modules,
+        "allowedSecretScopes": &p.allowed_secret_scopes,
+        "canManagePolicy": p.can_manage_policy,
+        "canApproveProposals": p.can_approve_proposals,
+        "canApproveTracks": &p.can_approve_tracks,
+    }))
+    .unwrap_or_default();
+    hex::encode(Sha256::digest(&payload))[..16].to_owned()
 }
 
 fn resolve_cert_policy_from_maps(
@@ -105,10 +137,12 @@ fn resolve_cert_policy_from_maps(
         return CapabilityPolicy::default();
     }
     let mut policy = if let Some(parent_id) = &cert.issuer_cert_id {
-        access.issued_certs.get(parent_id).map_or_else(
-            CapabilityPolicy::default,
-            |parent| resolve_cert_policy_from_maps(access, policies, trusted_cas, parent, visited),
-        )
+        access
+            .issued_certs
+            .get(parent_id)
+            .map_or_else(CapabilityPolicy::default, |parent| {
+                resolve_cert_policy_from_maps(access, policies, trusted_cas, parent, visited)
+            })
     } else if let Some(issuer_policy) = policies.get(&cert.issuer_id) {
         issuer_policy.clone()
     } else if trusted_cas.contains_key(&cert.issuer_id) {
@@ -155,9 +189,9 @@ fn resolve_cert_policy_from_maps(
 
 fn is_actor_revoked_by_crl(signed_crls: &[SignedCrl], actor: &str, now: u64) -> bool {
     signed_crls.iter().any(|crl| {
-        crl.entries.iter().any(|entry| {
-            entry.actor_id.as_deref() == Some(actor) && now >= entry.revoked_at
-        })
+        crl.entries
+            .iter()
+            .any(|entry| entry.actor_id.as_deref() == Some(actor) && now >= entry.revoked_at)
     })
 }
 
@@ -178,13 +212,8 @@ fn verify_cert_chain_with(
             cert_id: cert.cert_id.clone(),
         });
     }
-    let decision = verify_signed_cert_with_crl(
-        trusted_cas,
-        revoked_cert_ids,
-        signed_crls,
-        now,
-        cert,
-    );
+    let decision =
+        verify_signed_cert_with_crl(trusted_cas, revoked_cert_ids, signed_crls, now, cert);
     if decision != CertDecision::Valid {
         if matches!(decision, CertDecision::DeniedRevoked { .. }) {
             tracing::warn!(
@@ -851,10 +880,12 @@ impl KetWorkspaceServer {
             return CapabilityPolicy::default();
         }
         let mut policy = if let Some(parent_id) = &cert.issuer_cert_id {
-            self.access.issued_certs.get(parent_id).map_or_else(
-                CapabilityPolicy::default,
-                |parent| self.resolve_cert_policy_recursive(parent, visited),
-            )
+            self.access
+                .issued_certs
+                .get(parent_id)
+                .map_or_else(CapabilityPolicy::default, |parent| {
+                    self.resolve_cert_policy_recursive(parent, visited)
+                })
         } else if let Some(issuer_policy) = self.policies.get(&cert.issuer_id) {
             issuer_policy.clone()
         } else if self.trusted_cas.contains_key(&cert.issuer_id) {

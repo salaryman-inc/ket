@@ -58,12 +58,17 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 
 | URI | Contents |
 | --- | --- |
-| `ket://frontier` | Frontier ID, tip patch IDs and graph Merkle root |
+| `ket://frontier` | Frontier ID, tip patch IDs, graph Merkle root, and resumable event cursor (`cursor`, `cursorSeq`, `streamEpoch`) |
 | `ket://status` | Nodes, pending patches, conflicts, test witnesses, patch finality and audit integrity |
 | `ket://superpositions` | Active superpositions and causal conflicts |
 | `ket://node/{id}` | Semantic node and rendered code, without changing tracked reads |
+| `ket://symbol/{symbol}` | Symbol-scoped node view and push notifications only when that symbol changes |
+| `ket://goal/{goalId}` | Goal-scoped status, finality, proposals, and push notifications for that Goal |
+| `ket://track/{track}` | Track-scoped state, proposals, and push notifications for that Track |
 | `ket://releases` | Signed release summaries and withdrawal status. Use `ket_releases` with an optional `label` for inspection. |
 | `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
+
+To resume after missed updates without reloading the repository on every event, subscribe to a scoped URI (`ket://goal/{goalId}`, `ket://track/{track}`, or `ket://symbol/{symbol}`) and call `ket_changes` with your last event `sinceCursor` and semantic `sinceFrontier` / `sinceMerkleRoot`. Event cursors advance on both Frontier changes and non-Frontier verification/Proposal updates (`frontierChanged: false`). On lag, reconnect gaps, cursor expiry, excision, incompatible history, or permission changes, `ket_changes` sets `stale: true` and `resetRequired: true`; reconcile to a fresh authorized snapshot with `includeSnapshot: true`. See [Resumable scoped subscriptions](docs/resumable-subscriptions.md) and the zero-poll headless example in [examples/resumable-scoped-watcher](examples/resumable-scoped-watcher/README.md).
 
 Each HTTP session supports one live GET stream. At most 256 sessions are retained. Idle sessions with no stream are eligible for cleanup after 30 minutes. Direct stdio checks for external commits every half second while subscribed. The legacy `POST /rpc` endpoint supports one-shot reads and tool calls. Use `/mcp` for subscriptions.
 

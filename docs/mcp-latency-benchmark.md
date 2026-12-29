@@ -7,6 +7,7 @@ Raw redacted release-mode data for all tables below is committed in:
 - [`benchmarks/mcp-latency/results/sample-release-mcp-ladder.json`](../benchmarks/mcp-latency/results/sample-release-mcp-ladder.json) (1k, 10k, 50k, 100k, and 1M node release runs; 357 aggregated rows across 1,663 recorded trials)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-task.json`](../benchmarks/mcp-latency/results/sample-release-mcp-task.json) (release fixed-task fine-grained vs grouped replay and `@ket/agent` TypeScript SDK microbenchmarks across 0, 10, and 50 ms controlled loopback RTT)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-context.json`](../benchmarks/mcp-latency/results/sample-release-mcp-context.json) (release comparison for issue [#300](https://github.com/salaryman-inc/ket/issues/300): grouped multi-symbol & bounded `depth=1` context `ket_read` + atomic `changes` vs single-item workflows across single-module and cross-module tasks with restricted callers hidden, zero paid LLM calls)
+- [`benchmarks/mcp-latency/results/sample-release-mcp-resumable.json`](../benchmarks/mcp-latency/results/sample-release-mcp-resumable.json) (release comparison for issue [#303](https://github.com/salaryman-inc/ket/issues/303): zero-poll scoped MCP subscriptions + `ket_changes` deltas vs unscoped full-reload across 0/10/50 ms controlled loopback RTT, zero paid LLM calls)
 
 ## 1. Pinned Environment & Reproducible Commands
 
@@ -216,6 +217,16 @@ Measured with pinned release binaries (`ket` + `ket-lang-*`) via `benchmarks/mcp
 #### Bounded Expansion Check (`@ket/agent`, 0 ms RTT, Release)
 
 Simple single-item `ket_read({ symbol })` defaults to `depth = 0` with no graph expansion, keeping single requests cheap (`1.13 ms` p50, `836` response bytes) while grouped `ket_read` amortizes round trips and wire overhead (`Read (grouped 3 syms)`: `1.18 ms` p50, `2,424` response bytes vs `3 × 836 = 2,508` bytes across 3 separate calls; `Read (bounded depth=1)`: `1.24 ms` p50, `1,469` response bytes).
+
+### 5.2 Resumable Scoped Subscriptions vs Full Reload (Issue #303, Release, No Paid Calls)
+
+Measured with pinned release binaries via `KET_BIN=target/release/ket node benchmarks/mcp-latency/resumable.mjs --mock --latency 0,10,50 --runs 3` ([`sample-release-mcp-resumable.json`](../benchmarks/mcp-latency/results/sample-release-mcp-resumable.json), see [`docs/resumable-subscriptions.md`](resumable-subscriptions.md)). Comparing a zero-poll scoped watcher (`ket://symbol/src__pricing::taxRate` + `ket_changes`) against an unscoped `ket://frontier` full-reload consumer across 6 events (3 irrelevant `src/catalog.ts` edits, 1 restricted `src/internal_audit.ts` edit hidden by policy, and 2 relevant `src/pricing.ts::taxRate` edits) with identical authorized outcomes (`billedTokens = 0`, `usdCost = 0.00`, `polls = 0`):
+
+| RTT (ms) | Baseline Delay p50 (ms) | Scoped Delay p50 (ms) | Baseline Wire Bytes | Scoped Wire Bytes | Bytes Saved | Response Bytes Saved | Model Calls (Base -> Scoped) | Model Calls Saved | Tokens Saved | Recovery p50 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| 0 | 2.87 | **1.07** (-62.7%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 0.77 |
+| 10 | 33.29 | **19.42** (-41.7%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 13.62 |
+| 50 | 139.87 | **82.71** (-40.9%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 57.87 |
 
 ## 6. Evidence-Based Recommendations (Preserving MCP Compatibility & Equivalent Security)
 

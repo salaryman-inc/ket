@@ -12,6 +12,102 @@ export interface ConnectionStateEvent {
   retryAfterMs?: number;
 }
 
+export interface ResourceUpdateMeta {
+  uri: string;
+  cursorSeq?: number;
+  streamEpoch?: string;
+  coalescedCount?: number;
+  stale?: boolean;
+  resetRequired?: boolean;
+  reason?: string;
+}
+
+export interface ChangesOptions {
+  goalId?: string;
+  track?: string;
+  symbol?: string;
+  symbols?: string[];
+  nodeId?: string;
+  nodeIds?: string[];
+  module?: string;
+  sinceCursor?: string;
+  sinceSeq?: number;
+  sinceFrontier?: string;
+  sinceMerkleRoot?: string;
+  includeCode?: boolean;
+  includeEvents?: boolean;
+  includeSnapshot?: boolean;
+  limit?: number;
+  maxBytes?: number;
+  pageCursor?: string;
+}
+
+export interface ChangesNodeItem {
+  nodeId: string;
+  symbol: string;
+  module: string;
+  name: string;
+  file?: string | null;
+  kind: string;
+  language: string;
+  signature: string;
+  behaviorTags?: string[];
+  hasActiveSuperposition: boolean;
+  changeKind?: "added" | "modified";
+  code?: string;
+  redacted?: boolean;
+  confidentialityMode?: string;
+}
+
+export type ChangesResult =
+  | {
+      ok: false;
+      status: "security_rejected" | string;
+      reason: string;
+      stale?: boolean;
+      revoked?: boolean;
+    }
+  | {
+      ok: true;
+      mode: "delta" | "snapshot" | "reset";
+      stale: boolean;
+      resetRequired: boolean;
+      resetReason?: string;
+      recovery?: "snapshot_reconcile";
+      cursor: string;
+      cursorSeq: number;
+      streamEpoch: string;
+      earliestAvailableSeq: number;
+      latestSeq: number;
+      cursorAdvanced: boolean;
+      frontier: string;
+      previousFrontier?: string | null;
+      merkleRoot: string;
+      tips: string[];
+      frontierChanged: boolean;
+      count?: number;
+      totalMatching?: number;
+      offset?: number;
+      limit?: number;
+      maxBytes?: number;
+      itemsBytes?: number;
+      truncated: boolean;
+      truncationReason?: "limit" | "maxBytes" | null;
+      hasMore: boolean;
+      nextPageCursor: string | null;
+      nodes?: ChangesNodeItem[];
+      changedNodes?: ChangesNodeItem[];
+      removedNodeIds?: string[];
+      verificationChanges?: Array<Record<string, unknown>>;
+      proposalChanges?: Array<Record<string, unknown>>;
+      goalChanges?: Array<Record<string, unknown>>;
+      trackChanges?: Array<Record<string, unknown>>;
+      superpositionChanges?: Array<Record<string, unknown>>;
+      events?: Array<Record<string, unknown>>;
+      eventsTruncated?: boolean;
+      status?: Record<string, unknown>;
+    };
+
 export interface AgentOptions {
   /** Loopback origin printed by ket daemon start. */
   daemon: string;
@@ -21,7 +117,7 @@ export interface AgentOptions {
   token?: string;
   /** Path to the ket executable. */
   ket?: string;
-  onUpdate?: (uri: string) => void;
+  onUpdate?: (uri: string, meta?: ResourceUpdateMeta) => void;
   /** Invoked whenever the MCP SSE event stream transitions between connected, reconnecting, and disconnected. */
   onConnectionStateChange?: (event: ConnectionStateEvent) => void;
 }
@@ -187,7 +283,7 @@ export async function connectAgent(options: AgentOptions) {
       return;
     }
     if (message.method === "notifications/resources/updated") {
-      options.onUpdate?.(message.params.uri);
+      options.onUpdate?.(message.params.uri, message.params as ResourceUpdateMeta);
       return;
     }
     if (message.method === "notifications/ket/connection") {
@@ -240,6 +336,9 @@ export async function connectAgent(options: AgentOptions) {
     request,
     readContext(options: ReadContextOptions) {
       return call("ket_read", options) as Promise<ReadContextResult>;
+    },
+    changes(options: ChangesOptions = {}) {
+      return call("ket_changes", options) as Promise<ChangesResult>;
     },
     inspectProposal(slug: string, after = 0, diffRevision?: number) {
       return call("ket_proposal_inspect", { slug, after, diffRevision }) as Promise<ProposalResult>;
