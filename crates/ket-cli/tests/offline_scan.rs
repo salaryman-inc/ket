@@ -86,6 +86,23 @@ mod checkout {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
+    #[test]
+    fn sha256_git_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        git(root, &["init", "-q", "--object-format=sha256"]);
+        fs::write(
+            root.join("demo.blood"),
+            "namespace demo\nfn price() -> u64 { 7 }\n",
+        )
+        .unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "initial"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+        assert_eq!(head.len(), 64);
+        assert_eq!(cli(root, &["--rev", "HEAD"], true)["input"]["commit"], head);
+    }
+
     fn contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut result = BTreeMap::new();
         for entry in fs::read_dir(root).unwrap() {

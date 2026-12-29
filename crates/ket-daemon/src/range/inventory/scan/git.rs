@@ -20,6 +20,7 @@ fn prepare(git: &Path, bare: &Path) -> io::Result<()> {
         return Err(INVALID.into());
     }
     fs::create_dir_all(bare.join("refs"))?;
+    let mut sha256 = false;
     let mut pending = vec![git.join("HEAD"), git.join("refs"), git.join("objects")];
     if git.join("packed-refs").try_exists()? {
         pending.push(git.join("packed-refs"));
@@ -39,15 +40,22 @@ fn prepare(git: &Path, bare: &Path) -> io::Result<()> {
             }
         } else if !rel.starts_with("objects") {
             fs::create_dir_all(bare.join(rel).parent().ok_or(INVALID)?)?;
-            fs::write(bare.join(rel), fs::read(path)?)?;
+            let bytes = fs::read(&path)?;
+            sha256 |= bytes
+                .split(u8::is_ascii_whitespace)
+                .any(|word| word.len() == 64 && word.iter().all(u8::is_ascii_hexdigit));
+            fs::write(bare.join(rel), bytes)?;
         }
+    }
+    if sha256 {
+        fs::write(bare.join("config"), b"[core]\nrepositoryformatversion = 1\nbare = true\n[extensions]\nobjectFormat = sha256\n")?;
     }
     Ok(())
 }
 
 fn oid(bytes: &[u8]) -> io::Result<&str> {
     let id = std::str::from_utf8(bytes).map_err(io::Error::other)?.trim();
-    if id.len() != 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(INVALID.into());
     }
     Ok(id)

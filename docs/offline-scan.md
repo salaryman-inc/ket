@@ -77,7 +77,7 @@ hooks, builds, probes, downloads, or dependency installers. Reports contain
 dependency metadata including eligible names and paths. Review them before
 sharing, since arbitrary identifiers can contain private information.
 
-Git mode accepts local SHA-1 repositories with a regular `.git` directory or
+Git mode accepts local SHA-1 and SHA-256 repositories with a regular `.git` directory or
 a bare repository, loose or packed refs, and locally available objects.
 Use a commit or tree ID, a simple branch or tag, or ancestry such as `HEAD~1`.
 Ket resolves refs in a private Git directory with source config, replacements,
