@@ -188,7 +188,7 @@ pub(super) struct Snapshot {
     finality: ket_core::FinalityController,
     patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
     latest_patch_id: Option<String>,
-    store_root: PathBuf,
+    pub(super) store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
     log_entry_count: usize,

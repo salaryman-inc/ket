@@ -1058,3 +1058,6 @@ fn web_ui_proposal_approval_binds_target_track_and_prevents_staging_to_prod_inte
         "staging approval must not allow prod integration: {blocked_body}"
     );
 }
+
+#[path = "web_ui/media.rs"]
+mod media;

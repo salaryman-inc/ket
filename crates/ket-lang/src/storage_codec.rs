@@ -1160,6 +1160,9 @@ impl StorageCodecRegistry {
             StorageRecipe::Raw { .. } => RawBlobCodec.reconstruct(recipe, resolver),
             StorageRecipe::FastCdc { .. } => self.fastcdc.reconstruct(recipe, resolver),
             StorageRecipe::ZstdCausalDelta { .. } => self.zstd_delta.reconstruct(recipe, resolver),
+            StorageRecipe::Custom { .. } if codec_id == crate::plugin::resource::raster::ID => {
+                crate::plugin::resource::raster::reconstruct(recipe, resolver)
+            }
             StorageRecipe::Custom {
                 chunks, metadata, ..
             } if codec_id == crate::plugin::resource::deflate::ID => {

@@ -399,3 +399,11 @@ input, select, textarea {
   width: 92vw;
 }
 .modal::backdrop { background: rgba(0, 0, 0, 0.7); }
+
+#media-review canvas {
+  display: block;
+  max-width: 100%;
+  margin: 12px auto;
+  background: repeating-conic-gradient(#8882 0 25%, transparent 0 50%) 0 0 / 16px 16px;
+}
+#media-review :is(select, button, audio, input) { margin: 8px; vertical-align: middle; }

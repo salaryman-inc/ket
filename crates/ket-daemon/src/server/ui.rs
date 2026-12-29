@@ -14,10 +14,11 @@ use ket_crypto::{canonical_landing_approval_payload, canonical_patch_payload, Ca
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+mod media;
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const STYLE_CSS: &str = include_str!("ui/style.css");
-const APP_JS: &str = include_str!("ui/app.js");
-const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const APP_JS: &str = concat!(include_str!("ui/media.js"), "\n", include_str!("ui/app.js"));
+const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 type Shared = Arc<Dispatcher>;
 
@@ -27,6 +28,7 @@ pub(super) fn routes() -> Router<Shared> {
         .route("/ui/style.css", get(style_css))
         .route("/ui/app.js", get(app_js))
         .route("/api/ui/state", get(ui_state))
+        .route("/api/ui/media/{id}/{index}", get(media::preview))
         .route("/api/ui/superpositions", get(ui_superpositions))
         .route("/api/ui/story/{goal_id}", get(ui_story))
         .route("/api/ui/taint-preview", post(ui_taint_preview))
@@ -279,7 +281,7 @@ async fn ui_prepare_resolve(State(state): State<Shared>, Json(mut body): Json<Va
     if non_empty_str(&body, "actorId").is_none() {
         return security_error("actorId is required");
     }
-    if non_empty_str(&body, "code").is_none() {
+    if non_empty_str(&body, "code").is_none() && body["take"].as_u64().is_none() {
         return bad_request("code is required");
     }
     if non_empty_str(&body, "nodeId").is_none() && non_empty_str(&body, "symbol").is_none() {

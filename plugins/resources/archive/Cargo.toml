@@ -17,3 +17,7 @@ base64.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.resource]
+extensions = [".zip", ".docx", ".xlsx", ".pptx", ".epub", ".jar", ".apk", ".odt", ".sketch", ".usdz", ".kmz"]
+capabilities = ["codec", "resource.inspect", "resource.diff"]
