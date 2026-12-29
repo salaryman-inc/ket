@@ -1,4 +1,5 @@
 //! Dependency inventory v1. Re-authorize and replay on every read. Tokens never carry graph data.
+pub mod scan;
 use super::{Endpoint, History, KetWorkspaceServer, Releases, SemanticGraph, SemanticNode};
 use crate::{
     plugins::{Contract, FILE},

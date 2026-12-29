@@ -82,6 +82,14 @@ pub fn extensions(id: &str) -> &'static [&'static str] {
 
 static WORKERS: [OnceLock<Arc<ExternalPluginAdapter>>; LANGUAGES.len()] =
     [const { OnceLock::new() }; LANGUAGES.len()];
+/// Identify the installed distribution worker without accepting scoped repository workers.
+pub fn bundled_digest(id: &str) -> Result<String, String> {
+    if ACTIVE.with_borrow(|stack| !stack.is_empty()) {
+        return Err("Repository worker scope active".into());
+    }
+    Ok(worker(id)?.pin().expected_sha512.clone())
+}
+
 pub(crate) fn worker(id: &str) -> Result<Arc<ExternalPluginAdapter>, String> {
     if let Some(w) = ACTIVE.with_borrow(|stack| stack.iter().rev().find(|w| w.id() == id).cloned())
     {
