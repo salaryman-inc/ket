@@ -151,15 +151,15 @@ fn directory(source: &Path, root: &Path, counts: &mut Counts) -> io::Result<()> 
     Ok(())
 }
 
-fn coverage(registry: &LanguageRegistry, path: &str) -> Coverage {
-    if super::hcl::supported(path) {
-        let digest = official::hcl_worker()
+fn coverage(registry: &LanguageRegistry, path: &str, worker: Option<&str>) -> Coverage {
+    if let Some(id) = worker {
+        let digest = official::evidence_worker(id)
             .ok()
             .map(|w| w.pin().expected_sha512.clone());
         return Coverage {
             files: 0,
             binary_files: 0,
-            handler: Some("hcl".into()),
+            handler: Some(id.into()),
             scope: if digest.is_some() {
                 "static"
             } else {
@@ -210,14 +210,26 @@ fn analyze(
             .filter(|e| e.len() <= 16 && super::safe(e))
             .unwrap_or("other")
             .to_ascii_lowercase();
-        let format = if registry.language_for_path(&rel).is_none() && !super::hcl::supported(&rel) {
+        let worker =
+            super::evidence::handler(&rel, std::str::from_utf8(&bytes).unwrap_or_default());
+        let format = if let Some(id @ ("container" | "kubernetes")) = worker {
+            format!(
+                "{}/{}",
+                id,
+                if matches!(format.as_str(), "yaml" | "yml") {
+                    &format
+                } else {
+                    "dockerfile"
+                }
+            )
+        } else if registry.language_for_path(&rel).is_none() && worker.is_none() {
             format!("asset/{format}")
         } else {
             format
         };
         let entry = formats
             .entry(format)
-            .or_insert_with(|| coverage(&registry, &rel));
+            .or_insert_with(|| coverage(&registry, &rel, worker));
         entry.files += 1;
         let binary = bytes.contains(&0) || std::str::from_utf8(&bytes).is_err();
         if binary || entry.scope == "worker_unavailable" {

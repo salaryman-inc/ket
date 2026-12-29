@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 
-mod hcl;
+mod evidence;
 mod interfaces;
 mod packages;
 
@@ -184,7 +184,10 @@ impl Index {
                 out.gaps.insert("handler_not_run");
                 json!({"origin":"recorded","version":d.version.to_string(),"schema":d.semantic_schema})
             } else if (registry.has_adapter(handler) && contract.is_none())
-                || (handler == "asset" && n.file_path.as_deref().is_some_and(hcl::supported))
+                || (handler == "asset"
+                    && n.file_path
+                        .as_deref()
+                        .is_some_and(|p| evidence::handler(p, &n.body).is_some()))
             {
                 json!({"origin":"derived","version":env!("CARGO_PKG_VERSION")})
             } else {
@@ -257,7 +260,7 @@ impl Index {
             out.gaps.remove("incomplete_links");
         } else {
             packages::extend(graph, &mut out);
-            hcl::extend(graph, &mut out);
+            evidence::extend(graph, &mut out);
             interfaces::extend(graph, &mut out);
         }
         out

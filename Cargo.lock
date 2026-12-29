@@ -1654,11 +1654,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-lang-container"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "ket-lang-hcl"
 version = "1.0.0"
 dependencies = [
  "hcl-edit",
  "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "ket-lang-kubernetes"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
  "sha2 0.10.9",
 ]
 

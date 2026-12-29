@@ -174,7 +174,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
 
@@ -305,7 +305,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
 
@@ -555,7 +555,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
 

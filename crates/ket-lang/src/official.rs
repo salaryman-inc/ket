@@ -156,20 +156,41 @@ fn companion(id: &str, name: &str, ext: &[&str]) -> Result<ExternalPluginAdapter
 
 /// Installed distribution evidence worker. Repository assignments never select this executable.
 pub fn hcl_worker() -> Result<&'static ExternalPluginAdapter, String> {
+    evidence_worker("hcl")
+}
+
+/// Only distribution companions can supply offline infrastructure evidence.
+pub fn evidence_worker(id: &str) -> Result<&'static ExternalPluginAdapter, String> {
     static HCL: OnceLock<ExternalPluginAdapter> = OnceLock::new();
-    if let Some(worker) = HCL.get() {
+    static CONTAINER: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+    static KUBERNETES: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+    let (slot, extensions): (_, &[&str]) = match id {
+        "hcl" => (&HCL, &[".tf", ".tofu", ".hcl"]),
+        "container" => (&CONTAINER, &[".dockerfile", ".yaml", ".yml"]),
+        "kubernetes" => (&KUBERNETES, &[".yaml", ".yml"]),
+        _ => return Err("Unknown evidence worker".into()),
+    };
+    if let Some(worker) = slot.get() {
         return Ok(worker);
     }
-    let adapter = companion("hcl", "hcl", &[".tf", ".tofu", ".hcl"])?;
+    let adapter = companion(id, id, extensions)?;
     if adapter.capabilities()?.protocol != "ket.plugin/v2" {
-        return Err("Invalid HCL protocol".into());
+        return Err("Invalid evidence protocol".into());
     }
-    Ok(HCL.get_or_init(|| adapter))
+    Ok(slot.get_or_init(|| adapter))
 }
 
 /// Analyze only the in-memory snapshot selected by inventory access checks.
 pub fn hcl_evidence(files: &std::collections::BTreeMap<String, String>) -> Result<Value, String> {
-    Ok(hcl_worker()?
+    evidence("hcl", files)
+}
+
+/// Send authorized assets to a pinned analysis worker.
+pub fn evidence(
+    id: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, String> {
+    Ok(evidence_worker(id)?
         .invoke_rpc("plugin/analyze", &json!({"files":files}), None)?
         .0)
 }

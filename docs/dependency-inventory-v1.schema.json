@@ -11,7 +11,7 @@
     "nextCursor": {"type": ["null", "string"], "minLength": 1},
     "gaps": {
       "type": "array", "uniqueItems": true,
-      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links", "package_unavailable", "package_unsupported", "package_unresolved", "package_ambiguous", "hcl_unavailable", "hcl_unresolved"]}
+      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links", "package_unavailable", "package_unsupported", "package_unresolved", "package_ambiguous", "hcl_unavailable", "hcl_unresolved", "container_unavailable", "container_unresolved", "kubernetes_unavailable", "kubernetes_unresolved"]}
     },
     "changes": {
       "type": "array", "maxItems": 500,
@@ -21,7 +21,7 @@
         "properties": {
           "id": {"type": "string", "pattern": "^[nrxpi]-[a-f0-9]{128}$"},
           "op": {"enum": ["put", "remove"]},
-          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/infrastructure"}, {"$ref": "#/$defs/interface"}]}
+          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/infrastructure"}, {"$ref": "#/$defs/deployment"}, {"$ref": "#/$defs/interface"}]}
         },
         "if": {"properties": {"op": {"const": "put"}}},
         "then": {"required": ["value"]},
@@ -34,6 +34,39 @@
     "node": {"type": "string", "pattern": "^n-[a-f0-9]{128}$"},
     "field": {"type": ["null", "string"], "maxLength": 512},
     "origin": {"enum": ["recorded", "derived"]},
+    "deployment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "kind", "name", "namespace", "file", "document", "origin", "handler", "version", "unknown"],
+      "properties": {
+        "type": {"const": "deployment"},
+        "kind": {"enum": ["Stage", "Image", "ComposeService", "Network", "Volume", "Chart", "Template", "Values", "Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "CronJob", "Ingress", "Service", "ConfigMap", "Secret", "PersistentVolumeClaim", "ServiceAccount"]},
+        "name": {"type": "string", "minLength": 1, "maxLength": 512},
+        "file": {"type": "string", "maxLength": 512},
+        "namespace": {"type": "string", "maxLength": 253},
+        "document": {"type": "integer", "minimum": 0},
+        "instruction": {"type": "integer", "minimum": 1},
+        "origin": {"const": "derived"},
+        "handler": {"enum": ["container", "kubernetes", "artifact"]},
+        "version": {"type": "string"},
+        "unknown": {"type": "array", "uniqueItems": true, "items": {"enum": ["build_argument", "invalid_image", "missing_stage", "unresolved_reference", "ambiguous_reference", "missing_declaration", "ambiguous_selector", "unresolved_selector", "helm_value", "template"]}},
+        "repository": {"$ref": "#/$defs/field"},
+        "digest": {"$ref": "#/$defs/field"},
+        "tag": {"$ref": "#/$defs/field"},
+        "mutable": {"type": "boolean"},
+        "template": {"$ref": "#/$defs/field"},
+        "volumes": {"type": "array", "items": {"$ref": "#/$defs/field"}},
+        "ports": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "port": {"$ref": "#/$defs/port"},
+            "target": {"$ref": "#/$defs/port"},
+            "name": {"$ref": "#/$defs/port"},
+            "service": {"$ref": "#/$defs/port"}
+          }
+        }}
+      }
+    },
+    "port": {"type": ["integer", "string", "null"], "minimum": 0, "maximum": 65535, "maxLength": 253},
     "infrastructure": {
       "type": "object", "additionalProperties": false,
       "required": ["type", "address", "kind", "file", "root", "start", "end", "unknown", "actions", "effect", "origin", "handler", "version"],
@@ -81,7 +114,7 @@
         "type": {"const": "relationship"},
         "source": {"$ref": "#/$defs/node"},
         "target": {"$ref": "#/$defs/node"},
-        "kind": {"enum": ["calls", "uses_type", "reads", "implements", "uses_resource", "ordered_after", "effect_net", "effect_db", "effect_fs", "effect_env", "references", "derived_from", "task_role", "has_policy", "has_statement", "policy_resource", "module_input", "receives_input", "security_group"]},
+        "kind": {"enum": ["calls", "uses_type", "reads", "implements", "uses_resource", "ordered_after", "effect_net", "effect_db", "effect_fs", "effect_env", "references", "derived_from", "task_role", "has_policy", "has_statement", "policy_resource", "module_input", "receives_input", "security_group", "base_image", "base_stage", "copy_from", "build_target", "depends_on", "uses_network", "uses_volume", "compose_image", "workload_image", "selected_by", "ingress_backend", "chart_template", "values_source", "rendered_from"]},
         "origin": {"$ref": "#/$defs/origin"}
       }
     },

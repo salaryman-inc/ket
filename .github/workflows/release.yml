@@ -101,7 +101,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           export KET_BUNDLED_LANGUAGE_DIGESTS
           KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 packaging/language-digests.py "target/$TARGET/release")
           cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server
@@ -138,13 +138,17 @@ jobs:
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$STAGE/cli" "$STAGE/server" dist
           cp "target/${TARGET}/release/ket-lang-hcl" "$STAGE/cli/"
+          cp "target/${TARGET}/release/ket-lang-container" "$STAGE/cli/"
+          cp "target/${TARGET}/release/ket-lang-kubernetes" "$STAGE/cli/"
           cp "target/${TARGET}/release/ket-lang-hcl" "$STAGE/server/"
+          cp "target/${TARGET}/release/ket-lang-container" "$STAGE/server/"
+          cp "target/${TARGET}/release/ket-lang-kubernetes" "$STAGE/server/"
           cp "$BIN" "$STAGE/cli/ket"
           cp README.md "$STAGE/cli/README.md"
-          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket ket-lang-hcl README.md
+          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket ket-lang-hcl ket-lang-container ket-lang-kubernetes README.md
           cp "$SERVER_BIN" "$STAGE/server/ket-server"
           cp README.md "$STAGE/server/README.md"
-          tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server ket-lang-hcl README.md
+          tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server ket-lang-hcl ket-lang-container ket-lang-kubernetes README.md
 
       - name: Package Windows archives (.zip)
         if: matrix.archive == 'zip'
@@ -162,7 +166,11 @@ jobs:
           $serverStage = Join-Path $env:RUNNER_TEMP "ket-server-stage-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stage, $serverStage | Out-Null
           Copy-Item "target\$env:TARGET\release\ket-lang-hcl.exe" $stage
+          Copy-Item "target\$env:TARGET\release\ket-lang-container.exe" $stage
+          Copy-Item "target\$env:TARGET\release\ket-lang-kubernetes.exe" $stage
           Copy-Item "target\$env:TARGET\release\ket-lang-hcl.exe" $serverStage
+          Copy-Item "target\$env:TARGET\release\ket-lang-container.exe" $serverStage
+          Copy-Item "target\$env:TARGET\release\ket-lang-kubernetes.exe" $serverStage
           Copy-Item $bin (Join-Path $stage "ket.exe")
           Copy-Item "README.md" (Join-Path $stage "README.md")
           Copy-Item $serverBin (Join-Path $serverStage "ket-server.exe")
@@ -170,8 +178,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $archive = "dist\ket-$env:RELEASE_TAG-$env:TARGET.zip"
           $serverArchive = "dist\ket-server-$env:RELEASE_TAG-$env:TARGET.zip"
-          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md"), (Join-Path $stage "ket-lang-hcl.exe") -DestinationPath $archive -Force
-          Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md"), (Join-Path $serverStage "ket-lang-hcl.exe") -DestinationPath $serverArchive -Force
+          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md"), (Join-Path $stage "ket-lang-hcl.exe"), (Join-Path $stage "ket-lang-container.exe"), (Join-Path $stage "ket-lang-kubernetes.exe") -DestinationPath $archive -Force
+          Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md"), (Join-Path $serverStage "ket-lang-hcl.exe"), (Join-Path $serverStage "ket-lang-container.exe"), (Join-Path $serverStage "ket-lang-kubernetes.exe") -DestinationPath $serverArchive -Force
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -63,9 +63,9 @@ cargo binstall --git https://github.com/salaryman-inc/ket ket-cli
 Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the [standalone language workers](docs/language-plugins.md) before running the workspace tests. The release commands below pin the companion binaries for existing workspaces.
 
 ```sh
-cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
 cargo test --workspace --locked
-cargo build --release --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
+cargo build --release --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
 KET_BUNDLED_LANGUAGE_DIGESTS="$(python3 packaging/language-digests.py target/release)" \
   cargo build --release --locked -p ket-cli
 ```
@@ -211,7 +211,7 @@ ket sync
 
 See [semantic range diffs](docs/range-diffs.md) for exact refs, authenticated HTTP queries, filters, and text limits.
 
-Run [`ket scan PATH` or `ket scan PATH --rev HEAD`](docs/offline-scan.md) to inspect a local directory or Git revision offline before enrolling it. See [Terraform and OpenTofu evidence](docs/hcl.md) for the trusted HCL worker and an AWS example.
+Run [`ket scan PATH` or `ket scan PATH --rev HEAD`](docs/offline-scan.md) to inspect a local directory or Git revision offline before enrolling it. See [Terraform and OpenTofu evidence](docs/hcl.md) for the trusted HCL worker and an AWS example. See [container and Kubernetes evidence](docs/deployment-evidence.md) for an offline build-to-Ingress trace.
 
 Use [dependency inventory v1](docs/dependency-inventory.md) for paged, permission-aware snapshots and deltas without source bodies.
 
