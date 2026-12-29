@@ -156,7 +156,6 @@ fn package_larger_than_the_response_limit_preserves_every_file() {
 fn oversized_single_file_multi_node_result_pages_losslessly() {
     let policy = SandboxPolicy::default().with_max_output_bytes(64 * 1024);
 
-    // TypeScript: single file with 40 functions (~200 KiB JSON > 64 KiB cap)
     let ts_dir = tempfile::tempdir().unwrap();
     let pad = "a".repeat(3_500);
     let mut ts_src = String::new();
@@ -177,7 +176,6 @@ fn oversized_single_file_multi_node_result_pages_losslessly() {
     let f39 = g1.find_by_name("f39")[0];
     assert!(f39.edges.iter().any(|e| e.to == f0_id));
 
-    // Rust: single file with 40 functions (~200 KiB JSON > 64 KiB cap)
     let rs_dir = tempfile::tempdir().unwrap();
     let mut rs_src = String::new();
     for i in 0..40 {
@@ -208,7 +206,6 @@ fn oversized_single_declaration_streams_within_output_limit() {
     let policy = SandboxPolicy::default().with_max_output_bytes(64 * 1024);
     let huge = "z".repeat(180_000);
 
-    // Single TS declaration exceeding 64 KiB limit on its own
     let ts_dir = tempfile::tempdir().unwrap();
     let ts_src = format!("export function hugeTs() {{ return '{huge}'; }}\n");
     std::fs::write(ts_dir.path().join("huge.ts"), &ts_src).unwrap();
@@ -218,7 +215,6 @@ fn oversized_single_declaration_streams_within_output_limit() {
     let node = ts_graph.find_by_name("hugeTs")[0];
     assert!(node.body.contains(&huge));
 
-    // Single Rust declaration exceeding 64 KiB limit on its own
     let rs_dir = tempfile::tempdir().unwrap();
     let rs_src = format!("pub fn huge_rs() -> &'static str {{ \"{huge}\" }}\n");
     std::fs::write(rs_dir.path().join("huge.rs"), &rs_src).unwrap();
@@ -231,7 +227,6 @@ fn oversized_single_declaration_streams_within_output_limit() {
 
 #[test]
 fn staged_multi_chunk_import_preserves_cross_file_resolution_and_determinism() {
-    // > 256 files forces the bounded two-pass staged import across multiple chunks.
     let ts_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         ts_dir.path().join("tsconfig.json"),
@@ -275,7 +270,6 @@ fn staged_multi_chunk_import_preserves_cross_file_resolution_and_determinism() {
         "final chunk must resolve relative import from chunk 0"
     );
 
-    // Rust staged import (> 256 files) with cross-chunk crate:: resolution and colliding filenames
     let rs_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(rs_dir.path().join("src")).unwrap();
     std::fs::write(
@@ -317,7 +311,6 @@ fn staged_multi_chunk_import_preserves_cross_file_resolution_and_determinism() {
     let dup_mains = rout1.graph.find_by_name("main");
     assert_eq!(dup_mains.len(), 2, "colliding Rust module filenames must both be preserved");
 
-    // Python staged import (> 256 files) with __init__.py package re-export across chunks
     let py_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(py_dir.path().join("pkg")).unwrap();
     std::fs::write(
@@ -358,7 +351,6 @@ fn staged_multi_chunk_import_preserves_cross_file_resolution_and_determinism() {
 #[test]
 fn deeply_nested_rust_files_do_not_crash_parallel_worker() {
     let dir = tempfile::tempdir().unwrap();
-    // >= 16 files triggers parallel worker threads in ket-lang-rust.
     for i in 0..17 {
         std::fs::write(
             dir.path().join(format!("ok_{i:02}.rs")),
@@ -367,7 +359,6 @@ fn deeply_nested_rust_files_do_not_crash_parallel_worker() {
         .unwrap();
     }
 
-    // 1,000 nested generics (mirrors rust-lang/rust tests/ui/associated-consts/issue-93775.rs)
     let nested_type = format!(
         "struct Z;\nstruct S<T>(T);\ntype Nested = {}Z{};\n",
         "S<".repeat(1_000),
@@ -375,7 +366,6 @@ fn deeply_nested_rust_files_do_not_crash_parallel_worker() {
     );
     std::fs::write(dir.path().join("nested_generics.rs"), nested_type).unwrap();
 
-    // 2,000 nested parens (mirrors rust-lang/rust survive-peano-lesson-queue.rs depth)
     let nested_expr = format!(
         "pub fn deep_expr() -> i32 {{ {}1{} }}\n",
         "(".repeat(2_000),
@@ -383,7 +373,6 @@ fn deeply_nested_rust_files_do_not_crash_parallel_worker() {
     );
     std::fs::write(dir.path().join("nested_expr.rs"), nested_expr).unwrap();
 
-    // Extreme nesting (> MAX_SYN_NESTING_DEPTH) exercises iterative fallback without overflow
     let extreme = format!(
         "pub fn extreme_expr() -> i32 {{ {}1{} }}\n",
         "(".repeat(5_500),
