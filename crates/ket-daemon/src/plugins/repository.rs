@@ -61,7 +61,28 @@ impl Contract {
         let p = &req.release.package;
         let mut operations = BTreeMap::new();
         for op in [Operation::Edit, Operation::Project, Operation::Verify] {
-            operations.insert(op, p.capabilities.clone());
+            let mut grants = BTreeSet::new();
+            if p.capabilities.contains("language") {
+                grants.insert("language".into());
+            }
+            if op != Operation::Project && p.capabilities.contains("resource") {
+                grants.insert("resource".into());
+            }
+            if op == Operation::Edit && p.capabilities.contains("codec") {
+                grants.insert("codec".into());
+            }
+            if !grants.is_empty() {
+                operations.insert(op, grants);
+            }
+        }
+        let view: BTreeSet<_> = p
+            .capabilities
+            .iter()
+            .filter(|c| c.starts_with("resource"))
+            .cloned()
+            .collect();
+        if !view.is_empty() {
+            operations.insert(Operation::View, view);
         }
         let mut entry = Declaration {
             publisher: manager.publisher(&req.source)?,
@@ -74,6 +95,9 @@ impl Contract {
             dependencies: BTreeMap::new(),
             optional: BTreeSet::new(),
         };
+        if entry.operations.contains_key(&Operation::View) {
+            entry.optional.insert(Operation::View);
+        }
         if let Some(old) = self.manifest.get(&p.id) {
             entry.dependencies.clone_from(&old.dependencies);
             entry.optional.clone_from(&old.optional);
@@ -174,6 +198,26 @@ impl Contract {
         let builtin = ket_lang::create_default_language_registry();
         if matches!(op, Operation::Verify | Operation::Edit | Operation::Project) {
             for n in graph.nodes.values() {
+                if let Some(owner) = n.language.strip_prefix(ket_lang::plugin::resource::PREFIX) {
+                    if op != Operation::Project
+                        && (paths.is_empty()
+                            || paths.iter().any(|prefix| {
+                                n.file_path
+                                    .as_ref()
+                                    .is_some_and(|path| Path::new(path).starts_with(prefix))
+                            }))
+                    {
+                        let (id, schema) = owner.split_once('/').ok_or("Invalid resource owner")?;
+                        if !self.manifest.get(id).is_some_and(|d| {
+                            d.semantic_schema.to_string() == schema
+                                && d.operations
+                                    .get(&op)
+                                    .is_some_and(|caps| caps.contains("resource"))
+                        }) {
+                            return Err(format!("{op:?} requires resource {owner}. Restore the pinned handler with ket plugin sync or migrate explicitly"));
+                        }
+                    }
+                }
                 if n.kind != ket_core::NodeKind::Asset
                     && !n.kind.is_resource_semantic()
                     && !n.kind.is_polyglot_resource()
@@ -210,7 +254,14 @@ impl Contract {
                         .iter()
                         .any(|prefix| Path::new(path).starts_with(prefix)))
                     && (n.language == *id
-                        || (!p.capabilities.contains("language")
+                        || n.language
+                            == format!(
+                                "{}{id}/{}",
+                                ket_lang::plugin::resource::PREFIX,
+                                p.semantic_schema
+                            )
+                        || (op == Operation::View
+                            && !p.capabilities.contains("language")
                             && !self.opaque.contains(path)
                             && p.matches(path, n.body.as_bytes())))
             });
@@ -275,7 +326,7 @@ impl Contract {
                 if d.optional.contains(&op) {
                     selected.packages.remove(&id);
                 } else {
-                    return Err(format!("{op:?} requires {id}@{}: {e}", d.version));
+                    return Err(format!("{op:?} requires {id}@{}: {e}. Restore the trusted source and run ket plugin sync", d.version));
                 }
             }
         }

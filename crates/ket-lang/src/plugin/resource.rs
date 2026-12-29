@@ -1,0 +1,800 @@
+//! Sandboxed resource protocol. The worker proposes partitions, never graph mutations.
+use super::{ExternalPluginAdapter, V2};
+use crate::resource::{
+    OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter, ResourceBindResult,
+    ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
+};
+use crate::{ChunkStore, PolyglotResourceLinkResult, StorageCodec, StorageCodecRegistry};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ket_core::{Edge, EdgeKind, GraphOp, NodeKind, SemanticGraph, SemanticNode, WitnessResult};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
+
+mod codec;
+
+/// Hard bounds per operation, shared across both sides of a diff.
+pub const MAX_READ: usize = 65536;
+pub const MAX_READS: usize = 16;
+pub const MAX_PARTS: usize = 4096;
+pub const PREFIX: &str = "resource:plugin/";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Capabilities {
+    pub semantic_schema: u32,
+    pub storage_version: u32,
+    pub operations: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    input: usize,
+    offset: usize,
+    length: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Handler {
+    id: String,
+    worker: Arc<ExternalPluginAdapter>,
+    caps: Capabilities,
+}
+
+pub fn identity(id: &str, schema: u32) -> String {
+    format!("plugin/{id}/{schema}")
+}
+
+fn valid_key(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control)
+}
+
+impl Handler {
+    pub fn new(
+        worker: ExternalPluginAdapter,
+        schema: u32,
+        storage: u32,
+        grants: &BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let reply = worker.capabilities()?;
+        let mut caps = reply.resource.ok_or("Missing resource capabilities")?;
+        if reply.protocol != V2
+            || schema == 0
+            || caps.semantic_schema != schema
+            || caps.storage_version != storage
+            || !valid_key(&reply.id)
+            || reply.id.contains('/')
+        {
+            return Err("Resource protocol or schema mismatch. Restore the pinned package or migrate explicitly".into());
+        }
+        caps.operations.retain(|op| match op.as_str() {
+            "decompose" => grants.contains("codec") && storage == 1,
+            "inspect" | "diff" => {
+                grants.contains("resource") || grants.contains(&format!("resource.{op}"))
+            }
+            "ingest" | "bind" | "contracts" | "project" | "verify" => grants.contains("resource"),
+            _ => false,
+        });
+        if caps.operations.is_empty() {
+            return Err("No negotiated resource operations".into());
+        }
+        Ok(Self {
+            id: identity(&reply.id, schema),
+            worker: Arc::new(worker),
+            caps,
+        })
+    }
+
+    pub fn supports(&self, op: &str) -> bool {
+        self.caps.operations.contains(op)
+    }
+
+    fn call(&self, op: &str, path: &str, inputs: &[&[u8]]) -> Result<Value, String> {
+        let sizes: Vec<_> = inputs.iter().map(|b| b.len()).collect();
+        self.request(op, path, &sizes, |r| {
+            Ok(STANDARD.encode(&inputs[r.input][r.offset..r.offset + r.length]))
+        })
+    }
+
+    fn request(
+        &self,
+        op: &str,
+        path: &str,
+        sizes: &[usize],
+        mut read_range: impl FnMut(&Read) -> Result<String, String>,
+    ) -> Result<Value, String> {
+        if !self.supports(op) {
+            return Err(format!("{} does not support {op}", self.id));
+        }
+        let started = std::time::Instant::now();
+        let mut params = json!({"path":path,"sizes":sizes,"ranges":[]});
+        for round in 0..=MAX_READS {
+            let (reply, telemetry) =
+                self.worker
+                    .invoke_rpc(&format!("resource/{op}"), &params, None)?;
+            if started.elapsed() > self.worker.sandbox_policy.timeout {
+                return Err("Resource operation timed out".into());
+            }
+            if !telemetry.violations.is_empty() {
+                return Err("Resource sandbox violation".into());
+            }
+            let Some(read) = reply.get("read") else {
+                return Ok(reply);
+            };
+            let r: Read = serde_json::from_value(read.clone()).map_err(|e| e.to_string())?;
+            if round == MAX_READS || r.length == 0 || r.length > MAX_READ {
+                return Err("Resource read budget exceeded".into());
+            }
+            let end = r
+                .offset
+                .checked_add(r.length)
+                .ok_or("Resource range overflow")?;
+            if sizes.get(r.input).is_none_or(|size| end > *size) {
+                return Err("Resource read outside input".into());
+            }
+            let encoded = read_range(&r)?;
+            params["ranges"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"read":read,"base64":encoded}));
+        }
+        Err("Resource read budget exceeded".into())
+    }
+
+    /// A caller supplies already authorized, open files. The worker sees no local handles.
+    pub fn summarize_files(
+        &self,
+        path: &str,
+        mut files: [std::fs::File; 2],
+    ) -> Result<String, String> {
+        use std::io::{Read as _, Seek, SeekFrom};
+        let sizes = files
+            .iter()
+            .map(|f| {
+                f.metadata()
+                    .map_err(|e| e.to_string())
+                    .and_then(|m| usize::try_from(m.len()).map_err(|e| e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let value = self.request("diff", path, &sizes, |r| {
+            let file = &mut files[r.input];
+            let mut data = vec![0; r.length];
+            file.seek(SeekFrom::Start(r.offset as u64))
+                .and_then(|_| file.read_exact(&mut data))
+                .map_err(|e| e.to_string())?;
+            Ok(STANDARD.encode(data))
+        })?;
+        Self::summary(&value)
+    }
+
+    pub fn inspect(&self, path: &str, bytes: &[u8]) -> Result<Value, String> {
+        self.call("inspect", path, &[bytes])
+    }
+
+    pub fn summarize(&self, path: &str, before: &[u8], after: &[u8]) -> Result<String, String> {
+        Self::summary(&self.call("diff", path, &[before, after])?)
+    }
+    fn summary(reply: &Value) -> Result<String, String> {
+        reply["summary"]
+            .as_str()
+            .filter(|s| valid_key(s))
+            .map(str::to_owned)
+            .ok_or_else(|| "Invalid resource summary".into())
+    }
+
+    fn partition(
+        &self,
+        op: &str,
+        input: &ResourceIngestInput<'_>,
+    ) -> Result<ResourceIngestOutput, String> {
+        let path = input.relative_path;
+        ket_core::validate_relative_path(path)?;
+        let bytes = input.bytes;
+        let result: Partition =
+            serde_json::from_value(self.call(op, path, &[bytes])?).map_err(|e| e.to_string())?;
+        if result.parts.len() > MAX_PARTS {
+            return Err("Too many entities".into());
+        }
+        let mut names = BTreeSet::new();
+        let mut offset = 0;
+        let mut nodes = Vec::new();
+        let mut layout = Vec::new();
+        for part in result.parts {
+            let key = part.key;
+            if !valid_key(&key) || !names.insert(key.clone()) || part.end <= offset {
+                return Err("Invalid entity key or boundary".into());
+            }
+            let slice = bytes.get(offset..part.end).ok_or("Invalid entity range")?;
+            offset = part.end;
+            let mut node = if let Some(store) = input.chunk_store {
+                crate::try_asset_node_with_store(path, slice, store, None, input.codec_registry)?
+            } else {
+                if crate::is_binary_or_large_asset(slice) {
+                    return Err("Resource requires a chunk store".into());
+                }
+                crate::try_asset_node(path, slice)?
+            };
+            assign(&mut node, &self.id, path, &key, NodeKind::ResourceEntry);
+            nodes.push(node);
+            layout.push(key);
+        }
+        if offset != bytes.len() {
+            return Err("Incomplete resource partition".into());
+        }
+        let links: Vec<Link> = if self.supports("contracts") {
+            serde_json::from_value(self.call("contracts", path, &[bytes])?["links"].clone())
+                .map_err(|e| e.to_string())?
+        } else {
+            vec![]
+        };
+        let doc = Layout {
+            keys: layout,
+            links,
+        };
+        doc.validate()?;
+        let mut node =
+            crate::try_asset_node(path, &serde_json::to_vec(&doc).map_err(|e| e.to_string())?)?;
+        if node.blob_ref.is_some() {
+            return Err("Oversized resource layout".into());
+        }
+        assign(&mut node, &self.id, path, "", NodeKind::ResourceDocument);
+        nodes.push(node);
+        for n in &nodes {
+            ket_core::validate_node_paths(n)?;
+        }
+        Ok(ResourceIngestOutput {
+            adapter_id: self.id.clone(),
+            nodes,
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Partition {
+    parts: Vec<Part>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    key: String,
+    end: usize,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Layout {
+    keys: Vec<String>,
+    links: Vec<Link>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Link {
+    from: String,
+    path: String,
+    key: String,
+    relation: String,
+}
+
+impl Layout {
+    fn validate(&self) -> Result<(), String> {
+        let names: BTreeSet<_> = self.keys.iter().collect();
+        if self.keys.len() > MAX_PARTS
+            || self.links.len() > MAX_PARTS
+            || names.len() != self.keys.len()
+            || self.keys.iter().any(|k| !valid_key(k))
+        {
+            return Err("Invalid resource layout".into());
+        }
+        for link in &self.links {
+            ket_core::validate_relative_path(&link.path)?;
+            if !names.contains(&link.from) || !valid_key(&link.key) || !valid_key(&link.relation) {
+                return Err("Invalid resource relationship".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn node_id(id: &str, path: &str, key: &str) -> String {
+    format!(
+        "resource_{}",
+        crate::sha512_hex(format!("ket.resource/v1\0{id}\0{path}\0{key}").as_bytes())
+    )
+}
+fn assign(n: &mut SemanticNode, id: &str, path: &str, key: &str, kind: NodeKind) {
+    n.id = node_id(id, path, key);
+    n.module = format!("{id}/{path}");
+    n.language = crate::resource_language_for_adapter(id);
+    n.kind = kind;
+    n.name = if key.is_empty() {
+        path.into()
+    } else {
+        key.into()
+    };
+    n.contract.signature = format!("{id}:{}", n.id);
+    n.contract.behavior_tags = vec![id.into()];
+}
+
+fn layout(node: &SemanticNode) -> Result<Layout, String> {
+    let doc: Layout = serde_json::from_str(&node.body).map_err(|e| e.to_string())?;
+    doc.validate()?;
+    Ok(doc)
+}
+
+/// Reconstruct from standard chunks and inline text, including on machines without a worker.
+pub fn restore(
+    graph: &SemanticGraph,
+    id: &str,
+    path: &str,
+    store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
+) -> Result<ProjectedResource, String> {
+    let language = crate::resource_language_for_adapter(id);
+    let get = |key: &str, kind: NodeKind| {
+        graph
+            .get_node(&node_id(id, path, key))
+            .filter(|n| {
+                n.language == language
+                    && n.file_path.as_deref() == Some(path)
+                    && n.kind == kind
+                    && (key.is_empty() || n.name == key)
+            })
+            .ok_or_else(|| format!("Missing or invalid resource entity {path}#{key}"))
+    };
+    let doc = layout(get("", NodeKind::ResourceDocument)?)?;
+    let mut bytes = Vec::new();
+    for key in doc.keys {
+        let node = get(&key, NodeKind::ResourceEntry)?;
+        if let Some(blob) = &node.blob_ref {
+            bytes.extend(
+                store
+                    .ok_or("Missing chunk store")?
+                    .reconstruct_blob_with_registry(blob, codecs)?,
+            );
+        } else {
+            bytes.extend(node.body.as_bytes());
+        }
+    }
+    Ok(ProjectedResource {
+        file_path: path.into(),
+        media_type: crate::infer_media_type(path, &bytes),
+        bytes,
+        blob_ref: None,
+    })
+}
+
+/// Resolve only named resource entities. The host owns edge kinds and expected hashes.
+pub fn contracts(
+    graph: &SemanticGraph,
+    owner: Option<&str>,
+) -> Result<PolyglotResourceLinkResult, String> {
+    let mut out = PolyglotResourceLinkResult::default();
+    for node in graph
+        .nodes
+        .values()
+        .filter(|n| n.kind == NodeKind::ResourceDocument && n.language.starts_with(PREFIX))
+    {
+        let id = crate::adapter_id_from_language(&node.language).unwrap();
+        if owner.is_some_and(|o| o != id) {
+            continue;
+        }
+        let path = node.file_path.as_deref().ok_or("Missing document path")?;
+        ket_core::validate_node_paths(node)?;
+        if node.id != node_id(id, path, "") || node.name != path {
+            return Err("Invalid resource document identity".into());
+        }
+        let doc = layout(node)?;
+        for key in doc.keys {
+            let entity = graph
+                .get_node(&node_id(id, path, &key))
+                .ok_or("Missing resource entity")?;
+            if entity.kind != NodeKind::ResourceEntry
+                || entity.name != key
+                || entity.language != node.language
+                || entity.file_path != node.file_path
+                || entity.is_confidential()
+            {
+                return Err("Invalid resource entity identity".into());
+            }
+        }
+        for link in doc.links {
+            let from = node_id(id, path, &link.from);
+            let mut targets = graph.nodes.values().filter(|n| {
+                n.kind.is_resource_semantic()
+                    && n.file_path.as_ref() == Some(&link.path)
+                    && n.name == link.key
+                    && !n.is_confidential()
+            });
+            let target = targets.next().ok_or_else(|| {
+                format!(
+                    "Unresolved {id}:{} {}#{}",
+                    link.relation, link.path, link.key
+                )
+            })?;
+            if targets.next().is_some() {
+                return Err("Ambiguous resource relationship".into());
+            }
+            out.added_edges.push((
+                from.clone(),
+                Edge {
+                    to: target.id.clone(),
+                    kind: EdgeKind::UsesResource,
+                },
+            ));
+            out.added_assumptions
+                .push((from, graph.assume_contract(&target.id)?));
+        }
+    }
+    Ok(out)
+}
+
+impl Handler {
+    fn check(&self, graph: &SemanticGraph) -> Result<(), String> {
+        if !self.supports("ingest") {
+            return Err("Restore the semantic resource handler with ket plugin sync".into());
+        }
+        contracts(graph, Some(&self.id))?;
+        let store = graph.store_root().map(ChunkStore::open_readonly);
+        let codecs = StorageCodecRegistry::default();
+        let language = crate::resource_language_for_adapter(&self.id);
+        let paths: BTreeSet<_> = graph
+            .nodes
+            .values()
+            .filter(|n| n.language == language)
+            .map(|n| n.file_path.as_deref().ok_or("Missing resource path"))
+            .collect::<Result<_, _>>()?;
+        for path in paths {
+            let file = restore(graph, &self.id, path, store.as_ref(), &codecs)?;
+            if self.supports("verify")
+                && self.call("verify", path, &[&file.bytes])?["passed"] != true
+            {
+                return Err(format!("{} rejected {path}", self.id));
+            }
+            {
+                let parsed = self.partition(
+                    "ingest",
+                    &ResourceIngestInput {
+                        relative_path: path,
+                        bytes: &file.bytes,
+                        media_type: &file.media_type,
+                        chunk_store: store.as_ref(),
+                        codec_registry: &codecs,
+                    },
+                )?;
+                if parsed.nodes.len()
+                    != graph
+                        .nodes
+                        .values()
+                        .filter(|n| n.file_path.as_deref() == Some(path) && n.language == language)
+                        .count()
+                    || parsed.nodes.iter().any(|n| {
+                        graph.get_node(&n.id).is_none_or(|old| {
+                            old.name != n.name
+                                || old.contract != n.contract
+                                || old.body != n.body
+                                || old.blob_ref.as_ref().map(|b| &b.sha512)
+                                    != n.blob_ref.as_ref().map(|b| &b.sha512)
+                        })
+                    })
+                {
+                    return Err(format!(
+                        "Resource representation changed for {path}. Explicit migration required"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn witness(id: &str, result: Result<(), String>) -> WitnessResult {
+    WitnessResult {
+        witness_id: format!("{id}:resource"),
+        description: format!("Validate {id} entities and relationships"),
+        passed: result.is_ok(),
+        error: result.err(),
+        sandbox: None,
+        counterexample: None,
+    }
+}
+
+impl ResourceAdapter for Handler {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn media_types(&self) -> Vec<&str> {
+        vec![]
+    }
+    fn extensions(&self) -> Vec<&str> {
+        self.worker
+            .pin()
+            .extensions
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+    fn storage_codec(&self) -> Option<Arc<dyn StorageCodec>> {
+        self.supports("decompose")
+            .then(|| Arc::new(codec::Encoder(self.clone())) as Arc<dyn StorageCodec>)
+    }
+    fn ingest(&self, input: &ResourceIngestInput<'_>) -> Result<ResourceIngestOutput, String> {
+        if !self.supports("ingest") {
+            return OpaqueBlobResourceAdapter.ingest(input);
+        }
+        self.partition("ingest", input)
+    }
+    fn project(
+        &self,
+        graph: &SemanticGraph,
+        path: &str,
+        store: Option<&ChunkStore>,
+        codecs: &StorageCodecRegistry,
+    ) -> Result<Option<ProjectedResource>, String> {
+        let file = restore(graph, &self.id, path, store, codecs)?;
+        if self.supports("project") {
+            let reply = self.call("project", path, &[&file.bytes])?;
+            if reply["sha512"] != crate::sha512_hex(&file.bytes)
+                || reply["length"] != file.bytes.len()
+            {
+                return Err("Resource projection mismatch".into());
+            }
+        }
+        Ok(Some(file))
+    }
+    fn extract_contracts(
+        &self,
+        graph: &SemanticGraph,
+    ) -> Result<PolyglotResourceLinkResult, String> {
+        contracts(graph, Some(&self.id))
+    }
+    fn verify(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
+        vec![witness(&self.id, self.check(graph))]
+    }
+    fn diff_summary(
+        &self,
+        before: &SemanticGraph,
+        after: &SemanticGraph,
+        path: &str,
+    ) -> Result<ResourceDiffSummary, String> {
+        let bytes = |g: &SemanticGraph| {
+            let store = g.store_root().map(ChunkStore::open_readonly);
+            let codecs = StorageCodecRegistry::default();
+            if let Some(n) = g.find_asset_by_path(path) {
+                crate::asset_bytes_with_store(n, store.as_ref(), &codecs)
+            } else if g.get_node(&node_id(&self.id, path, "")).is_some() {
+                restore(g, &self.id, path, store.as_ref(), &codecs).map(|f| f.bytes)
+            } else {
+                Ok(vec![])
+            }
+        };
+        let a = bytes(before)?;
+        let b = bytes(after)?;
+        Ok(ResourceDiffSummary {
+            file_path: path.into(),
+            adapter_id: self.id.clone(),
+            modified: if a == b { vec![] } else { vec![path.into()] },
+            summary: self.summarize(path, &a, &b)?,
+            ..Default::default()
+        })
+    }
+    fn bind_edit(
+        &self,
+        graph: &SemanticGraph,
+        path: &str,
+        bytes: &[u8],
+        store: Option<&ChunkStore>,
+        codecs: &StorageCodecRegistry,
+    ) -> Result<ResourceBindResult, String> {
+        let language = crate::resource_language_for_adapter(&self.id);
+        let mut old = BTreeMap::new();
+        for n in graph
+            .nodes
+            .values()
+            .filter(|n| n.file_path.as_deref() == Some(path))
+        {
+            if n.language != language || !n.kind.is_resource_semantic() {
+                return Err("Explicit resource migration required".into());
+            }
+            old.insert(n.id.clone(), n);
+        }
+        if old.is_empty() && !self.supports("ingest") {
+            return OpaqueBlobResourceAdapter.bind_edit(graph, path, bytes, store, codecs);
+        }
+        let input = ResourceIngestInput {
+            relative_path: path,
+            bytes,
+            media_type: &crate::infer_media_type(path, bytes),
+            chunk_store: store,
+            codec_registry: codecs,
+        };
+        if !old.is_empty() {
+            let current = restore(graph, &self.id, path, store, codecs)?;
+            let original = self.partition(
+                "ingest",
+                &ResourceIngestInput {
+                    bytes: &current.bytes,
+                    ..input
+                },
+            )?;
+            if original.nodes.len() != old.len()
+                || original.nodes.iter().any(|n| {
+                    old.get(&n.id)
+                        .is_none_or(|prev| prev.body != n.body || prev.contract != n.contract)
+                })
+            {
+                return Err(
+                    "Handler changed the stored representation. Explicit migration required".into(),
+                );
+            }
+        }
+        let parsed = self.partition(if old.is_empty() { "ingest" } else { "bind" }, &input)?;
+        let mut candidate = graph.clone();
+        let mut ops = vec![];
+        let mut diff = ResourceDiffSummary {
+            file_path: path.into(),
+            adapter_id: self.id.clone(),
+            summary: format!("Updated {path}"),
+            ..Default::default()
+        };
+        for node in parsed.nodes {
+            candidate.upsert_node(node.clone());
+            if let Some(prev) = old.remove(&node.id) {
+                if prev.kind != node.kind
+                    || prev.name != node.name
+                    || prev.contract != node.contract
+                {
+                    return Err("Explicit resource migration required".into());
+                }
+                if prev.body != node.body || prev.blob_ref != node.blob_ref {
+                    diff.modified.push(node.name);
+                    ops.push(GraphOp::MutateBody {
+                        node_id: node.id,
+                        new_body: node.body,
+                        new_edges: vec![],
+                        new_symbol_spans: Some(vec![]),
+                        new_blob_ref: node.blob_ref,
+                    });
+                }
+            } else {
+                if graph.get_node(&node.id).is_some() || graph.is_tombstoned(&node.id) {
+                    return Err("Resource identity collision".into());
+                }
+                diff.added.push(node.name.clone());
+                ops.push(GraphOp::AddNode { node });
+            }
+        }
+        for (node_id, n) in old {
+            candidate.remove_node(&node_id);
+            diff.removed.push(n.name.clone());
+            ops.push(GraphOp::RemoveNode { node_id });
+        }
+        if self
+            .project(&candidate, path, store, codecs)?
+            .is_none_or(|file| file.bytes != bytes)
+        {
+            return Err("Lossless resource bind failed".into());
+        }
+        let links = self.extract_contracts(&candidate)?;
+        let assumes = links
+            .added_assumptions
+            .into_iter()
+            .filter(|(from, _)| {
+                candidate
+                    .get_node(from)
+                    .is_some_and(|n| n.file_path.as_deref() == Some(path))
+            })
+            .map(|(_, a)| a)
+            .collect();
+        for op in &ops {
+            ket_core::validate_graph_op_paths(op, Some(graph))?;
+        }
+        Ok(ResourceBindResult {
+            ops,
+            assumes,
+            diff_summary: diff,
+        })
+    }
+}
+
+pub(super) fn conformance(
+    worker: ExternalPluginAdapter,
+    fixture: Option<&Path>,
+    reply: &Value,
+) -> Result<(), String> {
+    let caps = worker.capabilities()?;
+    let resource = caps.resource.ok_or("Missing resource handshake")?;
+    let path = format!(
+        "example{}",
+        caps.extensions.first().map_or("", String::as_str)
+    );
+    let bytes = if let Some(file) = fixture {
+        std::fs::read(file).map_err(|e| e.to_string())?
+    } else {
+        reply["fixture"]
+            .as_str()
+            .ok_or("Provide --fixture")?
+            .as_bytes()
+            .to_vec()
+    };
+    let handler = Handler::new(
+        worker,
+        resource.semantic_schema,
+        resource.storage_version,
+        &["resource".into(), "codec".into()].into(),
+    )?;
+    if handler.supports("inspect") {
+        handler.inspect(&path, &bytes)?;
+    }
+    if handler.supports("diff") {
+        handler.summarize(&path, &[], &bytes)?;
+    }
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let store = ChunkStore::open(tmp.path())?;
+    let mut codecs = StorageCodecRegistry::default();
+    if let Some(codec) = handler.storage_codec() {
+        codec.decompose(&bytes, "application/octet-stream", None, None)?;
+        codecs.register_codec(codec);
+        let blob = store.ingest_bytes(
+            &bytes,
+            "application/octet-stream",
+            Some(&path),
+            None,
+            &codecs,
+        )?;
+        if store.reconstruct_blob_with_registry(&blob, &StorageCodecRegistry::default())? != bytes {
+            return Err("Offline restore failed".into());
+        }
+    }
+    if handler.supports("ingest") {
+        let input = ResourceIngestInput {
+            relative_path: &path,
+            bytes: &bytes,
+            media_type: "application/octet-stream",
+            chunk_store: Some(&store),
+            codec_registry: &codecs,
+        };
+        let nodes = handler.ingest(&input)?.nodes;
+        if nodes != handler.ingest(&input)?.nodes {
+            return Err("Nondeterministic resource".into());
+        }
+        let mut graph = SemanticGraph::new(nodes).with_store_root(tmp.path());
+        if let Some(files) = reply["companions"].as_object() {
+            let registry = crate::create_default_resource_registry();
+            for (name, text) in files {
+                for n in registry
+                    .ingest_file(
+                        name,
+                        text.as_str().ok_or("Invalid companion")?.as_bytes(),
+                        Some(&store),
+                        &codecs,
+                    )?
+                    .nodes
+                {
+                    graph.upsert_node(n);
+                }
+            }
+        }
+        handler.check(&graph)?;
+        if handler
+            .project(&graph, &path, Some(&store), &codecs)?
+            .is_none_or(|f| f.bytes != bytes)
+        {
+            return Err("Projection changed resource".into());
+        }
+        if handler.supports("bind")
+            && !handler
+                .bind_edit(&graph, &path, &bytes, Some(&store), &codecs)?
+                .ops
+                .is_empty()
+        {
+            return Err("Nonempty unchanged bind".into());
+        }
+    }
+    Ok(())
+}

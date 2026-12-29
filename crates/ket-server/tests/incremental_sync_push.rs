@@ -744,3 +744,85 @@ fn replay_signed_community_nodes_without_their_package() {
         "F1"
     );
 }
+
+#[test]
+fn replay_signed_resource_edit_without_the_authoring_plugin() {
+    use ket_lang::plugin::resource::Handler;
+    use ket_lang::{
+        ExternalLanguagePluginPin, ExternalPluginAdapter, ResourceAdapter, SandboxPolicy,
+        StorageCodecRegistry,
+    };
+    let mgr = make_manager("admin-240");
+    let alice = ActorKeyPair::generate("alice").unwrap();
+    let caller = setup_tenant(&mgr, "acme", "resources", &[&alice]);
+    let ns = "acme/resources";
+    let (mut graph, bound) = {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("records.py");
+        let source = include_bytes!("../../../plugins/resources/records.py");
+        std::fs::write(&path, source).unwrap();
+        let pin = ExternalLanguagePluginPin {
+            id: "records".into(),
+            extensions: vec![".records".into()],
+            entry_path: path.display().to_string(),
+            expected_sha512: ket_lang::sha512_hex(source),
+        };
+        let worker = ExternalPluginAdapter::new(pin, SandboxPolicy::default()).unwrap();
+        let h = Arc::new(Handler::new(worker, 1, 1, &["resource".into()].into()).unwrap());
+        let mut reg = ket_lang::create_default_resource_registry();
+        reg.register_plugin(
+            h.id().into(),
+            true,
+            |p, _| p.ends_with(".records"),
+            move || Ok(Arc::clone(&h)),
+        );
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("catalog.records"),
+            "item=@data.json#price\nqty=1\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("data.json"), "{\"price\": 42}\n").unwrap();
+        let codecs = StorageCodecRegistry::default();
+        let graph = reg.ingest_directory(&root, None, &codecs).unwrap();
+        let bound = reg
+            .bind_edit(
+                &graph,
+                "catalog.records",
+                b"item=@data.json#price\nqty=2\n",
+                None,
+                &codecs,
+            )
+            .unwrap();
+        (graph, bound)
+    };
+    let genesis = make_checkpoint(&mgr.objects, ns, 0, 0, &graph);
+    let mut entry = make_signed_entry(
+        0,
+        &PatchLogStore::genesis_hash(),
+        &alice,
+        "p_1_alice",
+        bound.ops[0].target_node_id(),
+        1,
+        vec![],
+    );
+    entry.patch.mutates = bound.ops;
+    entry.patch.assumes = bound.assumes;
+    entry.patch.signature = None;
+    sign_patch(&mut entry.patch, &alice).unwrap();
+    entry.entry_hash = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch).unwrap();
+    apply_entry_to_graph(&mut graph, &entry);
+    let request = build_push_request(
+        &alice,
+        genesis,
+        make_checkpoint(&mgr.objects, ns, 1, 1, &graph),
+        vec![store_json_obj(&mgr.objects, ns, &entry)],
+        [("F1".into(), vec![entry.patch.id])].into(),
+        [(alice.actor_id.clone(), alice.public_key_b64.clone())].into(),
+    );
+    assert_eq!(
+        mgr.commit_sync_push(&caller, request).unwrap().frontier,
+        "F1"
+    );
+}

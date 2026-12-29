@@ -1678,7 +1678,7 @@ impl Checks<'_> {
             }
             result.witness_results.push(w);
         }
-        let resource_witnesses = ket_lang::evaluate_resource_witnesses(graph);
+        let resource_witnesses = registry.resources().verify_resources(graph);
         for w in resource_witnesses {
             if !result
                 .witness_results
@@ -1801,7 +1801,7 @@ impl Checks<'_> {
                 }
                 result.witness_results.push(w);
             }
-            let resource_witnesses = ket_lang::evaluate_resource_witnesses(graph);
+            let resource_witnesses = registry.resources().verify_resources(graph);
             for w in resource_witnesses {
                 if !result
                     .witness_results
@@ -4167,7 +4167,7 @@ impl KetWorkspaceServer {
             }
             result.witness_results.push(w);
         }
-        let resource_witnesses = ket_lang::evaluate_resource_witnesses(candidate_graph);
+        let resource_witnesses = registry.resources().verify_resources(candidate_graph);
         for w in resource_witnesses {
             if !result
                 .witness_results
@@ -4457,7 +4457,7 @@ impl KetWorkspaceServer {
             .and_then(|n| n.file_path.as_deref())
             .unwrap_or(module);
         let codecs = StorageCodecRegistry::default();
-        let reg = ket_lang::create_default_resource_registry();
+        let reg = self.registry.resources();
         let bound = reg.bind_edit(
             graph,
             file_path,
@@ -4817,6 +4817,7 @@ impl KetWorkspaceServer {
                     let submitted = effect_edge_set(new_edges);
                     if existing.kind == NodeKind::Asset
                         || existing.kind.is_polyglot_resource()
+                        || existing.kind.is_resource_semantic()
                         || existing.kind.is_secret()
                     {
                         if !submitted.is_empty() {
@@ -4885,6 +4886,7 @@ impl KetWorkspaceServer {
                     let submitted = effect_edge_set(&node.edges);
                     if node.kind == NodeKind::Asset
                         || node.kind.is_polyglot_resource()
+                        || node.kind.is_resource_semantic()
                         || node.kind.is_secret()
                         || node.is_opaque_scope()
                     {

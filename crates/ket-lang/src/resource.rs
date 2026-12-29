@@ -394,11 +394,22 @@ impl ResourceAdapter for OpaqueBlobResourceAdapter {
 }
 
 type ResourceAdapterFactory = Box<dyn Fn() -> Arc<dyn ResourceAdapter> + Send + Sync>;
+type LoadPlugin =
+    Box<dyn Fn() -> Result<Arc<crate::plugin::resource::Handler>, String> + Send + Sync>;
+type MatchPlugin = Box<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
+
+struct PluginRoute {
+    matches: MatchPlugin,
+    load: LoadPlugin,
+    author: bool,
+}
+
 type MagicByteMatcher = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 /// Lazy, pluggable registry of [`ResourceAdapter`]s keyed by media type, file extension,
 /// and magic bytes with zero instantiation overhead for unused resource classes.
 pub struct ResourceRegistry {
+    plugins: BTreeMap<String, PluginRoute>,
     factories: BTreeMap<String, ResourceAdapterFactory>,
     ext_to_adapter: BTreeMap<String, String>,
     media_to_adapter: BTreeMap<String, String>,
@@ -430,6 +441,7 @@ impl ResourceRegistry {
     /// Create an empty lazy [`ResourceRegistry`] with built-in opaque `BlobRef` fallback.
     pub fn new() -> Self {
         Self {
+            plugins: BTreeMap::new(),
             factories: BTreeMap::new(),
             ext_to_adapter: BTreeMap::new(),
             media_to_adapter: BTreeMap::new(),
@@ -437,6 +449,52 @@ impl ResourceRegistry {
             loaded: RwLock::new(BTreeMap::new()),
             opaque_fallback: Arc::new(OpaqueBlobResourceAdapter),
         }
+    }
+
+    /// Register a signed handler without acquiring executable bytes until the first use.
+    pub fn register_plugin(
+        &mut self,
+        id: String,
+        author: bool,
+        matches: impl Fn(&str, &[u8]) -> bool + Send + Sync + 'static,
+        load: impl Fn() -> Result<Arc<crate::plugin::resource::Handler>, String> + Send + Sync + 'static,
+    ) {
+        self.plugins.insert(
+            id,
+            PluginRoute {
+                matches: Box::new(matches),
+                load: Box::new(load),
+                author,
+            },
+        );
+    }
+
+    fn route(&self, path: &str, bytes: &[u8], author: bool) -> Result<Option<&str>, String> {
+        let mut matches = self.plugins.iter().filter(|(_, p)| {
+            (!author || p.author) && (p.matches)(path, &bytes[..bytes.len().min(4096)])
+        });
+        let id = matches.next().map(|(id, _)| id.as_str());
+        if matches.next().is_some() {
+            return Err(format!("Ambiguous resource handlers for {path}"));
+        }
+        Ok(id)
+    }
+
+    /// Select a viewer using just a bounded prefix, without activating semantic authoring.
+    pub fn viewer(
+        &self,
+        path: &str,
+        prefix: &[u8],
+    ) -> Option<Arc<crate::plugin::resource::Handler>> {
+        let id = self.route(path, prefix, false).ok()??;
+        (self.plugins[id].load)().ok()
+    }
+
+    /// Optional enrichments never gate the ordinary byte or text view.
+    pub fn summarize_bytes(&self, path: &str, before: &[u8], after: &[u8]) -> Option<String> {
+        self.viewer(path, if after.is_empty() { before } else { after })?
+            .summarize(path, before, after)
+            .ok()
     }
 
     /// Lazily register a [`ResourceAdapter`] factory keyed by `media_types` and `extensions`.
@@ -490,7 +548,7 @@ impl ResourceRegistry {
 
     /// Returns `true` if a factory is registered for adapter `id`.
     pub fn has_adapter(&self, id: &str) -> bool {
-        self.factories.contains_key(id)
+        self.factories.contains_key(id) || self.plugins.contains_key(id)
     }
 
     /// Return the built-in opaque `BlobRef` fallback adapter.
@@ -500,6 +558,10 @@ impl ResourceRegistry {
 
     /// Lazily instantiate and return adapter `id`.
     pub fn get_adapter(&self, id: &str) -> Result<Arc<dyn ResourceAdapter>, String> {
+        if let Some(plugin) = self.plugins.get(id) {
+            return (plugin.load)().map(|h| h as Arc<dyn ResourceAdapter>)
+                .map_err(|e| format!("Required resource handler {id}: {e}. Run ket plugin sync or restore the trusted pin"));
+        }
         if id == RESOURCE_ADAPTER_OPAQUE {
             return Ok(self.opaque_fallback.clone());
         }
@@ -515,7 +577,7 @@ impl ResourceRegistry {
         let factory = self
             .factories
             .get(id)
-            .ok_or_else(|| format!("No ResourceAdapter registered for \"{id}\""))?;
+            .ok_or_else(|| format!("No ResourceAdapter registered for \"{id}\". Restore the pinned package with ket plugin sync or migrate explicitly"))?;
         let instance = factory();
         self.loaded
             .write()
@@ -528,6 +590,18 @@ impl ResourceRegistry {
     ///
     /// Priority: magic bytes -> file extension -> media type -> `None` (opaque fallback).
     pub fn resolve_adapter_id(
+        &self,
+        relative_path: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Option<String> {
+        if let Ok(Some(id)) = self.route(relative_path, bytes, true) {
+            return Some(id.into());
+        }
+        self.local_adapter_id(relative_path, media_type, bytes)
+    }
+
+    fn local_adapter_id(
         &self,
         relative_path: &str,
         media_type: &str,
@@ -556,6 +630,23 @@ impl ResourceRegistry {
         None
     }
 
+    /// Probe an unrepresented file without buffering a large opaque asset.
+    pub fn claims_file(&self, path: &Path, relative: &str) -> Result<bool, String> {
+        use std::io::Read;
+        let mut prefix = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(4096).read_to_end(&mut prefix))
+            .map_err(|e| e.to_string())?;
+        self.claims_input(relative, &prefix)
+    }
+
+    pub fn claims_input(&self, relative: &str, bytes: &[u8]) -> Result<bool, String> {
+        Ok(self.route(relative, bytes, true)?.is_some()
+            || self
+                .local_adapter_id(relative, &infer_media_type(relative, bytes), bytes)
+                .is_some())
+    }
+
     /// Resolve the owning [`ResourceAdapter`] (falling back to [`OpaqueBlobResourceAdapter`])
     /// without loading any unrelated adapters.
     pub fn resolve_adapter(
@@ -564,7 +655,10 @@ impl ResourceRegistry {
         media_type: &str,
         bytes: &[u8],
     ) -> Result<Arc<dyn ResourceAdapter>, String> {
-        match self.resolve_adapter_id(relative_path, media_type, bytes) {
+        if let Some(id) = self.route(relative_path, bytes, true)? {
+            return self.get_adapter(id);
+        }
+        match self.local_adapter_id(relative_path, media_type, bytes) {
             Some(id) => self.get_adapter(&id),
             None => Ok(self.opaque_fallback.clone()),
         }
@@ -716,6 +810,16 @@ impl ResourceRegistry {
         chunk_store: Option<&ChunkStore>,
         codecs: &StorageCodecRegistry,
     ) -> Result<Option<ProjectedResource>, String> {
+        if let Some(node) = graph.nodes.values().find(|n| {
+            n.file_path.as_deref() == Some(file_path)
+                && n.language.starts_with(crate::plugin::resource::PREFIX)
+        }) {
+            let id = adapter_id_from_language(&node.language).unwrap();
+            if !self.has_adapter(id) {
+                return crate::plugin::resource::restore(graph, id, file_path, chunk_store, codecs)
+                    .map(Some);
+            }
+        }
         let Some(adapter) = self.adapter_for_existing_path(graph, file_path)? else {
             return Ok(None);
         };
@@ -772,32 +876,40 @@ impl ResourceRegistry {
         Ok(out)
     }
 
+    /// Legacy assets participate in built-in checks without being adopted by a plugin.
+    fn graph_adapters(&self, graph: &SemanticGraph) -> BTreeSet<String> {
+        graph
+            .nodes
+            .values()
+            .filter_map(|node| {
+                if let Some(id) = adapter_id_from_language(&node.language) {
+                    return Some(id.to_owned());
+                }
+                if node.kind != NodeKind::Asset {
+                    return None;
+                }
+                let path = node.file_path.as_deref()?;
+                let media = node.blob_ref.as_ref().map_or_else(
+                    || infer_media_type(path, node.body.as_bytes()),
+                    |b| b.media_type.clone(),
+                );
+                self.local_adapter_id(path, &media, node.body.as_bytes())
+            })
+            .collect()
+    }
+
     /// Extract cross-file contracts from all adapters relevant to nodes present in `graph`.
     pub fn extract_contracts(
         &self,
         graph: &SemanticGraph,
     ) -> Result<PolyglotResourceLinkResult, String> {
-        let mut adapter_ids = BTreeSet::new();
-        for node in graph.nodes.values() {
-            if let Some(id) = adapter_id_from_language(&node.language) {
-                if self.has_adapter(id) {
-                    adapter_ids.insert(id.to_string());
-                }
-            } else if node.kind == NodeKind::Asset {
-                if let Some(fp) = node.file_path.as_deref() {
-                    let mt = node
-                        .blob_ref
-                        .as_ref()
-                        .map_or_else(|| infer_media_type(fp, node.body.as_bytes()), |b| b.media_type.clone());
-                    if let Some(id) = self.resolve_adapter_id(fp, &mt, node.body.as_bytes()) {
-                        adapter_ids.insert(id);
-                    }
-                }
-            }
-        }
-        let mut combined = PolyglotResourceLinkResult::default();
-        for id in adapter_ids {
-            let adapter = self.get_adapter(&id)?;
+        let adapter_ids = self.graph_adapters(graph);
+        let mut combined = crate::plugin::resource::contracts(graph, None)?;
+        for id in adapter_ids
+            .iter()
+            .filter(|id| self.factories.contains_key(*id))
+        {
+            let adapter = self.get_adapter(id)?;
             let res = adapter.extract_contracts(graph)?;
             combined.added_nodes.extend(res.added_nodes);
             combined.added_edges.extend(res.added_edges);
@@ -813,8 +925,42 @@ impl ResourceRegistry {
         after: &SemanticGraph,
         file_path: &str,
     ) -> Result<ResourceDiffSummary, String> {
-        let adapter = self
-            .adapter_for_existing_path(after, file_path)?
+        if let Ok(Some(id)) = self.route(file_path, &[], false) {
+            if let Ok(summary) = self
+                .get_adapter(id)
+                .and_then(|a| a.diff_summary(before, after, file_path))
+            {
+                return Ok(summary);
+            }
+        }
+        let owned = |node: &&SemanticNode| {
+            node.file_path.as_deref() == Some(file_path)
+                && node.language.starts_with(crate::plugin::resource::PREFIX)
+        };
+        let old: Vec<_> = before.nodes.values().filter(owned).collect();
+        let new: Vec<_> = after.nodes.values().filter(owned).collect();
+        if !old.is_empty() || !new.is_empty() {
+            let mut result = ResourceDiffSummary {
+                file_path: file_path.into(),
+                adapter_id: RESOURCE_ADAPTER_OPAQUE.into(),
+                ..Default::default()
+            };
+            let change = if old.is_empty() {
+                result.added.push(file_path.into());
+                "added"
+            } else if new.is_empty() {
+                result.removed.push(file_path.into());
+                "removed"
+            } else if old != new {
+                result.modified.push(file_path.into());
+                "modified"
+            } else {
+                "unchanged"
+            };
+            result.summary = format!("{change} resource {file_path}");
+            return Ok(result);
+        }
+        let adapter = self.adapter_for_existing_path(after, file_path)?
             .or(self.adapter_for_existing_path(before, file_path)?)
             .unwrap_or_else(|| self.opaque_fallback.clone());
         adapter.diff_summary(before, after, file_path)
@@ -822,28 +968,12 @@ impl ResourceRegistry {
 
     /// Execute deterministic verification witnesses for every resource class present in `graph`.
     pub fn verify_resources(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
-        let mut adapter_ids = BTreeSet::new();
-        for node in graph.nodes.values() {
-            if let Some(id) = adapter_id_from_language(&node.language) {
-                if self.has_adapter(id) {
-                    adapter_ids.insert(id.to_string());
-                }
-            } else if node.kind == NodeKind::Asset {
-                if let Some(fp) = node.file_path.as_deref() {
-                    let mt = node
-                        .blob_ref
-                        .as_ref()
-                        .map_or_else(|| infer_media_type(fp, node.body.as_bytes()), |b| b.media_type.clone());
-                    if let Some(id) = self.resolve_adapter_id(fp, &mt, node.body.as_bytes()) {
-                        adapter_ids.insert(id);
-                    }
-                }
-            }
-        }
+        let adapter_ids = self.graph_adapters(graph);
         let mut results = Vec::new();
-        for id in adapter_ids {
-            if let Ok(adapter) = self.get_adapter(&id) {
-                results.extend(adapter.verify(graph));
+        for id in &adapter_ids {
+            match self.get_adapter(id) {
+                Ok(adapter) => results.extend(adapter.verify(graph)),
+                Err(e) => results.push(crate::plugin::resource::witness(id, Err(e))),
             }
         }
         results

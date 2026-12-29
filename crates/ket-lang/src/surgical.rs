@@ -1358,13 +1358,14 @@ fn bind_asset_payload(
 }
 
 fn bind_resource_payload(
+    registry: &LanguageRegistry,
     graph: &SemanticGraph,
     file_path: &str,
     code: &str,
     chunk_store: Option<&ChunkStore>,
 ) -> Result<(Vec<GraphOp>, Vec<Assumption>), String> {
     let codecs = StorageCodecRegistry::default();
-    let reg = create_default_resource_registry();
+    let reg = registry.resources();
     let bound = reg.bind_edit(graph, file_path, code.as_bytes(), chunk_store, &codecs)?;
     Ok((bound.ops, bound.assumes))
 }
@@ -1626,7 +1627,8 @@ fn compile_single_change(
                 let fp = target_node
                     .and_then(|n| n.file_path.as_deref())
                     .unwrap_or(&effective_module);
-                let (ops, assumes) = bind_resource_payload(working_graph, fp, &code, chunk_store)?;
+                let (ops, assumes) =
+                    bind_resource_payload(registry, working_graph, fp, &code, chunk_store)?;
                 return Ok(SingleChangeCompiled {
                     ops,
                     assumes,
@@ -1672,7 +1674,7 @@ fn compile_single_change(
             }
             if lang.starts_with(RESOURCE_LANGUAGE_PREFIX) {
                 let (ops, assumes) =
-                    bind_resource_payload(working_graph, module, &code, chunk_store)?;
+                    bind_resource_payload(registry, working_graph, module, &code, chunk_store)?;
                 return Ok(SingleChangeCompiled {
                     ops,
                     assumes,
@@ -1720,6 +1722,26 @@ fn compile_single_change(
                             .or_else(|| infer_file_language(&resolved_path))
                     })
                     .flatten();
+                if inferred_lang.is_none()
+                    && registry.allows_resource(&resolved_path)
+                    && registry
+                        .resources()
+                        .claims_input(&resolved_path, code.as_bytes())?
+                {
+                    let (ops, assumes) = bind_resource_payload(
+                        registry,
+                        working_graph,
+                        &resolved_path,
+                        &code,
+                        chunk_store,
+                    )?;
+                    return Ok(SingleChangeCompiled {
+                        ops,
+                        assumes,
+                        bound_symbols: Vec::new(),
+                        code,
+                    });
+                }
                 if let Some(lang) = inferred_lang {
                     if lang != "asset" && !lang.starts_with(RESOURCE_LANGUAGE_PREFIX) {
                         let target_module = module
@@ -1755,6 +1777,7 @@ fn compile_single_change(
                     }
                     if lang.starts_with(RESOURCE_LANGUAGE_PREFIX) {
                         let (ops, assumes) = bind_resource_payload(
+                            registry,
                             working_graph,
                             &resolved_path,
                             &code,
@@ -1817,8 +1840,13 @@ fn compile_single_change(
                     chunk_store,
                 )?;
                 let new_text = apply_edit_payload(&base_text, &spec.payload)?;
-                let (ops, assumes) =
-                    bind_resource_payload(working_graph, &resolved_path, &new_text, chunk_store)?;
+                let (ops, assumes) = bind_resource_payload(
+                    registry,
+                    working_graph,
+                    &resolved_path,
+                    &new_text,
+                    chunk_store,
+                )?;
                 if ops.is_empty() {
                     return Err(format!(
                         "Edit produced no semantic changes to resource '{resolved_path}'"

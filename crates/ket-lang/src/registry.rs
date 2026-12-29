@@ -262,6 +262,21 @@ impl LanguageRegistry {
         self
     }
 
+    pub fn set_resource_registry(&mut self, registry: Arc<crate::ResourceRegistry>) {
+        self.resource_registry = Some(registry);
+    }
+
+    /// Use the configured handlers, retaining built-in replay for a plugin-free graph.
+    pub fn resources(&self) -> Arc<crate::resource::ResourceRegistry> {
+        self.resource_registry
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::create_default_resource_registry()))
+    }
+
+    pub fn allows_resource(&self, path: &str) -> bool {
+        !self.opaque.contains(path) && self.resource_registry.is_some()
+    }
+
     /// Return the attached [`crate::resource::ResourceRegistry`], if configured.
     pub const fn resource_registry(&self) -> Option<&Arc<crate::resource::ResourceRegistry>> {
         self.resource_registry.as_ref()
@@ -377,7 +392,7 @@ impl LanguageRegistry {
     }
 
     pub fn has_portable_packages(&self) -> bool {
-        !self.guards.is_empty()
+        !self.guards.is_empty() || self.resource_registry.is_some()
     }
 
     pub fn get_adapter(&self, id: &str) -> Result<Arc<dyn LanguageAdapter>, String> {
@@ -592,6 +607,7 @@ impl LanguageRegistry {
             chunk_store,
             codec_registry,
             self.resource_registry.as_deref(),
+            &self.opaque,
         )?;
         assets_ingested += assets.len();
         collected_nodes.extend(assets);
@@ -611,6 +627,13 @@ impl LanguageRegistry {
                 &mut edges_resolved,
             );
         }
+        let resources = self.resources().extract_contracts(&graph)?;
+        apply_link(
+            &mut graph,
+            resources,
+            &mut polyglot_resources_linked,
+            &mut edges_resolved,
+        );
         for linker in &self.resource_linkers {
             let res = linker(&graph);
             apply_link(
@@ -681,6 +704,7 @@ impl LanguageRegistry {
         for adapter in adapters_by_id.values() {
             results.push(adapter.extract_resources(graph)?);
         }
+        results.push(self.resources().extract_contracts(graph)?);
         for linker in &self.resource_linkers {
             results.push(linker(graph));
         }
@@ -739,7 +763,26 @@ impl LanguageRegistry {
             }
         }
 
-        for nid in touched_ids {
+        let mut affected = touched_ids.clone();
+        let changed_layouts: BTreeSet<_> = touched_ids
+            .iter()
+            .filter_map(|id| graph.get_node(id))
+            .filter(|n| {
+                n.kind == NodeKind::ResourceDocument
+                    && n.language.starts_with(crate::plugin::resource::PREFIX)
+            })
+            .map(|n| &n.module)
+            .collect();
+        if !changed_layouts.is_empty() {
+            affected.extend(
+                graph
+                    .nodes
+                    .values()
+                    .filter(|n| changed_layouts.contains(&n.module))
+                    .map(|n| n.id.clone()),
+            );
+        }
+        for nid in &affected {
             let Some(node) = graph.get_node(nid) else {
                 continue;
             };
@@ -826,7 +869,8 @@ impl LanguageRegistry {
                 .store_root()
                 .map(crate::chunk_store::ChunkStore::open_readonly);
             let codecs = crate::storage_codec::StorageCodecRegistry::default();
-            for r in crate::resource::create_default_resource_registry()
+            for r in self
+                .resources()
                 .project_semantic_resources(graph, store.as_ref(), &codecs)?
             {
                 if selected(&r.file_path) {
@@ -1291,6 +1335,7 @@ fn unrepresented_files<'a>(
     chunk_store: Option<&crate::chunk_store::ChunkStore>,
     codec_registry: &crate::storage_codec::StorageCodecRegistry,
     resource_registry: Option<&crate::resource::ResourceRegistry>,
+    opaque: &BTreeSet<String>,
 ) -> Result<Vec<SemanticNode>, String> {
     let represented: BTreeSet<_> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
     let mut assets = Vec::new();
@@ -1301,7 +1346,19 @@ fn unrepresented_files<'a>(
             .to_string_lossy()
             .replace('\\', "/");
         if !represented.contains(rel.as_str()) {
-            if let Some(res_reg) = resource_registry.filter(|_| !crate::derived::has_sidecar(&path)) {
+            if let Some(res_reg) = resource_registry
+                .filter(|_| !opaque.contains(&rel) && !crate::derived::has_sidecar(&path))
+            {
+                if !res_reg.claims_file(&path, &rel)? {
+                    assets.push(crate::try_asset_node_from_file(
+                        &path,
+                        &rel,
+                        chunk_store,
+                        None,
+                        codec_registry,
+                    )?);
+                    continue;
+                }
                 let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let out = res_reg.ingest_file(&rel, &bytes, chunk_store, codec_registry)?;
                 assets.extend(out.nodes);
@@ -1345,6 +1402,7 @@ pub(crate) fn ingest_adapter(
         None,
         &default_codecs,
         None,
+        &BTreeSet::new(),
     )?;
     result.assets_ingested = assets.len();
     for asset in assets {

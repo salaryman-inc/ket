@@ -155,7 +155,6 @@ pub fn create_default_language_registry() -> LanguageRegistry {
     registry.register_resource_linker(link_sql_prisma_contracts);
     registry.register_resource_linker(link_graphql_contracts);
     registry.register_resource_linker(link_env_contracts);
-    registry.register_resource_linker(link_resource_contracts);
     registry
 }
 
