@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "plugins/languages/*",
     "crates/ket-agent",
     "crates/ket-core",
     "crates/ket-crypto",

@@ -1,0 +1,3 @@
+<script lang="ts">
+export function demo() { return 1; }
+</script>

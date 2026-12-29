@@ -1,6 +1,6 @@
 //! Scope-aware TypeScript/TSX AST binder and lexical-capture-safe span-indexed projector.
 
-use crate::registry::BoundSymbol;
+use ket_lang::registry::BoundSymbol;
 use ket_core::{
     render_span_indexed, resolve_template, Edge, EdgeKind, ModuleName, NodeId, NodeKind,
     SemanticGraph, SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef,
@@ -1753,7 +1753,7 @@ fn apply_ts_capture_avoidance(
 
 /// Project a TS/Svelte script node using lossless `SymbolSpanRef` projection with
 /// capture-avoiding alpha-renaming, falling back cleanly for legacy `@{...}` nodes.
-pub(crate) fn render_ts_node_capture_safe(
+pub fn render_ts_node_capture_safe(
     node: &SemanticNode,
     graph: &SemanticGraph,
 ) -> Result<String, String> {

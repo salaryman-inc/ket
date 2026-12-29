@@ -1,0 +1,259 @@
+//! Compatibility handles for standalone language workers in the installed distribution.
+use crate::{ExternalLanguagePluginPin, ExternalPluginAdapter, SandboxPolicy};
+use crate::{LanguageAdapter, LanguageRegistry};
+use ket_core::SemanticGraph;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock};
+
+thread_local! {
+ static ACTIVE:std::cell::RefCell<Vec<Arc<ExternalPluginAdapter>>>=const{std::cell::RefCell::new(Vec::new())};
+}
+
+/// Scope host compiler and suite callbacks to the verified workers for this operation.
+pub(crate) struct Scope(usize, std::marker::PhantomData<std::rc::Rc<()>>);
+impl Drop for Scope {
+    fn drop(&mut self) {
+        ACTIVE.with_borrow_mut(|stack| stack.truncate(self.0));
+    }
+}
+impl Scope {
+    pub(crate) fn enter(
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+    ) -> Result<Self, String> {
+        let scope = Self(ACTIVE.with_borrow(Vec::len), std::marker::PhantomData);
+        for &(id, _, _) in LANGUAGES {
+            if registry.is_package(id)
+                && graph.nodes.values().any(|n| {
+                    n.language == id
+                        || n.file_path.as_deref().is_some_and(|path| {
+                            crate::suites::standalone_test(path)
+                                && extensions(id).iter().any(|e| path.ends_with(e))
+                        })
+                })
+            {
+                let w = registry
+                    .get_adapter(id)?
+                    .source_worker()
+                    .ok_or("Missing signed source worker")?;
+                ACTIVE.with_borrow_mut(|stack| stack.push(w));
+            }
+        }
+        Ok(scope)
+    }
+    pub(crate) fn single(worker: ExternalPluginAdapter) -> Self {
+        let i = ACTIVE.with_borrow_mut(|stack| {
+            let i = stack.len();
+            stack.push(Arc::new(worker));
+            i
+        });
+        Self(i, std::marker::PhantomData)
+    }
+}
+
+pub(crate) fn host(id: &str) -> Option<&'static dyn LanguageAdapter> {
+    match id {
+        "ts" => Some(&crate::TypeScriptLanguageAdapter),
+        "rs" => Some(&crate::RustLanguageAdapter),
+        "py" => Some(&crate::PythonLanguageAdapter),
+        "svelte" => Some(&crate::SvelteLanguageAdapter),
+        _ => None,
+    }
+}
+
+pub fn matches_package(id: &str, ext: &[String]) -> bool {
+    let expected = extensions(id);
+    !expected.is_empty()
+        && expected.len() == ext.len()
+        && expected.iter().all(|e| ext.iter().any(|v| v == e))
+}
+
+pub const LANGUAGES: &[(&str, &str, &[&str])] = &[
+    ("ts", "ts", &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]),
+    ("py", "python", &[".py"]),
+    ("rs", "rust", &[".rs"]),
+    ("svelte", "svelte", &[".svelte"]),
+];
+
+pub fn extensions(id: &str) -> &'static [&'static str] {
+    LANGUAGES.iter().find(|v| v.0 == id).map_or(&[], |v| v.2)
+}
+
+static WORKERS: [OnceLock<Arc<ExternalPluginAdapter>>; LANGUAGES.len()] =
+    [const { OnceLock::new() }; LANGUAGES.len()];
+pub(crate) fn worker(id: &str) -> Result<Arc<ExternalPluginAdapter>, String> {
+    if let Some(w) = ACTIVE.with_borrow(|stack| stack.iter().rev().find(|w| w.id() == id).cloned())
+    {
+        return Ok(w);
+    }
+
+    let (i, (_, name, ext)) = LANGUAGES
+        .iter()
+        .enumerate()
+        .find(|(_, v)| v.0 == id)
+        .ok_or("Unknown language")?;
+    let slot = &WORKERS[i];
+    if let Some(w) = slot.get() {
+        return Ok(Arc::clone(w));
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut dir = exe.parent().ok_or("Missing executable directory")?;
+    if dir.ends_with("deps") {
+        dir = dir.parent().ok_or("Missing cargo target directory")?;
+    }
+    if dir.ends_with("out") && dir.ancestors().nth(3).is_some_and(|p| p.ends_with("build")) {
+        dir = dir
+            .ancestors()
+            .nth(4)
+            .ok_or("Missing cargo build directory")?;
+    }
+    let path = dir.join(format!("ket-lang-{name}{}", std::env::consts::EXE_SUFFIX));
+    let bytes = std::fs::read(&path).map_err(|e| {
+        format!(
+            "Missing language worker {}: {e}. Install the signed plugin or build the workspace",
+            path.display()
+        )
+    })?;
+    let digest = crate::sha512_hex(&bytes);
+    let bundled = option_env!("KET_BUNDLED_LANGUAGE_DIGESTS").unwrap_or_default();
+    if !cfg!(debug_assertions)
+        && !bundled
+            .split_whitespace()
+            .any(|entry| entry == format!("{name}={digest}"))
+    {
+        return Err(format!(
+            "Unpinned language worker {name}. Install a signed plugin or a matching distribution"
+        ));
+    }
+    let adapter = ExternalPluginAdapter::new(
+        ExternalLanguagePluginPin {
+            id: id.into(),
+            extensions: ext.iter().map(|s| (*s).into()).collect(),
+            entry_path: path.display().to_string(),
+            expected_sha512: digest,
+        },
+        SandboxPolicy::default(),
+    )?;
+    if adapter.capabilities()?.source_model.as_deref() != Some("ket.source/v1") {
+        return Err("Source model mismatch".into());
+    }
+    Ok(Arc::clone(slot.get_or_init(|| Arc::new(adapter))))
+}
+
+pub(crate) fn request<T: DeserializeOwned>(
+    id: &str,
+    method: &str,
+    params: &Value,
+) -> Result<T, String> {
+    serde_json::from_value(worker(id)?.invoke_rpc(method, params, None)?.0)
+        .map_err(|e| e.to_string())
+}
+pub(crate) fn analyze<T: DeserializeOwned>(
+    id: &str,
+    kind: &str,
+    path: &str,
+    source: &str,
+) -> Result<T, String> {
+    let method = if kind == "cases" {
+        "plugin/discover_tests"
+    } else {
+        "plugin/analyze"
+    };
+    request(
+        id,
+        method,
+        &json!({"kind":kind,"path":path,"source":source}),
+    )
+}
+
+macro_rules! proxy {
+    ($id:literal) => {
+        fn id(&self) -> &'static str {
+            $id
+        }
+        fn extensions(&self) -> Vec<&str> {
+            crate::official::extensions($id).to_vec()
+        }
+        fn ingest(&self, root: &Path) -> Result<LanguageIngestOutput, String> {
+            crate::registry::ingest_adapter(self, root)
+        }
+        fn ingest_files(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+        ) -> Result<LanguageIngestOutput, String> {
+            crate::official::worker($id)?.ingest_files(root, files)
+        }
+        fn bind_edit(
+            &self,
+            g: &SemanticGraph,
+            input: &LanguageBindRequest,
+        ) -> Result<LanguageBindResult, String> {
+            crate::official::worker($id)?.bind_edit(g, input)
+        }
+        fn project(&self, g: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
+            self.project_modules(g, &g.get_modules().into_iter().collect())
+        }
+        fn project_modules(
+            &self,
+            g: &SemanticGraph,
+            m: &BTreeSet<ModuleName>,
+        ) -> Result<Vec<ProjectedModule>, String> {
+            if m.is_empty() {
+                return Ok(vec![]);
+            }
+            crate::official::worker($id)?.project_modules(g, m)
+        }
+        fn propose_merge(
+            &self,
+            base: &str,
+            writers: &[&str],
+        ) -> Result<Option<crate::source_merge::Proposal>, String> {
+            crate::official::worker($id)?.propose_merge(base, writers)
+        }
+        fn verifier_fingerprint_identity(&self) -> Option<String> {
+            crate::official::worker($id)
+                .ok()?
+                .verifier_fingerprint_identity()
+        }
+    };
+}
+pub(crate) use proxy;
+
+/// The original schema maps repository-relative paths to stable module names.
+pub fn module(id: &str, path: &str) -> Option<String> {
+    let stem = extensions(id)
+        .iter()
+        .find_map(|ext| path.strip_suffix(ext))?;
+    let stem = if id == "rs" {
+        stem.strip_prefix("src-tauri/src/")
+            .or_else(|| stem.strip_prefix("src/"))
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let clean = stem
+        .replace('/', "__")
+        .chars()
+        .map(|c| {
+            if id == "py" || c.is_ascii_alphanumeric() || c == '_' || (c == '-' && id != "rs") {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    Some(if id == "svelte" {
+        format!("svelte__{clean}")
+    } else {
+        clean
+    })
+}
+pub(crate) fn default_path(id: &str, module: &str) -> String {
+    match id {
+        "rs" => format!("src/{module}.rs"),
+        "svelte" => format!("{module}.svelte"),
+        _ => format!("{}.{}", module.replace("__", "/"), id),
+    }
+}

@@ -1515,21 +1515,66 @@ dependencies = [
  "junction",
  "ket-core",
  "nix",
- "oxc_allocator",
- "oxc_ast",
- "oxc_parser",
- "oxc_span",
- "proc-macro2",
- "quote",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "syn 2.0.119",
  "tempfile",
  "tracing",
  "win-custody",
  "zstd",
+]
+
+[[package]]
+name = "ket-lang-python"
+version = "1.0.0"
+dependencies = [
+ "ket-core",
+ "ket-lang",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ket-lang-rust"
+version = "1.0.0"
+dependencies = [
+ "ket-core",
+ "ket-lang",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "tempfile",
+]
+
+[[package]]
+name = "ket-lang-svelte"
+version = "1.0.0"
+dependencies = [
+ "ket-core",
+ "ket-lang",
+ "ket-lang-ts",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ket-lang-ts"
+version = "1.0.0"
+dependencies = [
+ "ket-core",
+ "ket-lang",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

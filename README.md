@@ -60,11 +60,14 @@ cargo binstall --git https://github.com/salaryman-inc/ket ket-cli
 
 ### Build from source (Rust 1.101+)
 
-Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the single static `ket` binary and run the full workspace test suite (including the Lean 4 differential oracle when `spec/` is built):
+Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the [standalone language workers](docs/language-plugins.md) before running the workspace tests. The release commands below pin the companion binaries for existing workspaces.
 
 ```sh
+cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
 cargo test --workspace --locked
-cargo build --release --locked -p ket-cli
+cargo build --release --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
+KET_BUNDLED_LANGUAGE_DIGESTS="$(python3 packaging/language-digests.py target/release)" \
+  cargo build --release --locked -p ket-cli
 ```
 
 ### Onboarding guides

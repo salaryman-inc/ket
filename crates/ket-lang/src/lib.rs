@@ -31,17 +31,16 @@ pub use files::{
     write_output_file, ProjectIgnores,
 };
 pub mod migration_witness;
+pub mod official;
 pub mod plugin;
 pub mod probes;
 pub mod python;
-pub(crate) mod py_scope;
 pub mod registry;
 pub mod replay;
 pub mod resource;
 pub mod resource_markdown;
 pub mod resource_structured;
 pub mod rust_lang;
-pub(crate) mod rust_scope;
 pub use formatters::ProjectionFormatters;
 pub mod sandbox;
 pub mod derived;
@@ -51,7 +50,6 @@ pub mod surgical;
 pub mod svelte;
 pub mod tauri_bridge;
 pub mod ts;
-pub(crate) mod ts_scope;
 mod verification;
 pub mod warm;
 pub mod suites;
@@ -143,12 +141,14 @@ use std::sync::Arc;
 
 /// Create the default lazy-loading `LanguageRegistry`.
 ///
-/// Registers Tier-1 built-in adapters (`ts`, `py`, `svelte`, `rs`, `blood`) lazily so pure TS repos
+/// Registers standalone language workers and the native Blood adapter lazily so pure TS repos
 /// never instantiate Rust/Svelte/Python adapters, while polyglot repos (such as Tauri)
 /// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges.
 pub fn create_default_language_registry() -> LanguageRegistry {
     let mut registry = LanguageRegistry::new();
-    registry.register_lazy("ts", &[".ts", ".tsx"], || Arc::new(TypeScriptLanguageAdapter));
+    registry.register_lazy("ts", official::extensions("ts"), || {
+        Arc::new(TypeScriptLanguageAdapter)
+    });
     registry.register_lazy("py", &[".py"], || Arc::new(PythonLanguageAdapter));
     registry.register_lazy("svelte", &[".svelte"], || Arc::new(SvelteLanguageAdapter));
     registry.register_lazy("blood", &[".blood"], || Arc::new(BloodLanguageAdapter));

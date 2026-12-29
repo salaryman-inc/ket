@@ -27,7 +27,7 @@ use crate::sandbox::{
     DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_WITNESS_TIMEOUT,
     DEFAULT_WORKER_REQUEST_TIMEOUT,
 };
-use crate::svelte::{split_svelte_sfc, SvelteLanguageAdapter};
+use crate::svelte::{script, SvelteLanguageAdapter};
 use crate::ts::{
     check_projected_ts_syntax, ensure_ts_configs, extra_read_paths_for_tsc_cmd,
     resolve_tsc_cmd_js_entrypoint, run_ts_witnesses_for_files, TypeScriptLanguageAdapter,
@@ -937,7 +937,7 @@ impl TsWarmState {
             let projected = SvelteLanguageAdapter.project_modules(graph, &sv_dirty)?;
             let mut returned_mods = BTreeSet::new();
             for mut module in projected {
-                let script = split_svelte_sfc(&module.code).script_content;
+                let script = script(&module.code)?;
                 if script.is_empty() {
                     continue;
                 }
@@ -2421,6 +2421,7 @@ impl WarmVerifier {
         witnesses: &[Witness],
         policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        let _workers = crate::official::Scope::enter(registry, graph)?;
         let present_langs = self.update_present_languages(graph);
 
         let mut all_ok = true;
@@ -2685,6 +2686,7 @@ impl WarmVerifier {
         skip_typecheck: bool,
     ) -> Result<VerificationResult, String> {
         let t_all = Instant::now();
+        let _workers = crate::official::Scope::enter(registry, graph)?;
         let present_langs = self.update_present_languages(graph);
         let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
         let salt = cache.fingerprint_salt();

@@ -662,9 +662,31 @@ enum SandboxedChildInner {
 pub struct SandboxedChild {
     inner: SandboxedChildInner,
     stdin: Option<Box<dyn Write + Send>>,
+    writer: Option<WorkerWriter>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     _reader_thread: Option<thread::JoinHandle<()>>,
     telemetry: SandboxTelemetry,
+}
+
+struct WorkerWriter {
+    lines: mpsc::SyncSender<String>,
+    replies: mpsc::Receiver<std::io::Result<()>>,
+}
+
+impl WorkerWriter {
+    fn spawn(mut input: Box<dyn Write + Send>) -> Self {
+        let (lines, requests) = mpsc::sync_channel::<String>(1);
+        let (results, replies) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            while let Ok(line) = requests.recv() {
+                let result = writeln!(input, "{line}").and_then(|()| input.flush());
+                if results.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { lines, replies }
+    }
 }
 
 impl fmt::Debug for SandboxedChild {
@@ -695,18 +717,19 @@ impl SandboxedChild {
 
     /// Include pipe backpressure in the request deadline, even when the child stops reading.
     pub(crate) fn exchange(&mut self, line: String, timeout: Duration) -> Result<String, String> {
-        let mut input = self.stdin.take().ok_or("Worker stdin closed")?;
         let start = std::time::Instant::now();
-        let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let result = writeln!(input, "{line}").and_then(|()| input.flush());
-            let _ = tx.send((input, result));
-        });
-        let Ok((input, result)) = rx.recv_timeout(timeout) else {
+        if let Some(input) = self.stdin.take() {
+            self.writer = Some(WorkerWriter::spawn(input));
+        }
+        let writer = self.writer.as_ref().ok_or("Worker stdin closed")?;
+        writer.lines.try_send(line).map_err(|e| e.to_string())?;
+        let Ok(result) = writer
+            .replies
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        else {
             self.kill();
             return Err("Plugin write timed out".into());
         };
-        self.stdin = Some(input);
         result.map_err(|e| e.to_string())?;
         self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
     }
@@ -741,6 +764,7 @@ impl SandboxedChild {
     /// Immediately terminate the sandboxed worker process tree and close its stdin pipe.
     pub fn kill(&mut self) {
         self.stdin = None;
+        self.writer = None;
         match &mut self.inner {
             #[cfg(not(windows))]
             SandboxedChildInner::Unix { child, killed } => {
@@ -900,6 +924,7 @@ pub fn spawn_sandboxed_interactive(
                 killed: false,
             },
             stdin: Some(Box::new(stdin)),
+            writer: None,
             stdout_rx,
             _reader_thread: Some(reader_thread),
             telemetry: SandboxTelemetry {
@@ -2328,6 +2353,7 @@ fn spawn_linux_interactive(
             killed: false,
         },
         stdin: Some(Box::new(stdin)),
+        writer: None,
         stdout_rx,
         _reader_thread: Some(reader_thread),
         telemetry,
@@ -2712,6 +2738,7 @@ fn spawn_macos_interactive(
             killed: false,
         },
         stdin: Some(Box::new(stdin)),
+        writer: None,
         stdout_rx,
         _reader_thread: Some(reader_thread),
         telemetry,
@@ -3819,6 +3846,7 @@ mod win_impl {
         Ok(SandboxedChild {
             inner: SandboxedChildInner::Windows { proc, job, lease },
             stdin: Some(Box::new(stdin_file)),
+            writer: None,
             stdout_rx,
             _reader_thread: Some(reader_thread),
             telemetry,

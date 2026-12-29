@@ -237,5 +237,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
           cargo nextest run --locked --workspace --no-fail-fast
           cargo test --doc --workspace --locked

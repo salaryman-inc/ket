@@ -19,6 +19,7 @@ pub fn all_witnesses(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
 ) -> Result<Vec<Witness>, String> {
+    let _workers = crate::official::Scope::enter(registry, graph)?;
     let mut witnesses = super::discover_witnesses(graph)?;
     for id in languages(graph)
         .into_iter()

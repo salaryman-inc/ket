@@ -607,11 +607,17 @@ impl Manager {
                     return Err(format!("Ambiguous pinned handlers for {rel}"));
                 }
                 needed.add(req.clone());
-            } else if discover && !registry.claims_path(&rel, &prefix) {
+            } else if discover {
+                let claimed = registry.claims_path(&rel, &prefix);
                 let ids: BTreeSet<_> = catalog
                     .iter()
                     .filter(|r| {
-                        !lock.packages.contains_key(&r.release.package.id)
+                        (!claimed
+                            || ket_lang::official::matches_package(
+                                &r.release.package.id,
+                                &r.release.package.extensions,
+                            ))
+                            && !lock.packages.contains_key(&r.release.package.id)
                             && r.release.package.matches(&rel, &prefix)
                     })
                     .map(|r| &r.release.package.id)
@@ -665,9 +671,10 @@ impl Manager {
                 return Err(format!("SHA-512 mismatch for cached {id}"));
             }
             if p.capabilities.contains("language") {
-                if registry.has_adapter(id)
+                let replaces = ket_lang::official::matches_package(id, &p.extensions);
+                if (registry.has_adapter(id) && !replaces)
                     || p.extensions.iter().any(|e| {
-                        registry.language_for_path(&format!("file{e}")).is_some()
+                        (!replaces && registry.language_for_path(&format!("file{e}")).is_some())
                             || !extensions.insert(e)
                     })
                 {
@@ -862,7 +869,9 @@ fn register_packages(
             let adapter =
                 ket_lang::ExternalPluginAdapter::new(pin, ket_lang::SandboxPolicy::default())?;
             let caps = adapter.capabilities()?;
-            if caps.protocol != protocol
+            if (ket_lang::official::matches_package(&caps.id, &caps.extensions)
+                && caps.source_model.as_deref() != Some("ket.source/v1"))
+                || caps.protocol != protocol
                 || caps.id != adapter.pin().id
                 || adapter
                     .pin()

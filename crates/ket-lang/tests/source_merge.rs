@@ -88,3 +88,42 @@ fn insertions_preserve_both_contributions_and_formatting() {
         a.replace("  return", "  log();\n  return")
     );
 }
+
+#[test]
+fn official_workers_reconcile_independent_edits_and_reject_competing_changes() {
+    let registry = create_default_language_registry();
+    for (lang, base) in [
+        (
+            "ts",
+            "export class Pair { left(){return 1;} right(){return 2;} }",
+        ),
+        (
+            "svelte",
+            "export class Pair { left(){return 1;} right(){return 2;} }",
+        ),
+        ("svelte", "export function pair(){const x=1;return x+2;}"),
+        (
+            "py",
+            "class Pair:\n    def left(self): return 1\n    def right(self): return 2",
+        ),
+        (
+            "py",
+            "def pair():\n    x = 1\n    x += 4\n    x += 4\n    return x + 2",
+        ),
+        (
+            "rs",
+            "fn pair() -> i64 {\n let mut x = 1;\n x += 4;\n x += 4;\n x + 2\n}",
+        ),
+    ] {
+        let adapter = registry.get_adapter(lang).unwrap();
+        let first = base.replace('1', "10");
+        let second = base.replace('2', "20");
+        let expected = first.replace('2', "20");
+        let candidate = source_merge::merge(adapter.as_ref(), base, &[&first, &second]).unwrap();
+        assert_eq!(candidate, expected, "{lang}");
+        assert!(
+            source_merge::merge(adapter.as_ref(), base, &[&first, &base.replace('1', "11")])
+                .is_err()
+        );
+    }
+}

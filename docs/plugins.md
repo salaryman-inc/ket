@@ -71,6 +71,8 @@ Use Rust OS and architecture names such as `linux-x86_64` before the portable `a
 
 ## Language ABI
 
+See [standalone language workers](language-plugins.md) for the source model, compatibility, test registry and migration procedure.
+
 Run `ket plugin test ./toy.py --fixture one.toy` with a single lossless, span-indexed declaration. A plugin can instead return a `fixture` string in its handshake. The harness verifies parse, bind, projection and rename under the host sandbox. See the [Python fixture](../crates/ket-lang/tests/fixtures/plugin_v2.py).
 
 Use JSON-RPC 2.0 with numeric IDs. The initial `plugin/capabilities` probe closes stdin and expects one reply. V1 retains EOF framing and the single-file methods. V2 processes one request per line and flushes each reply. Sessions are scoped to an adapter and sandbox policy. They expire after 60 seconds idle. A failed exchange discards the worker and fails the call. The next call starts a newly verified, staged worker. Do not depend on process state between requests.
