@@ -49,6 +49,16 @@ Schema migrations run automatically at startup via `ket_schema_migrations` (usin
 
 ---
 
+## KetHub deployment
+
+Build from the repository root with `docker build -f packaging/server/Dockerfile -t ket-server:local .`. Run `bash packaging/server/smoke-cell.sh ket-server:local` to check SQLite startup, a shared CA, two TLS-connected replicas and rejection of an untrusted database issuer. The image includes the checksum-pinned AWS global RDS CA bundle at `/etc/ket/rds.pem`. When AWS rotates the bundle, review the new bundle and update its checksum before rebuilding. The private tailnet node uses persistent SQLite, an OIDC file and a private CA file on its data volume. Read its generated admin token from the protected volume.
+
+For replicas, configure these values through the cell task definition.
+
+- Set `KET_SERVER_CELL_ID`, `KET_SERVER_ADMIN_TOKEN` and `KET_SERVER_CA_KEY_JSON`. Store the same private ML-DSA-87 ActorKeyPair JSON for every replica in the cell. Preserve the original CA when migrating. The secret stays in process memory and is never written to the local CA file. A P-256 signing key cannot substitute for this key.
+- Set `KET_SERVER_DB_HOST`, `KET_SERVER_DB_PORT`, `KET_SERVER_DB_NAME` and `KET_SERVER_DB_SECRET_JSON` with RDS-managed username and password fields. Set `KET_SERVER_DB_CA_FILE=/etc/ket/rds.pem`. Omit `KET_SERVER_DATABASE_URL`. Restart tasks after secret rotation.
+- Set `KET_SERVER_OIDC_ISSUER` to the exact HTTPS issuer, `KET_SERVER_OIDC_AUDIENCE=kethub-api`, and `KET_SERVER_OIDC_DEFAULT_ORG` to the pilot organization. The issuer serves `/.well-known/jwks.json`. Supply JSON string arrays in `KET_SERVER_OIDC_SUBJECTS` and `KET_SERVER_OIDC_REPOS` for exact subject IDs and full org/repo names. Every listed subject is eligible for every listed repository, subject to policy. Empty lists deny issuance. An explicit OIDC file takes precedence.
+
 ## 3. Option B: Docker Compose (Caddy TLS + PostgreSQL + MinIO/S3)
 
 From the repository root:
@@ -66,7 +76,7 @@ The container image (`packaging/server/Dockerfile`) uses a minimal non-root `dis
 
 ### Sharing a deployment across replicas
 
-Set the same `KET_SERVER_DATABASE_URL` (PostgreSQL), S3 endpoint, bucket, prefix, admin token and identity provider configuration on every replica. Provision the same private `<data-dir>/ca-key.json` on each host before startup. A replica rejects a shared CRL signed by a different CA. Keep clocks synchronized and use a private or tunnelled PostgreSQL connection since the built-in driver uses `NoTls`. Allow connections for the metadata client plus one additional session per concurrent advisory lock. Some admin operations hold both an organization and a repository lock.
+Set the same `KET_SERVER_DATABASE_URL` (PostgreSQL), S3 endpoint, bucket, prefix, admin token and identity provider configuration on every replica. Provision the same private `<data-dir>/ca-key.json` on each host before startup. A replica rejects a shared CRL signed by a different CA. Keep clocks synchronized. All PostgreSQL connections verify the host and certificate, including reconnects and advisory locks. Set `KET_SERVER_DB_CA_FILE` to a PEM trust bundle for private issuers. Otherwise Ket uses public WebPKI roots. Only an explicit `sslmode=disable` permits plaintext, as in the isolated Compose database. That option is incompatible with a configured CA file. Allow connections for the metadata client plus one additional session per concurrent advisory lock. Some admin operations hold both an organization and a repository lock.
 
 PostgreSQL activates shared coordination automatically. The startup migration creates the nonce, upload lease, event and pack revision tables. Certificate proofs and signed proposal approvals claim one nonce per principal after signature verification. A unique constraint arbitrates simultaneous claims. Expired entries are removed on subsequent claims. Writers take transaction-scoped advisory locks in organization then repository order when both are needed. The existing conditional metadata commits still check repository versions. Automatic upload leases protect objects from GC on other replicas.
 
@@ -95,7 +105,7 @@ Grant the server access to the bucket-level `ket-staging/` prefix as well as its
 Use a disposable PostgreSQL database URL without query parameters. The replica test creates an isolated schema. For storage tests, create a private `ket-test` bucket on a loopback S3 fixture using test-only credentials `test` and `test-secret` in `us-east-1`. The tests use random prefixes. Discard the fixtures after the run.
 
 ```sh
-KET_TEST_POSTGRES_URL=postgres://ket@127.0.0.1:5432/ket_test \
+KET_TEST_POSTGRES_URL='postgres://ket@127.0.0.1:5432/ket_test?sslmode=disable' \
   cargo test -p ket-server --test multi_tenant_e2e postgres_two -- --ignored
 KET_S3_ORIGIN=http://127.0.0.1:9000 \
   cargo test -p ket-server --test streaming_chunk_sync -- --ignored

@@ -303,15 +303,14 @@ impl SqlTableBackend for SqliteSqlBackend {
 /// Multi-replica-safe PostgreSQL [`SqlTableBackend`] using transactional row-level CAS
 /// and advisory-locked versioned schema migrations.
 pub struct PostgresSqlBackend {
-    pub(crate) database_url: String,
+    config: postgres::Config,
+    tls: tokio_postgres_rustls::MakeRustlsConnect,
     client: Mutex<postgres::Client>,
 }
 
 impl fmt::Debug for PostgresSqlBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PostgresSqlBackend")
-            .field("url_redacted", &redact_database_url(&self.database_url))
-            .finish_non_exhaustive()
+        f.debug_struct("PostgresSqlBackend").finish_non_exhaustive()
     }
 }
 
@@ -319,13 +318,71 @@ impl PostgresSqlBackend {
     /// Connect to a PostgreSQL database URL (`postgres://...` / `postgresql://...`) and run
     /// advisory-locked versioned schema migrations.
     pub fn connect(database_url: &str) -> Result<Self, StorageError> {
-        let mut client = postgres::Client::connect(database_url, postgres::NoTls)
-            .map_err(|e| StorageError::Io(format!("postgres connect failed: {e}")))?;
+        let config = database_url
+            .parse::<postgres::Config>()
+            .map_err(|_| StorageError::Io("Invalid PostgreSQL URL".into()))?;
+        Self::connect_config(
+            config,
+            std::env::var_os("KET_SERVER_DB_CA_FILE")
+                .map(PathBuf::from)
+                .as_deref(),
+        )
+    }
+
+    /// Share verified TLS settings across migrations, reconnects and coordination sessions.
+    pub fn connect_config(
+        mut config: postgres::Config,
+        ca: Option<&Path>,
+    ) -> Result<Self, StorageError> {
+        use postgres::config::SslMode;
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        use tokio_postgres_rustls::MakeRustlsConnect;
+        let roots = if let Some(path) = ca {
+            if config.get_ssl_mode() == SslMode::Disable {
+                return Err(StorageError::Io(
+                    "Cannot disable TLS with a configured CA".into(),
+                ));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            let pem =
+                fs::read(path).map_err(|e| StorageError::Io(format!("Read PostgreSQL CA: {e}")))?;
+            for cert in CertificateDer::pem_slice_iter(&pem) {
+                roots
+                    .add(cert.map_err(|_| StorageError::Io("Invalid PostgreSQL CA PEM".into()))?)
+                    .map_err(|_| StorageError::Io("Invalid PostgreSQL CA certificate".into()))?;
+            }
+            if roots.is_empty() {
+                return Err(StorageError::Io("Empty PostgreSQL CA bundle".into()));
+            }
+            roots
+        } else {
+            rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            }
+        };
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        if config.get_ssl_mode() != SslMode::Disable {
+            config.ssl_mode(SslMode::Require);
+        }
+        let mut client = config.connect(tls.clone())?;
         Self::run_migrations(&mut client)?;
         Ok(Self {
-            database_url: database_url.to_string(),
+            config,
+            tls,
             client: Mutex::new(client),
         })
+    }
+
+    /// Open a dedicated session under the same authenticated transport policy.
+    pub fn session(&self) -> Result<postgres::Client, StorageError> {
+        Ok(self.config.connect(self.tls.clone())?)
     }
 
     fn run_migrations(client: &mut postgres::Client) -> Result<(), StorageError> {
@@ -383,8 +440,7 @@ impl PostgresSqlBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.is_closed() {
-            *guard = postgres::Client::connect(&self.database_url, postgres::NoTls)
-                .map_err(|e| StorageError::Io(format!("postgres reconnect failed: {e}")))?;
+            *guard = self.session()?;
         }
         f(&mut guard)
     }

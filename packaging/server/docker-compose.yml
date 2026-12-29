@@ -65,7 +65,7 @@ services:
         condition: service_completed_successfully
     environment:
       KET_SERVER_ADMIN_TOKEN: ${KET_SERVER_ADMIN_TOKEN:?set KET_SERVER_ADMIN_TOKEN}
-      KET_SERVER_DATABASE_URL: postgres://ket:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/ket
+      KET_SERVER_DATABASE_URL: postgres://ket:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/ket?sslmode=disable
       KET_SERVER_ALLOW_INSECURE_HTTP: "1"
       AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-ketminio}
       AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}

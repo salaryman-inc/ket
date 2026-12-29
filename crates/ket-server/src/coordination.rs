@@ -48,7 +48,7 @@ impl Coordination for PostgresSqlBackend {
     /// The dedicated session holds a transaction-level lock across metadata and object I/O.
     /// Dropping the guard closes the session, rolling back this lock-only transaction.
     fn lock(&self, resource: &str) -> Result<Box<dyn Send>, StorageError> {
-        let mut connection = postgres::Client::connect(&self.database_url, postgres::NoTls)?;
+        let mut connection = self.session()?;
         connection.batch_execute("BEGIN")?;
         connection.query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 175))",

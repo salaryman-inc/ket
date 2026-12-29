@@ -9,9 +9,13 @@ FROM rust:1.101-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY plugins ./plugins
 
-RUN cargo build --release --locked -p ket-server \
+RUN mkdir -p /var/lib/ket-server && cargo build --release --locked -p ket-server \
     && strip target/release/ket-server
+
+ADD --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /rds.pem
+RUN install -D -m 0444 /rds.pem /etc/ket/rds.pem
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 
@@ -21,6 +25,8 @@ LABEL org.opencontainers.image.title="ket-server" \
 
 COPY --from=builder /src/target/release/ket-server /usr/local/bin/ket-server
 
+COPY --from=builder /etc/ket/ /etc/ket/
+COPY --from=builder --chown=65532:65532 /var/lib/ket-server /var/lib/ket-server
 USER nonroot:nonroot
 VOLUME ["/var/lib/ket-server"]
 EXPOSE 4180
