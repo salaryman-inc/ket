@@ -383,6 +383,13 @@
     });
   }
 
+  function resolutionInput() {
+    const editor = $("res-code");
+    return editor.dataset.take
+      ? {take: Number(editor.dataset.take), parents: JSON.parse(editor.dataset.parents)}
+      : {code: editor.value};
+  }
+
   function renderSuperpositions() {
     const sups = state.superpositions || [];
     const conflicts = state.causalConflicts || [];
@@ -449,6 +456,19 @@
     $("sup-base-sig").textContent = "Contract: " + (sup.baseSignature || "(none)");
     $("sup-base-code").textContent = sup.baseCode || "";
 
+    const media = /^resource:plugin\/(media|vector)\/1$/.test(sup.language);
+    const editor = $("res-code");
+    const parents = JSON.stringify(sup.variants.map(v => v.patchId));
+    if (media && editor.dataset.parents !== parents) editorDirty = false;
+    editor.dataset.parents = media ? parents : "";
+    editor.readOnly = media;
+    if (!editorDirty || !media) editor.dataset.take = media ? "1" : "";
+    const choose = idx => {
+      editor.dataset.take = media ? String(idx + 1) : "";
+      editor.value = media ? "Use variant #" + (idx + 1) + " · " + sup.variants[idx].patchId : sup.variants[idx].renderedCode || "";
+    };
+    if (media) renderMediaReview($("media-review"), sup, apiFetch);
+    else $("media-review").replaceChildren();
     const vContainer = $("sup-variants");
     vContainer.innerHTML = (sup.variants || [])
       .map((v, idx) => {
@@ -482,14 +502,14 @@
         const idx = Number(btn.getAttribute("data-use-variant"));
         const variant = sup.variants[idx];
         if (variant) {
-          $("res-code").value = variant.renderedCode || "";
+          choose(idx);
           editorDirty = true;
         }
       });
     });
 
     if (!editorDirty && sup.variants && sup.variants.length > 0) {
-      $("res-code").value = sup.variants[0].renderedCode || "";
+      choose(0);
     }
   }
 
@@ -639,11 +659,11 @@
         const body = {
           actorId: $("res-actor").value.trim() || "reviewer",
           nodeId: selectedNodeId,
-          code: $("res-code").value,
+          ...resolutionInput(),
           cosignerId: $("res-cosigner").value.trim() || undefined,
           cert: parseOptionalJson($("res-cert").value),
         };
-        const res = await apiFetch("/api/ui/check", {
+        const res = await apiFetch(body.take ? "/api/ui/prepare-resolve" : "/api/ui/check", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
@@ -660,7 +680,7 @@
         const body = {
           actorId: $("res-actor").value.trim(),
           nodeId: selectedNodeId,
-          code: $("res-code").value,
+          ...resolutionInput(),
           rationale: $("res-rationale").value.trim() || "Resolve superposition",
           cosignerId: $("res-cosigner").value.trim() || undefined,
           cert: parseOptionalJson($("res-cert").value),
@@ -691,7 +711,7 @@
           kind: "resolve_superposition",
           actorId: $("res-actor").value.trim(),
           nodeId: selectedNodeId,
-          code: $("res-code").value,
+          ...resolutionInput(),
           rationale: $("res-rationale").value.trim() || "Resolve superposition",
           clientSignature: $("res-signature").value.trim(),
           cosignerId: $("res-cosigner").value.trim() || undefined,

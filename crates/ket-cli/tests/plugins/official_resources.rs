@@ -14,6 +14,15 @@ fn catalog(root: &Path, key: &ActorKeyPair, upgrade: bool) {
             "1.0.0",
             &[".json", ".yaml", ".yml", ".toml", ".csv"],
         ),
+        (
+            "media",
+            "1.0.0",
+            &[
+                ".png", ".webp", ".jpg", ".jpeg", ".wav", ".flac", ".mp4", ".woff2", ".mkv",
+                ".tga", ".exr",
+            ],
+        ),
+        ("vector", "1.0.0", &[".svg", ".gltf"]),
         ("markdown", "1.1.0", &[".md", ".mdx", ".txt"]),
     ] {
         if !upgrade && version == "1.1.0" {
@@ -33,7 +42,11 @@ fn catalog(root: &Path, key: &ActorKeyPair, upgrade: bool) {
             extensions: extensions.iter().map(|e| (*e).into()).collect(),
             signatures: vec![],
             media_types: vec![],
-            capabilities: ["resource".into(), "resource.layout".into()].into(),
+            capabilities: match id {
+                "media" => ["resource".into(), "codec".into()].into(),
+                "vector" => ["resource".into()].into(),
+                _ => ["resource".into(), "resource.layout".into()].into(),
+            },
             platforms: [(
                 format!("{}-{}", env::consts::OS, env::consts::ARCH),
                 Artifact {
@@ -83,6 +96,7 @@ fn selective_offline_bundle_and_history() {
     ket(root, &["init", "--auto-install-plugins"], true);
     assert!(cache.join("markdown").is_dir());
     assert!(!cache.join("structured").exists());
+    assert!(!cache.join("media").exists() && !cache.join("vector").exists());
     fs::write(root.join("items.json"), "{\"price\":1}\n").unwrap();
     assert!(ket(
         root,
@@ -288,4 +302,74 @@ fn structured_schema_change_and_compensation() {
     );
     assert_eq!(fs::read(root.join("data.toml")).unwrap(), bytes);
     assert!(ket(root, &["plugin", "show"], true).contains("1.0.0"));
+}
+
+#[test]
+#[ignore = "requires native media and vector workers"]
+fn signed_media() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = &tmp.path().join("repo");
+    fs::create_dir(root).unwrap();
+    catalog(root, &ActorKeyPair::generate("fixture").unwrap(), false);
+    let png = include_bytes!("../../../../plugins/resources/media/fixtures/atlas.png");
+    fs::write(root.join("atlas.png"), png).unwrap();
+    fs::write(
+        root.join("style.css"),
+        "body{background:url('./atlas.png')}",
+    )
+    .unwrap();
+    let wav = include_bytes!("../../../../plugins/resources/media/fixture.wav");
+    let svg = br#"<svg><symbol id="home"/></svg>"#;
+    fs::write(root.join("audio.wav"), wav).unwrap();
+    fs::write(root.join("icons.svg"), svg).unwrap();
+    fs::write(root.join("ui.html"), br#"<use href="./icons.svg#home"/>"#).unwrap();
+    ket(root, &["init", "--auto-install-plugins"], true);
+    let cache = tmp.path().join("home/plugins");
+    assert!(cache.join("media").is_dir() && cache.join("vector").is_dir());
+    assert!(!cache.join("markdown").exists() && !cache.join("structured").exists());
+    fs::write(root.join("icons.svg"), "<svg/>").unwrap();
+    let report = ket(root, &["check", "--json"], false);
+    assert!(report.contains("home"), "{report}");
+    ket(root, &["land", "-m", "break symbol"], false);
+    fs::write(root.join("icons.svg"), svg).unwrap();
+    fs::write(
+        root.join("ket.assets"),
+        r#"[{"path":"*.wav","max_bytes":42}]"#,
+    )
+    .unwrap();
+    let report = ket(root, &["check", "--json"], false);
+    assert!(report.contains("audio.wav"), "{report}");
+    ket(root, &["land", "-m", "over budget"], false);
+    fs::remove_file(root.join("ket.assets")).unwrap();
+    fs::rename(root.join("atlas.png"), root.join("logo.png")).unwrap();
+    ket(root, &["land", "-m", "Move atlas"], true);
+    ket(
+        root,
+        &["checkout", "F1", "--offline", "--out", "../moved"],
+        true,
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("moved/style.css")).unwrap(),
+        "body{background:url('./logo.png')}"
+    );
+    assert_eq!(fs::read(tmp.path().join("moved/logo.png")).unwrap(), png);
+    fs::rename(cache, tmp.path().join("removed")).unwrap();
+    fs::rename(tmp.path().join("catalog"), tmp.path().join("gone")).unwrap();
+    ket(
+        root,
+        &["checkout", "F0", "--offline", "--out", "../restored"],
+        true,
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("restored/atlas.png")).unwrap(),
+        png
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("restored/audio.wav")).unwrap(),
+        wav
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("restored/icons.svg")).unwrap(),
+        svg
+    );
 }

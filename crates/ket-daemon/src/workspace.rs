@@ -22,6 +22,7 @@ mod response;
 pub(crate) mod schema_change;
 mod secrets;
 mod superposition;
+mod media;
 mod text;
 pub use superposition::SuperpositionPolicy;
 pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
@@ -7824,7 +7825,9 @@ impl KetWorkspaceServer {
                 };
 
                 let lang = sup.base.language.clone();
-                let bound = if source_merge {
+                let bound = if let Some(bound) = self.media_variant(&sup, &resolve_payload)? {
+                    bound
+                } else if source_merge {
                     self.bind_source_merge(&sup, &code)?
                 } else if lang == "asset" {
                     self.bind_asset_edit(

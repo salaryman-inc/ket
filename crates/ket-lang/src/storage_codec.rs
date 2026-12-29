@@ -739,6 +739,7 @@ pub fn zstd_decompress_delta(
         .map_err(|e| format!("Failed to set Zstd delta window_log_max: {e}"))?;
     let mut out = Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0));
     decoder
+        .take(expected_len.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| format!("Failed to decompress Zstd causal delta: {e}"))?;
     if out.len() as u64 != expected_len {
@@ -1148,6 +1149,9 @@ impl StorageCodecRegistry {
             StorageRecipe::Raw { .. } => RawBlobCodec.reconstruct(recipe, resolver),
             StorageRecipe::FastCdc { .. } => self.fastcdc.reconstruct(recipe, resolver),
             StorageRecipe::ZstdCausalDelta { .. } => self.zstd_delta.reconstruct(recipe, resolver),
+            StorageRecipe::Custom { .. } if codec_id == crate::plugin::resource::raster::ID => {
+                crate::plugin::resource::raster::reconstruct(recipe, resolver)
+            }
             StorageRecipe::Custom { .. } => {
                 let codec = self
                     .find_custom_codec(codec_id)

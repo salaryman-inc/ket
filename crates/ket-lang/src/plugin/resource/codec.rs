@@ -15,6 +15,7 @@ pub(super) struct Encoder(pub Handler);
 struct Recipe {
     version: u32,
     ends: Vec<usize>,
+    raster: Option<String>,
     sha512: String,
     length: usize,
 }
@@ -48,6 +49,12 @@ impl StorageCodec for Encoder {
             || recipe.ends.len() > MAX_PARTS
         {
             return Err("Invalid recipe version, length or SHA-512".into());
+        }
+        if let Some(format) = recipe.raster {
+            if !recipe.ends.is_empty() {
+                return Err("Ambiguous raster recipe".into());
+            }
+            return super::raster::decompose(bytes, format);
         }
         let mut leaves = vec![];
         let mut chunks = vec![];
@@ -85,6 +92,9 @@ impl StorageCodec for Encoder {
         recipe: &StorageRecipe,
         resolver: &dyn ChunkResolver,
     ) -> Result<Vec<u8>, String> {
+        if matches!(recipe,StorageRecipe::Custom{codec_id,..} if codec_id==super::raster::ID) {
+            return super::raster::reconstruct(recipe, resolver);
+        }
         FastCdcCodec::default().reconstruct(recipe, resolver)
     }
 }

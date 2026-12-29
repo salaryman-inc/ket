@@ -16,31 +16,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metadata: serde_json::Value = serde_json::from_reader(io::stdin())?;
     fs::create_dir(&out)?;
     let mut index = vec![];
-    for id in ["markdown", "structured"] {
+    for id in ["markdown", "structured", "media", "vector"] {
         let name = format!("ket-resource-{id}");
-        let version = metadata["packages"]
+        let worker = metadata["packages"]
             .as_array()
             .ok_or("Missing Cargo packages")?
             .iter()
             .find(|p| p["name"] == name)
-            .and_then(|p| p["version"].as_str())
-            .ok_or("Missing worker version")?;
+            .ok_or("Missing worker")?;
+        let version = worker["version"].as_str().ok_or("Missing worker version")?;
         let registry = ket_lang::create_default_resource_registry();
-        let adapter = registry.get_adapter(id)?;
+        let (extensions, capabilities) = if let Some(spec) = worker["metadata"].get("resource") {
+            (
+                serde_json::from_value(spec["extensions"].clone())?,
+                serde_json::from_value(spec["capabilities"].clone())?,
+            )
+        } else {
+            (
+                registry
+                    .get_adapter(id)?
+                    .extensions()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                ["resource".into(), ket_lang::plugin::resource::LAYOUT.into()].into(),
+            )
+        };
         let mut package = Package {
             id: id.into(),
             version: version.parse()?,
             protocol: ket_lang::plugin::V2.into(),
             semantic_schema: 1,
             storage_version: 1,
-            extensions: adapter
-                .extensions()
-                .into_iter()
-                .map(str::to_string)
-                .collect(),
+            extensions,
             media_types: vec![],
             signatures: vec![],
-            capabilities: ["resource".into(), ket_lang::plugin::resource::LAYOUT.into()].into(),
+            capabilities,
             platforms: std::collections::BTreeMap::new(),
         };
         for input in &inputs {
