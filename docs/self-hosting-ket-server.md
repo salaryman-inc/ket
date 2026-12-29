@@ -80,7 +80,67 @@ Set the same `KET_SERVER_DATABASE_URL` (PostgreSQL), S3 endpoint, bucket, prefix
 
 PostgreSQL activates shared coordination automatically. The startup migration creates the nonce, upload lease, event and pack revision tables. Certificate proofs and signed proposal approvals claim one nonce per principal after signature verification. A unique constraint arbitrates simultaneous claims. Expired entries are removed on subsequent claims. Writers take transaction-scoped advisory locks in organization then repository order when both are needed. The existing conditional metadata commits still check repository versions. Automatic upload leases protect objects from GC on other replicas.
 
-Each repository has a bounded PostgreSQL log of `KetEvent` envelopes and their read scopes. Active replicas poll it every 150 ms. Publication assigns the next repository sequence and trims history in one transaction. Configure the same `KET_EVENT_REPLAY_CAPACITY` on every host. Reconnect to any replica with `Last-Event-ID`. The server applies the subscriber's read policy to replay and live delivery. On `stream.reset`, refresh repository state. CRL fanout enumerates repositories in the affected organization, including those without a local subscriber. The event log is a notification channel. Metadata commits precede publication, so refresh refs after a publisher outage. JSON and SQLite deployments retain local locks, replay protection and event delivery.
+Each repository has a durable, bounded event outbox (`ket_event_heads` and `ket_event_outbox`) storing versioned `KetEvent` envelopes and their read-scope metadata in the same transaction as authoritative mutations. Active replicas poll for committed outbox records every 50 ms when local SSE subscribers are attached, and also relay immediately after local commits. Configure the same `KET_EVENT_REPLAY_CAPACITY` (and optional `KET_EVENT_RETENTION_SECS`) on every host. Reconnect to any replica with `Last-Event-ID` or `?since=<seq>`. The server applies the subscriber's current permissions and revocation state on both replay and live delivery. On `stream.reset`, reset to an authorized snapshot via `GET /v1/repos/{org}/{repo}/sync/refs` and resume from its `eventSeq` / `X-Ket-Event-Seq` cursor. SQLite WAL and local JSON deployments also persist durable per-repository outboxes and survive process restarts without resetting sequence numbers.
+
+### Atomic Repository Event Outbox, Retention & Recovery
+
+`ket-server` commits outbox records atomically with authoritative state mutations so a crash immediately after commit and before broadcast cannot drop notifications, and a rolled-back or CAS-conflicted mutation publishes nothing and leaves no sequence gaps.
+
+#### Authoritative Events vs. Ephemeral Progress
+
+| Category | Persisted in Durable Outbox | Event Types |
+| --- | --- | --- |
+| **Frontier & History** | Yes (atomic with `commit_sync_atomic`) | `frontier.advanced`, `superposition.resolved`, `finality.excised`, `release.created`, `release.withdrawn`, `goal.updated`, `security.effect_*` |
+| **Proposals** | Yes (atomic with repo CAS) | `proposal.created`, `proposal.approved`, `proposal.integrated`, `proposal.deleted` |
+| **Verification & Attestations** | Yes (atomic with repo CAS) | `proposal.verification`, `attestation.recorded`, `attestation.policy_updated`, `security.canary_leak`, `security.sandbox_violation` |
+| **Access & Trust Changes** | Yes (atomic with policy/token/cert/CRL write) | `security.access_changed`, `security.cert_lifecycle`, `security.response`, `crl.excision` |
+| **Ephemeral Progress & Coordination** | No (explicitly excluded) | Verifier `register`/`heartbeat`/`claim`, job queueing, advisory leases, S3 upload leases, read-only security `preview`, OTLP spans, SSE `stream.connected`/`stream.reset` frames |
+
+SQLite WAL and PostgreSQL execute metadata table updates and outbox writes inside a single ACID transaction (using `BEGIN IMMEDIATE` on SQLite and row-locked `ket_event_heads` on PostgreSQL so concurrent writers serialize cleanly in commit order). `LocalJsonMetadataStore` persists per-repository state, audit indices, and outbox history in one atomic file rename (`repos/<org>/<repo>/state.json`).
+
+#### Delivery Semantics, Deduplication & Bounded Fanout
+
+- **Wire compatibility:** Every SSE frame preserves `id: <seq>`, `event: <type>`, and `data: <KetEvent>` (`schemaVersion: 1`) with a stable `eventId` (`evt_<hex>`) persisted at commit time.
+- **At-least-once delivery & deduplication:** Reconnecting after a disconnect, restart, or replica switch replays `(Last-Event-ID, latest]` in strict per-repository `seq` order. Clients should persist the highest processed `seq` per repository and ignore any duplicate delivery where `seq <= lastProcessedSeq` (or deduplicate by `eventId` when overlapping cursors are intentionally re-read).
+- **Non-blocking bounded delivery:** Live fanout uses a fixed 128-slot in-memory broadcast channel per repository and bounded replay pages (128 events per batch). Slow, stalled, or failed subscribers lag and recover from the durable outbox without blocking writers or inflating memory.
+- **Current permissions & revocation:** Live delivery and replay always evaluate the caller's current organization, repository, actor, certificate/CRL, and tenant-token authorization. Narrowed policies filter historical events during replay without leaking restricted modules, `OpaqueScope`, or `security.*` records. Token or certificate revocation commits an access/CRL event that wakes active streams and closes revoked connections immediately.
+
+#### Retention Configuration
+
+- `KET_EVENT_REPLAY_CAPACITY` (default `1024`, minimum `1`): maximum retained outbox events per repository. Set identically across all replicas.
+- `KET_EVENT_RETENTION_SECS` (optional, unset by default): maximum retained event age in seconds. When set, expired outbox rows are pruned on subsequent commits and explicit maintenance prunes while preserving `ket_event_heads.seq`.
+
+#### Schema & JSON-to-SQL Migration
+
+- Schema migration `v2` runs automatically at startup via `ket_schema_migrations` (advisory-locked on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and creates `ket_event_heads`, `ket_event_outbox`, and `ket_event_outbox_ns_created_idx`.
+- Upgrading PostgreSQL from `v1` automatically copies retained rows from legacy `ket_events` into `ket_event_outbox` (`ON CONFLICT DO NOTHING`) while keeping existing `ket_event_heads` cursors continuous.
+- Running `--migrate-from-json` copies retained outbox entries and `latest_seq` heads from `<data-dir>/meta` into SQL (`eventOutboxEntries` in the migration summary) so existing SSE cursors remain valid after cutover.
+
+#### Backlog & Delivery Metrics (`/v1/metrics`)
+
+Admin `GET /v1/metrics` (JSON `eventOutbox` object) and `GET /v1/metrics?format=prometheus` expose:
+
+| Prometheus Metric | Type | Meaning |
+| --- | --- | --- |
+| `ket_event_outbox_retained_events` | Gauge | Current events retained across all repository outboxes |
+| `ket_event_outbox_repositories` | Gauge | Repositories with recorded outbox state |
+| `ket_event_outbox_pending_relay_events` | Gauge | Committed events ahead of this replica's local live relay cursor (alert if sustained > 0 while subscribers are active) |
+| `ket_event_outbox_committed_total` | Counter | Total events committed atomically to the durable outbox on this replica |
+| `ket_event_outbox_relayed_total` | Counter | Total committed events pushed into local live broadcast channels |
+| `ket_event_outbox_replayed_total` | Counter | Total events served via bounded outbox replay |
+| `ket_event_outbox_stream_resets_total` | Counter | Total `stream.reset` frames emitted (evicted, invalid, or ahead cursors; sustained spikes indicate `KET_EVENT_REPLAY_CAPACITY` or `KET_EVENT_RETENTION_SECS` is too small for client downtime) |
+| `ket_event_outbox_subscriber_lags_total` | Counter | Live subscribers that fell behind the 128-slot live ring and recovered via outbox replay |
+| `ket_event_outbox_active_subscribers` | Gauge | Active live SSE subscribers attached to this replica |
+| `ket_event_outbox_oldest_event_age_secs` | Gauge | Age in seconds of the oldest retained outbox event |
+
+#### Recovery Procedures
+
+1. **Transient disconnect, process restart, or replica switch:** Reconnect to `GET /v1/repos/{org}/{repo}/events` on any replica with `Last-Event-ID: <last_seq>` (or `?since=<last_seq>`). All committed changes after `<last_seq>` replay in order with their original `eventId` and `seq`.
+2. **Crash between commit and broadcast:** No manual intervention is required. Remaining replicas pick up committed outbox records on the next relay cycle, and a restarted replica serves them on reconnect.
+3. **Retention expiry (`stream.reset` with `reason: "cursor_evicted"` or `"broadcast_lagged"`):**
+   - Call `GET /v1/repos/{org}/{repo}/sync/refs` (or `POST /v1/repos/{org}/{repo}/sync/pull`) using the same authorized credentials. The server reads repository metadata and the outbox head atomically (repeatable-read snapshot on PostgreSQL, transaction on SQLite, single shard read on JSON) and returns an authorized, read-filtered snapshot together with its consistent cursor in `eventSeq` and the `X-Ket-Event-Seq` response header.
+   - Reconcile local workspace/daemon state from the returned snapshot (and re-fetch proposals/releases if consumed).
+   - Reconnect to `GET /v1/repos/{org}/{repo}/events` with `Last-Event-ID: <eventSeq>` so any mutations committed concurrently after the snapshot are replayed without gaps.
 
 ### S3 chunk packs and direct transfers
 
@@ -124,7 +184,7 @@ ket-server \
   --migrate-from-json
 ```
 
-Migration is idempotent: organizations, repositories (including versions and enrolled keys/policies), audit index rows, tenant tokens, delegated certificates, and the latest signed CRL are copied into SQL before HTTP traffic starts.
+Migration is idempotent: organizations, repositories (including versions and enrolled keys/policies), audit index rows, tenant tokens, delegated certificates, the latest signed CRL, and retained repository outbox events/sequence heads are copied into SQL before HTTP traffic starts.
 
 ---
 

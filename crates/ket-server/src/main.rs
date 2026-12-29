@@ -155,14 +155,15 @@ fn build_server_config(
                 let report = migrate_json_dir_to_metadata_store(&json_meta_dir, sql_meta.as_ref())
                     .map_err(|e| format!("Metadata migration failed: {e}"))?;
                 eprintln!(
-                    "Migrated JSON metadata to SQL ({}): orgs={}, repos={}, audit_entries={}, tokens={}, certs={}, crl={}",
+                    "Migrated JSON metadata to SQL ({}): orgs={}, repos={}, audit_entries={}, tokens={}, certs={}, crl={}, outbox_events={}",
                     redact_database_url(db_url),
                     report.orgs,
                     report.repos,
                     report.audit_entries,
                     report.tenant_tokens,
                     report.delegated_certs,
-                    report.crl_migrated
+                    report.crl_migrated,
+                    report.event_outbox_entries
                 );
             }
         }

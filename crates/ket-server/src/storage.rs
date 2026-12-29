@@ -7,6 +7,10 @@
 //!   table-oriented [`StructuredSqlMetadataStore`] adapter ([`SqlTableBackend`]) so
 //!   SQLite/Postgres deployments plug in directly without changing server core logic.
 
+use crate::outbox::{
+    trim_event_vec, unix_now_secs, window_from_slice, OutboxRetention, OutboxStoreStats,
+    PendingRepoEvent, RepoEventWindow, RepoSseEvent,
+};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
@@ -146,9 +150,9 @@ fn validate_segment_with_max(value: &str, label: &str, max_len: usize) -> Result
         || value.starts_with('.')
         || value.ends_with('.')
         || value.ends_with(' ')
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || !value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
         || ket_core::is_windows_reserved_device_name(value)
     {
         return Err(StorageError::InvalidIdentifier(format!(
@@ -315,7 +319,10 @@ impl ObjectStore for LocalFsObjectStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _lock = WorkspaceLock::acquire(&ns_dir).map_err(StorageError::Io)?;
-        if path.try_exists().map_err(|e| StorageError::Io(e.to_string()))? {
+        if path
+            .try_exists()
+            .map_err(|e| StorageError::Io(e.to_string()))?
+        {
             return Ok(false);
         }
         write_atomic(&path, bytes).map_err(StorageError::Io)?;
@@ -333,7 +340,8 @@ impl ObjectStore for LocalFsObjectStore {
 
     fn has_object(&self, namespace: &str, key: &str) -> Result<bool, StorageError> {
         let path = self.object_path(namespace, key)?;
-        path.try_exists().map_err(|e| StorageError::Io(e.to_string()))
+        path.try_exists()
+            .map_err(|e| StorageError::Io(e.to_string()))
     }
 
     fn object_size(&self, namespace: &str, key: &str) -> Result<Option<u64>, StorageError> {
@@ -359,7 +367,10 @@ impl ObjectStore for LocalFsObjectStore {
         prefix: &str,
     ) -> Result<Vec<(String, u64)>, StorageError> {
         let dir = self.namespace_objects_dir(namespace)?;
-        if !dir.try_exists().map_err(|e| StorageError::Io(e.to_string()))? {
+        if !dir
+            .try_exists()
+            .map_err(|e| StorageError::Io(e.to_string()))?
+        {
             return Ok(Vec::new());
         }
         let mut entries = Vec::new();
@@ -651,14 +662,13 @@ impl S3ObjectStore {
             .ok_or_else(|| {
                 StorageError::Remote(format!("Invalid S3 endpoint '{}'", self.config.endpoint))
             })?;
-        Ok(stripped
-            .split('/')
-            .next()
-            .unwrap_or_default()
-            .to_string())
+        Ok(stripped.split('/').next().unwrap_or_default().to_string())
     }
 
-    fn build_url_and_uri(&self, object_key: &str) -> Result<(String, String, String), StorageError> {
+    fn build_url_and_uri(
+        &self,
+        object_key: &str,
+    ) -> Result<(String, String, String), StorageError> {
         let base = self.config.endpoint.trim_end_matches('/');
         let host = self.endpoint_host()?;
         if self.config.path_style {
@@ -920,7 +930,11 @@ impl S3ObjectStore {
                 } else {
                     "http"
                 };
-                (format!("{scheme}://{vhost}/?{query}"), "/".to_string(), vhost)
+                (
+                    format!("{scheme}://{vhost}/?{query}"),
+                    "/".to_string(),
+                    vhost,
+                )
             };
             let headers =
                 self.sign_sigv4_headers("GET", &uri, &query, &signed_host, &[], unix_now())?;
@@ -1026,7 +1040,11 @@ impl S3ObjectStore {
             } else {
                 "http"
             };
-            (format!("{scheme}://{vhost}/?delete"), "/".to_string(), vhost)
+            (
+                format!("{scheme}://{vhost}/?delete"),
+                "/".to_string(),
+                vhost,
+            )
         };
 
         let mut aggregated = BatchDeleteResult::default();
@@ -1120,7 +1138,9 @@ fn decode_xml_entities(input: &str) -> Result<String, StorageError> {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             num if num.starts_with('#') => {
-                let code = if let Some(hex_str) = num.strip_prefix("#x").or_else(|| num.strip_prefix("#X")) {
+                let code = if let Some(hex_str) =
+                    num.strip_prefix("#x").or_else(|| num.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex_str, 16)
                 } else {
                     num[1..].parse::<u32>()
@@ -1410,15 +1430,69 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const TABLE: [u32; 64] = [
-        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613,
-        0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be, 0x6b90_1122, 0xfd98_7193,
-        0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d,
-        0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8, 0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122,
-        0xfde5_380c, 0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
-        0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665, 0xf429_2244,
-        0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1, 0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb,
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
         0xeb86_d391,
     ];
 
@@ -1440,12 +1514,8 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
         let mut words = [0u32; 16];
         for (idx, word) in words.iter_mut().enumerate() {
             let off = idx * 4;
-            *word = u32::from_le_bytes([
-                block[off],
-                block[off + 1],
-                block[off + 2],
-                block[off + 3],
-            ]);
+            *word =
+                u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
         }
         let mut reg_a = a0;
         let mut reg_b = b0;
@@ -2010,6 +2080,15 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
     }
 
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError>;
+    fn upsert_org_with_events(
+        &self,
+        org: OrgRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.upsert_org(org)?;
+        self.append_repo_events(events, retention)
+    }
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError>;
     fn list_orgs(&self) -> Result<Vec<OrgRecord>, StorageError>;
 
@@ -2019,18 +2098,69 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         &self,
         expected_version: u64,
         updated: RepoRecord,
-    ) -> Result<RepoRecord, StorageError>;
-    fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError>;
+    ) -> Result<RepoRecord, StorageError> {
+        self.compare_and_swap_repo_with_events(
+            expected_version,
+            updated,
+            Vec::new(),
+            OutboxRetention::default(),
+        )
+        .map(|(repo, _)| repo)
+    }
+    fn compare_and_swap_repo_with_events(
+        &self,
+        expected_version: u64,
+        updated: RepoRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError>;
+    fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError> {
+        self.commit_sync_atomic_with_events(commit, Vec::new(), OutboxRetention::default())
+            .map(|(repo, _)| repo)
+    }
+    fn commit_sync_atomic_with_events(
+        &self,
+        commit: SyncCommit,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError>;
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError>;
+    fn get_repo_with_event_window(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Option<(RepoRecord, RepoEventWindow)>, StorageError>;
     fn list_repos(&self, org: &str) -> Result<Vec<RepoRecord>, StorageError>;
 
     fn save_crl(&self, crl: SignedCrl) -> Result<(), StorageError>;
+    fn save_crl_with_events(
+        &self,
+        crl: SignedCrl,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.save_crl(crl)?;
+        self.append_repo_events(events, retention)
+    }
     fn load_crl(&self) -> Result<Option<SignedCrl>, StorageError>;
 
     fn append_audit_entries(&self, entries: Vec<AuditIndexEntry>) -> Result<(), StorageError>;
-    fn list_audit_entries(&self, org: &str, repo: &str) -> Result<Vec<AuditIndexEntry>, StorageError>;
+    fn list_audit_entries(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<AuditIndexEntry>, StorageError>;
 
     fn register_tenant_token(&self, token: TenantTokenRecord) -> Result<(), StorageError>;
+    fn register_tenant_token_with_events(
+        &self,
+        token: TenantTokenRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.register_tenant_token(token)?;
+        self.append_repo_events(events, retention)
+    }
     fn find_tenant_token(
         &self,
         token_sha256: &str,
@@ -2041,7 +2171,26 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         repo: &str,
         token_id_or_sha256: &str,
         revoked_at: u64,
-    ) -> Result<bool, StorageError>;
+    ) -> Result<bool, StorageError> {
+        self.revoke_tenant_token_with_events(
+            org,
+            repo,
+            token_id_or_sha256,
+            revoked_at,
+            Vec::new(),
+            OutboxRetention::default(),
+        )
+        .map(|(revoked, _)| revoked)
+    }
+    fn revoke_tenant_token_with_events(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        revoked_at: u64,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(bool, Vec<RepoSseEvent>), StorageError>;
     fn list_tenant_tokens(
         &self,
         org: &str,
@@ -2049,7 +2198,44 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
     ) -> Result<Vec<TenantTokenRecord>, StorageError>;
 
     fn save_delegated_cert(&self, cert: ShortLivedCert) -> Result<(), StorageError>;
+    fn save_delegated_cert_with_events(
+        &self,
+        cert: ShortLivedCert,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.save_delegated_cert(cert)?;
+        self.append_repo_events(events, retention)
+    }
     fn load_delegated_certs(&self) -> Result<Vec<ShortLivedCert>, StorageError>;
+
+    fn append_repo_events(
+        &self,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError>;
+    fn read_repo_events_after(
+        &self,
+        org: &str,
+        repo: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError>;
+    fn prune_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError>;
+    fn event_outbox_stats(&self) -> Result<OutboxStoreStats, StorageError>;
+    fn restore_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        latest_seq: u64,
+        events: Vec<RepoSseEvent>,
+    ) -> Result<(), StorageError>;
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -2071,6 +2257,10 @@ struct RepoShardDocument {
     repo: Option<RepoRecord>,
     #[serde(default)]
     audit_entries: Vec<AuditIndexEntry>,
+    #[serde(default)]
+    latest_event_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<RepoSseEvent>,
 }
 
 /// Durable sharded local JSON [`MetadataStore`] backed by per-tenant atomic writes and locks.
@@ -2237,6 +2427,8 @@ impl LocalJsonMetadataStore {
                 let shard = RepoShardDocument {
                     repo: Some(repo),
                     audit_entries,
+                    latest_event_seq: 0,
+                    events: Vec::new(),
                 };
                 Self::write_json_atomic(&path, &shard)?;
             }
@@ -2252,6 +2444,8 @@ impl LocalJsonMetadataStore {
                     let shard = RepoShardDocument {
                         repo: None,
                         audit_entries: entries,
+                        latest_event_seq: 0,
+                        events: Vec::new(),
                     };
                     Self::write_json_atomic(&path, &shard)?;
                 }
@@ -2365,15 +2559,27 @@ impl MetadataStore for LocalJsonMetadataStore {
         Ok(true)
     }
 
-    fn compare_and_swap_repo(
+    fn compare_and_swap_repo_with_events(
         &self,
         expected_version: u64,
         mut updated: RepoRecord,
-    ) -> Result<RepoRecord, StorageError> {
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         validate_identifier(&updated.org, "org")?;
         validate_identifier(&updated.repo, "repo")?;
         let org = updated.org.clone();
         let repo_name = updated.repo.clone();
+        let expected_ns = format!("{org}/{repo_name}");
+        for ev in &events {
+            if ev.tenant != expected_ns {
+                return Err(StorageError::Conflict(format!(
+                    "event tenant '{}' does not match target repository '{expected_ns}'",
+                    ev.tenant
+                )));
+            }
+        }
+        let now_unix = unix_now_secs();
         self.mutate_repo_shard(&org, &repo_name, |shard| {
             let Some(ref existing) = shard.repo else {
                 return Err(StorageError::NotFound(format!(
@@ -2387,21 +2593,46 @@ impl MetadataStore for LocalJsonMetadataStore {
                 )));
             }
             updated.version = expected_version.saturating_add(1);
+            let mut committed_events = Vec::with_capacity(events.len());
+            for pending in events {
+                shard.latest_event_seq = shard.latest_event_seq.saturating_add(1);
+                let ev = pending.into_sse_event(shard.latest_event_seq);
+                shard.events.push(ev.clone());
+                committed_events.push(ev);
+            }
+            if !committed_events.is_empty() {
+                trim_event_vec(&mut shard.events, shard.latest_event_seq, retention, now_unix);
+            }
             shard.repo = Some(updated.clone());
-            Ok(updated)
+            Ok((updated, committed_events))
         })
     }
 
-    fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError> {
+    fn commit_sync_atomic_with_events(
+        &self,
+        commit: SyncCommit,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         let org = commit.updated_repo.org.clone();
         let repo_name = commit.updated_repo.repo.clone();
         validate_identifier(&org, "org")?;
         validate_identifier(&repo_name, "repo")?;
+        let expected_ns = format!("{org}/{repo_name}");
+        for ev in &events {
+            if ev.tenant != expected_ns {
+                return Err(StorageError::Conflict(format!(
+                    "event tenant '{}' does not match target repository '{expected_ns}'",
+                    ev.tenant
+                )));
+            }
+        }
         let validated_audit =
             deduplicate_and_validate_audit_batch(&org, &repo_name, &commit.new_audit_entries)?;
         let expected_version = commit.expected_version;
         let expected_head_manifest = commit.expected_head_manifest;
         let mut updated_repo = commit.updated_repo;
+        let now_unix = unix_now_secs();
 
         self.mutate_repo_shard(&org, &repo_name, |shard| {
             let Some(ref existing) = shard.repo else {
@@ -2424,14 +2655,37 @@ impl MetadataStore for LocalJsonMetadataStore {
             let mut staged_audit = shard.audit_entries.clone();
             merge_audit_entries_checked(&mut staged_audit, validated_audit)?;
             updated_repo.version = expected_version.saturating_add(1);
+            let mut committed_events = Vec::with_capacity(events.len());
+            for pending in events {
+                shard.latest_event_seq = shard.latest_event_seq.saturating_add(1);
+                let ev = pending.into_sse_event(shard.latest_event_seq);
+                shard.events.push(ev.clone());
+                committed_events.push(ev);
+            }
+            if !committed_events.is_empty() {
+                trim_event_vec(&mut shard.events, shard.latest_event_seq, retention, now_unix);
+            }
             shard.audit_entries = staged_audit;
             shard.repo = Some(updated_repo.clone());
-            Ok(updated_repo)
+            Ok((updated_repo, committed_events))
         })
     }
 
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError> {
         Ok(self.load_repo_shard(org, repo)?.repo)
+    }
+
+    fn get_repo_with_event_window(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Option<(RepoRecord, RepoEventWindow)>, StorageError> {
+        let shard = self.load_repo_shard(org, repo)?;
+        let Some(record) = shard.repo else {
+            return Ok(None);
+        };
+        let window = window_from_slice(shard.latest_event_seq, &shard.events);
+        Ok(Some((record, window)))
     }
 
     fn list_repos(&self, org: &str) -> Result<Vec<RepoRecord>, StorageError> {
@@ -2507,7 +2761,11 @@ impl MetadataStore for LocalJsonMetadataStore {
         Ok(())
     }
 
-    fn list_audit_entries(&self, org: &str, repo: &str) -> Result<Vec<AuditIndexEntry>, StorageError> {
+    fn list_audit_entries(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<AuditIndexEntry>, StorageError> {
         let mut entries = self.load_repo_shard(org, repo)?.audit_entries;
         entries.sort_by_key(|e| e.index);
         Ok(entries)
@@ -2538,19 +2796,21 @@ impl MetadataStore for LocalJsonMetadataStore {
         Self::read_json_optional(&path)
     }
 
-    fn revoke_tenant_token(
+    fn revoke_tenant_token_with_events(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
         revoked_at: u64,
-    ) -> Result<bool, StorageError> {
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(bool, Vec<RepoSseEvent>), StorageError> {
         let dir = self.tokens_dir();
         if !dir
             .try_exists()
             .map_err(|e| StorageError::Io(e.to_string()))?
         {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let in_proc_lock = self.shard_lock("tokens-scan");
         let _in_proc = in_proc_lock
@@ -2578,7 +2838,11 @@ impl MetadataStore for LocalJsonMetadataStore {
                 found = true;
             }
         }
-        Ok(found)
+        if !found {
+            return Ok((false, Vec::new()));
+        }
+        let committed = self.append_repo_events(events, retention)?;
+        Ok((true, committed))
     }
 
     fn list_tenant_tokens(
@@ -2629,6 +2893,163 @@ impl MetadataStore for LocalJsonMetadataStore {
             Self::read_json_optional(&path)?.unwrap_or_default();
         Ok(map.into_values().collect())
     }
+
+    fn append_repo_events(
+        &self,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_unix = unix_now_secs();
+        let mut grouped: BTreeMap<(String, String), Vec<(usize, PendingRepoEvent)>> =
+            BTreeMap::new();
+        for (idx, ev) in events.into_iter().enumerate() {
+            let (org, repo) = validate_namespace(&ev.tenant)?;
+            grouped.entry((org, repo)).or_default().push((idx, ev));
+        }
+        let mut ordered: Vec<(usize, RepoSseEvent)> = Vec::new();
+        for ((org, repo), batch) in grouped {
+            let committed = self.mutate_repo_shard(&org, &repo, |shard| {
+                let mut out = Vec::with_capacity(batch.len());
+                for (idx, pending) in batch {
+                    shard.latest_event_seq = shard.latest_event_seq.saturating_add(1);
+                    let ev = pending.into_sse_event(shard.latest_event_seq);
+                    shard.events.push(ev.clone());
+                    out.push((idx, ev));
+                }
+                trim_event_vec(
+                    &mut shard.events,
+                    shard.latest_event_seq,
+                    retention,
+                    now_unix,
+                );
+                Ok(out)
+            })?;
+            ordered.extend(committed);
+        }
+        ordered.sort_by_key(|(idx, _)| *idx);
+        Ok(ordered.into_iter().map(|(_, ev)| ev).collect())
+    }
+
+    fn read_repo_events_after(
+        &self,
+        org: &str,
+        repo: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        let shard = self.load_repo_shard(org, repo)?;
+        let window = window_from_slice(shard.latest_event_seq, &shard.events);
+        let cap = limit.max(1);
+        let events = shard
+            .events
+            .into_iter()
+            .filter(|ev| ev.event.seq > after_seq)
+            .take(cap)
+            .collect();
+        Ok((window, events))
+    }
+
+    fn prune_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        self.mutate_repo_shard(org, repo, |shard| {
+            Ok(trim_event_vec(
+                &mut shard.events,
+                shard.latest_event_seq,
+                retention,
+                now_unix,
+            ))
+        })
+    }
+
+    fn event_outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        let mut stats = OutboxStoreStats::default();
+        let repos_root = self.root.join("repos");
+        if !repos_root
+            .try_exists()
+            .map_err(|e| StorageError::Io(e.to_string()))?
+        {
+            return Ok(stats);
+        }
+        for org_entry in fs::read_dir(&repos_root).map_err(|e| StorageError::Io(e.to_string()))? {
+            let org_entry = org_entry.map_err(|e| StorageError::Io(e.to_string()))?;
+            if !org_entry
+                .file_type()
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .is_dir()
+            {
+                continue;
+            }
+            let org_name = org_entry.file_name().to_string_lossy().to_string();
+            for repo_entry in
+                fs::read_dir(org_entry.path()).map_err(|e| StorageError::Io(e.to_string()))?
+            {
+                let repo_entry = repo_entry.map_err(|e| StorageError::Io(e.to_string()))?;
+                if !repo_entry
+                    .file_type()
+                    .map_err(|e| StorageError::Io(e.to_string()))?
+                    .is_dir()
+                {
+                    continue;
+                }
+                let repo_name = repo_entry.file_name().to_string_lossy().to_string();
+                let state_path = repo_entry.path().join("state.json");
+                let Some(shard) = Self::read_json_optional::<RepoShardDocument>(&state_path)?
+                else {
+                    continue;
+                };
+                if shard.latest_event_seq > 0 || !shard.events.is_empty() {
+                    stats.repositories_with_events += 1;
+                    stats.retained_events += shard.events.len() as u64;
+                    stats
+                        .latest_seq_by_repo
+                        .insert(format!("{org_name}/{repo_name}"), shard.latest_event_seq);
+                    for ev in &shard.events {
+                        let ts = ev.event.timestamp_unix_secs;
+                        stats.oldest_event_timestamp_unix = Some(
+                            stats
+                                .oldest_event_timestamp_unix
+                                .map_or(ts, |prev| prev.min(ts)),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    fn restore_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        latest_seq: u64,
+        mut events: Vec<RepoSseEvent>,
+    ) -> Result<(), StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        events.sort_by_key(|ev| ev.event.seq);
+        self.mutate_repo_shard(org, repo, |shard| {
+            let max_in_batch = events.last().map_or(0, |ev| ev.event.seq);
+            shard.latest_event_seq = shard.latest_event_seq.max(latest_seq).max(max_in_batch);
+            let mut by_seq: BTreeMap<u64, RepoSseEvent> = shard
+                .events
+                .drain(..)
+                .map(|ev| (ev.event.seq, ev))
+                .collect();
+            for ev in events {
+                by_seq.entry(ev.event.seq).or_insert(ev);
+            }
+            shard.events = by_seq.into_values().collect();
+            Ok(())
+        })
+    }
 }
 
 /// Atomic transactional write operation executed by a [`SqlTableBackend`].
@@ -2666,10 +3087,59 @@ pub trait SqlTableBackend: Send + Sync + fmt::Debug {
     ///
     /// Either every operation's precondition succeeds and all writes commit together, or
     /// the transaction rolls back with zero visible mutations and returns `Err(StorageError::Conflict(_))`.
-    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError>;
+    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+        self.execute_transaction_with_events(ops, &[], OutboxRetention::default())
+            .map(|_| ())
+    }
+
+    /// Execute a batch of row writes together with durable outbox event appends and retention
+    /// trimming as a single atomic transaction.
+    fn execute_transaction_with_events(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError>;
 
     /// Fetch a JSON-serialized row from `table` by primary key `pk`.
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError>;
+
+    /// Atomically read a JSON-serialized row together with the consistent outbox cursor window
+    /// for repository namespace `ns`.
+    fn select_row_with_event_window(
+        &self,
+        table: &str,
+        pk: &str,
+        ns: &str,
+    ) -> Result<(Option<String>, RepoEventWindow), StorageError>;
+
+    /// Read up to `limit` committed outbox events strictly after `after_seq` for `ns`,
+    /// together with the consistent [`RepoEventWindow`].
+    fn read_outbox_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError>;
+
+    /// Prune expired or over-capacity outbox rows for `ns` under `retention` at `now_unix`.
+    fn prune_outbox(
+        &self,
+        ns: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError>;
+
+    /// Return aggregate retention and head statistics across all repository outboxes.
+    fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError>;
+
+    /// Idempotently import pre-sequenced outbox history and head cursor for `ns` during migration.
+    fn restore_outbox(
+        &self,
+        ns: &str,
+        latest_seq: u64,
+        events: &[RepoSseEvent],
+    ) -> Result<(), StorageError>;
 
     /// List all JSON-serialized rows in `table` whose primary key starts with `pk_prefix`.
     ///
@@ -2681,6 +3151,81 @@ pub trait SqlTableBackend: Send + Sync + fmt::Debug {
         table: &str,
         pk_prefix: &str,
     ) -> Result<Vec<(String, String)>, StorageError>;
+}
+
+impl<B: SqlTableBackend + ?Sized> SqlTableBackend for Arc<B> {
+    fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
+        (**self).coordination()
+    }
+
+    fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
+        (**self).upsert_row(table, pk, payload_json)
+    }
+
+    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+        (**self).execute_transaction(ops)
+    }
+
+    fn execute_transaction_with_events(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        (**self).execute_transaction_with_events(ops, events, retention)
+    }
+
+    fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
+        (**self).select_row(table, pk)
+    }
+
+    fn select_row_with_event_window(
+        &self,
+        table: &str,
+        pk: &str,
+        ns: &str,
+    ) -> Result<(Option<String>, RepoEventWindow), StorageError> {
+        (**self).select_row_with_event_window(table, pk, ns)
+    }
+
+    fn read_outbox_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        (**self).read_outbox_after(ns, after_seq, limit)
+    }
+
+    fn prune_outbox(
+        &self,
+        ns: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        (**self).prune_outbox(ns, retention, now_unix)
+    }
+
+    fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        (**self).outbox_stats()
+    }
+
+    fn restore_outbox(
+        &self,
+        ns: &str,
+        latest_seq: u64,
+        events: &[RepoSseEvent],
+    ) -> Result<(), StorageError> {
+        (**self).restore_outbox(ns, latest_seq, events)
+    }
+
+    fn select_rows_by_prefix(
+        &self,
+        table: &str,
+        pk_prefix: &str,
+    ) -> Result<Vec<(String, String)>, StorageError> {
+        (**self).select_rows_by_prefix(table, pk_prefix)
+    }
 }
 
 fn apply_in_memory_sql_transaction(
@@ -2712,10 +3257,12 @@ fn apply_in_memory_sql_transaction(
                 new_payload_json,
             } => {
                 let key = (table.clone(), pk.clone());
-                let current = staged
-                    .get(&key)
-                    .map(String::as_str)
-                    .or_else(|| tables.get(table).and_then(|t| t.get(pk)).map(String::as_str));
+                let current = staged.get(&key).map(String::as_str).or_else(|| {
+                    tables
+                        .get(table)
+                        .and_then(|t| t.get(pk))
+                        .map(String::as_str)
+                });
                 if current != expected_payload_json.as_deref() {
                     return Err(StorageError::Conflict(format!(
                         "compare-and-swap conflict on '{table}.{pk}'"
@@ -2738,39 +3285,178 @@ fn apply_in_memory_sql_transaction(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct InMemorySqlState {
+    tables: BTreeMap<String, BTreeMap<String, String>>,
+    event_heads: BTreeMap<String, u64>,
+    event_outbox: BTreeMap<String, Vec<RepoSseEvent>>,
+}
+
 /// In-memory relational table backend implementing [`SqlTableBackend`] for tests and embedded deployments.
 #[derive(Debug, Default)]
 pub struct InMemorySqlBackend {
-    tables: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    state: Mutex<InMemorySqlState>,
 }
 
 impl SqlTableBackend for InMemorySqlBackend {
     fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
         let mut guard = self
-            .tables
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
+            .tables
             .entry(table.to_string())
             .or_default()
             .insert(pk.to_string(), payload_json.to_string());
         Ok(())
     }
 
-    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+    fn execute_transaction_with_events(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let now_unix = unix_now_secs();
         let mut guard = self
-            .tables
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        apply_in_memory_sql_transaction(&mut guard, ops)
+        apply_in_memory_sql_transaction(&mut guard.tables, ops)?;
+        let mut committed = Vec::with_capacity(events.len());
+        let mut touched = BTreeSet::new();
+        for pending in events {
+            let head = guard.event_heads.entry(pending.tenant.clone()).or_insert(0);
+            *head = head.saturating_add(1);
+            let seq = *head;
+            let ev = pending.clone().into_sse_event(seq);
+            guard
+                .event_outbox
+                .entry(pending.tenant.clone())
+                .or_default()
+                .push(ev.clone());
+            touched.insert(pending.tenant.clone());
+            committed.push(ev);
+        }
+        for ns in touched {
+            let latest_seq = guard.event_heads.get(&ns).copied().unwrap_or(0);
+            if let Some(vec) = guard.event_outbox.get_mut(&ns) {
+                trim_event_vec(vec, latest_seq, retention, now_unix);
+            }
+        }
+        Ok(committed)
     }
 
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
         let guard = self
-            .tables
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.get(table).and_then(|t| t.get(pk)).cloned())
+        Ok(guard.tables.get(table).and_then(|t| t.get(pk)).cloned())
+    }
+
+    fn select_row_with_event_window(
+        &self,
+        table: &str,
+        pk: &str,
+        ns: &str,
+    ) -> Result<(Option<String>, RepoEventWindow), StorageError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = guard.tables.get(table).and_then(|t| t.get(pk)).cloned();
+        let latest = guard.event_heads.get(ns).copied().unwrap_or(0);
+        let events = guard.event_outbox.get(ns).map_or(&[][..], Vec::as_slice);
+        Ok((row, window_from_slice(latest, events)))
+    }
+
+    fn read_outbox_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = guard.event_heads.get(ns).copied().unwrap_or(0);
+        let slice = guard.event_outbox.get(ns).map_or(&[][..], Vec::as_slice);
+        let window = window_from_slice(latest, slice);
+        let events = slice
+            .iter()
+            .filter(|ev| ev.event.seq > after_seq)
+            .take(limit.max(1))
+            .cloned()
+            .collect();
+        Ok((window, events))
+    }
+
+    fn prune_outbox(
+        &self,
+        ns: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = guard.event_heads.get(ns).copied().unwrap_or(0);
+        let Some(vec) = guard.event_outbox.get_mut(ns) else {
+            return Ok(0);
+        };
+        Ok(trim_event_vec(vec, latest, retention, now_unix))
+    }
+
+    fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = OutboxStoreStats::default();
+        for (ns, &latest) in &guard.event_heads {
+            let slice = guard.event_outbox.get(ns).map_or(&[][..], Vec::as_slice);
+            if latest > 0 || !slice.is_empty() {
+                stats.repositories_with_events += 1;
+                stats.retained_events += slice.len() as u64;
+                stats.latest_seq_by_repo.insert(ns.clone(), latest);
+                for ev in slice {
+                    let ts = ev.event.timestamp_unix_secs;
+                    stats.oldest_event_timestamp_unix = Some(
+                        stats
+                            .oldest_event_timestamp_unix
+                            .map_or(ts, |prev| prev.min(ts)),
+                    );
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    fn restore_outbox(
+        &self,
+        ns: &str,
+        latest_seq: u64,
+        events: &[RepoSseEvent],
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_in_batch = events.iter().map(|e| e.event.seq).max().unwrap_or(0);
+        let head = guard.event_heads.entry(ns.to_string()).or_insert(0);
+        *head = (*head).max(latest_seq).max(max_in_batch);
+        let entry = guard.event_outbox.entry(ns.to_string()).or_default();
+        let mut by_seq: BTreeMap<u64, RepoSseEvent> =
+            entry.drain(..).map(|ev| (ev.event.seq, ev)).collect();
+        for ev in events {
+            by_seq.entry(ev.event.seq).or_insert_with(|| ev.clone());
+        }
+        *entry = by_seq.into_values().collect();
+        Ok(())
     }
 
     fn select_rows_by_prefix(
@@ -2780,10 +3466,10 @@ impl SqlTableBackend for InMemorySqlBackend {
     ) -> Result<Vec<(String, String)>, StorageError> {
         let pattern = sql_like_prefix_pattern(pk_prefix);
         let guard = self
-            .tables
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.get(table).map_or_default(|t| {
+        Ok(guard.tables.get(table).map_or_default(|t| {
             t.iter()
                 .filter(|(k, _)| matches_sql_like(k, &pattern, SQL_LIKE_ESCAPE_CHAR))
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -2815,6 +3501,25 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         validate_identifier(&org.org_id, "org")?;
         let json = serde_json::to_string(&org).map_err(|e| StorageError::Codec(e.to_string()))?;
         self.backend.upsert_row("orgs", &org.org_id, &json)
+    }
+
+    fn upsert_org_with_events(
+        &self,
+        org: OrgRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        validate_identifier(&org.org_id, "org")?;
+        let json = serde_json::to_string(&org).map_err(|e| StorageError::Codec(e.to_string()))?;
+        self.backend.execute_transaction_with_events(
+            &[SqlWriteOp::Upsert {
+                table: "orgs".to_string(),
+                pk: org.org_id,
+                payload_json: json,
+            }],
+            &events,
+            retention,
+        )
     }
 
     fn get_org(&self, org_id: &str) -> Result<Option<OrgRecord>, StorageError> {
@@ -2853,22 +3558,26 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         validate_identifier(&repo.repo, "repo")?;
         let pk = repo.namespace();
         let json = serde_json::to_string(&repo).map_err(|e| StorageError::Codec(e.to_string()))?;
-        match self.backend.execute_transaction(&[SqlWriteOp::InsertIfAbsent {
-            table: "repos".to_string(),
-            pk,
-            payload_json: json,
-        }]) {
+        match self
+            .backend
+            .execute_transaction(&[SqlWriteOp::InsertIfAbsent {
+                table: "repos".to_string(),
+                pk,
+                payload_json: json,
+            }]) {
             Ok(()) => Ok(true),
             Err(StorageError::Conflict(_)) => Ok(false),
             Err(err) => Err(err),
         }
     }
 
-    fn compare_and_swap_repo(
+    fn compare_and_swap_repo_with_events(
         &self,
         expected_version: u64,
         mut updated: RepoRecord,
-    ) -> Result<RepoRecord, StorageError> {
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RepoVersionOnly {
@@ -2878,11 +3587,19 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         validate_identifier(&updated.org, "org")?;
         validate_identifier(&updated.repo, "repo")?;
         let pk = updated.namespace();
+        for ev in &events {
+            if ev.tenant != pk {
+                return Err(StorageError::Conflict(format!(
+                    "event tenant '{}' does not match target repository '{pk}'",
+                    ev.tenant
+                )));
+            }
+        }
         let Some(existing_raw) = self.backend.select_row("repos", &pk)? else {
             return Err(StorageError::NotFound(format!("repo '{pk}' not found")));
         };
-        let existing: RepoVersionOnly = serde_json::from_str(&existing_raw)
-            .map_err(|e| StorageError::Codec(e.to_string()))?;
+        let existing: RepoVersionOnly =
+            serde_json::from_str(&existing_raw).map_err(|e| StorageError::Codec(e.to_string()))?;
         if existing.version != expected_version {
             return Err(StorageError::Conflict(format!(
                 "concurrent metadata update on '{pk}': expected version {expected_version}, found {}",
@@ -2892,17 +3609,25 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         updated.version = expected_version.saturating_add(1);
         let new_json =
             serde_json::to_string(&updated).map_err(|e| StorageError::Codec(e.to_string()))?;
-        self.backend
-            .execute_transaction(&[SqlWriteOp::CompareAndSwap {
+        let committed_events = self.backend.execute_transaction_with_events(
+            &[SqlWriteOp::CompareAndSwap {
                 table: "repos".to_string(),
                 pk,
                 expected_payload_json: Some(existing_raw),
                 new_payload_json: new_json,
-            }])?;
-        Ok(updated)
+            }],
+            &events,
+            retention,
+        )?;
+        Ok((updated, committed_events))
     }
 
-    fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError> {
+    fn commit_sync_atomic_with_events(
+        &self,
+        commit: SyncCommit,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct RepoVersionHead {
@@ -2915,14 +3640,22 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         let repo_name = commit.updated_repo.repo.clone();
         validate_identifier(&org, "org")?;
         validate_identifier(&repo_name, "repo")?;
+        let pk = format!("{org}/{repo_name}");
+        for ev in &events {
+            if ev.tenant != pk {
+                return Err(StorageError::Conflict(format!(
+                    "event tenant '{}' does not match target repository '{pk}'",
+                    ev.tenant
+                )));
+            }
+        }
         let validated_audit =
             deduplicate_and_validate_audit_batch(&org, &repo_name, &commit.new_audit_entries)?;
-        let pk = format!("{org}/{repo_name}");
         let Some(existing_raw) = self.backend.select_row("repos", &pk)? else {
             return Err(StorageError::NotFound(format!("repo '{pk}' not found")));
         };
-        let existing: RepoVersionHead = serde_json::from_str(&existing_raw)
-            .map_err(|e| StorageError::Codec(e.to_string()))?;
+        let existing: RepoVersionHead =
+            serde_json::from_str(&existing_raw).map_err(|e| StorageError::Codec(e.to_string()))?;
         if existing.version != commit.expected_version {
             return Err(StorageError::Conflict(format!(
                 "concurrent sync/metadata update on '{pk}': expected version {}, found {}",
@@ -2976,8 +3709,10 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             new_payload_json: updated_json,
         });
 
-        self.backend.execute_transaction(&ops)?;
-        Ok(updated_repo)
+        let committed_events = self
+            .backend
+            .execute_transaction_with_events(&ops, &events, retention)?;
+        Ok((updated_repo, committed_events))
     }
 
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError> {
@@ -2987,6 +3722,25 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             .select_row("repos", &format!("{org}/{repo}"))?
             .map(|raw| serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string())))
             .transpose()
+    }
+
+    fn get_repo_with_event_window(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Option<(RepoRecord, RepoEventWindow)>, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        let ns = format!("{org}/{repo}");
+        let (raw, window) = self
+            .backend
+            .select_row_with_event_window("repos", &ns, &ns)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let record: RepoRecord =
+            serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+        Ok(Some((record, window)))
     }
 
     fn list_repos(&self, org: &str) -> Result<Vec<RepoRecord>, StorageError> {
@@ -3009,6 +3763,24 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     fn save_crl(&self, crl: SignedCrl) -> Result<(), StorageError> {
         let json = serde_json::to_string(&crl).map_err(|e| StorageError::Codec(e.to_string()))?;
         self.backend.upsert_row("crl_state", "latest", &json)
+    }
+
+    fn save_crl_with_events(
+        &self,
+        crl: SignedCrl,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let json = serde_json::to_string(&crl).map_err(|e| StorageError::Codec(e.to_string()))?;
+        self.backend.execute_transaction_with_events(
+            &[SqlWriteOp::Upsert {
+                table: "crl_state".to_string(),
+                pk: "latest".to_string(),
+                payload_json: json,
+            }],
+            &events,
+            retention,
+        )
     }
 
     fn load_crl(&self) -> Result<Option<SignedCrl>, StorageError> {
@@ -3065,7 +3837,11 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         self.backend.execute_transaction(&ops)
     }
 
-    fn list_audit_entries(&self, org: &str, repo: &str) -> Result<Vec<AuditIndexEntry>, StorageError> {
+    fn list_audit_entries(
+        &self,
+        org: &str,
+        repo: &str,
+    ) -> Result<Vec<AuditIndexEntry>, StorageError> {
         validate_identifier(org, "org")?;
         validate_identifier(repo, "repo")?;
         let prefix = format!("{org}/{repo}/");
@@ -3090,6 +3866,25 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         self.backend.upsert_row("tenant_tokens", &pk, &json)
     }
 
+    fn register_tenant_token_with_events(
+        &self,
+        token: TenantTokenRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let pk = token.token_sha256.clone();
+        let json = serde_json::to_string(&token).map_err(|e| StorageError::Codec(e.to_string()))?;
+        self.backend.execute_transaction_with_events(
+            &[SqlWriteOp::Upsert {
+                table: "tenant_tokens".to_string(),
+                pk,
+                payload_json: json,
+            }],
+            &events,
+            retention,
+        )
+    }
+
     fn find_tenant_token(
         &self,
         token_sha256: &str,
@@ -3100,15 +3895,17 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             .transpose()
     }
 
-    fn revoke_tenant_token(
+    fn revoke_tenant_token_with_events(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
         revoked_at: u64,
-    ) -> Result<bool, StorageError> {
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(bool, Vec<RepoSseEvent>), StorageError> {
         let rows = self.backend.select_rows_by_prefix("tenant_tokens", "")?;
-        let mut found = false;
+        let mut ops = Vec::new();
         for (pk, raw) in rows {
             let mut record: TenantTokenRecord =
                 serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -3121,11 +3918,20 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
                 record.revoked_at = Some(revoked_at);
                 let json = serde_json::to_string(&record)
                     .map_err(|e| StorageError::Codec(e.to_string()))?;
-                self.backend.upsert_row("tenant_tokens", &pk, &json)?;
-                found = true;
+                ops.push(SqlWriteOp::Upsert {
+                    table: "tenant_tokens".to_string(),
+                    pk,
+                    payload_json: json,
+                });
             }
         }
-        Ok(found)
+        if ops.is_empty() {
+            return Ok((false, Vec::new()));
+        }
+        let committed = self
+            .backend
+            .execute_transaction_with_events(&ops, &events, retention)?;
+        Ok((true, committed))
     }
 
     fn list_tenant_tokens(
@@ -3151,6 +3957,25 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         self.backend.upsert_row("delegated_certs", &pk, &json)
     }
 
+    fn save_delegated_cert_with_events(
+        &self,
+        cert: ShortLivedCert,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let pk = cert.cert_id.clone();
+        let json = serde_json::to_string(&cert).map_err(|e| StorageError::Codec(e.to_string()))?;
+        self.backend.execute_transaction_with_events(
+            &[SqlWriteOp::Upsert {
+                table: "delegated_certs".to_string(),
+                pk,
+                payload_json: json,
+            }],
+            &events,
+            retention,
+        )
+    }
+
     fn load_delegated_certs(&self) -> Result<Vec<ShortLivedCert>, StorageError> {
         self.backend
             .select_rows_by_prefix("delegated_certs", "")?
@@ -3159,6 +3984,64 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
                 serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))
             })
             .collect()
+    }
+
+    fn append_repo_events(
+        &self,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        for ev in &events {
+            validate_namespace(&ev.tenant)?;
+        }
+        self.backend
+            .execute_transaction_with_events(&[], &events, retention)
+    }
+
+    fn read_repo_events_after(
+        &self,
+        org: &str,
+        repo: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        self.backend
+            .read_outbox_after(&format!("{org}/{repo}"), after_seq, limit)
+    }
+
+    fn prune_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        self.backend
+            .prune_outbox(&format!("{org}/{repo}"), retention, now_unix)
+    }
+
+    fn event_outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        self.backend.outbox_stats()
+    }
+
+    fn restore_repo_events(
+        &self,
+        org: &str,
+        repo: &str,
+        latest_seq: u64,
+        events: Vec<RepoSseEvent>,
+    ) -> Result<(), StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        self.backend
+            .restore_outbox(&format!("{org}/{repo}"), latest_seq, &events)
     }
 }
 
@@ -3178,7 +4061,12 @@ mod tests {
     }
 
     impl SqlTableBackend for UnescapedLikeSqlBackend {
-        fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
+        fn upsert_row(
+            &self,
+            table: &str,
+            pk: &str,
+            payload_json: &str,
+        ) -> Result<(), StorageError> {
             let mut guard = self
                 .tables
                 .lock()
@@ -3190,12 +4078,18 @@ mod tests {
             Ok(())
         }
 
-        fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+        fn execute_transaction_with_events(
+            &self,
+            ops: &[SqlWriteOp],
+            _events: &[PendingRepoEvent],
+            _retention: OutboxRetention,
+        ) -> Result<Vec<RepoSseEvent>, StorageError> {
             let mut guard = self
                 .tables
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            apply_in_memory_sql_transaction(&mut guard, ops)
+            apply_in_memory_sql_transaction(&mut guard, ops)?;
+            Ok(Vec::new())
         }
 
         fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
@@ -3204,6 +4098,46 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Ok(guard.get(table).and_then(|t| t.get(pk)).cloned())
+        }
+
+        fn select_row_with_event_window(
+            &self,
+            table: &str,
+            pk: &str,
+            _ns: &str,
+        ) -> Result<(Option<String>, RepoEventWindow), StorageError> {
+            Ok((self.select_row(table, pk)?, RepoEventWindow::default()))
+        }
+
+        fn read_outbox_after(
+            &self,
+            _ns: &str,
+            _after_seq: u64,
+            _limit: usize,
+        ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+            Ok((RepoEventWindow::default(), Vec::new()))
+        }
+
+        fn prune_outbox(
+            &self,
+            _ns: &str,
+            _retention: OutboxRetention,
+            _now_unix: u64,
+        ) -> Result<usize, StorageError> {
+            Ok(0)
+        }
+
+        fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+            Ok(OutboxStoreStats::default())
+        }
+
+        fn restore_outbox(
+            &self,
+            _ns: &str,
+            _latest_seq: u64,
+            _events: &[RepoSseEvent],
+        ) -> Result<(), StorageError> {
+            Ok(())
         }
 
         fn select_rows_by_prefix(
@@ -3333,16 +4267,40 @@ mod tests {
         assert_eq!(sql_like_prefix_clause("pk"), r"pk LIKE ? ESCAPE '\'");
 
         let underscore_pat = sql_like_prefix_pattern("a_b/");
-        assert!(matches_sql_like("a_b/repo", &underscore_pat, SQL_LIKE_ESCAPE_CHAR));
-        assert!(!matches_sql_like("axb/repo", &underscore_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(matches_sql_like(
+            "a_b/repo",
+            &underscore_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
+        assert!(!matches_sql_like(
+            "axb/repo",
+            &underscore_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
 
         let percent_pat = sql_like_prefix_pattern("a%b/");
-        assert!(matches_sql_like("a%b/repo", &percent_pat, SQL_LIKE_ESCAPE_CHAR));
-        assert!(!matches_sql_like("axyzb/repo", &percent_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(matches_sql_like(
+            "a%b/repo",
+            &percent_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
+        assert!(!matches_sql_like(
+            "axyzb/repo",
+            &percent_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
 
         let backslash_pat = sql_like_prefix_pattern(r"a\b/");
-        assert!(matches_sql_like(r"a\b/repo", &backslash_pat, SQL_LIKE_ESCAPE_CHAR));
-        assert!(!matches_sql_like("ab/repo", &backslash_pat, SQL_LIKE_ESCAPE_CHAR));
+        assert!(matches_sql_like(
+            r"a\b/repo",
+            &backslash_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
+        assert!(!matches_sql_like(
+            "ab/repo",
+            &backslash_pat,
+            SQL_LIKE_ESCAPE_CHAR
+        ));
 
         let in_mem_store = StructuredSqlMetadataStore::new(InMemorySqlBackend::default());
         let buggy_store = StructuredSqlMetadataStore::new(UnescapedLikeSqlBackend::default());
@@ -3414,11 +4372,15 @@ mod tests {
         assert_eq!(store.get_object("acme/app", "k1.json").unwrap(), None);
 
         assert!(
-            store.put_object("acme/app", "k1.json", b"payload-1").unwrap(),
+            store
+                .put_object("acme/app", "k1.json", b"payload-1")
+                .unwrap(),
             "first put_object must return true"
         );
         assert!(
-            !store.put_object("acme/app", "k1.json", b"payload-overwrite").unwrap(),
+            !store
+                .put_object("acme/app", "k1.json", b"payload-overwrite")
+                .unwrap(),
             "duplicate put_object must return false without overwriting"
         );
         assert!(store.has_object("acme/app", "k1.json").unwrap());
@@ -3435,7 +4397,9 @@ mod tests {
                 .put_object("acme/app", &key, format!("v{idx}").as_bytes())
                 .unwrap());
         }
-        assert!(store.put_object("acme/app", "other-0.json", b"other").unwrap());
+        assert!(store
+            .put_object("acme/app", "other-0.json", b"other")
+            .unwrap());
 
         let listed = store.list_objects("acme/app", "page-").unwrap();
         assert_eq!(
@@ -3454,7 +4418,9 @@ mod tests {
         assert_eq!(store.get_object("acme/app", "k1.json").unwrap(), None);
         store.delete_object("acme/app", "k1.json").unwrap();
         assert!(
-            store.put_object("acme/app", "k1.json", b"recreated").unwrap(),
+            store
+                .put_object("acme/app", "k1.json", b"recreated")
+                .unwrap(),
             "put_object after delete must return true"
         );
         assert_eq!(
@@ -3771,7 +4737,10 @@ mod tests {
             Err(StorageError::Conflict(_))
         ));
         assert!(
-            store.list_audit_entries("acme", "atomic").unwrap().is_empty(),
+            store
+                .list_audit_entries("acme", "atomic")
+                .unwrap()
+                .is_empty(),
             "failed atomic sync commit must leave zero orphaned audit rows"
         );
 

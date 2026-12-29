@@ -1,19 +1,24 @@
 //! Production SQLite (WAL) and PostgreSQL [`SqlTableBackend`] implementations,
 //! database URL router, and `LocalJsonMetadataStore` -> SQL migration utilities.
 
+use crate::outbox::{
+    unix_now_secs, OutboxRetention, OutboxStoreStats, PendingRepoEvent, RepoEventWindow,
+    RepoSseEvent,
+};
 use crate::storage::{
     sql_like_prefix_pattern, LocalJsonMetadataStore, MetadataStore, SqlTableBackend, SqlWriteOp,
     StorageError, StructuredSqlMetadataStore,
 };
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 const POSTGRES_MIGRATION_LOCK_KEY: i64 = 7_382_910_451;
 
 const ALLOWED_TABLES: &[&str] = &[
@@ -30,7 +35,9 @@ fn validate_sql_table(table: &str) -> Result<&'static str, StorageError> {
         .iter()
         .copied()
         .find(|allowed| *allowed == table)
-        .ok_or_else(|| StorageError::InvalidIdentifier(format!("unsupported SQL metadata table '{table}'")))
+        .ok_or_else(|| {
+            StorageError::InvalidIdentifier(format!("unsupported SQL metadata table '{table}'"))
+        })
 }
 
 fn unix_now_i64() -> i64 {
@@ -64,7 +71,8 @@ impl SqliteSqlBackend {
                 fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
             }
         }
-        let conn = Connection::open(path).map_err(|e| StorageError::Io(format!("sqlite open: {e}")))?;
+        let conn =
+            Connection::open(path).map_err(|e| StorageError::Io(format!("sqlite open: {e}")))?;
         Self::initialize_connection(&conn, true)?;
         Ok(Self {
             path: path.display().to_string(),
@@ -74,8 +82,8 @@ impl SqliteSqlBackend {
 
     /// Open an isolated in-memory SQLite database for tests.
     pub fn open_in_memory() -> Result<Self, StorageError> {
-        let conn =
-            Connection::open_in_memory().map_err(|e| StorageError::Io(format!("sqlite memory: {e}")))?;
+        let conn = Connection::open_in_memory()
+            .map_err(|e| StorageError::Io(format!("sqlite memory: {e}")))?;
         Self::initialize_connection(&conn, false)?;
         Ok(Self {
             path: ":memory:".to_string(),
@@ -142,9 +150,33 @@ impl SqliteSqlBackend {
             }
             tx.execute(
                 "INSERT OR IGNORE INTO ket_schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, unix_now_i64()],
+                params![1_i64, unix_now_i64()],
             )
             .map_err(|e| StorageError::Io(format!("sqlite record migration v1: {e}")))?;
+        }
+        if current < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ket_event_heads (
+                    ns TEXT PRIMARY KEY NOT NULL,
+                    seq INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ket_event_outbox (
+                    ns TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    event_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (ns, seq)
+                );
+                CREATE INDEX IF NOT EXISTS ket_event_outbox_ns_created_idx
+                    ON ket_event_outbox (ns, created_at);",
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite create outbox tables: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO ket_schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![CURRENT_SCHEMA_VERSION, unix_now_i64()],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite record migration v2: {e}")))?;
         }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("sqlite commit migration: {e}")))?;
@@ -169,7 +201,13 @@ impl SqlTableBackend for SqliteSqlBackend {
         Ok(())
     }
 
-    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+    fn execute_transaction_with_events(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let now_unix = unix_now_secs();
         let mut guard = self
             .conn
             .lock()
@@ -185,9 +223,8 @@ impl SqlTableBackend for SqliteSqlBackend {
                     payload_json,
                 } => {
                     let table = validate_sql_table(table)?;
-                    let sql = format!(
-                        "INSERT OR IGNORE INTO {table} (pk, payload_json) VALUES (?1, ?2)"
-                    );
+                    let sql =
+                        format!("INSERT OR IGNORE INTO {table} (pk, payload_json) VALUES (?1, ?2)");
                     let changed = tx
                         .execute(&sql, params![pk, payload_json])
                         .map_err(|e| StorageError::Io(format!("sqlite insert {table}: {e}")))?;
@@ -215,7 +252,9 @@ impl SqlTableBackend for SqliteSqlBackend {
                             "INSERT OR IGNORE INTO {table} (pk, payload_json) VALUES (?1, ?2)"
                         );
                         tx.execute(&sql, params![pk, new_payload_json])
-                            .map_err(|e| StorageError::Io(format!("sqlite cas insert {table}: {e}")))?
+                            .map_err(|e| {
+                                StorageError::Io(format!("sqlite cas insert {table}: {e}"))
+                            })?
                     };
                     if changed == 0 {
                         return Err(StorageError::Conflict(format!(
@@ -238,9 +277,55 @@ impl SqlTableBackend for SqliteSqlBackend {
                 }
             }
         }
+        let mut committed = Vec::with_capacity(events.len());
+        let mut latest_by_ns: BTreeMap<String, i64> = BTreeMap::new();
+        for pending in events {
+            let seq: i64 = tx
+                .query_row(
+                    "INSERT INTO ket_event_heads (ns, seq) VALUES (?1, 1) \
+                     ON CONFLICT(ns) DO UPDATE SET seq = ket_event_heads.seq + 1 RETURNING seq",
+                    params![&pending.tenant],
+                    |row| row.get(0),
+                )
+                .map_err(|e| StorageError::Io(format!("sqlite allocate event seq: {e}")))?;
+            let ev = pending.clone().into_sse_event(seq as u64);
+            let payload_json =
+                serde_json::to_string(&ev).map_err(|e| StorageError::Codec(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO ket_event_outbox (ns, seq, event_id, created_at, payload_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &ev.event.tenant,
+                    seq,
+                    &ev.event.event_id,
+                    ev.event.timestamp_unix_secs as i64,
+                    &payload_json
+                ],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite insert outbox event: {e}")))?;
+            latest_by_ns.insert(ev.event.tenant.clone(), seq);
+            committed.push(ev);
+        }
+        let max_keep = i64::try_from(retention.max_events.max(1)).unwrap_or(i64::MAX);
+        let age_cutoff = retention.age_cutoff_unix(now_unix).map(|c| c as i64);
+        for (ns, latest_seq) in latest_by_ns {
+            let cutoff_seq = latest_seq.saturating_sub(max_keep);
+            tx.execute(
+                "DELETE FROM ket_event_outbox WHERE ns = ?1 AND seq <= ?2",
+                params![&ns, cutoff_seq],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite trim outbox count: {e}")))?;
+            if let Some(cutoff_ts) = age_cutoff {
+                tx.execute(
+                    "DELETE FROM ket_event_outbox WHERE ns = ?1 AND created_at <= ?2",
+                    params![&ns, cutoff_ts],
+                )
+                .map_err(|e| StorageError::Io(format!("sqlite trim outbox age: {e}")))?;
+            }
+        }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("sqlite commit tx: {e}")))?;
-        Ok(())
+        Ok(committed)
     }
 
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
@@ -270,6 +355,232 @@ impl SqlTableBackend for SqliteSqlBackend {
         }
     }
 
+    fn select_row_with_event_window(
+        &self,
+        table: &str,
+        pk: &str,
+        ns: &str,
+    ) -> Result<(Option<String>, RepoEventWindow), StorageError> {
+        let table = validate_sql_table(table)?;
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| StorageError::Io(format!("sqlite snapshot tx: {e}")))?;
+        let row_sql = format!("SELECT payload_json FROM {table} WHERE pk = ?1");
+        let row: Option<String> = tx
+            .query_row(&row_sql, params![pk], |r| r.get(0))
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite snapshot select {table}: {e}")))?;
+        let latest_seq: u64 = tx
+            .query_row(
+                "SELECT seq FROM ket_event_heads WHERE ns = ?1",
+                params![ns],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite snapshot event head: {e}")))?
+            .map_or(0, |v| v.max(0) as u64);
+        let (earliest, count): (Option<i64>, i64) = tx
+            .query_row(
+                "SELECT MIN(seq), COUNT(*) FROM ket_event_outbox WHERE ns = ?1",
+                params![ns],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite snapshot event window: {e}")))?;
+        let window = RepoEventWindow {
+            latest_seq,
+            earliest_available_seq: earliest.map_or(0, |v| v.max(0) as u64),
+            retained_count: count.max(0) as usize,
+        };
+        Ok((row, window))
+    }
+
+    fn read_outbox_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| StorageError::Io(format!("sqlite read outbox tx: {e}")))?;
+        let latest_seq: u64 = tx
+            .query_row(
+                "SELECT seq FROM ket_event_heads WHERE ns = ?1",
+                params![ns],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite read event head: {e}")))?
+            .map_or(0, |v| v.max(0) as u64);
+        let (earliest, count): (Option<i64>, i64) = tx
+            .query_row(
+                "SELECT MIN(seq), COUNT(*) FROM ket_event_outbox WHERE ns = ?1",
+                params![ns],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite read event window: {e}")))?;
+        let window = RepoEventWindow {
+            latest_seq,
+            earliest_available_seq: earliest.map_or(0, |v| v.max(0) as u64),
+            retained_count: count.max(0) as usize,
+        };
+        let mut stmt = tx
+            .prepare(
+                "SELECT seq, payload_json FROM ket_event_outbox \
+                 WHERE ns = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite prepare outbox read: {e}")))?;
+        let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![ns, after_i64, limit.max(1) as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| StorageError::Io(format!("sqlite query outbox read: {e}")))?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (seq, raw) =
+                row.map_err(|e| StorageError::Io(format!("sqlite row outbox read: {e}")))?;
+            let event: RepoSseEvent =
+                serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+            if event.event.tenant != ns || event.event.seq != seq as u64 {
+                return Err(StorageError::Codec("corrupt sqlite outbox event".into()));
+            }
+            events.push(event);
+        }
+        Ok((window, events))
+    }
+
+    fn prune_outbox(
+        &self,
+        ns: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Io(format!("sqlite prune tx: {e}")))?;
+        let latest_seq: i64 = tx
+            .query_row(
+                "SELECT seq FROM ket_event_heads WHERE ns = ?1",
+                params![ns],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite prune head: {e}")))?
+            .unwrap_or(0);
+        let max_keep = i64::try_from(retention.max_events.max(1)).unwrap_or(i64::MAX);
+        let cutoff_seq = latest_seq.saturating_sub(max_keep);
+        let mut deleted = tx
+            .execute(
+                "DELETE FROM ket_event_outbox WHERE ns = ?1 AND seq <= ?2",
+                params![ns, cutoff_seq],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite prune count: {e}")))?;
+        if let Some(cutoff_ts) = retention.age_cutoff_unix(now_unix) {
+            deleted += tx
+                .execute(
+                    "DELETE FROM ket_event_outbox WHERE ns = ?1 AND created_at <= ?2",
+                    params![ns, cutoff_ts as i64],
+                )
+                .map_err(|e| StorageError::Io(format!("sqlite prune age: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Io(format!("sqlite prune commit: {e}")))?;
+        Ok(deleted)
+    }
+
+    fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| StorageError::Io(format!("sqlite outbox_stats tx: {e}")))?;
+        let mut stats = OutboxStoreStats::default();
+        {
+            let mut stmt = tx
+                .prepare("SELECT ns, seq FROM ket_event_heads")
+                .map_err(|e| StorageError::Io(format!("sqlite prepare outbox_stats heads: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| StorageError::Io(format!("sqlite query outbox_stats heads: {e}")))?;
+            for row in rows {
+                let (ns, seq) =
+                    row.map_err(|e| StorageError::Io(format!("sqlite row outbox_stats: {e}")))?;
+                if seq > 0 {
+                    stats.repositories_with_events += 1;
+                    stats.latest_seq_by_repo.insert(ns, seq as u64);
+                }
+            }
+        }
+        let (retained, oldest): (i64, Option<i64>) = tx
+            .query_row(
+                "SELECT COUNT(*), MIN(created_at) FROM ket_event_outbox",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite query outbox_stats agg: {e}")))?;
+        stats.retained_events = retained.max(0) as u64;
+        stats.oldest_event_timestamp_unix = oldest.map(|v| v.max(0) as u64);
+        Ok(stats)
+    }
+
+    fn restore_outbox(
+        &self,
+        ns: &str,
+        latest_seq: u64,
+        events: &[RepoSseEvent],
+    ) -> Result<(), StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::Io(format!("sqlite restore_outbox tx: {e}")))?;
+        let max_seq = latest_seq.max(events.iter().map(|e| e.event.seq).max().unwrap_or(0));
+        if max_seq > 0 {
+            tx.execute(
+                "INSERT INTO ket_event_heads (ns, seq) VALUES (?1, ?2) \
+                 ON CONFLICT(ns) DO UPDATE SET seq = MAX(ket_event_heads.seq, excluded.seq)",
+                params![ns, max_seq as i64],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite restore head: {e}")))?;
+        }
+        for ev in events {
+            let payload_json =
+                serde_json::to_string(ev).map_err(|e| StorageError::Codec(e.to_string()))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO ket_event_outbox \
+                 (ns, seq, event_id, created_at, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    ns,
+                    ev.event.seq as i64,
+                    &ev.event.event_id,
+                    ev.event.timestamp_unix_secs as i64,
+                    &payload_json
+                ],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite restore event: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Io(format!("sqlite restore commit: {e}")))?;
+        Ok(())
+    }
+
     fn select_rows_by_prefix(
         &self,
         table: &str,
@@ -294,7 +605,9 @@ impl SqlTableBackend for SqliteSqlBackend {
             .map_err(|e| StorageError::Io(format!("sqlite query prefix {table}: {e}")))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|e| StorageError::Io(format!("sqlite read prefix {table}: {e}")))?);
+            out.push(
+                row.map_err(|e| StorageError::Io(format!("sqlite read prefix {table}: {e}")))?,
+            );
         }
         Ok(out)
     }
@@ -421,11 +734,52 @@ impl PostgresSqlBackend {
             }
             tx.execute(
                 "INSERT INTO ket_schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
-                &[&CURRENT_SCHEMA_VERSION, &unix_now_i64()],
+                &[&1_i64, &unix_now_i64()],
             )
             .map_err(|e| StorageError::Io(format!("postgres record migration v1: {e}")))?;
         }
         tx.batch_execute(crate::coordination::SCHEMA)?;
+        if current < 2 {
+            tx.batch_execute(
+                "CREATE TABLE IF NOT EXISTS ket_event_heads (
+                    ns TEXT PRIMARY KEY NOT NULL,
+                    seq BIGINT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ket_event_outbox (
+                    ns TEXT NOT NULL,
+                    seq BIGINT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (ns, seq)
+                );
+                CREATE INDEX IF NOT EXISTS ket_event_outbox_ns_created_idx
+                    ON ket_event_outbox (ns, created_at);",
+            )
+            .map_err(|e| StorageError::Io(format!("postgres create outbox tables: {e}")))?;
+            let has_legacy: Option<String> = tx
+                .query_one("SELECT to_regclass('ket_events')::text", &[])
+                .map_err(|e| StorageError::Io(format!("postgres check legacy ket_events: {e}")))?
+                .get(0);
+            if has_legacy.is_some() {
+                tx.batch_execute(
+                    "INSERT INTO ket_event_outbox (ns, seq, event_id, created_at, payload_json)
+                     SELECT ns,
+                            seq,
+                            COALESCE(payload::jsonb -> 'event' ->> 'eventId', 'evt_migrated_' || seq::text),
+                            COALESCE((payload::jsonb -> 'event' ->> 'timestampUnixSecs')::bigint, 0),
+                            payload
+                     FROM ket_events
+                     ON CONFLICT (ns, seq) DO NOTHING;",
+                )
+                .map_err(|e| StorageError::Io(format!("postgres migrate legacy ket_events: {e}")))?;
+            }
+            tx.execute(
+                "INSERT INTO ket_schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+                &[&CURRENT_SCHEMA_VERSION, &unix_now_i64()],
+            )
+            .map_err(|e| StorageError::Io(format!("postgres record migration v2: {e}")))?;
+        }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("postgres commit migration: {e}")))?;
         Ok(())
@@ -478,7 +832,13 @@ impl SqlTableBackend for PostgresSqlBackend {
         })
     }
 
-    fn execute_transaction(&self, ops: &[SqlWriteOp]) -> Result<(), StorageError> {
+    fn execute_transaction_with_events(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        let now_unix = unix_now_secs();
         self.with_client(|client| {
             let mut tx = client
                 .transaction()
@@ -545,9 +905,68 @@ impl SqlTableBackend for PostgresSqlBackend {
                     }
                 }
             }
+            let namespaces: BTreeSet<&str> = events.iter().map(|e| e.tenant.as_str()).collect();
+            for ns in namespaces {
+                tx.execute(
+                    "INSERT INTO ket_event_heads (ns, seq) VALUES ($1, 0) ON CONFLICT (ns) DO NOTHING",
+                    &[&ns],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres ensure event head: {e}")))?;
+                tx.query_one(
+                    "SELECT seq FROM ket_event_heads WHERE ns = $1 FOR UPDATE",
+                    &[&ns],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres lock event head: {e}")))?;
+            }
+            let mut committed = Vec::with_capacity(events.len());
+            let mut latest_by_ns: BTreeMap<String, i64> = BTreeMap::new();
+            for pending in events {
+                let seq: i64 = tx
+                    .query_one(
+                        "UPDATE ket_event_heads SET seq = seq + 1 WHERE ns = $1 RETURNING seq",
+                        &[&pending.tenant],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres allocate event seq: {e}")))?
+                    .get(0);
+                let ev = pending.clone().into_sse_event(seq as u64);
+                let payload_json =
+                    serde_json::to_string(&ev).map_err(|e| StorageError::Codec(e.to_string()))?;
+                let created_at = ev.event.timestamp_unix_secs as i64;
+                tx.execute(
+                    "INSERT INTO ket_event_outbox (ns, seq, event_id, created_at, payload_json) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        &ev.event.tenant,
+                        &seq,
+                        &ev.event.event_id,
+                        &created_at,
+                        &payload_json,
+                    ],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres insert outbox event: {e}")))?;
+                latest_by_ns.insert(ev.event.tenant.clone(), seq);
+                committed.push(ev);
+            }
+            let max_keep = i64::try_from(retention.max_events.max(1)).unwrap_or(i64::MAX);
+            let age_cutoff = retention.age_cutoff_unix(now_unix).map(|c| c as i64);
+            for (ns, latest_seq) in latest_by_ns {
+                let cutoff_seq = latest_seq.saturating_sub(max_keep);
+                tx.execute(
+                    "DELETE FROM ket_event_outbox WHERE ns = $1 AND seq <= $2",
+                    &[&ns, &cutoff_seq],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres trim outbox count: {e}")))?;
+                if let Some(cutoff_ts) = age_cutoff {
+                    tx.execute(
+                        "DELETE FROM ket_event_outbox WHERE ns = $1 AND created_at <= $2",
+                        &[&ns, &cutoff_ts],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres trim outbox age: {e}")))?;
+                }
+            }
             tx.commit()
                 .map_err(|e| StorageError::Io(format!("postgres commit tx: {e}")))?;
-            Ok(())
+            Ok(committed)
         })
     }
 
@@ -559,6 +978,220 @@ impl SqlTableBackend for PostgresSqlBackend {
                 .query_opt(&sql, &[&pk])
                 .map_err(|e| StorageError::Io(format!("postgres select {table}: {e}")))?;
             Ok(row.map(|r| r.get(0)))
+        })
+    }
+
+    fn select_row_with_event_window(
+        &self,
+        table: &str,
+        pk: &str,
+        ns: &str,
+    ) -> Result<(Option<String>, RepoEventWindow), StorageError> {
+        let table = validate_sql_table(table)?;
+        self.with_client(|client| {
+            let mut tx = client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(|e| StorageError::Io(format!("postgres snapshot tx: {e}")))?;
+            let row_sql = format!("SELECT payload_json FROM {table} WHERE pk = $1");
+            let row: Option<String> = tx
+                .query_opt(&row_sql, &[&pk])
+                .map_err(|e| StorageError::Io(format!("postgres snapshot select {table}: {e}")))?
+                .map(|r| r.get(0));
+            let latest_seq = tx
+                .query_opt("SELECT seq FROM ket_event_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres snapshot event head: {e}")))?
+                .map_or(0, |r| r.get::<_, i64>(0).max(0) as u64);
+            let agg = tx
+                .query_one(
+                    "SELECT MIN(seq), COUNT(*) FROM ket_event_outbox WHERE ns = $1",
+                    &[&ns],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres snapshot event window: {e}")))?;
+            let earliest: Option<i64> = agg.get(0);
+            let count: i64 = agg.get(1);
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres snapshot commit: {e}")))?;
+            Ok((
+                row,
+                RepoEventWindow {
+                    latest_seq,
+                    earliest_available_seq: earliest.map_or(0, |v| v.max(0) as u64),
+                    retained_count: count.max(0) as usize,
+                },
+            ))
+        })
+    }
+
+    fn read_outbox_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<(RepoEventWindow, Vec<RepoSseEvent>), StorageError> {
+        self.with_client(|client| {
+            let mut tx = client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(|e| StorageError::Io(format!("postgres read outbox tx: {e}")))?;
+            let latest_seq = tx
+                .query_opt("SELECT seq FROM ket_event_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres read event head: {e}")))?
+                .map_or(0, |r| r.get::<_, i64>(0).max(0) as u64);
+            let agg = tx
+                .query_one(
+                    "SELECT MIN(seq), COUNT(*) FROM ket_event_outbox WHERE ns = $1",
+                    &[&ns],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres read event window: {e}")))?;
+            let earliest: Option<i64> = agg.get(0);
+            let count: i64 = agg.get(1);
+            let window = RepoEventWindow {
+                latest_seq,
+                earliest_available_seq: earliest.map_or(0, |v| v.max(0) as u64),
+                retained_count: count.max(0) as usize,
+            };
+            let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+            let limit_i64 = limit.max(1) as i64;
+            let rows = tx
+                .query(
+                    "SELECT seq, payload_json FROM ket_event_outbox \
+                     WHERE ns = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3",
+                    &[&ns, &after_i64, &limit_i64],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres query outbox read: {e}")))?;
+            let mut events = Vec::with_capacity(rows.len());
+            for row in rows {
+                let seq: i64 = row.get(0);
+                let raw: String = row.get(1);
+                let event: RepoSseEvent =
+                    serde_json::from_str(&raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+                if event.event.tenant != ns || event.event.seq != seq as u64 {
+                    return Err(StorageError::Codec("corrupt postgres outbox event".into()));
+                }
+                events.push(event);
+            }
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres read outbox commit: {e}")))?;
+            Ok((window, events))
+        })
+    }
+
+    fn prune_outbox(
+        &self,
+        ns: &str,
+        retention: OutboxRetention,
+        now_unix: u64,
+    ) -> Result<usize, StorageError> {
+        self.with_client(|client| {
+            let mut tx = client
+                .transaction()
+                .map_err(|e| StorageError::Io(format!("postgres prune tx: {e}")))?;
+            let latest_seq: i64 = tx
+                .query_opt("SELECT seq FROM ket_event_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres prune head: {e}")))?
+                .map_or(0, |r| r.get(0));
+            let max_keep = i64::try_from(retention.max_events.max(1)).unwrap_or(i64::MAX);
+            let cutoff_seq = latest_seq.saturating_sub(max_keep);
+            let mut deleted = tx
+                .execute(
+                    "DELETE FROM ket_event_outbox WHERE ns = $1 AND seq <= $2",
+                    &[&ns, &cutoff_seq],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres prune count: {e}")))?
+                as usize;
+            if let Some(cutoff_ts) = retention.age_cutoff_unix(now_unix) {
+                let cutoff_i64 = cutoff_ts as i64;
+                deleted += tx
+                    .execute(
+                        "DELETE FROM ket_event_outbox WHERE ns = $1 AND created_at <= $2",
+                        &[&ns, &cutoff_i64],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres prune age: {e}")))?
+                    as usize;
+            }
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres prune commit: {e}")))?;
+            Ok(deleted)
+        })
+    }
+
+    fn outbox_stats(&self) -> Result<OutboxStoreStats, StorageError> {
+        self.with_client(|client| {
+            let mut tx = client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(|e| StorageError::Io(format!("postgres outbox_stats tx: {e}")))?;
+            let mut stats = OutboxStoreStats::default();
+            for row in tx
+                .query("SELECT ns, seq FROM ket_event_heads", &[])
+                .map_err(|e| StorageError::Io(format!("postgres outbox_stats heads: {e}")))?
+            {
+                let ns: String = row.get(0);
+                let seq: i64 = row.get(1);
+                if seq > 0 {
+                    stats.repositories_with_events += 1;
+                    stats.latest_seq_by_repo.insert(ns, seq as u64);
+                }
+            }
+            let agg = tx
+                .query_one(
+                    "SELECT COUNT(*), MIN(created_at) FROM ket_event_outbox",
+                    &[],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres outbox_stats agg: {e}")))?;
+            let retained: i64 = agg.get(0);
+            let oldest: Option<i64> = agg.get(1);
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres outbox_stats commit: {e}")))?;
+            stats.retained_events = retained.max(0) as u64;
+            stats.oldest_event_timestamp_unix = oldest.map(|v| v.max(0) as u64);
+            Ok(stats)
+        })
+    }
+
+    fn restore_outbox(
+        &self,
+        ns: &str,
+        latest_seq: u64,
+        events: &[RepoSseEvent],
+    ) -> Result<(), StorageError> {
+        self.with_client(|client| {
+            let mut tx = client
+                .transaction()
+                .map_err(|e| StorageError::Io(format!("postgres restore_outbox tx: {e}")))?;
+            let max_seq = latest_seq.max(events.iter().map(|e| e.event.seq).max().unwrap_or(0));
+            if max_seq > 0 {
+                let max_i64 = max_seq as i64;
+                tx.execute(
+                    "INSERT INTO ket_event_heads (ns, seq) VALUES ($1, $2) \
+                     ON CONFLICT (ns) DO UPDATE SET seq = GREATEST(ket_event_heads.seq, EXCLUDED.seq)",
+                    &[&ns, &max_i64],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres restore head: {e}")))?;
+            }
+            for ev in events {
+                let payload_json =
+                    serde_json::to_string(ev).map_err(|e| StorageError::Codec(e.to_string()))?;
+                let seq_i64 = ev.event.seq as i64;
+                let created_at = ev.event.timestamp_unix_secs as i64;
+                tx.execute(
+                    "INSERT INTO ket_event_outbox \
+                     (ns, seq, event_id, created_at, payload_json) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (ns, seq) DO NOTHING",
+                    &[&ns, &seq_i64, &ev.event.event_id, &created_at, &payload_json],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres restore event: {e}")))?;
+            }
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres restore commit: {e}")))?;
+            Ok(())
         })
     }
 
@@ -648,6 +1281,8 @@ pub struct MetadataMigrationReport {
     pub tenant_tokens: usize,
     pub delegated_certs: usize,
     pub crl_migrated: bool,
+    #[serde(default)]
+    pub event_outbox_entries: usize,
 }
 
 /// Idempotently copy all organizations, repositories, audit indices, tenant tokens,
@@ -682,6 +1317,24 @@ pub fn migrate_metadata_store(
             for tok in tokens {
                 target.register_tenant_token(tok)?;
                 report.tenant_tokens += 1;
+            }
+
+            let mut after_seq = 0u64;
+            let mut migrated_events = Vec::new();
+            let mut latest_seq = 0u64;
+            loop {
+                let (window, batch) =
+                    source.read_repo_events_after(&org.org_id, &repo_name, after_seq, 512)?;
+                latest_seq = latest_seq.max(window.latest_seq);
+                if batch.is_empty() {
+                    break;
+                }
+                after_seq = batch.last().map_or(after_seq, |ev| ev.event.seq);
+                migrated_events.extend(batch);
+            }
+            if latest_seq > 0 || !migrated_events.is_empty() {
+                report.event_outbox_entries += migrated_events.len();
+                target.restore_repo_events(&org.org_id, &repo_name, latest_seq, migrated_events)?;
             }
         }
     }
@@ -755,9 +1408,15 @@ mod tests {
         };
         store.upsert_org(org_a).unwrap();
         store.upsert_org(org_b).unwrap();
-        assert!(store.create_repo_if_absent(sample_repo("acme_prod", "app")).unwrap());
-        assert!(!store.create_repo_if_absent(sample_repo("acme_prod", "app")).unwrap());
-        assert!(store.create_repo_if_absent(sample_repo("acmexprod", "app")).unwrap());
+        assert!(store
+            .create_repo_if_absent(sample_repo("acme_prod", "app"))
+            .unwrap());
+        assert!(!store
+            .create_repo_if_absent(sample_repo("acme_prod", "app"))
+            .unwrap());
+        assert!(store
+            .create_repo_if_absent(sample_repo("acmexprod", "app"))
+            .unwrap());
         assert_eq!(store.list_repos("acme_prod").unwrap().len(), 1);
         assert_eq!(store.list_repos("acmexprod").unwrap().len(), 1);
 
@@ -798,14 +1457,24 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, StorageError::Conflict(_)));
-        assert_eq!(store.list_audit_entries("acme_prod", "app").unwrap().len(), 1);
+        assert_eq!(
+            store.list_audit_entries("acme_prod", "app").unwrap().len(),
+            1
+        );
 
         drop(store);
-        let reopened = open_metadata_store_from_url(&format!("sqlite://{}", db_path.display())).unwrap();
+        let reopened =
+            open_metadata_store_from_url(&format!("sqlite://{}", db_path.display())).unwrap();
         let loaded = reopened.get_repo("acme_prod", "app").unwrap().unwrap();
         assert_eq!(loaded.version, 1);
         assert_eq!(loaded.latest_frontier.as_deref(), Some("F1"));
-        assert_eq!(reopened.list_audit_entries("acme_prod", "app").unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .list_audit_entries("acme_prod", "app")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -862,7 +1531,10 @@ mod tests {
 
         assert!(sql_store.get_org("acme").unwrap().is_some());
         assert!(sql_store.get_repo("acme", "core").unwrap().is_some());
-        assert_eq!(sql_store.list_audit_entries("acme", "core").unwrap().len(), 1);
+        assert_eq!(
+            sql_store.list_audit_entries("acme", "core").unwrap().len(),
+            1
+        );
         assert!(sql_store.find_tenant_token(&tok_digest).unwrap().is_some());
     }
 

@@ -463,6 +463,7 @@ impl TenantManager {
             repo = load()?;
         }
         let slug = a["slug"].as_str().unwrap_or_default();
+        let mut staged_events = Vec::new();
         let response = match action {
             "configure" if c.can_write && c.can_manage_policy && p.can_manage_policy => {
                 let grants: BTreeMap<String, BTreeSet<String>> =
@@ -479,7 +480,18 @@ impl TenantManager {
                 {
                     return Err(invalid());
                 }
+                let grant_count = grants.len();
                 repo.intake.grants = grants;
+                staged_events.push(crate::outbox::PendingRepoEvent::public(
+                    ns,
+                    ket_core::event_types::SECURITY_ACCESS_CHANGED,
+                    Some(c.actor_id.clone()),
+                    None,
+                    json!({
+                        "action": "intake_grants_updated",
+                        "grantCount": grant_count,
+                    }),
+                ));
                 json!({"ok":true})
             }
             "submit" => {
@@ -619,9 +631,16 @@ impl TenantManager {
         {
             return Err(quota());
         }
-        self.metadata
-            .compare_and_swap_repo(repo.version, repo)
+        let (_, committed_events) = self
+            .metadata
+            .compare_and_swap_repo_with_events(
+                repo.version,
+                repo,
+                staged_events,
+                self.outbox_retention(),
+            )
             .map_err(map_storage_error)?;
+        self.notify_committed_events(&committed_events);
         Ok(response)
     }
 }
