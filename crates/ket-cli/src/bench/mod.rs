@@ -2,6 +2,7 @@ mod agents;
 mod mcp;
 mod mcp_relay;
 mod proposals;
+mod proxy_concurrency;
 mod scale;
 mod vcs;
 
@@ -20,13 +21,14 @@ use std::time::Instant;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub(super) enum Suite {
     All,
     A,
     B,
     Mcp,
     Proposals,
+    ProxyConcurrency,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, ValueEnum, PartialEq, Eq)]
@@ -135,7 +137,13 @@ impl Report<'_> {
             writeln!(md, "- {name} = {value}")?;
         }
         writeln!(md, "- Samples per node tier = {}", self.options.samples)?;
-        for suite in [Suite::A, Suite::B, Suite::Mcp, Suite::Proposals] {
+        for suite in [
+            Suite::A,
+            Suite::B,
+            Suite::Mcp,
+            Suite::Proposals,
+            Suite::ProxyConcurrency,
+        ] {
             let mut rows: Vec<_> = self.rows.iter().filter(|r| r.suite == suite).collect();
             if rows.is_empty() {
                 continue;
@@ -146,6 +154,7 @@ impl Report<'_> {
                 Suite::B => "Suite B",
                 Suite::Mcp => "Suite MCP",
                 Suite::Proposals => "Suite Proposals",
+                Suite::ProxyConcurrency => "Suite Proxy Concurrency",
                 Suite::All => "Suite All",
             };
             writeln!(md, "\n## {suite_heading}\n")?;
@@ -206,7 +215,10 @@ impl Options {
                 environment.insert("jj + Mergiraf", "skipped (enable with --jj)".into());
             }
         }
-        if matches!(self.suite, Suite::Mcp | Suite::Proposals) {
+        if matches!(
+            self.suite,
+            Suite::Mcp | Suite::Proposals | Suite::ProxyConcurrency
+        ) {
             environment.insert(
                 "build profile",
                 if cfg!(debug_assertions) {
@@ -245,6 +257,9 @@ impl Options {
         }
         if self.suite == Suite::Proposals {
             proposals::run(&mut report)?;
+        }
+        if self.suite == Suite::ProxyConcurrency {
+            proxy_concurrency::run(&mut report)?;
         }
         let json = serde_json::to_string_pretty(&report)?;
         let markdown = report.markdown()?;

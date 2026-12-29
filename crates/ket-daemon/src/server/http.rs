@@ -377,8 +377,10 @@ impl KetHttpDaemon {
                 bearer: format!("Bearer {token}"),
             }),
         );
+        let worker_threads =
+            std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;

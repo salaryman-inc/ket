@@ -50,6 +50,10 @@ node benchmarks/mcp-latency/verify.mjs target/mcp-task
 
 # Resumable scoped subscriptions vs full-reload benchmark (#303, zero paid calls)
 KET_BIN=target/release/ket node benchmarks/mcp-latency/resumable.mjs --mock --latency 0,10,50 --runs 3 --out target/mcp-resumable
+
+# Single-client agent-proxy bounded concurrent reads sweep (c=1 serialized vs c=2,4,8)
+target/release/ket bench --suite proxy-concurrency --tiers 1000,10000 --samples 5 \
+  --latency-ms 0,10,50 --concurrency 1,2,4,8 --out target/release-proxy-concurrency
 ```
 
 ## Suite Proposals (Live Proposal Auto-Rebase Scale Ladder)

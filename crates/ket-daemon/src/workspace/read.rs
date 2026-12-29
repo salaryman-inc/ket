@@ -465,6 +465,10 @@ pub(crate) fn filter_ui_state_for_policy(
     out
 }
 
+fn frontier_ordinal(frontier: &str) -> Option<u64> {
+    frontier.strip_prefix('F')?.parse::<u64>().ok()
+}
+
 impl ReadTracking {
     pub(crate) fn with_limits(max_actors: usize, max_nodes_per_actor: usize) -> Self {
         Self(Arc::new(Mutex::new(ReadTrackingInner {
@@ -476,6 +480,16 @@ impl ReadTracking {
     }
 
     pub(crate) fn record(&self, actor: &str, node_id: NodeId, frontier: FrontierId) {
+        self.record_with_mode(actor, node_id, frontier, false);
+    }
+
+    pub(crate) fn record_with_mode(
+        &self,
+        actor: &str,
+        node_id: NodeId,
+        frontier: FrontierId,
+        allow_downgrade: bool,
+    ) {
         let mut inner = self.0.lock().unwrap();
         inner.seq = inner.seq.saturating_add(1);
         let tick = inner.seq;
@@ -506,6 +520,19 @@ impl ReadTracking {
                 .map(|(k, _)| k.clone())
             {
                 state.nodes.remove(&oldest_node);
+            }
+        }
+        if !allow_downgrade {
+            if let Some((existing_frontier, existing_tick)) = state.nodes.get_mut(&node_id) {
+                if let (Some(existing_ord), Some(new_ord)) = (
+                    frontier_ordinal(existing_frontier),
+                    frontier_ordinal(&frontier),
+                ) {
+                    if existing_ord > new_ord {
+                        *existing_tick = tick;
+                        return;
+                    }
+                }
             }
         }
         state.nodes.insert(node_id, (frontier, tick));
@@ -1030,7 +1057,12 @@ impl ReadTracking {
         let read_tracked = if let Some(actor_id) = verified_actor {
             let cap = self.max_nodes_per_actor();
             for (node, _) in page_nodes.iter().take(cap) {
-                self.record(actor_id, node.id.clone(), snap_frontier.to_owned());
+                self.record_with_mode(
+                    actor_id,
+                    node.id.clone(),
+                    snap_frontier.to_owned(),
+                    snap.pinned_snapshot,
+                );
                 tracked_ids.push(node.id.clone());
             }
             read_tracking_truncated = page_nodes.len() > tracked_ids.len();

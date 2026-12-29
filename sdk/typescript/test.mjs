@@ -103,6 +103,17 @@ test("signed SDK edits notify subscribers of settlement and rollback", {
     assert.equal(snap.stale, false);
     assert.equal(snap.nodes.length, 1);
     assert.match(snap.cursor, /^evt:v1:/);
+    const [r1, r2, r3, r4] = await Promise.all([
+      agent.call("ket_read", { symbol: "price" }),
+      agent.readContext({ symbols: ["m::price"], depth: 0 }),
+      agent.changes({ symbol: "m::price", sinceCursor: snap.cursor }),
+      agent.request("ping", {}),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true, JSON.stringify(r3));
+    assert.equal(r3.mode, "delta");
+    assert.deepEqual(r4, {});
     assert.match(run("fsck").toString(), /signed entries 2/);
   } finally {
     await statusUpdates.return();

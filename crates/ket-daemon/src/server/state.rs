@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
-use tokio::sync::{broadcast, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 
 const MIN_BROADCAST_CAPACITY: usize = 128;
 const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
@@ -1384,11 +1384,23 @@ impl Snapshot {
 pub(super) struct Dispatcher {
     workspace: Arc<Mutex<KetWorkspaceServer>>,
     writer: Arc<AsyncMutex<()>>,
+    read_permits: Arc<Semaphore>,
     snapshot: RwLock<Arc<Snapshot>>,
     registry: Arc<LanguageRegistry>,
     profile: McpProfile,
     tools: Vec<Value>,
     pub(super) events: Arc<EventHub>,
+}
+
+fn configured_max_concurrent_reads() -> usize {
+    std::env::var("KET_MCP_MAX_CONCURRENT_READS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(8, |n| (n.get() * 2).clamp(8, 64))
+        })
+        .clamp(1, 256)
 }
 
 impl Dispatcher {
@@ -1418,6 +1430,7 @@ impl Dispatcher {
         Ok(Self {
             workspace,
             writer: Arc::default(),
+            read_permits: Arc::new(Semaphore::new(configured_max_concurrent_reads())),
             snapshot: RwLock::new(Arc::new(snapshot)),
             registry: Arc::new(create_default_language_registry()),
             profile,
@@ -1861,86 +1874,115 @@ impl Dispatcher {
             return Ok((resp, t));
         }
         let name = req["params"]["name"].as_str().unwrap_or_default();
-        if req["method"] != "tools/call"
-            || matches!(
-                name,
-                "ket_read"
-                    | "ket_changes"
-                    | "ket_status"
-                    | "ket_explore"
-                    | "ket_search"
-                    | "ket_tracks"
-                    | "ket_releases"
-            )
-        {
+        if req["method"] != "tools/call" {
             let mut t = PhaseTimings::default();
-            let profile = self.profile;
-            let mut security_rejected = false;
-            let view = self.snapshot();
             let call_start = Instant::now();
+            let resp = handle_json_rpc(&req, &self.tools, |tool, _| {
+                Err(format!("Unexpected tool dispatch: {tool}"))
+            });
+            t.serialization_us += PhaseTimings::elapsed_us(call_start);
+            return Ok((resp, t));
+        }
+        if matches!(
+            name,
+            "ket_read"
+                | "ket_changes"
+                | "ket_status"
+                | "ket_explore"
+                | "ket_search"
+                | "ket_tracks"
+                | "ket_releases"
+        ) {
+            let mut t = PhaseTimings::default();
+            let q_start = Instant::now();
+            let permit = self
+                .read_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("Read semaphore closed: {e}"))?;
+            t.queue_us += PhaseTimings::elapsed_us(q_start);
+
+            let profile = self.profile;
+            let view = self.snapshot();
+            let tools = self.tools.clone();
+            let events = self.events.clone();
+            let req_for_read = req.clone();
             let has_actor = req["params"]["arguments"]["actorId"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty());
-            let mut tool_us = 0.0;
-            let first = handle_json_rpc(&req, &self.tools, |tool, args| {
-                check_tool_profile(profile, tool)?;
-                let op_start = Instant::now();
-                let value = if tool == "ket_changes" {
-                    super::changes::execute_changes(&view, &self.events, args)?
-                } else {
-                    view.read(tool, args)?
-                };
-                tool_us = op_start.elapsed().as_secs_f64() * 1e6;
-                let read_is_sensitive = tool == "ket_read"
-                    && (value["nodeId"]
-                        .as_str()
-                        .and_then(|id| view.graph.get_node(id))
-                        .is_some_and(crate::security::sensitive_read)
-                        || value["items"].as_array().is_some_and(|items| {
-                            items.iter().any(|item| {
-                                item["nodeId"]
-                                    .as_str()
-                                    .and_then(|id| view.graph.get_node(id))
-                                    .is_some_and(crate::security::sensitive_read)
-                            })
-                        })
-                        || value["symbols"].as_array().is_some_and(|symbols| {
-                            symbols.iter().any(|sym| {
-                                sym["nodeId"]
-                                    .as_str()
-                                    .and_then(|id| view.graph.get_node(id))
-                                    .is_some_and(crate::security::sensitive_read)
-                            })
-                        }));
-                if read_is_sensitive {
-                    let ctx = crate::security::Context {
-                        frontier_id: Some(view.frontier.clone()),
-                        ..Default::default()
-                    };
-                    let actor = args["actorId"]
-                        .as_str()
-                        .filter(|_| value["readTracked"] == true)
-                        .map(str::to_owned);
-                    let (event, payload) = crate::security::signal(
-                        crate::security::Kind::ReadProbe,
-                        &ctx,
-                        "sensitive_read",
-                    );
-                    crate::security::export(&self.events.publish(event, actor, None, payload));
-                }
-                if value.get("status").and_then(Value::as_str) == Some("security_rejected") {
-                    security_rejected = true;
-                }
-                Ok(value)
-            });
-            let total_us = call_start.elapsed().as_secs_f64() * 1e6;
+
+            let (first, security_rejected, tool_us, total_us) =
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut security_rejected = false;
+                    let mut tool_us = 0.0;
+                    let call_start = Instant::now();
+                    let first = handle_json_rpc(&req_for_read, &tools, |tool, args| {
+                        check_tool_profile(profile, tool)?;
+                        let op_start = Instant::now();
+                        let value = if tool == "ket_changes" {
+                            super::changes::execute_changes(&view, &events, args)?
+                        } else {
+                            view.read(tool, args)?
+                        };
+                        tool_us = op_start.elapsed().as_secs_f64() * 1e6;
+                        let read_is_sensitive = tool == "ket_read"
+                            && (value["nodeId"]
+                                .as_str()
+                                .and_then(|id| view.graph.get_node(id))
+                                .is_some_and(crate::security::sensitive_read)
+                                || value["items"].as_array().is_some_and(|items| {
+                                    items.iter().any(|item| {
+                                        item["nodeId"]
+                                            .as_str()
+                                            .and_then(|id| view.graph.get_node(id))
+                                            .is_some_and(crate::security::sensitive_read)
+                                    })
+                                })
+                                || value["symbols"].as_array().is_some_and(|symbols| {
+                                    symbols.iter().any(|sym| {
+                                        sym["nodeId"]
+                                            .as_str()
+                                            .and_then(|id| view.graph.get_node(id))
+                                            .is_some_and(crate::security::sensitive_read)
+                                    })
+                                }));
+                        if read_is_sensitive {
+                            let ctx = crate::security::Context {
+                                frontier_id: Some(view.frontier.clone()),
+                                ..Default::default()
+                            };
+                            let actor = args["actorId"]
+                                .as_str()
+                                .filter(|_| value["readTracked"] == true)
+                                .map(str::to_owned);
+                            let (event, payload) = crate::security::signal(
+                                crate::security::Kind::ReadProbe,
+                                &ctx,
+                                "sensitive_read",
+                            );
+                            crate::security::export(&events.publish(event, actor, None, payload));
+                        }
+                        if value.get("status").and_then(Value::as_str) == Some("security_rejected")
+                        {
+                            security_rejected = true;
+                        }
+                        Ok(value)
+                    });
+                    let total_us = call_start.elapsed().as_secs_f64() * 1e6;
+                    (first, security_rejected, tool_us, total_us)
+                })
+                .await
+                .map_err(|e| format!("Snapshot read task failed: {e}"))?;
+
             if has_actor {
                 t.access_check_us += tool_us;
             }
             t.serialization_us += (total_us - tool_us).max(0.0);
             if security_rejected {
                 let ctx = crate::security::Context {
-                    frontier_id: Some(view.frontier.clone()),
+                    frontier_id: Some(self.snapshot().frontier.clone()),
                     ..Default::default()
                 };
                 let (event, payload) =
@@ -1949,14 +1991,20 @@ impl Dispatcher {
             }
             if security_rejected && self.poll_external_refresh().await.is_ok() {
                 let refreshed = self.snapshot();
-                let resp = handle_json_rpc(&req, &self.tools, |tool, args| {
-                    check_tool_profile(profile, tool)?;
-                    if tool == "ket_changes" {
-                        super::changes::execute_changes(&refreshed, &self.events, args)
-                    } else {
-                        refreshed.read(tool, args)
-                    }
-                });
+                let tools = self.tools.clone();
+                let events = self.events.clone();
+                let resp = tokio::task::spawn_blocking(move || {
+                    handle_json_rpc(&req, &tools, |tool, args| {
+                        check_tool_profile(profile, tool)?;
+                        if tool == "ket_changes" {
+                            super::changes::execute_changes(&refreshed, &events, args)
+                        } else {
+                            refreshed.read(tool, args)
+                        }
+                    })
+                })
+                .await
+                .map_err(|e| format!("Refreshed read task failed: {e}"))?;
                 return Ok((resp, t));
             }
             return Ok((first, t));

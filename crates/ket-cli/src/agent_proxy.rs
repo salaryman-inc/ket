@@ -1,12 +1,20 @@
+mod dispatch;
+
+use dispatch::{
+    run_dispatch_loop, DispatchConfig, OutboundHub, DEFAULT_MAX_CONCURRENT_READS,
+    DEFAULT_MAX_OUTBOUND_BYTES, DEFAULT_MAX_OUTBOUND_MESSAGES, DEFAULT_MAX_QUEUED_REQUESTS,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SLOW_CLIENT_TIMEOUT_MS,
+    DEFAULT_TEARDOWN_GRACE_MS,
+};
 use ket_agent::{
     fetch_ca_public_key, AgentClient, AgentSigner, CertRenewalConfig, CertRenewer,
     CommandCertRenewer, DelegatedCaRenewer, HostedCaRenewer, OidcTokenSource,
 };
 use ket_crypto::{canonical_cert_payload, ActorKeyPair, ShortLivedCert, SignedCrl};
 use ket_daemon::server::DaemonClient;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,12 +69,30 @@ pub(super) struct Options {
     /// Maximum safety margin in seconds before expiry for proactive renewal (default 300)
     #[arg(long, default_value_t = 300)]
     renew_margin_secs: u64,
-}
-
-fn emit(message: &Value) -> io::Result<()> {
-    let mut out = io::stdout().lock();
-    writeln!(out, "{message}")?;
-    out.flush()
+    /// Maximum overlapping independent read requests per proxy client (default 4; 1 forces serialized order)
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_READS)]
+    max_concurrent_reads: usize,
+    /// Force strict serialized request-response dispatch for MCP hosts that do not accept out-of-order replies
+    #[arg(long)]
+    serialized: bool,
+    /// Maximum pending stdio requests buffered before rejecting excess calls with backpressure (-32029)
+    #[arg(long, default_value_t = DEFAULT_MAX_QUEUED_REQUESTS)]
+    max_queued_requests: usize,
+    /// Maximum outbound JSON-RPC frames buffered before applying slow-client backpressure
+    #[arg(long, default_value_t = DEFAULT_MAX_OUTBOUND_MESSAGES)]
+    max_outbound_messages: usize,
+    /// Maximum inbound JSON-RPC request frame size in bytes (default 16 MiB)
+    #[arg(long, default_value_t = DEFAULT_MAX_REQUEST_BYTES)]
+    max_request_bytes: usize,
+    /// Maximum outbound buffered response bytes before applying slow-client backpressure (default 32 MiB)
+    #[arg(long, default_value_t = DEFAULT_MAX_OUTBOUND_BYTES)]
+    max_outbound_bytes: usize,
+    /// Per-request timeout in milliseconds before returning -32001 and cancelling upstream work
+    #[arg(long, default_value_t = DEFAULT_REQUEST_TIMEOUT_MS)]
+    request_timeout_ms: u64,
+    /// Maximum time in milliseconds to wait for a stalled stdout client before closing cleanly
+    #[arg(long, default_value_t = DEFAULT_SLOW_CLIENT_TIMEOUT_MS)]
+    slow_client_timeout_ms: u64,
 }
 
 fn verify_cert_sig(ca_pub: &ActorKeyPair, cert: &ShortLivedCert) -> bool {
@@ -113,42 +139,33 @@ fn discover_workspace_ca_pubkey(cert: &ShortLivedCert) -> Option<ActorKeyPair> {
     Some(candidate)
 }
 
-fn format_rpc_error(id: &Value, message: &str) -> Value {
-    let status = if message.starts_with("cert_revoked:") {
-        Some("cert_revoked")
-    } else if message.starts_with("cert_renewal_failed:") {
-        Some("cert_renewal_failed")
-    } else {
-        None
-    };
-    if let Some(code) = status {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32000,
-                "message": message,
-                "data": {
-                    "code": code,
-                    "status": code,
-                }
-            }
-        })
-    } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32000,
-                "message": message
-            }
-        })
-    }
-}
-
 type ConfiguredRenewal = (Arc<dyn CertRenewer>, CertRenewalConfig);
 
 impl Options {
+    fn dispatch_config(&self) -> Result<DispatchConfig, String> {
+        let env_serialized = std::env::var("KET_PROXY_SERIALIZED")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+        let max_concurrent_reads = if self.serialized || env_serialized {
+            1
+        } else {
+            self.max_concurrent_reads
+        };
+        let cfg = DispatchConfig {
+            max_concurrent_reads,
+            max_queued_requests: self.max_queued_requests,
+            max_outbound_messages: self.max_outbound_messages,
+            max_request_bytes: self.max_request_bytes,
+            max_outbound_bytes: self.max_outbound_bytes,
+            request_timeout: Duration::from_millis(self.request_timeout_ms),
+            slow_client_timeout: Duration::from_millis(self.slow_client_timeout_ms),
+            teardown_grace: Duration::from_millis(DEFAULT_TEARDOWN_GRACE_MS),
+            goal: self.goal.clone(),
+            timings_log: std::env::var_os("KET_BENCH_PROXY_TIMINGS_LOG").map(PathBuf::from),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     fn build_renewal(
         &self,
         initial_cert: &ShortLivedCert,
@@ -241,6 +258,7 @@ impl Options {
     }
 
     pub(super) fn run(self) -> Result<(), String> {
+        let dispatch_cfg = self.dispatch_config()?;
         let discovered = self
             .daemon
             .is_none()
@@ -297,65 +315,23 @@ impl Options {
             }
             _ => return Err("Specify both --cert and --key or use the workspace login".into()),
         };
-        let timings_log = std::env::var_os("KET_BENCH_PROXY_TIMINGS_LOG").map(PathBuf::from);
-        let mut client = AgentClient::new(daemon, &token, signer, |message| {
-            let _ = emit(&message);
-        })?;
-        for line in io::stdin().lock().lines() {
-            let line = line.map_err(|e| e.to_string())?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parse_start = std::time::Instant::now();
-            let Ok(mut request) = serde_json::from_str::<Value>(&line) else {
-                emit(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})).map_err(|e| e.to_string())?;
-                continue;
-            };
-            let parse_us = parse_start.elapsed().as_secs_f64() * 1e6;
-            let id = request.get("id").cloned();
-            if let Some(goal) = &self.goal {
-                if request["method"] == "tools/call"
-                    && matches!(
-                        request["params"]["name"].as_str(),
-                        Some(
-                            "ket_land"
-                                | "ket_edit"
-                                | "ket_resolve"
-                                | "ket_resolve_superposition"
-                                | "ket_goal_complete"
-                        )
-                    )
-                {
-                    let args = &mut request["params"]["arguments"];
-                    if !args.is_object() || (!args["goalId"].is_null() && args["goalId"] != *goal) {
-                        if let Some(id) = id {
-                            emit(&format_rpc_error(&id, "Outside bound Goal"))
-                                .map_err(|e| e.to_string())?;
-                        }
-                        continue;
-                    }
-                    args["goalId"] = json!(goal);
-                }
-            }
-            let result = client.request_with_timings(request);
-            if let Some(id) = id {
-                let (response, timings) = match result {
-                    Ok((resp, mut t)) => {
-                        t.serialization_us += parse_us;
-                        (resp, Some(t))
-                    }
-                    Err(message) => (format_rpc_error(&id, &message), None),
-                };
-                if let (Some(path), Some(t)) = (&timings_log, timings) {
-                    if let Ok(mut file) =
-                        fs::OpenOptions::new().create(true).append(true).open(path)
-                    {
-                        let _ = writeln!(file, "{}", json!({"id": &id, "timings": t}));
-                    }
-                }
-                emit(&response).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        let outbound = OutboundHub::new(
+            dispatch_cfg.max_outbound_messages,
+            dispatch_cfg.max_outbound_bytes,
+        );
+        let outbound_for_sse = Arc::clone(&outbound);
+        let client = Arc::new(
+            AgentClient::new(daemon, &token, signer, move |message| {
+                outbound_for_sse.send_notification(&message);
+            })?
+            .with_request_timeout(dispatch_cfg.request_timeout),
+        );
+        run_dispatch_loop(
+            || io::stdin().lock(),
+            io::stdout(),
+            &client,
+            &outbound,
+            &dispatch_cfg,
+        )
     }
 }

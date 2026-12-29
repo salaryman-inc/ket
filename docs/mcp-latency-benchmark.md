@@ -8,6 +8,7 @@ Raw redacted release-mode data for all tables below is committed in:
 - [`benchmarks/mcp-latency/results/sample-release-mcp-task.json`](../benchmarks/mcp-latency/results/sample-release-mcp-task.json) (release fixed-task fine-grained vs grouped replay and `@ket/agent` TypeScript SDK microbenchmarks across 0, 10, and 50 ms controlled loopback RTT)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-context.json`](../benchmarks/mcp-latency/results/sample-release-mcp-context.json) (release comparison for issue [#300](https://github.com/salaryman-inc/ket/issues/300): grouped multi-symbol & bounded `depth=1` context `ket_read` + atomic `changes` vs single-item workflows across single-module and cross-module tasks with restricted callers hidden, zero paid LLM calls)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-resumable.json`](../benchmarks/mcp-latency/results/sample-release-mcp-resumable.json) (release comparison for issue [#303](https://github.com/salaryman-inc/ket/issues/303): zero-poll scoped MCP subscriptions + `ket_changes` deltas vs unscoped full-reload across 0/10/50 ms controlled loopback RTT, zero paid LLM calls)
+- [`benchmarks/mcp-latency/results/sample-release-proxy-concurrency.json`](../benchmarks/mcp-latency/results/sample-release-proxy-concurrency.json) (release concurrency sweep for issue [#301](https://github.com/salaryman-inc/ket/issues/301): single-client authenticated `ket agent-proxy` throughput, burst/request tail latency, `#300` grouped read concurrency, and head-of-line isolation across `--serialized` `c=1` and `--max-concurrent-reads` `c=2, 4, 8` at `0/10/50 ms` RTT)
 
 ## 1. Pinned Environment & Reproducible Commands
 
@@ -71,6 +72,11 @@ KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs \
   --mock --latency 0,10,50 --samples 5 --runs 3 \
   --out target/release-mcp-task
 node benchmarks/mcp-latency/verify.mjs target/release-mcp-task
+
+# Single-client agent-proxy bounded concurrent reads sweep (Issue #301, release)
+target/release/ket bench --suite proxy-concurrency \
+  --tiers 1000,10000 --samples 5 --latency-ms 0,10,50 --concurrency 1,2,4,8 \
+  --out target/release-proxy-concurrency
 ```
 
 ### Optional budgeted live Suite C replay (opt-in only)
@@ -227,6 +233,59 @@ Measured with pinned release binaries via `KET_BIN=target/release/ket node bench
 | 0 | 2.87 | **1.07** (-62.7%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 0.77 |
 | 10 | 33.29 | **19.42** (-41.7%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 13.62 |
 | 50 | 139.87 | **82.71** (-40.9%) | 211,147 | **26,880** | **87.3%** | **88.7%** | 6 -> **2** | **66.7%** | **98.4%** | 57.87 |
+
+### 5.3 Bounded Concurrent MCP Reads Through `ket agent-proxy` (Issue #301, Release)
+
+Measured with pinned release binaries (`rustc 1.101.0`, `macos-aarch64`, 16 CPUs, `debug_assertions = false`, full `full-auth:proxy-stdio->http-bearer+ml-dsa-87` signing on every request, zero errors across all trials) via `target/release/ket bench --suite proxy-concurrency --tiers 1000,10000 --samples 5 --latency-ms 0,10,50 --concurrency 1,2,4,8` ([`sample-release-proxy-concurrency.json`](../benchmarks/mcp-latency/results/sample-release-proxy-concurrency.json)). Each trial pipelines a 16-request burst of independent signed reads over a single `ket agent-proxy` stdio connection; `c=1` runs `--serialized` fallback mode.
+
+#### Single-Symbol Signed `ket_read` Burst (16 ops × 5 trials = 80 ops/row, 10,000 Nodes)
+
+| RTT (ms) | Concurrency | Mode | Throughput (ops/s) | Speedup vs `c=1` | Burst p50 (ms) | Req p50 (ms) | Req p95 (ms) | Req p99 (ms) |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | `serialized` | 1,023.7 | 1.00× | 15.23 | 7.88 | 15.21 | 17.06 |
+| 0 | 2 | `concurrent` | 1,955.0 | 1.91× | 7.86 | 4.52 | 8.15 | 9.10 |
+| 0 | 4 | `concurrent` | **3,179.1** | **3.11×** | **5.14** | 2.90 | 4.79 | 5.36 |
+| 0 | 8 | `concurrent` | **4,220.3** | **4.12×** | **2.87** | 2.12 | 4.00 | 7.61 |
+| 10 | 1 | `serialized` | 57.8 | 1.00× | 263.80 | 142.36 | 263.75 | 319.35 |
+| 10 | 2 | `concurrent` | 110.8 | 1.92× | 134.74 | 78.77 | 148.89 | 171.46 |
+| 10 | 4 | `concurrent` | **241.9** | **4.19×** | **66.30** | 34.62 | 66.36 | 68.76 |
+| 10 | 8 | `concurrent` | **462.5** | **8.01×** | **33.84** | 22.81 | 34.03 | 38.99 |
+| 50 | 1 | `serialized` | 13.6 | 1.00× | 1,178.02 | 600.60 | 1,161.51 | 1,189.81 |
+| 50 | 2 | `concurrent` | 26.5 | 1.95× | 610.55 | 313.16 | 607.44 | 619.90 |
+| 50 | 4 | `concurrent` | **52.7** | **3.88×** | **305.98** | 156.07 | 304.19 | 320.55 |
+| 50 | 8 | `concurrent` | **106.2** | **7.81×** | **152.31** | 83.32 | 152.01 | 156.54 |
+
+#### Grouped Context Signed `ket_read` (`#300`, 3 symbols + `depth=1`, 10,000 Nodes)
+
+| RTT (ms) | Concurrency | Mode | Throughput (ops/s) | Speedup vs `c=1` | Burst p50 (ms) | Req p50 (ms) | Req p95 (ms) | Req p99 (ms) |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | `serialized` | 312.4 | 1.00× | 47.71 | 27.14 | 55.33 | 60.36 |
+| 0 | 2 | `concurrent` | 623.6 | 2.00× | 25.04 | 15.02 | 27.35 | 32.95 |
+| 0 | 4 | `concurrent` | **843.9** | **2.70×** | **19.94** | 10.89 | 22.49 | 23.05 |
+| 0 | 8 | `concurrent` | 811.4 | 2.60× | 18.62 | 15.30 | 23.49 | 24.18 |
+| 10 | 1 | `serialized` | 59.8 | 1.00× | 256.47 | 143.27 | 258.44 | 311.26 |
+| 10 | 2 | `concurrent` | 125.1 | 2.09× | 128.64 | 65.45 | 128.61 | 130.15 |
+| 10 | 4 | `concurrent` | **249.5** | **4.17×** | **64.00** | 32.69 | 64.59 | 64.90 |
+| 10 | 8 | `concurrent` | **480.2** | **8.03×** | **32.99** | 20.83 | 33.22 | 35.73 |
+| 50 | 1 | `serialized` | 13.5 | 1.00× | 1,169.22 | 596.69 | 1,159.90 | 1,252.86 |
+| 50 | 2 | `concurrent` | 27.2 | 2.01× | 592.44 | 297.67 | 591.45 | 595.53 |
+| 50 | 4 | `concurrent` | **54.6** | **4.03×** | **293.16** | 149.27 | 293.77 | 295.94 |
+| 50 | 8 | `concurrent` | **117.6** | **8.68×** | **138.25** | 80.34 | 137.77 | 141.70 |
+
+#### Head-of-Line Isolation (`ket_search` Followed Immediately by Independent `ket_read`, 0 ms RTT)
+
+| Tier | Concurrency | Mode | Fast Read p50 (ms) | Fast Read p99 (ms) | Slow Search p50 (ms) | Fast Finished First | HoL Speedup vs `c=1` |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | `serialized` | 5.39 | 6.32 | 3.46 | 0 / 5 | 1.00× |
+| 1,000 | 4 | `concurrent` | **1.28** | 8.16 | 2.70 | **4 / 5** | **4.22×** |
+| 10,000 | 1 | `serialized` | 12.03 | 13.13 | 11.01 | 0 / 5 | 1.00× |
+| 10,000 | 4 | `concurrent` | **1.24** | 8.12 | 10.30 | **5 / 5** | **9.74×** |
+| 10,000 | 8 | `concurrent` | **1.28** | **6.08** | 10.34 | **5 / 5** | **9.43×** |
+
+**Takeaways & Default Tuning:**
+- Default `--max-concurrent-reads 4` delivers `3.1×–4.2×` throughput gains on single-symbol reads, `2.7×–4.2×` on `#300` grouped reads, and cuts head-of-line read p50 latency behind a 10k-node `ket_search` by **9.7×** (`12.03 ms` -> `1.24 ms`) without saturating daemon CPU or raising RSS materially (`~112–118 MiB` across all levels at 10k nodes).
+- Raising concurrency to `--max-concurrent-reads 8` scales nearly linearly (`7.6×–8.7×`) whenever network/relay RTT dominates (`10–50 ms`), while CPU-bound `0 ms` RTT grouped reads plateau around `c=4`.
+- Hosts that require strict FIFO request-response order can fall back to `--serialized` (or `--max-concurrent-reads 1` / `KET_PROXY_SERIALIZED=1`), matching the `c=1` baseline above.
 
 ## 6. Evidence-Based Recommendations (Preserving MCP Compatibility & Equivalent Security)
 
