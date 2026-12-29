@@ -101,7 +101,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
+          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl
           export KET_BUNDLED_LANGUAGE_DIGESTS
           KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 packaging/language-digests.py "target/$TARGET/release")
           cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server
@@ -137,12 +137,14 @@ jobs:
           STAGE="$(mktemp -d)"
           trap 'rm -rf "$STAGE"' EXIT
           mkdir -p "$STAGE/cli" "$STAGE/server" dist
+          cp "target/${TARGET}/release/ket-lang-hcl" "$STAGE/cli/"
+          cp "target/${TARGET}/release/ket-lang-hcl" "$STAGE/server/"
           cp "$BIN" "$STAGE/cli/ket"
           cp README.md "$STAGE/cli/README.md"
-          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket README.md
+          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket ket-lang-hcl README.md
           cp "$SERVER_BIN" "$STAGE/server/ket-server"
           cp README.md "$STAGE/server/README.md"
-          tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server README.md
+          tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server ket-lang-hcl README.md
 
       - name: Package Windows archives (.zip)
         if: matrix.archive == 'zip'
@@ -159,6 +161,8 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP "ket-stage-$env:TARGET"
           $serverStage = Join-Path $env:RUNNER_TEMP "ket-server-stage-$env:TARGET"
           New-Item -ItemType Directory -Force -Path $stage, $serverStage | Out-Null
+          Copy-Item "target\$env:TARGET\release\ket-lang-hcl.exe" $stage
+          Copy-Item "target\$env:TARGET\release\ket-lang-hcl.exe" $serverStage
           Copy-Item $bin (Join-Path $stage "ket.exe")
           Copy-Item "README.md" (Join-Path $stage "README.md")
           Copy-Item $serverBin (Join-Path $serverStage "ket-server.exe")
@@ -166,8 +170,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $archive = "dist\ket-$env:RELEASE_TAG-$env:TARGET.zip"
           $serverArchive = "dist\ket-server-$env:RELEASE_TAG-$env:TARGET.zip"
-          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md") -DestinationPath $archive -Force
-          Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md") -DestinationPath $serverArchive -Force
+          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md"), (Join-Path $stage "ket-lang-hcl.exe") -DestinationPath $archive -Force
+          Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md"), (Join-Path $serverStage "ket-lang-hcl.exe") -DestinationPath $serverArchive -Force
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

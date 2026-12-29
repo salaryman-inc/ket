@@ -498,3 +498,6 @@ fn workspace_products_and_inherited_declarations() {
         }
     }
 }
+
+#[path = "inventory/hcl.rs"]
+mod hcl;

@@ -105,6 +105,14 @@ pub(crate) fn worker(id: &str) -> Result<Arc<ExternalPluginAdapter>, String> {
     if let Some(w) = slot.get() {
         return Ok(Arc::clone(w));
     }
+    let adapter = companion(id, name, ext)?;
+    if adapter.capabilities()?.source_model.as_deref() != Some("ket.source/v1") {
+        return Err("Source model mismatch".into());
+    }
+    Ok(Arc::clone(slot.get_or_init(|| Arc::new(adapter))))
+}
+
+fn companion(id: &str, name: &str, ext: &[&str]) -> Result<ExternalPluginAdapter, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("Missing executable directory")?;
     if dir.ends_with("deps") {
@@ -143,10 +151,27 @@ pub(crate) fn worker(id: &str) -> Result<Arc<ExternalPluginAdapter>, String> {
         },
         SandboxPolicy::default(),
     )?;
-    if adapter.capabilities()?.source_model.as_deref() != Some("ket.source/v1") {
-        return Err("Source model mismatch".into());
+    Ok(adapter)
+}
+
+/// Installed distribution evidence worker. Repository assignments never select this executable.
+pub fn hcl_worker() -> Result<&'static ExternalPluginAdapter, String> {
+    static HCL: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+    if let Some(worker) = HCL.get() {
+        return Ok(worker);
     }
-    Ok(Arc::clone(slot.get_or_init(|| Arc::new(adapter))))
+    let adapter = companion("hcl", "hcl", &[".tf", ".tofu", ".hcl"])?;
+    if adapter.capabilities()?.protocol != "ket.plugin/v2" {
+        return Err("Invalid HCL protocol".into());
+    }
+    Ok(HCL.get_or_init(|| adapter))
+}
+
+/// Analyze only the in-memory snapshot selected by inventory access checks.
+pub fn hcl_evidence(files: &std::collections::BTreeMap<String, String>) -> Result<Value, String> {
+    Ok(hcl_worker()?
+        .invoke_rpc("plugin/analyze", &json!({"files":files}), None)?
+        .0)
 }
 
 pub(crate) fn request<T: DeserializeOwned>(

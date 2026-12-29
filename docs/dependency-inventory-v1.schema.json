@@ -11,7 +11,7 @@
     "nextCursor": {"type": ["null", "string"], "minLength": 1},
     "gaps": {
       "type": "array", "uniqueItems": true,
-      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links", "package_unavailable", "package_unsupported", "package_unresolved", "package_ambiguous"]}
+      "items": {"enum": ["restricted", "unknown_handler", "handler_not_run", "metadata_unavailable", "incomplete_links", "package_unavailable", "package_unsupported", "package_unresolved", "package_ambiguous", "hcl_unavailable", "hcl_unresolved"]}
     },
     "changes": {
       "type": "array", "maxItems": 500,
@@ -21,7 +21,7 @@
         "properties": {
           "id": {"type": "string", "pattern": "^[nrxpi]-[a-f0-9]{128}$"},
           "op": {"enum": ["put", "remove"]},
-          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/interface"}]}
+          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/infrastructure"}, {"$ref": "#/$defs/interface"}]}
         },
         "if": {"properties": {"op": {"const": "put"}}},
         "then": {"required": ["value"]},
@@ -34,6 +34,25 @@
     "node": {"type": "string", "pattern": "^n-[a-f0-9]{128}$"},
     "field": {"type": ["null", "string"], "maxLength": 512},
     "origin": {"enum": ["recorded", "derived"]},
+    "infrastructure": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "address", "kind", "file", "root", "start", "end", "unknown", "actions", "effect", "origin", "handler", "version"],
+      "properties": {
+        "type": {"const": "infrastructure"},
+        "address": {"type": "string", "minLength": 1, "maxLength": 512},
+        "kind": {"enum": ["resource", "data", "local", "variable", "output", "module", "input", "provider", "statement"]},
+        "file": {"type": "string", "minLength": 1, "maxLength": 512},
+        "root": {"type": "string", "maxLength": 512},
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 0},
+        "unknown": {"type": "array", "uniqueItems": true, "items": {"enum": ["computed", "conditional", "dynamic", "expansion", "indexed", "module_unavailable", "unresolved"]}},
+        "actions": {"type": "array", "uniqueItems": true, "items": {"type": "string"}},
+        "effect": {"enum": ["Allow", "Deny", null]},
+        "origin": {"const": "derived"},
+        "handler": {"const": "hcl"},
+        "version": {"type": "string"}
+      }
+    },
     "entity": {
       "type": "object", "additionalProperties": false,
       "required": ["type", "kind", "name", "file", "handler", "handlerEvidence", "origin"],
@@ -62,7 +81,7 @@
         "type": {"const": "relationship"},
         "source": {"$ref": "#/$defs/node"},
         "target": {"$ref": "#/$defs/node"},
-        "kind": {"enum": ["calls", "uses_type", "reads", "implements", "uses_resource", "ordered_after", "effect_net", "effect_db", "effect_fs", "effect_env", "references", "derived_from"]},
+        "kind": {"enum": ["calls", "uses_type", "reads", "implements", "uses_resource", "ordered_after", "effect_net", "effect_db", "effect_fs", "effect_env", "references", "derived_from", "task_role", "has_policy", "has_statement", "policy_resource", "module_input", "receives_input", "security_group"]},
         "origin": {"$ref": "#/$defs/origin"}
       }
     },
