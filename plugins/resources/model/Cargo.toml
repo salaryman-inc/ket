@@ -1,0 +1,20 @@
+[package]
+name = "ket-resource-model"
+version = "1.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "model"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.resource]
+extensions = [".onnx", ".safetensors", ".npy", ".gguf"]
+capabilities = ["resource", "codec"]

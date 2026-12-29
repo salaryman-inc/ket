@@ -65,6 +65,8 @@ A v1 recipe can also include `deflated`, an ordered subset of `ends` marking raw
 
 Keep the graph, manifests and referenced chunks together. Checkout reconstructs the ordered bytes without the publisher, registry or authoring executable. Missing or corrupt stored objects fail recovery. The records example reads the entire input and is limited to 1 MiB per call. Larger formats can sample headers and indices within the same budget. The Rust API exposes `plugin::resource::{MAX_READ, MAX_READS, MAX_PARTS, restore}` and `storage_codec::FASTCDC_MAX_SIZE`.
 
+See [binary resources](binary-resources.md) for optional schema entries, host-verified storage hints, bounded file inspection and the built-in KETX1 causal delta frame.
+
 ## Optional v1 media fields
 
 See [media and vector resources](media-resources.md) for limits, package selection, witnesses and offline tests. These additions are available to third-party v2 workers.

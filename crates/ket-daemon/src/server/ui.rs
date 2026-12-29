@@ -196,10 +196,26 @@ async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> 
     let view = state.snapshot();
     match resolve_ui_read_policy(&view, &uri, &headers) {
         Ok(Some(policy)) => {
-            let filtered = filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy);
+            let mut filtered = filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy);
+            if policy.allowed_read_modules.iter().any(|s| s == "*")
+                && policy.allowed_nodes.iter().any(|s| s == "*")
+            {
+                filtered["advisoryLeases"] = json!(crate::advisory::cached(&view.store_root));
+            }
             (StatusCode::OK, Json(filtered)).into_response()
         }
-        Ok(None) => (StatusCode::OK, Json(default_ui_state_for_anonymous(&view))).into_response(),
+        Ok(None) => {
+            let mut data = default_ui_state_for_anonymous(&view);
+            if !view
+                .graph
+                .nodes
+                .values()
+                .any(ket_core::SemanticNode::is_opaque_scope)
+            {
+                data["advisoryLeases"] = json!(crate::advisory::cached(&view.store_root));
+            }
+            (StatusCode::OK, Json(data)).into_response()
+        }
         Err(resp) => *resp,
     }
 }

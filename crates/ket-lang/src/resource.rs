@@ -777,6 +777,33 @@ impl ResourceRegistry {
         merged
     }
 
+    pub(crate) fn ingest_path(
+        &self,
+        path: &Path,
+        rel: &str,
+        store: Option<&ChunkStore>,
+        codecs: &StorageCodecRegistry,
+    ) -> Result<ResourceIngestOutput, String> {
+        use std::io::Read as _;
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = vec![];
+        file.by_ref()
+            .take(4096)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if let (Some(id), Some(store)) = (self.route(rel, &bytes, true)?, store) {
+            let handler = (self.plugins[id].load)()?;
+            if handler.supports("storageHints")
+                && handler.supports("ingest")
+                && !handler.supports("contracts")
+            {
+                return handler.ingest_open_file(rel, file, &infer_media_type(rel, &bytes), store);
+            }
+        }
+        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        self.ingest_file(rel, &bytes, store, codecs)
+    }
+
     /// Ingest a single resource file lazily through the matching [`ResourceAdapter`],
     /// falling back to pointer-only [`BlobRef`] opaque assets for unknown files.
     pub fn ingest_file(
@@ -823,8 +850,7 @@ impl ResourceRegistry {
                 )?);
                 continue;
             }
-            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let out = self.ingest_file(&rel, &bytes, chunk_store, codecs)?;
+            let out = self.ingest_path(&path, &rel, chunk_store, codecs)?;
             all_nodes.extend(out.nodes);
             deferred_edges.extend(out.edges);
         }

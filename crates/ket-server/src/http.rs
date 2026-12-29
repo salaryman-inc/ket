@@ -3083,6 +3083,36 @@ async fn retire_proposal(
     }
 }
 
+async fn advisory_leases(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let app = state.clone();
+    match run_blocking(&state, move || {
+        let request: ket_daemon::advisory::Request = parse_json_body(&body)?;
+        let caller = authenticate_repo(
+            &app,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            request.path.is_some(),
+        )?;
+        app.manager.advisory_leases(&caller, request)
+    })
+    .await
+    {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) | Err(e) => error_response(&e),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -3106,6 +3136,10 @@ fn build_router(state: AppState) -> Router {
             delete(revoke_repo_actor),
         )
         .route("/v1/repos/{org}/{repo}/policy", put(update_repo_policy))
+        .route(
+            "/v1/repos/{org}/{repo}/advisory-leases",
+            post(advisory_leases),
+        )
         .route("/v1/repos/{org}/{repo}/diff", get(range_diff))
         .route(
             "/v1/repos/{org}/{repo}/tracks",

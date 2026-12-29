@@ -89,10 +89,14 @@ impl LspServer {
     }
 
     fn emit_status(&self, out: &mut impl io::Write) -> io::Result<()> {
+        let mut params = self.state.status_payload();
+        if let Some(root) = self.workspace_root.as_deref() {
+            params["advisoryLeases"] = json!(ket_daemon::advisory::cached(root));
+        }
         let notif = json!({
             "jsonrpc": "2.0",
             "method": "ket/status",
-            "params": self.state.status_payload(),
+            "params": params,
         });
         write_message(out, &notif)
     }
@@ -719,6 +723,23 @@ mod tests {
     use crate::uri::path_to_uri;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn advisory_status_omits_expired_leases() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".ket")).unwrap();
+        let leases = json!([
+            {"path":"old.wav","holder":"alice","expiresAt":1},
+            {"path":"new.wav","holder":"bob","expiresAt":9_999_999_999_u64}
+        ]);
+        std::fs::write(root.path().join(".ket/advisory.json"), leases.to_string()).unwrap();
+        let server = LspServer::new(Some(root.path().to_owned()));
+        let mut bytes = Vec::new();
+        server.emit_status(&mut bytes).unwrap();
+        let message = String::from_utf8(bytes).unwrap();
+        assert!(message.contains("new.wav"));
+        assert!(!message.contains("old.wav"));
+    }
 
     #[test]
     fn is_valid_node_id_accepts_safe_ids_and_rejects_injection_or_flags() {

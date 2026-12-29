@@ -1680,6 +1680,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-resource-database"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
+ "sqlparser",
+]
+
+[[package]]
+name = "ket-resource-dataset"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "parquet-format-safe",
+ "serde_json",
+]
+
+[[package]]
 name = "ket-resource-markdown"
 version = "1.0.0"
 dependencies = [
@@ -1696,6 +1714,14 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "ket-resource-model"
+version = "1.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde_json",
 ]
 
 [[package]]
@@ -1734,6 +1760,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-util",
+ "globset",
  "hex",
  "hmac 0.12.1",
  "ket-core",
@@ -2270,6 +2297,12 @@ dependencies = [
  "smallvec",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "parquet-format-safe"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1131c54b167dd4e4799ce762e1ab01549ebb94d5bdd13e6ec1b467491c378e1f"
 
 [[package]]
 name = "percent-encoding"
@@ -2994,6 +3027,15 @@ checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
  "der",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4591acadbcf52f0af60eafbb2c003232b2b4cd8de5f0e9437cb8b1b59046cc0f"
+dependencies = [
+ "log",
 ]
 
 [[package]]

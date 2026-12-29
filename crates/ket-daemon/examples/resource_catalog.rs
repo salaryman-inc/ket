@@ -16,7 +16,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metadata: serde_json::Value = serde_json::from_reader(io::stdin())?;
     fs::create_dir(&out)?;
     let mut index = vec![];
-    for id in ["markdown", "structured", "media", "vector", "archive", "pdf"] {
+    for id in [
+        "markdown",
+        "structured",
+        "media",
+        "vector",
+        "archive",
+        "pdf",
+        "database",
+        "dataset",
+        "model",
+    ] {
         let name = format!("ket-resource-{id}");
         let worker = metadata["packages"]
             .as_array()

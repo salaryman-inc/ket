@@ -227,6 +227,7 @@ fn build_ui_state(
     let entries = ws.log.entries.try_as_slice()?;
     let mut audit_entries = Vec::with_capacity(entries.len());
 
+    let mut schemas = super::resource_review::initial(&ws.genesis_graph);
     let mut review_budget = 8;
     for (position, entry) in entries.iter().enumerate() {
         let patch = &entry.patch;
@@ -302,6 +303,7 @@ fn build_ui_state(
             "parents": patch.parents,
             "mutatedNodes": mutated_nodes,
             "opKinds": op_kinds,
+            "resourceChanges": super::resource_review::changes(&mut schemas, &patch.mutates, excised),
             "coSigned": patch.co_signed,
             "cosignerId": cosigner_id,
             "hasSignature": has_signature,

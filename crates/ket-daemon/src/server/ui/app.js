@@ -515,6 +515,8 @@
   }
 
   function renderAuditDag() {
+    $("asset-leases").textContent = (state.advisoryLeases || []).filter(l => l.expiresAt * 1000 > Date.now())
+      .map(l => "Leased " + l.path + " by " + l.holder + " until " + new Date(l.expiresAt * 1000).toLocaleString()).join(" · ");
     const entries = (state.auditLog && state.auditLog.entries) || [];
     const q = ($("dag-filter").value || "").trim().toLowerCase();
     const filtered = q
@@ -545,7 +547,7 @@
           "<td>" + escapeHtml(e.intent) + (e.goalId ? ' <span class="pill pill-muted">' + escapeHtml(e.goalId) + "</span>" : "") + "</td>" +
           '<td class="mono">' + escapeHtml((e.parents || []).join(", ") || "root") + "</td>" +
           '<td class="mono">' + escapeHtml((e.mutatedNodes || []).join(", ")) +
-          Object.values(e.resourceSummaries || {}).map((s) => '<div class="resource-summary">' + escapeHtml(s) + "</div>").join("") + "</td>" +
+          [...(e.resourceChanges || []), ...Object.values(e.resourceSummaries || {})].map((s) => '<div class="resource-summary">' + escapeHtml(s) + "</div>").join("") + "</td>" +
           "<td>" + sigPill + coPill + "</td>" +
           '<td><span class="pill ' + finCls + '">' + escapeHtml(fin) + "</span></td>" +
           "</tr>"

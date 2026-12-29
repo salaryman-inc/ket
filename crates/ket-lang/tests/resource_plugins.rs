@@ -312,3 +312,6 @@ fn layouts_require_explicit_grants_and_lossless_records() {
         );
     }
 }
+
+#[path = "resource_plugins/binary.rs"]
+mod binary;

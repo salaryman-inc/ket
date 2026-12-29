@@ -390,6 +390,11 @@ pub(crate) fn filter_ui_state_for_policy(
         .and_then(Value::as_array_mut)
     {
         entries.retain_mut(|entry| {
+            if !policy.allowed_read_modules.iter().any(|s| s == "*")
+                || !policy.allowed_nodes.iter().any(|s| s == "*")
+            {
+                entry["resourceChanges"] = json!([]);
+            }
             if let Some(summaries) = entry
                 .get_mut("resourceSummaries")
                 .and_then(Value::as_object_mut)

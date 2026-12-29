@@ -736,6 +736,26 @@ pub fn zstd_decompress_delta(
     delta_bytes: &[u8],
     expected_len: u64,
 ) -> Result<Vec<u8>, String> {
+    if let Some(frame) = delta_bytes.strip_prefix(b"KETX1") {
+        let (&width, data) = frame.split_first().ok_or("Missing XOR lane width")?;
+        let width = usize::from(width);
+        let len = parent_bytes.len();
+        if !matches!(width, 1 | 2 | 4 | 8)
+            || !len.is_multiple_of(width)
+            || expected_len != len as u64
+        {
+            return Err("Invalid XOR delta geometry".into());
+        }
+        let shuffled = zstd::bulk::decompress(data, len).map_err(|e| e.to_string())?;
+        if shuffled.len() != len {
+            return Err("Truncated XOR delta".into());
+        }
+        let mut out = parent_bytes.to_vec();
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte ^= shuffled[(i % width) * (len / width) + i / width];
+        }
+        return Ok(out);
+    }
     let dict = build_prefixed_raw_dict(parent_bytes);
     let mut decoder = zstd::stream::Decoder::with_dictionary(delta_bytes, &dict)
         .map_err(|e| format!("Failed to initialize Zstd delta decoder: {e}"))?;
@@ -788,45 +808,7 @@ impl StorageCodec for ZstdCausalDeltaCodec {
         parent_blob_ref: Option<&BlobRef>,
         resolver: Option<&dyn ChunkResolver>,
     ) -> Result<DecomposedBlob, String> {
-        let parent = parent_blob_ref
-            .ok_or_else(|| "ZstdCausalDeltaCodec requires a causal parent BlobRef".to_string())?;
-        let parent_manifest_hash = parent
-            .chunk_manifest
-            .as_deref()
-            .ok_or_else(|| "Causal parent BlobRef missing chunk_manifest".to_string())?;
-        let resolver = resolver
-            .ok_or_else(|| "ZstdCausalDeltaCodec requires a ChunkResolver".to_string())?;
-        let parent_manifest = resolver.get_manifest(parent_manifest_hash)?;
-        parent_manifest.verify_matches_blob_ref(parent_manifest_hash, parent)?;
-        let parent_depth = parent_manifest.recipe.delta_chain_depth();
-        if parent_depth >= self.max_chain_depth {
-            return Err(format!(
-                "Delta chain depth limit ({}) reached; keyframe required",
-                self.max_chain_depth
-            ));
-        }
-        let parent_bytes = resolver.reconstruct_blob(parent)?;
-        let delta_bytes = zstd_compress_delta(&parent_bytes, bytes, self.level)?;
-        let delta_sha512 = sha512_hex(&delta_bytes);
-        let delta_len = delta_bytes.len() as u64;
-        let tree = build_chunk_tree(vec![ChunkLeaf {
-            sha512: delta_sha512.clone(),
-            byte_len: delta_len,
-        }]);
-        let recipe = StorageRecipe::ZstdCausalDelta {
-            parent_sha512: parent.sha512.clone(),
-            parent_manifest: parent_manifest_hash.to_string(),
-            delta_chunk_sha512: delta_sha512.clone(),
-            delta_byte_len: delta_len,
-            target_byte_len: bytes.len() as u64,
-            chain_depth: parent_depth + 1,
-        };
-        Ok(DecomposedBlob {
-            codec_id: CODEC_ID_ZSTD_DELTA.to_string(),
-            tree,
-            recipe,
-            chunks: vec![(delta_sha512, delta_bytes)],
-        })
+        self.encode_delta(bytes, parent_blob_ref, resolver, 0)
     }
 
     fn reconstruct(
@@ -1259,4 +1241,79 @@ pub fn infer_media_type(relative_path: &str, bytes: &[u8]) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+impl ZstdCausalDeltaCodec {
+    pub(crate) fn shuffled(
+        self,
+        bytes: &[u8],
+        parent: &BlobRef,
+        resolver: &dyn ChunkResolver,
+        width: usize,
+    ) -> Result<DecomposedBlob, String> {
+        self.encode_delta(bytes, Some(parent), Some(resolver), width)
+    }
+
+    fn encode_delta(
+        self,
+        bytes: &[u8],
+        parent_blob_ref: Option<&BlobRef>,
+        resolver: Option<&dyn ChunkResolver>,
+        width: usize,
+    ) -> Result<DecomposedBlob, String> {
+        let parent = parent_blob_ref
+            .ok_or_else(|| "ZstdCausalDeltaCodec requires a causal parent BlobRef".to_string())?;
+        let parent_manifest_hash = parent
+            .chunk_manifest
+            .as_deref()
+            .ok_or_else(|| "Causal parent BlobRef missing chunk_manifest".to_string())?;
+        let resolver =
+            resolver.ok_or_else(|| "ZstdCausalDeltaCodec requires a ChunkResolver".to_string())?;
+        let parent_manifest = resolver.get_manifest(parent_manifest_hash)?;
+        parent_manifest.verify_matches_blob_ref(parent_manifest_hash, parent)?;
+        let parent_depth = parent_manifest.recipe.delta_chain_depth();
+        if parent_depth >= self.max_chain_depth {
+            return Err(format!(
+                "Delta chain depth limit ({}) reached; keyframe required",
+                self.max_chain_depth
+            ));
+        }
+        let parent_bytes = resolver.reconstruct_blob(parent)?;
+        let delta_bytes = if width == 0 {
+            zstd_compress_delta(&parent_bytes, bytes, self.level)?
+        } else {
+            let mut shuffled = Vec::with_capacity(bytes.len());
+            for lane in 0..width {
+                shuffled.extend(
+                    (lane..bytes.len())
+                        .step_by(width)
+                        .map(|i| bytes[i] ^ parent_bytes[i]),
+                );
+            }
+            let mut encoded = b"KETX1".to_vec();
+            encoded.push(width as u8);
+            encoded.extend(zstd::bulk::compress(&shuffled, self.level).map_err(|e| e.to_string())?);
+            encoded
+        };
+        let delta_sha512 = sha512_hex(&delta_bytes);
+        let delta_len = delta_bytes.len() as u64;
+        let tree = build_chunk_tree(vec![ChunkLeaf {
+            sha512: delta_sha512.clone(),
+            byte_len: delta_len,
+        }]);
+        let recipe = StorageRecipe::ZstdCausalDelta {
+            parent_sha512: parent.sha512.clone(),
+            parent_manifest: parent_manifest_hash.to_string(),
+            delta_chunk_sha512: delta_sha512.clone(),
+            delta_byte_len: delta_len,
+            target_byte_len: bytes.len() as u64,
+            chain_depth: parent_depth + 1,
+        };
+        Ok(DecomposedBlob {
+            codec_id: CODEC_ID_ZSTD_DELTA.to_string(),
+            tree,
+            recipe,
+            chunks: vec![(delta_sha512, delta_bytes)],
+        })
+    }
 }

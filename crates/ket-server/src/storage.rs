@@ -1843,6 +1843,8 @@ pub struct RepoTipVerificationState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advisory_leases: BTreeMap<String, ket_daemon::advisory::Lease>,
     #[serde(default)]
     pub(crate) intake: crate::tenant::intake::Intake,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3232,6 +3234,7 @@ mod tests {
             org: org.to_string(),
             repo: repo.to_string(),
             version: 0,
+            advisory_leases: BTreeMap::new(),
             repo_override: RepoCapabilityOverride::default(),
             retention_override: RepoRetentionQuotaOverride::default(),
             gc_state: RepoGcState::default(),

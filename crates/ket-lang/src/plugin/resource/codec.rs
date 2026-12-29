@@ -64,36 +64,7 @@ impl StorageCodec for Encoder {
         if !recipe.deflated.is_empty() {
             return super::deflate::encode(bytes, &recipe.ends, &recipe.deflated);
         }
-        let mut leaves = vec![];
-        let mut chunks = vec![];
-        let mut start = 0;
-        for end in recipe.ends {
-            let slice = bytes
-                .get(start..end)
-                .filter(|b| !b.is_empty() && b.len() <= FASTCDC_MAX_SIZE)
-                .ok_or("Invalid recipe range")?;
-            let hash = sha512_hex(slice);
-            leaves.push(ChunkLeaf {
-                sha512: hash.clone(),
-                byte_len: slice.len() as u64,
-            });
-            chunks.push((hash, slice.to_vec()));
-            start = end;
-        }
-        if start != bytes.len() {
-            return Err("Incomplete recipe".into());
-        }
-        Ok(DecomposedBlob {
-            codec_id: CODEC_ID_FASTCDC.into(),
-            tree: build_chunk_tree(leaves.clone()),
-            recipe: StorageRecipe::FastCdc {
-                chunks: leaves,
-                min_size: 1,
-                avg_size: bytes.len() / chunks.len().max(1),
-                max_size: FASTCDC_MAX_SIZE,
-            },
-            chunks,
-        })
+        ordered(bytes, recipe.ends)
     }
     fn reconstruct(
         &self,
@@ -115,4 +86,40 @@ impl StorageCodec for Encoder {
         }
         FastCdcCodec::default().reconstruct(recipe, resolver)
     }
+}
+
+pub(super) fn ordered(
+    bytes: &[u8],
+    ends: impl IntoIterator<Item = usize>,
+) -> Result<DecomposedBlob, String> {
+    let mut leaves = vec![];
+    let mut chunks = vec![];
+    let mut start = 0;
+    for end in ends {
+        let slice = bytes
+            .get(start..end)
+            .filter(|b| !b.is_empty() && b.len() <= FASTCDC_MAX_SIZE)
+            .ok_or("Invalid recipe range")?;
+        let hash = sha512_hex(slice);
+        leaves.push(ChunkLeaf {
+            sha512: hash.clone(),
+            byte_len: slice.len() as u64,
+        });
+        chunks.push((hash, slice.to_vec()));
+        start = end;
+    }
+    if start != bytes.len() {
+        return Err("Incomplete recipe".into());
+    }
+    Ok(DecomposedBlob {
+        codec_id: CODEC_ID_FASTCDC.into(),
+        tree: build_chunk_tree(leaves.clone()),
+        recipe: StorageRecipe::FastCdc {
+            chunks: leaves,
+            min_size: 1,
+            avg_size: bytes.len() / chunks.len().max(1),
+            max_size: FASTCDC_MAX_SIZE,
+        },
+        chunks,
+    })
 }

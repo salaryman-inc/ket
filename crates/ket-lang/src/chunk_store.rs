@@ -43,6 +43,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Content-addressed chunk and manifest store rooted at `.ket/objects/chunks/`.
 #[derive(Debug, Clone)]
 pub struct ChunkStore {
+    backing: Option<Box<Self>>,
     chunks_dir: PathBuf,
     manifests_dir: PathBuf,
 }
@@ -55,6 +56,7 @@ impl ChunkStore {
         let chunks_dir = store_root.as_ref().join(".ket").join("objects").join("chunks");
         let manifests_dir = chunks_dir.join("manifests");
         Ok(Self {
+            backing: None,
             chunks_dir,
             manifests_dir,
         })
@@ -65,6 +67,7 @@ impl ChunkStore {
         let chunks_dir = store_root.as_ref().join(".ket").join("objects").join("chunks");
         let manifests_dir = chunks_dir.join("manifests");
         Self {
+            backing: None,
             chunks_dir,
             manifests_dir,
         }
@@ -75,9 +78,17 @@ impl ChunkStore {
         let chunks_dir = chunks_dir.as_ref().to_path_buf();
         let manifests_dir = chunks_dir.join("manifests");
         Self {
+            backing: None,
             chunks_dir,
             manifests_dir,
         }
+    }
+
+    /// Stage preview writes separately while resolving parents from the durable store.
+    pub fn preview(&self, scratch: &Path) -> Self {
+        let mut overlay = Self::from_chunks_dir(scratch);
+        overlay.backing = Some(Box::new(self.clone()));
+        overlay
     }
 
     /// Root directory of this chunk store (`.ket/objects/chunks`).
@@ -139,6 +150,9 @@ impl ChunkStore {
     /// Read and `SHA-512`-verify chunk bytes from disk.
     pub fn get_chunk_verified(&self, sha512: &str) -> Result<Vec<u8>, String> {
         let path = self.chunk_path(sha512)?;
+        if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
+            return parent.get_chunk_verified(sha512);
+        }
         let bytes = fs::read(&path)
             .map_err(|e| format!("Missing chunk {sha512} at {}: {e}", path.display()))?;
         let actual = sha512_hex(&bytes);
@@ -182,6 +196,9 @@ impl ChunkStore {
     /// Read raw manifest JSON bytes after verifying its `SHA-512` digest.
     pub fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>, String> {
         let path = self.manifest_path(manifest_sha512)?;
+        if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
+            return parent.get_manifest_raw(manifest_sha512);
+        }
         let raw = fs::read(&path)
             .map_err(|e| format!("Missing chunk manifest {manifest_sha512} at {}: {e}", path.display()))?;
         let actual = sha512_hex(&raw);

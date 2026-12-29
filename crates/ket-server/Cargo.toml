@@ -12,6 +12,7 @@ name = "ket-server"
 path = "src/main.rs"
 
 [dependencies]
+globset = "0.4"
 ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true

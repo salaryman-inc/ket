@@ -3,6 +3,7 @@
 //! Provides zero-trust sync verification, per-repo shared proposals,
 //! MCP Streamable HTTP dispatch, live SSE fanout, and SLSA v1.0 provenance export.
 
+mod advisory;
 pub(crate) mod intake;
 pub mod verifier;
 use crate::oidc::{CaError, CaService};
@@ -805,6 +806,7 @@ impl TenantManager {
             TrackManager::new(SemanticGraph::default())
         };
         let record = RepoRecord {
+            advisory_leases: BTreeMap::new(),
             intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),

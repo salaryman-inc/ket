@@ -463,6 +463,7 @@ impl OrgCapabilityPolicy {
             }
         }
         let override_cfg = RepoCapabilityOverride {
+            advisory_lease_globs: Vec::new(),
             allowed_nodes: Some(repo_policy.allowed_nodes.clone()),
             allowed_read_modules: Some(repo_policy.allowed_read_modules.clone()),
             allowed_secret_scopes: Some(repo_policy.allowed_secret_scopes.clone()),
@@ -514,6 +515,8 @@ fn check_bool_override(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoCapabilityOverride {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_lease_globs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_nodes: Option<Vec<NodeId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

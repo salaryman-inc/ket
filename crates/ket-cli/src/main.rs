@@ -13,6 +13,7 @@ mod private_lens;
 mod provenance;
 mod runner;
 mod release;
+mod lease;
 mod remotes;
 mod secret;
 mod server;
@@ -347,6 +348,8 @@ enum Commands {
     Daemon(Box<daemon::Options>),
     /// Configure named repository URLs and filesystem remotes
     Remote(Box<remotes::Options>),
+    /// List, acquire or release an advisory asset lease
+    Lease(Box<lease::Options>),
     #[command(flatten)]
     Daily(Box<daily::Command>),
 }
@@ -1131,6 +1134,7 @@ fn run(cli: Cli) -> Result<(), String> {
             serve_stdio(&mut ws)?;
         }
         Commands::Daemon(options) => return options.run(),
+        Commands::Lease(options) => return options.run(),
         Commands::Remote(options) => return options.run(),
     }
     Ok(())
@@ -1139,6 +1143,11 @@ fn run(cli: Cli) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_schema() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+    }
 
     #[test]
     fn cli_types_stay_compact_and_init_fits_under_1mib_stack() {
