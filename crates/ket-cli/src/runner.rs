@@ -56,7 +56,9 @@ impl Worker {
         let policy = SandboxPolicy::default()
             .with_unsafe_allow_unsandboxed(false)
             .with_allow_network(false);
-        let mut r = self.registry.verify_polyglot_graph_cached_with_sandbox(
+        let portable = ket_daemon::plugins::verification_registry(&j.base, &j.graph)?;
+        let registry = portable.as_ref().unwrap_or(&self.registry);
+        let mut r = registry.verify_polyglot_graph_cached_with_sandbox(
             &self.pool,
             &j.subject.repository,
             None,
@@ -83,7 +85,7 @@ impl Worker {
             return Ok(Checks::from_result(&r, unavailable));
         }
         j.tests.verify_suites_cached_with_sandbox(
-            &self.registry,
+            registry,
             &j.base,
             &j.base,
             &j.graph,
@@ -92,11 +94,11 @@ impl Worker {
             &mut r,
         )?;
         let transition = (j.tests.red_to_green
-            && (!j.tests.runners.is_empty() || self.registry.has_external_plugins()))
+            && (!j.tests.runners.is_empty() || registry.has_external_plugins()))
         .then_some(r.ok);
         if r.ok {
             j.tests.verify_integration_probes_cached_with_sandbox(
-                &self.registry,
+                registry,
                 &j.graph,
                 &j.track,
                 Some(&self.cache),
@@ -107,11 +109,9 @@ impl Worker {
         let mut checks = Checks::from_result(&r, false);
         checks.red_to_green = transition;
         if checks.success() && j.tests.has_background_probes() {
-            let failure = j
-                .tests
-                .probe_observed(&self.registry, &j.graph, &policy, |t| {
-                    checks.violations.extend_from_slice(&t.violations);
-                })?;
+            let failure = j.tests.probe_observed(registry, &j.graph, &policy, |t| {
+                checks.violations.extend_from_slice(&t.violations);
+            })?;
             checks.loop2 = Some(failure.is_none());
             if let Some(failed) = failure {
                 checks.first_failure = Some(failed.probe_id);
@@ -121,7 +121,7 @@ impl Worker {
         if let Some(fmt) = self.formatters.as_ref().filter(|_| checks.success()) {
             for lang in fmt.commands.keys() {
                 if j.graph.nodes.values().any(|n| &n.language == lang) {
-                    for module in self.registry.get_adapter(lang)?.project(&j.graph)? {
+                    for module in registry.get_adapter(lang)?.project(&j.graph)? {
                         let path = module.file_path.as_deref().unwrap_or(&module.file_name);
                         if fmt.format(None, lang, path, module.code.as_bytes(), |_| None)?
                             != module.code.as_bytes()
@@ -200,15 +200,18 @@ impl Runner {
                 }
             }
             worker.cache.set_fingerprint_salt(Some(env.clone()));
-            let verification_result = worker.check(&job).unwrap_or_else(|_| Checks {
-                passed: false,
-                typecheck: false,
-                first_failure: Some("infrastructure".into()),
-                witness_ids: std::collections::BTreeSet::new(),
-                loop2: None,
-                red_to_green: None,
-                violations: vec![],
-                infrastructure_unavailable: true,
+            let verification_result = worker.check(&job).unwrap_or_else(|error| {
+                eprintln!("Runner verification unavailable: {error}");
+                Checks {
+                    passed: false,
+                    typecheck: false,
+                    first_failure: Some("infrastructure".into()),
+                    witness_ids: std::collections::BTreeSet::new(),
+                    loop2: None,
+                    red_to_green: None,
+                    violations: vec![],
+                    infrastructure_unavailable: true,
+                }
             });
             Statement {
                 subject: job.subject,

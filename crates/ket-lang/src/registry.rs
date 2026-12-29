@@ -182,6 +182,7 @@ pub fn verify_external_plugin_digest(pin: &ExternalLanguagePluginPin) -> Result<
     Ok(actual)
 }
 
+type PackageGuard = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 type AdapterFactory = Box<dyn Fn() -> Result<Arc<dyn LanguageAdapter>, String> + Send + Sync>;
 type FormatMatcher = Box<dyn Fn(&str, &[u8]) -> bool + Send + Sync>;
 type ResourceLinker = Box<dyn Fn(&SemanticGraph) -> PolyglotResourceLinkResult + Send + Sync>;
@@ -206,6 +207,7 @@ pub struct LanguageRegistry {
     pub formatters: Option<crate::ProjectionFormatters>,
     external: BTreeSet<String>,
     packages: BTreeSet<String>,
+    guards: BTreeMap<String, PackageGuard>,
     matchers: BTreeMap<String, FormatMatcher>,
     opaque: BTreeSet<String>,
     factories: BTreeMap<String, AdapterFactory>,
@@ -239,6 +241,7 @@ impl LanguageRegistry {
             formatters: None,
             external: BTreeSet::new(),
             packages: BTreeSet::new(),
+            guards: BTreeMap::new(),
             matchers: BTreeMap::new(),
             opaque: BTreeSet::new(),
             factories: BTreeMap::new(),
@@ -364,8 +367,24 @@ impl LanguageRegistry {
         self.factories.contains_key(id)
     }
 
+    /// Recheck current publisher policy before reusing a warm worker.
+    pub fn guard_package(
+        &mut self,
+        id: &str,
+        guard: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) {
+        self.guards.insert(id.into(), Box::new(guard));
+    }
+
+    pub fn has_portable_packages(&self) -> bool {
+        !self.guards.is_empty()
+    }
+
     pub fn get_adapter(&self, id: &str) -> Result<Arc<dyn LanguageAdapter>, String> {
         if let Some(a) = self.loaded.read().unwrap().get(id).cloned() {
+            if let Some(guard) = self.guards.get(id) {
+                guard()?;
+            }
             return Ok(a);
         }
         let factory = self
@@ -424,7 +443,16 @@ impl LanguageRegistry {
         !self.external.is_empty()
     }
 
-    /// Explicit path policy has priority over extension inference.
+    /// Preserve local opaque overrides and formatter configuration.
+    pub fn inherit_settings(&mut self, other: &Self) {
+        self.opaque.extend(other.opaque.iter().cloned());
+        self.formatters.clone_from(&other.formatters);
+    }
+
+    pub fn extend_opaque_paths(&mut self, paths: &BTreeSet<String>) {
+        self.opaque.extend(paths.iter().cloned());
+    }
+
     pub fn set_opaque_paths(&mut self, paths: &BTreeSet<String>) {
         self.opaque.clone_from(paths);
     }
@@ -629,6 +657,7 @@ impl LanguageRegistry {
             let guard = self.loaded.read().unwrap();
             guard
                 .iter()
+                .filter(|(id, _)| !self.packages.contains(*id))
                 .map(|(id, adapter)| (id.clone(), adapter.clone()))
                 .collect()
         };
@@ -640,7 +669,8 @@ impl LanguageRegistry {
             {
                 continue;
             }
-            if self.factories.contains_key(&node.language)
+            if !self.packages.contains(&node.language)
+                && self.factories.contains_key(&node.language)
                 && !adapters_by_id.contains_key(&node.language)
             {
                 let adapter = self.get_adapter(&node.language)?;

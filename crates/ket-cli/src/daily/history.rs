@@ -211,9 +211,13 @@ pub(super) fn checkout(
     offline: bool,
 ) -> Result<(), String> {
     verified(ws)?;
-    let graph = match ws.release_graph(frontier)? {
-        Some(graph) => graph,
-        None => graph_at(ws, frontier)?,
+    let graph = if let Some(name) = frontier.strip_prefix("track:") {
+        ket_daemon::plugins::track_graph(ws, name)?
+    } else {
+        match ws.release_graph(frontier)? {
+            Some(graph) => graph,
+            None => graph_at(ws, frontier)?,
+        }
     };
     println!(
         "{frontier}  {} nodes  root {}",
@@ -225,7 +229,14 @@ pub(super) fn checkout(
             ket_core::validate_node_paths(node)
                 .map_err(|e| format!("Unsafe output path: {e}"))?;
         }
-        let registry = if let Some(root) = plugin_root {
+        let registry = if let Some(portable) = ket_daemon::plugins::registry_for(
+            &graph,
+            ket_daemon::plugins::Operation::Project,
+            paths,
+            offline,
+        )? {
+            std::sync::Arc::new(portable)
+        } else if let Some(root) = plugin_root {
             let mut registry = ket_lang::create_default_language_registry();
             let lock = ket_daemon::plugins::Lock::read(root)?;
             ket_daemon::plugins::register_lock(
@@ -234,6 +245,8 @@ pub(super) fn checkout(
                 offline || ket_daemon::plugins::offline(),
             )?;
             std::sync::Arc::new(registry)
+        } else if ws.registry.has_portable_packages() {
+            std::sync::Arc::new(ket_lang::create_default_language_registry())
         } else if offline {
             std::sync::Arc::new(ws.offline_language_registry()?)
         } else {

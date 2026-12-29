@@ -19,6 +19,8 @@ impl KetWorkspaceServer {
             .unwrap_or_default()
             .to_ascii_lowercase();
         if self.superposition_policy.opaque_paths.contains(path)
+            || crate::plugins::Contract::read(&self.repo.graph)?
+                .is_some_and(|c| c.opaque.contains(path))
             || leaf == ".env"
             || leaf.starts_with(".env.")
             || leaf

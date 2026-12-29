@@ -20,6 +20,7 @@ pub(super) use tree::{after_land, ensure_lens, initialize, prepare_land};
 
 #[derive(clap::Args)]
 pub(super) struct CheckoutArgs {
+    /// Frontier, release or track:NAME
     frontier: String,
     /// Export only matching path prefixes
     #[arg(long, requires = "out")]

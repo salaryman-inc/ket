@@ -519,6 +519,9 @@ fn project(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<(LocalLensManifest, Files, BlobAssets), String> {
+    let portable =
+        crate::plugins::registry_for(graph, crate::plugins::Operation::Project, &[], false)?;
+    let registry = portable.as_ref().unwrap_or(registry);
     let mut manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
         file_hashes: Hashes::new(),

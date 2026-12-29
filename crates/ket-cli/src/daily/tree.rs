@@ -293,7 +293,24 @@ pub(super) fn inspect(
         let mut unavailable = None;
         let mut unified_diff_text = None;
         if let Ok(current) = &current {
-            ops.extend(m.file_ops(&ws.registry, &base, &rel, current.as_deref())?);
+            match m.file_ops(&ws.registry, &base, &rel, current.as_deref()) {
+                Ok(file_ops) => ops.extend(file_ops),
+                Err(reason)
+                    if diff
+                        && ket_daemon::plugins::Contract::read(&base)?.is_some_and(|c| {
+                            c.lock.packages.keys().any(|id| {
+                                base.nodes.values().any(|n| {
+                                    n.language == *id && n.file_path.as_ref() == Some(&rel)
+                                })
+                            })
+                        }) =>
+                {
+                    if !emit_json {
+                        println!("Semantic diff unavailable: {reason}");
+                    }
+                }
+                Err(reason) => return Err(reason),
+            }
         } else if !diff {
             return Err(current.unwrap_err());
         }

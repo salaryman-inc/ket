@@ -993,6 +993,12 @@ impl TenantManager {
         }
 
         let all_objects = self.objects.list_objects_with_sizes(&ns, "")?;
+        live_keys.extend(
+            all_objects
+                .iter()
+                .filter(|(key, _)| key.starts_with("plugin-"))
+                .map(|(key, _)| key.clone()),
+        );
         let has_releases = !repo.release_attestations.is_empty();
         if has_releases {
             for (k, _) in &all_objects {
