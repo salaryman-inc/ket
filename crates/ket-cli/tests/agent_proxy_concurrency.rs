@@ -780,8 +780,8 @@ fn run_mixed_workload_mode(
     let root = fixture.path().join("repo");
     fs::create_dir(&root).unwrap();
     fs::write(
-        root.join("calc.py"),
-        "def alpha() -> int:\n    return 1\n\ndef beta() -> int:\n    return alpha() + 2\n\ndef gamma() -> int:\n    return 10\n\ndef delta() -> int:\n    return 20\n",
+        root.join("calc.ts"),
+        "export function alpha(): number { return 1; }\n\nexport function beta(): number { return alpha() + 2; }\n\nexport function gamma(): number { return 10; }\n\nexport function delta(): number { return 20; }\n",
     )
     .unwrap();
     run_cli(&root, &["init"]);
@@ -814,7 +814,10 @@ fn run_mixed_workload_mode(
         );
     }
 
-    let ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
+    ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+        ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+    })));
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
 
     let mut alice = ConcurrentPeer::spawn(
@@ -887,7 +890,7 @@ fn run_mixed_workload_mode(
             "name": "ket_land",
             "arguments": {
                 "symbol": "calc::delta",
-                "code": "def delta() -> int:\n    return 200\n",
+                "code": "export function delta(): number { return 200; }\n",
                 "intent": "concurrent external frontier advance on delta"
             }
         }
@@ -903,7 +906,7 @@ fn run_mixed_workload_mode(
             "name": "ket_land",
             "arguments": {
                 "symbol": "calc::gamma",
-                "code": "def gamma() -> int:\n    return 100\n",
+                "code": "export function gamma(): number { return 100; }\n",
                 "intent": "external edit on gamma creating conflict for alice stale read"
             }
         }
@@ -919,7 +922,7 @@ fn run_mixed_workload_mode(
             "name": "ket_land",
             "arguments": {
                 "symbol": "calc::alpha",
-                "code": "def alpha() -> int:\n    return 11\n",
+                "code": "export function alpha(): number { return 11; }\n",
                 "intent": "disjoint edit on alpha"
             }
         }
@@ -944,7 +947,7 @@ fn run_mixed_workload_mode(
             "name": "ket_land",
             "arguments": {
                 "symbol": "calc::gamma",
-                "code": "def gamma() -> int:\n    return 333\n",
+                "code": "export function gamma(): number { return 333; }\n",
                 "intent": "stale edit on gamma after concurrent external change"
             }
         }
