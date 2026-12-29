@@ -32,6 +32,15 @@ fn blood_contracts_and_lossless_rename() {
     registry
         .register_external_plugin(pin(), SandboxPolicy::default())
         .unwrap();
+    blood_contracts_and_lossless_rename_with(&registry);
+}
+
+#[test]
+fn native_blood_contracts_and_lossless_rename() {
+    blood_contracts_and_lossless_rename_with(&create_default_language_registry());
+}
+
+fn blood_contracts_and_lossless_rename_with(registry: &ket_lang::LanguageRegistry) {
     let d = tempfile::tempdir().unwrap();
     let source = concat!(
         "// 🩸\r\nnamespace shop.cart\r\n",
@@ -192,6 +201,16 @@ fn real_case_transplant_and_shrinking() {
     registry
         .register_external_plugin(pin(), SandboxPolicy::default())
         .unwrap();
+    real_case_transplant_and_shrinking_with(&registry);
+}
+
+#[test]
+#[ignore = "requires Blood 0.0.26 and upstream verify sources"]
+fn native_real_case_transplant_and_shrinking() {
+    real_case_transplant_and_shrinking_with(&create_default_language_registry());
+}
+
+fn real_case_transplant_and_shrinking_with(registry: &ket_lang::LanguageRegistry) {
     let d = tempfile::tempdir().unwrap();
     let graph = |value: u8, test: &str| {
         fs::write(
@@ -215,7 +234,7 @@ fn real_case_transplant_and_shrinking() {
             red_to_green: true,
             ..Default::default()
         }
-        .verify_suites(&registry, &base, &base, &candidate, &mut result)
+        .verify_suites(registry, &base, &base, &candidate, &mut result)
         .unwrap();
         assert_eq!(result.ok, value == 0, "{result:?}");
     }
@@ -243,6 +262,16 @@ fn real_model_trace() {
     registry
         .register_external_plugin(pin(), SandboxPolicy::default())
         .unwrap();
+    real_model_trace_with(&registry);
+}
+
+#[test]
+#[ignore = "requires Blood 0.0.26 and upstream verify sources"]
+fn native_real_model_trace() {
+    real_model_trace_with(&create_default_language_registry());
+}
+
+fn real_model_trace_with(registry: &ket_lang::LanguageRegistry) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path();
     fs::create_dir(root.join("probe")).unwrap();
@@ -311,4 +340,232 @@ test "limit" {
     let trace = result.witness_results[0].counterexample.as_ref().unwrap();
     assert_eq!(trace.steps.len(), 3, "{trace:?}");
     assert_eq!(trace.steps[2].action.as_deref(), Some("increment"));
+    if !registry.has_external_plugins() {
+        let probe = ket_lang::BehavioralProbeConfig {
+            id: "probe.limit".into(),
+            kind: ket_lang::ProbeRunnerKind::BloodModel,
+            spec_files: vec!["probe/count_tests.blood".into()],
+            seed: Some(1),
+            allow_cache: true,
+            ..Default::default()
+        };
+        let cache = ket_lang::VerificationCache::default();
+        for hit in [false, true] {
+            let (result, cached) = ket_lang::execute_behavioral_probe(
+                root,
+                &graph,
+                &probe,
+                &SandboxPolicy::default(),
+                std::time::Duration::from_secs(60),
+                Some(&cache),
+                false,
+            )
+            .unwrap();
+            assert_eq!(cached, hit);
+            assert!(!result.passed);
+            assert_eq!(result.counterexample.unwrap().steps, trace.steps);
+        }
+    }
+}
+
+#[test]
+fn native_move_preserves_bindings_and_rejects_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("left.blood"),"namespace shop.cart\nfn tax() -> u64 { 1 }\npub fn price() -> u64 { tax() }\nfn local(cost: u64) -> u64 { price() + cost }\nfn shadow(price: u64) -> u64 { price }\n").unwrap();
+    fs::write(
+        dir.path().join("right.blood"),
+        "namespace new.place\nfn read() -> u64 { shop.cart.price() }",
+    )
+    .unwrap();
+    let registry = create_default_language_registry();
+    assert!(!registry.is_loaded("blood"));
+    let mut graph = registry.ingest_polyglot_repo(dir.path()).unwrap().graph;
+    assert!(registry.is_loaded("blood"));
+    let adapter = registry.get_adapter("blood").unwrap();
+    let id = graph
+        .find_by_module_and_name("left", "price")
+        .unwrap()
+        .id
+        .clone();
+    let mut change = edit("left", "pub fn cost() -> u64 { tax() }");
+    change.target_node_id = Some(id.clone());
+    assert!(adapter
+        .bind_edit(&graph, &change)
+        .unwrap_err()
+        .contains("capture"));
+    graph
+        .apply_op(&GraphOp::MoveNode {
+            node_id: id,
+            target_module: "right".into(),
+            target_file_path: Some("right.blood".into()),
+        })
+        .unwrap();
+    let files = adapter.project(&graph).unwrap();
+    assert!(files[0].code.contains("new.place.price() + cost"));
+    assert!(files[0]
+        .code
+        .contains("shadow(price: u64) -> u64 { price }"));
+    assert!(
+        files[1]
+            .code
+            .ends_with("new.place.price() }\npub fn price() -> u64 { shop.cart.tax() }\n"),
+        "{files:?}"
+    );
+}
+
+#[test]
+fn native_export_changes_invalidate_web_callers_and_refinements() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("backend.blood"),"namespace shop\ntype Percent = u64 where self <= 100\n@export(\"total\") pub fn sum(viewed: view Percent) -> u64 { 0 }\n").unwrap();
+    fs::write(
+        dir.path().join("web.ts"),
+        "export function price(wasm: any) { return wasm.exports.total(10); }",
+    )
+    .unwrap();
+    let registry = create_default_language_registry();
+    let mut graph = registry.ingest_polyglot_repo(dir.path()).unwrap().graph;
+    let caller = graph.find_by_module_and_name("web", "price").unwrap();
+    let assumptions = caller.assumptions.clone();
+    assert!(caller
+        .edges
+        .iter()
+        .any(|e| e.kind == EdgeKind::UsesResource));
+    assert!(!assumptions.is_empty());
+    let adapter = registry.get_adapter("blood").unwrap();
+    let change = adapter
+        .bind_edit(
+            &graph,
+            &edit(
+                "backend",
+                "@export(\"total\") pub fn sum(move viewed: Percent) -> u64 { 0 }",
+            ),
+        )
+        .unwrap();
+    let type_assumption = change.assumes.first().unwrap();
+    graph.apply_op(&change.ops[0]).unwrap();
+    assert!(assumptions
+        .iter()
+        .any(|a| graph.check_assumption(a).is_err()));
+    let refinement = adapter
+        .bind_edit(
+            &graph,
+            &edit("backend", "type Percent = u64 where self <= 90"),
+        )
+        .unwrap();
+    graph.apply_op(&refinement.ops[0]).unwrap();
+    assert!(graph.check_assumption(type_assumption).is_err());
+}
+
+#[test]
+fn pin_replaces_loaded_native_adapter() {
+    let mut registry = create_default_language_registry();
+    let native = registry.get_adapter("blood").unwrap();
+    registry
+        .register_external_plugin(pin(), SandboxPolicy::default())
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(
+        &native,
+        &registry.get_adapter("blood").unwrap()
+    ));
+}
+
+#[test]
+#[ignore = "requires Blood 0.0.26"]
+fn warm_blood_rechecks_unchanged_callers_and_deletes_files() {
+    let registry = create_default_language_registry();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("value.blood");
+    fs::write(&file, "namespace demo\nfn value() -> u64 { 1 }\n").unwrap();
+    fs::write(
+        dir.path().join("demo_tests.blood"),
+        "namespace demo\ntest \"works\" { assert value() == 1 }\n",
+    )
+    .unwrap();
+    let pool = ket_lang::WarmVerificationPool::new();
+    let run = || {
+        let g = registry.ingest_polyglot_repo(dir.path()).unwrap().graph;
+        let cases = ket_lang::suites::all_witnesses(&registry, &g).unwrap();
+        pool.verify(&registry, "blood", &g, &cases).unwrap()
+    };
+    assert!(run().ok);
+    fs::write(&file, "namespace demo\nfn value() -> u64 { 2 }\n").unwrap();
+    let failed = run();
+    assert!(
+        !failed.ok && failed.witness_results.first().is_some_and(|r| !r.passed),
+        "{failed:?}"
+    );
+    fs::remove_file(file).unwrap();
+    assert!(!run().ok);
+}
+
+#[test]
+#[ignore = "requires Blood 0.0.26"]
+fn native_hermetic_and_prop_cases_cache_and_fail_closed() {
+    let registry = create_default_language_registry();
+    let dir = tempfile::tempdir().unwrap();
+    let graph = |source: &str| {
+        fs::write(
+            dir.path().join("demo_tests.blood"),
+            format!("namespace demo\n{source}\n"),
+        )
+        .unwrap();
+        registry.ingest_polyglot_repo(dir.path()).unwrap().graph
+    };
+    let candidate = graph(
+        r#"test "provided" { provide { std.sys.MemFs } { assert true } }
+prop "some" { assert true }"#,
+    );
+    let cache = ket_lang::VerificationCache::default();
+    let verify = |g: &SemanticGraph| {
+        let mut result = VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            sandbox: None,
+            timings: ket_core::VerificationTimings::default(),
+        };
+        TestPolicy::default().verify_suites_cached(
+            &registry,
+            g,
+            g,
+            g,
+            Some(&cache),
+            &mut result,
+        )?;
+        Ok::<_, String>(result)
+    };
+    for _ in 0..2 {
+        let result = verify(&candidate).unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.witness_results.len(), 2);
+    }
+    assert!(cache.stats().hits >= 2);
+    let skipped = graph(r#"@skip("pending") test "not run" { assert true }"#);
+    assert!(verify(&skipped).is_err());
+}
+
+#[test]
+fn dot_methods_and_types_share_receiver_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let source="namespace shop\nstruct Item { n: u64 }\nfn Item.total(x: Item) -> u64 { x.n }\nfn call(x: Item) -> u64 { Item.total(x) }";
+    fs::write(dir.path().join("shop.blood"), source).unwrap();
+    let registry = create_default_language_registry();
+    let mut graph = registry.ingest_polyglot_repo(dir.path()).unwrap().graph;
+    let id = graph
+        .find_by_module_and_name("shop", "Item")
+        .unwrap()
+        .id
+        .clone();
+    graph
+        .apply_op(&GraphOp::RenameSymbol {
+            node_id: id,
+            new_name: "Line".into(),
+        })
+        .unwrap();
+    let projected = registry
+        .get_adapter("blood")
+        .unwrap()
+        .project(&graph)
+        .unwrap();
+    assert_eq!(projected[0].code, source.replace("Item", "Line"));
 }

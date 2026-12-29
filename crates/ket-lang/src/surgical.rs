@@ -1077,6 +1077,16 @@ pub fn render_projected_file_text(
     if ordered.is_empty() {
         return Err(format!("File not found: {file_path}"));
     }
+    if ordered[0].language == "blood" && ordered.iter().any(|n| n.directive.is_some()) {
+        return crate::LanguageAdapter::project_modules(
+            &crate::BloodLanguageAdapter,
+            graph,
+            &BTreeSet::from([ordered[0].module.clone()]),
+        )?
+        .pop()
+        .map(|m| m.code)
+        .ok_or_else(|| format!("Missing Blood file {file_path}"));
+    }
     if ordered.len() == 1 && ordered[0].kind == NodeKind::Asset {
         let asset = ordered[0];
         if asset.blob_ref.is_some() && asset.body.is_empty() {
@@ -1601,6 +1611,8 @@ fn compile_single_change(
                     } else if existing.language.starts_with(RESOURCE_LANGUAGE_PREFIX) {
                         let fp = existing.file_path.as_deref().unwrap_or(&existing.module);
                         render_projected_file_text(working_graph, fp, &[existing], chunk_store)?
+                    } else if lang == "blood" && registry.native_blood() {
+                        crate::blood::bind::render(working_graph, existing)?
                     } else {
                         ket_core::render_node_body(existing, working_graph)?
                     };

@@ -674,6 +674,7 @@ impl TestPolicy {
                 candidate,
                 self.red_to_green.then_some(red_base),
                 None,
+                (&self.behavioral_probes, cache),
                 &policy.clone().with_timeout(self.timeout()),
                 result,
             )?;
@@ -802,6 +803,7 @@ impl TestPolicy {
                 graph,
                 None,
                 suite_ids,
+                (&self.behavioral_probes, cache),
                 &policy.clone().with_timeout(self.timeout()),
                 result,
             )?;

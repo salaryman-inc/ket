@@ -4,7 +4,7 @@ use ket_lang::ExternalLanguagePluginPin;
 use serde_json::json;
 use std::fs;
 
-fn workspace(source: &str) -> (tempfile::TempDir, KetWorkspaceServer) {
+fn workspace(source: &str, external: bool) -> (tempfile::TempDir, KetWorkspaceServer) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
     let keys = dir.path().join("keys");
@@ -23,7 +23,7 @@ fn workspace(source: &str) -> (tempfile::TempDir, KetWorkspaceServer) {
         Some(&keys),
         &InitKeyMode::NewIdentity,
         None,
-        vec![pin],
+        if external { vec![pin] } else { vec![] },
     )
     .unwrap();
     let mut ws =
@@ -34,9 +34,16 @@ fn workspace(source: &str) -> (tempfile::TempDir, KetWorkspaceServer) {
 
 #[test]
 fn policy_blocks_blood_service_escalation() {
-    let (_dir, mut ws) = workspace("namespace demo\nfn compute() -> u64 { 1 }\n");
+    for external in [true, false] {
+        policy_blocks_blood_service_escalation_with(external);
+    }
+}
+
+fn policy_blocks_blood_service_escalation_with(external: bool) {
+    let (_dir, mut ws) = workspace("namespace demo\nfn compute() -> u64 { 1 }\n", external);
     for (service, reason) in [
         ("std.sys.Net", "new_network_effect_requires_cosign"),
+        ("std.sys.Fs", "new_fs_effect_requires_cosign"),
         ("sql.Db", "new_db_effect_requires_cosign"),
     ] {
         let code = format!("fn compute() -> u64 needs {{ {service} }} {{ 1 }}");
@@ -86,12 +93,21 @@ fn policy_blocks_blood_service_escalation() {
 #[test]
 #[ignore = "requires Blood 0.0.26 on the sandbox PATH"]
 fn blood_check_and_land() {
+    for external in [true, false] {
+        blood_check_and_land_with(external);
+    }
+}
+
+fn blood_check_and_land_with(external: bool) {
     for tool in ["ket_check", "ket_land"] {
         for (body, ok) in [("unknown()", false), ("2", false), ("1 + 0", true)] {
-            let (_dir, mut ws) = workspace(concat!(
-                "namespace demo\nfn compute() -> u64 { 1 }\n",
-                "test \"correct\" { assert compute() == 1 }\n"
-            ));
+            let (_dir, mut ws) = workspace(
+                concat!(
+                    "namespace demo\nfn compute() -> u64 { 1 }\n",
+                    "test \"correct\" { assert compute() == 1 }\n"
+                ),
+                external,
+            );
             let mut args = json!({
                 "actorId":"agent-net","module":"main","symbol":"compute",
                 "code":format!("fn compute() -> u64 {{ {body} }}")
@@ -121,6 +137,12 @@ fn blood_check_and_land() {
 
 #[test]
 fn missing_blood_fails_closed() {
+    for external in [true, false] {
+        missing_blood_fails_closed_with(external);
+    }
+}
+
+fn missing_blood_fails_closed_with(external: bool) {
     if std::process::Command::new("blood")
         .arg("--version")
         .output()
@@ -128,7 +150,7 @@ fn missing_blood_fails_closed() {
     {
         return;
     }
-    let (_dir, mut ws) = workspace("namespace demo\nfn compute() -> u64 { 1 }\n");
+    let (_dir, mut ws) = workspace("namespace demo\nfn compute() -> u64 { 1 }\n", external);
     let result = ws.call_tool("ket_check", &json!({
         "actorId":"agent-net","module":"main","symbol":"compute","code":"fn compute() -> u64 { 2 }"
     })).unwrap();
@@ -139,4 +161,36 @@ fn missing_blood_fails_closed() {
             .contains("Blood verification unavailable"),
         "{result}"
     );
+}
+
+#[test]
+fn native_model_probe_spec_is_protected() {
+    let (_dir, ws) = workspace("namespace demo\ntest \"limit\" { assert true }\n", false);
+    let tests: ket_lang::suites::TestPolicy = serde_json::from_value(json!({
+        "behavioralProbes": [{"id":"demo.limit","kind":"blood-model","specFiles":["main.blood"]}]
+    }))
+    .unwrap();
+    let case = ws
+        .registry
+        .get_adapter("blood")
+        .unwrap()
+        .discover_tests(&ws.repo.graph)
+        .unwrap()
+        .remove(0);
+    let node = ws.repo.graph.get_node(&case.node_id).unwrap();
+    let patch = serde_json::from_value(json!({
+        "id":"drop","intent":"remove model","baseFrontier":"F0","author":"agent-net",
+        "mutates":[{"kind":"RemoveNode","nodeId":case.node_id}]
+    }))
+    .unwrap();
+    let decision = ket_crypto::authorize_patch_with_context(
+        &CapabilityPolicy::default(),
+        &patch,
+        &tests.configured_spec_files(),
+        std::slice::from_ref(node.file_path.as_ref().unwrap()),
+    );
+    assert!(matches!(
+        decision,
+        ket_crypto::AuthDecision::DeniedProtectedWitness { .. }
+    ));
 }

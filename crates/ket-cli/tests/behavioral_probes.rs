@@ -745,3 +745,52 @@ fn cli_policy_set_supports_protected_witnesses_glob_patterns() {
         json!(["specs/**/*.qnt", "*.tla", "pinned:*"])
     );
 }
+
+#[test]
+#[ignore = "requires Blood 0.0.26"]
+fn blood_property_rolls_back_with_replay_tape() {
+    let (_dir, root) = project_dir();
+    let root = root.as_path();
+    fs::write(
+        root.join("value.blood"),
+        "namespace demo\nfn value() -> u64 { 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("value_tests.blood"),
+        r#"namespace demo
+test "limit" (seed: u64, mut random: std.Tape) { assert random.pick(1000) * value() == 0 }
+"#,
+    )
+    .unwrap();
+    setup(
+        root,
+        json!({"behavioralProbes":[{
+            "id":"demo.limit","kind":"blood-property","seed":123,"specFiles":["value_tests.blood"],
+            "targetPaths":["value.blood"],"runAsBackgroundProbe":true
+        }]}),
+    );
+    fs::write(
+        root.join("value.blood"),
+        "namespace demo\nfn value() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    ket(root, &["land"]);
+    let mut observer = KetWorkspaceServer::new_with_key_home(
+        root,
+        None,
+        McpProfile::Full,
+        Some(root.parent().unwrap().join("ket-home")),
+    )
+    .unwrap();
+    wait_until(|| {
+        let status = observer.call_tool("ket_status", &json!({})).unwrap();
+        status["finality"]["p_1_alice"]["state"] == "rolled_back"
+    });
+    let status = observer.call_tool("ket_status", &json!({})).unwrap();
+    let trace = &status["finality"]["p_1_alice"]["counterexample"];
+    assert_eq!(trace["runnerKind"], "blood-property", "{status}");
+    assert_eq!(trace["seed"], "123");
+    assert_eq!(trace["shrunk"], true);
+    assert!(trace["replayCode"].as_str().unwrap().contains("--replay"));
+}

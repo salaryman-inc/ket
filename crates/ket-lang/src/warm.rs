@@ -392,6 +392,28 @@ struct GraphDelta {
     config_invalidated: bool,
 }
 
+pub(crate) fn blood_delta(prev: &SemanticGraph, next: &SemanticGraph) -> BTreeSet<ModuleName> {
+    let mut delta = compute_graph_delta(prev, next);
+    let mut modules = delta.dirty_lang_modules.remove("blood").unwrap_or_default();
+    for id in delta.changed_ids {
+        for graph in [prev, next] {
+            if let Some(n) = graph
+                .get_node(&id)
+                .filter(|n| n.language == "blood" && n.directive.as_ref() == Some(&n.id))
+            {
+                for member in graph.get_nodes_by_module(&n.module) {
+                    for caller in graph.incoming_referrers(&member.id) {
+                        if let Some(v) = graph.get_node(&caller) {
+                            modules.insert(v.module.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    modules
+}
+
 fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta {
     let changed_ids = prev.diff_node_ids(next);
     let mut dirty_lang_modules: BTreeMap<String, BTreeSet<ModuleName>> = BTreeMap::new();
@@ -2297,6 +2319,7 @@ pub struct WarmVerifier {
     ts: Option<TsWarmState>,
     rust: Option<RustWarmState>,
     python: Option<PyWarmState>,
+    blood: Option<Box<crate::blood::Overlay>>,
 }
 
 impl WarmVerifier {
@@ -2308,9 +2331,28 @@ impl WarmVerifier {
     pub fn reset(&mut self) {
         self.last_graph = None;
         self.lang_counts.clear();
+        self.blood = None;
         self.ts = None;
         self.rust = None;
         self.python = None;
+    }
+
+    fn verify_adapter(
+        &mut self,
+        registry: &LanguageRegistry,
+        adapter: &dyn LanguageAdapter,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        policy: &SandboxPolicy,
+    ) -> Result<VerificationResult, String> {
+        if adapter.id() == "blood" && registry.native_blood() {
+            Ok(self
+                .blood
+                .get_or_insert_with(Box::default)
+                .verify(graph, witnesses, policy))
+        } else {
+            adapter.verify_with_sandbox(graph, witnesses, policy)
+        }
     }
 
     fn update_present_languages(&mut self, graph: &SemanticGraph) -> BTreeSet<String> {
@@ -2344,6 +2386,7 @@ impl WarmVerifier {
             }
         } else {
             self.lang_counts.clear();
+            self.blood = None;
             for node in graph.nodes.values() {
                 if node.kind != NodeKind::Asset
                     && !node.kind.is_polyglot_resource()
@@ -2530,7 +2573,8 @@ impl WarmVerifier {
             }
             match registry.get_adapter(&lang) {
                 Ok(adapter) => {
-                    let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+                    let res =
+                        self.verify_adapter(registry, adapter.as_ref(), graph, witnesses, policy)?;
                     all_ok &= res.ok;
                     if !res.ok
                         && res.type_errors.is_empty()
@@ -2974,7 +3018,13 @@ impl WarmVerifier {
                         full_language_subgraph_digest(graph, &lang, &langs_arr);
                     if has_net || !sandbox_policy_is_cacheable(policy) {
                         cache.record_bypass();
-                        let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+                        let res = self.verify_adapter(
+                            registry,
+                            adapter.as_ref(),
+                            graph,
+                            witnesses,
+                            policy,
+                        )?;
                         all_ok &= res.ok;
                         if !res.ok
                             && res.type_errors.is_empty()
@@ -3028,7 +3078,13 @@ impl WarmVerifier {
                                 merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
                         } else {
                             cache_misses += 1;
-                            let res = adapter.verify_with_sandbox(graph, witnesses, policy)?;
+                            let res = self.verify_adapter(
+                                registry,
+                                adapter.as_ref(),
+                                graph,
+                                witnesses,
+                                policy,
+                            )?;
                             let mut errs = res.type_errors;
                             if !res.ok
                                 && errs.is_empty()

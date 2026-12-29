@@ -3,7 +3,8 @@ use super::{
     BTreeSet, LanguageRegistry, SandboxPolicy, SemanticGraph, VerificationResult, Witness,
     WitnessResult,
 };
-use crate::LanguageAdapter;
+use crate::cache::{self, CachedVerificationPayload, DeterminismTier, VerificationCacheKey};
+use crate::{LanguageAdapter, VerificationCache};
 
 fn languages(graph: &SemanticGraph) -> BTreeSet<&str> {
     graph
@@ -39,17 +40,62 @@ fn report(
     graph: &SemanticGraph,
     witness: &Witness,
     policy: &SandboxPolicy,
+    overlay: Option<&mut crate::blood::Overlay>,
+    cache: Option<&VerificationCache>,
 ) -> Result<WitnessResult, String> {
-    let mut result = adapter.verify_with_sandbox(graph, std::slice::from_ref(witness), policy)?;
+    let tier = DeterminismTier::DeterministicUnit;
+    let slot = cache
+        .filter(|_| overlay.is_some() && cache::sandbox_policy_is_cacheable(policy))
+        .and_then(|cache| {
+            let (digest, net) = cache::full_language_subgraph_digest(graph, "blood", &["blood"]);
+            if net {
+                return None;
+            }
+            let key = VerificationCacheKey {
+                verifier_fingerprint: cache::verifier_fingerprint_for_adapter(
+                    "blood-case",
+                    adapter,
+                    graph,
+                    tier,
+                    cache.fingerprint_salt().as_deref(),
+                ),
+                witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
+                transitive_subgraph_digest: digest,
+                config_and_asset_digest: cache::config_and_asset_digest(graph, &[], None),
+            };
+            Some((cache, key))
+        });
+    if let Some((store, key)) = &slot {
+        if let Some(CachedVerificationPayload::SuiteWitness { result }) = store.get(key, tier) {
+            if result.witness_id == witness.id {
+                return Ok(result);
+            }
+        }
+    }
+    let cases = std::slice::from_ref(witness);
+    let mut result = if let Some(overlay) = overlay {
+        overlay.verify(graph, cases, policy)
+    } else {
+        adapter.verify_with_sandbox(graph, cases, policy)?
+    };
     if !result.type_errors.is_empty() || result.witness_results.len() != 1 {
         return Err(format!(
-            "Expected one test outcome for {} without runner errors",
-            witness.id
+            "Expected one test outcome for {} without runner errors: {:?}",
+            witness.id, result.type_errors
         ));
     }
     let row = result.witness_results.remove(0);
     if row.witness_id != witness.id || row.passed != result.ok {
         return Err(format!("Inconsistent test outcome for {}", witness.id));
+    }
+    if let Some((store, key)) = slot {
+        store.put(
+            &key,
+            tier,
+            CachedVerificationPayload::SuiteWitness {
+                result: row.clone(),
+            },
+        );
     }
     Ok(row)
 }
@@ -59,6 +105,7 @@ pub(super) fn verify(
     graph: &SemanticGraph,
     red_base: Option<&SemanticGraph>,
     selected: Option<&BTreeSet<String>>,
+    options: (&[crate::BehavioralProbeConfig], Option<&VerificationCache>),
     policy: &SandboxPolicy,
     result: &mut VerificationResult,
 ) -> Result<(), String> {
@@ -71,6 +118,10 @@ pub(super) fn verify(
         if cases.is_empty() {
             continue;
         }
+        let (probes, cache) = options;
+        let native = id == "blood" && registry.native_blood();
+        let mut green_overlay = native.then(Box::<crate::blood::Overlay>::default);
+        let mut red_overlay = native.then(Box::<crate::blood::Overlay>::default);
         let previous = red_base
             .map(|g| adapter.discover_tests(g))
             .transpose()?
@@ -80,7 +131,26 @@ pub(super) fn verify(
             if selected.is_some_and(|ids| !ids.contains(&w.id)) {
                 continue;
             }
-            let mut green = report(adapter.as_ref(), graph, w, policy)?;
+            if native && selected.is_none() {
+                let n = graph.get_node(&case.node_id).ok_or("Missing Blood case")?;
+                let name = crate::blood::case_name(graph, n)?;
+                if probes.iter().any(|p| {
+                    p.kind.blood()
+                        && p.run_as_background_probe
+                        && p.id == name
+                        && p.spec_files.first() == n.file_path.as_ref()
+                }) {
+                    continue;
+                }
+            }
+            let mut green = report(
+                adapter.as_ref(),
+                graph,
+                w,
+                policy,
+                green_overlay.as_deref_mut(),
+                cache,
+            )?;
             if let Some(base) = red_base.filter(|_| {
                 green.passed
                     && !previous.iter().any(|old| {
@@ -96,7 +166,16 @@ pub(super) fn verify(
                         .ok_or("Missing plugin test node")?
                         .clone(),
                 );
-                if report(adapter.as_ref(), &red, w, policy)?.passed {
+                if report(
+                    adapter.as_ref(),
+                    &red,
+                    w,
+                    policy,
+                    red_overlay.as_deref_mut(),
+                    cache,
+                )?
+                .passed
+                {
                     green.passed = false;
                     green.error = Some("Red-to-green rejected: case already passes on base".into());
                 }
