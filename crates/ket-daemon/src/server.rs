@@ -12,6 +12,11 @@ mod upstream;
 pub use descriptor::DaemonClient;
 pub use http::KetHttpDaemon;
 
+/// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
+pub fn set_bench_timings_enabled(enabled: bool) {
+    mcp::set_bench_timings_enabled(enabled);
+}
+
 use crate::workspace::KetWorkspaceServer;
 use freshness::{
     attach_frontier_notice, format_frontier_notice, is_prepare_only_tool_call,
@@ -20,8 +25,9 @@ use freshness::{
 use serde_json::{json, Value};
 use state::Snapshot;
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -118,6 +124,7 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
     let mut last_watermark = SessionWatermark::from_workspace(server);
     let mut saw_tool_call = false;
     let mut stdout = io::stdout().lock();
+    let timings_log = std::env::var_os("KET_BENCH_STDIO_TIMINGS_LOG").map(PathBuf::from);
     let mut emit = |value: &Value| {
         writeln!(stdout, "{value}")
             .and_then(|()| stdout.flush())
@@ -130,19 +137,30 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                 if line.trim().is_empty() {
                     continue;
                 }
+                let parse_start = Instant::now();
                 let Ok(req) = serde_json::from_str::<Value>(&line) else {
                     emit(
                         &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
                     )?;
                     continue;
                 };
+                let parse_us = parse_start.elapsed().as_secs_f64() * 1e6;
                 if req.get("id").is_none() {
                     continue;
                 }
+                let req_id = req.get("id").cloned().unwrap_or(Value::Null);
                 let method = req["method"].as_str().unwrap_or_default();
+                let mut req_timings = ket_core::PhaseTimings::default();
+                req_timings.serialization_us += parse_us;
                 let result = if method.starts_with("resources/") {
+                    let lock_start = Instant::now();
                     let _lock = server.lock_current()?;
+                    req_timings.queue_us += ket_core::PhaseTimings::elapsed_us(lock_start);
+                    let snap_start = Instant::now();
                     let view = Snapshot::capture(server)?;
+                    let snap_us = snap_start.elapsed().as_secs_f64() * 1e6;
+                    req_timings.snapshot_publish_us += snap_us;
+                    req_timings.storage_us += snap_us;
                     let result = resources::rpc(&view, &req, &mut subscriptions);
                     if previous.is_none() && !subscriptions.is_empty() {
                         previous = Some(view);
@@ -162,7 +180,9 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                         None
                     } else {
                         saw_tool_call = true;
+                        let lock_start = Instant::now();
                         let _lock = server.lock_current()?;
+                        req_timings.queue_us += ket_core::PhaseTimings::elapsed_us(lock_start);
                         let pre_watermark = SessionWatermark::from_workspace(server);
                         if pre_watermark == last_watermark {
                             None
@@ -195,6 +215,7 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                         handle_json_rpc(&req, &server.get_tool_definitions(), |name, args| {
                             server.call_tool(name, args)
                         });
+                    req_timings.add_assign(&server.last_phase_timings);
                     if !prepare_only && response_allows_notice(&resp) {
                         last_watermark = SessionWatermark::from_workspace(server);
                         if let Some(notice) = pre_notice {
@@ -207,7 +228,18 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                         server.call_tool(name, args)
                     })
                 };
+                let ser_start = Instant::now();
                 emit(&result)?;
+                req_timings.serialization_us += ket_core::PhaseTimings::elapsed_us(ser_start);
+                if let Some(ref path) = timings_log {
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = writeln!(file, "{}", json!({"id": req_id, "timings": req_timings}));
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),

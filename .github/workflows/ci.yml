@@ -242,6 +242,15 @@ jobs:
           node benchmarks/live-swarm/run.mjs --mock
           node benchmarks/live-swarm/verify.mjs
 
+      - name: Verify offline MCP latency fixed-task replay and TypeScript SDK fixture
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        env:
+          KET_BIN: target/debug/ket
+        run: |
+          node --test benchmarks/mcp-latency/suite.test.mjs
+          node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
+          node benchmarks/mcp-latency/verify.mjs target/mcp-latency
+
   macos-ci:
     name: macOS CI (Clippy & OS Tests)
     needs: [workflow-security]

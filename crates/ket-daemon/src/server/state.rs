@@ -10,7 +10,8 @@ use crate::workspace::{
 };
 use ket_core::{
     event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
-    PatchId, ReplayPlan, SemanticGraph, SseCursor, StreamConnectedPayload, SuperpositionNode,
+    PatchId, PhaseTimings, ReplayPlan, SemanticGraph, SseCursor, StreamConnectedPayload,
+    SuperpositionNode,
 };
 use ket_crypto::persistence::parse_json_lines_slice;
 use ket_crypto::{verify_landing_approval, verify_patch_signature, LogEntry};
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AsyncMutex};
 
 pub(super) type Update = KetEvent;
@@ -83,7 +85,11 @@ impl EventHub {
     }
 
     pub(super) fn upstream(&self) -> Option<Value> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upstream.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .upstream
+            .clone()
     }
 
     pub(super) fn subscribe_live(&self) -> broadcast::Receiver<KetEvent> {
@@ -257,11 +263,7 @@ fn build_ui_state(
             .collect();
         let op_kinds: Vec<&'static str> = patch.mutates.iter().map(op_kind_name).collect();
         let excised = ws.excised_patch_ids.contains(&patch.id);
-        let finality = ws
-            .finality
-            .records
-            .get(&patch.id)
-            .map(|r| &r.state);
+        let finality = ws.finality.records.get(&patch.id).map(|r| &r.state);
         let cosigner_id = patch
             .authorization
             .as_ref()
@@ -332,7 +334,11 @@ fn build_ui_state(
                     let has_effect_net = v.edges.iter().any(|e| e.kind == EdgeKind::EffectNet);
                     let has_effect_db = v.edges.iter().any(|e| e.kind == EdgeKind::EffectDb);
                     let summary = resource_review::summarize(
-                        ws, &sup.base, &v.body, v.blob_ref.as_ref(), &mut variant_budget,
+                        ws,
+                        &sup.base,
+                        &v.body,
+                        v.blob_ref.as_ref(),
+                        &mut variant_budget,
                     );
                     json!({
                         "patchId": v.patch_id,
@@ -661,9 +667,7 @@ impl Snapshot {
         if self.frontier == previous.frontier
             && self.status["pendingPatches"] != previous.status["pendingPatches"]
         {
-            let count = self.status["pendingPatches"]
-                .as_array()
-                .map_or(0, Vec::len);
+            let count = self.status["pendingPatches"].as_array().map_or(0, Vec::len);
             events.publish(
                 event_types::FRONTIER_PENDING,
                 pending.map(|(actor, _)| actor.clone()),
@@ -745,7 +749,10 @@ impl Snapshot {
         &self,
         actor_id: &str,
         cert_val: &Value,
-    ) -> Result<(ket_crypto::ActorKeyPair, ket_crypto::CapabilityPolicy), (String, Option<ket_crypto::CertDecision>)> {
+    ) -> Result<
+        (ket_crypto::ActorKeyPair, ket_crypto::CapabilityPolicy),
+        (String, Option<ket_crypto::CertDecision>),
+    > {
         self.authority.resolve_actor_policy(actor_id, cert_val)
     }
 
@@ -783,16 +790,15 @@ impl Snapshot {
                                 &self.graph,
                                 &policy,
                             );
-                            out["activeSuperpositions"] = Value::Array(
-                                format_superpositions_for_mcp(
+                            out["activeSuperpositions"] =
+                                Value::Array(format_superpositions_for_mcp(
                                     &self.active_superpositions,
                                     &self.graph,
                                     Some(&policy),
                                     None,
                                     Some(&self.finality),
                                     raw_superpositions,
-                                ),
-                            );
+                                ));
                             Ok(out)
                         }
                         Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
@@ -1034,22 +1040,43 @@ impl Dispatcher {
     /// Execute dry-run `ket_check` with compiler/witness verification completely outside
     /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
     pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
+        self.check_timed(args).await.map(|(val, _)| val)
+    }
+
+    async fn check_timed(self: &Arc<Self>, args: Value) -> Result<(Value, PhaseTimings), String> {
+        let mut timings = PhaseTimings::default();
         let state = self.clone();
-        let prepared = tokio::task::spawn_blocking(move || {
+        let (prepared, prep_timings) = tokio::task::spawn_blocking(move || {
+            let mut t = PhaseTimings::default();
+            let q_start = Instant::now();
             let (mut ws, recovered) = state.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
+            t.queue_us += PhaseTimings::elapsed_us(q_start);
             if recovered {
+                let pub_start = Instant::now();
                 state.publish_snapshot_if_needed(&mut ws, true)?;
+                let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                t.snapshot_publish_us += pub_us;
+                t.storage_us += pub_us;
             }
-            ws.prepare_check_locked(&args)
+            let p_start = Instant::now();
+            let prep = ws.prepare_check_locked(&args)?;
+            t.preparation_us += PhaseTimings::elapsed_us(p_start);
+            Ok::<_, String>((prep, t))
         })
         .await
         .map_err(|e| format!("Workspace check preparation failed: {e}"))??;
+        timings.add_assign(&prep_timings);
         match prepared {
-            PreparedCheck::Immediate(val) => Ok(val),
-            PreparedCheck::NeedsVerification(job) => tokio::task::spawn_blocking(move || job.execute())
-                .await
-                .map_err(|e| format!("Workspace check verification failed: {e}")),
+            PreparedCheck::Immediate(val) => Ok((val, timings)),
+            PreparedCheck::NeedsVerification(job) => {
+                let ver_start = Instant::now();
+                let res = tokio::task::spawn_blocking(move || job.execute())
+                    .await
+                    .map_err(|e| format!("Workspace check verification failed: {e}"))?;
+                timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+                Ok((res, timings))
+            }
         }
     }
 
@@ -1059,15 +1086,32 @@ impl Dispatcher {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        self.write_timed(operation).await.map(|(v, _)| v)
+    }
+
+    async fn write_timed<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
+    ) -> Result<(T, PhaseTimings), String> {
+        let q_start = Instant::now();
         let permit = self.writer.clone().lock_owned().await;
+        let async_queue_us = q_start.elapsed().as_secs_f64() * 1e6;
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let lock_start = Instant::now();
             let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let sync_queue_us = lock_start.elapsed().as_secs_f64() * 1e6;
             let result = operation(&mut ws);
+            let mut timings = ws.last_phase_timings;
+            timings.queue_us += async_queue_us + sync_queue_us;
             let _lock = ws.lock_current()?;
+            let pub_start = Instant::now();
             state.publish_snapshot_if_needed(&mut ws, recovered)?;
-            result
+            let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+            timings.snapshot_publish_us += pub_us;
+            timings.storage_us += pub_us;
+            result.map(|v| (v, timings))
         })
         .await
         .map_err(|e| format!("Workspace write task failed: {e}"))?
@@ -1152,95 +1196,159 @@ impl Dispatcher {
     async fn rpc_with_detached_verification(
         self: &Arc<Self>,
         req: Value,
-    ) -> Result<Value, String> {
-        let name = req["params"]["name"].as_str().unwrap_or_default().to_string();
+    ) -> Result<(Value, PhaseTimings), String> {
+        let mut timings = PhaseTimings::default();
+        let name = req["params"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let args = req["params"]["arguments"].clone();
         if let Err(err) = check_tool_profile(self.profile, &name) {
-            return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+            return Ok((
+                handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())),
+                timings,
+            ));
         }
 
-        for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+        for attempt in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+            let attempt_start = Instant::now();
+            if attempt > 0 {
+                timings.retries = timings.retries.saturating_add(1);
+            }
             let state = self.clone();
             let name_for_prep = name.clone();
             let args_for_prep = args.clone();
-            let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let (maybe_job, prep_t) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let mut t = PhaseTimings::default();
+                let q_start = Instant::now();
                 let (mut ws, recovered) = state.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
+                t.queue_us += PhaseTimings::elapsed_us(q_start);
                 if recovered {
+                    let pub_start = Instant::now();
                     state.publish_snapshot_if_needed(&mut ws, true)?;
+                    let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                    t.snapshot_publish_us += pub_us;
+                    t.storage_us += pub_us;
                 }
-                Ok(ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep))
+                let p_start = Instant::now();
+                let job = ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep);
+                t.preparation_us += PhaseTimings::elapsed_us(p_start);
+                Ok((job, t))
             })
             .await
             .map_err(|e| format!("Verification preparation failed: {e}"))??;
+            timings.add_assign(&prep_t);
 
             let Some(job) = maybe_job else {
                 let state = self.clone();
-                return self
-                    .write(move |ws| {
+                let (resp, wt) = self
+                    .write_timed(move |ws| {
                         Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
                             ws.call_tool(tool, tool_args)
                         }))
                     })
-                    .await;
+                    .await?;
+                timings.add_assign(&wt);
+                if attempt > 0 {
+                    timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+                }
+                return Ok((resp, timings));
             };
 
+            let ver_start = Instant::now();
             let preverified = tokio::task::spawn_blocking(move || job.execute())
                 .await
                 .map_err(|e| format!("Detached verification task failed: {e}"))?;
+            timings.verification_us += PhaseTimings::elapsed_us(ver_start);
 
+            let q_start = Instant::now();
             let permit = self.writer.clone().lock_owned().await;
+            let async_q_us = q_start.elapsed().as_secs_f64() * 1e6;
             let state = self.clone();
             let req_for_commit = req.clone();
-            let committed = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
-                let _permit = permit;
-                let (mut ws, recovered) = state.lock_workspace_recovered()?;
-                let lock = ws.lock_current()?;
-                if recovered {
-                    state.publish_snapshot_if_needed(&mut ws, true)?;
-                }
-                if !ws.matches_preverified(&preverified) {
-                    return Ok(None);
-                }
-                drop(lock);
-                let rpc_resp = ws.with_preverified_results(preverified.results, |ws| {
-                    Ok(handle_json_rpc(
-                        &req_for_commit,
-                        &state.tools,
-                        |tool, tool_args| ws.call_tool(tool, tool_args),
-                    ))
-                })?;
-                let _lock = ws.lock_current()?;
-                state.publish_snapshot_if_needed(&mut ws, recovered)?;
-                Ok(Some(rpc_resp))
-            })
+            let (committed, commit_t) = tokio::task::spawn_blocking(
+                move || -> Result<(Option<Value>, PhaseTimings), String> {
+                    let _permit = permit;
+                    let mut t = PhaseTimings::default();
+                    let l_start = Instant::now();
+                    let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                    let lock = ws.lock_current()?;
+                    t.queue_us += async_q_us + PhaseTimings::elapsed_us(l_start);
+                    if recovered {
+                        let pub_start = Instant::now();
+                        state.publish_snapshot_if_needed(&mut ws, true)?;
+                        let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                        t.snapshot_publish_us += pub_us;
+                        t.storage_us += pub_us;
+                    }
+                    if !ws.matches_preverified(&preverified) {
+                        return Ok((None, t));
+                    }
+                    drop(lock);
+                    let rpc_resp = ws.with_preverified_results(preverified.results, |ws| {
+                        Ok(handle_json_rpc(
+                            &req_for_commit,
+                            &state.tools,
+                            |tool, tool_args| ws.call_tool(tool, tool_args),
+                        ))
+                    })?;
+                    t.access_check_us += ws.last_phase_timings.access_check_us;
+                    t.preparation_us += ws.last_phase_timings.preparation_us;
+                    t.storage_us += ws.last_phase_timings.storage_us;
+                    let _lock = ws.lock_current()?;
+                    let pub_start = Instant::now();
+                    state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                    let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                    t.snapshot_publish_us += pub_us;
+                    t.storage_us += pub_us;
+                    Ok((Some(rpc_resp), t))
+                },
+            )
             .await
             .map_err(|e| format!("Optimistic commit task failed: {e}"))??;
+            timings.add_assign(&commit_t);
+            if attempt > 0 {
+                timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+            }
 
             if let Some(resp) = committed {
-                return Ok(resp);
+                return Ok((resp, timings));
             }
         }
 
+        let fallback_start = Instant::now();
+        timings.retries = timings.retries.saturating_add(1);
         let state = self.clone();
-        self.write(move |ws| {
-            Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
-                ws.call_tool(tool, tool_args)
-            }))
-        })
-        .await
+        let (resp, wt) = self
+            .write_timed(move |ws| {
+                Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                    ws.call_tool(tool, tool_args)
+                }))
+            })
+            .await?;
+        timings.add_assign(&wt);
+        timings.retry_us += PhaseTimings::elapsed_us(fallback_start);
+        Ok((resp, timings))
     }
 
     pub(super) async fn rpc(self: &Arc<Self>, req: Value) -> Result<Value, String> {
+        self.rpc_timed(req).await.map(|(resp, _)| resp)
+    }
+
+    pub(super) async fn rpc_timed(
+        self: &Arc<Self>,
+        req: Value,
+    ) -> Result<(Value, PhaseTimings), String> {
         if matches!(
             req["method"].as_str(),
             Some("resources/list" | "resources/templates/list" | "resources/read")
         ) {
-            return Ok(super::resources::rpc(
-                &self.snapshot(),
-                &req,
-                &mut BTreeSet::new(),
-            ));
+            let ser_start = Instant::now();
+            let resp = super::resources::rpc(&self.snapshot(), &req, &mut BTreeSet::new());
+            let mut t = PhaseTimings::default();
+            t.serialization_us += PhaseTimings::elapsed_us(ser_start);
+            return Ok((resp, t));
         }
         let name = req["params"]["name"].as_str().unwrap_or_default();
         if req["method"] != "tools/call"
@@ -1254,12 +1362,20 @@ impl Dispatcher {
                     | "ket_releases"
             )
         {
+            let mut t = PhaseTimings::default();
             let profile = self.profile;
             let mut security_rejected = false;
             let view = self.snapshot();
+            let call_start = Instant::now();
+            let has_actor = req["params"]["arguments"]["actorId"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            let mut tool_us = 0.0;
             let first = handle_json_rpc(&req, &self.tools, |tool, args| {
                 check_tool_profile(profile, tool)?;
+                let op_start = Instant::now();
                 let value = view.read(tool, args)?;
+                tool_us = op_start.elapsed().as_secs_f64() * 1e6;
                 if tool == "ket_read"
                     && value["nodeId"]
                         .as_str()
@@ -1286,6 +1402,11 @@ impl Dispatcher {
                 }
                 Ok(value)
             });
+            let total_us = call_start.elapsed().as_secs_f64() * 1e6;
+            if has_actor {
+                t.access_check_us += tool_us;
+            }
+            t.serialization_us += (total_us - tool_us).max(0.0);
             if security_rejected {
                 let ctx = crate::security::Context {
                     frontier_id: Some(view.frontier.clone()),
@@ -1297,12 +1418,13 @@ impl Dispatcher {
             }
             if security_rejected && self.poll_external_refresh().await.is_ok() {
                 let refreshed = self.snapshot();
-                return Ok(handle_json_rpc(&req, &self.tools, |tool, args| {
+                let resp = handle_json_rpc(&req, &self.tools, |tool, args| {
                     check_tool_profile(profile, tool)?;
                     refreshed.read(tool, args)
-                }));
+                });
+                return Ok((resp, t));
             }
-            return Ok(first);
+            return Ok((first, t));
         }
         if matches!(
             name,
@@ -1330,7 +1452,10 @@ impl Dispatcher {
             })
             .await
             .map_err(|e| format!("Proposal task failed: {e}"))?;
-            return Ok(handle_json_rpc(&req, &self.tools, |_, _| response.clone()));
+            return Ok((
+                handle_json_rpc(&req, &self.tools, |_, _| response.clone()),
+                PhaseTimings::default(),
+            ));
         }
         if name == "ket_proposal_verify" && req["params"]["arguments"]["prepareOnly"] != true {
             let args = req["params"]["arguments"].clone();
@@ -1339,30 +1464,44 @@ impl Dispatcher {
                 .await
                 .map_err(|e| format!("Proposal verification worker failed: {e}"))?;
             self.poll_external_refresh().await?;
-            return Ok(handle_json_rpc(&req, &self.tools, |_, _| result.clone()));
+            return Ok((
+                handle_json_rpc(&req, &self.tools, |_, _| result.clone()),
+                PhaseTimings::default(),
+            ));
         }
         if name == "ket_diff" {
             if let Err(err) = check_tool_profile(self.profile, name) {
-                return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+                return Ok((
+                    handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())),
+                    PhaseTimings::default(),
+                ));
             }
             let state = self.clone();
-            return self
+            let resp = self
                 .query(move |ws| {
                     Ok(handle_json_rpc(&req, &state.tools, |tool, args| {
                         ws.call_tool_locked(tool, args)
                     }))
                 })
-                .await;
+                .await?;
+            return Ok((resp, PhaseTimings::default()));
         }
         if name == "ket_check" {
             if let Err(err) = check_tool_profile(self.profile, name) {
-                return Ok(handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())));
+                return Ok((
+                    handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())),
+                    PhaseTimings::default(),
+                ));
             }
             let args = req["params"]["arguments"].clone();
-            let check_result = self.check(args).await;
-            return Ok(handle_json_rpc(&req, &self.tools, |_, _| {
-                check_result.clone()
-            }));
+            let (check_result, mut timings) = match self.check_timed(args).await {
+                Ok((val, t)) => (Ok(val), t),
+                Err(err) => (Err(err), PhaseTimings::default()),
+            };
+            let ser_start = Instant::now();
+            let resp = handle_json_rpc(&req, &self.tools, |_, _| check_result.clone());
+            timings.serialization_us += PhaseTimings::elapsed_us(ser_start);
+            return Ok((resp, timings));
         }
         if matches!(
             name,
@@ -1372,9 +1511,9 @@ impl Dispatcher {
             return self.rpc_with_detached_verification(req).await;
         }
         let state = self.clone();
-        self.write(move |ws| {
-            Ok(handle_json_rpc(&req, &state.tools, |tool, args| {
-                ws.call_tool(tool, args)
+        self.write_timed(move |ws| {
+            Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                ws.call_tool(tool, tool_args)
             }))
         })
         .await

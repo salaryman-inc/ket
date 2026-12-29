@@ -20,6 +20,35 @@ Use the same commit, machine, power settings, tool versions and options for repe
 
 [Live swarm instructions and metric definitions](benchmarks/live-swarm/README.md) cover the separate Node runner for Git worktrees, disk lenses and signed MCP workers. To exercise the entire comparison offline after installing the SDK dependencies and building the debug CLI, run `node benchmarks/live-swarm/run.mjs --mock` followed by `node benchmarks/live-swarm/verify.mjs`. The runner includes a disjoint control, a private acceptance oracle and a separate automatic Proposal gate experiment. Mock results measure orchestration only.
 
+## Suite MCP (Authenticated MCP Latency & Fixed-Task Replay)
+
+[Authenticated MCP latency study and recommendations](docs/mcp-latency-benchmark.md) and [fixed-task replay runner docs](benchmarks/mcp-latency/README.md) cover the reproducible release-mode comparison of direct `stdio`, persistent loopback Streamable HTTP, authenticated `ket agent-proxy`, Rust `ket-agent` (`AgentClient`), and TypeScript `@ket/agent` across the 1k–1M node scale ladder, controlled loopback-only latency injection (`0/10/50 ms`), separated phase timings, errors/timeouts, and fine-grained vs grouped tool workflows.
+
+Release builds pin standalone language workers at compile time:
+
+```sh
+CARGO_INCREMENTAL=0 cargo build --release --locked \
+  -p ket-lang-python -p ket-lang-ts -p ket-lang-svelte -p ket-lang-rust
+KET_BUNDLED_LANGUAGE_DIGESTS="$(
+  for name in python ts svelte rust; do
+    printf '%s=%s ' "$name" "$(shasum -a 512 "target/release/ket-lang-$name" | awk '{print $1}')"
+  done
+)" CARGO_INCREMENTAL=0 cargo build --release --locked -p ket-cli
+
+# Small deterministic CI fixture
+target/release/ket bench --suite mcp --ci-fixture --out target/mcp-ci
+
+# Scale ladder (1k–1M) with controlled loopback RTT injection
+target/release/ket bench --suite mcp --tiers 1000,10000,50000,100000 --samples 5 \
+  --latency-ms 0,10,50 --concurrency 4,8 --out target/mcp-ladder
+target/release/ket bench --suite mcp --tiers 1000000 --samples 3 \
+  --latency-ms 0,10 --concurrency 4 --out target/mcp-1m
+
+# Fixed-task fine-grained vs grouped replay and @ket/agent microbenchmarks
+KET_BIN=target/release/ket node benchmarks/mcp-latency/run.mjs --mock --latency 0,10,50 --samples 5 --runs 3 --out target/mcp-task
+node benchmarks/mcp-latency/verify.mjs target/mcp-task
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.

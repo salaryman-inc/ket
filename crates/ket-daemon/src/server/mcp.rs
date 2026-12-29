@@ -9,15 +9,17 @@ use super::resources::{self, Subscriptions};
 use super::state::{Dispatcher, Snapshot, Update};
 use super::VERSIONS;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use futures_util::stream;
+use ket_core::{PhaseTimings, PHASE_TIMINGS_HEADER};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
@@ -94,6 +96,18 @@ pub(super) fn routes() -> Router<Arc<Dispatcher>> {
         .layer(Extension(Arc::new(Sessions::default())))
 }
 
+static BENCH_TIMINGS_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable emission of the opt-in `x-ket-phase-timings` HTTP header.
+pub(super) fn set_bench_timings_enabled(enabled: bool) {
+    BENCH_TIMINGS_FLAG.store(enabled, Ordering::Relaxed);
+}
+
+fn bench_timings_enabled() -> bool {
+    BENCH_TIMINGS_FLAG.load(Ordering::Relaxed)
+        || std::env::var_os("KET_BENCH_TIMINGS").is_some_and(|v| v == "1")
+}
+
 async fn request(
     State(state): State<Arc<Dispatcher>>,
     Extension(sessions): Extension<Arc<Sessions>>,
@@ -107,14 +121,15 @@ async fn request(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let emit_timings = bench_timings_enabled();
     let method = req["method"].as_str().unwrap_or_default();
     let mut session_header = HeaderMap::new();
-    let response = if method == "initialize" {
+    let (response, timings) = if method == "initialize" {
         if req.get("id").is_none() || headers.contains_key(SESSION_ID) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let rpc = state
-            .rpc(req)
+        let (rpc, t) = state
+            .rpc_timed(req)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let id = sessions.start(
@@ -127,21 +142,25 @@ async fn request(
             SESSION_ID,
             id.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         );
-        rpc
+        (rpc, t)
     } else {
         let session = sessions.get(&headers, false)?;
         if req.get("id").is_none() || req.get("result").is_some() || req.get("error").is_some() {
             return Ok(StatusCode::ACCEPTED.into_response());
         }
         if method.starts_with("resources/") {
-            resources::rpc(
+            let ser_start = Instant::now();
+            let resp = resources::rpc(
                 &state.snapshot(),
                 &req,
                 &mut session
                     .subscriptions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
+            );
+            let mut t = PhaseTimings::default();
+            t.serialization_us += PhaseTimings::elapsed_us(ser_start);
+            (resp, t)
         } else if method == "tools/call" {
             let prepare_only = is_prepare_only_tool_call(&req);
             if !prepare_only && state.snapshot().disk_changed() {
@@ -149,10 +168,13 @@ async fn request(
             }
             let pre_snapshot = state.snapshot();
             let pre_watermark = pre_snapshot.watermark();
-            let tool_name = req["params"]["name"].as_str().unwrap_or_default().to_owned();
+            let tool_name = req["params"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
             let req_args = req["params"]["arguments"].clone();
-            let mut rpc_resp = state
-                .rpc(req)
+            let (mut rpc_resp, t) = state
+                .rpc_timed(req)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             if !prepare_only && response_allows_notice(&rpc_resp) {
@@ -223,14 +245,21 @@ async fn request(
                     }
                 }
             }
-            rpc_resp
+            (rpc_resp, t)
         } else {
             state
-                .rpc(req)
+                .rpc_timed(req)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         }
     };
+    if emit_timings {
+        if let Ok(encoded) = serde_json::to_string(&timings) {
+            if let Ok(header_val) = HeaderValue::from_str(&encoded) {
+                session_header.insert(HeaderName::from_static(PHASE_TIMINGS_HEADER), header_val);
+            }
+        }
+    }
     let accept = headers
         .get("accept")
         .and_then(|v| v.to_str().ok())
@@ -307,7 +336,8 @@ async fn events(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .contains(&uri)
                     {
-                        let mut message = Event::default().data(resources::updated(&uri).to_string());
+                        let mut message =
+                            Event::default().data(resources::updated(&uri).to_string());
                         if let Some(seq) = seq {
                             message = message.id(seq.to_string());
                         }

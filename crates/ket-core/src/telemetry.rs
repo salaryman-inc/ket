@@ -70,6 +70,82 @@ pub struct TenantGcMetrics {
     pub shredded_scopes_total: u64,
 }
 
+/// Optional HTTP response header emitted only when `KET_BENCH_TIMINGS=1`.
+pub const PHASE_TIMINGS_HEADER: &str = "x-ket-phase-timings";
+
+/// Per-operation microsecond phase breakdown shared across MCP transports,
+/// signing clients, and benchmark instrumentation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseTimings {
+    #[serde(default)]
+    pub queue_us: f64,
+    #[serde(default)]
+    pub transport_us: f64,
+    #[serde(default)]
+    pub serialization_us: f64,
+    #[serde(default)]
+    pub access_check_us: f64,
+    #[serde(default)]
+    pub signing_us: f64,
+    #[serde(default)]
+    pub preparation_us: f64,
+    #[serde(default)]
+    pub verification_us: f64,
+    #[serde(default)]
+    pub retry_us: f64,
+    #[serde(default)]
+    pub storage_us: f64,
+    #[serde(default)]
+    pub snapshot_publish_us: f64,
+    #[serde(default)]
+    pub model_us: f64,
+    #[serde(default)]
+    pub retries: u64,
+    #[serde(default)]
+    pub round_trips: u64,
+    #[serde(default)]
+    pub request_bytes: u64,
+    #[serde(default)]
+    pub response_bytes: u64,
+}
+
+impl PhaseTimings {
+    /// Convert elapsed duration since `start` to microseconds.
+    pub fn elapsed_us(start: Instant) -> f64 {
+        start.elapsed().as_secs_f64() * 1e6
+    }
+
+    /// Accumulate another timing sample into this aggregate.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.queue_us += other.queue_us;
+        self.transport_us += other.transport_us;
+        self.serialization_us += other.serialization_us;
+        self.access_check_us += other.access_check_us;
+        self.signing_us += other.signing_us;
+        self.preparation_us += other.preparation_us;
+        self.verification_us += other.verification_us;
+        self.retry_us += other.retry_us;
+        self.storage_us += other.storage_us;
+        self.snapshot_publish_us += other.snapshot_publish_us;
+        self.model_us += other.model_us;
+        self.retries = self.retries.saturating_add(other.retries);
+        self.round_trips = self.round_trips.saturating_add(other.round_trips);
+        self.request_bytes = self.request_bytes.saturating_add(other.request_bytes);
+        self.response_bytes = self.response_bytes.saturating_add(other.response_bytes);
+    }
+
+    /// Server-side compute duration accounted for by this record.
+    pub fn server_compute_us(&self) -> f64 {
+        self.queue_us
+            + self.access_check_us
+            + self.preparation_us
+            + self.verification_us
+            + self.storage_us
+            + self.serialization_us
+    }
+}
+
 /// Aggregated observability snapshot across solving, verification, conflicts, and security.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,7 +278,10 @@ impl TelemetryCollector {
         causal_conflicts: u64,
         structural_conflicts: u64,
     ) {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.solve_count += 1;
         guard.solve_latency_ms_sum += duration_ms;
         if duration_ms > guard.solve_latency_ms_max {
@@ -226,7 +305,10 @@ impl TelemetryCollector {
         cache_misses: u64,
         ok: bool,
     ) {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.witness_verification_count += 1;
         if !ok {
             guard.witness_failures += 1;
@@ -247,7 +329,10 @@ impl TelemetryCollector {
         reason: impl Into<String>,
         tenant: Option<String>,
     ) {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let category = guard.redaction.redact_text(&category.into());
         let actor = guard.redaction.redact_text(&actor.into());
         let reason = guard.redaction.redact_text(&reason.into());
@@ -321,20 +406,26 @@ impl TelemetryCollector {
         }
         entry.marked_objects = marked_objects;
         entry.marked_bytes = marked_bytes;
-        entry.shredded_scopes_total = entry
-            .shredded_scopes_total
-            .saturating_add(shredded_scopes);
+        entry.shredded_scopes_total = entry.shredded_scopes_total.saturating_add(shredded_scopes);
     }
 
     /// Record a finished OpenTelemetry span after applying the central redaction boundary.
     pub fn record_span(&self, mut span: OtlpSpanRecord) {
-        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         span.name = guard.redaction.redact_text(&span.name);
         span.target = guard.redaction.redact_text(&span.target);
         let sanitized_attrs = span
             .attributes
             .into_iter()
-            .map(|(k, v)| (guard.redaction.redact_text(&k), guard.redaction.redact_text(&v)))
+            .map(|(k, v)| {
+                (
+                    guard.redaction.redact_text(&k),
+                    guard.redaction.redact_text(&v),
+                )
+            })
             .collect();
         span.attributes = sanitized_attrs;
         if guard.spans.len() >= MAX_RETAINED_SPANS {
@@ -364,7 +455,12 @@ impl TelemetryCollector {
                 attributes: s
                     .attributes
                     .iter()
-                    .map(|(k, v)| (guard.redaction.redact_text(k), guard.redaction.redact_text(v)))
+                    .map(|(k, v)| {
+                        (
+                            guard.redaction.redact_text(k),
+                            guard.redaction.redact_text(v),
+                        )
+                    })
                     .collect(),
             })
             .collect()
@@ -372,7 +468,10 @@ impl TelemetryCollector {
 
     /// Capture a point-in-time metrics summary snapshot.
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let solve_avg = if guard.solve_count > 0 {
             guard.solve_latency_ms_sum / guard.solve_count as f64
         } else {
@@ -402,13 +501,13 @@ impl TelemetryCollector {
         };
         let security_denials_total: u64 = guard.security_denials_by_category.values().sum();
 
-        let security_denials_by_category = guard
-            .security_denials_by_category
-            .iter()
-            .fold(BTreeMap::new(), |mut acc, (cat, count)| {
+        let security_denials_by_category = guard.security_denials_by_category.iter().fold(
+            BTreeMap::new(),
+            |mut acc, (cat, count)| {
                 *acc.entry(guard.redaction.redact_text(cat)).or_insert(0) += *count;
                 acc
-            });
+            },
+        );
         let recent_security_denials = guard
             .recent_security_denials
             .iter()
@@ -527,7 +626,10 @@ impl TelemetryCollector {
     pub fn render_prometheus(&self) -> String {
         let snap = self.snapshot();
         let mut out = String::new();
-        let _ = writeln!(out, "# HELP ket_frontier_solve_total Total Frontier solves executed.");
+        let _ = writeln!(
+            out,
+            "# HELP ket_frontier_solve_total Total Frontier solves executed."
+        );
         let _ = writeln!(out, "# TYPE ket_frontier_solve_total counter");
         let _ = writeln!(out, "ket_frontier_solve_total {}", snap.solve_count);
 
@@ -558,7 +660,11 @@ impl TelemetryCollector {
             "# HELP ket_superpositions_total Total superpositions formed during solves."
         );
         let _ = writeln!(out, "# TYPE ket_superpositions_total counter");
-        let _ = writeln!(out, "ket_superpositions_total {}", snap.superpositions_created);
+        let _ = writeln!(
+            out,
+            "ket_superpositions_total {}",
+            snap.superpositions_created
+        );
 
         let _ = writeln!(
             out,
@@ -601,7 +707,11 @@ impl TelemetryCollector {
             "# HELP ket_witness_cache_hits_total Total verification cache hits."
         );
         let _ = writeln!(out, "# TYPE ket_witness_cache_hits_total counter");
-        let _ = writeln!(out, "ket_witness_cache_hits_total {}", snap.witness_cache_hits);
+        let _ = writeln!(
+            out,
+            "ket_witness_cache_hits_total {}",
+            snap.witness_cache_hits
+        );
 
         let _ = writeln!(
             out,
@@ -929,7 +1039,11 @@ where
         };
         match kind {
             "frontier_solve" => {
-                let duration_ms = visitor.f64_fields.get("duration_ms").copied().unwrap_or(0.0);
+                let duration_ms = visitor
+                    .f64_fields
+                    .get("duration_ms")
+                    .copied()
+                    .unwrap_or(0.0);
                 let advanced = visitor
                     .u64_fields
                     .get("advanced_patches")
@@ -950,8 +1064,13 @@ where
                     .get("structural_conflicts")
                     .copied()
                     .unwrap_or(0);
-                self.collector
-                    .record_solve(duration_ms, advanced, superpositions, causal, structural);
+                self.collector.record_solve(
+                    duration_ms,
+                    advanced,
+                    superpositions,
+                    causal,
+                    structural,
+                );
             }
             "witness_verify" => {
                 let total_ms = visitor.f64_fields.get("total_ms").copied().unwrap_or(0.0);

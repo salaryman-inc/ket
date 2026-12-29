@@ -42,3 +42,4 @@ If you want command-by-command usage instructions rather than architecture expla
 - [Storage format, `ket fsck`, upgrades, and recovery](../STORAGE.md)
 - [Git bridge and native filesystem sync](../SYNC.md)
 - [Running and interpreting benchmarks](../BENCHMARKS.md)
+- [Authenticated MCP latency & verified-change benchmark study](mcp-latency-benchmark.md)

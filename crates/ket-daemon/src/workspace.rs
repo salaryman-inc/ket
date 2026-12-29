@@ -2026,6 +2026,7 @@ pub struct KetWorkspaceServer {
     key_home_override: Option<PathBuf>,
     key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
+    pub last_phase_timings: ket_core::PhaseTimings,
 }
 
 impl KetWorkspaceServer {
@@ -2403,6 +2404,7 @@ impl KetWorkspaceServer {
             key_home_override: None,
             key_id: None,
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
+            last_phase_timings: ket_core::PhaseTimings::default(),
         };
 
         if let Some(st) = parsed_state {
@@ -5807,6 +5809,7 @@ impl KetWorkspaceServer {
         };
         let job = self.reconcile(false)?;
         self.enforce_metrics_bounds();
+        let storage_start = Instant::now();
         if let Err(err) = self.persist_metadata() {
             self.clear_staged_webhooks();
             return Err(err);
@@ -5814,6 +5817,7 @@ impl KetWorkspaceServer {
         if checkpoint || self.log.entries.len() > before + 1 {
             self.persist_checkpoint()?;
         }
+        self.last_phase_timings.storage_us += ket_core::PhaseTimings::elapsed_us(storage_start);
         Ok((value, job))
     }
 
@@ -6890,6 +6894,7 @@ impl KetWorkspaceServer {
     }
 
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        self.last_phase_timings = ket_core::PhaseTimings::default();
         check_tool_profile(self.profile, name)?;
         if matches!(
             name,
@@ -6940,13 +6945,26 @@ impl KetWorkspaceServer {
             }
             "ket_proposal_verify" => self.verify_revision(args),
             "ket_check" => {
+                let prep_start = Instant::now();
                 let prepared = {
+                    let lock_start = Instant::now();
                     let _lock = self.lock_current()?;
+                    self.last_phase_timings.queue_us +=
+                        ket_core::PhaseTimings::elapsed_us(lock_start);
                     self.prepare_check_locked(args)?
                 };
+                let prep_total_us = ket_core::PhaseTimings::elapsed_us(prep_start);
+                self.last_phase_timings.preparation_us +=
+                    (prep_total_us - self.last_phase_timings.queue_us).max(0.0);
                 match prepared {
                     PreparedCheck::Immediate(val) => Ok(val),
-                    PreparedCheck::NeedsVerification(job) => Ok(job.execute()),
+                    PreparedCheck::NeedsVerification(job) => {
+                        let ver_start = Instant::now();
+                        let res = job.execute();
+                        self.last_phase_timings.verification_us +=
+                            ket_core::PhaseTimings::elapsed_us(ver_start);
+                        Ok(res)
+                    }
                 }
             }
             "ket_status"
@@ -7105,6 +7123,7 @@ impl KetWorkspaceServer {
                 })
             }
             "ket_search" => {
+                let access_start = Instant::now();
                 let actor_policy = if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
@@ -7113,6 +7132,8 @@ impl KetWorkspaceServer {
                     match self.resolve_actor_authority(actor_id, &args["cert"]) {
                         Ok((_, eff)) => Some(eff.policy),
                         Err((reason, cert_decision)) => {
+                            self.last_phase_timings.access_check_us +=
+                                ket_core::PhaseTimings::elapsed_us(access_start);
                             self.metrics.record("security_rejected", None, actor_id);
                             return Ok(reject_read(&reason, cert_decision));
                         }
@@ -7120,6 +7141,8 @@ impl KetWorkspaceServer {
                 } else {
                     None
                 };
+                self.last_phase_timings.access_check_us +=
+                    ket_core::PhaseTimings::elapsed_us(access_start);
                 let frontier = self.repo.frontier_id();
                 let res = discovery::execute_search(
                     &self.repo.graph,
@@ -7190,6 +7213,7 @@ impl KetWorkspaceServer {
             "ket_read" => {
                 let frontier = self.repo.frontier_id();
                 let context_data = self.build_read_context_data()?;
+                let access_start = Instant::now();
                 let res = self.read_tracking.read_authenticated(
                     &self.repo.graph,
                     &frontier,
@@ -7201,6 +7225,10 @@ impl KetWorkspaceServer {
                             .map(|(kp, eff)| (kp, eff.policy))
                     },
                 )?;
+                if args["actorId"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    self.last_phase_timings.access_check_us +=
+                        ket_core::PhaseTimings::elapsed_us(access_start);
+                }
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
                     self.security.send(
@@ -7316,10 +7344,17 @@ impl KetWorkspaceServer {
                     return Ok(self.reject("", "actorId is required"));
                 };
 
+                let access_start = Instant::now();
                 let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
                     Ok(credentials) => credentials,
-                    Err(rejection) => return Ok(rejection),
+                    Err(rejection) => {
+                        self.last_phase_timings.access_check_us +=
+                            ket_core::PhaseTimings::elapsed_us(access_start);
+                        return Ok(rejection);
+                    }
                 };
+                self.last_phase_timings.access_check_us +=
+                    ket_core::PhaseTimings::elapsed_us(access_start);
 
                 let specs = ket_lang::surgical::parse_change_specs(args, name)?;
                 let intent = args["intent"]
@@ -7377,12 +7412,15 @@ impl KetWorkspaceServer {
                     None => self.repo.tip_patch_ids_at(&effective_base_frontier),
                 };
 
+                let compile_start = Instant::now();
                 let compiled = ket_lang::surgical::compile_change_specs(
                     &self.registry,
                     &bind_graph,
                     &specs,
                     Some(self.object_store.chunk_store()),
                 )?;
+                self.last_phase_timings.preparation_us +=
+                    ket_core::PhaseTimings::elapsed_us(compile_start);
                 if let Err(reason) = edit::postcheck_ops_policy(
                     &bind_graph,
                     &self.repo.graph,
@@ -7520,6 +7558,7 @@ impl KetWorkspaceServer {
                     patch.signature = None;
                     let workspace_id = self.workspace_id();
                     if args["includeBindingContext"] == true {
+                        let ctx_start = Instant::now();
                         let binding_context = binding::build_binding_context(
                             &bind_graph,
                             &workspace_id,
@@ -7531,6 +7570,8 @@ impl KetWorkspaceServer {
                             &compiled.rendered_codes,
                             args,
                         )?;
+                        self.last_phase_timings.preparation_us +=
+                            ket_core::PhaseTimings::elapsed_us(ctx_start);
                         return Ok(json!({
                             "ok": true,
                             "unsignedPatch": patch,
@@ -7551,7 +7592,11 @@ impl KetWorkspaceServer {
                         "authorization": auth,
                     }));
                 }
-                if !verify_patch_signature(&patch, &key) {
+                let sig_verify_start = Instant::now();
+                let sig_ok = verify_patch_signature(&patch, &key);
+                self.last_phase_timings.access_check_us +=
+                    ket_core::PhaseTimings::elapsed_us(sig_verify_start);
+                if !sig_ok {
                     let mut rejection = self.reject(
                         &actor_id,
                         "Missing or invalid ML-DSA-87 clientSignature. Retry with prepareOnly: true and sign the complete unsignedPatch using ket_crypto::sign_patch.",
@@ -7586,12 +7631,14 @@ impl KetWorkspaceServer {
                 }
 
                 self.repo.submit_patch(patch);
+                let solve_start = Instant::now();
                 let (report, quarantined) = self.solve_and_commit_repo(
                     &default_track,
                     Some(patch_id.as_str()),
                     Some(target_track),
                     false,
                 )?;
+                let solve_us = solve_start.elapsed().as_secs_f64() * 1e6;
                 let landed = report.advanced_patch_ids.contains(&patch_id);
                 if !landed && !report.active_superpositions.is_empty() {
                     self.metrics.record("superposition_created", None, &patch_id);
@@ -7601,6 +7648,15 @@ impl KetWorkspaceServer {
                     .iter()
                     .find(|cr| cr.patch_ids.contains(&patch_id));
                 let verification = component.and_then(|cr| cr.verification.clone());
+                if let Some(ref ver) = verification {
+                    if self.last_phase_timings.verification_us == 0.0 && ver.timings.total_ms > 0.0
+                    {
+                        let ver_us = ver.timings.total_ms * 1000.0;
+                        self.last_phase_timings.verification_us += ver_us;
+                    }
+                } else if self.last_phase_timings.verification_us == 0.0 {
+                    self.last_phase_timings.verification_us += solve_us;
+                }
                 let structural_conflicts = component
                     .map_or(&[][..], |cr| cr.structural_conflicts.as_slice());
                 let raw_summary = diagnostics::format_verification_summary(

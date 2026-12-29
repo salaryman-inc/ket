@@ -1,4 +1,5 @@
 use super::{AgentSigner, CertRenewalError};
+use ket_core::{PhaseTimings, PHASE_TIMINGS_HEADER};
 use ket_crypto::ShortLivedCert;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -6,7 +7,7 @@ use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 
 const SESSION: &str = "Mcp-Session-Id";
@@ -240,6 +241,24 @@ impl AgentClient {
         self
     }
 
+    /// Override per-request HTTP timeout before calling `initialize` or issuing requests.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        let config = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_connect(Some(timeout.min(Duration::from_secs(5))))
+            .timeout_global(Some(timeout))
+            .build();
+        self.http = config.into();
+        self
+    }
+
+    /// Clear cached frontier binding context so the next preparation runs cold.
+    pub fn clear_signer_cache(&self) {
+        self.signer.clear_cache();
+    }
+
     /// Current connection state of the background MCP SSE event stream.
     pub fn connection_state(&self) -> ConnectionState {
         ConnectionState::from_u8(self.connection_state.load(Ordering::SeqCst))
@@ -289,6 +308,15 @@ impl AgentClient {
 
     /// Send JSON-RPC requests starting with initialize. Notifications return JSON null.
     pub fn request(&mut self, request: Value) -> Result<Value, String> {
+        self.request_with_timings(request)
+            .map(|(response, _)| response)
+    }
+
+    /// Send one JSON-RPC request and return merged client and optional server phase timings.
+    pub fn request_with_timings(
+        &mut self,
+        request: Value,
+    ) -> Result<(Value, PhaseTimings), String> {
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         let sub_uri = if matches!(
             method.as_str(),
@@ -302,28 +330,51 @@ impl AgentClient {
         if init == self.session.is_some() {
             return Err("Expected one initialization per agent session".into());
         }
-        let result = self.signer.forward(request, |message| {
+        let mut wire_timings = PhaseTimings::default();
+        let (result, mut timings) = self.signer.forward_with_timings(request, |message| {
+            let ser_start = Instant::now();
+            let body = serde_json::to_vec(message).map_err(|e| e.to_string())?;
+            wire_timings.serialization_us += PhaseTimings::elapsed_us(ser_start);
+            wire_timings.request_bytes =
+                wire_timings.request_bytes.saturating_add(body.len() as u64);
+
             let mut post = self
                 .http
                 .post(&self.url)
                 .header("Authorization", &self.auth)
-                .header("Accept", "application/json, text/event-stream");
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json");
             if let Some(id) = &self.session {
                 post = post.header(SESSION, id).header(PROTOCOL, &self.version);
             }
-            let mut response = post.send_json(message).map_err(|e| e.to_string())?;
+            let mut response = post.send(&body).map_err(|e| e.to_string())?;
+            if let Some(header_val) = response
+                .headers()
+                .get(PHASE_TIMINGS_HEADER)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(server_t) = serde_json::from_str::<PhaseTimings>(header_val) {
+                    wire_timings.add_assign(&server_t);
+                }
+            }
             if response.status() == 202 && message.get("id").is_none() {
                 return Ok(Value::Null);
             }
             if response.status() != 200 {
                 return Err(format!("Unexpected daemon response: {}", response.status()));
             }
-            let rpc: Value = response
+            let raw_body = response
                 .body_mut()
                 .with_config()
                 .limit(128 * 1024 * 1024)
-                .read_json()
+                .read_to_vec()
                 .map_err(|e| e.to_string())?;
+            wire_timings.response_bytes = wire_timings
+                .response_bytes
+                .saturating_add(raw_body.len() as u64);
+            let deser_start = Instant::now();
+            let rpc: Value = serde_json::from_slice(&raw_body).map_err(|e| e.to_string())?;
+            wire_timings.serialization_us += PhaseTimings::elapsed_us(deser_start);
             if rpc["id"] != message["id"] || rpc["jsonrpc"] != "2.0" {
                 return Err("Unexpected JSON-RPC response".into());
             }
@@ -343,6 +394,23 @@ impl AgentClient {
             }
             Ok(rpc)
         })?;
+        let raw_send_us = timings.transport_us;
+        timings.transport_us = (raw_send_us - wire_timings.server_compute_us()).max(0.0);
+        timings.queue_us += wire_timings.queue_us;
+        timings.serialization_us += wire_timings.serialization_us;
+        timings.access_check_us += wire_timings.access_check_us;
+        timings.preparation_us += wire_timings.preparation_us;
+        timings.verification_us += wire_timings.verification_us;
+        timings.retry_us += wire_timings.retry_us;
+        timings.storage_us += wire_timings.storage_us;
+        timings.snapshot_publish_us += wire_timings.snapshot_publish_us;
+        timings.retries = timings.retries.saturating_add(wire_timings.retries);
+        timings.request_bytes = timings
+            .request_bytes
+            .saturating_add(wire_timings.request_bytes);
+        timings.response_bytes = timings
+            .response_bytes
+            .saturating_add(wire_timings.response_bytes);
         if let Some(uri) = sub_uri {
             if result["error"].is_null() {
                 let mut subs = self
@@ -552,7 +620,7 @@ impl AgentClient {
                     });
             }
         }
-        Ok(result)
+        Ok((result, timings))
     }
 }
 
