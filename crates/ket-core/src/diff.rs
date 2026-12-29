@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DiffQuery {
+    #[serde(default)]
+    pub recorded: bool,
     pub from: String,
     pub to: String,
     pub module: Option<String>,
@@ -357,8 +359,8 @@ fn compare(
     }
 }
 
-#[derive(Default)]
-struct TextBudget {
+#[derive(Default, Debug)]
+pub struct TextBudget {
     input: u64,
     output: usize,
     work: usize,
@@ -418,7 +420,7 @@ impl TextBudget {
         Ok(text)
     }
 
-    fn hunks(
+    pub fn hunks(
         &mut self,
         a: &SemanticNode,
         b: &SemanticNode,
