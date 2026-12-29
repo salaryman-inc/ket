@@ -58,6 +58,8 @@ pub struct ExternalPluginCapabilities {
     #[serde(default)]
     pub resource: Option<resource::Capabilities>,
     #[serde(default)]
+    pub source_model: Option<String>,
+    #[serde(default)]
     pub structural_merge: Option<String>,
 }
 
@@ -115,13 +117,13 @@ struct ExtractResourcesResponse {
 
 /// Tier-2 external language adapter communicating over versioned stdio JSON-RPC
 /// inside Ket's fail-closed OS sandbox after mandatory `SHA-512` digest verification.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExternalPluginAdapter {
     pin: ExternalLanguagePluginPin,
     runtime: Option<String>,
     runtime_args: Vec<String>,
     sandbox_policy: SandboxPolicy,
-    session: session::Session,
+    session: std::sync::Arc<session::Session>,
     capabilities: OnceLock<ExternalPluginCapabilities>,
 }
 
@@ -151,7 +153,7 @@ impl ExternalPluginAdapter {
             runtime: None,
             runtime_args: Vec::new(),
             sandbox_policy: policy,
-            session: session::Session::default(),
+            session: std::sync::Arc::default(),
             capabilities: OnceLock::new(),
         })
     }
@@ -326,7 +328,7 @@ impl ExternalPluginAdapter {
         serde_json::from_value(reply).map_err(|e| e.to_string())
     }
 
-    fn invoke_rpc(
+    pub(crate) fn invoke_rpc(
         &self,
         method: &str,
         params: &Value,
@@ -419,6 +421,79 @@ impl ExternalPluginAdapter {
         })?;
         Ok((result, output.telemetry))
     }
+    fn project_source_batch(
+        &self,
+        graph: &SemanticGraph,
+        modules: &[&ModuleName],
+    ) -> Result<Vec<ProjectedModule>, String> {
+        let mut nodes = BTreeMap::new();
+        for module in modules {
+            for node in graph.get_nodes_by_module(module).into_iter().filter(|n| {
+                n.language == self.pin.id
+                    && !n.kind.is_polyglot_resource()
+                    && !n.kind.is_secret()
+                    && !n.is_opaque_scope()
+            }) {
+                nodes.insert(&node.id, node);
+                for edge in &node.edges {
+                    if let Some(target) = graph.get_node(&edge.to).filter(|t| {
+                        (t.language == self.pin.id || t.kind.is_polyglot_resource())
+                            && !t.kind.is_secret()
+                            && !t.is_opaque_scope()
+                    }) {
+                        nodes.insert(&target.id, target);
+                    }
+                }
+                for span in &node.symbol_spans {
+                    if let Some(id) = span.target_node_id() {
+                        if let Some(target) = graph.get_node(id).filter(|t| {
+                            (t.language == self.pin.id || t.kind.is_polyglot_resource())
+                                && !t.kind.is_secret()
+                                && !t.is_opaque_scope()
+                        }) {
+                            nodes.insert(&target.id, target);
+                        }
+                    }
+                }
+            }
+        }
+        if nodes.is_empty() {
+            return Ok(vec![]);
+        }
+        let nodes = nodes.into_values().collect::<Vec<_>>();
+        let (mut v, _) = self.invoke_rpc(
+            "plugin/project_files",
+            &json!({"modules":modules,"nodes":nodes}),
+            None,
+        )?;
+        let out: Vec<ProjectedModule> =
+            serde_json::from_value(v["files"].take()).map_err(|e| e.to_string())?;
+        let mut seen = BTreeSet::new();
+        for m in &out {
+            if !modules.contains(&&m.module_name) || !seen.insert(&m.module_name) {
+                return Err("Foreign projection".into());
+            }
+            let path = m.file_path.as_deref().unwrap_or(&m.file_name);
+            ket_core::validate_relative_path(path)?;
+            let assigned = graph
+                .get_nodes_by_module(&m.module_name)
+                .into_iter()
+                .filter(|n| n.language == self.pin.id)
+                .collect::<Vec<_>>();
+            if assigned.is_empty()
+                || !assigned.iter().any(|n| {
+                    let fallback = crate::official::default_path(&self.pin.id, &m.module_name);
+                    let expected = n.file_path.as_deref().unwrap_or(&fallback);
+                    path == expected
+                        || (n.is_body_only()
+                            && path == crate::contract_stub_file_path(&self.pin.id, expected))
+                })
+            {
+                return Err(format!("Plugin returned a foreign projection path {path}"));
+            }
+        }
+        Ok(out)
+    }
     fn batch(&self, method: &str, files: &[Value]) -> Result<Vec<Value>, String> {
         if self.capabilities()?.protocol != V2 {
             return files
@@ -482,6 +557,9 @@ pub(crate) fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[Strin
 }
 
 impl LanguageAdapter for ExternalPluginAdapter {
+    fn source_worker(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<Self>> {
+        Some(self)
+    }
     fn propose_merge(
         &self,
         base: &str,
@@ -553,14 +631,44 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let mut requests = vec![];
         for abs in files {
             let rel = rel_posix(source_dir, abs);
-            let module = file_to_plugin_module(source_dir, abs, &self.pin.extensions);
+            let module = if caps.source_model.as_deref() == Some("ket.source/v1") {
+                crate::official::module(&self.pin.id, &rel)
+                    .unwrap_or_else(|| file_to_plugin_module(source_dir, abs, &self.pin.extensions))
+            } else {
+                file_to_plugin_module(source_dir, abs, &self.pin.extensions)
+            };
             let source = fs::read_to_string(abs).map_err(|e| e.to_string())?;
             requests.push(json!({"filePath":rel,"module":module,"source":source}));
         }
-        for (request, res_val) in requests
-            .iter()
-            .zip(self.batch("plugin/parse_file", &requests)?)
-        {
+        let model = caps.source_model.as_deref() == Some("ket.source/v1");
+        let results = if model {
+            let config = if self.pin.id == "ts" {
+                source_dir.ancestors().take(4).find_map(|d| {
+                    let path = d.join("tsconfig.json");
+                    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                        return None;
+                    }
+                    fs::read_to_string(path)
+                        .ok()
+                        .map(|text| json!({"text":text,"root":rel_posix(d,source_dir)}))
+                })
+            } else {
+                None
+            };
+            let (mut v, _) = self.invoke_rpc(
+                "plugin/parse_files",
+                &json!({"files":requests,"config":config}),
+                None,
+            )?;
+            let items = v["files"]
+                .as_array_mut()
+                .filter(|a| a.len() == requests.len())
+                .ok_or("Malformed source batch")?;
+            std::mem::take(items)
+        } else {
+            self.batch("plugin/parse_file", &requests)?
+        };
+        for (request, res_val) in requests.iter().zip(results) {
             let rel = request["filePath"].as_str().unwrap().to_owned();
             let module = request["module"].as_str().unwrap().to_owned();
             let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
@@ -613,27 +721,32 @@ impl LanguageAdapter for ExternalPluginAdapter {
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String> {
         let caps = self.capabilities()?;
-        let context_nodes: Vec<&SemanticNode> = graph
-            .nodes
-            .values()
-            .filter(|n| {
-                ((caps.protocol != V2 || caps.package_context) && n.language == self.pin.id)
-                    || n.module == input.module
-                    || input.target_node_id.as_deref() == Some(n.id.as_str())
-                    || n.kind.is_polyglot_resource()
-            })
-            .collect();
-        let (res_val, _) = self.invoke_rpc(
-            "plugin/bind_edit",
-            &json!({
-                "module": input.module,
-                "code": input.code,
-                "targetNodeId": input.target_node_id,
-                "behaviorTags": input.behavior_tags,
-                "nodes": context_nodes,
-            }),
-            None,
-        )?;
+        let mut request = json!({
+                "module":input.module,"code":input.code,"targetNodeId":input.target_node_id,"behaviorTags":input.behavior_tags
+        });
+        let (res_val, _) =
+            if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
+                self.session.exchange(
+                    self,
+                    "plugin/bind_edit",
+                    &request,
+                    &self.sandbox_policy,
+                    Some(graph),
+                )?
+            } else {
+                let context_nodes: Vec<_> = graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        ((caps.protocol != V2 || caps.package_context) && n.language == self.pin.id)
+                            || n.module == input.module
+                            || input.target_node_id.as_deref() == Some(n.id.as_str())
+                            || n.kind.is_polyglot_resource()
+                    })
+                    .collect();
+                request["nodes"] = json!(context_nodes);
+                self.invoke_rpc("plugin/bind_edit", &request, None)?
+            };
         let bound: BindEditResponse = serde_json::from_value(res_val).map_err(|e| {
             format!(
                 "Invalid plugin/bind_edit response from \"{}\": {e}",
@@ -658,6 +771,13 @@ impl LanguageAdapter for ExternalPluginAdapter {
         modules: &BTreeSet<ModuleName>,
     ) -> Result<Vec<ProjectedModule>, String> {
         let caps = self.capabilities()?;
+        if caps.source_model.as_deref() == Some("ket.source/v1") {
+            let mut projected = Vec::new();
+            for batch in modules.iter().collect::<Vec<_>>().chunks(32) {
+                projected.extend(self.project_source_batch(graph, batch)?);
+            }
+            return Ok(projected);
+        }
         let mut requests = Vec::new();
         for module in modules {
             let mut mod_nodes: Vec<&SemanticNode> = graph
@@ -707,6 +827,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
     }
 
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
+        if self.id() == "ts"
+            && self.capabilities()?.source_model.as_deref() == Some("ket.source/v1")
+        {
+            let _scope = crate::official::Scope::single(self.clone());
+            return crate::TypeScriptLanguageAdapter.export_to_dir(graph, out_dir);
+        }
         fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         let mut written = Vec::new();
         for m in self.project(graph)? {
@@ -734,6 +860,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
         witnesses: &[Witness],
         policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        if self.capabilities()?.source_model.as_deref() == Some("ket.source/v1") {
+            if let Some(host) = crate::official::host(self.id()) {
+                let _scope = crate::official::Scope::single(self.clone());
+                return host.verify_with_sandbox(graph, witnesses, policy);
+            }
+        }
         let t0 = Instant::now();
         let projected = self.project(graph)?;
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;

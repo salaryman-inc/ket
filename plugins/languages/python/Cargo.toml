@@ -1,0 +1,13 @@
+[package]
+name = "ket-lang-python"
+version = "1.0.0"
+edition.workspace = true
+
+[dependencies]
+ket-core.workspace = true
+ket-lang.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

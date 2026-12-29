@@ -1375,6 +1375,14 @@ pub fn verifier_fingerprint_for_lang(
 ) -> String {
     let mut h = Sha256::new();
     h.update(b"ket-verifier-fp-v1:");
+    for id in lang.split('+') {
+        if let Some(adapter) = crate::official::host(id) {
+            feed_str(
+                &mut h,
+                &adapter.verifier_fingerprint_identity().unwrap_or_default(),
+            );
+        }
+    }
     feed_str(&mut h, kind);
     feed_str(&mut h, lang);
     feed_str(&mut h, &tier.tag());
@@ -1530,6 +1538,12 @@ pub fn verifier_fingerprint_for_suite(
 ) -> String {
     let mut h = Sha256::new();
     h.update(b"ket-suite-verifier-fp-v1:");
+    if let Some(adapter) = crate::official::host(runner.language()) {
+        feed_str(
+            &mut h,
+            &adapter.verifier_fingerprint_identity().unwrap_or_default(),
+        );
+    }
     feed_str(&mut h, &format!("{runner:?}"));
     feed_str(&mut h, &tier.tag());
     feed_str(&mut h, SANDBOX_TIER_TAG);
@@ -2206,7 +2220,7 @@ pub fn expand_local_closure_with_completeness(
                 }
                 let mut resolved_any = false;
                 if node.language == "py" {
-                    let py_mod = crate::py_scope::resolve_py_import_module(base_path, &imp.specifier);
+                    let py_mod = crate::python::resolve_py_import_module(base_path, &imp.specifier);
                     for cand_mod in [py_mod.clone(), format!("{py_mod}____init__")] {
                         for target in graph.get_nodes_by_module(&cand_mod) {
                             resolved_any = true;
@@ -2359,7 +2373,10 @@ pub fn suite_subgraph_nodes(
     seeds.insert(suite_node_id.to_owned());
     let mut needs_full_lang = code_has_dynamic_import(suite_lang, source_code);
     if suite_lang == "ts" || suite_lang == "svelte" {
-        for imp in crate::ts::parse_ts_with_oxc(suite_path, source_code).imports {
+        for imp in crate::ts::imports(suite_path, source_code).unwrap_or_else(|_| {
+            needs_full_lang = true;
+            vec![]
+        }) {
             if !imp.specifier.starts_with('.') {
                 needs_full_lang = true;
                 continue;
@@ -2380,9 +2397,12 @@ pub fn suite_subgraph_nodes(
             }
         }
     } else if suite_lang == "py" {
-        let (imports, _) = crate::python::parse_py_imports(source_code);
+        let imports = crate::python::imports(source_code).unwrap_or_else(|_| {
+            needs_full_lang = true;
+            BTreeMap::new()
+        });
         for (_, (module, _)) in imports {
-            let mod_key = crate::py_scope::resolve_py_import_module(suite_path, &module);
+            let mod_key = crate::python::resolve_py_import_module(suite_path, &module);
             let mut resolved_any = false;
             for cand in [mod_key.clone(), format!("{mod_key}____init__")] {
                 for node in graph.get_nodes_by_module(&cand) {

@@ -101,7 +101,20 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte
+          export KET_BUNDLED_LANGUAGE_DIGESTS
+          KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 packaging/language-digests.py "target/$TARGET/release")
           cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server
+
+      - name: Stage native candidates for the language registry
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: language-candidates-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            target/${{ matrix.target }}/release/ket-lang-*
+            !target/${{ matrix.target }}/release/*.d
+            !target/${{ matrix.target }}/release/*.pdb
 
       - name: Package Unix archives (.tar.gz)
         if: matrix.archive == 'tar.gz'

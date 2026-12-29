@@ -33,7 +33,7 @@ fn partition<'a>(source: &'a str, units: &Units) -> Result<Option<Vec<&'a str>>,
     Ok(Some(parts))
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Proposal {
     Candidate {
@@ -58,6 +58,52 @@ pub fn merge(
         text_merge::validate(input.as_bytes())?;
     }
     let proposal = adapter.propose_merge(base, &writers)?;
+    reconstruct(base, &writers, proposal, |source| {
+        adapter.merge_units(source)
+    })
+}
+
+/// Construct a v2 proposal using the same lossless partitioner as the host.
+/// Empty partitions request independent bounded line reconstruction on the host.
+pub fn propose(
+    base: &str,
+    writers: &[&str],
+    parse: impl Fn(&str) -> Result<Units, String>,
+) -> Result<Proposal, String> {
+    if !(2..=8).contains(&writers.len()) {
+        return Err("Invalid writer count".into());
+    }
+    let code = reconstruct(base, writers, None, &parse)?;
+    let mut units = Vec::new();
+    for text in std::iter::once(base)
+        .chain(writers.iter().copied())
+        .chain(std::iter::once(code.as_str()))
+    {
+        let Units::Structural(ranges) = parse(text)? else {
+            units.clear();
+            break;
+        };
+        if units
+            .first()
+            .is_some_and(|r: &Vec<Range<usize>>| r.len() != ranges.len())
+        {
+            units.clear();
+            break;
+        }
+        units.push(ranges);
+    }
+    if units.is_empty() {
+        units.resize_with(writers.len() + 2, Vec::new);
+    }
+    Ok(Proposal::Candidate { code, units })
+}
+
+fn reconstruct(
+    base: &str,
+    writers: &[&str],
+    proposal: Option<Proposal>,
+    parse: impl Fn(&str) -> Result<Units, String>,
+) -> Result<String, String> {
     let (expected, ranges) = match proposal {
         Some(Proposal::Candidate { code, units }) if units.len() == writers.len() + 2 => {
             (Some(code), units)
@@ -69,8 +115,15 @@ pub fn merge(
     };
     let units = |i: usize, source: &str| match ranges.get(i) {
         Some(spans) => Ok(Units::Structural(spans.clone())),
-        None => adapter.merge_units(source),
+        None => parse(source),
     };
+    if !ranges.is_empty() && ranges.iter().all(Vec::is_empty) {
+        let candidate = lines(base, writers)?;
+        if expected.as_deref() != Some(&candidate) {
+            return Err("Invalid line proposal".into());
+        }
+        return Ok(candidate);
+    }
     let parts = std::iter::once(base)
         .chain(writers.iter().copied())
         .enumerate()
@@ -111,6 +164,12 @@ pub fn merge(
     if expected.is_some() {
         return Err("Inconsistent proposal boundaries".into());
     }
+    let candidate = lines(base, writers)?;
+    parse(&candidate)?;
+    Ok(candidate)
+}
+
+fn lines(base: &str, writers: &[&str]) -> Result<String, String> {
     let candidate = {
         let mut out = writers[0].to_owned();
         for next in &writers[1..] {
@@ -129,7 +188,7 @@ pub fn merge(
         out
     };
     text_merge::validate(candidate.as_bytes())?;
-    adapter.merge_units(&candidate)?;
+
     Ok(candidate)
 }
 

@@ -2,7 +2,7 @@
 //! alpha-renaming projector (supporting decorators, comprehensions, dynamic `global`/`nonlocal`
 //! scopes, lambdas, f-strings, and relative package re-exports).
 
-use crate::registry::BoundSymbol;
+use ket_lang::registry::BoundSymbol;
 use ket_core::{
     normalize_ws_with_spans, render_span_indexed, resolve_template, Contract, Edge, EdgeKind,
     ExternalImport, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode, SpanBindingMode,

@@ -84,6 +84,9 @@ pub trait LanguageAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn source_worker(self: Arc<Self>) -> Option<Arc<crate::ExternalPluginAdapter>> {
+        None
+    }
     fn id(&self) -> &str;
     fn extensions(&self) -> Vec<&str>;
 
@@ -282,6 +285,10 @@ impl LanguageRegistry {
         self.resource_registry.as_ref()
     }
 
+    pub(crate) fn is_package(&self, id: &str) -> bool {
+        self.packages.contains(id)
+    }
+
     pub fn register_lazy<F>(&mut self, id: &str, extensions: &[&str], factory: F)
     where
         F: Fn() -> Arc<dyn LanguageAdapter> + Send + Sync + 'static,
@@ -303,9 +310,21 @@ impl LanguageRegistry {
     where
         F: Fn() -> Result<crate::ExternalPluginAdapter, String> + Send + Sync + 'static,
     {
-        if self.has_adapter(id) || extensions.iter().any(|e| self.ext_to_lang.contains_key(e)) {
+        let replaces =
+            crate::official::matches_package(id, extensions) && !self.external.contains(id);
+        if (!replaces && self.has_adapter(id))
+            || extensions.iter().any(|e| {
+                self.ext_to_lang
+                    .get(e)
+                    .is_some_and(|owner| !replaces || owner != id)
+            })
+        {
             return Err(format!("Ambiguous plugin handler {id}"));
         }
+        self.loaded
+            .get_mut()
+            .map_err(|_| "Registry poisoned")?
+            .remove(id);
         self.packages.insert(id.into());
         self.external.insert(id.into());
         for ext in extensions {
@@ -1080,6 +1099,7 @@ impl LanguageRegistry {
         witnesses: &[Witness],
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        let _workers = crate::official::Scope::enter(self, graph)?;
         let _verify_span = tracing::info_span!(
             "ket.verify",
             mode = "direct",

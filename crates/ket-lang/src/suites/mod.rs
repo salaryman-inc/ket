@@ -171,11 +171,16 @@ fn relative_file(path: &str, specifier: &str) -> Option<String> {
 
 /// Resolve imports against the candidate graph even when files do not yet
 /// exist on disk. Fall back to all matching symbols for ambiguous references.
-fn targets_for(graph: &SemanticGraph, language: &str, path: &str, code: &str) -> BTreeSet<String> {
+fn targets_for(
+    graph: &SemanticGraph,
+    language: &str,
+    path: &str,
+    code: &str,
+) -> Result<BTreeSet<String>, String> {
     let mut targets = BTreeSet::new();
     let mut bound = BTreeSet::new();
     if language == "ts" {
-        for import in crate::ts::parse_ts_with_oxc(path, code).imports {
+        for import in crate::ts::imports(path, code)? {
             let Some(file) = relative_file(path, &import.specifier) else {
                 continue;
             };
@@ -214,7 +219,7 @@ fn targets_for(graph: &SemanticGraph, language: &str, path: &str, code: &str) ->
             }
         }
     } else if language == "py" {
-        for (alias, (module, name)) in crate::python::parse_py_imports(code).0 {
+        for (alias, (module, name)) in crate::python::imports(code)? {
             if let Some(symbol) = graph.find_by_module_and_name(&module.replace('.', "__"), &name) {
                 bound.insert(name);
                 bound.insert(alias);
@@ -232,7 +237,7 @@ fn targets_for(graph: &SemanticGraph, language: &str, path: &str, code: &str) ->
             }
         }
     }
-    targets
+    Ok(targets)
 }
 
 fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
@@ -261,12 +266,12 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
                 node.leading_trivia.as_deref().unwrap_or_default(),
                 render_node_body(node, graph)?
             );
-            ("rs", crate::rust_lang::test_cases(&text))
+            ("rs", crate::rust_lang::test_cases(&text)?)
         } else {
             continue;
         };
         for (selector, code) in cases {
-            let mut targets = targets_for(graph, language, path, &code);
+            let mut targets = targets_for(graph, language, path, &code)?;
             if language != "rs" || node.kind != NodeKind::Statement || targets.is_empty() {
                 targets.insert(node.id.clone());
             }
@@ -346,7 +351,7 @@ fn execute(
 }
 
 impl Runner {
-    const fn language(self) -> &'static str {
+    pub(crate) const fn language(self) -> &'static str {
         match self {
             Self::Vitest | Self::Jest => "ts",
             Self::Pytest => "py",
@@ -667,6 +672,7 @@ impl TestPolicy {
         policy: &SandboxPolicy,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
+        let _workers = crate::official::Scope::enter(registry, candidate)?;
         self.require_trust()?;
         if result.ok {
             plugins::verify(
@@ -796,6 +802,7 @@ impl TestPolicy {
         policy: &SandboxPolicy,
         result: &mut VerificationResult,
     ) -> Result<(), String> {
+        let _workers = crate::official::Scope::enter(registry, graph)?;
         self.require_trust()?;
         if result.ok {
             plugins::verify(

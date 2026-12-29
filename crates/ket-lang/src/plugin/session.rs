@@ -13,6 +13,7 @@ struct Worker {
     policy: SandboxPolicy,
     last: Instant,
     sequence: u64,
+    bind_graph: Option<ket_core::SemanticGraph>,
 }
 
 #[derive(Debug, Default)]
@@ -25,6 +26,17 @@ impl Session {
         method: &str,
         params: &Value,
         policy: &SandboxPolicy,
+    ) -> Result<(Value, SandboxTelemetry), String> {
+        self.exchange(adapter, method, params, policy, None)
+    }
+
+    pub(super) fn exchange(
+        &self,
+        adapter: &ExternalPluginAdapter,
+        method: &str,
+        params: &Value,
+        policy: &SandboxPolicy,
+        graph: Option<&ket_core::SemanticGraph>,
     ) -> Result<(Value, SandboxTelemetry), String> {
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         let mut worker = if let Some(old) = guard
@@ -67,31 +79,105 @@ impl Session {
                 policy: policy.clone(),
                 last: Instant::now(),
                 sequence: 0,
+                bind_graph: None,
             }
         };
         worker.sequence += 1;
-        let line = json!({"jsonrpc":"2.0","id":worker.sequence,"method":method,"params":params})
-            .to_string();
-        let response = worker.child.exchange(line, policy.timeout)?;
-        if response.len() > policy.max_output_bytes {
-            return Err("Oversized plugin response".into());
+        let mut request =
+            json!({"jsonrpc":"2.0","id":worker.sequence,"method":method,"params":params});
+        if let Some(graph) = graph {
+            let context = &mut request["params"];
+            let visible = |n: &ket_core::SemanticNode| {
+                (n.language == adapter.pin.id || n.kind.is_polyglot_resource())
+                    && !n.kind.is_secret()
+                    && !n.is_opaque_scope()
+            };
+            if let Some(prev) = &worker.bind_graph {
+                let changed = prev.diff_node_ids(graph);
+                let mut updated = Vec::new();
+                let mut removed = Vec::new();
+                for id in changed {
+                    if let Some(n) = graph.get_node(&id).filter(|n| visible(n)) {
+                        updated.push(n);
+                    } else if prev.get_node(&id).is_some_and(visible) {
+                        removed.push(id);
+                    }
+                }
+                context["upsert"] = json!(updated);
+                context["remove"] = json!(removed);
+            } else {
+                context["nodes"] = json!(graph
+                    .nodes
+                    .values()
+                    .filter(|n| visible(n))
+                    .collect::<Vec<_>>());
+            }
+            worker.bind_graph = Some(graph.clone());
         }
-        let envelope: Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
-        if envelope["jsonrpc"] != "2.0"
-            || envelope["id"] != worker.sequence
-            || !envelope["error"].is_null()
-        {
-            return Err(format!("Invalid or rejected plugin response for {method}"));
+        let start = Instant::now();
+        let mut result = worker.reply(&request, policy, start)?;
+        if method == "plugin/parse_files" && result["more"] == true {
+            let expected = params["files"]
+                .as_array()
+                .ok_or("Missing input files")?
+                .len();
+            let mut files = Vec::new();
+            loop {
+                let page = result["files"].as_array_mut().ok_or("Invalid parse page")?;
+                if page.is_empty() || page.len() > expected.saturating_sub(files.len()) {
+                    return Err("Invalid parse page length".into());
+                }
+                files.append(page);
+                if result["more"] != true {
+                    break;
+                }
+                worker.sequence += 1;
+                let next = json!({"jsonrpc":"2.0","id":worker.sequence,"method":"plugin/parse_next","params":{}});
+                result = worker.reply(&next, policy, start)?;
+            }
+            result["files"] = Value::Array(files);
         }
-        let result = envelope
-            .get("result")
-            .ok_or("Missing plugin result")?
-            .clone();
         worker.last = Instant::now();
         let telemetry = worker.child.telemetry().clone();
         if !policy.bypass_verification_cache && !policy.has_redactions() {
             *guard = Some(worker);
         }
         Ok((result, telemetry))
+    }
+}
+
+impl Worker {
+    fn reply(
+        &mut self,
+        request: &Value,
+        policy: &SandboxPolicy,
+        start: Instant,
+    ) -> Result<Value, String> {
+        let line = request.to_string();
+        let response = self
+            .child
+            .exchange(line, policy.timeout.saturating_sub(start.elapsed()))?;
+        if response.len() > policy.max_output_bytes {
+            return Err("Oversized plugin response".into());
+        }
+        let mut envelope: Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
+        if envelope["jsonrpc"] != "2.0"
+            || envelope["id"] != self.sequence
+            || !envelope["error"].is_null()
+        {
+            let method = &request["method"];
+            let detail: String = envelope["error"]["message"]
+                .as_str()
+                .unwrap_or("invalid envelope")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(256)
+                .collect();
+            return Err(format!("Invalid or rejected plugin response for {method}: {detail}"));
+        }
+        envelope
+            .get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| "Missing plugin result".into())
     }
 }

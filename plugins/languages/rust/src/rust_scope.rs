@@ -1,7 +1,7 @@
 //! Real `syn` + `proc-macro2` AST parser, scope-aware span binder, and capture-avoiding
 //! projector for lossless Rust semantic nodes.
 
-use crate::registry::BoundSymbol;
+use ket_lang::registry::BoundSymbol;
 use ket_core::{
     normalize_ws_with_spans, render_span_indexed, resolve_template, Contract, Edge, EdgeKind,
     ExternalImport, ModuleName, NodeId, NodeKind, SemanticGraph, SemanticNode, SpanBindingMode,
