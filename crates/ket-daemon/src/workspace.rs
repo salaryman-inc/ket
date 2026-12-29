@@ -34,8 +34,9 @@ pub(crate) use discovery::{
 };
 pub(crate) use read::{
     classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
-    reject_read, render_safe_node_code, resolve_symbol_alias, NodeReadAccess, ReadContextData,
-    ReadTracking, WitnessSummary,
+    reject_read, render_safe_node_code, resolve_symbol_alias, DiscoveredWitnessIndex,
+    NodeReadAccess, ReadContextData, ReadContextRef, ReadTracking, RegisteredWitnesses,
+    WitnessSummary,
 };
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
@@ -2013,7 +2014,7 @@ pub struct KetWorkspaceServer {
     patch_counter: usize,
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
-    cached_discovered_witnesses: RefCell<Option<(String, Vec<ket_core::Witness>)>>,
+    cached_discovered_witnesses: RefCell<Option<(String, Arc<DiscoveredWitnessIndex>)>>,
     pub(crate) read_tracking: ReadTracking,
     warm_verifiers: Arc<WarmVerificationPool>,
     pub verification_cache: VerificationCache,
@@ -5878,11 +5879,13 @@ impl KetWorkspaceServer {
             registry.formatters.clone_from(&self.registry.formatters);
             registry.extend_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
+            self.invalidate_discovered_witnesses_cache();
         } else if self.registry.has_portable_packages() {
             let mut registry = create_default_language_registry();
             registry.formatters.clone_from(&self.registry.formatters);
             registry.set_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
+            self.invalidate_discovered_witnesses_cache();
         }
         Ok(())
     }
@@ -7038,16 +7041,22 @@ impl KetWorkspaceServer {
         }
     }
 
-    pub(crate) fn discovered_witnesses_cached(&self) -> Result<Vec<Witness>, String> {
+    pub(crate) fn invalidate_discovered_witnesses_cache(&self) {
+        self.cached_discovered_witnesses.replace(None);
+    }
+
+    pub(crate) fn discovered_witnesses_cached(&self) -> Result<Arc<DiscoveredWitnessIndex>, String> {
         let root = self.repo.graph.merkle_root_hex();
         if let Some((cached_root, cached)) = self.cached_discovered_witnesses.borrow().as_ref() {
             if cached_root == &root {
-                return Ok(cached.clone());
+                return Ok(Arc::clone(cached));
             }
         }
-        let discovered = ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)?;
+        let discovered = Arc::new(DiscoveredWitnessIndex::from_witnesses(
+            ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)?,
+        ));
         self.cached_discovered_witnesses
-            .replace(Some((root, discovered.clone())));
+            .replace(Some((root, Arc::clone(&discovered))));
         Ok(discovered)
     }
 
@@ -7230,7 +7239,7 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn build_read_context_data(&self) -> Result<ReadContextData, String> {
-        let mut witnesses: Vec<WitnessSummary> = self
+        let registered_witnesses: Vec<WitnessSummary> = self
             .repo
             .registered_witnesses
             .iter()
@@ -7242,19 +7251,12 @@ impl KetWorkspaceServer {
                 status: "verified",
             })
             .collect();
-        for w in self.discovered_witnesses_cached()? {
-            witnesses.push(WitnessSummary {
-                id: w.id,
-                description: w.description,
-                target_nodes: w.target_nodes,
-                kind: "discovered",
-                status: "discovered",
-            });
-        }
+        let discovered_witnesses = self.discovered_witnesses_cached()?;
         Ok(ReadContextData {
             active_superpositions: self.repo.active_superpositions.clone(),
             active_causal_conflicts: self.repo.active_causal_conflicts.clone(),
-            witnesses,
+            registered_witnesses,
+            discovered_witnesses,
             finality: self.finality.clone(),
         })
     }
@@ -7340,8 +7342,11 @@ impl KetWorkspaceServer {
                         .iter()
                         .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
                         .collect::<Vec<_>>(),
-                    "testWitnesses": ket_lang::suites::all_witnesses(&self.registry,&self.repo.graph)?
-                        .iter().map(|w| json!({"id": w.id, "targetNodes": w.target_nodes})).collect::<Vec<_>>(),
+                    "testWitnesses": self.discovered_witnesses_cached()?
+                        .summaries
+                        .iter()
+                        .map(|w| json!({"id": w.id, "targetNodes": w.target_nodes}))
+                        .collect::<Vec<_>>(),
                 });
                 if name == "ket_explore" {
                     let mut result = discovery::build_explore_response(
@@ -7471,7 +7476,14 @@ impl KetWorkspaceServer {
             }
             "ket_read" => {
                 let frontier = self.repo.frontier_id();
-                let context_data = self.build_read_context_data()?;
+                let context_ref = ReadContextRef {
+                    active_superpositions: &self.repo.active_superpositions,
+                    active_causal_conflicts: &self.repo.active_causal_conflicts,
+                    registered_witnesses: RegisteredWitnesses::Index(
+                        &self.repo.registered_witnesses,
+                    ),
+                    finality: &self.finality,
+                };
                 let access_start = Instant::now();
                 let mut cred_us = 0.0;
                 let mut cert_hit = None;
@@ -7480,7 +7492,8 @@ impl KetWorkspaceServer {
                     &frontier,
                     args,
                     unix_now_secs(),
-                    &context_data,
+                    context_ref,
+                    || self.discovered_witnesses_cached(),
                     |actor, req_args| {
                         let cred_start = Instant::now();
                         let r = self.resolve_actor_authority_from_args(actor, req_args);
@@ -11629,4 +11642,140 @@ pub fn export_frontier_to_git_with_options(
     options: &crate::git::GitExportOptions,
 ) -> Result<(String, usize, bool), String> {
     crate::git::export_with_options(server, git_dir, options)
+}
+
+#[cfg(test)]
+mod read_witness_cache_tests {
+    use super::*;
+
+    #[test]
+    fn lazy_witness_discovery_skips_non_context_reads_and_reuses_indexed_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn target_fn(x: i32) -> i32 { x + 1 }\n\
+             pub fn other_fn(x: i32) -> i32 { x * 2 }\n\
+             #[test]\n\
+             fn test_target_fn() { assert_eq!(target_fn(1), 2); }\n",
+        )
+        .unwrap();
+
+        let _initial = KetWorkspaceServer::new(dir.path(), None, McpProfile::Agent).unwrap();
+        let mut reopened = KetWorkspaceServer::new(dir.path(), None, McpProfile::Agent).unwrap();
+
+        assert!(
+            reopened.cached_discovered_witnesses.borrow().is_none(),
+            "reopen must not eagerly discover witnesses during startup"
+        );
+
+        let search = reopened
+            .call_tool("ket_search", &json!({ "query": "target_fn", "limit": 5 }))
+            .unwrap();
+        assert_eq!(search["count"], 2);
+        assert!(
+            reopened.cached_discovered_witnesses.borrow().is_none(),
+            "ket_search must not trigger witness discovery"
+        );
+
+        let no_ctx = reopened
+            .call_tool(
+                "ket_read",
+                &json!({ "symbol": "lib::other_fn", "includeContext": false }),
+            )
+            .unwrap();
+        assert_eq!(no_ctx["ok"], true);
+        assert!(
+            reopened.cached_discovered_witnesses.borrow().is_none(),
+            "includeContext=false read must not trigger witness discovery"
+        );
+
+        let file_view = reopened
+            .call_tool("ket_read", &json!({ "file": "src/lib.rs" }))
+            .unwrap();
+        assert_eq!(file_view["ok"], true);
+        assert!(
+            reopened.cached_discovered_witnesses.borrow().is_none(),
+            "file view read must not trigger witness discovery"
+        );
+
+        let bob = ActorKeyPair::generate("bob").unwrap();
+        reopened.register_public_key_agent(
+            "bob",
+            &bob.public_key_b64,
+            CapabilityPolicy {
+                allowed_read_modules: vec!["only_other".to_string()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        let denied = reopened
+            .call_tool(
+                "ket_read",
+                &json!({ "actorId": "bob", "symbol": "lib::target_fn" }),
+            )
+            .unwrap();
+        assert_eq!(denied["status"], "security_rejected");
+        assert!(
+            reopened.cached_discovered_witnesses.borrow().is_none(),
+            "denied read must not trigger witness discovery"
+        );
+
+        let ctx_read = reopened
+            .call_tool("ket_read", &json!({ "symbol": "lib::target_fn" }))
+            .unwrap();
+        assert_eq!(ctx_read["ok"], true);
+        let witnesses = ctx_read["context"]["witnesses"].as_array().unwrap();
+        assert_eq!(witnesses.len(), 1);
+        assert_eq!(witnesses[0]["id"], "suite:src/lib.rs:test_target_fn");
+
+        let cached_first = reopened
+            .cached_discovered_witnesses
+            .borrow()
+            .as_ref()
+            .map(|(_, idx)| Arc::clone(idx))
+            .expect("cache populated after context read");
+
+        let explore = reopened.call_tool("ket_explore", &json!({})).unwrap();
+        assert_eq!(explore["ok"], true);
+        let cached_after_explore = reopened
+            .cached_discovered_witnesses
+            .borrow()
+            .as_ref()
+            .map(|(_, idx)| Arc::clone(idx))
+            .expect("cache retained across explore");
+        assert!(
+            Arc::ptr_eq(&cached_first, &cached_after_explore),
+            "ket_explore and subsequent reads must reuse the indexed witness cache"
+        );
+
+        let mut added_test = reopened
+            .repo
+            .graph
+            .find_by_module_and_name("lib", "test_target_fn")
+            .unwrap()
+            .clone();
+        added_test.id = "rs_fn_lib_test_other_fn".to_string();
+        added_test.name = "test_other_fn".to_string();
+        added_test.body = "fn test_other_fn() { assert_eq!(other_fn(2), 4); }".to_string();
+        added_test.symbol_spans.clear();
+        reopened.repo.graph.upsert_node(added_test);
+
+        let after_mutation = reopened
+            .call_tool("ket_read", &json!({ "symbol": "lib::other_fn" }))
+            .unwrap();
+        let other_witnesses = after_mutation["context"]["witnesses"].as_array().unwrap();
+        assert!(
+            other_witnesses
+                .iter()
+                .any(|w| w["id"] == "suite:src/lib.rs:test_other_fn"),
+            "graph mutation must invalidate cached witnesses via Merkle root: {after_mutation}"
+        );
+        let cached_after_mutation = reopened
+            .cached_discovered_witnesses
+            .borrow()
+            .as_ref()
+            .map(|(_, idx)| Arc::clone(idx))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&cached_first, &cached_after_mutation));
+    }
 }

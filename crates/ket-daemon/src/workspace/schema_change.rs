@@ -659,6 +659,7 @@ impl KetWorkspaceServer {
         registry.extend_opaque_paths(&self.superposition_policy.opaque_paths);
         registry.formatters.clone_from(&self.registry.formatters);
         let original = std::mem::replace(&mut self.registry, std::sync::Arc::new(registry));
+        self.invalidate_discovered_witnesses_cache();
         let outcome = self.land_ops_locked(
             &signer.actor_id,
             &receipt.encode()?,
@@ -669,6 +670,7 @@ impl KetWorkspaceServer {
         );
         if !matches!(outcome, Ok(LensPatchOutcome::Landed { .. })) {
             self.registry = original;
+            self.invalidate_discovered_witnesses_cache();
         }
         let outcome = outcome?;
         let LensPatchOutcome::Landed { patch_id, .. } = outcome else {

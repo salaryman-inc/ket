@@ -1598,6 +1598,17 @@ impl SemanticGraph {
             .collect()
     }
 
+    /// Visit all nodes with symbol `name` via the symbol index without allocating intermediate collections.
+    pub fn visit_nodes_by_name(&self, name: &str, mut f: impl FnMut(&SemanticNode)) {
+        if let Some(ids) = self.by_name.get(name) {
+            ids.visit_keys(|id| {
+                if let Some(node) = self.nodes.get(id) {
+                    f(node);
+                }
+            });
+        }
+    }
+
     /// Lookup a node by `(module, name)` via the symbol index.
     pub fn find_by_module_and_name(&self, module: &str, name: &str) -> Option<&SemanticNode> {
         let ids = self.by_name.get(name)?;

@@ -1366,7 +1366,7 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
             &operator,
             None,
             &short_approver.public_only(),
-            1,
+            3600,
             vec!["*".to_string()],
             CertScope {
                 allowed_modules: vec!["*".to_string()],
@@ -1389,7 +1389,19 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
         &short_approver,
     );
     assert_eq!(short_apr_ok["ok"], true, "{short_apr_ok}");
-    std::thread::sleep(Duration::from_secs(2));
+
+    let mut expired = short_cert;
+    expired.not_after = expired.not_before - 1;
+    expired.not_before = expired.not_after - 3600;
+    let expired = ket_crypto::sign_cert(&operator, expired).unwrap();
+    assert!(matches!(
+        ws.verify_agent_cert(&expired),
+        Err(ket_crypto::CertDecision::DeniedExpired { .. })
+    ));
+    ws.access
+        .issued_certs
+        .insert(expired.cert_id.clone(), expired);
+    ws.persist_all().unwrap();
     let integrate_after_expiry = signed_call(
         &mut ws,
         "ket_integrate",
@@ -1403,6 +1415,12 @@ fn cert_issuance_never_grants_operator_full_and_rechecks_cert_scope_expiry_and_c
     assert_eq!(
         integrate_after_expiry["status"], "security_rejected",
         "ket_integrate must re-verify approver cert expiry: {integrate_after_expiry}"
+    );
+    assert!(
+        integrate_after_expiry["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("requires approval")),
+        "{integrate_after_expiry}"
     );
 }
 
