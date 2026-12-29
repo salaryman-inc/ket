@@ -105,8 +105,11 @@ fn record_read_tracks_stale_read_dep_conflict_on_check_and_land_consistent_with_
     let lens_a = h.spawn_lens("agent-a", "agent-a");
     let lens_b = h.spawn_lens("agent-b", "agent-b");
 
+    h.ket(&h.root, &["daemon", "stop"]);
     let lock_path = h.root.join(".ket/lock");
-    let _ = fs::remove_file(&lock_path);
+    if lock_path.exists() {
+        fs::remove_file(&lock_path).unwrap();
+    }
     let fp_before = WorkspaceDirFingerprint::capture(&h.root);
 
     let out = h.invoke(
