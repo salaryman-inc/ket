@@ -338,12 +338,14 @@ STAGED_BIN="${INSTALL_DIR}/.ket.tmp.$$"
 cp "${EXTRACT_DIR}/ket" "$STAGED_BIN"
 chmod 0755 "$STAGED_BIN"
 mv -f "$STAGED_BIN" "${INSTALL_DIR}/ket"
-if tar -tzf "$ARCHIVE_PATH" | grep -qx ket-lang-hcl; then
-    tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" ket-lang-hcl
-    cp "${EXTRACT_DIR}/ket-lang-hcl" "$STAGED_BIN"
-    chmod 0755 "$STAGED_BIN"
-    mv -f "$STAGED_BIN" "${INSTALL_DIR}/ket-lang-hcl"
-fi
+for worker in ket-lang-hcl ket-lang-container ket-lang-kubernetes; do
+    if tar -tzf "$ARCHIVE_PATH" | grep -qx "${worker}"; then
+        tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" "${worker}"
+        cp "${EXTRACT_DIR}/${worker}" "$STAGED_BIN"
+        chmod 0755 "$STAGED_BIN"
+        mv -f "$STAGED_BIN" "${INSTALL_DIR}/${worker}"
+    fi
+done
 
 printf 'Installed ket (%s) to %s/ket\n' "$VERSION" "$INSTALL_DIR"
 

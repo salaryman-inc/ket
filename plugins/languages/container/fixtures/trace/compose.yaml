@@ -1,0 +1,16 @@
+services:
+  api:
+    build: {context: ., target: runtime}
+    image: registry.invalid/api:edge
+    networks: [internal]
+    depends_on: [db]
+    volumes: [cache:/cache]
+    environment: {PASSWORD: PRIVATE_SENTINEL}
+  db:
+    image: postgres:16
+  invalid:
+    image: user:PRIVATE_SENTINEL@registry.invalid/foo
+networks:
+  internal: {}
+volumes:
+  cache: {}

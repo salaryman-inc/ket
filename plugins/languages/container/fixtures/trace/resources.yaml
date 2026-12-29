@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Secret
+metadata: {name: auth, namespace: blue}
+stringData: {password: PRIVATE_SENTINEL}
+data: {token: PRIVATE_SENTINEL}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: runner, namespace: blue}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: settings, namespace: blue}
+data: {config: PRIVATE_SENTINEL}
+---
+apiVersion: example.invalid/v1
+kind: Unsupported
+metadata: {name: PRIVATE_SENTINEL}

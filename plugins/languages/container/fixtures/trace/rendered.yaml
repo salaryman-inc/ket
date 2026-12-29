@@ -1,0 +1,35 @@
+---
+# Source: chart/templates/api.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: blue}
+spec:
+  template:
+    metadata: {labels: {app: api, tier: web}}
+    spec:
+      serviceAccountName: runner
+      volumes:
+        - name: config
+          configMap: {name: settings}
+      containers:
+        - name: api
+          image: registry.invalid/api:edge
+          ports: [{containerPort: 8080, name: http}]
+          env:
+            - {name: TOKEN, value: PRIVATE_SENTINEL}
+            - name: USER
+              valueFrom: {secretKeyRef: {name: auth, key: PRIVATE_SENTINEL}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: canary, namespace: blue, labels: {app: api, tier: web}}
+spec:
+  containers:
+    - name: canary
+      image: registry.invalid/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: api, namespace: green, labels: {app: api, tier: web}}
+spec:
+  containers: [{name: api, image: other:v2}]
