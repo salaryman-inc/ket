@@ -1549,10 +1549,27 @@ mod tests {
 
     #[test]
     fn delayed_first_read_allows_second_independent_read_to_finish_first() {
-        let transport = ScriptedTransport::new(|req, _| {
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let written = Arc::clone(&output);
+        let (started, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let transport = ScriptedTransport::new(move |req, _| {
             let id = req["id"].clone();
+            let timeout = Duration::from_secs(5);
             if id == 1 {
-                thread::sleep(Duration::from_millis(120));
+                started.send(()).unwrap();
+                let deadline = std::time::Instant::now() + timeout;
+                while !written.lock().unwrap().contains(&b'\n') {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("second response did not arrive".into());
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(timeout)
+                    .map_err(|e| e.to_string())?;
             }
             Ok(json!({"jsonrpc":"2.0","id":id,"result":{"ok":true}}))
         });
@@ -1561,7 +1578,6 @@ mod tests {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"slow"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"fast"}}}),
         );
-        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
         let cfg = DispatchConfig {
             max_concurrent_reads: 4,
             ..DispatchConfig::default()
