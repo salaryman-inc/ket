@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 
+mod interfaces;
 mod packages;
 
 pub const UNAVAILABLE: &str =
@@ -253,6 +254,7 @@ impl Index {
             out.gaps.remove("incomplete_links");
         } else {
             packages::extend(graph, &mut out);
+            interfaces::extend(graph, &mut out);
         }
         out
     }
