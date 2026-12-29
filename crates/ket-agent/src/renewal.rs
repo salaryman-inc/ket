@@ -1158,10 +1158,23 @@ impl CredentialManager {
         }
     }
 
-    pub(crate) fn acquire_in_flight_guard(&self) -> RwLockReadGuard<'_, ()> {
-        self.rotation_gate
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Pin the credential through a request. Issuance itself can revoke the prior certificate.
+    pub(crate) fn pin_for_request(
+        &self,
+    ) -> Result<(ShortLivedCert, RwLockReadGuard<'_, ()>), String> {
+        loop {
+            let cert = self.active_cert_for_request()?;
+            let gate = self
+                .rotation_gate
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(err) = self.terminal_error() {
+                return Err(err.format_diagnostic());
+            }
+            if self.current_cert().cert_id == cert.cert_id {
+                return Ok((cert, gate));
+            }
+        }
     }
 
     pub(crate) fn needs_renewal_now(&self) -> bool {
@@ -1286,6 +1299,10 @@ impl CredentialManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let _rotation_barrier = self
+            .rotation_gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (ctx, pinned_cas, existing_crls) = {
             let guard = self
                 .state
@@ -1342,10 +1359,6 @@ impl CredentialManager {
             }
         };
 
-        let _rotation_barrier = self
-            .rotation_gate
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self
             .state
             .write()

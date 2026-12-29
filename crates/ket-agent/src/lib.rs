@@ -543,6 +543,8 @@ impl AgentSigner {
         }
         args["cert"] = json!(active_cert);
         if proposal {
+            let (active_cert, _gate) = self.credentials.pin_for_request()?;
+            args["cert"] = json!(active_cert);
             if !args["signature"].is_null() || !args["nonce"].is_null() {
                 return Err("The proxy manages proposal signatures".into());
             }
@@ -610,15 +612,8 @@ impl AgentSigner {
             return Ok((resp, timings));
         }
         if read {
-            let resp = loop {
-                let active_cert = self.credentials.active_cert_for_request()?;
-                let _gate = self.credentials.acquire_in_flight_guard();
-                if let Some(err) = self.credentials.terminal_error() {
-                    return Err(err.format_diagnostic());
-                }
-                if self.credentials.current_cert().cert_id != active_cert.cert_id {
-                    continue;
-                }
+            let resp = {
+                let (active_cert, _gate) = self.credentials.pin_for_request()?;
                 let args = &mut request["params"]["arguments"];
                 args["actorId"] = json!(active_cert.actor_id);
                 args["cert"] = json!(active_cert);
@@ -634,7 +629,7 @@ impl AgentSigner {
                 timings.signing_us += PhaseTimings::elapsed_us(sign_start);
                 args["timestamp"] = json!(now);
                 args["readSignature"] = json!(sig);
-                break timed_send(&request, &mut timings)?;
+                timed_send(&request, &mut timings)?
             };
             if response_indicates_revocation(&resp) {
                 self.clear_cache();
@@ -642,19 +637,12 @@ impl AgentSigner {
             return Ok((resp, timings));
         }
         if !edit && !resolve {
-            let resp = loop {
-                let active_cert = self.credentials.active_cert_for_request()?;
-                let _gate = self.credentials.acquire_in_flight_guard();
-                if let Some(err) = self.credentials.terminal_error() {
-                    return Err(err.format_diagnostic());
-                }
-                if self.credentials.current_cert().cert_id != active_cert.cert_id {
-                    continue;
-                }
+            let resp = {
+                let (active_cert, _gate) = self.credentials.pin_for_request()?;
                 let args = &mut request["params"]["arguments"];
                 args["actorId"] = json!(active_cert.actor_id);
                 args["cert"] = json!(active_cert);
-                break timed_send(&request, &mut timings)?;
+                timed_send(&request, &mut timings)?
             };
             if response_indicates_revocation(&resp) {
                 self.clear_cache();
@@ -666,7 +654,7 @@ impl AgentSigner {
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
             }
-            let latest_cert = self.credentials.active_cert_for_request()?;
+            let (latest_cert, prepare_gate) = self.credentials.pin_for_request()?;
             let cache_hint = self.cache.lock().unwrap().hint();
             let args = &mut request["params"]["arguments"];
             let args_map = args.as_object_mut().unwrap();
@@ -704,7 +692,8 @@ impl AgentSigner {
             let next_cache = self.validate(args, &patch, &mut prepared, resolve)?;
             *self.cache.lock().unwrap() = next_cache;
             timings.preparation_us += PhaseTimings::elapsed_us(prep_local_start);
-            let commit_cert = self.credentials.active_cert_for_request()?;
+            drop(prepare_gate);
+            let (commit_cert, _commit_gate) = self.credentials.pin_for_request()?;
             let sign_start = Instant::now();
             let signature = sign_patch(&mut patch, &self.key)?;
             timings.signing_us += PhaseTimings::elapsed_us(sign_start);
