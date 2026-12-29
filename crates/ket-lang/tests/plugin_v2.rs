@@ -106,3 +106,97 @@ fn host_reconstructs_proposals_and_rejects_malformed_or_slow_replies() {
     }
     assert_eq!(merge("ab").unwrap(), "AB");
 }
+
+#[test]
+fn rejects_oversized_unpaged_and_malformed_indexed_pages_with_file_errors() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let script_path = script_dir.path().join("hostile_v2.py");
+    let script = r#"import json, sys
+
+state = []
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req["method"]
+    p = req["params"]
+    if m == "plugin/capabilities":
+        res = {"protocol": "ket.plugin/v2", "id": "bad", "extensions": [".bad"], "spanIndexed": True, "packageContext": True}
+    elif m == "plugin/parse_files":
+        mode = p["files"][0]["source"].strip()
+        if mode == "oversized":
+            res = {"files": [{"nodes": [{"id": "n1", "module": "a", "filePath": "a.bad", "name": "a", "kind": "function", "language": "bad", "body": "x" * 8192, "exported": True, "isDefaultExport": False, "spanIndexed": True, "symbolSpans": []}]}]}
+        elif mode == "omit_second":
+            res = {"files": [{"fileIndex": 0, "nodes": [], "complete": True}], "more": False}
+        elif mode == "out_of_order":
+            res = {"files": [{"fileIndex": 1, "nodes": [], "complete": True}], "more": True}
+            state = [{"files": [{"fileIndex": 0, "nodes": [], "complete": True}], "more": False}]
+        elif mode == "no_progress":
+            res = {"files": [{"fileIndex": 0, "nodes": [], "complete": False}], "more": True}
+        elif mode == "truncated_chunk":
+            res = {"nodeChunk": {"fileIndex": 0, "encoding": "base64", "data": "e30=", "done": False, "fileComplete": False}, "more": False}
+        elif mode == "crash":
+            sys.stderr.write("fatal test worker crash\n")
+            sys.stderr.flush()
+            sys.exit(42)
+        else:
+            res = {"files": [{"nodes": []} for _ in p["files"]]}
+    elif m == "plugin/parse_next":
+        res = state.pop(0) if state else {"files": [], "more": False}
+    else:
+        res = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+"#;
+    fs::write(&script_path, script).unwrap();
+    let pin = ExternalLanguagePluginPin {
+        id: "bad".into(),
+        extensions: vec![".bad".into()],
+        entry_path: script_path.display().to_string(),
+        expected_sha512: ket_lang::sha512_hex(script.as_bytes()),
+    };
+
+    let run_case = |files: &[(&str, &str)]| -> String {
+        let mut registry = create_default_language_registry();
+        registry
+            .register_external_plugin(
+                pin.clone(),
+                SandboxPolicy::for_timeout(Duration::from_secs(5)).with_max_output_bytes(4096),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).unwrap();
+        }
+        registry
+            .get_adapter("bad")
+            .unwrap()
+            .ingest(dir.path())
+            .unwrap_err()
+    };
+
+    let err = run_case(&[("a.bad", "oversized")]);
+    assert!(err.contains("Oversized plugin response"), "unexpected: {err}");
+    assert!(err.contains("a.bad"), "expected file name in error: {err}");
+
+    let err = run_case(&[("a.bad", "omit_second"), ("b.bad", "ok")]);
+    assert!(err.contains("Incomplete parse response"), "unexpected: {err}");
+    assert!(err.contains("b.bad"), "expected missing file name: {err}");
+
+    let err = run_case(&[("a.bad", "out_of_order"), ("b.bad", "ok")]);
+    assert!(err.contains("out-of-order"), "unexpected: {err}");
+
+    let err = run_case(&[("a.bad", "no_progress")]);
+    assert!(err.contains("no forward progress"), "unexpected: {err}");
+
+    let err = run_case(&[("a.bad", "truncated_chunk")]);
+    assert!(err.contains("truncated streamed declaration"), "unexpected: {err}");
+    assert!(err.contains("a.bad"), "expected file name in error: {err}");
+
+    let err = run_case(&[("a.bad", "crash")]);
+    assert!(
+        err.contains("sandboxed worker exited unexpectedly"),
+        "unexpected: {err}"
+    );
+    assert!(
+        err.contains("exit code 42") || err.contains("fatal test worker crash"),
+        "expected crash diagnostic detail: {err}"
+    );
+}

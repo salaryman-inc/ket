@@ -61,6 +61,10 @@ pub struct ExternalPluginCapabilities {
     pub source_model: Option<String>,
     #[serde(default)]
     pub structural_merge: Option<String>,
+    /// Support bounded two-pass staged ingestion (`plugin/parse_begin`, `plugin/parse_index`,
+    /// `plugin/parse_emit`, `plugin/parse_finish`) with cross-file resolution.
+    #[serde(default)]
+    pub bounded_parse: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -796,81 +800,180 @@ impl LanguageAdapter for ExternalPluginAdapter {
         source_dir: &Path,
         files: &[PathBuf],
     ) -> Result<LanguageIngestOutput, String> {
+        const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_PARSE_CHUNK_FILES: usize = 256;
+
         let caps = self.capabilities()?;
+        let model = caps.source_model.as_deref() == Some("ket.source/v1");
         let mut nodes = Vec::new();
         let mut total_edges = 0usize;
         let mut modules = BTreeSet::new();
+        let mut seen_ids: BTreeMap<NodeId, String> = BTreeMap::new();
 
-        let mut requests = vec![];
-        for abs in files {
-            let rel = rel_posix(source_dir, abs);
-            let module = if caps.source_model.as_deref() == Some("ket.source/v1") {
-                crate::official::module(&self.pin.id, &rel)
+        let module_for = |abs: &Path, rel: &str| {
+            if model {
+                crate::official::module(&self.pin.id, rel)
                     .unwrap_or_else(|| file_to_plugin_module(source_dir, abs, &self.pin.extensions))
             } else {
                 file_to_plugin_module(source_dir, abs, &self.pin.extensions)
-            };
-            let source = fs::read_to_string(abs).map_err(|e| e.to_string())?;
-            requests.push(json!({"filePath":rel,"module":module,"source":source}));
-        }
-        let model = caps.source_model.as_deref() == Some("ket.source/v1");
-        let results = if model {
-            let config = if self.pin.id == "ts" {
-                source_dir.ancestors().take(4).find_map(|d| {
-                    let path = d.join("tsconfig.json");
-                    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-                        return None;
-                    }
-                    fs::read_to_string(path)
-                        .ok()
-                        .map(|text| json!({"text":text,"root":rel_posix(d,source_dir)}))
-                })
-            } else {
-                None
-            };
-            let (mut v, _) = self.invoke_rpc(
-                "plugin/parse_files",
-                &json!({"files":requests,"config":config}),
-                None,
-            )?;
-            let items = v["files"]
-                .as_array_mut()
-                .filter(|a| a.len() == requests.len())
-                .ok_or("Malformed source batch")?;
-            std::mem::take(items)
-        } else {
-            self.batch("plugin/parse_file", &requests)?
-        };
-        for (request, res_val) in requests.iter().zip(results) {
-            let rel = request["filePath"].as_str().unwrap().to_owned();
-            let module = request["module"].as_str().unwrap().to_owned();
-            let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
-                format!(
-                    "Invalid plugin/parse_file response from \"{}\": {e}",
-                    self.pin.id
-                )
-            })?;
-            for mut node in parsed.nodes {
-                if node.language.is_empty() {
-                    node.language.clone_from(&self.pin.id);
-                }
-                if node.file_path.is_none() {
-                    node.file_path = Some(rel.clone());
-                }
-                if node.module.is_empty() {
-                    node.module.clone_from(&module);
-                }
-                if caps.protocol == V2
-                    && (node.language != self.pin.id
-                        || node.file_path.as_ref() != Some(&rel)
-                        || node.module != module)
-                {
-                    return Err("Plugin returned a foreign declaration".into());
-                }
-                modules.insert(node.module.clone());
-                total_edges += node.edges.len();
-                nodes.push(node);
             }
+        };
+
+        let mut accept_results = |entries: &[(String, String)], results: Vec<Value>| -> Result<(), String> {
+            if entries.len() != results.len() {
+                return Err("Malformed source batch".into());
+            }
+            for ((rel, module), res_val) in entries.iter().zip(results) {
+                let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
+                    format!(
+                        "Invalid plugin/parse_file response from \"{}\" for '{}': {e}",
+                        self.pin.id, rel
+                    )
+                })?;
+                for mut node in parsed.nodes {
+                    if node.language.is_empty() {
+                        node.language.clone_from(&self.pin.id);
+                    }
+                    if node.file_path.is_none() {
+                        node.file_path = Some(rel.clone());
+                    }
+                    if node.module.is_empty() {
+                        node.module.clone_from(module);
+                    }
+                    if caps.protocol == V2
+                        && (node.language != self.pin.id
+                            || node.file_path.as_ref() != Some(rel)
+                            || node.module != *module)
+                    {
+                        return Err(format!(
+                            "Plugin returned a foreign declaration '{}' while parsing '{}' (language='{}', filePath={:?}, module='{}', expected module='{}')",
+                            node.id, rel, node.language, node.file_path, node.module, module
+                        ));
+                    }
+                    if let Some(prev_file) = seen_ids.insert(node.id.clone(), rel.clone()) {
+                        return Err(format!(
+                            "Ambiguous duplicate declaration identity '{}' in '{}' (conflicts with '{}')",
+                            node.id, rel, prev_file
+                        ));
+                    }
+                    modules.insert(node.module.clone());
+                    total_edges += node.edges.len();
+                    nodes.push(node);
+                }
+            }
+            Ok(())
+        };
+
+        let config = if model && self.pin.id == "ts" {
+            source_dir.ancestors().take(4).find_map(|d| {
+                let path = d.join("tsconfig.json");
+                if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return None;
+                }
+                fs::read_to_string(path)
+                    .ok()
+                    .map(|text| json!({"text":text,"root":rel_posix(d,source_dir)}))
+            })
+        } else {
+            None
+        };
+
+        let mut total_source_bytes = 0u64;
+        let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
+        if model && caps.bounded_parse && files.len() > 1 {
+            let mut chunk_start = 0usize;
+            let mut chunk_bytes = 0usize;
+            for (idx, abs) in files.iter().enumerate() {
+                let sz = fs::metadata(abs)
+                    .map_err(|e| format!("{}: {e}", abs.display()))?
+                    .len();
+                total_source_bytes = total_source_bytes.saturating_add(sz);
+                let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
+                if idx > chunk_start
+                    && (idx - chunk_start >= MAX_PARSE_CHUNK_FILES
+                        || chunk_bytes.saturating_add(sz_usize) > MAX_PARSE_CHUNK_SOURCE_BYTES)
+                {
+                    chunk_ranges.push((chunk_start, idx));
+                    chunk_start = idx;
+                    chunk_bytes = 0;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(sz_usize);
+            }
+            if chunk_start < files.len() {
+                chunk_ranges.push((chunk_start, files.len()));
+            }
+        }
+
+        let use_staged = model
+            && caps.bounded_parse
+            && files.len() > 1
+            && (chunk_ranges.len() > 1
+                || files.len() > MAX_PARSE_CHUNK_FILES
+                || total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64);
+
+        if use_staged {
+            let config_val = config.unwrap_or(Value::Null);
+            let mut chunk_meta: Vec<Vec<(String, String)>> = Vec::with_capacity(chunk_ranges.len());
+            for &(start, end) in &chunk_ranges {
+                let mut entries = Vec::with_capacity(end - start);
+                for abs in &files[start..end] {
+                    let rel = rel_posix(source_dir, abs);
+                    let module = module_for(abs, &rel);
+                    entries.push((rel, module));
+                }
+                chunk_meta.push(entries);
+            }
+
+            let _ = self.session.parse_staged(
+                self,
+                &config_val,
+                &self.sandbox_policy,
+                chunk_ranges.len(),
+                |chunk_idx| {
+                    let (start, end) = chunk_ranges[chunk_idx];
+                    let meta = &chunk_meta[chunk_idx];
+                    let mut paths = Vec::with_capacity(meta.len());
+                    let mut reqs = Vec::with_capacity(meta.len());
+                    for (abs, (rel, module)) in files[start..end].iter().zip(meta.iter()) {
+                        let source = fs::read_to_string(abs)
+                            .map_err(|e| format!("{}: {e}", abs.display()))?;
+                        paths.push(rel.clone());
+                        reqs.push(json!({"filePath": rel, "module": module, "source": source}));
+                    }
+                    Ok((paths, reqs))
+                },
+                |chunk_idx, parsed| accept_results(&chunk_meta[chunk_idx], parsed),
+            )?;
+        } else {
+            let mut entries = Vec::with_capacity(files.len());
+            let mut requests = Vec::with_capacity(files.len());
+            for abs in files {
+                let rel = rel_posix(source_dir, abs);
+                let module = module_for(abs, &rel);
+                let source =
+                    fs::read_to_string(abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+                entries.push((rel.clone(), module.clone()));
+                requests.push(json!({"filePath":rel,"module":module,"source":source}));
+            }
+            let results = if model {
+                let (mut v, _) = self.invoke_rpc(
+                    "plugin/parse_files",
+                    &json!({
+                        "files": requests,
+                        "config": config,
+                        "maxOutputBytes": self.sandbox_policy.max_output_bytes,
+                    }),
+                    None,
+                )?;
+                let items = v["files"]
+                    .as_array_mut()
+                    .filter(|a| a.len() == requests.len())
+                    .ok_or("Malformed source batch")?;
+                std::mem::take(items)
+            } else {
+                self.batch("plugin/parse_file", &requests)?
+            };
+            accept_results(&entries, results)?;
         }
 
         let count = nodes.len();

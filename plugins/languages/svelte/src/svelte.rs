@@ -11,7 +11,7 @@ use ket_lang::tauri_bridge::extract_tauri_invoke_calls;
 use ket_lang_ts::ts::{bind_ts_body, extract_ts_contract, parse_ts_with_oxc};
 use ket_lang_ts::ts_scope::render_ts_node_capture_safe;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) struct ParsedSvelteSfc {
     pub(crate) script_open_tag: String,
@@ -258,6 +258,208 @@ fn file_to_svelte_mod(root: &Path, abs: &Path) -> ModuleName {
     format!("svelte__{clean}")
 }
 
+fn parse_svelte_file(
+    source_dir: &Path,
+    abs: &Path,
+    raw: &str,
+    used_ids: &mut BTreeSet<NodeId>,
+) -> Vec<SemanticNode> {
+    let mut alloc_id = |base: String| {
+        if used_ids.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix = 2usize;
+        loop {
+            let candidate = format!("{base}__{suffix}");
+            if used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    };
+
+    let rel = rel_posix(source_dir, abs);
+    let module = file_to_svelte_mod(source_dir, abs);
+    let sfc = split_svelte_sfc(raw);
+    let parsed = parse_ts_with_oxc("__svelte__.ts", &sfc.script_content);
+    let mut nodes = Vec::new();
+
+    let external_imports: Vec<ExternalImport> = parsed
+        .imports
+        .iter()
+        .map(|imp| ExternalImport {
+            specifier: imp.specifier.clone(),
+            clause: imp.clause.clone(),
+            is_type_only: imp.is_type_only,
+        })
+        .collect();
+
+    if !external_imports.is_empty() {
+        nodes.push(SemanticNode {
+            id: alloc_id(format!("sv_imports_{module}")),
+            module: module.clone(),
+            kind: NodeKind::Statement,
+            name: "__svelte_imports__".to_string(),
+            language: "svelte".to_string(),
+            file_path: Some(rel.clone()),
+            directive: Some(sfc.script_open_tag.clone()),
+            order_rank: Some(0),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "svelte:imports".to_string(),
+                behavior_tags: vec!["svelte_imports".to_string()],
+                signature_spans: vec![],
+            },
+            body: String::new(),
+            edges: vec![],
+            external_imports,
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+        });
+    }
+
+    let mut local_ids: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
+    let mut decl_ids = Vec::with_capacity(parsed.decls.len());
+    for d in &parsed.decls {
+        let prefix = match d.kind {
+            NodeKind::Type => "ty",
+            NodeKind::Const => "const",
+            NodeKind::Class => "cls",
+            _ => "fn",
+        };
+        let id = alloc_id(format!("sv_{prefix}_{module}_{}", d.name));
+        local_ids.insert(d.name.clone(), (id.clone(), module.clone(), d.kind.clone()));
+        decl_ids.push(id);
+    }
+
+    for (d, self_id) in parsed.decls.into_iter().zip(decl_ids) {
+        let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
+            local_ids.get(ident).cloned()
+        });
+        let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
+        nodes.push(SemanticNode {
+            id: self_id,
+            module: module.clone(),
+            kind: d.kind,
+            name: d.name,
+            language: "svelte".to_string(),
+            file_path: Some(rel.clone()),
+            directive: Some(sfc.script_open_tag.clone()),
+            order_rank: Some(d.order_rank),
+            leading_trivia: d.leading_trivia,
+            previous_names: vec![],
+            exported: d.exported,
+            is_default_export: d.is_default_export,
+            contract,
+            body: d.text,
+            edges,
+            external_imports: vec![],
+            symbol_spans,
+            span_indexed: true,
+            assumptions: vec![],
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+        });
+    }
+
+    if !sfc.markup.is_empty() {
+        let (markup_spans, markup_edges) = bind_svelte_markup(&sfc.markup, &local_ids);
+        nodes.push(SemanticNode {
+            id: alloc_id(format!("sv_markup_{module}")),
+            module: module.clone(),
+            kind: NodeKind::Statement,
+            name: "__svelte_markup__".to_string(),
+            language: "svelte".to_string(),
+            file_path: Some(rel.clone()),
+            directive: Some(sfc.script_open_tag.clone()),
+            order_rank: Some(100_000),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "svelte:markup".to_string(),
+                behavior_tags: vec!["svelte_markup".to_string()],
+                signature_spans: vec![],
+            },
+            body: sfc.markup,
+            edges: markup_edges,
+            external_imports: vec![],
+            symbol_spans: markup_spans,
+            span_indexed: true,
+            assumptions: vec![],
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+        });
+    }
+
+    if let Some(style) = sfc.style_tag {
+        nodes.push(SemanticNode {
+            id: alloc_id(format!("sv_style_{module}")),
+            module,
+            kind: NodeKind::Statement,
+            name: "__svelte_style__".to_string(),
+            language: "svelte".to_string(),
+            file_path: Some(rel),
+            directive: Some(sfc.script_open_tag),
+            order_rank: Some(200_000),
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "svelte:style".to_string(),
+                behavior_tags: vec!["svelte_style".to_string()],
+                signature_spans: vec![],
+            },
+            body: style,
+            edges: vec![],
+            external_imports: vec![],
+            symbol_spans: vec![],
+            span_indexed: true,
+            assumptions: vec![],
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+        });
+    }
+
+    nodes
+}
+
+struct SvelteStagedParse {
+    root: PathBuf,
+    used_ids: BTreeSet<NodeId>,
+}
+
+impl crate::StagedParse for SvelteStagedParse {
+    fn index_files(&mut self, _files: &[PathBuf], _sources: &crate::Sources<'_>) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn emit_files(
+        &mut self,
+        files: &[PathBuf],
+        sources: &crate::Sources<'_>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        let mut out = Vec::with_capacity(files.len());
+        for abs in files {
+            let raw = *sources.get(abs).ok_or("Missing source")?;
+            out.push(parse_svelte_file(&self.root, abs, raw, &mut self.used_ids));
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SvelteLanguageAdapter;
 
@@ -275,6 +477,17 @@ impl crate::Adapter for SvelteLanguageAdapter {
         vec![".svelte"]
     }
 
+    fn begin_parse(
+        &self,
+        root: PathBuf,
+        _config: Option<String>,
+    ) -> Result<Box<dyn crate::StagedParse>, String> {
+        Ok(Box::new(SvelteStagedParse {
+            root,
+            used_ids: BTreeSet::new(),
+        }))
+    }
+
     fn ingest_files(
         &self,
         source_dir: &Path,
@@ -283,166 +496,15 @@ impl crate::Adapter for SvelteLanguageAdapter {
     ) -> Result<LanguageIngestOutput, String> {
         let mut nodes = Vec::new();
         let mut total_edges = 0;
-        let mut modules = Vec::new();
+        let mut modules = BTreeSet::new();
+        let mut used_ids = BTreeSet::new();
 
         for abs in files {
-            let rel = rel_posix(source_dir, abs);
-            let module = file_to_svelte_mod(source_dir, abs);
-            modules.push(module.clone());
-
             let raw = *sources.get(abs).ok_or("Missing source")?;
-            let sfc = split_svelte_sfc(raw);
-            let parsed = parse_ts_with_oxc("__svelte__.ts", &sfc.script_content);
-
-            let external_imports: Vec<ExternalImport> = parsed
-                .imports
-                .iter()
-                .map(|imp| ExternalImport {
-                    specifier: imp.specifier.clone(),
-                    clause: imp.clause.clone(),
-                    is_type_only: imp.is_type_only,
-                })
-                .collect();
-
-            if !external_imports.is_empty() {
-                nodes.push(SemanticNode {
-                    id: format!("sv_imports_{module}"),
-                    module: module.clone(),
-                    kind: NodeKind::Statement,
-                    name: "__svelte_imports__".to_string(),
-                    language: "svelte".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: Some(sfc.script_open_tag.clone()),
-                    order_rank: Some(0),
-                    leading_trivia: None,
-                    previous_names: vec![],
-                    exported: false,
-                    is_default_export: false,
-                    contract: Contract {
-                        signature: "svelte:imports".to_string(),
-                        behavior_tags: vec!["svelte_imports".to_string()],
-                        signature_spans: vec![],
-                    },
-                    body: String::new(),
-                    edges: vec![],
-                    external_imports,
-                    symbol_spans: vec![],
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
-            }
-
-            let mut local_ids: BTreeMap<String, (NodeId, ModuleName, NodeKind)> = BTreeMap::new();
-            for d in &parsed.decls {
-                let prefix = match d.kind {
-                    NodeKind::Type => "ty",
-                    NodeKind::Const => "const",
-                    NodeKind::Class => "cls",
-                    _ => "fn",
-                };
-                let id = format!("sv_{prefix}_{module}_{}", d.name);
-                local_ids.insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
-            }
-
-            for d in parsed.decls {
-                let (self_id, _, _) = local_ids[&d.name].clone();
-                let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
-                    local_ids.get(ident).cloned()
-                });
-                total_edges += edges.len();
-
-                let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
-                nodes.push(SemanticNode {
-                    id: self_id,
-                    module: module.clone(),
-                    kind: d.kind,
-                    name: d.name,
-                    language: "svelte".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: Some(sfc.script_open_tag.clone()),
-                    order_rank: Some(d.order_rank),
-                    leading_trivia: d.leading_trivia,
-                    previous_names: vec![],
-                    exported: d.exported,
-                    is_default_export: d.is_default_export,
-                    contract,
-                    body: d.text,
-                    edges,
-                    external_imports: vec![],
-                    symbol_spans,
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
-            }
-
-            if !sfc.markup.is_empty() {
-                let (markup_spans, markup_edges) = bind_svelte_markup(&sfc.markup, &local_ids);
-                total_edges += markup_edges.len();
-                nodes.push(SemanticNode {
-                    id: format!("sv_markup_{module}"),
-                    module: module.clone(),
-                    kind: NodeKind::Statement,
-                    name: "__svelte_markup__".to_string(),
-                    language: "svelte".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: Some(sfc.script_open_tag.clone()),
-                    order_rank: Some(100_000),
-                    leading_trivia: None,
-                    previous_names: vec![],
-                    exported: false,
-                    is_default_export: false,
-                    contract: Contract {
-                        signature: "svelte:markup".to_string(),
-                        behavior_tags: vec!["svelte_markup".to_string()],
-                        signature_spans: vec![],
-                    },
-                    body: sfc.markup,
-                    edges: markup_edges,
-                    external_imports: vec![],
-                    symbol_spans: markup_spans,
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
-            }
-
-            if let Some(style) = sfc.style_tag {
-                nodes.push(SemanticNode {
-                    id: format!("sv_style_{module}"),
-                    module,
-                    kind: NodeKind::Statement,
-                    name: "__svelte_style__".to_string(),
-                    language: "svelte".to_string(),
-                    file_path: Some(rel),
-                    directive: Some(sfc.script_open_tag.clone()),
-                    order_rank: Some(200_000),
-                    leading_trivia: None,
-                    previous_names: vec![],
-                    exported: false,
-                    is_default_export: false,
-                    contract: Contract {
-                        signature: "svelte:style".to_string(),
-                        behavior_tags: vec!["svelte_style".to_string()],
-                        signature_spans: vec![],
-                    },
-                    body: style,
-                    edges: vec![],
-                    external_imports: vec![],
-                    symbol_spans: vec![],
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
+            for node in parse_svelte_file(source_dir, abs, raw, &mut used_ids) {
+                modules.insert(node.module.clone());
+                total_edges += node.edges.len();
+                nodes.push(node);
             }
         }
 
@@ -453,7 +515,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
             files_ingested: files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,
-            modules,
+            modules: modules.into_iter().collect(),
         })
     }
 

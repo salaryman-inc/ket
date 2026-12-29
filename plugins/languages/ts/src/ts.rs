@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
+const MAX_PARALLEL_WORKERS: usize = 8;
+const PARSE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ParsedTsDecl {
@@ -80,11 +82,8 @@ pub fn file_to_ts_module(root: &Path, abs: &Path) -> ModuleName {
         .collect()
 }
 
-fn load_tsconfig_paths(sources: &crate::Sources<'_>) -> Vec<(String, PathBuf)> {
+fn load_tsconfig_paths_from_text(raw: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    let Some(raw) = sources.get(Path::new("tsconfig.json")) else {
-        return out;
-    };
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) {
         let base_url = json
             .get("compilerOptions")
@@ -111,6 +110,12 @@ fn load_tsconfig_paths(sources: &crate::Sources<'_>) -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+fn load_tsconfig_paths(sources: &crate::Sources<'_>) -> Vec<(String, PathBuf)> {
+    sources
+        .get(Path::new("tsconfig.json"))
+        .map_or_else(Vec::new, |raw| load_tsconfig_paths_from_text(raw))
 }
 
 fn package_path(path: &Path) -> Option<PathBuf> {
@@ -557,6 +562,277 @@ fn relative_import_specifier(from_file_path: &str, to_file_path: &str) -> String
     rel.join("/")
 }
 
+const fn ts_decl_prefix(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Type => "ty",
+        NodeKind::Const => "const",
+        NodeKind::Class => "cls",
+        NodeKind::Statement => "stmt",
+        _ => "fn",
+    }
+}
+
+fn parse_ts_batch(
+    source_dir: &Path,
+    ts_files: &[PathBuf],
+    sources: &crate::Sources<'_>,
+) -> Result<Vec<(PathBuf, String, ModuleName, ParsedTsFile)>, String> {
+    let parse_one = |abs: &Path| -> Result<(PathBuf, String, ModuleName, ParsedTsFile), String> {
+        let rel = rel_posix(source_dir, abs);
+        let module = file_to_ts_module(source_dir, abs);
+        let src = *sources.get(abs).ok_or("Missing source")?;
+        let parsed = parse_ts_with_oxc(&rel, src);
+        Ok((abs.to_path_buf(), rel, module, parsed))
+    };
+
+    if ts_files.len() >= PARALLEL_FILE_THRESHOLD {
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_WORKERS)
+            .min(ts_files.len());
+        let chunk_size = ts_files.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in ts_files.chunks(chunk_size) {
+                let handle = thread::Builder::new()
+                    .name("ket-ts-parse".into())
+                    .stack_size(PARSE_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|p| parse_one(p))
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .map_err(|e| format!("Failed to spawn ts parse worker: {e}"))?;
+                handles.push(handle);
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .map_err(|_| "ts parse worker panicked".to_string())?,
+                );
+            }
+            Ok::<_, String>(out)
+        })?;
+        let mut combined = Vec::with_capacity(ts_files.len());
+        for res in chunk_results {
+            combined.extend(res?);
+        }
+        Ok(combined)
+    } else {
+        ts_files.iter().map(|p| parse_one(p)).collect()
+    }
+}
+
+struct TsStagedParse {
+    root: PathBuf,
+    tsconfig_paths: Vec<(String, PathBuf)>,
+    known_files: BTreeMap<PathBuf, ModuleName>,
+    mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>>,
+    used_ids: BTreeSet<NodeId>,
+    override_ids: BTreeMap<(String, usize), NodeId>,
+}
+
+impl TsStagedParse {
+    const fn new(root: PathBuf, tsconfig_paths: Vec<(String, PathBuf)>) -> Self {
+        Self {
+            root,
+            tsconfig_paths,
+            known_files: BTreeMap::new(),
+            mod_lookup: BTreeMap::new(),
+            used_ids: BTreeSet::new(),
+            override_ids: BTreeMap::new(),
+        }
+    }
+
+    fn index_parsed(&mut self, parsed_files: &[(PathBuf, String, ModuleName, ParsedTsFile)]) {
+        for (abs, rel, module, parsed) in parsed_files {
+            self.known_files.insert(abs.clone(), module.clone());
+            for (idx, d) in parsed.decls.iter().enumerate() {
+                let prefix = ts_decl_prefix(&d.kind);
+                let base_id = format!("{prefix}_{module}_{}", d.name);
+                let id = if self.used_ids.insert(base_id.clone()) {
+                    base_id
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{base_id}__{suffix}");
+                        if self.used_ids.insert(candidate.clone()) {
+                            self.override_ids
+                                .insert((rel.clone(), idx), candidate.clone());
+                            break candidate;
+                        }
+                        suffix += 1;
+                    }
+                };
+                self.mod_lookup
+                    .entry(module.clone())
+                    .or_default()
+                    .insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
+            }
+        }
+    }
+
+    fn bind_parsed_file(
+        &self,
+        abs: &Path,
+        rel: &str,
+        module: &str,
+        parsed: ParsedTsFile,
+    ) -> Vec<SemanticNode> {
+        let mut imported_symbols: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
+            BTreeMap::new();
+        let mut external_imports = Vec::new();
+
+        for imp in &parsed.imports {
+            if let Some(target_mod) = resolve_import_target_module(
+                &self.root,
+                abs,
+                &imp.specifier,
+                &self.tsconfig_paths,
+                &self.known_files,
+            ) {
+                if let Some(tmap) = self.mod_lookup.get(&target_mod) {
+                    if let Some(entry) = tmap.get(&imp.imported_name) {
+                        imported_symbols.insert(imp.local_name.clone(), entry.clone());
+                        continue;
+                    }
+                }
+            }
+            external_imports.push(ExternalImport {
+                specifier: imp.specifier.clone(),
+                clause: imp.clause.clone(),
+                is_type_only: imp.is_type_only,
+            });
+        }
+
+        let local_map = self.mod_lookup.get(module);
+        let mut nodes = Vec::with_capacity(parsed.decls.len());
+        for (idx, d) in parsed.decls.into_iter().enumerate() {
+            let self_id = self
+                .override_ids
+                .get(&(rel.to_owned(), idx))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let prefix = ts_decl_prefix(&d.kind);
+                    format!("{prefix}_{module}_{}", d.name)
+                });
+
+            let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
+                if let Some(v) = local_map.and_then(|m| m.get(ident)) {
+                    return Some(v.clone());
+                }
+                imported_symbols.get(ident).cloned()
+            });
+
+            let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
+            nodes.push(SemanticNode {
+                id: self_id,
+                module: module.to_owned(),
+                kind: d.kind,
+                name: d.name,
+                language: "ts".to_string(),
+                file_path: Some(rel.to_owned()),
+                directive: parsed.directive.clone(),
+                order_rank: Some(d.order_rank),
+                leading_trivia: d.leading_trivia,
+                previous_names: vec![],
+                exported: d.exported,
+                is_default_export: d.is_default_export,
+                contract,
+                body: d.text,
+                edges,
+                external_imports: external_imports.clone(),
+                symbol_spans,
+                span_indexed: true,
+                assumptions: vec![],
+                blob_ref: None,
+                secret_metadata: None,
+                confidentiality: None,
+            });
+        }
+        nodes
+    }
+
+    fn bind_parsed_batch(
+        &self,
+        parsed_files: Vec<(PathBuf, String, ModuleName, ParsedTsFile)>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        if parsed_files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(parsed_files.len());
+            let chunk_size = parsed_files.len().div_ceil(workers);
+            let mut iter = parsed_files.into_iter();
+            let mut buckets = Vec::new();
+            loop {
+                let bucket: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if bucket.is_empty() {
+                    break;
+                }
+                buckets.push(bucket);
+            }
+            let chunk_results: Vec<Vec<Vec<SemanticNode>>> = thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for bucket in buckets {
+                    let handle = thread::Builder::new()
+                        .name("ket-ts-bind".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            bucket
+                                .into_iter()
+                                .map(|(abs, rel, module, parsed)| {
+                                    self.bind_parsed_file(&abs, &rel, &module, parsed)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|e| format!("Failed to spawn ts bind worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "ts bind worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+            let mut combined = Vec::new();
+            for chunk in chunk_results {
+                combined.extend(chunk);
+            }
+            Ok(combined)
+        } else {
+            Ok(parsed_files
+                .into_iter()
+                .map(|(abs, rel, module, parsed)| self.bind_parsed_file(&abs, &rel, &module, parsed))
+                .collect())
+        }
+    }
+}
+
+impl crate::StagedParse for TsStagedParse {
+    fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
+        let parsed = parse_ts_batch(&self.root, files, sources)?;
+        self.index_parsed(&parsed);
+        Ok(())
+    }
+
+    fn emit_files(
+        &mut self,
+        files: &[PathBuf],
+        sources: &crate::Sources<'_>,
+    ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        let parsed = parse_ts_batch(&self.root, files, sources)?;
+        self.bind_parsed_batch(parsed)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TypeScriptLanguageAdapter;
 
@@ -573,6 +849,17 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         vec![".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
     }
 
+    fn begin_parse(
+        &self,
+        root: PathBuf,
+        config: Option<String>,
+    ) -> Result<Box<dyn crate::StagedParse>, String> {
+        let tsconfig_paths = config
+            .as_deref()
+            .map_or_else(Vec::new, load_tsconfig_paths_from_text);
+        Ok(Box::new(TsStagedParse::new(root, tsconfig_paths)))
+    }
+
     fn ingest_files(
         &self,
         source_dir: &Path,
@@ -580,144 +867,19 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         sources: &crate::Sources<'_>,
     ) -> Result<LanguageIngestOutput, String> {
         let tsconfig_paths = load_tsconfig_paths(sources);
-        let mut known_files = BTreeMap::new();
-        for f in ts_files {
-            known_files.insert(f.clone(), file_to_ts_module(source_dir, f));
-        }
-
-        let parse_one =
-            |abs: &Path| -> Result<(PathBuf, String, ModuleName, ParsedTsFile), String> {
-                let rel = rel_posix(source_dir, abs);
-                let module = file_to_ts_module(source_dir, abs);
-                let src = *sources.get(abs).ok_or("Missing source")?;
-                let parsed = parse_ts_with_oxc(&rel, src);
-                Ok((abs.to_path_buf(), rel, module, parsed))
-            };
-
-        let parsed_files: Vec<(PathBuf, String, ModuleName, ParsedTsFile)> =
-            if ts_files.len() >= PARALLEL_FILE_THRESHOLD {
-                let workers = thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(ts_files.len());
-                let chunk_size = ts_files.len().div_ceil(workers);
-                let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in ts_files.chunks(chunk_size) {
-                        handles.push(scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|p| parse_one(p))
-                                .collect::<Result<Vec<_>, String>>()
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("ts parse worker"))
-                        .collect()
-                });
-                let mut combined = Vec::with_capacity(ts_files.len());
-                for res in chunk_results {
-                    combined.extend(res?);
-                }
-                combined
-            } else {
-                ts_files
-                    .iter()
-                    .map(|p| parse_one(p))
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-
-        let mut mod_lookup: BTreeMap<String, BTreeMap<String, (NodeId, ModuleName, NodeKind)>> =
-            BTreeMap::new();
-        for (_, _, module, parsed) in &parsed_files {
-            for d in &parsed.decls {
-                let prefix = match d.kind {
-                    NodeKind::Type => "ty",
-                    NodeKind::Const => "const",
-                    NodeKind::Class => "cls",
-                    NodeKind::Statement => "stmt",
-                    _ => "fn",
-                };
-                let id = format!("{prefix}_{module}_{}", d.name);
-                mod_lookup
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(d.name.clone(), (id, module.clone(), d.kind.clone()));
-            }
-        }
+        let parsed_files = parse_ts_batch(source_dir, ts_files, sources)?;
+        let mut staged = TsStagedParse::new(source_dir.to_path_buf(), tsconfig_paths);
+        staged.index_parsed(&parsed_files);
+        let per_file = staged.bind_parsed_batch(parsed_files)?;
 
         let mut nodes = Vec::new();
         let mut total_edges = 0;
         let mut modules = BTreeSet::new();
-
-        for (abs, rel, module, parsed) in parsed_files {
-            modules.insert(module.clone());
-            let mut imported_symbols: BTreeMap<String, (NodeId, ModuleName, NodeKind)> =
-                BTreeMap::new();
-            let mut external_imports = Vec::new();
-
-            for imp in &parsed.imports {
-                if let Some(target_mod) = resolve_import_target_module(
-                    source_dir,
-                    &abs,
-                    &imp.specifier,
-                    &tsconfig_paths,
-                    &known_files,
-                ) {
-                    if let Some(tmap) = mod_lookup.get(&target_mod) {
-                        if let Some(entry) = tmap.get(&imp.imported_name) {
-                            imported_symbols.insert(imp.local_name.clone(), entry.clone());
-                            continue;
-                        }
-                    }
-                }
-                external_imports.push(ExternalImport {
-                    specifier: imp.specifier.clone(),
-                    clause: imp.clause.clone(),
-                    is_type_only: imp.is_type_only,
-                });
-            }
-
-            let local_map = mod_lookup.get(&module);
-            for d in parsed.decls {
-                let self_id = local_map.and_then(|m| m.get(&d.name)).map_or_else(
-                    || format!("fn_{module}_{}", d.name),
-                    |(id, _, _)| id.clone(),
-                );
-
-                let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
-                    if let Some(v) = local_map.and_then(|m| m.get(ident)) {
-                        return Some(v.clone());
-                    }
-                    imported_symbols.get(ident).cloned()
-                });
-                total_edges += edges.len();
-
-                let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
-                nodes.push(SemanticNode {
-                    id: self_id,
-                    module: module.clone(),
-                    kind: d.kind,
-                    name: d.name,
-                    language: "ts".to_string(),
-                    file_path: Some(rel.clone()),
-                    directive: parsed.directive.clone(),
-                    order_rank: Some(d.order_rank),
-                    leading_trivia: d.leading_trivia,
-                    previous_names: vec![],
-                    exported: d.exported,
-                    is_default_export: d.is_default_export,
-                    contract,
-                    body: d.text,
-                    edges,
-                    external_imports: external_imports.clone(),
-                    symbol_spans,
-                    span_indexed: true,
-                    assumptions: vec![],
-                    blob_ref: None,
-                    secret_metadata: None,
-                    confidentiality: None,
-                });
+        for file_nodes in per_file {
+            for node in file_nodes {
+                modules.insert(node.module.clone());
+                total_edges += node.edges.len();
+                nodes.push(node);
             }
         }
 
