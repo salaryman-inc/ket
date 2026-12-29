@@ -491,3 +491,54 @@ fn persistence_verified_prefix_fast_path_replays_suffix_and_preserves_fail_close
     fs::write(&log_path, format!("{truncated}\n")).unwrap();
     assert!(open(root).unwrap_err().contains("truncation"));
 }
+
+#[test]
+fn persistence_large_initial_workspace_creation_passes_fsck_and_reopens_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir_all(&root).unwrap();
+    for file_idx in 0..120usize {
+        use std::fmt::Write as _;
+        let mut src = String::new();
+        for fn_idx in 0..10usize {
+            let _ = writeln!(
+                src,
+                "def get_value_{file_idx}_{fn_idx}(x):\n    return x + {fn_idx}\n"
+            );
+        }
+        fs::write(root.join(format!("mod_{file_idx:03}.py")), src).unwrap();
+    }
+    init_ket_workspace_in(&root, "human-local", Some(&home)).unwrap();
+
+    let mut ws = open(&root).unwrap();
+    assert_eq!(ws.repo.graph.nodes.len(), 1200);
+    let expected_root = ws.repo.graph.merkle_root_hex();
+    let search = ws
+        .call_tool("ket_search", &json!({"query": "get_value", "limit": 5}))
+        .unwrap();
+    assert_eq!(search["count"], 5, "{search}");
+    drop(ws);
+
+    let fsck_out = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
+        .arg("fsck")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        fsck_out.status.success(),
+        "ket fsck failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&fsck_out.stdout),
+        String::from_utf8_lossy(&fsck_out.stderr)
+    );
+
+    let mut reopened = open(&root).unwrap();
+    assert_eq!(reopened.repo.graph.nodes.len(), 1200);
+    assert_eq!(reopened.repo.graph.merkle_root_hex(), expected_root);
+    let reopened_search = reopened
+        .call_tool("ket_search", &json!({"query": "get_value", "limit": 5}))
+        .unwrap();
+    assert_eq!(reopened_search["count"], 5, "{reopened_search}");
+}
