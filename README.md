@@ -211,6 +211,8 @@ ket sync
 
 See [semantic range diffs](docs/range-diffs.md) for exact refs, authenticated HTTP queries, filters, and text limits.
 
+Run [`ket scan PATH` or `ket scan PATH --rev HEAD`](docs/offline-scan.md) to inspect a local directory or Git revision offline before enrolling it.
+
 Use [dependency inventory v1](docs/dependency-inventory.md) for paged, permission-aware snapshots and deltas without source bodies.
 
 Use [atomic Goals](docs/goals.md) to bind a lens, submit a complete feature, inspect its inclusion on each Track or discard an experiment. A tagged patch belongs to an open Goal until you explicitly complete it.

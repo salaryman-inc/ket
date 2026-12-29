@@ -4,6 +4,7 @@ mod bench;
 mod bridge;
 mod daemon;
 mod daily;
+mod lease;
 mod lens;
 mod maintenance;
 mod migration;
@@ -11,27 +12,22 @@ mod onboarding;
 mod plugin;
 mod private_lens;
 mod provenance;
-mod runner;
 mod release;
-mod lease;
 mod remotes;
+mod runner;
 mod secret;
 mod server;
 mod witness;
 
 use clap::{Parser, Subcommand};
 use ket_daemon::server::DaemonClient;
-use ket_daemon::workspace::{
-    dry_check_human_lens, land_human_lens_with_options, LensLandOptions,
-};
+use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_options, LensLandOptions};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
     register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
     KetWorkspaceServer, LensRegistryEntry, McpProfile, TracksConfig,
 };
-use ket_lang::{
-    create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy,
-};
+use ket_lang::{create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy};
 use std::path::{Path, PathBuf};
 
 mod watch;
@@ -260,6 +256,14 @@ struct DeriveArgs {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect dependencies offline in a directory or local Git commit (JSON)
+    Scan {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+        /// Resolve a local commit or tree without checking it out
+        #[arg(long)]
+        rev: Option<String>,
+    },
     /// Manage signed language, resource and storage packages
     Plugin(Box<plugin::Args>),
     /// Reproduce a pinned binary output and update its .ket-derived lock
@@ -366,10 +370,13 @@ fn grouped_help() -> &'static str {
                 "clone" | "init" | "status" | "diff" | "check" | "land" | "sync" | "resolve"
                 | "goal" | "proposal" | "promote" | "log" | "show" | "revert" | "checkout"
                 | "track" | "integrate" | "push" | "pull" => 0,
-                "daemon" | "lens" | "watch" | "agent-proxy" | "lsp" | "runner" | "serve" | "open" => 1,
+                "daemon" | "lens" | "watch" | "agent-proxy" | "lsp" | "runner" | "serve"
+                | "open" => 1,
                 _ => 2,
             };
-            let about = cmd.get_about().map_or_else(String::new, ToString::to_string);
+            let about = cmd
+                .get_about()
+                .map_or_else(String::new, ToString::to_string);
             writeln!(groups[group], "  {name:14}  {about}").unwrap();
         }
         let [daily, agents, admin] = groups;
@@ -434,11 +441,24 @@ fn main() {
 fn run(cli: Cli) -> Result<(), String> {
     if !matches!(
         cli.command,
-        Commands::Serve(_) | Commands::Daemon(_) | Commands::ProbeWorker { .. }
+        Commands::Serve(_)
+            | Commands::Daemon(_)
+            | Commands::ProbeWorker { .. }
+            | Commands::Scan { .. }
     ) {
         ket_daemon::workspace::use_probe_process()?;
     }
     match cli.command {
+        Commands::Scan { directory, rev } => {
+            let report = ket_daemon::range::inventory::scan::scan(&directory, rev.as_deref());
+            println!(
+                "{}",
+                serde_json::to_string(&report).map_err(|e| e.to_string())?
+            );
+            if report.is_fatal() {
+                return Err("offline scan failed".into());
+            }
+        }
         Commands::SuperpositionPolicy(args) => {
             let bytes = std::fs::read(&args.file).map_err(|e| e.to_string())?;
             let policy = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -483,8 +503,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 .decode(payload_b64.trim())
                 .map_err(|e| format!("Invalid --payload-b64: {e}"))?;
             let key = if let Some(path) = key_file {
-                let raw = std::fs::read(&path)
-                    .map_err(|e| format!("Read {}: {e}", path.display()))?;
+                let raw =
+                    std::fs::read(&path).map_err(|e| format!("Read {}: {e}", path.display()))?;
                 ket_crypto::schema::decode::<ket_crypto::ActorKeyPair>(&raw)?
             } else {
                 let root = daily::work_dir(store)?;
@@ -796,10 +816,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (daily::work_dir(effective_src)?, store, work_dir)
                 };
-                daemon::ensure(&resolved_src, resolved_store.as_deref().unwrap_or(&resolved_src))?;
-                let mut ws = KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
+                daemon::ensure(
+                    &resolved_src,
+                    resolved_store.as_deref().unwrap_or(&resolved_src),
+                )?;
+                let mut ws =
+                    KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-                let remote_target = ws.remotes.get(&remote_target)
+                let remote_target = ws
+                    .remotes
+                    .get(&remote_target)
                     .map_or(remote_target, |configured| configured.url.clone());
                 let auth = auth.resolve_for(&remote_target)?;
                 let stats = ket_daemon::remote::sync_target(
@@ -824,7 +850,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     serde_json::to_string(&stats).map_err(|e| e.to_string())?
                 );
             } else {
-                let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir) {
+                let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir)
+                {
                     (None, None) => {
                         if let Some(lens) = daily::discover_lens_cwd()? {
                             let st = store.or(lens.manifest.store_root);
@@ -865,8 +892,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         (root, w, store)
                     }
                 };
-                let client =
-                    daemon::ensure(&resolved_src, resolved_store.as_deref().unwrap_or(&resolved_src))?;
+                let client = daemon::ensure(
+                    &resolved_src,
+                    resolved_store.as_deref().unwrap_or(&resolved_src),
+                )?;
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
@@ -1023,8 +1052,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     &project.graph,
                     registry.resource_registry().map(AsRef::as_ref),
                 )?;
-                let policy = SandboxPolicy::default()
-                    .with_unsafe_allow_unsandboxed(allow_unsandboxed);
+                let policy =
+                    SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed);
                 let result =
                     registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
                 if json {
