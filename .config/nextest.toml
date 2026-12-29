@@ -1,0 +1,22 @@
+[test-groups.os-heavy]
+max-threads = 1
+
+[profile.ci]
+retries = 0
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = false
+
+[[profile.ci.overrides]]
+filter = 'test(=fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo)'
+threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = '''
+binary(=sandbox_policy) | binary(=sandbox)
+| test(=persistence_large_initial_workspace_creation_passes_fsck_and_reopens_cleanly)
+| test(/windows_installer/) | test(/short_ttl_/)
+'''
+test-group = "os-heavy"

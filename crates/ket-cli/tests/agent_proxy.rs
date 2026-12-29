@@ -39,6 +39,7 @@ struct Peer {
     process: Process,
     messages: Receiver<Value>,
     updates: Vec<String>,
+    request_id: u64,
 }
 
 impl Peer {
@@ -64,6 +65,7 @@ impl Peer {
             process,
             messages,
             updates: Vec::new(),
+            request_id: 0,
         };
         let init = peer.rpc("initialize",json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"fixture","version":"1"},"capabilities":{}}));
         assert_eq!(init["capabilities"]["resources"]["subscribe"], true);
@@ -87,7 +89,7 @@ impl Peer {
                 .push(msg["params"]["uri"].as_str().unwrap().to_string());
             return None;
         }
-        assert_eq!(msg["id"], "request", "{msg}");
+        assert_eq!(msg["id"], self.request_id, "{msg}");
         assert!(msg["error"].is_null(), "{msg}");
         Some(msg["result"].clone())
     }
@@ -99,7 +101,8 @@ impl Peer {
             .remove(self.updates.iter().position(|u| u == uri).unwrap());
     }
     fn rpc(&mut self, method: &str, params: Value) -> Value {
-        let mut request = json!({"jsonrpc":"2.0","method":method,"id":"request"});
+        self.request_id += 1;
+        let mut request = json!({"jsonrpc":"2.0","method":method,"id":self.request_id});
         request["params"] = params;
         self.send(&request);
         loop {
@@ -109,7 +112,8 @@ impl Peer {
         }
     }
     fn rpc_raw(&mut self, method: &str, params: Value) -> Value {
-        let mut request = json!({"jsonrpc":"2.0","method":method,"id":"request"});
+        self.request_id += 1;
+        let mut request = json!({"jsonrpc":"2.0","method":method,"id":self.request_id});
         request["params"] = params;
         self.send(&request);
         loop {
@@ -122,7 +126,7 @@ impl Peer {
                     .push(msg["params"]["uri"].as_str().unwrap().to_string());
                 continue;
             }
-            assert_eq!(msg["id"], "request", "{msg}");
+            assert_eq!(msg["id"], self.request_id, "{msg}");
             return msg;
         }
     }

@@ -52,7 +52,7 @@ impl ConcurrentPeer {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::inherit());
         if let Some(tok) = token {
             cmd.env("KET_DAEMON_TOKEN", tok);
         }
@@ -1015,7 +1015,10 @@ fn bounded_queues_backpressure_frame_limits_and_daemon_per_session_limits() {
     let gate_srv = Arc::clone(&gate);
     let server = MockMcpServer::start(move |req, _stop| {
         let id = req["id"].clone();
-        gate_srv.wait_timeout(Duration::from_secs(5));
+        assert!(
+            gate_srv.wait_timeout(Duration::from_secs(30)),
+            "queue gate was never released"
+        );
         MockPostReply::Json(json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1057,7 +1060,7 @@ fn bounded_queues_backpressure_frame_limits_and_daemon_per_session_limits() {
             "params": { "name": "ket_read", "arguments": { "symbol": format!("m::f{id}") } }
         }));
         let deadline = Instant::now() + Duration::from_secs(3);
-        while server.seen_request_ids.lock().unwrap().len() < id {
+        while !server.seen_request_ids.lock().unwrap().contains(&json!(id)) {
             assert!(
                 Instant::now() < deadline,
                 "request {id} never reached server"
@@ -1331,7 +1334,7 @@ fn disconnect_and_slow_client_trigger_clean_session_teardown() {
     .env("KET_DAEMON_TOKEN", &server_disc.token)
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::inherit());
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -1404,7 +1407,7 @@ fn disconnect_and_slow_client_trigger_clean_session_teardown() {
         .env("KET_DAEMON_TOKEN", &server_slow.token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut slow_child = slow_cmd.spawn().unwrap();
     let mut slow_stdin = slow_child.stdin.take().unwrap();
     let slow_stdout = slow_child.stdout.take().unwrap();
