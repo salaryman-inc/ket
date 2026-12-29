@@ -1,13 +1,38 @@
 use super::{ExternalPluginAdapter, SandboxPolicy, SandboxTelemetry};
-use crate::sandbox::{spawn_sandboxed_interactive, SandboxedChild};
+use crate::sandbox::{spawn_sandboxed_interactive, SandboxBackend, SandboxedChild};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(60);
 
+thread_local! {
+    static LAUNCHER: Arc<()> = Arc::new(());
+}
+
+/// Bubblewrap's --die-with-parent follows the launching Linux thread, even
+/// when the process-wide adapter survives a daemon runtime shutdown.
+#[derive(Debug)]
+struct Launcher(Option<std::sync::Weak<()>>);
+
+impl Launcher {
+    fn capture(backend: &str) -> Self {
+        Self(
+            (backend == SandboxBackend::LinuxBubblewrap.as_str())
+                .then(|| LAUNCHER.with(Arc::downgrade)),
+        )
+    }
+
+    fn alive(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|owner| owner.strong_count() != 0)
+    }
+}
+
 #[derive(Debug)]
 struct Worker {
+    launcher: Launcher,
     child: SandboxedChild,
     _scratch: tempfile::TempDir,
     policy: SandboxPolicy,
@@ -41,7 +66,7 @@ impl Session {
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         let mut worker = if let Some(old) = guard
             .take()
-            .filter(|w| &w.policy == policy && w.last.elapsed() < IDLE)
+            .filter(|w| &w.policy == policy && w.last.elapsed() < IDLE && w.launcher.alive())
         {
             old
         } else {
@@ -74,6 +99,7 @@ impl Session {
                 });
             });
             Worker {
+                launcher: Launcher::capture(&child.telemetry().backend),
                 child,
                 _scratch: scratch,
                 policy: policy.clone(),
@@ -173,11 +199,31 @@ impl Worker {
                 .filter(|c| !c.is_control())
                 .take(256)
                 .collect();
-            return Err(format!("Invalid or rejected plugin response for {method}: {detail}"));
+            return Err(format!(
+                "Invalid or rejected plugin response for {method}: {detail}"
+            ));
         }
         envelope
             .get_mut("result")
             .map(Value::take)
             .ok_or_else(|| "Missing plugin result".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Launcher, SandboxBackend};
+
+    #[test]
+    fn bubblewrap_session_expires_with_its_launching_thread() {
+        let (bound, independent) = std::thread::spawn(|| {
+            let bound = Launcher::capture(SandboxBackend::LinuxBubblewrap.as_str());
+            assert!(bound.alive());
+            (bound, Launcher::capture("other"))
+        })
+        .join()
+        .unwrap();
+        assert!(!bound.alive());
+        assert!(independent.alive());
     }
 }
