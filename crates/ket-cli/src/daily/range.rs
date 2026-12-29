@@ -13,9 +13,18 @@ pub(crate) struct Args {
     /// Emit structured JSON
     #[arg(long, conflicts_with = "stat")]
     json: bool,
+    /// Compare recorded operations and identities before interpretation.
+    #[arg(long)]
+    recorded: bool,
     /// Summarize range changes without hunks
     #[arg(long)]
     stat: bool,
+}
+
+impl Args {
+    pub(super) fn is_range(&self) -> bool {
+        self.target.as_deref().is_some_and(|s| s.contains(".."))
+    }
 }
 
 fn label(s: &Surface) -> String {
@@ -37,8 +46,8 @@ pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(
         .and_then(|s| s.split_once(".."))
         .filter(|(_, b)| !b.starts_with(['/', '\\']))
     else {
-        if args.stat {
-            return Err("--stat requires FROM..TO".into());
+        if args.stat || args.recorded {
+            return Err("--stat and --recorded require FROM..TO".into());
         }
         return tree::inspect(
             ws,
@@ -52,11 +61,13 @@ pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(
     if from.is_empty() || to.is_empty() || to.contains("..") || args.format.is_some() {
         return Err("Expected FROM..TO [--json | --stat]".into());
     }
-    let range = ws.range_diff(&DiffQuery {
+    let query = DiffQuery {
+        recorded: args.recorded,
         from: from.into(),
         to: to.into(),
         ..DiffQuery::default()
-    })?;
+    };
+    let range = ws.range_diff(&query)?;
     if args.json {
         println!(
             "{}",
@@ -71,6 +82,20 @@ pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(
         range.diff.changes.len(),
         range.diff.patch_ids.len()
     );
+    for file in &range.interpretation {
+        if let Some(reason) = file["reason"].as_str() {
+            println!("{} ({reason})", file["path"]);
+        }
+        if !args.stat && file["view"] == "derived" {
+            if let Some(hunks) = file["hunks"].as_array().filter(|v| !v.is_empty()) {
+                let path = file["path"].as_str().unwrap_or_default();
+                println!("--- a/{path}\n+++ b/{path}");
+                for h in hunks {
+                    print!("{}", h.as_str().unwrap_or_default());
+                }
+            }
+        }
+    }
     for c in &range.diff.changes {
         let old = c.old.as_ref().map(label);
         let new = c.new.as_ref().map(label);

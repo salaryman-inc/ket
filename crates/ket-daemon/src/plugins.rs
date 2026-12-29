@@ -183,7 +183,7 @@ impl Package {
         serde_json::to_writer(&mut data, self).map_err(err)?;
         Ok(data)
     }
-    fn artifact(&self) -> Result<&Artifact> {
+    pub(crate) fn artifact(&self) -> Result<&Artifact> {
         self.artifact_for(&host())
     }
     pub fn artifact_for(&self, platform: &str) -> Result<&Artifact> {

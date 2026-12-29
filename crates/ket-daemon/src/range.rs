@@ -1,8 +1,10 @@
 //! Resolve both endpoints against one immutable audit and Track snapshot.
+mod interpret;
 use crate::{
     releases::{self, Details, Release, Releases, Snapshot},
     KetWorkspaceServer,
 };
+use interpret::{View, Visibility};
 use ket_core::diff::{diff_filtered, public_node, DiffQuery, TextReader};
 use ket_core::{CausalPatch, SemanticFrontierDiff, SemanticGraph, SemanticNode, TrackManager};
 use ket_crypto::LogEntry;
@@ -17,6 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct RangeDiff {
     pub from: String,
     pub to: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interpretation: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub migrations: Vec<String>,
     #[serde(flatten)]
     pub diff: SemanticFrontierDiff,
 }
@@ -48,7 +54,12 @@ impl<'a> History<'a> {
         allowed: impl Fn(&SemanticNode) -> bool,
         read: &TextReader<'_>,
     ) -> Result<RangeDiff, String> {
-        self.compare_inner(query, release, &Releases::new(), allowed, read)
+        self.compare_inner(
+            query,
+            release,
+            &Releases::new(),
+            View::shared(&allowed, read),
+        )
     }
 
     pub fn compare_releases(
@@ -58,7 +69,7 @@ impl<'a> History<'a> {
         allowed: impl Fn(&SemanticNode) -> bool,
         read: &TextReader<'_>,
     ) -> Result<RangeDiff, String> {
-        self.compare_inner(query, |_| None, records, allowed, read)
+        self.compare_inner(query, |_| None, records, View::shared(&allowed, read))
     }
 
     fn compare_inner(
@@ -66,15 +77,10 @@ impl<'a> History<'a> {
         query: &DiffQuery,
         release: impl Fn(&str) -> Option<String>,
         records: &Releases,
-        allowed: impl Fn(&SemanticNode) -> bool,
-        read: &TextReader<'_>,
+        view: View<'_>,
     ) -> Result<RangeDiff, String> {
-        let mut hidden = BTreeSet::new();
-        let mut inspect = |n: &SemanticNode| {
-            if !public_node(n) || !allowed(n) {
-                hidden.insert(n.id.clone());
-            }
-        };
+        let mut visibility = Visibility::default();
+        let mut inspect = |n: &SemanticNode| visibility.inspect(n, view.allowed);
         for n in self.genesis.nodes.values() {
             inspect(n);
         }
@@ -91,31 +97,7 @@ impl<'a> History<'a> {
         for node in from.graph.nodes.values().chain(to.graph.nodes.values()) {
             inspect(node);
         }
-        let mut patches = Vec::new();
-        for (a, b) in [(&from, &to), (&to, &from)] {
-            for (id, patch) in &a.patches {
-                if !b.patches.contains_key(id) {
-                    patches.push(*patch);
-                }
-            }
-        }
-        let mut opaque = BTreeSet::new();
-        for graph in [&from.graph, &to.graph] {
-            if let Some(contract) = crate::plugins::Contract::read(graph)? {
-                opaque.extend(contract.opaque);
-            }
-        }
-        let read = |node: &SemanticNode| {
-            if node.file_path.as_ref().is_some_and(|path| opaque.contains(path)) {
-                return Err("opaque");
-            }
-            read(node)
-        };
-        Ok(RangeDiff {
-            from: from.label,
-            to: to.label,
-            diff: diff_filtered(&from.graph, &to.graph, patches, query, hidden, &read),
-        })
+        view.compare(query, &from, &to, &visibility)
     }
 
     pub(crate) fn freeze(
@@ -224,6 +206,38 @@ impl<'a> History<'a> {
         self.recover(r, &mut |_| {}).map(|_| ())
     }
 
+    fn numbered_batches(&self, index: usize) -> Result<Vec<Vec<&'a CausalPatch>>, String> {
+        let mut batches = Vec::new();
+        let mut entries = self
+            .entries
+            .iter()
+            .map(|e| &e.patch)
+            .filter(|p| !self.excised.contains(&p.id));
+        for i in 1..=index {
+            let tips = self.tips.get(&format!("F{i}")).filter(|v| !v.is_empty());
+            let mut batch = Vec::new();
+            if let Some(tips) = tips {
+                for id in tips {
+                    batch.push(
+                        entries
+                            .next()
+                            .filter(|p| p.id == *id)
+                            .ok_or("Inconsistent frontier boundary")?,
+                    );
+                }
+            } else if self.entries.len() == self.latest && self.excised.is_empty() {
+                batch.push(entries.next().ok_or("Missing audit entry")?);
+            } else {
+                return Err("Missing frontier boundary".into());
+            }
+            batches.push(batch);
+        }
+        if index == self.latest && entries.next().is_some() {
+            return Err("Incomplete frontier history".into());
+        }
+        Ok(batches)
+    }
+
     fn resolve(
         &self,
         name: &str,
@@ -249,32 +263,8 @@ impl<'a> History<'a> {
                 .ok()
                 .filter(|n| *n <= self.latest && format!("F{n}") == endpoint.label)
                 .ok_or("Unknown frontier")?;
-            let mut entries = self
-                .entries
-                .iter()
-                .map(|e| &e.patch)
-                .filter(|p| !self.excised.contains(&p.id));
-            for i in 1..=index {
-                let tips = self.tips.get(&format!("F{i}")).filter(|v| !v.is_empty());
-                let mut batch = Vec::new();
-                if let Some(tips) = tips {
-                    for id in tips {
-                        batch.push(
-                            entries
-                                .next()
-                                .filter(|p| p.id == *id)
-                                .ok_or("Inconsistent frontier boundary")?,
-                        );
-                    }
-                } else if self.entries.len() == self.latest && self.excised.is_empty() {
-                    batch.push(entries.next().ok_or("Missing audit entry")?);
-                } else {
-                    return Err("Missing frontier boundary".into());
-                }
+            for batch in self.numbered_batches(index)? {
                 self.advance(&mut endpoint, batch, inspect)?;
-            }
-            if index == self.latest && entries.next().is_some() {
-                return Err("Incomplete frontier history".into());
             }
             return Ok(endpoint);
         }
@@ -352,6 +342,9 @@ impl<'a> History<'a> {
             .map_err(|_| "Cannot replay frontier cleanly")?
             .0;
         for op in owned.iter().flat_map(|p| &p.mutates) {
+            if let ket_core::GraphOp::AddNode { node } = op {
+                inspect(node);
+            }
             if let Some(n) = endpoint.graph.get_node(op.target_node_id()) {
                 inspect(n);
             }
@@ -363,8 +356,9 @@ impl<'a> History<'a> {
 impl KetWorkspaceServer {
     pub fn range_diff(&self, query: &DiffQuery) -> Result<RangeDiff, String> {
         let history = self.history()?;
+        let policy = self.history_policy()?;
         let redaction = self.redaction_snapshot();
-        history.compare_releases(query, &self.releases, |_| true, &|n| {
+        let read = |n: &SemanticNode| {
             self.check_text_path(n.file_path.as_deref().ok_or("opaque")?)
                 .map_err(|_| "opaque")?;
             let text = read_text(&self.registry, self.object_store.chunk_store(), n)?;
@@ -372,7 +366,22 @@ impl KetWorkspaceServer {
                 return Err("restricted");
             }
             Ok(text)
-        })
+        };
+        let allowed = |n: &SemanticNode| policy.allows_read_module(&n.module);
+        history.compare_inner(
+            query,
+            |_| None,
+            &self.releases,
+            View {
+                workspace: Some(self),
+                ..View::shared(&allowed, &read)
+            },
+        )
+    }
+
+    fn history_policy(&self) -> Result<ket_crypto::CapabilityPolicy, String> {
+        self.effective_actor_policy(&self.local_signer()?.actor_id)
+            .ok_or_else(|| "Historical read unavailable for this actor".into())
     }
 }
 
@@ -383,6 +392,17 @@ pub fn read_text(
     node: &SemanticNode,
 ) -> Result<String, &'static str> {
     let path = node.file_path.as_deref().ok_or("opaque")?;
+    let bytes = source_bytes(resolver, node)?;
+    if registry.claims_tracked_asset(path, &bytes) {
+        return Err("handler");
+    }
+    validate_text(&bytes)
+}
+
+fn source_bytes(
+    resolver: &dyn ChunkResolver,
+    node: &SemanticNode,
+) -> Result<Vec<u8>, &'static str> {
     let bytes = if let Some(blob) = &node.blob_ref {
         blob.validate().map_err(|_| "unavailable")?;
         let mut digest = blob.chunk_manifest.clone().ok_or("unavailable")?;
@@ -421,16 +441,15 @@ pub fn read_text(
     } else {
         node.body.as_bytes().to_vec()
     };
-    if registry.claims_tracked_asset(path, &bytes) {
-        return Err("handler");
-    }
-    text_merge::validate(&bytes)
-        .map(str::to_owned)
-        .map_err(|e| {
-            if e.contains("budget") {
-                "lineLimit"
-            } else {
-                "binary"
-            }
-        })
+    Ok(bytes)
+}
+
+fn validate_text(bytes: &[u8]) -> Result<String, &'static str> {
+    text_merge::validate(bytes).map(str::to_owned).map_err(|e| {
+        if e.contains("budget") {
+            "lineLimit"
+        } else {
+            "binary"
+        }
+    })
 }
