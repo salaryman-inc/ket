@@ -9,6 +9,8 @@ members = [
     "plugins/resources/pdf",
     "plugins/resources/markdown",
     "plugins/resources/structured",
+    "plugins/resources/media",
+    "plugins/resources/vector",
     "crates/ket-agent",
     "crates/ket-core",
     "crates/ket-crypto",

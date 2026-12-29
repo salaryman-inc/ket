@@ -1103,3 +1103,6 @@ fn official_resource_benchmark() {
         }
     }
 }
+
+#[path = "resource_adapters/spatial_media.rs"]
+mod spatial_media;

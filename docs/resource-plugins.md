@@ -66,3 +66,11 @@ A v1 recipe can also include `deflated`, an ordered subset of `ends` marking raw
 Keep the graph, manifests and referenced chunks together. Checkout reconstructs the ordered bytes without the publisher, registry or authoring executable. Missing or corrupt stored objects fail recovery. The records example reads the entire input and is limited to 1 MiB per call. Larger formats can sample headers and indices within the same budget. The Rust API exposes `plugin::resource::{MAX_READ, MAX_READS, MAX_PARTS, restore}` and `storage_codec::FASTCDC_MAX_SIZE`.
 
 See [binary resources](binary-resources.md) for optional schema entries, host-verified storage hints, bounded file inspection and the built-in KETX1 causal delta frame.
+
+## Optional v1 media fields
+
+See [media and vector resources](media-resources.md) for limits, package selection, witnesses and offline tests. These additions are available to third-party v2 workers.
+
+An ingest or bind part can set `"blob":true` to force pointer-only storage of its original slice. A response may contain a `metadata` object of at most 16 entries. Ket prefixes each serialized key and value with `metadata:` in the document's behavior tags and validates the 256-byte limit. For a whole raster return `{"parts":[],"raster":"png"}` or use `"webp"`. Ket derives and checks every tile itself. No worker-supplied pixels, identifiers or executable decoder are accepted.
+
+The ordered-cut recipe remains the default. A codec may instead return an empty `ends` array and a `raster` field with the same attestation fields as v1. Ket records the reserved host codec `ket.rgba.v1`. For decompose inputs exceeding the 16-range budget the host also supplies `params.sha512` so an index reader can identify the complete input. Ket still independently verifies all proposed cuts, length and reconstructed digest before storing a manifest. Unrecognized custom codecs retain the existing recovery restrictions.

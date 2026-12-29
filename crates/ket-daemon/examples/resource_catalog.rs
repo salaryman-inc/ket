@@ -19,38 +19,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for id in [
         "markdown",
         "structured",
+        "media",
+        "vector",
+        "archive",
+        "pdf",
         "database",
         "dataset",
         "model",
-        "archive",
-        "pdf",
     ] {
         let name = format!("ket-resource-{id}");
-        let version = metadata["packages"]
+        let worker = metadata["packages"]
             .as_array()
             .ok_or("Missing Cargo packages")?
             .iter()
             .find(|p| p["name"] == name)
-            .and_then(|p| p["version"].as_str())
-            .ok_or("Missing worker version")?;
+            .ok_or("Missing worker")?;
+        let version = worker["version"].as_str().ok_or("Missing worker version")?;
         let registry = ket_lang::create_default_resource_registry();
-        let adapter;
-        let (extensions, capability) = match id {
-            "database" => (vec![".db", ".sqlite", ".sqlite3"], "codec"),
-            "dataset" => (vec![".parquet"], "codec"),
-            "model" => (vec![".onnx", ".safetensors", ".npy", ".gguf"], "codec"),
-            "archive" => (
-                vec![
-                    ".zip", ".docx", ".xlsx", ".pptx", ".epub", ".jar", ".apk", ".odt", ".sketch",
-                    ".usdz", ".kmz",
-                ],
-                "codec",
-            ),
-            "pdf" => (vec![".pdf"], "codec"),
-            _ => {
-                adapter = registry.get_adapter(id)?;
-                (adapter.extensions(), ket_lang::plugin::resource::LAYOUT)
-            }
+        let (extensions, capabilities) = if let Some(spec) = worker["metadata"].get("resource") {
+            (
+                serde_json::from_value(spec["extensions"].clone())?,
+                serde_json::from_value(spec["capabilities"].clone())?,
+            )
+        } else {
+            (
+                registry
+                    .get_adapter(id)?
+                    .extensions()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                ["resource".into(), ket_lang::plugin::resource::LAYOUT.into()].into(),
+            )
         };
         let mut package = Package {
             id: id.into(),
@@ -58,19 +58,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: ket_lang::plugin::V2.into(),
             semantic_schema: 1,
             storage_version: 1,
-            extensions: extensions.into_iter().map(str::to_string).collect(),
+            extensions,
             media_types: vec![],
             signatures: vec![],
-            capabilities: if matches!(id, "archive" | "pdf") {
-                [
-                    "codec".into(),
-                    "resource.inspect".into(),
-                    "resource.diff".into(),
-                ]
-                .into()
-            } else {
-                ["resource".into(), capability.into()].into()
-            },
+            capabilities,
             platforms: std::collections::BTreeMap::new(),
         };
         for input in &inputs {

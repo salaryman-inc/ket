@@ -1219,6 +1219,21 @@ fn same_symbol(old: &SemanticNode, new: &SemanticNode) -> bool {
 /// Only pair unique matches in both directions. Submit moves and their accompanying
 /// edits together so no intermediate graph can have a dangling caller.
 fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
+    let (replaced, changes) = ket_lang::plugin::resource::plan_media_moves(
+        graph,
+        &edits.iter().flat_map(|e| &e.ops).collect::<Vec<_>>(),
+    );
+    if !changes.is_empty() {
+        for edit in &mut *edits {
+            edit.ops
+                .retain(|op| !replaced.contains(op.target_node_id()));
+        }
+        edits.retain(|e| !e.ops.is_empty());
+        edits.push(Edit {
+            ops: changes,
+            ..Edit::default()
+        });
+    }
     let ops = edits.iter().flat_map(|e| &e.ops);
     let removed: Vec<_> = ops
         .clone()

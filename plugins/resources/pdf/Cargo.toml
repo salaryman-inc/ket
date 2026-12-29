@@ -16,3 +16,7 @@ base64.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.resource]
+extensions = [".pdf"]
+capabilities = ["codec", "resource.inspect", "resource.diff"]
