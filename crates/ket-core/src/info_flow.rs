@@ -602,10 +602,12 @@ pub fn validate_patch_info_flow(
     extra: Option<&InfoFlowContext>,
 ) -> Result<(), Vec<InfoFlowViolation>> {
     let mut restricted_nodes: BTreeMap<NodeId, ConfidentialityLevel> = BTreeMap::new();
-    for node in graph.nodes.values() {
-        let lvl = node_confidentiality_level(node);
-        if lvl.is_restricted_target() {
-            restricted_nodes.insert(node.id.clone(), lvl);
+    for nid in graph.restricted_node_ids() {
+        if let Some(node) = graph.get_node(&nid) {
+            let lvl = node_confidentiality_level(node);
+            if lvl.is_restricted_target() {
+                restricted_nodes.insert(node.id.clone(), lvl);
+            }
         }
     }
     if let Some(ctx) = extra {

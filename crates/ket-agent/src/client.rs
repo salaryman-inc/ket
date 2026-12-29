@@ -514,8 +514,19 @@ impl AgentClient {
             let ser_start = Instant::now();
             let body = serde_json::to_vec(message).map_err(|e| e.to_string())?;
             wire_timings.serialization_us += PhaseTimings::elapsed_us(ser_start);
-            wire_timings.request_bytes =
-                wire_timings.request_bytes.saturating_add(body.len() as u64);
+            let req_len = body.len() as u64;
+            wire_timings.request_bytes = wire_timings.request_bytes.saturating_add(req_len);
+            let is_prepare_msg =
+                message["params"]["arguments"]["prepareOnly"].as_bool() == Some(true);
+            let is_submit_msg =
+                message["params"]["arguments"]["prepareOnly"].as_bool() == Some(false);
+            if is_prepare_msg {
+                wire_timings.prepare_request_bytes =
+                    wire_timings.prepare_request_bytes.saturating_add(req_len);
+            } else if is_submit_msg {
+                wire_timings.submit_request_bytes =
+                    wire_timings.submit_request_bytes.saturating_add(req_len);
+            }
 
             let mut post = self
                 .http
@@ -585,6 +596,15 @@ impl AgentClient {
                 )?;
                 wire_timings.response_bytes =
                     wire_timings.response_bytes.saturating_add(stream_bytes);
+                if is_prepare_msg {
+                    wire_timings.prepare_response_bytes = wire_timings
+                        .prepare_response_bytes
+                        .saturating_add(stream_bytes);
+                } else if is_submit_msg {
+                    wire_timings.submit_response_bytes = wire_timings
+                        .submit_response_bytes
+                        .saturating_add(stream_bytes);
+                }
                 rpc
             } else {
                 let session_header_id = if init {
@@ -602,9 +622,15 @@ impl AgentClient {
                     .limit(MAX_POST_RESPONSE_BYTES)
                     .read_to_vec()
                     .map_err(|e| e.to_string())?;
-                wire_timings.response_bytes = wire_timings
-                    .response_bytes
-                    .saturating_add(raw_body.len() as u64);
+                let resp_len = raw_body.len() as u64;
+                wire_timings.response_bytes = wire_timings.response_bytes.saturating_add(resp_len);
+                if is_prepare_msg {
+                    wire_timings.prepare_response_bytes =
+                        wire_timings.prepare_response_bytes.saturating_add(resp_len);
+                } else if is_submit_msg {
+                    wire_timings.submit_response_bytes =
+                        wire_timings.submit_response_bytes.saturating_add(resp_len);
+                }
                 let deser_start = Instant::now();
                 let rpc: Value = serde_json::from_slice(&raw_body).map_err(|e| e.to_string())?;
                 wire_timings.serialization_us += PhaseTimings::elapsed_us(deser_start);
@@ -631,18 +657,41 @@ impl AgentClient {
         timings.queue_us += wire_timings.queue_us;
         timings.serialization_us += wire_timings.serialization_us;
         timings.access_check_us += wire_timings.access_check_us;
+        timings.credential_us += wire_timings.credential_us;
         timings.preparation_us += wire_timings.preparation_us;
+        timings.local_rebind_us += wire_timings.local_rebind_us;
+        timings.prepare_call_us += wire_timings.prepare_call_us;
+        timings.submit_call_us += wire_timings.submit_call_us;
         timings.verification_us += wire_timings.verification_us;
         timings.retry_us += wire_timings.retry_us;
         timings.storage_us += wire_timings.storage_us;
         timings.snapshot_publish_us += wire_timings.snapshot_publish_us;
         timings.retries = timings.retries.saturating_add(wire_timings.retries);
+        timings.reconciliations = timings
+            .reconciliations
+            .saturating_add(wire_timings.reconciliations);
+        timings.cache_hits = timings.cache_hits.saturating_add(wire_timings.cache_hits);
+        timings.cache_misses = timings
+            .cache_misses
+            .saturating_add(wire_timings.cache_misses);
         timings.request_bytes = timings
             .request_bytes
             .saturating_add(wire_timings.request_bytes);
         timings.response_bytes = timings
             .response_bytes
             .saturating_add(wire_timings.response_bytes);
+        timings.prepare_request_bytes = timings
+            .prepare_request_bytes
+            .saturating_add(wire_timings.prepare_request_bytes);
+        timings.prepare_response_bytes = timings
+            .prepare_response_bytes
+            .saturating_add(wire_timings.prepare_response_bytes);
+        timings.submit_request_bytes = timings
+            .submit_request_bytes
+            .saturating_add(wire_timings.submit_request_bytes);
+        timings.submit_response_bytes = timings
+            .submit_response_bytes
+            .saturating_add(wire_timings.submit_response_bytes);
         if let Some(uri) = sub_uri {
             if result["error"].is_null() {
                 let mut subs = self

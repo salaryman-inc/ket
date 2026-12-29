@@ -14,33 +14,43 @@ pub use subscription::{
 };
 
 use ket_core::{
-    extract_contract_refs, extract_span_refs, extract_template_refs, ActorType, Assumption,
-    BindingContext, BindingContextCacheHint, BindingSymbolStub, CausalPatch, EdgeKind, GraphOp,
-    LandingAuthorization, NodeId, PhaseTimings, Principal, SemanticGraph, SemanticNode,
-    SuperpositionNode, SymbolSpanRef, BINDING_CONTEXT_VERSION,
+    binding_node_digest, binding_stub_digest, extract_contract_refs, extract_span_refs,
+    extract_template_refs, ActorType, Assumption, BindingContext, BindingContextCacheHint,
+    BindingSymbolStub, CausalPatch, EdgeKind, GraphOp, LandingAuthorization, NodeId, PhaseTimings,
+    Principal, SemanticGraph, SemanticNode, SuperpositionNode, SymbolSpanRef,
+    BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::{
-    canonical_read_payload, canonical_read_target, patch_digest_sha512, sign_patch, ActorKeyPair,
-    ShortLivedCert,
+    canonical_read_payload, canonical_read_target, cert_digest_sha256, patch_digest_sha512,
+    sign_patch, ActorKeyPair, ShortLivedCert,
 };
 use ket_lang::surgical::{
     compile_change_specs, parse_change_specs, parse_resolve_payload, resolve_file_nodes,
     resolve_symbol_alias, synthesize_resolve_code, ChangeTarget, EditPayload,
 };
-use ket_lang::{create_default_language_registry, LanguageBindRequest};
+use ket_lang::{create_default_language_registry, LanguageBindRequest, LanguageRegistry};
 use renewal::{signal_stop, CredentialManager};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CACHED_FULL_NODES: usize = 256;
 const MAX_CACHED_STUBS: usize = 512;
+const MAX_EDIT_ATTEMPTS: usize = 3;
+const MAX_RECONCILE_ATTEMPTS: usize = 2;
+static NEXT_OPERATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
 const PROXY_MANAGED_FIELDS: &[&str] = &[
     "actorId",
     "cert",
+    "certRef",
     "prepareOnly",
+    "reconcileOnly",
+    "expectedPatchId",
+    "expectedPatchDigest",
     "clientSignature",
     "readSignature",
     "timestamp",
@@ -111,8 +121,19 @@ fn rewrite_proxy_tool(tool: &mut Value) {
 }
 
 #[derive(Debug, Clone, Default)]
+struct CertRefState {
+    server_supports_cert_ref: bool,
+    server_supports_reconcile: bool,
+    confirmed_cert_id: Option<String>,
+    confirmed_cert_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct BindingContextCache {
     workspace_id: Option<String>,
+    actor_id: Option<String>,
+    cert_id: Option<String>,
+    policy_fingerprint: Option<String>,
     frontier: Option<String>,
     frontier_root: Option<String>,
     full_nodes: BTreeMap<NodeId, SemanticNode>,
@@ -121,31 +142,82 @@ struct BindingContextCache {
 }
 
 impl BindingContextCache {
-    fn hint(&self) -> Option<BindingContextCacheHint> {
+    fn hint(&self, actor_id: &str, cert_id: &str) -> Option<BindingContextCacheHint> {
         let frontier = self.frontier.as_ref()?;
         let frontier_root = self.frontier_root.as_ref()?;
+        if self.actor_id.as_deref() != Some(actor_id)
+            || self.cert_id.as_deref() != Some(cert_id)
+        {
+            return None;
+        }
         if self.full_nodes.is_empty() && self.stubs.is_empty() {
             return None;
         }
+        let full_node_digests: BTreeMap<NodeId, String> = self
+            .full_nodes
+            .iter()
+            .map(|(id, node)| (id.clone(), binding_node_digest(node)))
+            .collect();
+        let stub_node_digests: BTreeMap<NodeId, String> = self
+            .stubs
+            .iter()
+            .map(|(id, stub)| (id.clone(), binding_stub_digest(stub)))
+            .collect();
         Some(BindingContextCacheHint {
             version: BINDING_CONTEXT_VERSION,
             workspace_id: self.workspace_id.clone(),
+            actor_id: self.actor_id.clone(),
+            cert_id: self.cert_id.clone(),
+            policy_fingerprint: self.policy_fingerprint.clone(),
             frontier: frontier.clone(),
             frontier_root: frontier_root.clone(),
             full_node_ids: self.full_nodes.keys().cloned().collect(),
             stub_node_ids: self.stubs.keys().cloned().collect(),
+            full_node_digests,
+            stub_node_digests,
         })
     }
 
-    fn matches(&self, workspace_id: Option<&str>, frontier: &str, frontier_root: &str) -> bool {
+    fn matches_scope(
+        &self,
+        workspace_id: Option<&str>,
+        actor_id: &str,
+        cert_id: &str,
+        policy_fingerprint: Option<&str>,
+    ) -> bool {
         self.workspace_id.as_deref() == workspace_id
+            && self.actor_id.as_deref() == Some(actor_id)
+            && self.cert_id.as_deref() == Some(cert_id)
+            && self.policy_fingerprint.as_deref() == policy_fingerprint
+    }
+
+    fn matches_exact_frontier(
+        &self,
+        workspace_id: Option<&str>,
+        actor_id: &str,
+        cert_id: &str,
+        policy_fingerprint: Option<&str>,
+        frontier: &str,
+        frontier_root: &str,
+    ) -> bool {
+        self.matches_scope(workspace_id, actor_id, cert_id, policy_fingerprint)
             && self.frontier.as_deref() == Some(frontier)
             && self.frontier_root.as_deref() == Some(frontier_root)
     }
 
-    fn fresh(workspace_id: Option<String>, frontier: String, frontier_root: String) -> Self {
+    fn fresh(
+        workspace_id: Option<String>,
+        actor_id: String,
+        cert_id: String,
+        policy_fingerprint: Option<String>,
+        frontier: String,
+        frontier_root: String,
+    ) -> Self {
         Self {
             workspace_id,
+            actor_id: Some(actor_id),
+            cert_id: Some(cert_id),
+            policy_fingerprint,
             frontier: Some(frontier),
             frontier_root: Some(frontier_root),
             full_nodes: BTreeMap::new(),
@@ -154,7 +226,11 @@ impl BindingContextCache {
         }
     }
 
-    fn apply_context(&mut self, context: BindingContext) -> Result<(), String> {
+    fn apply_context(
+        &mut self,
+        context: BindingContext,
+        prior_for_delta: Option<&Self>,
+    ) -> Result<(), String> {
         let mut seen_ids = BTreeSet::new();
 
         for node in context.targets {
@@ -226,11 +302,40 @@ impl BindingContextCache {
                     "Incomplete binding context: duplicate omitted target '{id}'"
                 ));
             }
-            if !self.full_nodes.contains_key(&id) {
-                return Err(format!(
-                    "Incomplete binding context: cached target node '{id}' is missing for frontier {}",
-                    context.frontier
-                ));
+            let expected_digest = context.omitted_target_digests.get(&id);
+            if let Some(prior) = prior_for_delta {
+                let Some(expected) = expected_digest else {
+                    return Err(format!(
+                        "Incomplete binding context: missing digest for cross-frontier omitted target '{id}'"
+                    ));
+                };
+                let Some(node) = prior.full_nodes.get(&id) else {
+                    return Err(format!(
+                        "Incomplete binding context: cached target node '{id}' is missing for frontier {}",
+                        context.frontier
+                    ));
+                };
+                if &binding_node_digest(node) != expected {
+                    return Err(format!(
+                        "Inconsistent binding context: digest mismatch for cached target node '{id}'"
+                    ));
+                }
+                self.full_nodes.insert(id, node.clone());
+                self.graph.upsert_node(node.clone());
+            } else {
+                let Some(node) = self.full_nodes.get(&id) else {
+                    return Err(format!(
+                        "Incomplete binding context: cached target node '{id}' is missing for frontier {}",
+                        context.frontier
+                    ));
+                };
+                if let Some(expected) = expected_digest {
+                    if &binding_node_digest(node) != expected {
+                        return Err(format!(
+                            "Inconsistent binding context: digest mismatch for cached target node '{id}'"
+                        ));
+                    }
+                }
             }
         }
 
@@ -240,11 +345,52 @@ impl BindingContextCache {
                     "Incomplete binding context: duplicate omitted stub '{id}'"
                 ));
             }
-            if !self.full_nodes.contains_key(&id) && !self.stubs.contains_key(&id) {
-                return Err(format!(
-                    "Incomplete binding context: cached symbol stub '{id}' is missing for frontier {}",
-                    context.frontier
-                ));
+            let expected_digest = context.omitted_stub_digests.get(&id);
+            if let Some(prior) = prior_for_delta {
+                let Some(expected) = expected_digest else {
+                    return Err(format!(
+                        "Incomplete binding context: missing digest for cross-frontier omitted stub '{id}'"
+                    ));
+                };
+                let candidate_stub = prior.stubs.get(&id).cloned().or_else(|| {
+                    prior
+                        .full_nodes
+                        .get(&id)
+                        .map(BindingSymbolStub::from_node)
+                });
+                let Some(stub) = candidate_stub else {
+                    return Err(format!(
+                        "Incomplete binding context: cached symbol stub '{id}' is missing for frontier {}",
+                        context.frontier
+                    ));
+                };
+                if &binding_stub_digest(&stub) != expected {
+                    return Err(format!(
+                        "Inconsistent binding context: digest mismatch for cached symbol stub '{id}'"
+                    ));
+                }
+                let sem_node = stub.to_semantic_node();
+                self.stubs.insert(id, stub);
+                self.graph.upsert_node(sem_node);
+            } else {
+                let candidate_stub = self.stubs.get(&id).cloned().or_else(|| {
+                    self.full_nodes
+                        .get(&id)
+                        .map(BindingSymbolStub::from_node)
+                });
+                let Some(stub) = candidate_stub else {
+                    return Err(format!(
+                        "Incomplete binding context: cached symbol stub '{id}' is missing for frontier {}",
+                        context.frontier
+                    ));
+                };
+                if let Some(expected) = expected_digest {
+                    if &binding_stub_digest(&stub) != expected {
+                        return Err(format!(
+                            "Inconsistent binding context: digest mismatch for cached symbol stub '{id}'"
+                        ));
+                    }
+                }
             }
         }
 
@@ -298,6 +444,8 @@ pub struct AgentSigner {
     key: Arc<ActorKeyPair>,
     credentials: Arc<CredentialManager>,
     cache: Arc<Mutex<BindingContextCache>>,
+    cert_ref: Arc<Mutex<CertRefState>>,
+    registry: Arc<Mutex<Arc<LanguageRegistry>>>,
     renewal_stop: Arc<(Mutex<bool>, Condvar)>,
     renewal_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -345,9 +493,112 @@ impl AgentSigner {
             key,
             credentials,
             cache: Arc::new(Mutex::new(BindingContextCache::default())),
+            cert_ref: Arc::new(Mutex::new(CertRefState::default())),
+            registry: Arc::new(Mutex::new(Arc::new(create_default_language_registry()))),
             renewal_stop: Arc::new((Mutex::new(false), Condvar::new())),
             renewal_thread: Mutex::new(None),
         })
+    }
+
+    /// Enable compact `certRef` and lost-response reconciliation directly (for direct tool
+    /// harnesses that bypass MCP `initialize`).
+    pub fn enable_compact_protocol(&self) {
+        let mut st = self
+            .cert_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.server_supports_cert_ref = true;
+        st.server_supports_reconcile = true;
+    }
+
+    fn observe_initialize_capabilities(&self, response: &Value) {
+        if let Some(exp) = response.pointer("/result/capabilities/experimental") {
+            let mut st = self
+                .cert_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if exp["ketCertRef"].as_bool() == Some(true) {
+                st.server_supports_cert_ref = true;
+            }
+            if exp["ketReconcile"].as_bool() == Some(true) {
+                st.server_supports_reconcile = true;
+            }
+        }
+    }
+
+    fn apply_credential_args(
+        &self,
+        args: &mut Value,
+        cert: &ShortLivedCert,
+        force_full_cert: bool,
+    ) -> bool {
+        let digest = cert_digest_sha256(cert);
+        let use_ref = if force_full_cert {
+            false
+        } else {
+            let st = self
+                .cert_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.server_supports_cert_ref
+                && st.confirmed_cert_id.as_deref() == Some(cert.cert_id.as_str())
+                && st.confirmed_cert_digest.as_deref() == Some(digest.as_str())
+        };
+        let map = args.as_object_mut().unwrap();
+        if use_ref {
+            map.remove("cert");
+            map.insert(
+                "certRef".into(),
+                json!({
+                    "certId": cert.cert_id,
+                    "certDigest": digest,
+                }),
+            );
+            true
+        } else {
+            map.remove("certRef");
+            map.insert("cert".into(), json!(cert));
+            false
+        }
+    }
+
+    fn confirm_cert_accepted(&self, cert: &ShortLivedCert, response: &Value) {
+        if !response["error"].is_null() || response["result"]["isError"] == true {
+            return;
+        }
+        let digest = cert_digest_sha256(cert);
+        let mut st = self
+            .cert_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.server_supports_cert_ref {
+            st.confirmed_cert_id = Some(cert.cert_id.clone());
+            st.confirmed_cert_digest = Some(digest);
+        }
+    }
+
+    fn supports_reconcile(&self) -> bool {
+        self.cert_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .server_supports_reconcile
+    }
+
+    fn invalidate_confirmed_cert_ref(&self) {
+        let mut st = self
+            .cert_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.confirmed_cert_id = None;
+        st.confirmed_cert_digest = None;
+    }
+
+    fn next_operation_id(&self) -> String {
+        let seq = NEXT_OPERATION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        format!("op_{}_{ts}_{seq}", self.key.actor_id)
     }
 
     /// Enable automatic background and on-demand short-lived certificate renewal
@@ -369,11 +620,22 @@ impl AgentSigner {
         }
         let current_cert = self.credentials.current_cert();
         let cache_for_rotation = Arc::clone(&self.cache);
+        let cert_ref_for_rotation = Arc::clone(&self.cert_ref);
+        let registry_for_rotation = Arc::clone(&self.registry);
         let on_rotated: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             *cache_for_rotation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 BindingContextCache::default();
+            let mut st = cert_ref_for_rotation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.confirmed_cert_id = None;
+            st.confirmed_cert_digest = None;
+            *registry_for_rotation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Arc::new(create_default_language_registry());
         });
         let manager = Arc::new(CredentialManager::new_renewable(
             Arc::clone(&self.key),
@@ -433,12 +695,19 @@ impl AgentSigner {
         self.credentials.renew_now()
     }
 
-    /// Clear cached frontier binding context so the next preparation runs cold.
+    /// Clear cached frontier binding context and compact credential references so the next
+    /// operation runs cold with full certificate and binding-context validation.
     pub fn clear_cache(&self) {
         *self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = BindingContextCache::default();
+        self.invalidate_confirmed_cert_ref();
+        *self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Arc::new(create_default_language_registry());
     }
 
     /// Forward one MCP request, preparing and signing writes. `send` must return
@@ -468,6 +737,11 @@ impl AgentSigner {
             t.round_trips = t.round_trips.saturating_add(1);
             Ok(resp)
         };
+        if request["method"] == "initialize" {
+            let resp = timed_send(&request, &mut timings)?;
+            self.observe_initialize_capabilities(&resp);
+            return Ok((resp, timings));
+        }
         if request["method"] == "tools/list" {
             let mut response = timed_send(&request, &mut timings)?;
             if let Some(tools) = response
@@ -532,7 +806,11 @@ impl AgentSigner {
         if !args["clientSignature"].is_null()
             || !args["readSignature"].is_null()
             || !args["cert"].is_null()
+            || !args["certRef"].is_null()
             || args["prepareOnly"] == true
+            || args["reconcileOnly"] == true
+            || !args["expectedPatchId"].is_null()
+            || !args["expectedPatchDigest"].is_null()
             || !args["includeBindingContext"].is_null()
             || !args["bindingContextVersion"].is_null()
             || !args["bindingContextCache"].is_null()
@@ -612,54 +890,106 @@ impl AgentSigner {
             return Ok((resp, timings));
         }
         if read {
-            let resp = {
-                let (active_cert, _gate) = self.credentials.pin_for_request()?;
-                let args = &mut request["params"]["arguments"];
-                args["actorId"] = json!(active_cert.actor_id);
-                args["cert"] = json!(active_cert);
-                args.as_object_mut().unwrap().remove("timestamp");
-                args.as_object_mut().unwrap().remove("readSignature");
-                let target = canonical_read_target(args).unwrap_or_default();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let sign_start = Instant::now();
-                let read_payload = canonical_read_payload(&active_cert.actor_id, &target, now)?;
-                let sig = self.key.sign_bytes(&read_payload)?;
-                timings.signing_us += PhaseTimings::elapsed_us(sign_start);
-                args["timestamp"] = json!(now);
-                args["readSignature"] = json!(sig);
-                timed_send(&request, &mut timings)?
-            };
-            if response_indicates_revocation(&resp) {
-                self.clear_cache();
+            let mut force_full_cert = false;
+            for fallback_attempt in 0..=1 {
+                let (resp, used_ref, used_cert) = {
+                    let cred_start = Instant::now();
+                    let (active_cert, _gate) = self.credentials.pin_for_request()?;
+                    let args = &mut request["params"]["arguments"];
+                    args["actorId"] = json!(active_cert.actor_id);
+                    let used_ref = self.apply_credential_args(args, &active_cert, force_full_cert);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    args.as_object_mut().unwrap().remove("timestamp");
+                    args.as_object_mut().unwrap().remove("readSignature");
+                    let target = canonical_read_target(args).unwrap_or_default();
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let sign_start = Instant::now();
+                    let read_payload =
+                        canonical_read_payload(&active_cert.actor_id, &target, now)?;
+                    let sig = self.key.sign_bytes(&read_payload)?;
+                    timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+                    args["timestamp"] = json!(now);
+                    args["readSignature"] = json!(sig);
+                    let resp = timed_send(&request, &mut timings)?;
+                    (resp, used_ref, active_cert)
+                };
+                if used_ref && fallback_attempt == 0 && response_needs_full_cert_fallback(&resp) {
+                    self.invalidate_confirmed_cert_ref();
+                    force_full_cert = true;
+                    timings.retries = timings.retries.saturating_add(1);
+                    continue;
+                }
+                if response_indicates_revocation(&resp) {
+                    self.clear_cache();
+                } else {
+                    self.confirm_cert_accepted(&used_cert, &resp);
+                }
+                return Ok((resp, timings));
             }
-            return Ok((resp, timings));
+            return Err("Credential fallback exhausted".into());
         }
         if !edit && !resolve {
-            let resp = {
-                let (active_cert, _gate) = self.credentials.pin_for_request()?;
-                let args = &mut request["params"]["arguments"];
-                args["actorId"] = json!(active_cert.actor_id);
-                args["cert"] = json!(active_cert);
-                timed_send(&request, &mut timings)?
-            };
-            if response_indicates_revocation(&resp) {
-                self.clear_cache();
+            let mut force_full_cert = false;
+            for fallback_attempt in 0..=1 {
+                let (resp, used_ref, used_cert) = {
+                    let cred_start = Instant::now();
+                    let (active_cert, _gate) = self.credentials.pin_for_request()?;
+                    let args = &mut request["params"]["arguments"];
+                    args["actorId"] = json!(active_cert.actor_id);
+                    let used_ref = self.apply_credential_args(args, &active_cert, force_full_cert);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    let resp = timed_send(&request, &mut timings)?;
+                    (resp, used_ref, active_cert)
+                };
+                if used_ref && fallback_attempt == 0 && response_needs_full_cert_fallback(&resp) {
+                    self.invalidate_confirmed_cert_ref();
+                    force_full_cert = true;
+                    timings.retries = timings.retries.saturating_add(1);
+                    continue;
+                }
+                if response_indicates_revocation(&resp) {
+                    self.clear_cache();
+                } else {
+                    self.confirm_cert_accepted(&used_cert, &resp);
+                }
+                return Ok((resp, timings));
             }
-            return Ok((resp, timings));
+            return Err("Credential fallback exhausted".into());
         }
-        for attempt in 0..3 {
+
+        let op_id = request["params"]["arguments"]["operationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| self.next_operation_id(), str::to_owned);
+        if request["params"]["arguments"]["operationId"].is_null() {
+            request["params"]["arguments"]["operationId"] = json!(op_id);
+        }
+
+        let mut reconcile_attempts = 0usize;
+        let mut force_full_cert = false;
+        for attempt in 0..MAX_EDIT_ATTEMPTS {
             let attempt_start = Instant::now();
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
             }
+            let cred_start = Instant::now();
             let (latest_cert, prepare_gate) = self.credentials.pin_for_request()?;
-            let cache_hint = self.cache.lock().unwrap().hint();
+            let cache_hint = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hint(&latest_cert.actor_id, &latest_cert.cert_id);
             let args = &mut request["params"]["arguments"];
+            let used_ref_prepare = self.apply_credential_args(args, &latest_cert, force_full_cert);
+            timings.credential_us += PhaseTimings::elapsed_us(cred_start);
             let args_map = args.as_object_mut().unwrap();
-            args_map.insert("cert".into(), json!(latest_cert));
             args_map.remove("clientSignature");
+            args_map.remove("reconcileOnly");
+            args_map.remove("expectedPatchId");
+            args_map.remove("expectedPatchDigest");
             args_map.insert("prepareOnly".into(), json!(true));
             args_map.insert("includeBindingContext".into(), json!(true));
             args_map.insert(
@@ -674,13 +1004,28 @@ impl AgentSigner {
             } else {
                 args_map.remove("bindingContextCache");
             }
-            let response = timed_send(&request, &mut timings)?;
+            let prep_call_start = Instant::now();
+            let mut response = timed_send(&request, &mut timings)?;
+            if used_ref_prepare && response_needs_full_cert_fallback(&response) {
+                self.invalidate_confirmed_cert_ref();
+                let args = &mut request["params"]["arguments"];
+                self.apply_credential_args(args, &latest_cert, true);
+                timings.retries = timings.retries.saturating_add(1);
+                response = timed_send(&request, &mut timings)?;
+            }
+            timings.prepare_call_us += PhaseTimings::elapsed_us(prep_call_start);
             if !response["error"].is_null() || response["result"]["isError"] == true {
+                if response_indicates_revocation(&response) {
+                    self.clear_cache();
+                }
                 if attempt > 0 {
                     timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
                 }
                 return Ok((response, timings));
             }
+            self.confirm_cert_accepted(&latest_cert, &response);
+            force_full_cert = false;
+
             let prep_local_start = Instant::now();
             let mut prepared = tool_result(&response)?;
             if prepared["ok"] != true {
@@ -689,26 +1034,147 @@ impl AgentSigner {
             let args = &mut request["params"]["arguments"];
             let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].take())
                 .map_err(|e| format!("Invalid unsigned patch: {e}"))?;
-            let next_cache = self.validate(args, &patch, &mut prepared, resolve)?;
-            *self.cache.lock().unwrap() = next_cache;
-            timings.preparation_us += PhaseTimings::elapsed_us(prep_local_start);
+            let next_cache = self.validate(args, &patch, &mut prepared, resolve, &latest_cert)?;
+            *self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = next_cache;
+            let local_us = PhaseTimings::elapsed_us(prep_local_start);
+            timings.preparation_us += local_us;
+            timings.local_rebind_us += local_us;
             drop(prepare_gate);
+
+            let commit_cred_start = Instant::now();
             let (commit_cert, _commit_gate) = self.credentials.pin_for_request()?;
+            timings.credential_us += PhaseTimings::elapsed_us(commit_cred_start);
+            if commit_cert.cert_id != latest_cert.cert_id {
+                self.clear_cache();
+                force_full_cert = true;
+                if attempt + 1 < MAX_EDIT_ATTEMPTS {
+                    continue;
+                }
+                return Err("Certificate rotated during edit preparation".into());
+            }
+
             let sign_start = Instant::now();
+            let patch_digest = patch_digest_sha512(&patch)?;
             let signature = sign_patch(&mut patch, &self.key)?;
             timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+
+            let args = &mut request["params"]["arguments"];
+            let used_ref_submit = self.apply_credential_args(args, &commit_cert, false);
             let args_map = args.as_object_mut().unwrap();
-            args_map.insert("cert".into(), json!(commit_cert));
             args_map.remove("includeBindingContext");
             args_map.remove("bindingContextVersion");
             args_map.remove("bindingContextCache");
+            args_map.remove("reconcileOnly");
             args_map.insert("clientSignature".into(), json!(signature));
+            args_map.insert("expectedPatchId".into(), json!(patch.id));
+            args_map.insert("expectedPatchDigest".into(), json!(patch_digest));
             args_map.insert("prepareOnly".into(), json!(false));
-            let result = timed_send(&request, &mut timings)?;
+
+            let submit_call_start = Instant::now();
+            let submit_res = timed_send(&request, &mut timings);
+            let result = match submit_res {
+                Ok(mut resp) => {
+                    if used_ref_submit && response_needs_full_cert_fallback(&resp) {
+                        self.invalidate_confirmed_cert_ref();
+                        let args = &mut request["params"]["arguments"];
+                        self.apply_credential_args(args, &commit_cert, true);
+                        timings.retries = timings.retries.saturating_add(1);
+                        resp = timed_send(&request, &mut timings)?;
+                    }
+                    timings.submit_call_us += PhaseTimings::elapsed_us(submit_call_start);
+                    resp
+                }
+                Err(transport_err) => {
+                    timings.submit_call_us += PhaseTimings::elapsed_us(submit_call_start);
+                    if !self.supports_reconcile() {
+                        return Err(transport_err);
+                    }
+                    if reconcile_attempts >= MAX_RECONCILE_ATTEMPTS {
+                        return Err(format!(
+                            "Ambiguous submission response after bounded reconciliation limit: {transport_err}"
+                        ));
+                    }
+                    reconcile_attempts += 1;
+                    timings.reconciliations = timings.reconciliations.saturating_add(1);
+                    let mut reconcile_req = json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "method": "tools/call",
+                        "params": {
+                            "name": request["params"]["name"],
+                            "arguments": {
+                                "actorId": commit_cert.actor_id,
+                                "reconcileOnly": true,
+                                "expectedPatchId": patch.id,
+                                "expectedPatchDigest": patch_digest,
+                                "clientSignature": signature,
+                                "operationId": op_id,
+                            }
+                        }
+                    });
+                    let used_ref_rec = self.apply_credential_args(
+                        &mut reconcile_req["params"]["arguments"],
+                        &commit_cert,
+                        false,
+                    );
+                    let mut rec_resp = timed_send(&reconcile_req, &mut timings).map_err(|rec_err| {
+                        format!(
+                            "Ambiguous submission response (reconciliation failed after '{transport_err}'): {rec_err}"
+                        )
+                    })?;
+                    if used_ref_rec && response_needs_full_cert_fallback(&rec_resp) {
+                        self.invalidate_confirmed_cert_ref();
+                        self.apply_credential_args(
+                            &mut reconcile_req["params"]["arguments"],
+                            &commit_cert,
+                            true,
+                        );
+                        rec_resp = timed_send(&reconcile_req, &mut timings).map_err(|rec_err| {
+                            format!(
+                                "Ambiguous submission response (reconciliation fallback failed after '{transport_err}'): {rec_err}"
+                            )
+                        })?;
+                    }
+                    if !rec_resp["error"].is_null() {
+                        return Err(format!(
+                            "Ambiguous submission response (reconciliation returned JSON-RPC error after '{transport_err}')"
+                        ));
+                    }
+                    let rec_payload = tool_result(&rec_resp)?;
+                    if rec_payload["reconciled"] == true {
+                        if attempt > 0 {
+                            timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+                        }
+                        return Ok((rec_resp, timings));
+                    }
+                    if rec_payload["safeToRetry"] == true
+                        && rec_payload["found"] == false
+                        && attempt + 1 < MAX_EDIT_ATTEMPTS
+                    {
+                        timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
+                        continue;
+                    }
+                    if rec_payload["status"] == "security_rejected" {
+                        return Ok((rec_resp, timings));
+                    }
+                    return Err(format!(
+                        "Ambiguous submission response could not be safely retried after '{transport_err}'"
+                    ));
+                }
+            };
+
             if attempt > 0 {
                 timings.retry_us += PhaseTimings::elapsed_us(attempt_start);
             }
-            if attempt == 2
+            if response_indicates_revocation(&result) {
+                self.clear_cache();
+                return Ok((result, timings));
+            }
+            self.confirm_cert_accepted(&commit_cert, &result);
+            if attempt + 1 == MAX_EDIT_ATTEMPTS
                 || result["result"]["isError"] != true
                 || tool_result(&result)?["retryPreparation"] != true
             {
@@ -724,6 +1190,7 @@ impl AgentSigner {
         patch: &CausalPatch,
         prepared: &mut Value,
         resolve: bool,
+        active_cert: &ShortLivedCert,
     ) -> Result<BindingContextCache, String> {
         let actor = args["actorId"].as_str().ok_or("Missing actor")?;
         let correlation = ket_core::PatchCorrelation::from_args(args)?;
@@ -810,23 +1277,57 @@ impl AgentSigner {
             return Err("Incomplete binding context: missing or invalid frontierRoot".into());
         }
 
-        let mut working = {
-            let guard = self.cache.lock().unwrap();
-            if guard.matches(
+        let (mut working, prior_for_delta) = {
+            let guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.matches_exact_frontier(
                 workspace_id.as_deref(),
+                actor,
+                &active_cert.cert_id,
+                context.policy_fingerprint.as_deref(),
                 &context.frontier,
                 &context.frontier_root,
             ) {
-                guard.clone()
+                (guard.clone(), None)
+            } else if guard.matches_scope(
+                workspace_id.as_deref(),
+                actor,
+                &active_cert.cert_id,
+                context.policy_fingerprint.as_deref(),
+            ) && context.policy_fingerprint.is_some()
+                && guard
+                    .frontier
+                    .as_deref()
+                    .is_some_and(|prev_f| prev_f != context.frontier)
+            {
+                (
+                    BindingContextCache::fresh(
+                        workspace_id.clone(),
+                        actor.to_owned(),
+                        active_cert.cert_id.clone(),
+                        context.policy_fingerprint.clone(),
+                        context.frontier.clone(),
+                        context.frontier_root.clone(),
+                    ),
+                    Some(guard.clone()),
+                )
             } else {
-                BindingContextCache::fresh(
-                    workspace_id.clone(),
-                    context.frontier.clone(),
-                    context.frontier_root.clone(),
+                (
+                    BindingContextCache::fresh(
+                        workspace_id.clone(),
+                        actor.to_owned(),
+                        active_cert.cert_id.clone(),
+                        context.policy_fingerprint.clone(),
+                        context.frontier.clone(),
+                        context.frontier_root.clone(),
+                    ),
+                    None,
                 )
             }
         };
-        working.apply_context(context)?;
+        working.apply_context(context, prior_for_delta.as_ref())?;
 
         verify_patch_context_completeness(&working.graph, patch)?;
 
@@ -837,7 +1338,12 @@ impl AgentSigner {
             return Err("Unexpected module or base Frontier".into());
         }
 
-        let registry = create_default_language_registry();
+        let registry = Arc::clone(
+            &self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if resolve {
             let target = args["nodeId"]
                 .as_str()
@@ -1288,6 +1794,15 @@ fn tool_result(response: &Value) -> Result<Value, String> {
     .map_err(|e| format!("Malformed tool response: {e}"))
 }
 
+fn response_needs_full_cert_fallback(response: &Value) -> bool {
+    let Ok(payload) = tool_result(response) else {
+        return false;
+    };
+    payload["status"] == "security_rejected"
+        && payload["retryWithFullCert"] == true
+        && payload["reason"].as_str() == Some("cert_ref_unknown")
+}
+
 fn response_indicates_revocation(response: &Value) -> bool {
     let Ok(payload) = tool_result(response) else {
         return false;
@@ -1345,33 +1860,52 @@ mod tests {
     #[test]
     fn binding_context_cache_bounds_entries_and_preserves_active_ids() {
         let root = "a".repeat(128);
-        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        let mut cache = BindingContextCache::fresh(
+            Some("ws".into()),
+            "alice".into(),
+            "cert-1".into(),
+            Some("pol-1".into()),
+            "F0".into(),
+            root.clone(),
+        );
         let batch: Vec<SemanticNode> = (0..(MAX_CACHED_FULL_NODES + 8))
             .map(|i| make_node(&format!("n_{i:04}"), "m", &format!("f_{i}")))
             .collect();
         cache
-            .apply_context(BindingContext {
-                version: BINDING_CONTEXT_VERSION,
-                frontier: "F0".into(),
-                frontier_root: root.clone(),
-                targets: batch[..MAX_CACHED_FULL_NODES].to_vec(),
-                stubs: vec![],
-                omitted_target_ids: vec![],
-                omitted_stub_ids: vec![],
-            })
+            .apply_context(
+                BindingContext {
+                    version: BINDING_CONTEXT_VERSION,
+                    frontier: "F0".into(),
+                    frontier_root: root.clone(),
+                    policy_fingerprint: Some("pol-1".into()),
+                    targets: batch[..MAX_CACHED_FULL_NODES].to_vec(),
+                    stubs: vec![],
+                    omitted_target_ids: vec![],
+                    omitted_stub_ids: vec![],
+                    omitted_target_digests: BTreeMap::new(),
+                    omitted_stub_digests: BTreeMap::new(),
+                },
+                None,
+            )
             .unwrap();
         assert_eq!(cache.full_nodes.len(), MAX_CACHED_FULL_NODES);
 
         cache
-            .apply_context(BindingContext {
-                version: BINDING_CONTEXT_VERSION,
-                frontier: "F0".into(),
-                frontier_root: root,
-                targets: batch[MAX_CACHED_FULL_NODES..].to_vec(),
-                stubs: vec![],
-                omitted_target_ids: vec![],
-                omitted_stub_ids: vec![],
-            })
+            .apply_context(
+                BindingContext {
+                    version: BINDING_CONTEXT_VERSION,
+                    frontier: "F0".into(),
+                    frontier_root: root,
+                    policy_fingerprint: Some("pol-1".into()),
+                    targets: batch[MAX_CACHED_FULL_NODES..].to_vec(),
+                    stubs: vec![],
+                    omitted_target_ids: vec![],
+                    omitted_stub_ids: vec![],
+                    omitted_target_digests: BTreeMap::new(),
+                    omitted_stub_digests: BTreeMap::new(),
+                },
+                None,
+            )
             .unwrap();
         assert_eq!(cache.full_nodes.len(), MAX_CACHED_FULL_NODES);
         for active in &batch[MAX_CACHED_FULL_NODES..] {
@@ -1386,44 +1920,76 @@ mod tests {
         let root = "b".repeat(128);
         let node = make_node("fn_a", "m", "a");
         let stub = BindingSymbolStub::from_node(&node);
-        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        let mut cache = BindingContextCache::fresh(
+            Some("ws".into()),
+            "alice".into(),
+            "cert-1".into(),
+            Some("pol-1".into()),
+            "F0".into(),
+            root.clone(),
+        );
         let dup_err = cache
-            .apply_context(BindingContext {
-                version: BINDING_CONTEXT_VERSION,
-                frontier: "F0".into(),
-                frontier_root: root.clone(),
-                targets: vec![node.clone()],
-                stubs: vec![stub],
-                omitted_target_ids: vec![],
-                omitted_stub_ids: vec![],
-            })
+            .apply_context(
+                BindingContext {
+                    version: BINDING_CONTEXT_VERSION,
+                    frontier: "F0".into(),
+                    frontier_root: root.clone(),
+                    policy_fingerprint: Some("pol-1".into()),
+                    targets: vec![node.clone()],
+                    stubs: vec![stub],
+                    omitted_target_ids: vec![],
+                    omitted_stub_ids: vec![],
+                    omitted_target_digests: BTreeMap::new(),
+                    omitted_stub_digests: BTreeMap::new(),
+                },
+                None,
+            )
             .unwrap_err();
         assert!(dup_err.contains("duplicate"), "{dup_err}");
 
-        let mut cache = BindingContextCache::fresh(Some("ws".into()), "F0".into(), root.clone());
+        let mut cache = BindingContextCache::fresh(
+            Some("ws".into()),
+            "alice".into(),
+            "cert-1".into(),
+            Some("pol-1".into()),
+            "F0".into(),
+            root.clone(),
+        );
         cache
-            .apply_context(BindingContext {
-                version: BINDING_CONTEXT_VERSION,
-                frontier: "F0".into(),
-                frontier_root: root.clone(),
-                targets: vec![],
-                stubs: vec![BindingSymbolStub::from_node(&node)],
-                omitted_target_ids: vec![],
-                omitted_stub_ids: vec![],
-            })
+            .apply_context(
+                BindingContext {
+                    version: BINDING_CONTEXT_VERSION,
+                    frontier: "F0".into(),
+                    frontier_root: root.clone(),
+                    policy_fingerprint: Some("pol-1".into()),
+                    targets: vec![],
+                    stubs: vec![BindingSymbolStub::from_node(&node)],
+                    omitted_target_ids: vec![],
+                    omitted_stub_ids: vec![],
+                    omitted_target_digests: BTreeMap::new(),
+                    omitted_stub_digests: BTreeMap::new(),
+                },
+                None,
+            )
             .unwrap();
         let mut altered = node;
         altered.contract.signature = "def @{self}(x):".into();
         let conflict = cache
-            .apply_context(BindingContext {
-                version: BINDING_CONTEXT_VERSION,
-                frontier: "F0".into(),
-                frontier_root: root,
-                targets: vec![altered],
-                stubs: vec![],
-                omitted_target_ids: vec![],
-                omitted_stub_ids: vec![],
-            })
+            .apply_context(
+                BindingContext {
+                    version: BINDING_CONTEXT_VERSION,
+                    frontier: "F0".into(),
+                    frontier_root: root,
+                    policy_fingerprint: Some("pol-1".into()),
+                    targets: vec![altered],
+                    stubs: vec![],
+                    omitted_target_ids: vec![],
+                    omitted_stub_ids: vec![],
+                    omitted_target_digests: BTreeMap::new(),
+                    omitted_stub_digests: BTreeMap::new(),
+                },
+                None,
+            )
             .unwrap_err();
         assert!(
             conflict.contains("Inconsistent binding context"),

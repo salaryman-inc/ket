@@ -52,7 +52,11 @@ fn handle_json_rpc(
                 "capabilities": {
                     "tools": {},
                     "resources": {"subscribe": true},
-                    "prompts": {"listChanged": false}
+                    "prompts": {"listChanged": false},
+                    "experimental": {
+                        "ketCertRef": true,
+                        "ketReconcile": true
+                    }
                 }
             }
         }),
@@ -216,9 +220,9 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                                 .filter(|s| !s.is_empty())
                             {
                                 server
-                                    .resolve_actor_authority(actor_id, &req_args["cert"])
+                                    .resolve_actor_authority_from_args(actor_id, req_args)
                                     .ok()
-                                    .map(|(_, eff)| Some(eff.policy))
+                                    .map(|(_, eff, _)| Some(eff.policy))
                             } else {
                                 Some(None)
                             };

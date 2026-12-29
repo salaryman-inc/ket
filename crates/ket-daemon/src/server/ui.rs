@@ -179,24 +179,24 @@ fn resolve_ui_read_policy(
         .map_err(|(reason, _)| Box::new(security_error(reason)))
 }
 
-fn default_ui_state_for_anonymous(view: &Snapshot) -> Value {
-    let has_opaque = view
-        .graph
-        .nodes
-        .values()
-        .any(ket_core::SemanticNode::is_opaque_scope);
+fn default_ui_state_for_anonymous(view: &Snapshot, raw_ui: &Value) -> Value {
+    let has_opaque = view.graph.has_restricted_nodes();
     if !has_opaque {
-        return view.ui_state.clone();
+        return raw_ui.clone();
     }
     let anon = CapabilityPolicy::default();
-    filter_ui_state_for_policy(&view.ui_state, &view.graph, &anon)
+    filter_ui_state_for_policy(raw_ui, &view.graph, &anon)
 }
 
 async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
     let view = state.snapshot();
+    let raw_ui = match state.ui_state_for(&view).await {
+        Ok(val) => val,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
     match resolve_ui_read_policy(&view, &uri, &headers) {
         Ok(Some(policy)) => {
-            let mut filtered = filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy);
+            let mut filtered = filter_ui_state_for_policy(&raw_ui, &view.graph, &policy);
             if policy.allowed_read_modules.iter().any(|s| s == "*")
                 && policy.allowed_nodes.iter().any(|s| s == "*")
             {
@@ -205,13 +205,8 @@ async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> 
             (StatusCode::OK, Json(filtered)).into_response()
         }
         Ok(None) => {
-            let mut data = default_ui_state_for_anonymous(&view);
-            if !view
-                .graph
-                .nodes
-                .values()
-                .any(ket_core::SemanticNode::is_opaque_scope)
-            {
+            let mut data = default_ui_state_for_anonymous(&view, &raw_ui);
+            if !view.graph.has_restricted_nodes() {
                 data["advisoryLeases"] = json!(crate::advisory::cached(&view.store_root));
             }
             (StatusCode::OK, Json(data)).into_response()
@@ -222,9 +217,13 @@ async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> 
 
 async fn ui_superpositions(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
     let view = state.snapshot();
+    let raw_ui = match state.ui_state_for(&view).await {
+        Ok(val) => val,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
     let ui_state = match resolve_ui_read_policy(&view, &uri, &headers) {
-        Ok(Some(policy)) => filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy),
-        Ok(None) => default_ui_state_for_anonymous(&view),
+        Ok(Some(policy)) => filter_ui_state_for_policy(&raw_ui, &view.graph, &policy),
+        Ok(None) => default_ui_state_for_anonymous(&view, &raw_ui),
         Err(resp) => return *resp,
     };
     (
@@ -246,9 +245,13 @@ async fn ui_story(
     headers: HeaderMap,
 ) -> Response {
     let view = state.snapshot();
+    let raw_ui = match state.ui_state_for(&view).await {
+        Ok(val) => val,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
     let ui_state = match resolve_ui_read_policy(&view, &uri, &headers) {
-        Ok(Some(policy)) => filter_ui_state_for_policy(&view.ui_state, &view.graph, &policy),
-        Ok(None) => default_ui_state_for_anonymous(&view),
+        Ok(Some(policy)) => filter_ui_state_for_policy(&raw_ui, &view.graph, &policy),
+        Ok(None) => default_ui_state_for_anonymous(&view, &raw_ui),
         Err(resp) => return *resp,
     };
     let entries = ui_state["narrative"]["goals"]

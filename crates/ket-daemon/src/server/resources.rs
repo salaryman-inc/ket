@@ -89,8 +89,8 @@ fn resolve_optional_policy(
     else {
         return Ok(None);
     };
-    view.resolve_actor_policy(actor_id, &params["cert"])
-        .map(|(_, pol)| Some(pol))
+    view.resolve_actor_policy_from_args(actor_id, params)
+        .map(|(_, pol, _)| Some(pol))
         .map_err(|(reason, _)| (-32003, format!("Unauthorized resource access: {reason}")))
 }
 
@@ -398,9 +398,10 @@ fn dispatch(
     let body = match uri {
         "ket://status" => {
             if let Some(ref pol) = policy {
-                crate::workspace::filter_status_payload_for_policy(&view.status, &view.graph, pol)
+                let base_status = view.status_json_with_opaque();
+                crate::workspace::filter_status_payload_for_policy(&base_status, &view.graph, pol)
             } else {
-                view.status.clone()
+                view.status_json().clone()
             }
         }
         "ket://releases" => {
@@ -420,8 +421,8 @@ fn dispatch(
             "latestSeq": cursor_ref.2,
         }),
         "ket://superpositions" => json!({
-            "activeSuperpositions":view.status["activeSuperpositions"],
-            "activeCausalConflicts":view.status["activeCausalConflicts"]
+            "activeSuperpositions": view.formatted_superpositions(),
+            "activeCausalConflicts": view.active_causal_conflicts
         }),
         _ => {
             let nid = node_id.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;

@@ -1311,7 +1311,7 @@ pub fn bind_polyglot_resource_refs(
     let mut gql_ops: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
     let mut gql_types: BTreeMap<&str, &SemanticNode> = BTreeMap::new();
 
-    for node in graph.nodes.values() {
+    for node in graph.polyglot_resource_nodes() {
         match node.kind {
             NodeKind::HttpRoute => {
                 if let Some((method, raw_path)) = node.name.split_once(' ') {

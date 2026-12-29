@@ -743,9 +743,10 @@ fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_chan
     assert_eq!(ctx4.frontier, "F1");
     assert_ne!(ctx4.frontier_root, ctx1.frontier_root);
     assert_eq!(ctx4.targets.len(), 1);
-    assert_eq!(ctx4.stubs.len(), 1);
     assert!(ctx4.omitted_target_ids.is_empty());
-    assert!(ctx4.omitted_stub_ids.is_empty());
+    assert!(ctx4.stubs.is_empty());
+    assert_eq!(ctx4.omitted_stub_ids, vec!["py_fn_shared_tax"]);
+    assert!(ctx4.omitted_stub_digests.contains_key("py_fn_shared_tax"));
 
     let (hint5, _bytes5, ctx5) = run_edit(
         &mut ws,

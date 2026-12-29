@@ -68,13 +68,21 @@ fn cert_prop(description: &str) -> Value {
     json!({ "type": "object", "description": description })
 }
 
+fn cert_ref_prop() -> Value {
+    json!({
+        "type": "object",
+        "description": "Optional compact reference ({ certId, certDigest }) to a previously verified certificate"
+    })
+}
+
 fn status_like_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered status" },
-            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": cert_ref_prop()
         }
     })
 }
@@ -93,7 +101,8 @@ fn explore_schema() -> Value {
             "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts per module/kind, and active conflict counts without dumping every node" },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered exploration" },
-            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": cert_ref_prop()
         }
     })
 }
@@ -114,7 +123,8 @@ fn search_schema() -> Value {
             "cursor": { "type": "string", "description": "Snapshot-pinned pagination cursor returned in nextCursor from a previous ket_search call" },
             "pinSnapshot": { "type": "boolean", "description": "When true with cursor, continue reading the cursor's historical Frontier snapshot if still retained instead of reporting stale_cursor (defaults to false)" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered search" },
-            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+            "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": cert_ref_prop()
         }
     })
 }
@@ -175,6 +185,7 @@ fn read_schema() -> Value {
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered or tracked reads" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": cert_ref_prop(),
             "timestamp": { "type": "integer", "description": "Unix timestamp in seconds required when readSignature is supplied" },
             "readSignature": { "type": "string", "description": "ML-DSA-87 signature over the canonical read payload for tracked reads" }
         }
@@ -262,6 +273,7 @@ fn check_schema() -> Value {
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered checks (defaults to agent in edit mode)" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": cert_ref_prop(),
             "cosignerId": { "type": "string", "description": "Optional independent co-signer actor ID" },
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
@@ -330,7 +342,12 @@ fn edit_schema() -> Value {
             },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries when a conflict occurs" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": { "type": "object", "description": "Optional compact reference to a previously verified certificate" },
             "prepareOnly": { "type": "boolean", "description": "When true, returns unsignedPatch and authorization without mutating state" },
+            "reconcileOnly": { "type": "boolean", "description": "When true, checks authoritative history for a previously signed operation without mutating state" },
+            "operationId": { "type": "string", "description": "Optional client operation identity for idempotent lost-response reconciliation" },
+            "expectedPatchId": { "type": "string", "description": "Optional signed patch ID for idempotent submission reconciliation" },
+            "expectedPatchDigest": { "type": "string", "description": "Optional signed patch SHA-512 digest for idempotent submission reconciliation" },
             "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },
             "includeBindingContext": { "type": "boolean", "description": "When true with prepareOnly, returns a minimal bindingContext for local verification" },
             "bindingContextVersion": { "type": "integer", "description": "Binding context protocol version" },
@@ -382,7 +399,12 @@ fn resolve_schema() -> Value {
                 "description": "Optional explicit causal parent patch IDs matching the active superposition variants"
             },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+            "certRef": { "type": "object", "description": "Optional compact reference to a previously verified certificate" },
             "prepareOnly": { "type": "boolean", "description": "When true, returns unsignedPatch and authorization without mutating state" },
+            "reconcileOnly": { "type": "boolean", "description": "When true, checks authoritative history for a previously signed operation without mutating state" },
+            "operationId": { "type": "string", "description": "Optional client operation identity for idempotent lost-response reconciliation" },
+            "expectedPatchId": { "type": "string", "description": "Optional signed patch ID for idempotent submission reconciliation" },
+            "expectedPatchDigest": { "type": "string", "description": "Optional signed patch SHA-512 digest for idempotent submission reconciliation" },
             "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },
             "includeBindingContext": { "type": "boolean", "description": "When true with prepareOnly, returns a minimal bindingContext and superposition details" },
             "bindingContextVersion": { "type": "integer", "description": "Binding context protocol version" },

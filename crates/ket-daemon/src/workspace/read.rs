@@ -105,6 +105,9 @@ pub(crate) fn reject_read(reason: &str, cert_decision: Option<CertDecision>) -> 
         "status": "security_rejected",
         "reason": reason,
     });
+    if reason == "cert_ref_unknown" {
+        out["retryWithFullCert"] = json!(true);
+    }
     if let Some(decision) = cert_decision {
         out["certDecision"] = json!(decision);
     }
@@ -631,11 +634,12 @@ impl ReadTracking {
             .filter(|s| !s.is_empty());
 
         let resolved = if let Some(actor_id) = actor_opt {
-            match resolve_actor(actor_id, &args["cert"]) {
+            match resolve_actor(actor_id, args) {
                 Ok(pair) => Some((actor_id, pair)),
                 Err((reason, None))
                     if sig_opt.is_none()
                         && args["cert"].is_null()
+                        && args["certRef"].is_null()
                         && reason == "unknown_actor_not_registered" =>
                 {
                     None

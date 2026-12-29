@@ -96,11 +96,16 @@ impl RedactionRegistry {
 
     /// Register all `OpaqueScope` and `PrivateLens` node IDs currently present in `graph`.
     pub fn register_graph_opaque_nodes(&mut self, graph: &SemanticGraph) {
-        for node in graph.nodes.values() {
-            if node_confidentiality_level(node).is_restricted_target() {
-                self.register_opaque_identifier(&node.id);
-                if let Some(ref fp) = node.file_path {
-                    self.register_opaque_identifier(fp);
+        if !graph.has_restricted_nodes() {
+            return;
+        }
+        for id in graph.restricted_node_ids() {
+            if let Some(node) = graph.get_node(&id) {
+                if node_confidentiality_level(node).is_restricted_target() {
+                    self.register_opaque_identifier(&node.id);
+                    if let Some(ref fp) = node.file_path {
+                        self.register_opaque_identifier(fp);
+                    }
                 }
             }
         }

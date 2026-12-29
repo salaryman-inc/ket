@@ -128,13 +128,21 @@ impl Forwarder {
         red: &ket_core::RedactionRegistry,
         touched: &BTreeSet<String>,
     ) {
-        let sensitive = std::env::var("KET_SENSITIVE_SOURCES")
+        let sensitive: BTreeSet<String> = std::env::var("KET_SENSITIVE_SOURCES")
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        if candidate.nodes.len() == base.nodes.len()
+            && touched.iter().all(|nid| {
+                node_effect_signature(base.get_node(nid), &sensitive)
+                    == node_effect_signature(candidate.get_node(nid), &sensitive)
+            })
+        {
+            return;
+        }
         let (old_edges, old_paths) = effects(base, &sensitive);
         let (edges, paths) = effects(candidate, &sensitive);
         ctx.target_nodes = touched.iter().map(|n| red.redact_text(n)).collect();
@@ -192,6 +200,41 @@ pub fn sensitive_read(node: &ket_core::SemanticNode) -> bool {
                 .map(str::trim)
                 .any(|source| source == node.id || source == node.module)
         })
+}
+
+type NodeEffectSignature = (bool, bool, Vec<(String, EdgeKind)>);
+
+fn node_effect_signature(
+    node: Option<&ket_core::SemanticNode>,
+    sensitive: &BTreeSet<String>,
+) -> Option<NodeEffectSignature> {
+    let node = node?;
+    let has_env = !ket_lang::secrets::extract_env_var_refs(node).is_empty();
+    let is_sensitive = sensitive.contains(node.id.as_str()) || sensitive.contains(&node.module);
+    let mut relevant: Vec<(String, EdgeKind)> = node
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EdgeKind::EffectNet
+                    | EdgeKind::EffectEnv
+                    | EdgeKind::EffectFs
+                    | EdgeKind::EffectDb
+                    | EdgeKind::Calls
+                    | EdgeKind::Reads
+                    | EdgeKind::UsesResource
+                    | EdgeKind::DerivedFrom
+                    | EdgeKind::References
+            )
+        })
+        .map(|e| (e.to.clone(), e.kind.clone()))
+        .collect();
+    relevant.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| format!("{:?}", a.1).cmp(&format!("{:?}", b.1)))
+    });
+    Some((has_env, is_sensitive, relevant))
 }
 
 pub type EffectSnapshot = (

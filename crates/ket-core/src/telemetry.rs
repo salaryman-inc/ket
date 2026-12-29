@@ -87,9 +87,17 @@ pub struct PhaseTimings {
     #[serde(default)]
     pub access_check_us: f64,
     #[serde(default)]
+    pub credential_us: f64,
+    #[serde(default)]
     pub signing_us: f64,
     #[serde(default)]
     pub preparation_us: f64,
+    #[serde(default)]
+    pub local_rebind_us: f64,
+    #[serde(default)]
+    pub prepare_call_us: f64,
+    #[serde(default)]
+    pub submit_call_us: f64,
     #[serde(default)]
     pub verification_us: f64,
     #[serde(default)]
@@ -103,11 +111,25 @@ pub struct PhaseTimings {
     #[serde(default)]
     pub retries: u64,
     #[serde(default)]
+    pub reconciliations: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
     pub round_trips: u64,
     #[serde(default)]
     pub request_bytes: u64,
     #[serde(default)]
     pub response_bytes: u64,
+    #[serde(default)]
+    pub prepare_request_bytes: u64,
+    #[serde(default)]
+    pub prepare_response_bytes: u64,
+    #[serde(default)]
+    pub submit_request_bytes: u64,
+    #[serde(default)]
+    pub submit_response_bytes: u64,
 }
 
 impl PhaseTimings {
@@ -122,17 +144,36 @@ impl PhaseTimings {
         self.transport_us += other.transport_us;
         self.serialization_us += other.serialization_us;
         self.access_check_us += other.access_check_us;
+        self.credential_us += other.credential_us;
         self.signing_us += other.signing_us;
         self.preparation_us += other.preparation_us;
+        self.local_rebind_us += other.local_rebind_us;
+        self.prepare_call_us += other.prepare_call_us;
+        self.submit_call_us += other.submit_call_us;
         self.verification_us += other.verification_us;
         self.retry_us += other.retry_us;
         self.storage_us += other.storage_us;
         self.snapshot_publish_us += other.snapshot_publish_us;
         self.model_us += other.model_us;
         self.retries = self.retries.saturating_add(other.retries);
+        self.reconciliations = self.reconciliations.saturating_add(other.reconciliations);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(other.cache_misses);
         self.round_trips = self.round_trips.saturating_add(other.round_trips);
         self.request_bytes = self.request_bytes.saturating_add(other.request_bytes);
         self.response_bytes = self.response_bytes.saturating_add(other.response_bytes);
+        self.prepare_request_bytes = self
+            .prepare_request_bytes
+            .saturating_add(other.prepare_request_bytes);
+        self.prepare_response_bytes = self
+            .prepare_response_bytes
+            .saturating_add(other.prepare_response_bytes);
+        self.submit_request_bytes = self
+            .submit_request_bytes
+            .saturating_add(other.submit_request_bytes);
+        self.submit_response_bytes = self
+            .submit_response_bytes
+            .saturating_add(other.submit_response_bytes);
     }
 
     /// Server-side compute duration accounted for by this record.

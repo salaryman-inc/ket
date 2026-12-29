@@ -504,8 +504,8 @@ fn resolve_caller_policy(snapshot: &Snapshot, args: &Value) -> CallerReadPolicy 
         return CallerReadPolicy::Anonymous;
     };
     snapshot
-        .resolve_actor_policy(actor_id, &args["cert"])
-        .map_or(CallerReadPolicy::Denied, |(_, policy)| {
+        .resolve_actor_policy_from_args(actor_id, args)
+        .map_or(CallerReadPolicy::Denied, |(_, policy, _)| {
             CallerReadPolicy::Policy(policy)
         })
 }

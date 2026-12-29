@@ -435,6 +435,12 @@ pub fn canonical_read_target(args: &serde_json::Value) -> Result<String, String>
     Err("ket_read requires nodeId, symbol, symbols, nodeIds, file, module, or cursor".to_string())
 }
 
+/// Compute a deterministic SHA-256 hex digest of a [`ShortLivedCert`] for compact `certRef` lookups.
+pub fn cert_digest_sha256(cert: &ShortLivedCert) -> String {
+    let payload = serde_json::to_vec(cert).unwrap_or_default();
+    hex::encode(sha2::Sha256::digest(&payload))
+}
+
 /// Canonical ML-DSA-87 signing payload for authenticated `ket_read` tracking.
 pub fn canonical_read_payload(
     actor_id: &str,

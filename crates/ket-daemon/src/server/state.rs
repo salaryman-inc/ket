@@ -19,7 +19,7 @@ use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 
@@ -274,7 +274,15 @@ impl EventHub {
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(super) struct Snapshot {
     proposal_feedback_count: usize,
-    pub(super) status: Value,
+    status_cache: OnceLock<Value>,
+    ui_state_cache: OnceLock<Value>,
+    pub(super) pending_patch_ids: Vec<String>,
+    pub(super) active_causal_conflicts: Vec<ket_core::CausalConflict>,
+    quarantined_patches: Value,
+    log_integrity: Value,
+    secret_audit: Value,
+    registered_witnesses: Value,
+    discovered_witnesses: Value,
     pub(super) releases: crate::releases::Releases,
     pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
@@ -282,7 +290,6 @@ pub(super) struct Snapshot {
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
-    pub(super) ui_state: Value,
     tracking: ReadTracking,
     read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
@@ -606,11 +613,9 @@ fn build_ui_state(
 
 impl Snapshot {
     pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
-        let status = ws.call_tool_locked("ket_status", &Value::Null)?;
         let tracks = ws.call_tool_locked("ket_tracks", &Value::Null)?;
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
-        let ui_state = build_ui_state(ws, &status, &tracks, &frontier, &tips)?;
         let read_context = ws.build_read_context_data()?;
         let entries = ws.log.entries.try_as_slice()?;
         let mut patch_meta = BTreeMap::new();
@@ -653,17 +658,46 @@ impl Snapshot {
         let fingerprint = WorkspaceDirFingerprint::capture(&store_root);
         let authority = ReadAuthoritySnapshot::from_workspace(ws);
         let authority_fingerprint = authority.fingerprint();
+        let pending_patch_ids: Vec<String> = ws
+            .repo
+            .pending_patches
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        let active_causal_conflicts = ws.repo.active_causal_conflicts.clone();
+        let quarantined_patches = json!(ws.quarantined_patches);
+        let log_integrity = json!(ws.log.verify_integrity(Some(&ws.keys)));
+        let secret_audit = json!(ws.audit_secrets().ok());
+        let registered_witnesses = json!(ws
+            .repo
+            .registered_witnesses
+            .iter()
+            .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
+            .collect::<Vec<_>>());
+        let discovered_witnesses = json!(read_context
+            .witnesses
+            .iter()
+            .filter(|w| w.kind == "discovered")
+            .map(|w| json!({"id": w.id, "targetNodes": w.target_nodes}))
+            .collect::<Vec<_>>());
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
-            status,
+            status_cache: OnceLock::new(),
+            ui_state_cache: OnceLock::new(),
+            pending_patch_ids,
+            active_causal_conflicts,
+            quarantined_patches,
+            log_integrity,
+            secret_audit,
+            registered_witnesses,
+            discovered_witnesses,
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
             frontier,
             graph: ws.repo.graph.clone(),
             tips,
-            ui_state,
             tracking: ws.read_tracking.clone(),
             read_context,
             authority,
@@ -691,6 +725,115 @@ impl Snapshot {
             node_provenance,
             revision: ws.revision_id()?,
         })
+    }
+
+    pub(super) fn status_json(&self) -> &Value {
+        self.status_cache.get_or_init(|| {
+            let nodes: Vec<Value> = self
+                .graph
+                .nodes
+                .values()
+                .filter(|n| !n.is_opaque_scope())
+                .map(|n| {
+                    let file_path = n
+                        .file_path
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+                    let mut item = json!({
+                        "id": n.id,
+                        "symbol": format!("{}::{}", n.module, n.name),
+                        "module": n.module,
+                        "name": n.name,
+                        "kind": n.kind,
+                        "language": n.language,
+                        "filePath": file_path,
+                        "signature": n.contract.signature,
+                    });
+                    if n.is_confidential() {
+                        item["redacted"] = json!(true);
+                        item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+                    }
+                    item
+                })
+                .collect();
+            let counterexamples: BTreeMap<String, &ket_core::CounterexampleTrace> = self
+                .finality
+                .records
+                .iter()
+                .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.clone(), ce)))
+                .collect();
+            let formatted_superpositions = format_superpositions_for_mcp(
+                &self.active_superpositions,
+                &self.graph,
+                None,
+                None,
+                Some(&self.finality),
+                false,
+            );
+            json!({
+                "ok": true,
+                "frontier": self.frontier,
+                "nodeCount": nodes.len(),
+                "nodes": nodes,
+                "pendingPatches": self.pending_patch_ids,
+                "quarantinedPatches": self.quarantined_patches,
+                "activeSuperpositions": formatted_superpositions,
+                "activeCausalConflicts": self.active_causal_conflicts,
+                "logIntegrity": self.log_integrity,
+                "finality": self.finality.records,
+                "counterexamples": counterexamples,
+                "secretAudit": self.secret_audit,
+                "registeredWitnesses": self.registered_witnesses,
+                "testWitnesses": self.discovered_witnesses,
+            })
+        })
+    }
+
+    pub(super) fn status_json_with_opaque(&self) -> Value {
+        if !self.graph.has_restricted_nodes() {
+            return self.status_json().clone();
+        }
+        let mut out = self.status_json().clone();
+        let nodes: Vec<Value> = self
+            .graph
+            .nodes
+            .values()
+            .map(|n| {
+                let file_path = n
+                    .file_path
+                    .clone()
+                    .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+                let mut item = json!({
+                    "id": n.id,
+                    "symbol": format!("{}::{}", n.module, n.name),
+                    "module": n.module,
+                    "name": n.name,
+                    "kind": n.kind,
+                    "language": n.language,
+                    "filePath": file_path,
+                    "signature": n.contract.signature,
+                });
+                if n.is_confidential() {
+                    item["redacted"] = json!(true);
+                    item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+                }
+                item
+            })
+            .collect();
+        out["nodeCount"] = json!(nodes.len());
+        out["nodes"] = Value::Array(nodes);
+        out
+    }
+
+    pub(super) fn formatted_superpositions(&self) -> Vec<Value> {
+        format_superpositions_for_mcp(
+            &self.active_superpositions,
+            &self.graph,
+            None,
+            None,
+            Some(&self.finality),
+            false,
+        )
     }
     fn base_scope(&self, previous: &Self) -> EventScopeMetadata {
         EventScopeMetadata {
@@ -895,14 +1038,12 @@ impl Snapshot {
                     (Some(actor.clone()), Some(tags.clone()))
                 })
         };
-        let pending_id = self.status["pendingPatches"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let pending_id = self
+            .pending_patch_ids
+            .iter()
             .rev()
-            .filter_map(Value::as_str)
             .find(|id| !previous.patch_meta.contains_key(*id))
-            .map(str::to_owned);
+            .cloned();
         let pending = pending_id.as_deref().and_then(|id| self.patch_meta.get(id));
         let changed_tracks = self.diff_track_names(previous);
         let changed_goals = self.diff_goal_ids(previous);
@@ -983,20 +1124,12 @@ impl Snapshot {
             );
         }
         if self.active_superpositions != previous.active_superpositions
-            || self.status["activeCausalConflicts"] != previous.status["activeCausalConflicts"]
+            || self.active_causal_conflicts != previous.active_causal_conflicts
         {
-            let prev_sup = previous.status["activeSuperpositions"]
-                .as_array()
-                .map_or(0, Vec::len);
-            let curr_sup = self.status["activeSuperpositions"]
-                .as_array()
-                .map_or(0, Vec::len);
-            let prev_causal = previous.status["activeCausalConflicts"]
-                .as_array()
-                .map_or(0, Vec::len);
-            let curr_causal = self.status["activeCausalConflicts"]
-                .as_array()
-                .map_or(0, Vec::len);
+            let prev_sup = previous.active_superpositions.len();
+            let curr_sup = self.active_superpositions.len();
+            let prev_causal = previous.active_causal_conflicts.len();
+            let curr_causal = self.active_causal_conflicts.len();
             let prev_total = prev_sup + prev_causal;
             let curr_total = curr_sup + curr_causal;
             let event_type = if curr_total > prev_total {
@@ -1045,9 +1178,9 @@ impl Snapshot {
             );
         }
         if self.frontier == previous.frontier
-            && self.status["pendingPatches"] != previous.status["pendingPatches"]
+            && self.pending_patch_ids != previous.pending_patch_ids
         {
-            let count = self.status["pendingPatches"].as_array().map_or(0, Vec::len);
+            let count = self.pending_patch_ids.len();
             let mut scope = self.base_scope(previous);
             if let Some(ref pid) = pending_id {
                 self.index_patch_id(previous, pid, &mut scope);
@@ -1258,6 +1391,17 @@ impl Snapshot {
         self.authority.resolve_actor_policy(actor_id, cert_val)
     }
 
+    pub(super) fn resolve_actor_policy_from_args(
+        &self,
+        actor_id: &str,
+        args: &Value,
+    ) -> Result<
+        (ket_crypto::ActorKeyPair, ket_crypto::CapabilityPolicy, bool),
+        (String, Option<ket_crypto::CertDecision>),
+    > {
+        self.authority.resolve_actor_policy_from_args(actor_id, args)
+    }
+
     pub(super) fn watermark(&self) -> SessionWatermark {
         SessionWatermark {
             frontier: self.frontier.clone(),
@@ -1276,7 +1420,7 @@ impl Snapshot {
         WorkspaceDirFingerprint::capture(&self.store_root) != self.fingerprint
     }
 
-    fn read(&self, name: &str, args: &Value) -> Result<Value, String> {
+    fn read(&self, name: &str, args: &Value, timings: &mut PhaseTimings) -> Result<Value, String> {
         match name {
             "ket_status" => {
                 let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
@@ -1285,10 +1429,21 @@ impl Snapshot {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
-                        Ok((_, policy)) => {
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, policy, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            let base_status = self.status_json_with_opaque();
                             let mut out = filter_status_payload_for_policy(
-                                &self.status,
+                                &base_status,
                                 &self.graph,
                                 &policy,
                             );
@@ -1306,7 +1461,7 @@ impl Snapshot {
                         Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
                     }
                 } else if raw_superpositions {
-                    let mut out = self.status.clone();
+                    let mut out = self.status_json().clone();
                     out["activeSuperpositions"] = Value::Array(format_superpositions_for_mcp(
                         &self.active_superpositions,
                         &self.graph,
@@ -1317,7 +1472,7 @@ impl Snapshot {
                     ));
                     Ok(out)
                 } else {
-                    Ok(self.status.clone())
+                    Ok(self.status_json().clone())
                 }
             }
             "ket_explore" => {
@@ -1326,8 +1481,20 @@ impl Snapshot {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
-                        Ok((_, pol)) => Some(pol),
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
                         Err((reason, cert_decision)) => {
                             return Ok(reject_read(&reason, cert_decision));
                         }
@@ -1335,8 +1502,13 @@ impl Snapshot {
                 } else {
                     None
                 };
+                let base_status = if policy.is_some() {
+                    self.status_json_with_opaque()
+                } else {
+                    self.status_json().clone()
+                };
                 let mut result = build_explore_response(
-                    &self.status,
+                    &base_status,
                     &self.graph,
                     &self.active_superpositions,
                     &self.finality,
@@ -1352,8 +1524,20 @@ impl Snapshot {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    match self.authority.resolve_actor_policy(actor_id, &args["cert"]) {
-                        Ok((_, pol)) => Some(pol),
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
                         Err((reason, cert_decision)) => {
                             return Ok(reject_read(&reason, cert_decision));
                         }
@@ -1367,15 +1551,38 @@ impl Snapshot {
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
             "ket_tracks" => Ok(self.tracks.clone()),
-            "ket_read" => self.tracking.read_authenticated(
-                &self.graph,
-                &self.frontier,
-                args,
-                unix_now_secs(),
-                &self.read_context,
-                |actor, cert| self.authority.resolve_actor_policy(actor, cert),
-                |fid| self.frontier_snapshots.get(fid),
-            ),
+            "ket_read" => {
+                let mut cred_us = 0.0;
+                let mut cert_hit = None;
+                let res = self.tracking.read_authenticated(
+                    &self.graph,
+                    &self.frontier,
+                    args,
+                    unix_now_secs(),
+                    &self.read_context,
+                    |actor, req_args| {
+                        let cred_start = Instant::now();
+                        let r = self.authority.resolve_actor_policy_from_args(actor, req_args);
+                        cred_us += PhaseTimings::elapsed_us(cred_start);
+                        r.map(|(kp, pol, hit)| {
+                            if !req_args["cert"].is_null() || !req_args["certRef"].is_null() {
+                                cert_hit = Some(hit);
+                            }
+                            (kp, pol)
+                        })
+                    },
+                    |fid| self.frontier_snapshots.get(fid),
+                );
+                timings.credential_us += cred_us;
+                if let Some(hit) = cert_hit {
+                    if hit {
+                        timings.cache_hits = timings.cache_hits.saturating_add(1);
+                    } else {
+                        timings.cache_misses = timings.cache_misses.saturating_add(1);
+                    }
+                }
+                res
+            }
             _ => Err(format!("Not a snapshot tool: {name}")),
         }
     }
@@ -1535,6 +1742,51 @@ impl Dispatcher {
             current.changes(&previous, &self.events);
         }
         Ok(())
+    }
+
+    pub(super) async fn ui_state_for(
+        self: &Arc<Self>,
+        view: &Arc<Snapshot>,
+    ) -> Result<Value, String> {
+        if let Some(cached) = view.ui_state_cache.get() {
+            return Ok(cached.clone());
+        }
+        let view_clone = Arc::clone(view);
+        let built = self
+            .query(move |ws| {
+                let status = view_clone.status_json_with_opaque();
+                build_ui_state(
+                    ws,
+                    &status,
+                    &view_clone.tracks,
+                    &view_clone.frontier,
+                    &view_clone.tips,
+                )
+            })
+            .await?;
+        Ok(view.ui_state_cache.get_or_init(|| built).clone())
+    }
+
+    async fn query_timed<T: Send + 'static>(
+        self: &Arc<Self>,
+        operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
+    ) -> Result<(T, PhaseTimings), String> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock_start = Instant::now();
+            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let _lock = ws.lock_current()?;
+            let sync_queue_us = PhaseTimings::elapsed_us(lock_start);
+            if recovered {
+                state.publish_snapshot_if_needed(&mut ws, true)?;
+            }
+            let result = operation(&mut ws);
+            let mut timings = ws.last_phase_timings;
+            timings.queue_us += sync_queue_us;
+            result.map(|v| (v, timings))
+        })
+        .await
+        .map_err(|e| format!("Workspace query task failed: {e}"))?
     }
 
     /// Run a non-mutating workspace query against the latest committed disk revision.
@@ -1812,8 +2064,15 @@ impl Dispatcher {
                         ))
                     })?;
                     t.access_check_us += ws.last_phase_timings.access_check_us;
+                    t.credential_us += ws.last_phase_timings.credential_us;
                     t.preparation_us += ws.last_phase_timings.preparation_us;
                     t.storage_us += ws.last_phase_timings.storage_us;
+                    t.cache_hits = t
+                        .cache_hits
+                        .saturating_add(ws.last_phase_timings.cache_hits);
+                    t.cache_misses = t
+                        .cache_misses
+                        .saturating_add(ws.last_phase_timings.cache_misses);
                     let _lock = ws.lock_current()?;
                     let pub_start = Instant::now();
                     state.publish_snapshot_if_needed(&mut ws, recovered)?;
@@ -1912,11 +2171,12 @@ impl Dispatcher {
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty());
 
-            let (first, security_rejected, tool_us, total_us) =
+            let (first, security_rejected, tool_us, total_us, read_t) =
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let mut security_rejected = false;
                     let mut tool_us = 0.0;
+                    let mut read_t = PhaseTimings::default();
                     let call_start = Instant::now();
                     let first = handle_json_rpc(&req_for_read, &tools, |tool, args| {
                         check_tool_profile(profile, tool)?;
@@ -1924,7 +2184,7 @@ impl Dispatcher {
                         let value = if tool == "ket_changes" {
                             super::changes::execute_changes(&view, &events, args)?
                         } else {
-                            view.read(tool, args)?
+                            view.read(tool, args, &mut read_t)?
                         };
                         tool_us = op_start.elapsed().as_secs_f64() * 1e6;
                         let read_is_sensitive = tool == "ket_read"
@@ -1971,11 +2231,14 @@ impl Dispatcher {
                         Ok(value)
                     });
                     let total_us = call_start.elapsed().as_secs_f64() * 1e6;
-                    (first, security_rejected, tool_us, total_us)
+                    (first, security_rejected, tool_us, total_us, read_t)
                 })
                 .await
                 .map_err(|e| format!("Snapshot read task failed: {e}"))?;
 
+            t.credential_us += read_t.credential_us;
+            t.cache_hits = t.cache_hits.saturating_add(read_t.cache_hits);
+            t.cache_misses = t.cache_misses.saturating_add(read_t.cache_misses);
             if has_actor {
                 t.access_check_us += tool_us;
             }
@@ -1994,12 +2257,13 @@ impl Dispatcher {
                 let tools = self.tools.clone();
                 let events = self.events.clone();
                 let resp = tokio::task::spawn_blocking(move || {
+                    let mut refresh_t = PhaseTimings::default();
                     handle_json_rpc(&req, &tools, |tool, args| {
                         check_tool_profile(profile, tool)?;
                         if tool == "ket_changes" {
                             super::changes::execute_changes(&refreshed, &events, args)
                         } else {
-                            refreshed.read(tool, args)
+                            refreshed.read(tool, args, &mut refresh_t)
                         }
                     })
                 })
@@ -2088,8 +2352,31 @@ impl Dispatcher {
         }
         if matches!(
             name,
+            "ket_land" | "ket_edit" | "ket_resolve" | "ket_resolve_superposition"
+        ) && (req["params"]["arguments"]["prepareOnly"].as_bool() == Some(true)
+            || req["params"]["arguments"]["reconcileOnly"].as_bool() == Some(true))
+        {
+            if let Err(err) = check_tool_profile(self.profile, name) {
+                return Ok((
+                    handle_json_rpc(&req, &self.tools, |_, _| Err(err.clone())),
+                    PhaseTimings::default(),
+                ));
+            }
+            let state = self.clone();
+            return self
+                .query_timed(move |ws| {
+                    ws.last_phase_timings = PhaseTimings::default();
+                    Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                        ws.call_tool_locked(tool, tool_args)
+                    }))
+                })
+                .await;
+        }
+        if matches!(
+            name,
             "ket_land" | "ket_edit" | "ket_solve" | "ket_resolve" | "ket_resolve_superposition"
         ) && req["params"]["arguments"]["prepareOnly"].as_bool() != Some(true)
+            && req["params"]["arguments"]["reconcileOnly"].as_bool() != Some(true)
         {
             return self.rpc_with_detached_verification(req).await;
         }

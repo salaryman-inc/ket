@@ -9,6 +9,7 @@ Raw redacted release-mode data for all tables below is committed in:
 - [`benchmarks/mcp-latency/results/sample-release-mcp-context.json`](../benchmarks/mcp-latency/results/sample-release-mcp-context.json) (release comparison for issue [#300](https://github.com/salaryman-inc/ket/issues/300): grouped multi-symbol & bounded `depth=1` context `ket_read` + atomic `changes` vs single-item workflows across single-module and cross-module tasks with restricted callers hidden, zero paid LLM calls)
 - [`benchmarks/mcp-latency/results/sample-release-mcp-resumable.json`](../benchmarks/mcp-latency/results/sample-release-mcp-resumable.json) (release comparison for issue [#303](https://github.com/salaryman-inc/ket/issues/303): zero-poll scoped MCP subscriptions + `ket_changes` deltas vs unscoped full-reload across 0/10/50 ms controlled loopback RTT, zero paid LLM calls)
 - [`benchmarks/mcp-latency/results/sample-release-proxy-concurrency.json`](../benchmarks/mcp-latency/results/sample-release-proxy-concurrency.json) (release concurrency sweep for issue [#301](https://github.com/salaryman-inc/ket/issues/301): single-client authenticated `ket agent-proxy` throughput, burst/request tail latency, `#300` grouped read concurrency, and head-of-line isolation across `--serialized` `c=1` and `--max-concurrent-reads` `c=2, 4, 8` at `0/10/50 ms` RTT)
+- [`benchmarks/mcp-latency/results/sample-release-mcp-signed-overhead.json`](../benchmarks/mcp-latency/results/sample-release-mcp-signed-overhead.json) (release before/after comparison for issue [#302](https://github.com/salaryman-inc/ket/issues/302): compact `certRef` credential references, cross-frontier digest-verified `BindingContext` deltas, O(k) worker subgraph binding, lazy `Snapshot` status/UI materialization, and O(|touched|+|restricted|) info-flow/effect checks across 1k disk-seeded and 10k/50k/100k memory-seeded repositories, cold and warm, single-symbol and 3-symbol atomic batches, zero paid LLM calls)
 
 ## 1. Pinned Environment & Reproducible Commands
 
@@ -286,6 +287,70 @@ Measured with pinned release binaries (`rustc 1.101.0`, `macos-aarch64`, 16 CPUs
 - Default `--max-concurrent-reads 4` delivers `3.1×–4.2×` throughput gains on single-symbol reads, `2.7×–4.2×` on `#300` grouped reads, and cuts head-of-line read p50 latency behind a 10k-node `ket_search` by **9.7×** (`12.03 ms` -> `1.24 ms`) without saturating daemon CPU or raising RSS materially (`~112–118 MiB` across all levels at 10k nodes).
 - Raising concurrency to `--max-concurrent-reads 8` scales nearly linearly (`7.6×–8.7×`) whenever network/relay RTT dominates (`10–50 ms`), while CPU-bound `0 ms` RTT grouped reads plateau around `c=4`.
 - Hosts that require strict FIFO request-response order can fall back to `--serialized` (or `--max-concurrent-reads 1` / `KET_PROXY_SERIALIZED=1`), matching the `c=1` baseline above.
+
+### 5.4 Signed Read & Edit Overhead Reduction (Issue #302, Release)
+
+Measured on the same machine (`macos-aarch64`, 16 CPUs, `rustc 1.101.0`, pinned release binaries via `KET_BUNDLED_LANGUAGE_DIGESTS`, zero paid LLM calls, full ML-DSA-87 signing and independent local patch validation unchanged) against the committed `#298` release baseline ([`sample-release-mcp-ladder.json`](../benchmarks/mcp-latency/results/sample-release-mcp-ladder.json)) and saved in [`sample-release-mcp-signed-overhead.json`](../benchmarks/mcp-latency/results/sample-release-mcp-signed-overhead.json).
+
+#### Reproducible Commands
+
+```sh
+# 1. Build pinned release workers and ket CLI (see Section 1)
+# 2. Small disk-seeded repository (1,000 nodes, full verified ket_land + 3-symbol atomic batch, cold & warm)
+target/release/ket bench --suite mcp --tiers 1000 --samples 5 --latency-ms 0 \
+  --concurrency 4 --cache-state both --seed-mode disk --timeout-ms 20000 \
+  --out target/release-302-1k-disk
+
+# 3. Large memory-seeded repositories (10k, 50k, 100k nodes, cold & warm single-symbol & 3-symbol batch)
+target/release/ket bench --suite mcp --tiers 10000,50000,100000 --samples 5 --latency-ms 0 \
+  --concurrency 4 --cache-state both --seed-mode memory --timeout-ms 20000 \
+  --out target/release-302-large
+
+# 4. Matched dev-mode CI fixture & 1k/10k comparison (before/after cb95552)
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --locked \
+  -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-cli
+target/debug/ket bench --suite mcp --ci-fixture --samples 3 --latency-ms 0 --cache-state both --out target/dev-302-60
+target/debug/ket bench --suite mcp --tiers 1000,10000 --samples 3 --latency-ms 0 \
+  --concurrency 4 --cache-state both --seed-mode memory --timeout-ms 20000 --out target/dev-302-1k-10k
+```
+
+#### Before (`#298` Release Ladder) vs After (`#302` Release, `0 ms` RTT, `sdk-rust` unless noted)
+
+| Tier | Workload | System / Cache | p50 Before -> After (ms) | Prep Before -> After (ms) | SnapPub Before -> After (ms) | Wire Bytes Before -> After | Cred / Rebind (ms) | Cache Hit/Miss | RSS Before -> After (MiB) |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| 1,000 (disk) | `daemon-open` | `daemon-open` (cold) | 22.50 -> **10.33** (-54.1%) | 0.00 -> 0.00 | 22.50 -> **10.33** | 0 -> 0 | 0.00 / 0.00 | 0.0 / 0.0 | 31.0 -> **26.7** |
+| 1,000 (disk) | `Read` | `sdk-rust` (warm) | 0.94 -> **0.83** (-11.7%) | 0.00 -> 0.00 | 0.00 -> 0.00 | 17,153 -> **7,316** (-57.3%) | 0.03 / 0.00 | 1.0 / 0.0 | 36.5 -> **32.8** |
+| 1,000 (disk) | `Read` | `agent-proxy` (warm) | 4.27 -> **0.88** (-79.4%) | 0.00 -> 0.00 | 0.00 -> 0.00 | 17,153 -> **7,316** (-57.3%) | 0.03 / 0.00 | 1.0 / 0.0 | 36.4 -> **32.8** |
+| 1,000 (disk) | `Search` | `sdk-rust` (warm) | 0.95 -> **0.89** (-6.3%) | 0.00 -> 0.00 | 0.00 -> 0.00 | 11,058 -> **3,406** (-69.2%) | 0.03 / 0.00 | 1.0 / 0.0 | 36.1 -> **32.3** |
+| 1,000 (disk) | `Signed land` | `sdk-rust` (cold) | 74.60 -> **59.44** (-20.3%) | 12.26 -> **0.74** (-94.0%) | 7.37 -> **3.45** (-53.2%) | 30,178 -> **20,656** (-31.6%) | 0.12 / 0.11 | 2.0 / 1.0 | 60.9 -> **53.0** |
+| 1,000 (disk) | `Signed land` | `sdk-rust` (warm) | 83.54 -> **65.97** (-21.0%) | 11.61 -> **0.63** (-94.6%) | 12.89 -> **6.36** (-50.7%) | 30,562 -> **11,356** (-62.8%) | 0.08 / 0.09 | 2.0 / 1.0 | 67.3 -> **61.5** |
+| 1,000 (disk) | `Atomic batch` (3 syms) | `sdk-rust` (cold) | — -> **74.26** | — -> **1.52** | — -> **8.73** | — -> **24,146** | 0.10 / 0.28 | 2.0 / 3.0 | — -> **63.3** |
+| 1,000 (disk) | `Atomic batch` (3 syms) | `sdk-rust` (warm) | 97.66 -> **87.00** (-10.9%) | 12.95 -> **2.14** (-83.5%) | 18.76 -> **11.68** (-37.7%) | 34,077 -> **14,978** (-56.0%) | 0.09 / 0.44 | 2.0 / 3.0 | 70.1 -> **66.7** |
+| 10,000 (mem) | `daemon-open` | `daemon-open` (cold) | 34.66 -> **12.04** (-65.3%) | 0.00 -> 0.00 | 34.66 -> **12.04** | 0 -> 0 | 0.00 / 0.00 | 0.0 / 0.0 | 185.6 -> **48.3** |
+| 10,000 (mem) | `Signed prepare+queue` | `sdk-rust` (warm) | — -> **59.37** | — -> **0.28** | — -> **0.36** | — -> **10,143** | 0.07 / 0.08 | 3.0 / 0.0 | — -> **57.3** |
+| 10,000 (mem) | `Atomic batch prepare+queue` | `sdk-rust` (warm) | — -> **67.16** | — -> **0.99** | — -> **0.38** | — -> **12,261** (-47.5% vs cold) | 0.08 / 0.26 | 5.0 / 0.0 | — -> **60.0** |
+| 50,000 (mem) | `daemon-open` | `daemon-open` (cold) | 137.81 -> **29.87** (-78.3%) | 0.00 -> 0.00 | 137.81 -> **29.87** | 0 -> 0 | 0.00 / 0.00 | 0.0 / 0.0 | 639.4 -> **173.0** |
+| 50,000 (mem) | `Signed prepare+queue` | `sdk-rust` (cold) | 1,200.69 -> **70.01** (-94.2%) | 913.26 -> **0.34** (-99.96%) | 124.74 -> **2.09** (-98.3%) | 29,459 -> **19,935** (-32.3%) | 0.16 / 0.10 | 1.8 / 1.2 | 1,013.6 -> **174.8** |
+| 50,000 (mem) | `Signed prepare+queue` | `sdk-rust` (warm) | 1,201.51 -> **66.28** (-94.5%) | 834.65 -> **0.36** (-99.96%) | 123.13 -> **2.10** (-98.3%) | 29,269 -> **10,145** (-65.3%) | 0.11 / 0.10 | 3.0 / 0.0 | 1,093.5 -> **174.9** |
+| 50,000 (mem) | `Atomic batch prepare+queue` | `sdk-rust` (warm) | — -> **41.61** | — -> **1.05** | — -> **1.72** | — -> **12,261** (-47.5% vs cold) | 0.08 / 0.28 | 5.0 / 0.0 | — -> **175.1** |
+| 100,000 (mem) | `daemon-open` | `daemon-open` (cold) | 289.43 -> **30.13** (-89.6%) | 0.00 -> 0.00 | 289.43 -> **30.13** | 0 -> 0 | 0.00 / 0.00 | 0.0 / 0.0 | 1,278.4 -> **316.2** |
+| 100,000 (mem) | `Signed prepare+queue` | `sdk-rust` (cold) | 2,602.17 -> **40.84** (-98.4%) | 1,893.74 -> **0.47** (-99.98%) | 273.29 -> **3.65** (-98.7%) | 29,459 -> **19,935** (-32.3%) | 0.16 / 0.20 | 1.8 / 1.2 | 1,957.7 -> **317.8** |
+| 100,000 (mem) | `Signed prepare+queue` | `sdk-rust` (warm) | 2,751.39 -> **41.14** (-98.5%) | 1,869.91 -> **0.39** (-99.98%) | 286.38 -> **3.25** (-98.9%) | 29,269 -> **10,145** (-65.3%) | 0.08 / 0.11 | 3.0 / 0.0 | 1,906.8 -> **317.8** |
+| 100,000 (mem) | `Atomic batch prepare+queue` | `sdk-rust` (warm) | — -> **42.90** | — -> **1.12** | — -> **3.31** | — -> **12,261** (-47.5% vs cold) | 0.08 / 0.28 | 5.0 / 0.0 | — -> **318.0** |
+
+In matched `dev` runs on base commit `cb95552` before vs after (`--seed-mode memory`, 0 ms RTT), 10,000-node `Signed prepare+queue` (`sdk-rust`, warm) dropped from **467.54 ms -> 43.91 ms (-90.6%, 10.6× faster)** with `preparation_us` dropping from **240.10 ms -> 0.46 ms (-99.8%)**, `snapshot_publish_us` from **107.71 ms -> 1.41 ms (-98.7%)**, and wire bytes from **29,269 B -> 10,144 B (-65.3%)**; on the 60-node disk fixture, warm `Signed land` dropped from **73.96 ms -> 65.13 ms** (`30,571 B -> 11,365 B`, **-62.8%**) and warm `Atomic batch` dropped from **90.13 ms -> 80.94 ms** (`34,082 B -> 14,983 B`, **-56.0%**).
+
+#### Security & Correctness Invariants Preserved, and Limitations
+
+- **Unchanged cryptography & verification**: ML-DSA-87 `readSignature` and `clientSignature` and SHA-512 `CausalPatch` digests remain mandatory on every request; `certRef` only replaces re-transmitting the ~10 KB `ShortLivedCert` JSON body after server verification and is keyed by `(authorityFingerprint, certId, certDigest)` with live wall-clock expiry, CRL, `revoked_actors`, `revoked_cert_ids`, and `active_certs` checks on every lookup.
+- **Strict scope isolation & `#301` rotation barriers**: `BindingContextCache` keys by `(workspaceId, actorId, certId, policyFingerprint)`; `build_binding_context` filters out `NodeReadAccess::Denied` stubs; cross-frontier deltas require exact digest verification (`omittedTargetDigests` / `omittedStubDigests`) and fail closed on missing/mismatched digests or same-frontier Merkle root drift. Signer rotation clears binding caches, `certRef`, and the cached `LanguageRegistry`.
+- **Bounded retries & lost-response reconciliation**: `AgentSigner` bounds edit attempts (`MAX_EDIT_ATTEMPTS = 3`) and lost-response reconciliation (`MAX_RECONCILE_ATTEMPTS = 2`), querying read-only `reconcileOnly: true` against actor-scoped `recent_submissions`, durable `log.entries`, `active_superpositions`, and `pending_patches` before any resend; transport failure during reconciliation fails closed without resending.
+- **Remaining limitations**:
+  1. Per-commit APFS `F_FULLFSYNC` metadata persistence (`storage_us` ~35–55 ms) now dominates `Signed land` / `Signed prepare+queue` latency across all repo sizes (1k–100k); packing or group-committing `.ket` metadata is left for a separate storage effort.
+  2. Cold `Signed land` / `Read` still transmits the full ~10 KB ML-DSA-87 certificate on the first call of a session or after cache eviction/rotation; only subsequent warm calls within the same authority epoch save the certificate bytes.
+  3. On an actor's very first write ever to a workspace (when `remember_signer` adds their public key to `ws.keys`), `authority_fingerprint` changes once after that commit, causing one bounded full-cert fallback on the next request before stabilizing for all subsequent requests.
+  4. `ket_land` writes still contend on a single global `patch_counter` and `self.writer` mutex for concurrent disjoint writers (P0 item #3 below).
+  5. `1,000,000`-node release ladder was not re-run in this pass; `100,000`-node `preparation_us` (`0.39 ms`) and `snapshot_publish_us` (`3.25 ms`) demonstrate the O(N) bottleneck elimination on the preparation and snapshot paths, while `ket_search` remains O(N) (P1 item #5).
 
 ## 6. Evidence-Based Recommendations (Preserving MCP Compatibility & Equivalent Security)
 

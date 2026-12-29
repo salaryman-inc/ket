@@ -214,7 +214,9 @@ async fn range_diff(
 
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
-    Json(json!({"status":view.status,"tracks":view.tracks,"upstream":state.events.upstream()}))
+    Json(
+        json!({"status":view.status_json(),"tracks":view.tracks,"upstream":state.events.upstream()}),
+    )
 }
 
 async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> impl IntoResponse {
