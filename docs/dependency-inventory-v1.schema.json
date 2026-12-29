@@ -19,9 +19,9 @@
         "type": "object", "additionalProperties": false,
         "required": ["id", "op"],
         "properties": {
-          "id": {"type": "string", "pattern": "^[nrxp]-[a-f0-9]{128}$"},
+          "id": {"type": "string", "pattern": "^[nrxpi]-[a-f0-9]{128}$"},
           "op": {"enum": ["put", "remove"]},
-          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/infrastructure"}]}
+          "value": {"oneOf": [{"$ref": "#/$defs/entity"}, {"$ref": "#/$defs/relationship"}, {"$ref": "#/$defs/external"}, {"$ref": "#/$defs/product"}, {"$ref": "#/$defs/resolution"}, {"$ref": "#/$defs/declaration"}, {"$ref": "#/$defs/packageImport"}, {"$ref": "#/$defs/infrastructure"}, {"$ref": "#/$defs/interface"}]}
         },
         "if": {"properties": {"op": {"const": "put"}}},
         "then": {"required": ["value"]},
@@ -94,6 +94,29 @@
         "specifier": {"type": "string", "maxLength": 513},
         "typeOnly": {"type": "boolean"},
         "origin": {"const": "recorded"}
+      }
+    },
+    "interface": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "source", "origin", "span", "protocol", "direction", "method", "resource", "service", "config", "rootField", "status", "candidates", "unresolved"],
+      "properties": {
+        "type": {"const": "interface"},
+        "source": {"$ref": "#/$defs/node"},
+        "origin": {"const": "derived"},
+        "span": {
+          "type": "object", "additionalProperties": false, "required": ["start", "end"],
+          "properties": {"start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 1}}
+        },
+        "protocol": {"enum": ["http", "graphql", "sql", "grpc", "message", "storage"]},
+        "direction": {"enum": ["provide", "call", "read", "write", "publish", "subscribe"]},
+        "method": {"$ref": "#/$defs/field"},
+        "resource": {"$ref": "#/$defs/field"},
+        "service": {"$ref": "#/$defs/field"},
+        "config": {"$ref": "#/$defs/field"},
+        "rootField": {"$ref": "#/$defs/field"},
+        "status": {"enum": ["provided", "unresolved", "local", "ambiguous"]},
+        "candidates": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/node"}},
+        "unresolved": {"type": "array", "uniqueItems": true, "items": {"enum": ["target", "resource", "method"]}}
       }
     },
     "product": {

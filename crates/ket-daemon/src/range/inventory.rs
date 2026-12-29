@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 
 mod hcl;
+mod interfaces;
 mod packages;
 
 pub const UNAVAILABLE: &str =
@@ -257,6 +258,7 @@ impl Index {
         } else {
             packages::extend(graph, &mut out);
             hcl::extend(graph, &mut out);
+            interfaces::extend(graph, &mut out);
         }
         out
     }
