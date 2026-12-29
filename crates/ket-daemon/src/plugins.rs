@@ -1,8 +1,10 @@
 //! Portable signed package requirements and a separate machine-local publisher policy.
+mod repository;
 use crate::write_atomic;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ket_crypto::ActorKeyPair;
 use ket_lang::{sha512_hex, ExternalLanguagePluginPin};
+pub use repository::*;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -51,6 +53,8 @@ struct Source {
     url: String,
     key: String,
     index: Vec<Release>,
+    #[serde(default)]
+    grants: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +172,10 @@ fn fetch(name: &str, url: &str, file: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn host() -> String {
+    format!("{}-{}", env::consts::OS, env::consts::ARCH)
+}
+
 impl Package {
     /// Domain-separated canonical publisher payload.
     pub fn payload(&self) -> Result<Vec<u8>> {
@@ -176,9 +184,11 @@ impl Package {
         Ok(data)
     }
     fn artifact(&self) -> Result<&Artifact> {
-        let platform = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+        self.artifact_for(&host())
+    }
+    pub fn artifact_for(&self, platform: &str) -> Result<&Artifact> {
         self.platforms
-            .get(&platform)
+            .get(platform)
             .or_else(|| self.platforms.get("any"))
             .ok_or_else(|| format!("No {platform} build of {}", self.id))
     }
@@ -286,7 +296,64 @@ struct LockFile {
     lock: Lock,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct Policy {
+    revoked: BTreeSet<String>,
+    publishers: Option<BTreeSet<String>>,
+    capabilities: Option<BTreeSet<String>>,
+}
+
 impl Manager {
+    fn publisher(&self, source: &str) -> Result<String> {
+        Ok(sha512_hex(
+            self.sources
+                .get(source)
+                .ok_or_else(|| format!("Untrusted plugin source {source}"))?
+                .key
+                .as_bytes(),
+        ))
+    }
+    fn check_publisher(&self, source: &str, expected: &str) -> Result<()> {
+        if self.publisher(source)? != expected {
+            return Err(format!("Publisher mismatch for {source}"));
+        }
+        Ok(())
+    }
+    fn check_policy(&self, req: &Requirement, platform: &str) -> Result<()> {
+        let mut policies = vec![load::<Policy>(&self.home.join("policy.json"))?];
+        if let Some(path) = env::var_os("KET_ORG_PLUGIN_POLICY") {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err("Expected absolute organization policy path".into());
+            }
+            policies.push(serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?);
+        }
+        let publisher = self.publisher(&req.source)?;
+        let p = &req.release.package;
+        for policy in policies {
+            if policy.publishers.is_some_and(|s| !s.contains(&publisher))
+                || policy
+                    .capabilities
+                    .is_some_and(|s| !p.capabilities.is_subset(&s))
+                || policy.revoked.contains(&format!("{}@{}", p.id, p.version))
+                || policy.revoked.contains(&p.artifact_for(platform)?.sha512)
+            {
+                return Err(format!("Blocked or revoked plugin {}@{}", p.id, p.version));
+            }
+        }
+        Ok(())
+    }
+    fn download(&self, req: &Requirement, a: &Artifact) -> Result<Vec<u8>> {
+        fetch(&req.source, &self.sources[&req.source].url, &a.file).or_else(|error| {
+            let mirrors: BTreeMap<String, String> = load(&self.home.join("mirrors.json"))?;
+            let Some(url) = mirrors.get(&req.source) else {
+                return Err(error);
+            };
+            fetch(&format!("mirror_{}", req.source), url, &a.sha512)
+        })
+    }
+
     pub fn open() -> Result<Self> {
         let home = env::var_os("KET_HOME")
             .map(PathBuf::from)
@@ -294,10 +361,16 @@ impl Manager {
             .filter(|p| p.is_absolute())
             .ok_or("Set absolute KET_HOME")?
             .join("plugins");
-        Ok(Self {
-            sources: load(&home.join("sources.json"))?,
-            home,
-        })
+        let mut sources: BTreeMap<String, Source> = load(&home.join("sources.json"))?;
+        for src in sources.values_mut() {
+            src.grants.get_or_insert_with(|| {
+                src.index
+                    .iter()
+                    .flat_map(|r| r.package.capabilities.iter().cloned())
+                    .collect()
+            });
+        }
+        Ok(Self { home, sources })
     }
     pub fn sources(&self) -> impl Iterator<Item = (&str, &str)> {
         self.sources
@@ -334,8 +407,15 @@ impl Manager {
                 url,
                 key,
                 index: vec![],
+                grants: None,
             };
             src.refresh(&name)?;
+            src.grants = Some(
+                src.index
+                    .iter()
+                    .flat_map(|r| r.package.capabilities.iter().cloned())
+                    .collect(),
+            );
             self.sources.insert(name, src);
         } else {
             self.sources.remove(&name).ok_or("Unknown plugin source")?;
@@ -382,6 +462,9 @@ impl Manager {
         Ok(chosen)
     }
     fn validate(&self, req: &Requirement) -> Result<PathBuf> {
+        self.validate_for(req, &host())
+    }
+    fn validate_for(&self, req: &Requirement, platform: &str) -> Result<PathBuf> {
         if !safe(&req.source) {
             return Err("Invalid plugin source".into());
         }
@@ -393,6 +476,17 @@ impl Manager {
             return Err("Invalid official publisher root".into());
         }
         src.verify(&req.release)?;
+        self.check_policy(req, platform)?;
+        if src
+            .grants
+            .as_ref()
+            .is_some_and(|grants| !req.release.package.capabilities.is_subset(grants))
+        {
+            return Err(format!(
+                "Unapproved capability for {}",
+                req.release.package.id
+            ));
+        }
         let p = &req.release.package;
         if !matches!(p.protocol.as_str(), "ket.plugin/v1" | "ket.plugin/v2")
             || p.semantic_schema != 1
@@ -400,7 +494,7 @@ impl Manager {
         {
             return Err(format!("Incompatible plugin pin {}", p.id));
         }
-        let a = p.artifact()?;
+        let a = p.artifact_for(platform)?;
         Ok(self.home.join(&p.id).join(&a.sha512).join(&a.file))
     }
     /// Select only matching paths. Repository pins win over catalog suggestions.
@@ -410,6 +504,16 @@ impl Manager {
         lock: &Lock,
         paths: &[String],
         discover: bool,
+    ) -> Result<Lock> {
+        self.detect_excluding(root, lock, paths, discover, &BTreeSet::new())
+    }
+    pub fn detect_excluding(
+        &self,
+        root: &Path,
+        lock: &Lock,
+        paths: &[String],
+        discover: bool,
+        opaque: &BTreeSet<String>,
     ) -> Result<Lock> {
         let mut needed = Lock::default();
         for (id, r) in &lock.packages {
@@ -429,7 +533,10 @@ impl Manager {
                 .map_err(err)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !paths.is_empty() && !paths.iter().any(|p| Path::new(&rel).starts_with(p)) {
+            if rel == FILE
+                || opaque.contains(&rel)
+                || (!paths.is_empty() && !paths.iter().any(|p| Path::new(&rel).starts_with(p)))
+            {
                 continue;
             }
             let mut prefix = vec![];
@@ -470,23 +577,32 @@ impl Manager {
         Ok(needed)
     }
     pub fn resolve(&self, lock: &Lock, offline: bool) -> Result<Vec<ExternalLanguagePluginPin>> {
+        self.resolve_for(lock, offline, &host())
+    }
+    /// Prefetch a target platform without executing it on the build host.
+    pub fn resolve_for(
+        &self,
+        lock: &Lock,
+        offline: bool,
+        platform: &str,
+    ) -> Result<Vec<ExternalLanguagePluginPin>> {
         let mut pins = vec![];
         let mut missing = vec![];
         let mut extensions = BTreeSet::new();
         let registry = ket_lang::create_default_language_registry();
         for (id, req) in &lock.packages {
-            let path = self.validate(req)?;
+            let path = self.validate_for(req, platform)?;
             let p = &req.release.package;
             if p.id != *id {
                 return Err("Plugin lock identity mismatch".into());
             }
-            let a = p.artifact()?;
+            let a = p.artifact_for(platform)?;
             if !path.try_exists().map_err(err)? {
                 if offline {
                     missing.push(format!("{id}@{}", p.version));
                     continue;
                 }
-                let bytes = fetch(&req.source, &self.sources[&req.source].url, &a.file)?;
+                let bytes = self.download(req, a)?;
                 if sha512_hex(&bytes) != a.sha512 {
                     return Err(format!("SHA-512 mismatch for {id}"));
                 }
@@ -550,6 +666,15 @@ pub fn register_lock(
     lock: &Lock,
     offline: bool,
 ) -> Result<()> {
+    register_packages(registry, lock, offline, None)
+}
+
+fn register_packages(
+    registry: &mut ket_lang::LanguageRegistry,
+    lock: &Lock,
+    offline: bool,
+    contract: Option<&(std::sync::Arc<Contract>, Operation)>,
+) -> Result<()> {
     for (id, req) in &lock.packages {
         let p = &req.release.package;
         if id != &p.id {
@@ -565,9 +690,26 @@ pub fn register_lock(
             registry.register_matcher(id, move |path, bytes| hints.matches(path, bytes));
         }
         let protocol = p.protocol.clone();
+        if let Some((contract, op)) = contract {
+            let c = std::sync::Arc::clone(contract);
+            let name = id.clone();
+            let operation = *op;
+            registry.guard_package(id, move || c.acquire_id(&name, operation, true));
+        }
+        let binding = contract.cloned().map(|(c, op)| (c, op, id.clone()));
         registry.register_package(id, &p.extensions, move || {
-            let pin = Manager::open()?
-                .resolve(&one, offline)?
+            let manager = Manager::open()?;
+            if let Some((contract, op, id)) = &binding {
+                contract.acquire_id(id, *op, offline)?;
+            }
+            let pin = manager
+                .resolve(&one, offline)
+                .map_err(|e| {
+                    format!(
+                        "Language operation requires {}: {e}",
+                        one.packages.keys().next().unwrap()
+                    )
+                })?
                 .pop()
                 .ok_or("Missing language pin")?;
             let adapter =
@@ -595,9 +737,7 @@ pub(crate) fn register(
     pins: &[ExternalLanguagePluginPin],
     force_offline: bool,
 ) -> Result<()> {
-    let auto =
-        !force_offline && env::var_os("KET_AUTO_INSTALL_PLUGINS").as_deref() == Some("1".as_ref());
-    if pins.is_empty() && !auto {
+    if pins.is_empty() {
         return Ok(());
     }
     let mut lock = Lock::read(root)?;
@@ -629,18 +769,9 @@ pub(crate) fn register(
             )?;
         }
     }
-    if auto {
-        for r in manager.catalog() {
-            let id = &r.release.package.id;
-            if !lock.packages.contains_key(id) && !registry.has_adapter(id) {
-                lock.add(manager.select(id, None)?);
-            }
-        }
-    } else {
-        lock.packages.retain(|id, _| {
-            pins.iter()
-                .any(|p| &p.id == id && Path::new(&p.entry_path).starts_with(&manager.home))
-        });
-    }
+    lock.packages.retain(|id, _| {
+        pins.iter()
+            .any(|p| &p.id == id && Path::new(&p.entry_path).starts_with(&manager.home))
+    });
     register_lock(registry, &lock, force_offline || offline())
 }

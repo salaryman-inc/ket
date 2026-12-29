@@ -1415,6 +1415,47 @@ async fn sync_pull(
     }
 }
 
+async fn plugin_artifact(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo, hash)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    let server = state.clone();
+    match run_blocking(&state, move || {
+        let upload = method == Method::PUT;
+        let caller =
+            authenticate_repo(&server, &org, &repo, &method, &uri, &headers, &body, upload)?;
+        if upload
+            && headers
+                .get("ket-redistribution")
+                .and_then(|v| v.to_str().ok())
+                != Some("permitted")
+        {
+            return Err(TenantError::Forbidden(
+                "Confirm redistribution rights".into(),
+            ));
+        }
+        server
+            .manager
+            .plugin_artifact(&caller, &hash, upload.then_some(body.as_ref()))
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) | Err(err) => error_response(&err),
+    }
+}
+
 async fn sync_get_object(
     State(state): State<AppState>,
     method: Method,
@@ -3097,6 +3138,10 @@ fn build_router(state: AppState) -> Router {
             post(revoke_release_root),
         )
         .route("/v1/repos/{org}/{repo}/goals", get(list_goals))
+        .route(
+            "/v1/repos/{org}/{repo}/plugins/{hash}",
+            get(plugin_artifact).put(plugin_artifact).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/v1/repos/{org}/{repo}/sync/refs", get(sync_refs))
         .route(
             "/v1/repos/{org}/{repo}/sync/objects/{hash}",

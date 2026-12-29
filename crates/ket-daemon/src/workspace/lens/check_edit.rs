@@ -1246,7 +1246,15 @@ pub fn check_lens_edit_offline(
     req: &LensCheckEditRequest,
 ) -> Result<LensCheckEditReport, String> {
     let snapshot = ReadOnlyWorkspaceSnapshot::load(store_root)?;
-    let registry = super::offline_registry(store_root)?;
+    let registry = match crate::plugins::registry_for(
+        &snapshot.graph,
+        crate::plugins::Operation::Edit,
+        std::slice::from_ref(&req.rel_path),
+        true,
+    )? {
+        Some(registry) => registry,
+        None => super::offline_registry(store_root)?,
+    };
     let provenance = compute_node_provenance(
         &snapshot.log_entries,
         &snapshot.excised_patch_ids,

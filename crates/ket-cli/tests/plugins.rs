@@ -252,3 +252,218 @@ fn signed_magic_selects_only_matching_artifacts_and_warm_init_needs_no_source() 
     ket(&second, &["plugin", "remove", "toy"], true);
     assert!(ket(&second, &["plugin", "list"], true).trim().is_empty());
 }
+
+#[test]
+fn reviewed_contract_history_offline_mirror_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let source = dir.path().join("registry");
+    let home = dir.path().join("home/plugins");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    let key = ActorKeyPair::generate("publisher").unwrap();
+    let next = [TOY, b"\n"].concat();
+    let first = release(&key, "toy", "1.0.0", ".toy", "first.py", TOY);
+    let second = release(&key, "toy", "2.0.0", ".toy", "second.py", &next);
+    fs::write(
+        source.join("index.json"),
+        serde_json::to_vec(&[first, second]).unwrap(),
+    )
+    .unwrap();
+    fs::write(source.join("first.py"), TOY).unwrap();
+    fs::write(source.join("second.py"), &next).unwrap();
+    let run = |args: &[&str]| ket(&root, args, true);
+    run(&[
+        "plugin",
+        "source",
+        "add",
+        "team",
+        "../registry",
+        "--public-key",
+        &key.public_key_b64,
+    ]);
+    run(&["plugin", "install", "toy@1.0.0"]);
+    fs::write(root.join("foo.toy"), "fn foo() {}\n").unwrap();
+    fs::write(root.join("plain.abc"), "alpha\n").unwrap();
+    run(&["init", "--auto-install-plugins"]);
+    let current = || run(&["plugin", "show"]);
+    let before = current();
+    run(&["track", "create", "frozen"]);
+    assert!(!before.contains(dir.path().to_str().unwrap()));
+    let event: serde_json::Value = serde_json::from_str(&before).unwrap();
+    let fork = dir.path().join("fork");
+    fs::create_dir(&fork).unwrap();
+    let mut draft = event["contract"].clone();
+    draft["manifest"]["toy"]["publisher"] = serde_json::json!("0".repeat(128));
+    fs::write(fork.join("ket.plugins"), draft.to_string()).unwrap();
+    fs::write(fork.join("code.toy"), "fn other() {}").unwrap();
+    assert!(ket(&fork, &["init", "--auto-install-plugins"], false).contains("Publisher mismatch"));
+    draft["manifest"]["toy"]["publisher"] =
+        event["contract"]["manifest"]["toy"]["publisher"].clone();
+    draft["manifest"]["toy"]["operations"]["view"] = serde_json::json!(["language"]);
+    draft["manifest"]["toy"]["optional"] = serde_json::json!(["view"]);
+    fs::write(fork.join("ket.plugins"), draft.to_string()).unwrap();
+    ket(&fork, &["init", "--auto-install-plugins"], true);
+    fs::write(home.join("policy.json"), r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    assert!(!ket(&fork, &["plugin", "resolve", "view"], true).contains("toy"));
+    assert!(ket(&fork, &["plugin", "resolve", "edit"], false).contains("revoked"));
+    fs::remove_file(home.join("policy.json")).unwrap();
+    assert!(run(&[
+        "plugin",
+        "show",
+        "--since",
+        event["digest"].as_str().unwrap()
+    ])
+    .is_empty());
+    run(&["plugin", "install", "toy@2.0.0"]);
+    assert_eq!(current(), before);
+    assert!(run(&["diff"]).contains("2.0.0"));
+    run(&["land", "-m", "upgrade toy"]);
+    assert!(current().contains("2.0.0"));
+    assert_eq!(run(&["plugin", "show", "--frontier", "F0"]), before);
+    assert_eq!(run(&["plugin", "show", "--track", "frozen"]), before);
+    run(&["checkout", "track:frozen", "--out", "../frozen"]);
+    assert!(fs::read_to_string(dir.path().join("frozen/ket.plugins"))
+        .unwrap()
+        .contains("1.0.0"));
+    run(&["plugin", "bundle", "../bundle"]);
+    let offline_root = dir.path().join("isolated/client");
+    fs::create_dir_all(&offline_root).unwrap();
+    ket(
+        &offline_root,
+        &[
+            "plugin",
+            "source",
+            "add",
+            "team",
+            "../../bundle/team",
+            "--public-key",
+            &key.public_key_b64,
+            "--offline",
+        ],
+        true,
+    );
+    ket(
+        &offline_root,
+        &["plugin", "--root", "../../bundle", "sync"],
+        true,
+    );
+    ket(
+        &offline_root,
+        &["plugin", "--root", "../../bundle", "verify", "--offline"],
+        true,
+    );
+    let old = ket_lang::sha512_hex(TOY);
+    fs::remove_file(home.join("toy").join(&old).join("first.py")).unwrap();
+    fs::rename(&source, dir.path().join("disconnected")).unwrap();
+    let mirror = dir.path().join("retained");
+    fs::create_dir(&mirror).unwrap();
+    fs::write(mirror.join(&old), TOY).unwrap();
+    fs::write(
+        home.join("mirrors.json"),
+        serde_json::json!({"team":mirror}).to_string(),
+    )
+    .unwrap();
+    run(&["checkout", "F0", "--out", "../historical"]);
+    fs::remove_file(mirror.join(&old)).unwrap();
+    run(&[
+        "plugin",
+        "resolve",
+        "verify",
+        "--frontier",
+        "F0",
+        "--offline",
+    ]);
+    fs::write(home.join("policy.json"), r#"{"revoked":["toy@1.0.0"]}"#).unwrap();
+    let error = ket(
+        &root,
+        &["plugin", "resolve", "verify", "--frontier", "F0"],
+        false,
+    );
+    assert!(
+        error.contains("Verify requires toy") && error.contains("revoked"),
+        "{error}"
+    );
+    run(&[
+        "checkout",
+        "F0",
+        "--path",
+        "plain.abc",
+        "--out",
+        "../unrelated",
+    ]);
+    if ket_lang::sandbox::probe_sandbox_capabilities().full_isolation() {
+        let mut toy = ket_lang::asset_node("foo.toy", b"fn foo() {}");
+        toy.language = "toy".into();
+        toy.kind = ket_core::NodeKind::Function;
+        let graph = ket_core::SemanticGraph::new([
+            toy,
+            ket_lang::asset_node("ket.plugins", &fs::read(root.join("ket.plugins")).unwrap()),
+        ]);
+        let job = ket_daemon::verifier::Job {
+            subject: ket_crypto::verification::Subject {
+                repository: "private".into(),
+                frontier_id: "F1".into(),
+                merkle_root_hex: graph.merkle_root_hex(),
+                authors: std::collections::BTreeSet::new(),
+                state_sha512: ket_lang::sha512_hex(b"fixture"),
+            },
+            graph: graph.clone(),
+            base: graph,
+            track: "main".into(),
+            witnesses: vec![],
+            tests: ket_lang::suites::TestPolicy::default(),
+            lease: String::new(),
+        };
+        fs::write(
+            dir.path().join("input.job"),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("worker.json"),
+            serde_json::to_vec(&ActorKeyPair::generate("runner").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let args = [
+            "runner",
+            "--job",
+            "../input.job",
+            "--key",
+            "../worker.json",
+            "--builder-id",
+            "fixture",
+            "--toolchain",
+            "fixture",
+        ];
+        run(&args);
+        fs::write(home.join("policy.json"), r#"{"revoked":["toy@2.0.0"]}"#).unwrap();
+        assert!(ket(&root, &args, false).contains("Verify requires toy"));
+    }
+    fs::write(home.join("policy.json"), r#"{"capabilities":[]}"#).unwrap();
+    fs::write(root.join("foo.toy"), "fn foo() { changed }\n").unwrap();
+    assert!(run(&["diff"]).contains("+fn foo() { changed }"));
+    assert!(ket(&root, &["land", "-m", "blocked"], false).contains("Blocked"));
+}
+
+#[test]
+fn portable_text_opaque_and_forged_contract() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir(&root).unwrap();
+    let mut c = ket_daemon::plugins::Contract::default();
+    c.opaque.insert("private.raw".into());
+    c.propose(&root).unwrap();
+    for path in ["plain.raw", "private.raw"] {
+        fs::write(root.join(path), "old\n").unwrap();
+    }
+    ket(&root, &["init"], true);
+    for path in ["plain.raw", "private.raw"] {
+        fs::write(root.join(path), "new\n").unwrap();
+    }
+    let out = ket(&root, &["diff"], true);
+    assert_eq!(out.matches("+new").count(), 1, "{out}");
+    assert!(out.contains("Opaque"), "{out}");
+    c.schema_version = 2;
+    assert!(c.propose(&root).is_err());
+}

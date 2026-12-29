@@ -1,6 +1,6 @@
 //! Explicit per-machine trust and per-workspace package activation.
 use ket_daemon::{
-    plugins::{Lock, Manager},
+    plugins::{Contract, Lock, Manager, Operation, FILE},
     KetWorkspaceServer, McpProfile,
 };
 use ket_lang::ExternalLanguagePluginPin;
@@ -33,6 +33,24 @@ enum Command {
         path: Vec<String>,
         #[arg(long)]
         discover: bool,
+    },
+    /// Print the committed contract, or only changes since a previous digest.
+    Show {
+        #[arg(long)]
+        frontier: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long, conflicts_with = "frontier")]
+        track: Option<String>,
+    },
+    /// Propose portable equivalents for authenticated externalPlugins.
+    Import,
+    Resolve {
+        operation: String,
+        #[arg(long)]
+        path: Vec<String>,
+        #[arg(long)]
+        frontier: Option<String>,
     },
     List,
     Verify,
@@ -71,6 +89,16 @@ pub(super) fn init(
 ) -> Result<Vec<ExternalLanguagePluginPin>, String> {
     let offline = offline || ket_daemon::plugins::offline();
     let manager = Manager::open()?;
+    if src.join(FILE).is_file() {
+        let contract = read_contract(src)?;
+        let needed = manager.detect_excluding(src, &contract.lock, &[], false, &contract.opaque)?;
+        if !auto && !needed.packages.is_empty() {
+            return Err("Review ket.plugins and pass --auto-install-plugins".into());
+        }
+        contract.check(&needed)?;
+        manager.resolve(&needed, offline)?;
+        return Ok(vec![]);
+    }
     let mut lock = Lock::read(root)?;
     if manager.sources().next().is_none() && lock.packages.is_empty() {
         return Ok(vec![]);
@@ -106,10 +134,34 @@ pub(super) fn init(
             return Ok(vec![]);
         }
     }
-    let pins = manager.resolve(&needed, offline)?;
+    manager.resolve(&needed, offline)?;
     lock.packages.extend(needed.packages);
     lock.save(root)?;
-    Ok(pins)
+    let mut contract = Contract::default();
+    for req in lock.packages.into_values() {
+        contract.add(&manager, req)?;
+    }
+    contract.propose(src)?;
+    Ok(vec![])
+}
+
+fn read_contract(root: &Path) -> Result<Contract, String> {
+    Contract::decode(&std::fs::read(root.join(FILE)).map_err(|e| e.to_string())?)
+}
+
+fn selected_graph(
+    ws: &KetWorkspaceServer,
+    frontier: Option<&str>,
+) -> Result<ket_core::SemanticGraph, String> {
+    if let Some(name) = frontier.and_then(|f| f.strip_prefix("track:")) {
+        return ket_daemon::plugins::track_graph(ws, name);
+    }
+    if let Some(id) = frontier {
+        return ws
+            .load_frontier_snapshot_readonly(id)?
+            .ok_or_else(|| format!("Unknown frontier {id}"));
+    }
+    Ok(ws.repo.graph.clone())
 }
 
 impl Args {
@@ -117,10 +169,111 @@ impl Args {
         self.offline |= ket_daemon::plugins::offline();
         let mut manager = Manager::open()?;
         let root = &self.root;
-        let mut lock = Lock::read(root)?;
+        let workspace = root.join(".ket/config.json").exists();
+        let mut contract = if root.join(FILE).is_file()
+            && (!workspace
+                || matches!(
+                    self.command,
+                    Command::Install { .. }
+                        | Command::Remove { .. }
+                        | Command::Import
+                        | Command::List
+                )) {
+            read_contract(root)?
+        } else {
+            Contract::default()
+        };
+        let mut lock = if root.join(FILE).is_file() {
+            contract.lock.clone()
+        } else {
+            Lock::read(root)?
+        };
         let mut selected = Lock::default();
-        let mut removed = None;
+        if workspace
+            && matches!(
+                self.command,
+                Command::Sync { .. } | Command::Verify | Command::Bundle { .. }
+            )
+        {
+            let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
+            if let Some(active) = Contract::read(&ws.repo.graph)? {
+                if let Command::Sync { path, discover } = &self.command {
+                    if *discover {
+                        let suggestions = manager.detect_excluding(
+                            root,
+                            &active.lock,
+                            path,
+                            true,
+                            &active.opaque,
+                        )?;
+                        for id in suggestions
+                            .packages
+                            .keys()
+                            .filter(|id| !active.manifest.contains_key(*id))
+                        {
+                            println!("Suggested: ket plugin install {id}");
+                        }
+                    }
+                    active.resolve(&ws.repo.graph, Operation::Project, path, self.offline)?;
+                    return Ok(());
+                }
+                lock = active.lock.clone();
+                contract = active;
+            }
+        }
+        if matches!(self.command, Command::Verify | Command::Bundle { .. })
+            && !contract.manifest.is_empty()
+        {
+            contract.check(&lock)?;
+        }
+        let syncing = matches!(self.command, Command::Sync { .. });
         match self.command {
+            Command::Show {
+                frontier,
+                since,
+                track,
+            } => {
+                let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
+                let graph = if let Some(name) = track {
+                    ket_daemon::plugins::track_graph(&ws, &name)?
+                } else {
+                    selected_graph(&ws, frontier.as_deref())?
+                };
+                if let Some(change) = Contract::changed(&graph, since.as_deref())? {
+                    println!("{change}");
+                }
+                return Ok(());
+            }
+            Command::Resolve {
+                operation,
+                path,
+                frontier,
+            } => {
+                let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
+                let graph = selected_graph(&ws, frontier.as_deref())?;
+                let op = serde_json::from_value(serde_json::Value::String(operation))
+                    .map_err(|e| e.to_string())?;
+                let resolved = Contract::read(&graph)?.unwrap_or_default().resolve(
+                    &graph,
+                    op,
+                    &path,
+                    self.offline,
+                )?;
+                println!("{}", serde_json::json!(resolved));
+                return Ok(());
+            }
+            Command::Import => {
+                let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
+                for pin in ws.external_plugins {
+                    let req = manager.select(&pin.id, Some(&pin.expected_sha512))?;
+                    if req.release.package.extensions != pin.extensions
+                        || !req.release.package.capabilities.contains("language")
+                    {
+                        return Err(format!("Association mismatch for {}", pin.id));
+                    }
+                    selected.add(req);
+                }
+            }
             Command::Source { action } => {
                 return match action {
                     Source::List => {
@@ -152,7 +305,13 @@ impl Args {
             Command::Test { binary, fixture } => {
                 return ket_lang::plugin::conformance(&binary, fixture.as_deref())
             }
-            Command::Bundle { output } => return manager.bundle(&lock, &output),
+            Command::Bundle { output } => {
+                manager.bundle(&lock, &output)?;
+                if !contract.manifest.is_empty() {
+                    contract.propose(&output)?;
+                }
+                return Ok(());
+            }
             Command::Verify => {
                 manager.resolve(&lock, true)?;
                 println!("Verified {} packages", lock.packages.len());
@@ -168,6 +327,13 @@ impl Args {
                 if discover && !self.offline {
                     manager.refresh()?;
                 }
+                if workspace && discover {
+                    let suggestions = manager.detect(root, &lock, &path, true)?;
+                    for id in suggestions.packages.keys() {
+                        println!("Suggested: ket plugin install {id}");
+                    }
+                    return Ok(());
+                }
                 selected = if path.is_empty() && !discover {
                     lock.clone()
                 } else {
@@ -176,20 +342,25 @@ impl Args {
             }
             Command::Remove { id } => {
                 lock.packages.remove(&id).ok_or("Plugin is not pinned")?;
-                removed = Some(id);
+                contract.manifest.remove(&id);
+                contract.lock.packages.remove(&id);
             }
         }
-        let pins = manager.resolve(&selected, self.offline)?;
-        if root.join(".ket/config.json").exists() {
-            let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
-            ws.external_plugins.retain(|pin| {
-                !selected.packages.contains_key(&pin.id) && removed.as_ref() != Some(&pin.id)
-            });
-            ws.external_plugins.extend(pins);
-            lock.packages.extend(selected.packages);
-            let mut registry = ket_lang::create_default_language_registry();
-            ket_daemon::plugins::register_lock(&mut registry, &lock, true)?;
-            return ws.persist_plugin_lock(&lock);
+        if !workspace && root.join(FILE).is_file() && syncing {
+            contract.check(&selected)?;
+        }
+        manager.resolve(&selected, self.offline)?;
+        if workspace && syncing {
+            return Ok(());
+        }
+        if workspace {
+            for req in selected.packages.into_values() {
+                contract.add(&manager, req)?;
+            }
+            contract.registry(true)?;
+            contract.propose(root)?;
+            println!("Review ket.plugins with ket diff and submit with ket land");
+            return Ok(());
         }
         lock.packages.extend(selected.packages);
         lock.save(root)

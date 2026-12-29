@@ -11,6 +11,8 @@ ket plugin source add team /path/to/releases --public-key "$PUBLISHER_PUBLIC_KEY
 ket plugin source list
 ket init . --auto-install-plugins
 ket plugin install toy@1.2.3
+ket diff
+ket land -m "Declare toy"
 ket plugin list
 ket plugin verify
 ket plugin sync --discover --path src
@@ -23,13 +25,26 @@ Use `--root DIR` on plugin commands for a different workspace. Use `--offline` t
 
 A source directory serves `index.json` and the named single-file artifacts. HTTP(S) base URLs work the same way, including GitHub Releases download directories. For OCI, use `oci://host/repository` and a manifest tagged `ket` with SHA-256 layers named by `org.opencontainers.image.title`. For authenticated HTTPS requests set `KET_PLUGIN_TOKEN_team` for the source named `team`. The client uses a bearer token. Avoid credentials in URLs. The reserved name `official` requires the exact publisher public key compiled in via `KET_PUBLISHER_ROOT`. Builds without an official key refuse that name. No test key is trusted by default.
 
-## Resolution and offline use
+## Review requirements
 
-* Init uses the local catalog, respects pinned requirements first and prompts before installation. Noninteractive runs need explicit approval. Use `ket init --offline --auto-install-plugins` to report missing matches before creating a workspace. Files without a matching handler keep the built-in fallback. Explicitly opaque paths and tracked assets keep their assigned representation.
-* `install ID` selects the highest semantic version from a unique publisher. Use `ID@VERSION` to pin an earlier version. Signed extensions, media types and hex prefixes of at most 4096 bytes support discovery without executing candidates. Resolve ambiguous matches by explicitly installing a handler before init. `sync` restores the lock. Repeat `--path` for selected paths and add `--discover` to consider new formats.
-* `clone --auto-install-plugins` matches signed remote language requirements against local trusted releases by ID and SHA-512. Existing `--plugin-pin` files remain supported. A checkout uses the registered adapters on demand. Use `ket checkout F0 --out ../snapshot --path src --offline` for a partial export. Supply `--plugin-root ../historical` to select another reviewed lock. The repository-wide distribution and association of locks with historical revisions belong to #242.
-* Set `KET_AUTO_INSTALL_PLUGINS=1` only when you want the workspace to consider additional language adapters from all locally trusted catalogs. The adapter factory fetches a missing artifact on first use. Set `KET_OFFLINE=1` to disable package downloads. Runner operators can pass `--plugin-root DIR` to use a reviewed lock with lazy acquisition. Jobs cannot add sources. Hosted push replay uses signed nodes without requiring the adapter.
-* A bundle contains the current platform's artifacts, a signed index per publisher and the portable lock. On an isolated machine add each local bundle subdirectory under its original source name with its independently verified key. Run `ket plugin --root /path/to/bundle sync` to populate the shared cache from disk. Future offline operations recheck digests. A corrupt cache entry is an error. Remove the affected cache file before restoring it from a trusted source.
+An initialized workspace tracks a single UTF-8 file named `ket.plugins`. It combines the manifest with the resolved lock so they land together. It is an ordinary inline Asset in the Frontier graph. The graph root, signed changes, Track approval rules, audit log, recovery and repository read permissions cover it. Keep it out of ignore rules. A workspace without the file keeps its existing built-in handlers and authenticated legacy pins.
+
+```sh
+ket plugin install toy@1.2.3
+ket diff ket.plugins
+ket land -m "Use toy 1.2.3"
+ket plugin show
+ket plugin show --track stable
+ket plugin resolve verify --path src
+ket plugin resolve project --frontier F0 --path src --offline
+ket checkout track:stable --out ../stable --path src
+```
+
+* Use `install` again for an upgrade or `remove ID` for removal. These write a proposal into the working tree. Review all pending edits before landing. `list` shows the draft and `show` reads committed data. To migrate `externalPlugins`, run `ket plugin import` with trusted catalogs available. It requires an exact local artifact digest, language capability and extensions. Review and land the resulting file. Keep the legacy pins available for older revisions.
+* Before init, `install` and `sync --discover` can seed the local v1 lock. Init prompts before activating discovered packages or accepts `--auto-install-plugins`. A supplied portable file fixes selection. After init, discovery suggests install commands. Adding a catalog never changes a reviewed assignment. An existing Asset stays an Asset. Removing a required language needs an explicit representation change first.
+* Use `ket plugin sync --path src` to warm projection dependencies. `ket plugin verify` checks the complete active lock offline. Clone, sync projection, checkout and runner jobs read the selected graph. `--plugin-root` is a legacy fallback. An offline checkout can omit unrelated packages. `KET_OFFLINE=1` disables artifact retrieval. Generic graph transfer and server replay do not need package execution.
+* `ket plugin bundle ../bundle` exports the committed contract, v1 lock, signed indexes and verified host artifacts. On a disconnected machine, register each local `../bundle/SOURCE` with its independently verified key and original name, then run `ket plugin --root ../bundle sync` to copy from disk. Subsequent operations can use `--offline`. A corrupt cache entry fails verification. Remove that file before restoring it.
+* See [the client protocol](plugin-requirements.md) for operation selection, trust policy, event cursors and authorized mirrors.
 
 ## Publishing
 
@@ -52,7 +67,7 @@ The catalog is an array of objects with `package` and `signature`. Sign the byte
 }
 ```
 
-Use Rust OS and architecture names such as `linux-x86_64` before the portable `any` fallback. Implementation version, ABI, semantic schema and storage version are checked independently. The versioned `.ket/plugins.lock.json` holds signed releases and source names. Machine-local paths remain in authenticated workspace configuration. Existing-workspace changes publish both files in the recovery journal.
+Use Rust OS and architecture names such as `linux-x86_64` before the portable `any` fallback. Implementation version, ABI, semantic schema and storage version are checked independently. The legacy `.ket/plugins.lock.json` stores bootstrap requirements. Portable workspaces read the tracked contract for each revision.
 
 ## Language ABI
 

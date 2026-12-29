@@ -1576,8 +1576,13 @@ impl Checks<'_> {
         {
             return deps::failure("Verification failed (fail-closed): isolated runner unavailable".into());
         }
+        let portable = match crate::plugins::verification_registry(&repo.graph, graph) {
+            Ok(value) => value,
+            Err(reason) => return deps::failure(reason),
+        };
+        let registry = portable.as_ref().unwrap_or(self.registry);
         if let Err(reason) =
-            ket_lang::derived::verify(graph, self.registry.resource_registry().map(AsRef::as_ref))
+            ket_lang::derived::verify(graph, registry.resource_registry().map(AsRef::as_ref))
         {
             return deps::failure(reason);
         }
@@ -1620,9 +1625,9 @@ impl Checks<'_> {
                 }
             }
         };
-        let base_known_clean = self.is_clean(&repo.graph);
+        let base_known_clean = portable.is_none() && self.is_clean(&repo.graph);
         let mut result = run_verifier(
-            self.registry,
+            registry,
             self.warm,
             self.cache,
             self.verified_clean_roots,
@@ -1655,7 +1660,7 @@ impl Checks<'_> {
             Some(self.cache)
         };
         if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
-            self.registry,
+            registry,
             &repo.graph,
             base,
             graph,
@@ -1729,8 +1734,18 @@ impl Checks<'_> {
         target_track: Option<&str>,
     ) -> VerificationResult {
         let graph = &repo.graph;
+        let portable = match crate::plugins::registry_for(
+            graph,
+            crate::plugins::Operation::Verify,
+            &[],
+            false,
+        ) {
+            Ok(value) => value,
+            Err(reason) => return deps::failure(reason),
+        };
+        let registry = portable.as_ref().unwrap_or(self.registry);
         if let Err(reason) =
-            ket_lang::derived::verify(graph, self.registry.resource_registry().map(AsRef::as_ref))
+            ket_lang::derived::verify(graph, registry.resource_registry().map(AsRef::as_ref))
         {
             return deps::failure(reason);
         }
@@ -1746,7 +1761,7 @@ impl Checks<'_> {
         };
         let graph = &prepared;
         let mut result = run_verifier_with_options(
-            self.registry,
+            registry,
             self.warm,
             self.cache,
             self.verified_clean_roots,
@@ -1767,7 +1782,7 @@ impl Checks<'_> {
                 Some(self.cache)
             };
             if let Err(error) = self.tests.verify_selected_suites_cached_with_sandbox(
-                self.registry,
+                registry,
                 graph,
                 selected_suite_ids,
                 suite_cache,
@@ -2144,6 +2159,13 @@ impl KetWorkspaceServer {
                     .with_store_root(&store_root);
                 (graph, genesis_cp)
             } else {
+                let path = source_dir.join(crate::plugins::FILE);
+                if path.is_file() {
+                    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+                    let mut portable = crate::plugins::Contract::decode(&bytes)?.registry(false)?;
+                    portable.inherit_settings(&registry);
+                    registry = portable;
+                }
                 let codecs = StorageCodecRegistry::default();
                 let ingested = registry.ingest_polyglot_repo_with_store(
                     &source_dir,
@@ -2436,6 +2458,7 @@ impl KetWorkspaceServer {
         }
         let replay_start = Instant::now();
         server.replay_log_from(server.checkpoint_replayed_from)?;
+        server.refresh_plugins()?;
         server.refresh_goals();
         {
             let mut reg = server
@@ -3995,7 +4018,10 @@ impl KetWorkspaceServer {
             }
             by_id.into_values().collect()
         };
-        let base_known_clean = self.is_graph_known_clean(base_graph);
+        let base_known_clean = candidate_graph
+            .find_asset_by_path(crate::plugins::FILE)
+            .is_none()
+            && self.is_graph_known_clean(base_graph);
         let track_patches: Vec<CausalPatch> = merged_ids
             .iter()
             .filter_map(|pid| self.tracks.patch_catalog.get(pid).cloned())
@@ -4021,8 +4047,13 @@ impl KetWorkspaceServer {
                 self.unsafe_unsandboxed_witnesses,
             )
         };
+        let portable = match crate::plugins::verification_registry(base_graph, candidate_graph) {
+            Ok(value) => value,
+            Err(reason) => return Ok((deps::failure(reason), true)),
+        };
+        let registry = portable.as_ref().unwrap_or(&self.registry);
         let mut result = run_verifier(
-            &self.registry,
+            registry,
             &self.warm_verifiers,
             &self.verification_cache,
             &self.verified_clean_roots,
@@ -4060,7 +4091,7 @@ impl KetWorkspaceServer {
         let cache = (!policy.bypass_verification_cache).then_some(&self.verification_cache);
         if result.ok && !self.tests.runners.is_empty() {
             if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
-                &self.registry,
+                registry,
                 base_graph,
                 base_graph,
                 candidate_graph,
@@ -4076,7 +4107,7 @@ impl KetWorkspaceServer {
         if let Some(track_name) = target_track {
             if result.ok && self.tests.has_integration_probes(track_name) {
                 if let Err(err) = self.tests.verify_integration_probes_cached_with_sandbox(
-                    &self.registry,
+                    registry,
                     candidate_graph,
                     track_name,
                     cache,
@@ -4343,6 +4374,7 @@ impl KetWorkspaceServer {
             .collect();
         let relink =
             relink_advanced_frontier_on_repo(&self.registry, &mut self.repo, &advanced_patches)?;
+        self.refresh_plugins()?;
         if !self.migrations.nodes.is_empty() {
             self.migrations.sync_with_graph(&self.repo.graph);
         }
@@ -5775,6 +5807,21 @@ impl KetWorkspaceServer {
             self.persist_checkpoint()?;
         }
         Ok((value, job))
+    }
+
+    pub(crate) fn refresh_plugins(&mut self) -> Result<(), String> {
+        if let Some(contract) = crate::plugins::Contract::read(&self.repo.graph)? {
+            let mut registry = contract.registry(false)?;
+            registry.formatters.clone_from(&self.registry.formatters);
+            registry.extend_opaque_paths(&self.superposition_policy.opaque_paths);
+            self.registry = Arc::new(registry);
+        } else if self.registry.has_portable_packages() {
+            let mut registry = create_default_language_registry();
+            registry.formatters.clone_from(&self.registry.formatters);
+            registry.set_opaque_paths(&self.superposition_policy.opaque_paths);
+            self.registry = Arc::new(registry);
+        }
+        Ok(())
     }
 
     pub fn persist_all(&self) -> Result<(), String> {

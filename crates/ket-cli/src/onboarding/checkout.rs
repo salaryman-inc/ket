@@ -127,17 +127,7 @@ impl CloneArgs {
         ws.auto_install_plugins = self.auto_install_plugins;
         remote::pull_target(&mut ws, &url, auth.as_ref())?;
         let track = ws.default_landing_track();
-        let ids = &ws
-            .tracks
-            .tracks
-            .get(&track)
-            .ok_or("Missing default landing track")?
-            .patch_ids;
-        let graph = ws.tracks.materialize_graph_with(ids, |graph, patch| {
-            let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
-            ws.registry.relink_incremental(graph, &touched).map(|_| ())
-        })?;
-        let graph = graph.with_store_root(root).with_project_root(root);
+        let graph = ket_daemon::plugins::track_graph(&ws, &track)?;
         let mut manifest = open_human_lens(&ws.registry, &graph, root, &ws.repo.frontier_id())?;
         let canonical = parent
             .canonicalize()

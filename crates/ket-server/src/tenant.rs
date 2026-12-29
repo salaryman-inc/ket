@@ -1450,6 +1450,41 @@ impl TenantManager {
         true
     }
 
+    /// Operator-retained objects are opaque to replay. Clients verify the signed lock.
+    pub fn plugin_artifact(
+        &self,
+        caller: &TenantCaller,
+        hash: &str,
+        upload: Option<&[u8]>,
+    ) -> Result<Vec<u8>, TenantError> {
+        if !policy_is_unrestricted_for_reads(&self.effective_read_policy(caller)?) {
+            return Err(TenantError::Forbidden("Restricted plugin mirror".into()));
+        }
+        validate_sha512_hex(hash).map_err(TenantError::BadRequest)?;
+        let key = format!("plugin-{hash}.bin");
+        if let Some(bytes) = upload {
+            if !caller.can_manage_policy || !self.effective_read_policy(caller)?.can_manage_policy {
+                return Err(TenantError::Forbidden(
+                    "Mirror retention requires policy manager".into(),
+                ));
+            }
+            if ket_lang::sha512_hex(bytes) != hash {
+                return Err(TenantError::BadRequest("Plugin digest mismatch".into()));
+            }
+            self.put_object_with_quota_and_lease(caller, &key, bytes)?;
+            return Ok(vec![]);
+        }
+        let ns = format!("{}/{}", caller.org, caller.repo);
+        let bytes = self
+            .objects
+            .get_object(&ns, &key)?
+            .ok_or_else(|| TenantError::NotFound("Plugin unavailable".into()))?;
+        if ket_lang::sha512_hex(&bytes) != hash {
+            return Err(TenantError::Internal("Corrupt retained plugin".into()));
+        }
+        Ok(bytes)
+    }
+
     /// Retrieve a content-addressed `SHA-384` object from `<org>/<repo>`, enforcing
     /// `allowed_read_modules` and `allowed_secret_scopes` on JSON graph/audit objects.
     pub fn get_sync_object(

@@ -1984,6 +1984,7 @@ fn build_push_bundle(
         .iter()
         .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
         .collect();
+    let contract = crate::plugins::Contract::read(&ws.repo.graph)?;
     let inventory = SyncInventory {
         goals: ws.goals.clone(),
         releases: ws.releases.clone(),
@@ -2003,10 +2004,19 @@ fn build_push_bundle(
         excision_records: ws.excision_records.clone(),
         tracks: Some(ws.effective_tracks_config()),
         track_heads,
-        opaque_path_hashes: ws.superposition_policy.opaque_paths.iter()
-            .map(|path| ket_lang::sha512_hex(path.as_bytes())).collect(),
-        required_plugins: ws.external_plugins.iter()
-            .map(|pin| (pin.id.clone(), pin.expected_sha512.clone())).collect(),
+        opaque_path_hashes: ws
+            .superposition_policy
+            .opaque_paths
+            .iter()
+            .chain(contract.iter().flat_map(|c| &c.opaque))
+            .map(|path| ket_lang::sha512_hex(path.as_bytes()))
+            .collect(),
+        required_plugins: ws
+            .external_plugins
+            .iter()
+            .filter(|_| contract.is_none())
+            .map(|pin| (pin.id.clone(), pin.expected_sha512.clone()))
+            .collect(),
     };
     let manifest = digest(&encode(&inventory)?);
     let payload = format!("ket-sync-v1:{manifest}");
@@ -3504,6 +3514,7 @@ fn pull_from_store_locked(
     }
     ws.releases = merged_releases;
     ws.install_synced_history(log, repo);
+    ws.refresh_plugins()?;
     ws.record_remote_sync_anchor(
         remote_key,
         inventory.audit.clone(),

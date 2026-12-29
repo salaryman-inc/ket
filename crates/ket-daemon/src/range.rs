@@ -99,10 +99,22 @@ impl<'a> History<'a> {
                 }
             }
         }
+        let mut opaque = BTreeSet::new();
+        for graph in [&from.graph, &to.graph] {
+            if let Some(contract) = crate::plugins::Contract::read(graph)? {
+                opaque.extend(contract.opaque);
+            }
+        }
+        let read = |node: &SemanticNode| {
+            if node.file_path.as_ref().is_some_and(|path| opaque.contains(path)) {
+                return Err("opaque");
+            }
+            read(node)
+        };
         Ok(RangeDiff {
             from: from.label,
             to: to.label,
-            diff: diff_filtered(&from.graph, &to.graph, patches, query, hidden, read),
+            diff: diff_filtered(&from.graph, &to.graph, patches, query, hidden, &read),
         })
     }
 
@@ -409,7 +421,7 @@ pub fn read_text(
     } else {
         node.body.as_bytes().to_vec()
     };
-    if registry.claims_path(path, &bytes) {
+    if registry.claims_tracked_asset(path, &bytes) {
         return Err("handler");
     }
     text_merge::validate(&bytes)

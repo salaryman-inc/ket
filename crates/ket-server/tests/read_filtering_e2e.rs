@@ -363,6 +363,55 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     .unwrap();
     assert_eq!(blocked_obj.status().as_u16(), 403);
 
+    let artifact = b"private test artifact";
+    let path = format!(
+        "/v1/repos/acme/vault/plugins/{}",
+        ket_lang::sha512_hex(artifact)
+    );
+    let url = format!("{base_url}{path}");
+    let manager_token = server
+        .manager
+        .issue_tenant_token_with_options("acme", "vault", &alice_cert.actor_id, true, true, 300)
+        .unwrap()
+        .token;
+    let upload = agent
+        .put(&url)
+        .header("Authorization", format!("Bearer {manager_token}"))
+        .header("Ket-Redistribution", "permitted")
+        .send(artifact)
+        .unwrap();
+    assert_eq!(upload.status().as_u16(), 200);
+    for offset in [100_000, 200_000] {
+        server.manager.run_repo_gc("acme", "vault", &ket_server::ServerGcRequest {
+            grace_secs: Some(0),
+            now_unix: Some(unix_now() + offset),
+            ..ket_server::ServerGcRequest::default()
+        }).unwrap();
+    }
+    let blocked = apply_pop_headers(
+        agent.get(&url),
+        &limited_cert,
+        &limited_kp,
+        "GET",
+        &path,
+        b"",
+        "nonce-private-plugin",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(blocked.status().as_u16(), 403);
+    let mut authorized = apply_pop_headers(
+        agent.get(&url),
+        &alice_cert,
+        &alice_kp,
+        "GET",
+        &path,
+        b"",
+        "nonce-allowed-plugin",
+    )
+    .call()
+    .unwrap();
+    assert_eq!(authorized.body_mut().read_to_vec().unwrap(), artifact);
     let mcp_path = "/v1/repos/acme/vault/mcp";
     let init_body = json!({
         "jsonrpc": "2.0",
