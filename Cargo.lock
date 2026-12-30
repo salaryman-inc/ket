@@ -1552,7 +1552,6 @@ dependencies = [
  "ket-crypto",
  "ket-daemon",
  "ket-lang",
- "ket-lsp",
  "ket-server",
  "serde",
  "serde_json",
@@ -1655,6 +1654,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ket-lang-blood"
+version = "1.0.0"
+dependencies = [
+ "ket-core",
+ "ket-lang",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ket-lang-container"
 version = "1.0.0"
 dependencies = [
@@ -1729,20 +1738,6 @@ dependencies = [
  "oxc_span",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "ket-lsp"
-version = "0.2.0"
-dependencies = [
- "ket-core",
- "ket-crypto",
- "ket-daemon",
- "ket-lang",
- "serde",
- "serde_json",
- "tempfile",
- "ureq",
 ]
 
 [[package]]

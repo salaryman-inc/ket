@@ -5,8 +5,8 @@ Run `ket scan [DIRECTORY]` on a local checkout or exported directory. Add
 the current directory. Neither command needs a server, a Ket identity, an
 enrolled repository, or a writable checkout.
 
-This example uses the native Blood parser and a local Git installation.
-Run it with an installed Ket binary. All project writes below are explicit
+This example uses the Blood worker and a local Git installation.
+Use a Ket build with the matching `ket-lang-blood` companion. All project writes below are explicit
 fixture setup commands.
 
 ```sh

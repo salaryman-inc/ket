@@ -113,7 +113,7 @@ async function withResumableWorkspace(ket, fn) {
     HOME: dir,
     KET_HOME: join(dir, "home"),
     PATH: process.env.PATH ?? "",
-    KET_TSC_CMD: join(root, "sdk/typescript/node_modules/.bin/tsc"),
+    KET_TSC_CMD: join(root, "benchmarks/node_modules/.bin/tsc"),
     KET_TRUST_PROJECT_RUNNERS: "1",
     KET_BENCH_TIMINGS: "1",
   };

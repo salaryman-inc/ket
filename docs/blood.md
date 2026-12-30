@@ -1,6 +1,12 @@
-# Native Blood support
+# Blood language worker
 
-Ket loads the built-in Blood adapter when a project contains `.blood` files. Parsing and projection run in Rust without a compiler or additional parser dependencies. An explicit [Tier-2 pin](../plugins/blood/README.md) still selects the reviewed plugin, including its verification and test discovery. Keep the same adapter selection across replicas. Re-ingest when switching adapters because the span and namespace metadata differ.
+Build `ket-lang-blood` alongside Ket or install the signed `blood` package using the [language worker guide](language-plugins.md). The worker parses and projects source without a compiler. Ket runs compiler checks and enforces test policy in the host.
+
+## Upgrading existing repositories
+
+The worker uses the previous built-in Rust adapter's node IDs, module paths and span representation. Keep the matching companion available while migrating to a signed package. Preview the migration with `ket plugin migrate` and review identity and byte differences before applying it.
+
+Repositories explicitly pinned to the retired Python adapter need a separate transition. Keep the reviewed script at its pinned path for existing workspaces and historical replay. The [last bundled script](https://github.com/salaryman-inc/ket/tree/c0bcead5af0999067e290524f20dceb39ea35019bb21bdfba98cd09523252fd7/plugins/blood) and its pin remain in Git history. Check the script against your recorded digest. Export source with the old pin, then ingest it in a fresh workspace with the Rust worker. Compare projected bytes, namespaces, bindings and verification results before switching replicas. This creates a new history. Retain the original store for rollback and audit. Replacing the script in place invalidates its pin and the two adapters use different namespace and span metadata.
 
 ## Compatibility
 
@@ -10,7 +16,13 @@ Each file is a Ket module. Its namespace directives can change within the file. 
 
 This is a structural parser. It does not infer receiver types for instance calls, expand macros, or bind names within interpolated strings or arbitrary destructuring patterns. Review those uses when refactoring. Impl blocks and package manifests retain their source as a unit. Use an explicit `@export("total")` and a direct `instance.exports.total(...)` call in TypeScript or Svelte for the web bridge. Ket links the caller to the exported function and records a contract assumption. Aliased exports, dynamic lookups and inferred HTTP routes are outside this bridge.
 
-Signature hashes cover visibility, attributes, ownership, parameters, return types, constraints, `needs`, `fails`, and type definitions including `where`. The declared service mappings follow [the plugin table](../plugins/blood/README.md#editing-and-policy). Network and database effects require the respective author grant or an independent effect approver. The current policy has no separate filesystem grant, so filesystem effects require independent effect approval. A lexical `provide` block alone adds no effect.
+Signature hashes cover visibility, attributes, ownership, parameters, return types, constraints, `needs`, `fails`, and type definitions including `where`. The declared service mappings follow the table below. Network and database effects require the respective author grant or an independent effect approver. The current policy has no separate filesystem grant, so filesystem effects require independent effect approval. A lexical `provide` block alone adds no effect.
+
+| Service in a function's needs list | Edge |
+| --- | --- |
+| `std.sys.Net`, `http.Client`, `std.net.*` | EffectNet |
+| `sql.Db`, `std.sys.Db`, `std.sql.*`, `std.db.*` | EffectDb |
+| `std.sys.Fs`, `std.sys.Env` | EffectFs, EffectEnv respectively |
 
 ## Verification and finality
 
@@ -45,15 +57,24 @@ To run a seeded property and a model in Loop 2, configure the following under `t
 }
 ```
 
-Configured spec files participate in protected-witness authorization. Include any separate model implementation files in the actor's `protectedWitnesses` patterns. The finality worker settles a passing patch or rolls it back on failure. A property failure can include a seed, reduced tape and replay command. For the shortest model path, emit Blood's formatted proof from an asserting `verify.spec` driver as in [the model example](../plugins/blood/README.md#verification-and-witnesses). Ket preserves reported transitions and cannot recover states from a summary alone.
+Configured spec files participate in protected-witness authorization. Include any separate model implementation files in the actor's `protectedWitnesses` patterns. The finality worker settles a passing patch or rolls it back on failure. A property failure can include a seed, reduced tape and replay command. For the shortest model path, emit Blood's formatted proof from an asserting `verify.spec` driver as in the example below. Ket preserves reported transitions and cannot recover states from a summary alone.
 
 Property seeds select `--seeds START:COUNT`. Model bounds belong in the spec. A model seed is a cache discriminator only. Custom commands and `maxSteps` are unsupported for these two runner kinds. Normal Loop 2 bypasses the verification cache. Seeded, cache-enabled integration gates may reuse a verdict and trace under Ket's existing isolation and network rules.
+
+```blood
+let g = sp.try_explore(.{ name: "limit" })
+if g.verdict is verify.Proof.Violated { .. } {
+    std.test.fail_msg(sp.format_proof("limit", g.verdict.clone(), .None))
+}
+g.verdict.assert_proved()
+```
 
 ## Reproduction
 
 With the release on PATH and `BLOOD_VERIFY_DIR` pointing at the matching source checkout's `pkg/verify`, run the compiler tests serially to avoid concurrent clang process limits.
 
 ```sh
+cargo build -p ket-lang-blood -p ket-lang-ts
 cargo test -p ket-lang --lib blood
 cargo test -p ket-lang --test blood -- --include-ignored --test-threads=1
 cargo test -p ket-daemon --test blood -- --include-ignored --test-threads=1

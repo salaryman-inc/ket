@@ -19,7 +19,7 @@ export async function withWorkspace(run) {
   process.env = {
     HOME: dir, KET_HOME: join(dir, "home"), KET_TRUST_PROJECT_RUNNERS: "1",
     PATH: originalEnv.PATH,
-    KET_TSC_CMD: join(root, "sdk/typescript/node_modules/.bin/tsc"),
+    KET_TSC_CMD: join(root, "benchmarks/node_modules/.bin/tsc"),
   };
   // Node can inherit the native environment when env is omitted, even after replacing process.env.
   const cli = (...args) => execFileSync(ket, args, {
@@ -30,7 +30,7 @@ export async function withWorkspace(run) {
     mkdirSync(join(cwd, "src"), { recursive: true });
     for (const name of ["models", "pricing", "orders", "customers", "ledger"]) {
       const file = "src/" + name + ".ts";
-      copyFileSync(join(root, "sample-app", file), join(cwd, file));
+      copyFileSync(join(root, "tests/fixtures/typescript/basic", name + ".ts"), join(cwd, file));
     }
     cli("init", "--tracks", "dev,staging");
     cli("track", "create", "qa", "--integrate-from", "dev", "--require-approval");

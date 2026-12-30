@@ -482,7 +482,7 @@ impl LanguageRegistry {
             return Ok(Some(fp.clone()));
         }
         if id == "blood" && !self.external.contains("blood") {
-            return Ok(Some("native-blood-v1".to_string()));
+            return Ok(Some("blood-source-v1".to_string()));
         }
         if matches!(id, "ts" | "rs" | "py" | "svelte") && !self.external.contains(id) {
             return Ok(None);
@@ -574,7 +574,7 @@ impl LanguageRegistry {
     }
 
     pub(crate) fn native_blood(&self) -> bool {
-        !self.external.contains("blood") && self.has_adapter("blood")
+        (!self.external.contains("blood") || self.is_package("blood")) && self.has_adapter("blood")
     }
 
     pub const fn has_external_plugins(&self) -> bool {

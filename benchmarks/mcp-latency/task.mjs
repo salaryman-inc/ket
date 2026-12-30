@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import ts from "../../sdk/typescript/node_modules/typescript/lib/typescript.js";
+import ts from "typescript";
 import { configure, tool } from "../../examples/pure-agent-swarm/model.mjs";
 
 export const INITIAL_PRICING_SOURCE = [

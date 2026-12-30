@@ -1,6 +1,6 @@
 //! Strictly read-only, lock-free `.ket/` workspace snapshot reader.
 //!
-//! Designed for passive observers such as `ket-lsp` offline fallback:
+//! Designed for passive observers:
 //! - Never acquires or creates `.ket/lock`.
 //! - Never runs transaction recovery or writes/deletes `.ket/transaction.json`.
 //! - Never writes checkpoints, object blobs, schema files, caches, or repairs `log.jsonl`.

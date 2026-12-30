@@ -14,6 +14,7 @@ This example demonstrates a headless Ket agent using `@ket/agent` (`sdk/typescri
 ## Run the self-contained offline demo
 
 ```sh
+npm ci --prefix benchmarks --ignore-scripts
 KET_BIN=target/debug/ket node examples/resumable-scoped-watcher/watcher.mjs --demo
 ```
 

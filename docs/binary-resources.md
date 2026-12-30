@@ -41,4 +41,4 @@ ket lease release art/scene.blend
 
 Use `ket lease --remote NAME list` to select a remote other than origin. The server accepts POST on `/v1/repos/{org}/{repo}/advisory-leases`. An empty object lists leases. Supply path and seconds to acquire or renew, or zero seconds to release. The authenticated actor owns the lease. Durations are limited to 24 hours. Another holder receives HTTP 409 on a competing lease request. Editing, landing and syncing remain independent of lease state.
 
-Each successful lease command refreshes the workspace snapshot for that remote. CLI status, the LSP ket/status notification and Web Review read the last snapshot and omit expired records. Run `ket lease list` to see other authors' latest changes. Expiration uses Unix seconds.
+Each successful lease command refreshes the workspace snapshot for that remote. CLI status and Web Review read the last snapshot and omit expired records. Run `ket lease list` to see other authors' latest changes. Expiration uses Unix seconds.

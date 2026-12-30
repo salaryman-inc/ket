@@ -14,6 +14,7 @@ printf 'export function price(): number { return 42; }\n' > price.ts
 printf 'pub fn tax() -> i32 { 2 }\n' > lib.rs
 printf 'def cost():\n    return 3\n' > cost.py
 printf '<script lang="ts">\nexport function count(): number { return 1; }\n</script>\n\n<p>{count()}</p>\n' > Page.svelte
+printf 'namespace demo\nfn answer() -> u64 { 42 }\n' > answer.blood
 "$ket" plugin source add languages "$root/registry" --public-key "$(cat "$root/registry/TEST-PUBLISHER")"
 "$ket" init --auto-install-plugins
 cmp ket.plugins "$root/registry/ket.plugins"
@@ -21,6 +22,6 @@ cmp ket.plugins "$root/registry/ket.plugins"
 mv "$root/registry" "$scratch/disconnected"
 "$ket" plugin sync --offline
 "$ket" checkout F0 --out ../restored --offline
-for file in price.ts lib.rs cost.py Page.svelte; do
+for file in price.ts lib.rs cost.py Page.svelte answer.blood; do
   cmp "$file" "../restored/$file"
 done

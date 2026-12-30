@@ -47,7 +47,7 @@ KET_BUNDLED_LANGUAGE_DIGESTS="$(
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p ket-cli --test bench_mcp
 
 # Node/TypeScript fixed-task replay & @ket/agent CI fixture
-npm ci --prefix sdk/typescript --ignore-scripts
+npm ci --prefix benchmarks --ignore-scripts
 node --test benchmarks/mcp-latency/suite.test.mjs
 KET_BIN=target/debug/ket node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
 node benchmarks/mcp-latency/verify.mjs target/mcp-latency

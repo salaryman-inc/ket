@@ -1,5 +1,5 @@
 mod assets;
-mod blood;
+pub mod blood;
 pub use blood::BloodLanguageAdapter;
 pub mod cache;
 pub mod chunk_pack;
@@ -199,7 +199,7 @@ use std::sync::Arc;
 
 /// Create the default lazy-loading `LanguageRegistry`.
 ///
-/// Registers standalone language workers and the native Blood adapter lazily so pure TS repos
+/// Registers standalone language workers lazily so pure TS repos
 /// never instantiate Rust/Svelte/Python adapters, while polyglot repos (such as Tauri)
 /// unify all present languages into ONE `SemanticGraph` with Tauri IPC edges.
 pub fn create_default_language_registry() -> LanguageRegistry {
@@ -209,7 +209,9 @@ pub fn create_default_language_registry() -> LanguageRegistry {
     });
     registry.register_lazy("py", &[".py"], || Arc::new(PythonLanguageAdapter));
     registry.register_lazy("svelte", &[".svelte"], || Arc::new(SvelteLanguageAdapter));
-    registry.register_lazy("blood", &[".blood"], || Arc::new(BloodLanguageAdapter));
+    registry.register_lazy("blood", official::extensions("blood"), || {
+        Arc::new(BloodLanguageAdapter)
+    });
     registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
     registry.register_resource_linker(link_tauri_commands);
     registry.register_resource_linker(link_openapi_contracts);
@@ -255,7 +257,8 @@ mod tests {
 
     #[test]
     fn lazy_registry_loads_only_ts_and_verifies_sha512_plugin_pin() {
-        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let sample_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/typescript/basic");
         let reg = create_default_language_registry();
         let ingested = reg.ingest_polyglot_repo(&sample_src).unwrap();
         assert_eq!(ingested.languages_detected, vec!["ts"]);
@@ -549,7 +552,8 @@ mod tests {
 
     #[test]
     fn lossless_ts_roundtrip_preserves_barrels_statements_files_and_moves() {
-        let messy_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-messy-app/src");
+        let messy_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/typescript/messy");
         let adapter = TypeScriptLanguageAdapter;
         let messy_out = tempfile::tempdir().unwrap();
         let messy_ingested = adapter.ingest(&messy_src).unwrap();

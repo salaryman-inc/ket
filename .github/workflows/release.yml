@@ -101,7 +101,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           export KET_BUNDLED_LANGUAGE_DIGESTS
           KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 packaging/language-digests.py "target/$TARGET/release")
           cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server

@@ -118,7 +118,7 @@ fn concurrent_clients_reuse_private_registration_and_idle_after_disconnect() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(repo.ok(&["daemon", "status"]).contains("Stopped"));
-    repo.ok(&["lsp"]);
+    repo.ok(&["daemon", "start"]);
     assert_ne!(repo.descriptor()["pid"], pids[0]);
 }
 
