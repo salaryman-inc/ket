@@ -88,6 +88,21 @@ target/release/ket bench --suite projection --samples 5 --out target/projection-
 node benchmarks/projection/verify.mjs target/projection-bench/bench.json --require-release-pinned
 ```
 
+## Suite History (History Storage Growth vs Packed Git)
+
+[History storage growth study and breakdown](docs/history-storage-benchmark.md) compares Ket pre- and post-maintenance (`ket gc --compact --grace-secs 0`) logical repository bytes and bytes per edit against repacked Git (`git config gc.auto 0`, `git repack -ad` at endpoints) across `20`, `100`, and `1,000` edits, single- and multi-file workloads, Rust and TypeScript, and a self-contained representative real-history workload with full compiler verification retained:
+
+```sh
+# Fast deterministic PR CI smoke test
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test history_storage_invariants
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test bench_history
+
+# Manual / nightly full 20 / 100 / 1,000 edit ladder (release build)
+target/release/ket bench --suite history --edits 20,100,1000 --out target/history-bench --check-regressions
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.

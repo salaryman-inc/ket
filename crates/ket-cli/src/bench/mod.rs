@@ -1,4 +1,5 @@
 mod agents;
+mod history;
 mod mcp;
 mod mcp_relay;
 mod projection;
@@ -27,6 +28,7 @@ pub(super) enum Suite {
     All,
     A,
     B,
+    History,
     Mcp,
     Projection,
     Proposals,
@@ -100,6 +102,19 @@ pub(super) struct Options {
     /// Maximum allowed relative ratio degradation factor against --baseline
     #[arg(long, default_value_t = 2.0)]
     max_regression_factor: f64,
+    /// Optional explicit edit counts for Suite History (e.g. 20,100,1000)
+    #[arg(long, value_delimiter = ',')]
+    edits: Vec<usize>,
+    /// Optional workload filters for Suite History (rs-single,rs-multi,ts-single,ts-multi,real-history)
+    #[arg(long, value_delimiter = ',')]
+    workloads: Vec<String>,
+    /// Optional synthetic file count for Suite History (default 400; 20 with --ci-fixture)
+    #[arg(long)]
+    files: Option<usize>,
+    /// Optional local Git repository path for real-history replay in Suite History
+    #[arg(long)]
+    #[serde(skip)]
+    real_history_repo: Option<PathBuf>,
     /// Write both bench.json and bench.md to this directory
     #[arg(long)]
     #[serde(skip)]
@@ -158,6 +173,7 @@ impl Report<'_> {
         for suite in [
             Suite::A,
             Suite::B,
+            Suite::History,
             Suite::Mcp,
             Suite::Projection,
             Suite::Proposals,
@@ -171,6 +187,7 @@ impl Report<'_> {
             let suite_heading = match suite {
                 Suite::A => "Suite A",
                 Suite::B => "Suite B",
+                Suite::History => "Suite History",
                 Suite::Mcp => "Suite MCP",
                 Suite::Projection => "Suite Projection",
                 Suite::Proposals => "Suite Proposals",
@@ -268,7 +285,11 @@ impl Options {
         }
         if matches!(
             self.suite,
-            Suite::Mcp | Suite::Projection | Suite::Proposals | Suite::ProxyConcurrency
+            Suite::History
+                | Suite::Mcp
+                | Suite::Projection
+                | Suite::Proposals
+                | Suite::ProxyConcurrency
         ) {
             environment.insert(
                 "build profile",
@@ -312,6 +333,9 @@ impl Options {
         }
         if matches!(self.suite, Suite::All | Suite::B) {
             scale::run(&mut report)?;
+        }
+        if self.suite == Suite::History {
+            history::run(&mut report)?;
         }
         if self.suite == Suite::Mcp {
             mcp::run(&mut report)?;

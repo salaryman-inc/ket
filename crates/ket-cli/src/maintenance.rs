@@ -34,6 +34,9 @@ pub(super) enum Commands {
         /// Two-phase grace window in seconds before marked objects are physically swept (0 sweeps immediately)
         #[arg(long, default_value_t = DEFAULT_GC_GRACE_SECS)]
         grace_secs: u64,
+        /// Seal committed audit log entries into .ket/log.klog, pack live loose public objects, and prune unpinned intermediate checkpoints and stale cache entries
+        #[arg(long)]
+        compact: bool,
         /// Immediately crypto-shred one or more confidentiality scope DEKs before sweeping
         #[arg(long = "shred-scope")]
         shred_scopes: Vec<String>,
@@ -97,6 +100,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             root,
             dry_run,
             grace_secs,
+            compact,
             shred_scopes,
             reason,
             retired_proposal_retention_secs,
@@ -106,6 +110,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             let options = GcOptions {
                 dry_run,
                 grace_secs,
+                compact,
                 shred_scopes,
                 shred_reason: reason,
                 retired_proposal_retention_secs,
@@ -234,6 +239,19 @@ fn format_gc_report(report: &GcReport) -> String {
             .map(|s| s.scope_id.as_str())
             .collect();
         let _ = write!(out, "\n  shredded_scopes: [{}]", names.join(", "));
+    }
+    if report.sealed_log_entries > 0
+        || report.packed_loose_objects > 0
+        || report.pruned_cache_entries > 0
+    {
+        let _ = write!(
+            out,
+            "\n  compacted: sealed_log_entries={}, packed_loose_objects={}, pruned_cache_entries={} ({} bytes)",
+            report.sealed_log_entries,
+            report.packed_loose_objects,
+            report.pruned_cache_entries,
+            report.pruned_cache_bytes,
+        );
     }
     out
 }

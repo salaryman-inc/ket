@@ -981,6 +981,58 @@ pub fn inspect_cache_dir(dir: &Path, prune_corrupt: bool) -> CacheInspection {
     report
 }
 
+/// Best-effort prune of non-authoritative `.ket/cache/v1/` entries down to at most `max_keep`
+/// most recently modified files, returning `(pruned_entries, pruned_bytes)`.
+pub fn prune_cache_dir_to_recent(dir: &Path, max_keep: usize) -> (usize, u64) {
+    let v1 = dir.join("v1");
+    let Ok(v1_meta) = fs::symlink_metadata(&v1) else {
+        return (0, 0);
+    };
+    if v1_meta.is_symlink() || !v1_meta.is_dir() {
+        return (0, 0);
+    }
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let Ok(shards) = fs::read_dir(&v1) else {
+        return (0, 0);
+    };
+    for shard_entry in shards.flatten() {
+        let shard = shard_entry.path();
+        if is_symlink_path(&shard) || !shard.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&shard) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let path = file_entry.path();
+            if is_symlink_path(&path) {
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = file_entry.metadata() else {
+                continue;
+            };
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            entries.push((modified, meta.len(), path));
+        }
+    }
+    if entries.len() <= max_keep {
+        return (0, 0);
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    let mut pruned_entries = 0usize;
+    let mut pruned_bytes = 0u64;
+    for (_, len, path) in entries.into_iter().skip(max_keep) {
+        if fs::remove_file(&path).is_ok() {
+            pruned_entries += 1;
+            pruned_bytes = pruned_bytes.saturating_add(len);
+        }
+    }
+    (pruned_entries, pruned_bytes)
+}
+
 fn entry_path(root: &Path, digest: &str) -> PathBuf {
     let shard = digest.get(..2).unwrap_or("00");
     root.join("v1").join(shard).join(format!("{digest}.json"))

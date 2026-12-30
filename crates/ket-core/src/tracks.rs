@@ -823,6 +823,10 @@ struct CachedSnapshot {
     graph: SemanticGraph,
 }
 
+/// Lazy fallback loader for committed patches omitted from sparse persisted `state.json`.
+pub type LazyPatchLoader =
+    std::sync::Arc<dyn Fn() -> Result<BTreeMap<PatchId, CausalPatch>, String> + Send + Sync>;
+
 #[derive(Debug, Default)]
 struct TrackRuntimeCache {
     catalog_epoch: u64,
@@ -831,6 +835,7 @@ struct TrackRuntimeCache {
     eval_cache: HashMap<String, ProposalEvalCache>,
     missing_proposal_patches: BTreeSet<PatchId>,
     last_refresh_report: Option<RefreshReport>,
+    lazy_patches: Option<BTreeMap<PatchId, CausalPatch>>,
 }
 
 fn patch_ids_digest_bytes(patch_ids: &[PatchId]) -> [u8; 64] {
@@ -1093,6 +1098,7 @@ pub struct TrackManager {
     proposal_hooks: Vec<Box<dyn ProposalHook>>,
     pub emitted_events: Vec<ProposalEvent>,
     runtime_cache: RwLock<TrackRuntimeCache>,
+    lazy_patch_loader: Option<LazyPatchLoader>,
 }
 
 impl std::fmt::Debug for TrackManager {
@@ -1152,6 +1158,7 @@ impl TrackManager {
                 last_known_tracks,
                 ..TrackRuntimeCache::default()
             }),
+            lazy_patch_loader: None,
         };
         mgr.normalize_defaults();
         Ok(mgr)
@@ -1620,14 +1627,15 @@ impl TrackManager {
                 ids.push(patch.id.clone());
                 let mut graph = self.base_graph.clone();
                 for pid in ids.iter() {
-                    let Some(p) = temp_catalog
-                        .get(pid)
-                        .copied()
-                        .or_else(|| self.patch_catalog.get(pid))
-                    else {
+                    let patch = if let Some(p) = temp_catalog.get(pid).copied() {
+                        Some(p.clone())
+                    } else {
+                        self.resolve_patch(pid)?
+                    };
+                    let Some(p) = patch else {
                         continue;
                     };
-                    let res = apply_patch_set(&graph, std::slice::from_ref(p));
+                    let res = apply_patch_set(&graph, std::slice::from_ref(&p));
                     if !res.structural_conflicts.is_empty()
                         || !res.superpositions.is_empty()
                         || !res.causal_conflicts.is_empty()
@@ -1640,7 +1648,7 @@ impl TrackManager {
                         ));
                     }
                     graph = res.graph;
-                    after_step(&mut graph, p)?;
+                    after_step(&mut graph, &p)?;
                 }
             }
         }
@@ -1773,6 +1781,55 @@ impl TrackManager {
         Ok(label)
     }
 
+    /// Attach or clear a lazy fallback loader for committed patches not eagerly loaded into `patch_catalog`.
+    pub fn set_lazy_patch_loader(&mut self, loader: Option<LazyPatchLoader>) {
+        self.lazy_patch_loader = loader;
+        if let Ok(cache) = self.runtime_cache.get_mut() {
+            cache.lazy_patches = None;
+        }
+    }
+
+    /// Eagerly populate `patch_catalog` from the optional lazy loader if attached.
+    pub fn hydrate_lazy_patches(&mut self) -> Result<(), String> {
+        let Some(loader) = self.lazy_patch_loader.take() else {
+            return Ok(());
+        };
+        let cached = self
+            .runtime_cache
+            .get_mut()
+            .ok()
+            .and_then(|cache| cache.lazy_patches.take());
+        let hydrated = match cached {
+            Some(map) => map,
+            None => loader()?,
+        };
+        for (id, patch) in hydrated {
+            self.patch_catalog.entry(id).or_insert(patch);
+        }
+        Ok(())
+    }
+
+    /// Resolve a patch from `patch_catalog` or, on cache miss, via the optional lazy audit log loader.
+    pub fn resolve_patch(&self, pid: &PatchId) -> Result<Option<CausalPatch>, String> {
+        if let Some(patch) = self.patch_catalog.get(pid) {
+            return Ok(Some(patch.clone()));
+        }
+        let Some(loader) = self.lazy_patch_loader.as_ref() else {
+            return Ok(None);
+        };
+        if let Ok(cache) = self.runtime_cache.read() {
+            if let Some(ref map) = cache.lazy_patches {
+                return Ok(map.get(pid).cloned());
+            }
+        }
+        let hydrated = loader()?;
+        let found = hydrated.get(pid).cloned();
+        if let Ok(mut cache) = self.runtime_cache.write() {
+            cache.lazy_patches = Some(hydrated);
+        }
+        Ok(found)
+    }
+
     /// Materialize a track graph by applying its ordered patch history sequentially,
     /// reusing cached prefix and exact snapshots when available.
     pub fn materialize_graph(&self, patch_ids: &[PatchId]) -> Result<SemanticGraph, String> {
@@ -1811,10 +1868,10 @@ impl TrackManager {
             None => (self.base_graph.clone(), 0),
         };
         for pid in &patch_ids[start_idx..] {
-            let Some(p) = self.patch_catalog.get(pid) else {
+            let Some(p) = self.resolve_patch(pid)? else {
                 continue;
             };
-            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            let res = apply_patch_set(&graph, std::slice::from_ref(&p));
             if !res.structural_conflicts.is_empty()
                 || !res.superpositions.is_empty()
                 || !res.causal_conflicts.is_empty()
@@ -1870,14 +1927,15 @@ impl TrackManager {
             None => (self.base_graph.clone(), 0),
         };
         for pid in &patch_ids[start_idx..] {
-            let patch = overlay
-                .get(pid.as_str())
-                .copied()
-                .or_else(|| self.patch_catalog.get(pid));
+            let patch = if let Some(p) = overlay.get(pid.as_str()).copied() {
+                Some(p.clone())
+            } else {
+                self.resolve_patch(pid)?
+            };
             let Some(p) = patch else {
                 continue;
             };
-            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            let res = apply_patch_set(&graph, std::slice::from_ref(&p));
             if !res.structural_conflicts.is_empty()
                 || !res.superpositions.is_empty()
                 || !res.causal_conflicts.is_empty()
@@ -1914,11 +1972,12 @@ impl TrackManager {
 
         if delta_ids.len() == 1 {
             let pid = &delta_ids[0];
-            if let Some(patch) = overlay
-                .get(pid.as_str())
-                .copied()
-                .or_else(|| self.patch_catalog.get(pid))
-            {
+            let resolved = if let Some(p) = overlay.get(pid.as_str()).copied() {
+                Some(p.clone())
+            } else {
+                self.resolve_patch(pid)?
+            };
+            if let Some(ref patch) = resolved {
                 record_patch_delta_impact(&mut impact, &prev_graph, patch);
             } else {
                 impact.delta_patch_ids.insert(pid.clone());
@@ -1933,17 +1992,18 @@ impl TrackManager {
 
         let mut cur_graph = prev_graph.clone();
         for pid in delta_ids {
-            let patch = overlay
-                .get(pid.as_str())
-                .copied()
-                .or_else(|| self.patch_catalog.get(pid));
+            let patch = if let Some(p) = overlay.get(pid.as_str()).copied() {
+                Some(p.clone())
+            } else {
+                self.resolve_patch(pid)?
+            };
             let Some(p) = patch else {
                 impact.delta_patch_ids.insert(pid.clone());
                 impact.force_recompute_all = true;
                 continue;
             };
-            record_patch_delta_impact(&mut impact, &cur_graph, p);
-            let res = apply_patch_set(&cur_graph, std::slice::from_ref(p));
+            record_patch_delta_impact(&mut impact, &cur_graph, &p);
+            let res = apply_patch_set(&cur_graph, std::slice::from_ref(&p));
             if !res.structural_conflicts.is_empty()
                 || !res.superpositions.is_empty()
                 || !res.causal_conflicts.is_empty()
@@ -1980,10 +2040,10 @@ impl TrackManager {
     {
         let mut graph = self.base_graph.clone();
         for pid in patch_ids {
-            let Some(p) = self.patch_catalog.get(pid) else {
+            let Some(p) = self.resolve_patch(pid)? else {
                 continue;
             };
-            let res = apply_patch_set(&graph, std::slice::from_ref(p));
+            let res = apply_patch_set(&graph, std::slice::from_ref(&p));
             if !res.structural_conflicts.is_empty()
                 || !res.superpositions.is_empty()
                 || !res.causal_conflicts.is_empty()
@@ -1996,7 +2056,7 @@ impl TrackManager {
                 ));
             }
             graph = res.graph;
-            after_step(&mut graph, p)?;
+            after_step(&mut graph, &p)?;
         }
         Ok(graph)
     }
@@ -2051,6 +2111,7 @@ impl TrackManager {
         patch_ids: Vec<PatchId>,
         expected_revision: Option<u64>,
     ) -> Result<Proposal, String> {
+        self.hydrate_lazy_patches()?;
         if slug.trim().is_empty() {
             return Err("Proposal slug cannot be empty".into());
         }
@@ -2712,6 +2773,7 @@ impl TrackManager {
         integrated_by: &str,
         reviewed: Option<(&TrackState, &ProposalApprovalRecord)>,
     ) -> Result<TrackState, String> {
+        self.hydrate_lazy_patches()?;
         let prop = self
             .proposals
             .get(slug)
@@ -3831,9 +3893,11 @@ impl TrackManager {
         self.patch_catalog = state.patch_catalog;
         self.default_landing = state.default_landing;
         self.default_proposal_base = state.default_proposal_base;
+        self.lazy_patch_loader = None;
         self.normalize_defaults();
         if let Ok(cache) = self.runtime_cache.get_mut() {
             cache.invalidate_all();
+            cache.lazy_patches = None;
             for (name, track) in &self.tracks {
                 cache.last_known_tracks.insert(
                     name.clone(),

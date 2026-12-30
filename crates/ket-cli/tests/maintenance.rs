@@ -996,7 +996,9 @@ fn persistence_fsck_repairs_and_migrates_delta_packed_checkpoints() {
 
     let latest_manifest = json_file(&root.join(".ket/checkpoints/latest.json"));
     assert_eq!(latest_manifest["baseCheckpoint"], json!("genesis"));
-    assert_eq!(latest_manifest["deltaPacks"], json!(["F1", "F2"]));
+    assert_eq!(latest_manifest["deltaPacks"], json!(["F2"]));
+    assert!(!root.join(".ket/checkpoints/F1.json").exists());
+    assert!(!root.join(".ket/checkpoints/F1.pack").exists());
 
     ket(&root, &["fsck"], true);
 
@@ -1009,7 +1011,6 @@ fn persistence_fsck_repairs_and_migrates_delta_packed_checkpoints() {
     ket(&root, &["fsck"], true);
 
     for rel in [
-        ".ket/checkpoints/F1.pack",
         ".ket/checkpoints/F2.pack",
         ".ket/checkpoints/latest.pack",
         ".ket/checkpoints/latest.json",

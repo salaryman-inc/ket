@@ -13,10 +13,22 @@ Check warnings about private key mode bits on Unix or access control entries on 
 `ket fsck` takes the workspace lock and reads files directly. It never ingests working files, finishes a pending transaction, or truncates a torn log. A pending transaction must first be recovered by normal startup. Preserve a copy of the store before attempting recovery.
 
 - Every object, including unreferenced binary assets, must have the expected SHA-384 address. Every checkpoint header must match its object. A graph built from those objects must reproduce the manifest Merkle root and pack contents.
-- Each log entry must match the SHA-512 chain and carry a valid ML-DSA-87 patch signature for a registered public key. The audit checks causal parents, recorded frontier batches, replay from genesis, Track references, proposals and recorded finality against excisions. Historical log entries signed prior to the `targetEnv` → `targetTrack` rename continue to verify offline without rewriting history. Historical checkpoints predating an excision retain their own object and pack checks. Their original excision sets are unavailable for replay.
+- Each log entry (across both the optional sealed binary archive `.ket/log.klog` and the append-only tail `.ket/log.jsonl`) must match the SHA-512 chain and carry a valid ML-DSA-87 patch signature for a registered public key. The audit checks causal parents, recorded frontier batches, replay from genesis, Track references, proposals and recorded finality against excisions. Historical log entries signed prior to the `targetEnv` → `targetTrack` rename continue to verify offline without rewriting history. Historical checkpoints predating an excision retain their own object and pack checks. Their original excision sets are unavailable for replay.
 - A detached `LogTipAttestation` generated with `PatchLogStore::sign_tip` can be checked with `ket fsck --tip /trusted/path/tip.json`. An existing `.ket/log-tip.json` is also checked. The signer must be registered and the signed count and hash must match the **current** tip. Keep trusted attestations separately and refresh them after new landings. Without one, fsck reports its absence. A self-consistent local store alone cannot prove that an entire repository or its trust roots have never been replaced or rolled back.
 
 On failure the command returns a non-zero status. `ket fsck --repair` reconstructs only missing or damaged `.pack` files after all other checks succeed. It refuses an unsupported schema. Restore missing objects, corrupt manifests or damaged signed history from a known-good backup. Never edit, re-sign, or truncate the log to make verification pass.
+
+## Compact history and reclaim storage
+
+Steady-state landings omit already-committed patches from `.ket/state.json`'s `patchCatalog` (reconstructing them from the authoritative signed log), store index references in `.ket/checkpoints/latest.prefix` rather than duplicating full signed patches, and publish cumulative base-relative delta checkpoints while pruning unpinned superseded intermediate checkpoints.
+
+Run `ket gc --compact --grace-secs 0` (or omit `--grace-secs 0` to keep the default 1-hour two-phase grace window) to perform full repository maintenance analogous to `git repack -ad`:
+
+- Seals committed `.ket/log.jsonl` entries losslessly into `.ket/log.klog` (`KETL1`, raw decoded ML-DSA-87 signatures alongside zstd-compressed patch JSON blocks and a trailing `SHA-512` checksum) while keeping `.ket/log.jsonl` as an `O(1)` append-only tail for subsequent landings.
+- Packs remaining live loose public node blobs into zstd-compressed `.ket/objects/packs/*.kpack` archives while keeping confidential and secret nodes loose for independent per-scope crypto-shredding.
+- Prunes unpinned intermediate checkpoints (always preserving `genesis`, `latest`, and release/provenance-pinned frontiers) and prunes stale entries from the non-authoritative `.ket/cache/` directory.
+
+Historical checkout, offline `ket fsck`, `log-tip.json` attestations, replay from genesis, and native remote sync remain fully intact after compaction.
 
 ## Upgrade the disk format
 

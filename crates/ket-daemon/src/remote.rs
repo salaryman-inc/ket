@@ -3499,6 +3499,7 @@ fn pull_from_store_locked(
                     ws.protect_transition(track_name, &incoming, None)?;
                 }
             }
+            ws.ensure_patch_catalog_hydrated()?;
             let relink_registry = &ws.registry;
             let _ = ws.tracks.materialize_graph_with(head_ids, |graph, patch| {
                 let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));

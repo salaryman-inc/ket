@@ -1,19 +1,28 @@
 //! Safe concurrent two-phase mark-and-sweep garbage collection, upload-in-progress
 //! leases, and crypto-shredding coordination for local `.ket/` stores.
 
-use crate::object_pack::{is_valid_sha384_hex, ObjectPackIndex};
-use crate::object_store::{validate_checkpoint_label, FrontierCheckpoint};
-use crate::workspace::{LocalLensManifest, WorkspaceState};
+use crate::checkpoint_codec::{
+    decode_compact_checkpoint, encode_compact_checkpoint, is_compact_checkpoint_bytes,
+};
+use crate::object_pack::{
+    build_and_write_object_pack, is_valid_sha384_hex, ObjectPackIndex,
+};
+use crate::object_store::{validate_checkpoint_label, CheckpointPrefixCache, FrontierCheckpoint};
+use crate::workspace::{LocalLensManifest, PersistedKetConfig, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore, KetWorkspaceServer};
-use ket_core::BlobRef;
+use ket_core::{BlobRef, CausalDag, SemanticNode, WitnessIndex};
 use ket_crypto::persistence::{ensure_directory, WorkspaceLock};
 use ket_crypto::{
-    schema, ActorKeyPair, KeyringManifest, LmsReleaseAttestation, PatchLogStore,
+    schema, ActorKeyPair, KeyRegistry, KeyringManifest, LmsReleaseAttestation,
     ShreddedScopeRecord, SlsaProvenanceBundle,
 };
-use ket_lang::{legacy_binary_asset_digest, validate_sha512_hex, ChunkPackIndex, ChunkStore};
+use ket_lang::{
+    legacy_binary_asset_digest, prune_cache_dir_to_recent, validate_sha512_hex, ChunkPackIndex,
+    ChunkStore,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use sha2::{Digest, Sha384, Sha512};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -95,6 +104,8 @@ pub struct GcOptions {
     pub dry_run: bool,
     pub grace_secs: u64,
     #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
     pub shred_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shred_reason: Option<String>,
@@ -108,11 +119,22 @@ const fn default_retired_proposal_retention_secs() -> u64 {
     DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 impl Default for GcOptions {
     fn default() -> Self {
         Self {
             dry_run: false,
             grace_secs: DEFAULT_GC_GRACE_SECS,
+            compact: false,
             shred_scopes: Vec::new(),
             shred_reason: None,
             retired_proposal_retention_secs: DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
@@ -144,6 +166,14 @@ pub struct GcReport {
     pub removed_checkpoints: Vec<String>,
     pub active_leases: usize,
     pub expired_leases_cleaned: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sealed_log_entries: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub packed_loose_objects: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pruned_cache_entries: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pruned_cache_bytes: u64,
 }
 
 /// Active upload-in-progress lease preventing concurrent GC from deleting newly written
@@ -590,7 +620,7 @@ fn save_mark_state(store_root: &Path, state: &GcMarkState) -> Result<(), String>
     write_atomic(&path, &encoded)
 }
 
-fn load_pinned_release_frontiers(store_root: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+pub(crate) fn load_pinned_release_frontiers(store_root: &Path) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
     let mut frontier_ids = BTreeSet::new();
     let mut graph_roots = BTreeSet::new();
     let ket_dir = store_root.join(".ket");
@@ -908,12 +938,12 @@ pub(crate) fn run_local_gc_locked(
     let store = ContentObjectStore::open_readonly(store_root)?;
     let chunk_store = store.chunk_store();
 
-    let log_path = ket_dir.join("log.jsonl");
-    let log = if log_path.try_exists().map_err(|e| e.to_string())? {
-        PatchLogStore::open_locked(log_path, lock)?
-    } else {
-        PatchLogStore::from_entries(log_path, Vec::new())
-    };
+    let log = crate::log_pack::open_combined_log_locked(&ket_dir, lock)?;
+    let log_slice = log.entries.try_as_slice()?;
+    let log_patches: HashMap<&str, &ket_core::CausalPatch> = log_slice
+        .iter()
+        .map(|entry| (entry.patch.id.as_str(), &entry.patch))
+        .collect();
 
     let state_path = ket_dir.join("state.json");
     let state: Option<WorkspaceState> = if state_path.try_exists().map_err(|e| e.to_string())? {
@@ -997,15 +1027,18 @@ pub(crate) fn run_local_gc_locked(
                     KetWorkspaceServer::prefix_hash(&log, cp.log_entry_count, excised_ids);
                 declared != current_hash
             });
+        let is_prunable_intermediate = options.compact && !required_checkpoints.contains(label);
         if is_superseded_by_excision {
             collect_checkpoint_node_refs(&store, cp, &mut candidates.excised_patches);
+            superseded_checkpoints.push((label.clone(), path.clone()));
+        } else if is_prunable_intermediate {
             superseded_checkpoints.push((label.clone(), path.clone()));
         } else {
             collect_checkpoint_node_refs(&store, cp, &mut live);
         }
     }
 
-    for entry in &log.entries {
+    for entry in log_slice {
         if excised_ids.contains(&entry.patch.id) {
             collect_patch_refs(chunk_store, &entry.patch, &mut candidates.excised_patches);
         } else {
@@ -1016,7 +1049,12 @@ pub(crate) fn run_local_gc_locked(
     if let Some(ref st) = state {
         for proposal in st.track.proposals.values() {
             for pid in &proposal.patch_ids {
-                if let Some(patch) = st.track.patch_catalog.get(pid) {
+                if let Some(patch) = st
+                    .track
+                    .patch_catalog
+                    .get(pid)
+                    .or_else(|| log_patches.get(pid.as_str()).copied())
+                {
                     collect_patch_refs(chunk_store, patch, &mut live);
                 }
             }
@@ -1024,7 +1062,12 @@ pub(crate) fn run_local_gc_locked(
         for track_state in st.track.tracks.values() {
             for pid in &track_state.patch_ids {
                 if !excised_ids.contains(pid) {
-                    if let Some(patch) = st.track.patch_catalog.get(pid) {
+                    if let Some(patch) = st
+                        .track
+                        .patch_catalog
+                        .get(pid)
+                        .or_else(|| log_patches.get(pid.as_str()).copied())
+                    {
                         collect_patch_refs(chunk_store, patch, &mut live);
                     }
                 }
@@ -1054,7 +1097,11 @@ pub(crate) fn run_local_gc_locked(
             &mut live
         };
         for pid in &rp.patch_ids {
-            if let Some(patch) = state.as_ref().and_then(|s| s.track.patch_catalog.get(pid)) {
+            if let Some(patch) = state
+                .as_ref()
+                .and_then(|s| s.track.patch_catalog.get(pid))
+                .or_else(|| log_patches.get(pid.as_str()).copied())
+            {
                 collect_patch_refs(chunk_store, patch, target);
             }
         }
@@ -1230,12 +1277,254 @@ pub(crate) fn run_local_gc_locked(
         }
 
         save_mark_state(store_root, &mark_state)?;
+
+        if options.compact {
+            compact_local_store_locked(
+                store_root,
+                &ket_dir,
+                &store,
+                &log,
+                state.as_ref(),
+                &mut report,
+            )?;
+        }
     }
 
     report.marked_objects = mark_state.marks.len();
     report.marked_bytes = mark_state.marks.values().map(|m| m.byte_len).sum();
 
     Ok(report)
+}
+
+const COMPACT_MIN_LOOSE_BLOBS: usize = 4;
+const COMPACT_MIN_LOOSE_BYTES: u64 = 4096;
+const COMPACT_KEEP_CACHE_ENTRIES: usize = 8;
+
+fn compact_local_store_locked(
+    store_root: &Path,
+    ket_dir: &Path,
+    store: &ContentObjectStore,
+    log: &ket_crypto::PatchLogStore,
+    state: Option<&WorkspaceState>,
+    report: &mut GcReport,
+) -> Result<(), String> {
+    if ket_dir.join("transaction.json").try_exists().map_err(|e| e.to_string())? {
+        return Err(
+            "Pending transaction. Run ket status to finish recovery before compacting.".into(),
+        );
+    }
+
+    report.packed_loose_objects = pack_live_loose_public_objects(store_root, store)?;
+
+    let entries = log.entries.try_as_slice()?;
+    if !entries.is_empty() && entries.len() > log.sealed_len() {
+        let config_path = ket_dir.join("config.json");
+        let keys = if config_path.try_exists().map_err(|e| e.to_string())? {
+            let cfg: PersistedKetConfig = schema::read(&config_path)?;
+            let mut reg = KeyRegistry::default();
+            for (actor, pk) in &cfg.public_keys {
+                reg.register_public_key(actor, pk);
+            }
+            Some(reg)
+        } else {
+            None
+        };
+        let integrity = log.verify_integrity(keys.as_ref());
+        if !integrity.ok {
+            return Err(format!(
+                "Refusing to compact corrupt audit log: {}",
+                integrity.errors.join(", ")
+            ));
+        }
+        let pack_path = crate::log_pack::log_pack_path(ket_dir);
+        let written = crate::log_pack::write_log_pack(&pack_path, entries)?;
+        refresh_latest_prefix_after_seal(
+            ket_dir,
+            store,
+            log,
+            state,
+            written.entry_count,
+            &written.file_sha512_hex,
+        )?;
+        write_atomic(&ket_dir.join("log.jsonl"), b"")?;
+        report.sealed_log_entries = written.entry_count;
+    }
+
+    let (pruned_entries, pruned_bytes) =
+        prune_cache_dir_to_recent(&ket_dir.join("cache"), COMPACT_KEEP_CACHE_ENTRIES);
+    report.pruned_cache_entries = pruned_entries;
+    report.pruned_cache_bytes = pruned_bytes;
+    Ok(())
+}
+
+fn pack_live_loose_public_objects(
+    store_root: &Path,
+    store: &ContentObjectStore,
+) -> Result<usize, String> {
+    let objects_dir = store_root.join(".ket").join("objects");
+    if !objects_dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(0);
+    }
+    let chunks_dir = store.chunk_store().chunks_dir().to_path_buf();
+    let packs_dir = store.packs_dir().to_path_buf();
+    let schema_file = objects_dir.join("schema.json");
+
+    let mut loose_public: Vec<(PathBuf, String, SemanticNode)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for shard_entry in fs::read_dir(&objects_dir).map_err(|e| e.to_string())? {
+        let shard_entry = shard_entry.map_err(|e| e.to_string())?;
+        let shard_path = shard_entry.path();
+        if shard_path == schema_file || shard_path == chunks_dir || shard_path == packs_dir {
+            continue;
+        }
+        if !shard_path.is_dir() {
+            continue;
+        }
+        for file_entry in fs::read_dir(&shard_path).map_err(|e| e.to_string())? {
+            let file_entry = file_entry.map_err(|e| e.to_string())?;
+            let path = file_entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if !is_valid_sha384_hex(&stem) {
+                continue;
+            }
+            let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let actual_hex = hex::encode(Sha384::digest(&raw));
+            if actual_hex != stem {
+                return Err(format!("SHA-384 mismatch for loose object {}", path.display()));
+            }
+            let node: SemanticNode = schema::decode(&raw)
+                .map_err(|e| format!("Corrupt loose object {}: {e}", path.display()))?;
+            if node.is_confidential() || node.kind.is_secret() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(raw.len() as u64);
+            loose_public.push((path, stem, node));
+        }
+    }
+
+    if loose_public.len() < COMPACT_MIN_LOOSE_BLOBS && total_bytes < COMPACT_MIN_LOOSE_BYTES {
+        return Ok(0);
+    }
+
+    let node_refs: Vec<&SemanticNode> = loose_public.iter().map(|(_, _, n)| n).collect();
+    let written = build_and_write_object_pack(&packs_dir, &node_refs)?;
+    let pack_path = packs_dir.join(format!("{}.kpack", written.pack_id));
+    let verified = ObjectPackIndex::open(&pack_path, &written.pack_id)?;
+    let packed_set: BTreeSet<String> = verified.blob_hashes_hex().into_iter().collect();
+
+    let mut removed = 0usize;
+    let mut touched_shards = BTreeSet::new();
+    for (path, hash, _) in loose_public {
+        if packed_set.contains(&hash) && fs::remove_file(&path).is_ok() {
+            removed += 1;
+            if let Some(parent) = path.parent() {
+                touched_shards.insert(parent.to_path_buf());
+            }
+        }
+    }
+    for shard in touched_shards {
+        let _ = fs::remove_dir(&shard);
+    }
+    Ok(removed)
+}
+
+fn rewrite_checkpoint_manifest_with_prefix_sha(
+    path: &Path,
+    new_prefix_sha512: &str,
+) -> Result<(), String> {
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if is_compact_checkpoint_bytes(&raw) {
+        let mut cp = decode_compact_checkpoint(path, &raw)?;
+        cp.prefix_cache_sha512 = Some(new_prefix_sha512.to_string());
+        let headers: Vec<_> = cp.node_headers.values().cloned().collect();
+        let mut shell = cp;
+        shell.node_headers.clear();
+        let encoded = encode_compact_checkpoint(&shell, &headers)?
+            .ok_or_else(|| format!("Failed to re-encode compact checkpoint {}", path.display()))?;
+        write_atomic(path, &encoded)
+    } else {
+        let mut cp: FrontierCheckpoint =
+            schema::decode(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+        cp.prefix_cache_sha512 = Some(new_prefix_sha512.to_string());
+        write_atomic(path, schema::encode(&cp)?.as_bytes())
+    }
+}
+
+fn refresh_latest_prefix_after_seal(
+    ket_dir: &Path,
+    store: &ContentObjectStore,
+    log: &ket_crypto::PatchLogStore,
+    state: Option<&WorkspaceState>,
+    sealed_count: usize,
+    sealed_sha512: &str,
+) -> Result<(), String> {
+    let latest_path = ket_dir.join("checkpoints").join("latest.json");
+    let Some(latest_cp) = store.load_raw_checkpoint("latest")? else {
+        return Ok(());
+    };
+    if latest_cp.log_entry_count == 0 || latest_cp.prefix_cache_sha512.is_none() {
+        return Ok(());
+    }
+    let entries = log.entries.try_as_slice()?;
+    if latest_cp.log_entry_count > entries.len() {
+        return Ok(());
+    }
+    let empty = BTreeSet::new();
+    let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
+    let effective_sealed = sealed_count.min(latest_cp.log_entry_count);
+    let mut dag = CausalDag::default();
+    let mut last_writer_by_node = BTreeMap::new();
+    let mut registered_witnesses = WitnessIndex::default();
+    let mut patch_index_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, entry) in entries[..latest_cp.log_entry_count].iter().enumerate() {
+        patch_index_by_id.insert(entry.patch.id.clone(), idx);
+        if !excised.contains(&entry.patch.id) {
+            dag.record_committed(&entry.patch);
+            registered_witnesses.apply_patch(&entry.patch);
+            for op in &entry.patch.mutates {
+                last_writer_by_node
+                    .insert(op.target_node_id().to_string(), entry.patch.clone());
+            }
+        }
+    }
+    let tip_hash = entries[latest_cp.log_entry_count - 1].entry_hash.clone();
+    let history_hash = KetWorkspaceServer::prefix_hash(log, latest_cp.log_entry_count, excised);
+    let cache = CheckpointPrefixCache::from_state_with_indices(
+        latest_cp.frontier_id.clone(),
+        latest_cp.frontier_index,
+        latest_cp.merkle_root_hex.clone(),
+        latest_cp.log_entry_count,
+        effective_sealed,
+        Some(sealed_sha512.to_string()),
+        0,
+        hex::encode(Sha512::digest([])),
+        tip_hash,
+        history_hash,
+        &dag,
+        &last_writer_by_node,
+        &registered_witnesses,
+        |pid| patch_index_by_id.get(pid).copied(),
+    );
+    let encoded = schema::encode(&cache)?;
+    let new_sha = hex::encode(Sha512::digest(encoded.as_bytes()));
+    let prefix_path = ket_dir.join("checkpoints").join("latest.prefix");
+    write_atomic(&prefix_path, encoded.as_bytes())?;
+    rewrite_checkpoint_manifest_with_prefix_sha(&latest_path, &new_sha)?;
+    let tip_manifest = ket_dir
+        .join("checkpoints")
+        .join(format!("{}.json", latest_cp.frontier_id));
+    if tip_manifest != latest_path {
+        rewrite_checkpoint_manifest_with_prefix_sha(&tip_manifest, &new_sha)?;
+    }
+    Ok(())
 }
 
 impl KetWorkspaceServer {
@@ -1258,6 +1547,14 @@ impl KetWorkspaceServer {
             }
         }
         let lock = self.lock_current()?;
-        run_local_gc_locked(&self.store_root, options, shredded_records, &lock)
+        let report = run_local_gc_locked(&self.store_root, options, shredded_records, &lock)?;
+        if !options.dry_run
+            && (report.sealed_log_entries > 0
+                || report.packed_loose_objects > 0
+                || !report.removed_checkpoints.is_empty())
+        {
+            self.refresh_after_compaction_locked(&lock)?;
+        }
+        Ok(report)
     }
 }
