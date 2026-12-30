@@ -545,11 +545,6 @@ fn sync_directory(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Sync directory {}: {e}", dir.display()))
 }
 
-#[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 fn ensure_directory(dir: &Path) -> Result<(), String> {
     if dir.is_dir() {
         return Ok(());
@@ -593,7 +588,9 @@ fn write_pack_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&sibling);
         return Err(err(e));
     }
-    sync_directory(dir)
+    #[cfg(unix)]
+    sync_directory(dir)?;
+    Ok(())
 }
 
 /// Build and durably publish a content-addressed `.ket/objects/chunks/packs/<sha512>.kcpack`
