@@ -29,6 +29,16 @@ pub struct LanguageIngestNodes {
     pub modules: Vec<ModuleName>,
 }
 
+/// Compacted `Arc<SemanticNode>` batch returned by an adapter before unified graph construction.
+#[derive(Debug, Clone)]
+pub struct LanguageIngestArcs {
+    pub nodes: Vec<Arc<SemanticNode>>,
+    pub files_ingested: usize,
+    pub assets_ingested: usize,
+    pub edges_resolved: usize,
+    pub modules: Vec<ModuleName>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LanguageBindRequest {
     pub module: ModuleName,
@@ -124,6 +134,36 @@ pub trait LanguageAdapter: Send + Sync {
             edges_resolved: out.edges_resolved,
             modules: out.modules,
         })
+    }
+
+    /// Return compacted `Arc<SemanticNode>` handles directly without retaining an intermediate
+    /// contiguous `Vec<SemanticNode>` during polyglot ingestion.
+    fn ingest_files_arcs(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestArcs, String> {
+        let out = self.ingest_files_nodes(source_dir, files)?;
+        let nodes = out
+            .nodes
+            .into_iter()
+            .map(|mut node| {
+                node.compact();
+                Arc::new(node)
+            })
+            .collect();
+        Ok(LanguageIngestArcs {
+            nodes,
+            files_ingested: out.files_ingested,
+            assets_ingested: out.assets_ingested,
+            edges_resolved: out.edges_resolved,
+            modules: out.modules,
+        })
+    }
+
+    /// Retire any idle worker process owned by this adapter without disturbing active requests.
+    fn retire_idle_worker(&self) -> bool {
+        false
     }
 
     fn bind_edit(
@@ -760,6 +800,25 @@ impl LanguageRegistry {
         Ok(by_language)
     }
 
+    /// Retire any idle external or bundled language worker processes owned by this registry
+    /// without disturbing workers currently handling concurrent requests.
+    pub fn retire_idle_workers(&self) -> usize {
+        let loaded: Vec<Arc<dyn LanguageAdapter>> = self
+            .loaded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let mut retired = 0usize;
+        for adapter in loaded {
+            if adapter.retire_idle_worker() {
+                retired += 1;
+            }
+        }
+        retired + crate::official::retire_idle_workers()
+    }
+
     pub fn ingest_polyglot_repo(&self, root_dir: &Path) -> Result<PolyglotIngestSummary, String> {
         self.ingest_polyglot_repo_with_store(
             root_dir,
@@ -794,7 +853,7 @@ impl LanguageRegistry {
         let files = crate::project_files(root_dir)?;
         let by_language = self.sources_by_language(root_dir, &files)?;
         let languages_detected = by_language.keys().cloned().collect();
-        let mut collected_nodes = Vec::new();
+        let mut collected_nodes: Vec<Arc<SemanticNode>> = Vec::new();
         let mut files_ingested = 0;
         let mut assets_ingested = 0;
         let mut edges_resolved = 0;
@@ -803,7 +862,7 @@ impl LanguageRegistry {
         for (lang_id, paths) in by_language {
             let adapter = self.get_adapter(&lang_id)?;
             loaded_adapters.push(adapter.clone());
-            let out = adapter.ingest_files_nodes(root_dir, &paths)?;
+            let out = adapter.ingest_files_arcs(root_dir, &paths)?;
             files_ingested += out.files_ingested;
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
@@ -812,15 +871,19 @@ impl LanguageRegistry {
         let assets = unrepresented_files(
             root_dir,
             files,
-            collected_nodes.iter(),
+            collected_nodes.iter().map(Arc::as_ref),
             chunk_store,
             codec_registry,
             self.resource_registry.as_deref(),
             &self.opaque,
         )?;
         assets_ingested += assets.len();
-        collected_nodes.extend(assets);
-        let mut graph = SemanticGraph::new(collected_nodes).with_project_root(root_dir);
+        collected_nodes.reserve(assets.len());
+        for mut asset in assets {
+            asset.compact();
+            collected_nodes.push(Arc::new(asset));
+        }
+        let mut graph = SemanticGraph::from_arcs(collected_nodes).with_project_root(root_dir);
         if self.resource_registry.is_some() {
             crate::resource_markdown::bind_markdown_links_in_graph(&mut graph);
         }

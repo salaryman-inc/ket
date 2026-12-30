@@ -2200,7 +2200,7 @@ impl KetWorkspaceServer {
                     Some(object_store.chunk_store()),
                     &codecs,
                 )?;
-                let graph = ingested.graph.with_store_root(&store_root);
+                let mut graph = ingested.graph.with_store_root(&store_root);
                 let (_, genesis_cp) = object_store.write_checkpoint_delta_locked(
                     Some("genesis"),
                     "F0",
@@ -2211,8 +2211,11 @@ impl KetWorkspaceServer {
                     None,
                     None,
                     DEFAULT_MAX_DELTA_CHAIN_LEN,
+                    false,
                 )?;
                 witness_index::build_and_persist_genesis(&store_root, &registry, &graph);
+                graph.clear_lazy_indexes();
+                let _ = registry.retire_idle_workers();
                 (graph, genesis_cp)
             };
         let latest_cp = object_store.load_checkpoint_meta("latest")?;
@@ -6336,6 +6339,7 @@ impl KetWorkspaceServer {
             prefix_cache.as_ref(),
             prev_ref,
             DEFAULT_MAX_DELTA_CHAIN_LEN,
+            false,
         )?;
         self.last_checkpoint.replace(Some(LastCheckpointState::new(
             self.repo.graph.clone(),

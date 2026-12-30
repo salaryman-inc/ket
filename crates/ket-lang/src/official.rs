@@ -84,6 +84,63 @@ pub fn extensions(id: &str) -> &'static [&'static str] {
 
 static WORKERS: [OnceLock<Arc<ExternalPluginAdapter>>; LANGUAGES.len()] =
     [const { OnceLock::new() }; LANGUAGES.len()];
+static EVIDENCE_HCL: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+static EVIDENCE_CONTAINER: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+static EVIDENCE_KUBERNETES: OnceLock<ExternalPluginAdapter> = OnceLock::new();
+
+/// Retire any idle bundled language or evidence worker processes without disturbing
+/// workers currently handling an active request.
+pub fn retire_idle_workers() -> usize {
+    let mut retired = 0usize;
+    for slot in &WORKERS {
+        if let Some(worker) = slot.get() {
+            if worker.retire_idle_worker() {
+                retired += 1;
+            }
+        }
+    }
+    for slot in [&EVIDENCE_HCL, &EVIDENCE_CONTAINER, &EVIDENCE_KUBERNETES] {
+        if let Some(worker) = slot.get() {
+            if worker.retire_idle_worker() {
+                retired += 1;
+            }
+        }
+    }
+    retired
+}
+
+pub(crate) fn retire_idle_worker_by_id(id: &str) -> bool {
+    if let Some(w) = ACTIVE.with_borrow(|stack| stack.iter().rev().find(|w| w.id() == id).cloned())
+    {
+        return w.retire_idle_worker();
+    }
+    LANGUAGES
+        .iter()
+        .enumerate()
+        .find(|(_, v)| v.0 == id)
+        .and_then(|(i, _)| WORKERS[i].get())
+        .is_some_and(|w| w.retire_idle_worker())
+}
+
+/// Report whether the bundled language or evidence worker for `id` currently has a live
+/// child process, without spawning one.
+pub fn has_live_worker(id: &str) -> bool {
+    if let Some((i, _)) = LANGUAGES.iter().enumerate().find(|(_, v)| v.0 == id) {
+        return WORKERS[i]
+            .get()
+            .is_some_and(|w| w.has_live_worker());
+    }
+    match id {
+        "hcl" => EVIDENCE_HCL.get().is_some_and(ExternalPluginAdapter::has_live_worker),
+        "container" => EVIDENCE_CONTAINER
+            .get()
+            .is_some_and(ExternalPluginAdapter::has_live_worker),
+        "kubernetes" => EVIDENCE_KUBERNETES
+            .get()
+            .is_some_and(ExternalPluginAdapter::has_live_worker),
+        _ => false,
+    }
+}
 /// Identify the installed distribution worker without accepting scoped repository workers.
 pub fn bundled_digest(id: &str) -> Result<String, String> {
     Ok(bundled_pin(id)?.expected_sha512)
@@ -168,13 +225,10 @@ pub fn hcl_worker() -> Result<&'static ExternalPluginAdapter, String> {
 
 /// Only distribution companions can supply offline infrastructure evidence.
 pub fn evidence_worker(id: &str) -> Result<&'static ExternalPluginAdapter, String> {
-    static HCL: OnceLock<ExternalPluginAdapter> = OnceLock::new();
-    static CONTAINER: OnceLock<ExternalPluginAdapter> = OnceLock::new();
-    static KUBERNETES: OnceLock<ExternalPluginAdapter> = OnceLock::new();
     let (slot, extensions): (_, &[&str]) = match id {
-        "hcl" => (&HCL, &[".tf", ".tofu", ".hcl"]),
-        "container" => (&CONTAINER, &[".dockerfile", ".yaml", ".yml"]),
-        "kubernetes" => (&KUBERNETES, &[".yaml", ".yml"]),
+        "hcl" => (&EVIDENCE_HCL, &[".tf", ".tofu", ".hcl"]),
+        "container" => (&EVIDENCE_CONTAINER, &[".dockerfile", ".yaml", ".yml"]),
+        "kubernetes" => (&EVIDENCE_KUBERNETES, &[".yaml", ".yml"]),
         _ => return Err("Unknown evidence worker".into()),
     };
     if let Some(worker) = slot.get() {
@@ -252,6 +306,16 @@ macro_rules! proxy {
             files: &[std::path::PathBuf],
         ) -> Result<crate::registry::LanguageIngestNodes, String> {
             crate::official::worker($id)?.ingest_files_nodes(root, files)
+        }
+        fn ingest_files_arcs(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+        ) -> Result<crate::registry::LanguageIngestArcs, String> {
+            crate::official::worker($id)?.ingest_files_arcs(root, files)
+        }
+        fn retire_idle_worker(&self) -> bool {
+            crate::official::retire_idle_worker_by_id($id)
         }
         fn bind_edit(
             &self,
