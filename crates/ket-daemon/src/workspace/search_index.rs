@@ -31,11 +31,11 @@ use super::read::{
 };
 use super::search_index_v3::{
     open_v3_from_manifest, save_v3_segment, BackedBaseSegment, BackedTrigramPosting,
-    DecodedDocBlock, LoadedFiles, LoadedModules,
+    DecodedDocBlock, LoadedFilesHandle, LoadedModulesHandle,
 };
 use ket_core::{
-    extract_contract_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SemanticNodeMeta,
-    SymbolRefTarget,
+    extract_contract_refs, CacheMetricsSnapshot, NodeId, NodeKind, SemanticGraph, SemanticNode,
+    SemanticNodeMeta, SymbolRefTarget, WorkspaceCacheBudgets,
 };
 use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
@@ -1063,7 +1063,7 @@ enum BaseSegmentStorage {
 
 enum ModulesView<'a> {
     InMemory(&'a InMemoryBaseSegment),
-    Backed(Arc<LoadedModules>),
+    Backed(LoadedModulesHandle),
 }
 
 impl ModulesView<'_> {
@@ -1118,7 +1118,7 @@ impl ModulesView<'_> {
 
 enum FilesView<'a> {
     InMemory(&'a InMemoryBaseSegment),
-    Backed(Arc<LoadedFiles>),
+    Backed(LoadedFilesHandle),
 }
 
 impl FilesView<'_> {
@@ -3505,9 +3505,19 @@ impl SearchIndex {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CacheInner {
     current: Option<Arc<SearchIndex>>,
+    budgets: WorkspaceCacheBudgets,
+}
+
+impl Default for CacheInner {
+    fn default() -> Self {
+        Self {
+            current: None,
+            budgets: WorkspaceCacheBudgets::from_env(),
+        }
+    }
 }
 
 /// Thread-safe, lazily-initialized and optionally disk-persisted search index cache.
@@ -3523,6 +3533,93 @@ impl SearchIndexCache {
             persist_dir,
             inner: Arc::new(RwLock::new(CacheInner::default())),
         }
+    }
+
+    pub(crate) fn set_budgets(&self, budgets: WorkspaceCacheBudgets) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.budgets = budgets;
+        if let Some(ref idx) = guard.current {
+            if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
+                b.apply_cache_budgets(&budgets);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref idx) = guard.current {
+            if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
+                b.invalidate_caches();
+            }
+        }
+        guard.current = None;
+    }
+
+    pub(crate) fn cache_metrics(&self) -> Vec<CacheMetricsSnapshot> {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = Arc::strong_count(&self.inner);
+        if let Some(ref idx) = guard.current {
+            if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
+                return b.cache_metrics(shared.max(Arc::strong_count(b)));
+            }
+        }
+        let b = guard.budgets;
+        vec![
+            CacheMetricsSnapshot {
+                name: "search_doc_blocks".into(),
+                budget_bytes: b.search_doc_block_bytes as u64,
+                shared_holders: shared,
+                ..CacheMetricsSnapshot::default()
+            },
+            CacheMetricsSnapshot {
+                name: "search_trigram_blocks".into(),
+                budget_bytes: b.search_trigram_block_bytes as u64,
+                shared_holders: shared,
+                ..CacheMetricsSnapshot::default()
+            },
+            CacheMetricsSnapshot {
+                name: "search_buckets".into(),
+                budget_bytes: b.search_bucket_bytes as u64,
+                shared_holders: shared,
+                ..CacheMetricsSnapshot::default()
+            },
+        ]
+    }
+
+    pub(crate) fn directory_bytes(&self) -> u64 {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ref idx) = guard.current else {
+            return 0;
+        };
+        let base_dir = match &idx.base.storage {
+            BaseSegmentStorage::FileBacked(b) => b.directory_bytes(),
+            BaseSegmentStorage::InMemory(m) => {
+                (m.string_arena.capacity()
+                    + m.docs.capacity() * std::mem::size_of::<BaseDocMeta>()
+                    + m.modules.capacity() * std::mem::size_of::<ModuleBucket>()
+                    + m.module_doc_ids.capacity() * 4
+                    + m.files.capacity() * std::mem::size_of::<FileBucket>()
+                    + m.file_doc_ids.capacity() * 4
+                    + m.trigram_entries.capacity() * std::mem::size_of::<TrigramEntry>()
+                    + m.posting_bytes.capacity()
+                    + m.bitset_words.capacity() * 8) as u64
+            }
+        };
+        let overlay_bytes = (idx.overlay.tombstone_words.capacity() * 8
+            + idx.overlay.docs.capacity() * 256) as u64;
+        base_dir.saturating_add(overlay_bytes)
     }
 
     /// Obtain an [`Arc<SearchIndex>`] matching `graph`'s Merkle root, loading from disk,
@@ -3559,6 +3656,7 @@ impl SearchIndexCache {
             }
         }
 
+        let budgets = guard.budgets;
         if let Some(ref prev) = guard.current {
             let old_graph_ref = prev
                 .indexed_graph
@@ -3566,7 +3664,7 @@ impl SearchIndexCache {
                 .or_else(|| find_snapshot_by_merkle(prev.merkle_root()));
             if let Some(old_graph) = old_graph_ref {
                 let (updated, compacted) = prev.update_incremental(old_graph, graph);
-                let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
+                let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
                 guard.current = Some(Arc::clone(&arc));
                 return arc;
             }
@@ -3584,6 +3682,9 @@ impl SearchIndexCache {
                 } else {
                     Arc::new(loaded_base)
                 };
+                if let BaseSegmentStorage::FileBacked(ref b) = base_arc.storage {
+                    b.apply_cache_budgets(&budgets);
+                }
                 if base_arc.base_merkle_root == target_merkle {
                     let loaded = Arc::new(SearchIndex {
                         overlay: DeltaOverlay::empty(&base_arc),
@@ -3610,7 +3711,7 @@ impl SearchIndexCache {
                             indexed_graph: Some(snap_graph.clone()),
                         };
                         let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                        let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
+                        let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
                         guard.current = Some(Arc::clone(&arc));
                         return arc;
                     }
@@ -3622,7 +3723,7 @@ impl SearchIndexCache {
                         indexed_graph: Some(snap_graph.clone()),
                     };
                     let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                    let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
+                    let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
                     guard.current = Some(Arc::clone(&arc));
                     return arc;
                 }
@@ -3630,7 +3731,7 @@ impl SearchIndexCache {
         }
 
         let built = SearchIndex::build(graph);
-        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
         guard.current = Some(Arc::clone(&arc));
         arc
     }
@@ -3638,9 +3739,14 @@ impl SearchIndexCache {
     /// Prebuild and persist the v3 file-backed search index from `graph` without retaining
     /// `graph` in memory so callers can immediately swap to a file-backed [`SemanticGraph`].
     pub(crate) fn prewarm_from_graph(&self, graph: &SemanticGraph) {
+        let budgets = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .budgets;
         let mut built = SearchIndex::build(graph);
         built.indexed_graph = None;
-        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
         let mut guard = self
             .inner
             .write()
@@ -3673,8 +3779,9 @@ impl SearchIndexCache {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let budgets = guard.budgets;
         let built = SearchIndex::build(graph);
-        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
         guard.current = Some(Arc::clone(&arc));
         arc
     }
@@ -3683,6 +3790,7 @@ impl SearchIndexCache {
         &self,
         mut index: SearchIndex,
         write_full_base: bool,
+        budgets: WorkspaceCacheBudgets,
     ) -> Arc<SearchIndex> {
         let Some(ref dir) = self.persist_dir else {
             return Arc::new(index);
@@ -3708,6 +3816,9 @@ impl SearchIndexCache {
                     if reopened.is_file_backed()
                         && reopened.base_merkle_root == index.base.base_merkle_root
                     {
+                        if let BaseSegmentStorage::FileBacked(ref b) = reopened.storage {
+                            b.apply_cache_budgets(&budgets);
+                        }
                         index.base = Arc::new(reopened);
                     }
                 }

@@ -19,10 +19,11 @@ use crate::storage::{
     RetentionQuotaPolicy, StorageError, SyncCommit, TenantTokenRecord,
 };
 use ket_core::{
-    event_types, BlobRef, CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, GraphOp,
-    KetEvent, KetRepo, NodeKind, PersistedTrackState, Proposal, ProposalApprovalRecord,
-    SemanticGraph, SemanticNode, SseCursor, StreamConnectedPayload, TelemetryCollector,
-    TrackManager, TracksConfig, DEFAULT_EVENT_REPLAY_CAPACITY,
+    event_types, BlobRef, CacheMetricsSnapshot, CausalPatch, ConfidentialityEnvelope,
+    ConfidentialityMode, GraphOp, HostedCacheBudgets, KetEvent, KetRepo, NodeKind,
+    PersistedTrackState, Proposal, ProposalApprovalRecord, SemanticGraph, SemanticNode, SseCursor,
+    StreamConnectedPayload, TelemetryCollector, TenantBoundedArcLru, TrackManager, TracksConfig,
+    DEFAULT_EVENT_REPLAY_CAPACITY,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -188,6 +189,16 @@ struct CachedRepoTip {
     tip_merkle_root: String,
     tip_graph: SemanticGraph,
     committed_patch_ids: HashSet<String>,
+}
+
+impl CachedRepoTip {
+    fn approx_heap_bytes(&self) -> usize {
+        let (_, graph_bytes) = self.tip_graph.baseline_memory_bytes();
+        let ids_bytes = self.committed_patch_ids.len().saturating_mul(64);
+        (graph_bytes as usize)
+            .saturating_add(ids_bytes)
+            .saturating_add(512)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -662,7 +673,7 @@ pub struct TenantManager {
     write_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     pop_nonces: Mutex<BTreeMap<(String, String), u64>>,
     preview_challenges: Mutex<BTreeMap<String, u64>>,
-    tip_cache: Mutex<BTreeMap<String, CachedRepoTip>>,
+    tip_cache: Mutex<TenantBoundedArcLru<CachedRepoTip>>,
     auto_upload_leases: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
     incremental_push_count: AtomicU64,
     full_replay_push_count: AtomicU64,
@@ -733,7 +744,7 @@ impl TenantManager {
             write_locks: Mutex::new(BTreeMap::new()),
             pop_nonces: Mutex::new(BTreeMap::new()),
             preview_challenges: Mutex::new(BTreeMap::new()),
-            tip_cache: Mutex::new(BTreeMap::new()),
+            tip_cache: Mutex::new(TenantBoundedArcLru::new(HostedCacheBudgets::from_env())),
             auto_upload_leases: Mutex::new(BTreeMap::new()),
             incremental_push_count: AtomicU64::new(0),
             full_replay_push_count: AtomicU64::new(0),
@@ -919,6 +930,48 @@ impl TenantManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    /// Update hosted cache budgets (global and per-tenant caps) and immediately enforce limits.
+    pub fn set_cache_budgets(&self, budgets: HostedCacheBudgets) {
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_budgets(budgets);
+    }
+
+    /// Return the active hosted cache budgets.
+    pub fn cache_budgets(&self) -> HostedCacheBudgets {
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .budgets()
+    }
+
+    /// Return numeric cache usage, hit/miss, eviction, and over-budget metrics without source content.
+    pub fn tip_cache_metrics(&self) -> CacheMetricsSnapshot {
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot("hosted_repo_tips")
+    }
+
+    /// Return resident tip-cache bytes currently attributed to `<org>/<repo>`.
+    pub fn tenant_tip_cache_bytes(&self, org: &str, repo: &str) -> usize {
+        let ns = format!("{org}/{repo}");
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tenant_resident_bytes(&ns)
+    }
+
+    /// Explicitly invalidate a single tenant repository's cached tip.
+    pub fn invalidate_tenant_tip_cache(&self, org: &str, repo: &str) -> bool {
+        let ns = format!("{org}/{repo}");
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_tenant(&ns)
     }
 
     /// Check whether a raw bearer token matches the server admin token.
@@ -1214,6 +1267,7 @@ impl TenantManager {
                 "repo": repo_name,
             }),
         )];
+        let ns_for_inval = format!("{org_id}/{repo_name}");
         let (updated, committed) = self
             .metadata
             .compare_and_swap_repo_with_events(
@@ -1223,6 +1277,10 @@ impl TenantManager {
                 self.outbox_retention(),
             )
             .map_err(map_storage_error)?;
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_tenant(&ns_for_inval);
         self.notify_committed_events(&committed);
         Ok(updated)
     }
@@ -1300,6 +1358,7 @@ impl TenantManager {
                 "actorId": actor_id,
             }),
         )];
+        let ns_for_inval = format!("{org_id}/{repo_name}");
         let (updated, committed) = self
             .metadata
             .compare_and_swap_repo_with_events(
@@ -1309,6 +1368,10 @@ impl TenantManager {
                 self.outbox_retention(),
             )
             .map_err(map_storage_error)?;
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_tenant(&ns_for_inval);
         self.notify_committed_events(&committed);
         Ok(updated)
     }
@@ -1360,6 +1423,7 @@ impl TenantManager {
                 "actorId": actor_id,
             }),
         )];
+        let ns_for_inval = format!("{org_id}/{repo_name}");
         let (updated, committed) = self
             .metadata
             .compare_and_swap_repo_with_events(
@@ -1369,6 +1433,10 @@ impl TenantManager {
                 self.outbox_retention(),
             )
             .map_err(map_storage_error)?;
+        self.tip_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_tenant(&ns_for_inval);
         self.notify_committed_events(&committed);
         Ok(updated)
     }
@@ -2816,7 +2884,7 @@ impl TenantManager {
             }
 
             let cached_opt = {
-                let cache = self
+                let mut cache = self
                     .tip_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2829,11 +2897,11 @@ impl TenantManager {
                             && c.tip_checkpoint_hash == prev_ts.tip_checkpoint_hash
                             && c.tip_merkle_root == prev_ts.tip_merkle_root
                     })
-                    .cloned()
             };
             let (mut working_graph, prior_committed_ids) = if let Some(cached) = cached_opt {
-                (cached.tip_graph, cached.committed_patch_ids)
+                (cached.tip_graph.clone(), cached.committed_patch_ids.clone())
             } else {
+                let t_reload = std::time::Instant::now();
                 let prev_cp: FrontierCheckpoint =
                     self.load_verified_json_object(&ns, &prev_inv.latest)?;
                 let hydrated_prev = self.hydrate_checkpoint_graph(&ns, &prev_cp)?;
@@ -2847,6 +2915,12 @@ impl TenantManager {
                 for rec in &prev_inv.excision_records {
                     ids.extend(rec.excised_patch_ids.iter().cloned());
                 }
+                let reload_bytes = hydrated_prev.baseline_memory_bytes().1;
+                let elapsed_us = t_reload.elapsed().as_micros() as u64;
+                self.tip_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_miss(&ns, reload_bytes, elapsed_us);
                 (hydrated_prev, ids)
             };
 
@@ -3766,22 +3840,21 @@ impl TenantManager {
             }
         }
         {
+            let entry = CachedRepoTip {
+                tip_entry_count: new_tip_state.tip_entry_count,
+                tip_entry_hash: new_tip_state.tip_entry_hash,
+                tip_frontier_index: new_tip_state.tip_frontier_index,
+                tip_checkpoint_hash: new_tip_state.tip_checkpoint_hash,
+                tip_merkle_root: new_tip_state.tip_merkle_root,
+                tip_graph: new_tip_graph,
+                committed_patch_ids: committed_ids_for_cache,
+            };
+            let cost = entry.approx_heap_bytes();
             let mut cache = self
                 .tip_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.insert(
-                ns.clone(),
-                CachedRepoTip {
-                    tip_entry_count: new_tip_state.tip_entry_count,
-                    tip_entry_hash: new_tip_state.tip_entry_hash,
-                    tip_frontier_index: new_tip_state.tip_frontier_index,
-                    tip_checkpoint_hash: new_tip_state.tip_checkpoint_hash,
-                    tip_merkle_root: new_tip_state.tip_merkle_root,
-                    tip_graph: new_tip_graph,
-                    committed_patch_ids: committed_ids_for_cache,
-                },
-            );
+            cache.insert(ns.clone(), Arc::new(entry), cost);
         }
         self.notify_committed_events(&committed_events);
 
@@ -4132,6 +4205,17 @@ impl TenantManager {
             },
             self.outbox_retention(),
         )?;
+        if let Some(ref org) = target_org {
+            self.tip_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidate_org(org);
+        } else {
+            self.tip_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
         self.notify_committed_events(&committed);
         Ok(crl)
     }

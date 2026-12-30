@@ -382,6 +382,75 @@ impl WitnessIndex {
         self.backed.is_some()
     }
 
+    /// Update the byte budget for file-backed witness block caches.
+    pub fn apply_cache_budgets(&self, budgets: &ket_core::WorkspaceCacheBudgets) {
+        if let Some(ref backed) = self.backed {
+            backed.apply_cache_budgets(budgets);
+        }
+    }
+
+    /// Invalidate all evictable block caches owned by a file-backed witness index.
+    pub fn invalidate_caches(&self) {
+        if let Some(ref backed) = self.backed {
+            backed.invalidate_caches();
+        }
+    }
+
+    /// Return cache metrics for a file-backed witness index, if file-backed.
+    pub fn cache_metrics(&self) -> Option<ket_core::CacheMetricsSnapshot> {
+        self.backed
+            .as_ref()
+            .map(|b| b.cache_metrics(Arc::strong_count(b)))
+    }
+
+    /// Return `(identity, strong_count)` of the shared file-backed witness index, if file-backed.
+    pub fn backing_identity(&self) -> Option<(usize, usize)> {
+        self.backed
+            .as_ref()
+            .map(|b| (Arc::as_ptr(b) as usize, Arc::strong_count(b)))
+    }
+
+    /// Approximate non-evictable structural directory bytes for baseline attribution.
+    pub fn directory_bytes(&self) -> u64 {
+        if let Some(ref backed) = self.backed {
+            backed.directory_bytes()
+        } else {
+            self.approx_in_memory_bytes()
+        }
+    }
+
+    /// Approximate heap bytes of an in-memory witness index (for historical snapshot budgeting).
+    pub fn approx_in_memory_bytes(&self) -> u64 {
+        if let Some(ref backed) = self.backed {
+            return backed.directory_bytes();
+        }
+        let mut bytes = 256u64
+            + self.graph_merkle_root.len() as u64
+            + (self.suites.len() * std::mem::size_of::<SuiteRef>()) as u64
+            + self.intern.sorted_bytes.len() as u64
+            + (self.intern.sorted_offsets.len() * 4) as u64
+            + (self.direct_target_pairs.len() * 48) as u64
+            + ((self.rs_postings.suites.len()
+                + self.ts_postings.suites.len()
+                + self.py_postings.suites.len()
+                + self.rs_postings.offsets.len()
+                + self.ts_postings.offsets.len()
+                + self.py_postings.offsets.len())
+                * 4) as u64;
+        for src in &self.builtin_sources {
+            bytes = bytes.saturating_add(128 + src.source_node_id.len() as u64 + src.path.len() as u64);
+            for c in &src.cases {
+                bytes = bytes.saturating_add(
+                    96 + c.id.len() as u64
+                        + c.description.len() as u64
+                        + (c.resolved_direct_targets.len() * 32) as u64
+                        + (c.unbound_idents.len() * 4) as u64,
+                );
+            }
+        }
+        bytes
+    }
+
     /// Returns `true` if a file-backed witness index carries per-suite target descriptors for
     /// bounded grouped expansion without materializing `hot_v2`.
     pub fn has_suite_targets(&self) -> bool {

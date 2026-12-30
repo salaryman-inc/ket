@@ -192,6 +192,18 @@ pub trait MerkleBacking<V>: fmt::Debug + Send + Sync {
     fn telemetry_snapshot(&self) -> GraphReadTelemetry {
         GraphReadTelemetry::default()
     }
+    /// Return per-cache usage, hit/miss, eviction, and pressure metrics for this backing store.
+    fn cache_metrics(&self, _shared_holders: usize) -> Vec<crate::cache::CacheMetricsSnapshot> {
+        Vec::new()
+    }
+    /// Return non-evictable structural directory baseline bytes owned by this backing store.
+    fn baseline_directory_bytes(&self) -> u64 {
+        0
+    }
+    /// Dynamically update cache byte budgets on this backing store.
+    fn apply_cache_budgets(&self, _budgets: &crate::cache::WorkspaceCacheBudgets) {}
+    /// Invalidate all evictable caches owned by this backing store.
+    fn invalidate_caches(&self) {}
 }
 
 fn compute_branch_hash_from_child_hashes(
@@ -1833,6 +1845,64 @@ impl<V> MerkleNodeMap<V> {
             .map_or_else(GraphReadTelemetry::default, |state| {
                 state.backing.telemetry_snapshot()
             })
+    }
+
+    /// Return cache metrics from the backing store, if file-backed.
+    pub fn backing_cache_metrics(&self) -> Vec<crate::cache::CacheMetricsSnapshot> {
+        self.backed.as_ref().map_or_else(Vec::new, |state| {
+            state
+                .backing
+                .cache_metrics(Arc::strong_count(&state.backing))
+        })
+    }
+
+    /// Return non-evictable structural directory bytes from the backing store, if file-backed.
+    pub fn backing_directory_bytes(&self) -> u64 {
+        self.backed
+            .as_ref()
+            .map_or(0, |state| state.backing.baseline_directory_bytes())
+    }
+
+    /// Return `(identity, strong_count)` of the shared backing store for cross-handle deduplication.
+    pub fn backing_identity(&self) -> Option<(usize, usize)> {
+        self.backed.as_ref().map(|state| {
+            (
+                Arc::as_ptr(&state.backing).cast::<()>() as usize,
+                Arc::strong_count(&state.backing),
+            )
+        })
+    }
+
+    /// Apply updated cache byte budgets to the backing store, if file-backed.
+    pub fn apply_cache_budgets(&self, budgets: &crate::cache::WorkspaceCacheBudgets) {
+        if let Some(ref state) = self.backed {
+            state.backing.apply_cache_budgets(budgets);
+        }
+    }
+
+    /// Invalidate evictable caches on the backing store, if file-backed.
+    pub fn invalidate_backing_caches(&self) {
+        if let Some(ref state) = self.backed {
+            state.backing.invalidate_caches();
+        }
+    }
+
+    /// Visit all upserted entries in the in-memory `CoW` overlay without touching the backing store.
+    pub fn visit_overlay_upserts(&self, mut f: impl FnMut(&str, &Arc<V>)) {
+        if let Some(ref state) = self.backed {
+            state.overlay.visit_keys(|k| {
+                if let Some(OverlayEntry::Upsert { value, .. }) = state.overlay.get(k) {
+                    f(k, value);
+                }
+            });
+        }
+    }
+
+    /// Return the number of `CoW` overlay entries when file-backed (0 when in-memory).
+    pub fn overlay_len(&self) -> usize {
+        self.backed
+            .as_ref()
+            .map_or(0, |state| state.overlay.len())
     }
 
     /// Fallible lookup returning an `Arc<V>` handle without materializing a file-backed map.

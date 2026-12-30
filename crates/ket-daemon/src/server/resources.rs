@@ -411,7 +411,7 @@ fn dispatch(
                 let base_status = view.status_json_with_opaque();
                 crate::workspace::filter_status_payload_for_policy(&base_status, &view.graph, pol)
             } else {
-                view.status_json().clone()
+                (*view.status_json()).clone()
             }
         }
         "ket://releases" => {

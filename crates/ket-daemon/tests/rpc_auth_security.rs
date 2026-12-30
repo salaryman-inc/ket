@@ -2604,8 +2604,9 @@ fn restart_rechecks_track_policy_and_integrates_only_with_complete_evidence() {
     drop(ws);
     std::thread::scope(|scope| {
         let other = scope.spawn(open);
-        assert_eq!(open().tracks.tracks["prod"].frontier_index, 1);
-        other.join().unwrap();
+        let here = open().tracks.tracks["prod"].frontier_index;
+        let there = other.join().unwrap().tracks.tracks["prod"].frontier_index;
+        assert_eq!(here.max(there), 1, "the opener owning verification must integrate once");
     });
     let mut ws = open();
     let view = inspect(&mut ws);

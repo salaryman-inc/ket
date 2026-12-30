@@ -731,7 +731,9 @@ impl SandboxedChild {
             self.kill();
             return Err("Plugin write timed out".into());
         };
-        result.map_err(|e| e.to_string())?;
+        if let Err(e) = result {
+            return Err(self.unexpected_exit_error(&format!("sandboxed worker write failed: {e}")));
+        }
         self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
     }
 
@@ -4177,6 +4179,27 @@ use win_impl::{execute_windows, probe_windows};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_worker_input_reports_exit_status_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut policy = SandboxPolicy::for_timeout(timeout).with_unsafe_allow_unsandboxed(true);
+        policy.force_unavailable_for_test = true;
+        let mut worker = spawn_sandboxed_interactive(
+            "/bin/sh",
+            &["-c", "exec 0<&-; echo worker-failed >&2; exit 23"],
+            dir.path(),
+            &policy,
+        )
+        .unwrap();
+        let SandboxedChildInner::Unix { child, killed } = &mut worker.inner;
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        *killed = true;
+        let error = worker.exchange("request".into(), timeout).unwrap_err();
+        assert!(error.contains("exit code 23") && error.contains("worker-failed"), "{error}");
+    }
 
     #[test]
     fn missing_input_is_an_ordinary_failure() {

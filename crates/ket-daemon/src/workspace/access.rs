@@ -29,6 +29,10 @@ struct VerifiedCertCacheInner {
     max_entries: usize,
     tick: u64,
     entries: BTreeMap<(String, String, String), VerifiedCertEntry>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    invalidations: u64,
 }
 
 impl Default for VerifiedCertCacheInner {
@@ -37,6 +41,10 @@ impl Default for VerifiedCertCacheInner {
             max_entries: DEFAULT_MAX_VERIFIED_CERTS,
             tick: 0,
             entries: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
         }
     }
 }
@@ -50,11 +58,14 @@ pub(crate) struct VerifiedCertCache(Arc<Mutex<VerifiedCertCacheInner>>);
 
 impl VerifiedCertCache {
     pub(crate) fn clear(&self) {
-        self.0
+        let mut inner = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !inner.entries.is_empty() {
+            inner.entries.clear();
+            inner.invalidations = inner.invalidations.saturating_add(1);
+        }
     }
 
     pub(crate) fn set_max_entries(&self, max_entries: usize) {
@@ -71,6 +82,7 @@ impl VerifiedCertCache {
                 .map(|(k, _)| k.clone())
             {
                 inner.entries.remove(&oldest);
+                inner.evictions = inner.evictions.saturating_add(1);
             } else {
                 break;
             }
@@ -83,6 +95,44 @@ impl VerifiedCertCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .len()
+    }
+
+    pub(crate) fn cache_metrics(&self) -> ket_core::CacheMetricsSnapshot {
+        let inner = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry_est = 16_384u64;
+        let resident = (inner.entries.len() as u64).saturating_mul(entry_est);
+        let budget = (inner.max_entries as u64).saturating_mul(entry_est);
+        let total = inner.hits.saturating_add(inner.misses);
+        ket_core::CacheMetricsSnapshot {
+            name: "verified_certs".into(),
+            budget_bytes: budget,
+            resident_bytes: resident,
+            pinned_resident_bytes: 0,
+            pinned_evicted_bytes: 0,
+            effective_live_bytes: resident,
+            entry_count: inner.entries.len(),
+            pinned_entry_count: 0,
+            shared_holders: Arc::strong_count(&self.0),
+            hits: inner.hits,
+            misses: inner.misses,
+            hit_rate: if total > 0 {
+                inner.hits as f64 / total as f64
+            } else {
+                0.0
+            },
+            evictions: inner.evictions,
+            pinned_evictions: 0,
+            oversized_bypasses: 0,
+            over_budget_events: 0,
+            is_over_budget: resident > budget,
+            reloads: 0,
+            reload_bytes: 0,
+            reload_us_sum: 0,
+            invalidations: inner.invalidations,
+        }
     }
 
     fn get(
@@ -102,13 +152,18 @@ impl VerifiedCertCache {
             cert_id.to_owned(),
             cert_digest.to_owned(),
         );
-        let entry = inner.entries.get_mut(&key)?;
+        let Some(entry) = inner.entries.get_mut(&key) else {
+            inner.misses = inner.misses.saturating_add(1);
+            return None;
+        };
         entry.last_used = tick;
-        Some((
+        let out = (
             entry.cert.clone(),
             entry.subject_key.clone(),
             entry.policy.clone(),
-        ))
+        );
+        inner.hits = inner.hits.saturating_add(1);
+        Some(out)
     }
 
     fn remove(&self, authority_fp: &str, cert_id: &str, cert_digest: &str) {
@@ -117,11 +172,13 @@ impl VerifiedCertCache {
             cert_id.to_owned(),
             cert_digest.to_owned(),
         );
-        self.0
+        let mut inner = self
+            .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .remove(&key);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner.entries.remove(&key).is_some() {
+            inner.invalidations = inner.invalidations.saturating_add(1);
+        }
     }
 
     fn insert(
@@ -147,6 +204,7 @@ impl VerifiedCertCache {
                 .map(|(k, _)| k.clone())
             {
                 inner.entries.remove(&oldest);
+                inner.evictions = inner.evictions.saturating_add(1);
             }
         }
         inner.entries.insert(
@@ -288,6 +346,21 @@ impl ReadAuthoritySnapshot {
             signed_crls: ws.signed_crls.clone(),
             authority_fingerprint,
             verified_certs: ws.verified_certs.clone(),
+        }
+    }
+
+    /// Retain only the credential, never its old permissions. First-time signer
+    /// registration can change the authority fingerprint during a submission.
+    pub(crate) fn capture_notice_certificate(&self, args: &mut Value) {
+        if !args["cert"].is_null() || args["certRef"].is_null() {
+            return;
+        }
+        let Ok((id, digest)) = parse_cert_ref(&args["certRef"]) else {
+            return;
+        };
+        if let Some((cert, _, _)) = self.verified_certs.get(&self.authority_fingerprint, id, digest) {
+            args["cert"] = serde_json::json!(cert);
+            args["certRef"] = Value::Null;
         }
     }
 

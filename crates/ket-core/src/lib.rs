@@ -1,5 +1,6 @@
 pub mod algebra;
 pub mod binding;
+pub mod cache;
 pub mod events;
 pub mod finality;
 pub mod diff;
@@ -23,6 +24,10 @@ pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
 pub use binding::{
     binding_node_digest, binding_stub_digest, BindingContext, BindingContextCacheHint,
     BindingSymbolStub, BINDING_CONTEXT_VERSION,
+};
+pub use cache::{
+    parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru, CacheMetricsSnapshot,
+    HostedCacheBudgets, TenantBoundedArcLru, WorkspaceCacheBudgets, WorkspaceMemoryReport,
 };
 pub use tracks::{
     proposal_patch_ids_digest, validate_track_name, ComposedProposalResult,

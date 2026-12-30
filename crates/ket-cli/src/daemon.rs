@@ -50,6 +50,9 @@ struct Start {
     /// Idle lifetime in seconds (default 1200, 0 disables)
     #[arg(long)]
     idle_timeout_secs: Option<u64>,
+    /// Optional total evictable workspace cache byte budget (e.g. `16MiB` or `4194304`)
+    #[arg(long)]
+    cache_budget_bytes: Option<String>,
     #[arg(long)]
     webhook_url: Option<String>,
     #[arg(long)]
@@ -121,6 +124,9 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
             .arg(&opts.profile);
         if let Some(timeout) = opts.idle_timeout_secs {
             cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
+        }
+        if let Some(budget) = &opts.cache_budget_bytes {
+            cmd.arg("--cache-budget-bytes").arg(budget);
         }
         if opts.offline {
             cmd.arg("--offline");
@@ -222,7 +228,17 @@ impl Options {
                 if let Some(client) = DaemonClient::discover(&root)? {
                     client.shutdown()?;
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    while root.join(".ket/daemon.json").exists() {
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .open(root.join(".ket/daemon.lock"))
+                        .map_err(|e| format!("Open daemon.lock: {e}"))?;
+                    loop {
+                        match lock.try_lock() {
+                            Ok(()) => break,
+                            Err(std::fs::TryLockError::WouldBlock) => {}
+                            Err(e) => return Err(format!("Check daemon shutdown: {e}")),
+                        }
                         if Instant::now() >= deadline {
                             return Err("Daemon shutdown timed out".into());
                         }
@@ -261,6 +277,14 @@ impl Start {
             .with_unsafe_unsandboxed_witnesses(
                 self.unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
             );
+        if let Some(raw_budget) = self.cache_budget_bytes {
+            let bytes = ket_core::parse_byte_size_str(&raw_budget)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
+            ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
+                bytes,
+            ));
+        }
         if let Some(url) = self.webhook_url {
             if let Some(secret) = self
                 .webhook_secret

@@ -244,6 +244,9 @@ struct ServeArgs {
     src_dir: PathBuf,
     #[arg(long, default_value = "full")]
     profile: String,
+    /// Optional total evictable workspace cache byte budget (e.g. `16MiB` or `4194304`)
+    #[arg(long)]
+    cache_budget_bytes: Option<String>,
     /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
@@ -1137,12 +1140,21 @@ fn run(cli: Cli) -> Result<(), String> {
             let ServeArgs {
                 src_dir,
                 profile,
+                cache_budget_bytes,
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?
                 .with_unsafe_unsandboxed_witnesses(
                     unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
                 );
+            if let Some(raw_budget) = cache_budget_bytes {
+                let bytes = ket_core::parse_byte_size_str(&raw_budget)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
+                ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
+                    bytes,
+                ));
+            }
             serve_stdio(&mut ws)?;
         }
         Commands::Daemon(options) => return options.run(),

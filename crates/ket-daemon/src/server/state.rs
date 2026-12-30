@@ -11,16 +11,16 @@ use crate::workspace::{
     SearchIndexCache, WorkspaceDirFingerprint,
 };
 use ket_core::{
-    event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
-    PatchId, PhaseTimings, ReplayPlan, SemanticGraph, SseCursor, StreamConnectedPayload,
-    SuperpositionNode,
+    event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
+    FrontierId, GraphOp, KetEvent, NodeId, PatchId, PhaseTimings, ReplayPlan, SemanticGraph,
+    SseCursor, StreamConnectedPayload, SuperpositionNode, WorkspaceCacheBudgets,
 };
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 
@@ -271,12 +271,37 @@ impl EventHub {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SnapshotViewKind {
+    Status,
+    UiState,
+}
+
+fn approx_json_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) => 16,
+        Value::Number(_) => 24,
+        Value::String(s) => 32 + s.len(),
+        Value::Array(items) => {
+            32 + items
+                .iter()
+                .map(approx_json_bytes)
+                .fold(0usize, usize::saturating_add)
+        }
+        Value::Object(map) => {
+            48 + map
+                .iter()
+                .map(|(k, v)| 32 + k.len() + approx_json_bytes(v))
+                .fold(0usize, usize::saturating_add)
+        }
+    }
+}
+
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(super) struct Snapshot {
     proposal_feedback_count: usize,
-    status_cache: OnceLock<Value>,
-    ui_state_cache: OnceLock<Value>,
+    view_cache: Mutex<BoundedArcLru<SnapshotViewKind, Value>>,
     pub(super) pending_patch_ids: Vec<String>,
     pub(super) active_causal_conflicts: Vec<ket_core::CausalConflict>,
     quarantined_patches: Value,
@@ -284,7 +309,7 @@ pub(super) struct Snapshot {
     secret_audit: Value,
     registered_witnesses: Value,
     registry: Arc<LanguageRegistry>,
-    historical_witnesses: Mutex<Vec<(String, Arc<DiscoveredWitnessIndex>)>>,
+    historical_witnesses: Mutex<BoundedArcLru<String, DiscoveredWitnessIndex>>,
     pub(super) releases: crate::releases::Releases,
     pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
@@ -677,11 +702,11 @@ impl Snapshot {
             .iter()
             .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
             .collect::<Vec<_>>());
+        let budgets = ws.cache_budgets();
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
-            status_cache: OnceLock::new(),
-            ui_state_cache: OnceLock::new(),
+            view_cache: Mutex::new(BoundedArcLru::new(budgets.snapshot_view_bytes)),
             pending_patch_ids,
             active_causal_conflicts,
             quarantined_patches,
@@ -689,7 +714,7 @@ impl Snapshot {
             secret_audit,
             registered_witnesses,
             registry: Arc::clone(&ws.registry),
-            historical_witnesses: Mutex::new(Vec::new()),
+            historical_witnesses: Mutex::new(BoundedArcLru::new(budgets.witness_snapshot_bytes)),
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
@@ -751,102 +776,130 @@ impl Snapshot {
             .map_or(idx, Arc::clone))
     }
 
-    pub(super) fn status_json(&self) -> &Value {
-        self.status_cache.get_or_init(|| {
-            let nodes: Vec<Value> = self
-                .graph
-                .nodes
-                .values()
-                .filter(|n| !n.is_opaque_scope())
-                .map(|n| {
-                    let file_path = n
-                        .file_path
-                        .as_deref()
-                        .map_or_else(|| format!("{}.{}", n.module, n.language), str::to_owned);
-                    let mut item = json!({
-                        "id": n.id,
-                        "symbol": format!("{}::{}", n.module, n.name),
-                        "module": n.module,
-                        "name": n.name,
-                        "kind": n.kind,
-                        "language": n.language,
-                        "filePath": file_path,
-                        "signature": n.contract.signature,
-                    });
-                    if n.is_confidential() {
-                        item["redacted"] = json!(true);
-                        item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
-                    }
-                    item
-                })
-                .collect();
-            let counterexamples: BTreeMap<String, &ket_core::CounterexampleTrace> = self
-                .finality
-                .records
-                .iter()
-                .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.clone(), ce)))
-                .collect();
-            let formatted_superpositions = format_superpositions_for_mcp(
-                &self.active_superpositions,
-                &self.graph,
-                None,
-                None,
-                Some(&self.finality),
-                false,
-            );
-            let test_witnesses = self
-                .discovered_witnesses()
-                .map_or_default(|idx| idx.expand_status_json(&self.graph));
-            json!({
-                "ok": true,
-                "frontier": self.frontier,
-                "nodeCount": nodes.len(),
-                "nodes": nodes,
-                "pendingPatches": self.pending_patch_ids,
-                "quarantinedPatches": self.quarantined_patches,
-                "activeSuperpositions": formatted_superpositions,
-                "activeCausalConflicts": self.active_causal_conflicts,
-                "logIntegrity": self.log_integrity,
-                "finality": self.finality.records,
-                "counterexamples": counterexamples,
-                "secretAudit": self.secret_audit,
-                "registeredWitnesses": self.registered_witnesses,
-                "testWitnesses": test_witnesses,
-            })
-        })
+    pub(super) fn view_cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
+        self.view_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot("snapshot_views", shared_holders)
+    }
+
+    pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
+        self.view_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.snapshot_view_bytes);
+        self.historical_witnesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.witness_snapshot_bytes);
+    }
+
+    pub(super) fn status_json(&self) -> Arc<Value> {
+        {
+            let mut cache = self
+                .view_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&SnapshotViewKind::Status) {
+                return hit;
+            }
+        }
+        let t0 = Instant::now();
+        let mut nodes: Vec<Value> = Vec::new();
+        self.graph.visit_all_node_metas(|n| {
+            if n.is_opaque_scope() {
+                return;
+            }
+            let file_path = n
+                .effective_file_path()
+                .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+            let mut item = json!({
+                "id": n.id,
+                "symbol": format!("{}::{}", n.module, n.name),
+                "module": n.module,
+                "name": n.name,
+                "kind": n.kind,
+                "language": n.language,
+                "filePath": file_path,
+                "signature": n.contract.signature,
+            });
+            if n.is_confidential() {
+                item["redacted"] = json!(true);
+                item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+            }
+            nodes.push(item);
+        });
+        let counterexamples: BTreeMap<String, &ket_core::CounterexampleTrace> = self
+            .finality
+            .records
+            .iter()
+            .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.clone(), ce)))
+            .collect();
+        let formatted_superpositions = format_superpositions_for_mcp(
+            &self.active_superpositions,
+            &self.graph,
+            None,
+            None,
+            Some(&self.finality),
+            false,
+        );
+        let test_witnesses = self
+            .discovered_witnesses()
+            .map_or_default(|idx| idx.expand_status_json(&self.graph));
+        let built = json!({
+            "ok": true,
+            "frontier": self.frontier,
+            "nodeCount": nodes.len(),
+            "nodes": nodes,
+            "pendingPatches": self.pending_patch_ids,
+            "quarantinedPatches": self.quarantined_patches,
+            "activeSuperpositions": formatted_superpositions,
+            "activeCausalConflicts": self.active_causal_conflicts,
+            "logIntegrity": self.log_integrity,
+            "finality": self.finality.records,
+            "counterexamples": counterexamples,
+            "secretAudit": self.secret_audit,
+            "registeredWitnesses": self.registered_witnesses,
+            "testWitnesses": test_witnesses,
+        });
+        let approx_bytes = approx_json_bytes(&built);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(built);
+        let mut cache = self
+            .view_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&SnapshotViewKind::Status, approx_bytes as u64, elapsed_us);
+        cache.insert(SnapshotViewKind::Status, Arc::clone(&arc), approx_bytes);
+        arc
     }
 
     pub(super) fn status_json_with_opaque(&self) -> Value {
         if !self.graph.has_restricted_nodes() {
-            return self.status_json().clone();
+            return (*self.status_json()).clone();
         }
-        let mut out = self.status_json().clone();
-        let nodes: Vec<Value> = self
-            .graph
-            .nodes
-            .values()
-            .map(|n| {
-                let file_path = n
-                    .file_path
-                    .as_deref()
-                    .map_or_else(|| format!("{}.{}", n.module, n.language), str::to_owned);
-                let mut item = json!({
-                    "id": n.id,
-                    "symbol": format!("{}::{}", n.module, n.name),
-                    "module": n.module,
-                    "name": n.name,
-                    "kind": n.kind,
-                    "language": n.language,
-                    "filePath": file_path,
-                    "signature": n.contract.signature,
-                });
-                if n.is_confidential() {
-                    item["redacted"] = json!(true);
-                    item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
-                }
-                item
-            })
-            .collect();
+        let mut out = (*self.status_json()).clone();
+        let mut nodes: Vec<Value> = Vec::new();
+        self.graph.visit_all_node_metas(|n| {
+            let file_path = n
+                .effective_file_path()
+                .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+            let mut item = json!({
+                "id": n.id,
+                "symbol": format!("{}::{}", n.module, n.name),
+                "module": n.module,
+                "name": n.name,
+                "kind": n.kind,
+                "language": n.language,
+                "filePath": file_path,
+                "signature": n.contract.signature,
+            });
+            if n.is_confidential() {
+                item["redacted"] = json!(true);
+                item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
+            }
+            nodes.push(item);
+        });
         out["nodeCount"] = json!(nodes.len());
         out["nodes"] = Value::Array(nodes);
         out
@@ -1422,6 +1475,10 @@ impl Snapshot {
         self.authority.resolve_actor_policy(actor_id, cert_val)
     }
 
+    pub(super) fn capture_notice_certificate(&self, args: &mut Value) {
+        self.authority.capture_notice_certificate(args);
+    }
+
     pub(super) fn resolve_actor_policy_from_args(
         &self,
         actor_id: &str,
@@ -1492,7 +1549,7 @@ impl Snapshot {
                         Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
                     }
                 } else if raw_superpositions {
-                    let mut out = self.status_json().clone();
+                    let mut out = (*self.status_json()).clone();
                     out["activeSuperpositions"] = Value::Array(format_superpositions_for_mcp(
                         &self.active_superpositions,
                         &self.graph,
@@ -1503,7 +1560,7 @@ impl Snapshot {
                     ));
                     Ok(out)
                 } else {
-                    Ok(self.status_json().clone())
+                    Ok((*self.status_json()).clone())
                 }
             }
             "ket_explore" => {
@@ -1579,7 +1636,7 @@ impl Snapshot {
                 let base_status = if policy.is_some() {
                     self.status_json_with_opaque()
                 } else {
-                    self.status_json().clone()
+                    (*self.status_json()).clone()
                 };
                 let mut result = build_explore_response(
                     &base_status,
@@ -1839,9 +1896,16 @@ impl Dispatcher {
         self: &Arc<Self>,
         view: &Arc<Snapshot>,
     ) -> Result<Value, String> {
-        if let Some(cached) = view.ui_state_cache.get() {
-            return Ok(cached.clone());
+        {
+            let mut cache = view
+                .view_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = cache.get(&SnapshotViewKind::UiState) {
+                return Ok((*cached).clone());
+            }
         }
+        let t0 = Instant::now();
         let view_clone = Arc::clone(view);
         let built = self
             .query(move |ws| {
@@ -1855,7 +1919,36 @@ impl Dispatcher {
                 )
             })
             .await?;
-        Ok(view.ui_state_cache.get_or_init(|| built).clone())
+        let approx_bytes = approx_json_bytes(&built);
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(built);
+        let mut cache = view
+            .view_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&SnapshotViewKind::UiState, approx_bytes as u64, elapsed_us);
+        cache.insert(SnapshotViewKind::UiState, Arc::clone(&arc), approx_bytes);
+        Ok((*arc).clone())
+    }
+
+    pub(super) async fn memory_attribution(
+        self: &Arc<Self>,
+    ) -> Result<ket_core::WorkspaceMemoryReport, String> {
+        let view = self.snapshot();
+        let view_for_budget = Arc::clone(&view);
+        self.query(move |ws| {
+            let budgets = ws.cache_budgets();
+            view_for_budget.apply_cache_budgets(&budgets);
+            let snap_view_metrics =
+                view_for_budget.view_cache_metrics(Arc::strong_count(&view_for_budget));
+            let mut report = ws.memory_attribution();
+            let mut caches = report.caches;
+            caches.retain(|c| c.name != "snapshot_views");
+            caches.push(snap_view_metrics);
+            report = ket_core::WorkspaceMemoryReport::build(report.budgets, report.baseline, caches);
+            Ok(report)
+        })
+        .await
     }
 
     async fn query_timed<T: Send + 'static>(

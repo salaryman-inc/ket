@@ -2052,6 +2052,8 @@ pub struct KetWorkspaceServer {
     pub unsafe_unsandboxed_witnesses: bool,
     pub last_phase_timings: ket_core::PhaseTimings,
     pub(crate) search_index: SearchIndexCache,
+    cache_budgets: ket_core::WorkspaceCacheBudgets,
+    frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
 }
 
 impl KetWorkspaceServer {
@@ -2183,7 +2185,10 @@ impl KetWorkspaceServer {
         let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
+        let cache_budgets = ket_core::WorkspaceCacheBudgets::from_env();
         let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
+        search_index.set_budgets(cache_budgets);
+        object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
         let cp_start = Instant::now();
         let (genesis_graph, genesis_cp) =
             if let Some(genesis_cp) = object_store.load_checkpoint_meta("genesis")? {
@@ -2449,8 +2454,13 @@ impl KetWorkspaceServer {
             staged_webhook_events.clone(),
         )));
 
-        let verification_cache =
-            VerificationCache::open(ket_dir.join("cache"), VerificationCacheConfig::default());
+        let verification_cache = VerificationCache::open(
+            ket_dir.join("cache"),
+            VerificationCacheConfig {
+                max_bytes: cache_budgets.verification_cache_bytes,
+                ..VerificationCacheConfig::default()
+            },
+        );
         let last_persisted_log = (log_append_state.byte_len > 0 || log.sealed_len() > 0).then(
             || PersistedLogDigest {
                 entry_count: log_append_state.entry_count,
@@ -2543,7 +2553,13 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
             last_phase_timings: ket_core::PhaseTimings::default(),
             search_index,
+            cache_budgets,
+            frontier_snapshot_cache: RefCell::new(ket_core::BoundedArcLru::new(
+                cache_budgets.frontier_snapshot_bytes,
+            )),
         };
+        server.genesis_graph.apply_cache_budgets(&cache_budgets);
+        server.repo.graph.apply_cache_budgets(&cache_budgets);
 
         if let Some(st) = parsed_state {
             server.apply_persisted_state(st)?;
@@ -5434,6 +5450,7 @@ impl KetWorkspaceServer {
                 );
             }
             self.revoked_cert_ids.push(id);
+            self.verified_certs.clear();
         }
     }
 
@@ -5990,6 +6007,8 @@ impl KetWorkspaceServer {
     ) -> Result<(T, Option<(Proposal, u64)>), String> {
         let _lock = self.lock_current()?;
         let before = self.log.entries.len();
+        let before_auth_fp = self.authority_fingerprint();
+        let before_merkle = self.repo.graph.merkle_root_hex();
         self.clear_staged_webhooks();
         self.disk_revision.set(None);
         self.capture_legacy_proposals();
@@ -6011,6 +6030,12 @@ impl KetWorkspaceServer {
             self.persist_checkpoint()?;
         }
         self.last_phase_timings.storage_us += ket_core::PhaseTimings::elapsed_us(storage_start);
+        if self.authority_fingerprint() != before_auth_fp {
+            self.verified_certs.clear();
+        }
+        if self.repo.graph.merkle_root_hex() != before_merkle {
+            self.enforce_frontier_snapshot_budget();
+        }
         Ok((value, job))
     }
 
@@ -6891,14 +6916,269 @@ impl KetWorkspaceServer {
         Ok(Some(graph))
     }
 
+    /// Return the active evictable workspace cache byte budgets.
+    pub const fn cache_budgets(&self) -> ket_core::WorkspaceCacheBudgets {
+        self.cache_budgets
+    }
+
+    /// Dynamically update evictable cache byte budgets across all measured workspace caches
+    /// and immediately evict non-authoritative entries above the new limits.
+    pub fn set_cache_budgets(&mut self, budgets: ket_core::WorkspaceCacheBudgets) {
+        self.cache_budgets = budgets;
+        self.genesis_graph.apply_cache_budgets(&budgets);
+        self.repo.graph.apply_cache_budgets(&budgets);
+        for snap in self.repo.frontier_snapshots.values() {
+            snap.apply_cache_budgets(&budgets);
+        }
+        self.search_index.set_budgets(budgets);
+        if let Some(ref witness_state) = *self.cached_discovered_witnesses.borrow() {
+            witness_state.apply_cache_budgets(&budgets);
+        }
+        self.object_store
+            .set_pack_catalog_budget_bytes(budgets.pack_catalog_bytes);
+        self.frontier_snapshot_cache
+            .borrow_mut()
+            .set_max_bytes(budgets.frontier_snapshot_bytes);
+        let mut vc_cfg = self.verification_cache.config();
+        vc_cfg.max_bytes = budgets.verification_cache_bytes;
+        self.verification_cache.set_config(vc_cfg);
+        self.enforce_frontier_snapshot_budget();
+    }
+
+    /// Invalidate all non-authoritative evictable caches without touching authoritative or unsaved state.
+    pub fn invalidate_evictable_caches(&mut self) {
+        self.genesis_graph.invalidate_backing_caches();
+        self.repo.graph.invalidate_backing_caches();
+        self.search_index.invalidate();
+        if let Some(ref witness_state) = *self.cached_discovered_witnesses.borrow() {
+            witness_state.invalidate_caches();
+        }
+        self.object_store.invalidate_pack_catalog();
+        self.verified_certs.clear();
+        self.frontier_snapshot_cache.borrow_mut().invalidate_all();
+        let pinned = self.pinned_frontier_ids();
+        self.repo
+            .frontier_snapshots
+            .retain(|fid, _| pinned.contains(fid));
+    }
+
+    fn pinned_frontier_ids(&self) -> BTreeSet<FrontierId> {
+        let mut pinned = BTreeSet::new();
+        pinned.insert("F0".to_string());
+        pinned.insert(self.repo.frontier_id());
+        for patch in &self.repo.pending_patches {
+            pinned.insert(patch.base_frontier.clone());
+        }
+        for sup in &self.repo.active_superpositions {
+            for variant in &sup.variants {
+                if let Some(ref bf) = variant.base_frontier {
+                    pinned.insert(bf.clone());
+                }
+            }
+        }
+        let persisted_entries = self
+            .last_persisted_log
+            .borrow()
+            .as_ref()
+            .map_or(0, |d| d.entry_count);
+        if persisted_entries < self.log.entries.len() {
+            for fid in self.repo.frontier_snapshots.keys() {
+                pinned.insert(fid.clone());
+            }
+        }
+        pinned
+    }
+
+    fn approx_frontier_snapshot_cost(graph: &SemanticGraph) -> usize {
+        let (_, overlay_bytes) = graph.baseline_memory_bytes();
+        (overlay_bytes as usize).max(1024)
+    }
+
+    pub(crate) fn enforce_frontier_snapshot_budget(&mut self) {
+        let pinned = self.pinned_frontier_ids();
+        let mut tracker = self.frontier_snapshot_cache.borrow_mut();
+        let evictable_keys: Vec<(FrontierId, usize)> = self
+            .repo
+            .frontier_snapshots
+            .iter()
+            .filter(|(fid, _)| !pinned.contains(*fid))
+            .map(|(fid, g)| (fid.clone(), Self::approx_frontier_snapshot_cost(g)))
+            .collect();
+        for (fid, cost) in &evictable_keys {
+            if !tracker.contains_key(fid) {
+                tracker.insert(fid.clone(), Arc::new(()), *cost);
+            }
+        }
+        let mut to_remove = Vec::new();
+        for fid in self.repo.frontier_snapshots.keys() {
+            if !pinned.contains(fid) && !tracker.contains_key(fid) {
+                to_remove.push(fid.clone());
+            }
+        }
+        drop(tracker);
+        for fid in to_remove {
+            self.repo.frontier_snapshots.remove(&fid);
+        }
+    }
+
+    /// Compute complete baseline-vs-evictable-cache memory attribution for this workspace.
+    ///
+    /// Deduplicates shared `Arc` backing stores across `genesis_graph`, `repo.graph`, and
+    /// retained frontier snapshots, and never exposes source content or keys.
+    pub fn memory_attribution(&self) -> ket_core::WorkspaceMemoryReport {
+        let mut seen_graph_backings = BTreeSet::new();
+        let mut graph_dir_bytes = 0u64;
+        let mut caches: Vec<ket_core::CacheMetricsSnapshot> = Vec::new();
+
+        let mut collect_graph = |graph: &SemanticGraph| {
+            if let Some((id, _)) = graph.backing_identity() {
+                if seen_graph_backings.insert(id) {
+                    graph_dir_bytes =
+                        graph_dir_bytes.saturating_add(graph.baseline_memory_bytes().0);
+                    caches.extend(graph.backing_cache_metrics());
+                }
+            }
+        };
+        collect_graph(&self.repo.graph);
+        collect_graph(&self.genesis_graph);
+        for snap in self.repo.frontier_snapshots.values() {
+            collect_graph(snap);
+        }
+        if caches.is_empty() {
+            caches.push(ket_core::CacheMetricsSnapshot {
+                name: "graph_nodes".into(),
+                budget_bytes: self.cache_budgets.graph_node_bytes as u64,
+                shared_holders: 1,
+                ..ket_core::CacheMetricsSnapshot::default()
+            });
+            caches.push(ket_core::CacheMetricsSnapshot {
+                name: "graph_kpack_blocks".into(),
+                budget_bytes: self.cache_budgets.graph_kpack_block_bytes as u64,
+                shared_holders: 1,
+                ..ket_core::CacheMetricsSnapshot::default()
+            });
+            caches.push(ket_core::CacheMetricsSnapshot {
+                name: "graph_meta_blocks".into(),
+                budget_bytes: self.cache_budgets.graph_meta_block_bytes as u64,
+                shared_holders: 1,
+                ..ket_core::CacheMetricsSnapshot::default()
+            });
+            caches.push(ket_core::CacheMetricsSnapshot {
+                name: "graph_index_blocks".into(),
+                budget_bytes: self.cache_budgets.graph_index_bytes as u64,
+                shared_holders: 1,
+                ..ket_core::CacheMetricsSnapshot::default()
+            });
+        }
+
+        let (_, graph_overlay_bytes) = self.repo.graph.baseline_memory_bytes();
+        let search_directory_bytes = self.search_index.directory_bytes();
+        caches.extend(self.search_index.cache_metrics());
+
+        let witness_directory_bytes =
+            if let Some(ref witness_state) = *self.cached_discovered_witnesses.borrow() {
+                caches.extend(witness_state.cache_metrics(&self.cache_budgets));
+                witness_state.directory_bytes()
+            } else {
+                caches.push(ket_core::CacheMetricsSnapshot {
+                    name: "witness_blocks".into(),
+                    budget_bytes: self.cache_budgets.witness_block_bytes as u64,
+                    shared_holders: 1,
+                    ..ket_core::CacheMetricsSnapshot::default()
+                });
+                caches.push(ket_core::CacheMetricsSnapshot {
+                    name: "witness_snapshots".into(),
+                    budget_bytes: self.cache_budgets.witness_snapshot_bytes as u64,
+                    shared_holders: 1,
+                    ..ket_core::CacheMetricsSnapshot::default()
+                });
+                0
+            };
+
+        caches.push(self.object_store.pack_catalog_cache_metrics());
+        caches.push(
+            self.frontier_snapshot_cache
+                .borrow_mut()
+                .snapshot("frontier_snapshots", 1),
+        );
+        caches.push(ket_core::CacheMetricsSnapshot {
+            name: "snapshot_views".into(),
+            budget_bytes: self.cache_budgets.snapshot_view_bytes as u64,
+            shared_holders: 1,
+            ..ket_core::CacheMetricsSnapshot::default()
+        });
+        caches.push(self.verified_certs.cache_metrics());
+
+        let vc_stats = self.verification_cache.stats();
+        let vc_cfg = self.verification_cache.config();
+        let vc_total = vc_stats.hits.saturating_add(vc_stats.misses);
+        caches.push(ket_core::CacheMetricsSnapshot {
+            name: "verification_cache".into(),
+            budget_bytes: vc_cfg.max_bytes,
+            resident_bytes: vc_stats.stored_bytes,
+            pinned_resident_bytes: 0,
+            pinned_evicted_bytes: 0,
+            effective_live_bytes: vc_stats.stored_bytes,
+            entry_count: vc_stats.stored_entries,
+            pinned_entry_count: 0,
+            shared_holders: 1,
+            hits: vc_stats.hits,
+            misses: vc_stats.misses,
+            hit_rate: if vc_total > 0 {
+                vc_stats.hits as f64 / vc_total as f64
+            } else {
+                0.0
+            },
+            evictions: vc_stats.evictions,
+            pinned_evictions: 0,
+            oversized_bypasses: 0,
+            over_budget_events: u64::from(vc_stats.stored_bytes > vc_cfg.max_bytes),
+            is_over_budget: vc_stats.stored_bytes > vc_cfg.max_bytes,
+            reloads: 0,
+            reload_bytes: 0,
+            reload_us_sum: 0,
+            invalidations: 0,
+        });
+
+        let audit_log_and_dag_bytes = (self.log.entries.suffix().len() as u64)
+            .saturating_mul(1024)
+            .saturating_add((self.repo.dag.parents_by_patch.len() as u64).saturating_mul(128))
+            .saturating_add((self.repo.last_writer_by_node.len() as u64).saturating_mul(256))
+            .saturating_add((self.writer_patch_indices.borrow().len() as u64).saturating_mul(96));
+        let workspace_state_bytes = 4096u64
+            .saturating_add((self.policies.len() as u64).saturating_mul(256))
+            .saturating_add((self.repo.pending_patches.len() as u64).saturating_mul(1024))
+            .saturating_add((self.repo.active_superpositions.len() as u64).saturating_mul(1024))
+            .saturating_add((self.tracks.proposals.len() as u64).saturating_mul(512))
+            .saturating_add((self.finality.records.len() as u64).saturating_mul(256))
+            .saturating_add((self.metrics.events.len() as u64).saturating_mul(128))
+            .saturating_add((self.narrative.entries.len() as u64).saturating_mul(192))
+            .saturating_add((self.goals.len() as u64).saturating_mul(256));
+
+        let baseline = ket_core::BaselineMemoryBreakdown {
+            graph_backing_directory_bytes: graph_dir_bytes,
+            graph_overlay_bytes,
+            search_directory_bytes,
+            witness_directory_bytes,
+            audit_log_and_dag_bytes,
+            workspace_state_bytes,
+            total_baseline_bytes: 0,
+        };
+        ket_core::WorkspaceMemoryReport::build(self.cache_budgets, baseline, caches)
+    }
+
     /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from
     /// genesis through the signed audit log on demand when an intermediate snapshot was not
-    /// cached at startup.
+    /// cached at startup or was evicted under budget pressure.
     pub(crate) fn ensure_frontier_snapshot(
         &mut self,
         frontier: &str,
     ) -> Result<Option<SemanticGraph>, String> {
         if let Some(graph) = self.repo.graph_at_frontier(frontier) {
+            let fid = frontier.to_string();
+            if !self.pinned_frontier_ids().contains(&fid) {
+                let _ = self.frontier_snapshot_cache.borrow_mut().get(&fid);
+            }
             return Ok(Some(graph.clone()));
         }
         if frontier == self.repo.frontier_id() {
@@ -6923,6 +7203,7 @@ impl KetWorkspaceServer {
                 .insert("F0".to_string(), graph.clone());
             return Ok(Some(graph));
         }
+        let t0 = Instant::now();
         let all_entries = self.log.entries_from(0)?;
         let mut patches = all_entries
             .iter()
@@ -6949,11 +7230,17 @@ impl KetWorkspaceServer {
             let (next_graph, _) =
                 ket_lang::replay_frontier_batch_on_graph(&self.registry, &graph, &batch)?;
             graph = next_graph.with_store_root(&self.store_root);
-            self.repo
-                .frontier_snapshots
-                .entry(next)
-                .or_insert_with(|| graph.clone());
+            if step == target_idx {
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let cost = Self::approx_frontier_snapshot_cost(&graph);
+                let mut tracker = self.frontier_snapshot_cache.borrow_mut();
+                tracker.record_miss(&next, cost as u64, elapsed_us);
+                tracker.insert(next.clone(), Arc::new(()), cost);
+                drop(tracker);
+                self.repo.frontier_snapshots.insert(next, graph.clone());
+            }
         }
+        self.enforce_frontier_snapshot_budget();
         Ok(Some(graph))
     }
 
@@ -7408,14 +7695,21 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn discovered_witnesses_cached(&self) -> Result<Arc<DiscoveredWitnessIndex>, String> {
+        let mut slot = self.cached_discovered_witnesses.borrow_mut();
+        let was_empty = slot.is_none();
         let (index, _) = witness_index::resolve_live_index(
-            &mut self.cached_discovered_witnesses.borrow_mut(),
+            &mut slot,
             &self.store_root,
             &self.registry,
             &self.repo.graph,
             &self.genesis_graph,
             &self.repo.frontier_snapshots,
         )?;
+        if was_empty {
+            if let Some(ref st) = *slot {
+                st.apply_cache_budgets(&self.cache_budgets);
+            }
+        }
         Ok(index)
     }
 
@@ -7423,15 +7717,23 @@ impl KetWorkspaceServer {
         &self,
         target_graph: &SemanticGraph,
     ) -> Result<Arc<DiscoveredWitnessIndex>, String> {
-        witness_index::resolve_for_graph(
-            &mut self.cached_discovered_witnesses.borrow_mut(),
+        let mut slot = self.cached_discovered_witnesses.borrow_mut();
+        let was_empty = slot.is_none();
+        let idx = witness_index::resolve_for_graph(
+            &mut slot,
             &self.store_root,
             &self.registry,
             &self.repo.graph,
             target_graph,
             &self.genesis_graph,
             &self.repo.frontier_snapshots,
-        )
+        )?;
+        if was_empty {
+            if let Some(ref st) = *slot {
+                st.apply_cache_budgets(&self.cache_budgets);
+            }
+        }
+        Ok(idx)
     }
 
     fn record_submission_outcome(
@@ -7714,31 +8016,28 @@ impl KetWorkspaceServer {
                     return Ok(result);
                 }
                 let integrity = self.log.verify_integrity(Some(&self.keys));
-                let nodes: Vec<Value> = self
-                    .repo
-                    .graph
-                    .nodes
-                    .values()
-                    .filter(|n| !n.is_opaque_scope() || actor_policy.is_some())
-                    .map(|n| {
-                        let mut item = json!({
-                            "id": n.id,
-                            "symbol": format!("{}::{}", n.module, n.name),
-                            "module": n.module,
-                            "name": n.name,
-                            "kind": n.kind,
-                            "language": n.language,
-                            "filePath": discovery::effective_file_path(n),
-                            "signature": n.contract.signature,
-                        });
-                        if n.is_confidential() {
-                            item["redacted"] = json!(true);
-                            item["confidentialityMode"] =
-                                json!(n.confidentiality_mode().as_str());
-                        }
-                        item
-                    })
-                    .collect();
+                let mut nodes: Vec<Value> = Vec::new();
+                self.repo.graph.visit_all_node_metas(|n| {
+                    if n.is_opaque_scope() && actor_policy.is_none() {
+                        return;
+                    }
+                    let mut item = json!({
+                        "id": n.id,
+                        "symbol": format!("{}::{}", n.module, n.name),
+                        "module": n.module,
+                        "name": n.name,
+                        "kind": n.kind,
+                        "language": n.language,
+                        "filePath": discovery::effective_file_path_meta(n),
+                        "signature": n.contract.signature,
+                    });
+                    if n.is_confidential() {
+                        item["redacted"] = json!(true);
+                        item["confidentialityMode"] =
+                            json!(n.confidentiality_mode().as_str());
+                    }
+                    nodes.push(item);
+                });
                 let counterexamples: BTreeMap<String, &CounterexampleTrace> = self
                     .finality
                     .records
@@ -8001,12 +8300,10 @@ impl KetWorkspaceServer {
                     .filter(|s| !s.is_empty())
                     .map_or_else(|| "F0".to_string(), String::from);
                 let from_graph = self
-                    .repo
-                    .graph_at_frontier(&from_frontier)
+                    .ensure_frontier_snapshot(&from_frontier)?
                     .ok_or_else(|| format!("Unknown fromFrontier: {from_frontier}"))?;
                 let to_graph = self
-                    .repo
-                    .graph_at_frontier(&to_frontier)
+                    .ensure_frontier_snapshot(&to_frontier)?
                     .ok_or_else(|| format!("Unknown toFrontier: {to_frontier}"))?;
 
                 let mut all_ids: BTreeSet<String> =
@@ -8028,10 +8325,10 @@ impl KetWorkspaceServer {
                         continue;
                     }
                     let before_code = before
-                        .map(|n| render_safe_node_code(n, from_graph))
+                        .map(|n| render_safe_node_code(n, &from_graph))
                         .transpose()?;
                     let after_code = after
-                        .map(|n| render_safe_node_code(n, to_graph))
+                        .map(|n| render_safe_node_code(n, &to_graph))
                         .transpose()?;
                     let status = match (before, after) {
                         (None, Some(_)) => "added",
@@ -10538,6 +10835,7 @@ impl KetWorkspaceServer {
                 "ok": true,
                 "summary": self.metrics.summarize(),
                 "verificationCache": self.verification_cache.stats(),
+                "memoryAttribution": self.memory_attribution(),
             })),
             "ket_migration_register" => self.tool_migration_register(args),
             "ket_migration_verify" => self.tool_migration_verify(args),

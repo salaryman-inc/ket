@@ -1281,6 +1281,30 @@ impl ContentObjectStore {
         &self.store_root
     }
 
+    /// Update the byte budget for the loaded `.kpack` index catalog.
+    pub fn set_pack_catalog_budget_bytes(&self, max_bytes: usize) {
+        self.pack_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(max_bytes);
+    }
+
+    /// Return evictable cache metrics for the `.kpack` index catalog.
+    pub fn pack_catalog_cache_metrics(&self) -> ket_core::CacheMetricsSnapshot {
+        self.pack_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache_metrics(Arc::strong_count(&self.pack_catalog))
+    }
+
+    /// Invalidate the in-memory `.kpack` index catalog.
+    pub fn invalidate_pack_catalog(&self) {
+        self.pack_catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
     /// Content-addressed `SHA-512` chunk and manifest store under `.ket/objects/chunks/`.
     pub const fn chunk_store(&self) -> &ChunkStore {
         &self.chunks
@@ -1704,7 +1728,7 @@ impl ContentObjectStore {
                     let node = nodes[idx];
                     let is_secret = node.is_confidential() || node.kind.is_secret();
                     if !is_secret {
-                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes) {
+                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes)? {
                             covering_packs.insert(pack.pack_id.clone());
                             deduplicated_blobs += 1;
                             headers.push(header);
@@ -1819,7 +1843,10 @@ impl ContentObjectStore {
             let exists_in_pack = !(node.is_confidential() || node.kind.is_secret())
                 && catalog_guard
                     .as_ref()
-                    .is_some_and(|c| c.contains_hash(&sha_bytes));
+                    .map(|c| c.find_pack_for_hash(&sha_bytes))
+                    .transpose()?
+                    .flatten()
+                    .is_some();
             let needs_write = !exists_in_pack
                 && !queued_paths.contains(&json_path)
                 && !loose_exists_on_disk(&blob_hash, &json_path);
@@ -1996,7 +2023,7 @@ impl ContentObjectStore {
         let mut extra_nodes = Vec::new();
         for (id, header) in &checkpoint.node_headers {
             let hash_bytes = decode_sha384_hex(&header.blob_hash)?;
-            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes) {
+            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes)? {
                 packs.insert(pack.pack_id.clone());
             } else if let Some(node) = graph.get_node(id) {
                 extra_nodes.push(Self::stored_node(node));
