@@ -2607,6 +2607,7 @@ impl ContentObjectStore {
                                 &merkle_root_hex,
                                 prepared,
                                 direct_layout,
+                                graph,
                             )
                         }
                         (Some(direct_layout), None) => {
