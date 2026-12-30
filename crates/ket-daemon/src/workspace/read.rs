@@ -1,6 +1,6 @@
 use super::discovery::{
-    collect_direct_callees, collect_direct_callers, effective_file_path, normalize_rel_path,
-    resolve_snapshot_for_cursor, ReferenceLink, SnapshotCursor,
+    collect_direct_callees_meta, collect_direct_callers_meta, effective_file_path_meta,
+    normalize_rel_path, resolve_snapshot_for_cursor, ReferenceLink, SnapshotCursor,
 };
 use super::superposition::{
     format_superpositions_for_mcp, render_superposition, serialize_raw_superpositions,
@@ -8,7 +8,7 @@ use super::superposition::{
 use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
     extract_contract_refs, CausalConflict, FinalityController, FrontierId, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SuperpositionNode, WitnessIndex,
+    SemanticGraph, SemanticNode, SemanticNodeMeta, SuperpositionNode, WitnessIndex,
 };
 use ket_crypto::{
     canonical_read_payload, canonical_read_target, is_grouped_read_args, ActorKeyPair,
@@ -154,10 +154,10 @@ fn is_suite_source_denied(
     };
     let path = rest.split(':').next().unwrap_or(rest);
     let norm = normalize_rel_path(path);
-    graph.nodes.values().any(|candidate| {
-        effective_file_path(candidate).as_deref() == Some(norm.as_str())
-            && classify_node_read_access(candidate, Some(pol)) == NodeReadAccess::Denied
-    })
+    graph
+        .get_node_metas_by_file(&norm)
+        .iter()
+        .any(|candidate| classify_node_meta_read_access(candidate, Some(pol)) == NodeReadAccess::Denied)
 }
 
 #[derive(Debug, Clone)]
@@ -193,17 +193,17 @@ pub(crate) fn resolve_symbol_alias(graph: &SemanticGraph, symbol: &str) -> Optio
         return Some(symbol.to_string());
     }
     if let Some((module, name)) = symbol.split_once("::") {
-        if let Some(node) = graph.find_by_module_and_name_arc(module, name) {
-            return Some(node.id.clone());
+        if let Some(meta) = graph.find_meta_by_module_and_name(module, name) {
+            return Some(meta.id.clone());
         }
         return graph
-            .get_nodes_by_module_arc(module)
+            .get_node_metas_by_module(module)
             .into_iter()
             .find(|n| n.previous_names.iter().any(|prev| prev == name))
             .map(|n| n.id.clone());
     }
     graph
-        .find_by_name_arc(symbol)
+        .find_metas_by_name(symbol)
         .into_iter()
         .next()
         .map(|n| n.id.clone())
@@ -231,6 +231,47 @@ pub(crate) enum NodeReadAccess {
     ContractStub,
     RedactedSecret,
     Denied,
+}
+
+/// Evaluate whether `policy` permits reading lightweight `meta` in full, as a public contract
+/// stub, as a schema-only redacted secret, or denies visibility completely — strictly before any
+/// heavy body is decoded from disk.
+pub(crate) fn classify_node_meta_read_access(
+    meta: &SemanticNodeMeta,
+    policy: Option<&CapabilityPolicy>,
+) -> NodeReadAccess {
+    if let Some(scope_id) = meta.confidentiality_scope() {
+        if meta.is_opaque_scope() {
+            return match policy {
+                Some(p) if p.allows_secret_scope(scope_id) => NodeReadAccess::ContractStub,
+                _ => NodeReadAccess::Denied,
+            };
+        }
+        if meta.is_body_only() {
+            if let Some(p) = policy {
+                if !p.allows_read_module(&meta.module) {
+                    return NodeReadAccess::Denied;
+                }
+            }
+            return NodeReadAccess::ContractStub;
+        }
+    }
+    if meta.kind.is_secret() {
+        if let Some(p) = policy {
+            if let Some(ref sm) = meta.secret_meta {
+                if !p.allows_secret_scope(&sm.scope_id) {
+                    return NodeReadAccess::Denied;
+                }
+            }
+        }
+        return NodeReadAccess::RedactedSecret;
+    }
+    if let Some(p) = policy {
+        if !p.allows_read_module(&meta.module) {
+            return NodeReadAccess::Denied;
+        }
+    }
+    NodeReadAccess::Full
 }
 
 /// Evaluate whether `policy` permits reading `node` in full, as a public contract stub, as a
@@ -271,6 +312,46 @@ pub(crate) fn classify_node_read_access(
         }
     }
     NodeReadAccess::Full
+}
+
+/// Render caller-safe code directly from [`SemanticNodeMeta`] for `OpaqueScope`, `BodyOnly`, and
+/// `Secret` nodes without decoding heavy bodies. Returns `Ok(None)` for public nodes whose full
+/// body must be materialized on demand.
+pub(crate) fn render_safe_node_code_from_meta(
+    meta: &SemanticNodeMeta,
+    graph: &SemanticGraph,
+) -> Result<Option<String>, String> {
+    if meta.is_opaque_scope() {
+        return Ok(Some(format!(
+            "/* opaque_scope:{} */",
+            meta.confidentiality_envelope_sha512.as_deref().unwrap_or("")
+        )));
+    }
+    if meta.is_body_only() {
+        return ket_lang::render_node_meta_contract_stub(meta, graph).map(Some);
+    }
+    if meta.kind.is_secret() {
+        return Ok(Some(meta.secret_meta.as_deref().map_or_else(
+            || format!("{}=<REDACTED>", meta.name),
+            ket_core::SecretMetaSummary::redacted_schema_view,
+        )));
+    }
+    Ok(None)
+}
+
+/// Render caller-safe code for `meta`, decoding the full `SemanticNode` body from `graph` only
+/// when `meta` is a public node that genuinely requires body bytes.
+pub(crate) fn render_safe_code_for_meta(
+    meta: &SemanticNodeMeta,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    if let Some(redacted_or_stub) = render_safe_node_code_from_meta(meta, graph)? {
+        return Ok(redacted_or_stub);
+    }
+    let node = graph
+        .try_get_node_arc(&meta.id)?
+        .ok_or_else(|| format!("Node not found: {}", meta.id))?;
+    ket_core::render_node_body(&node, graph)
 }
 
 /// Render the caller-safe view of a [`SemanticNode`] (contract stub for `BodyOnly`,
@@ -316,14 +397,14 @@ pub(crate) fn filter_status_payload_for_policy(
             let Some(nid) = entry["id"].as_str() else {
                 return false;
             };
-            let Some(node) = graph.get_node_arc(nid) else {
+            let Some(meta) = graph.get_node_meta(nid) else {
                 return false;
             };
-            match classify_node_read_access(&node, Some(policy)) {
+            match classify_node_meta_read_access(&meta, Some(policy)) {
                 NodeReadAccess::Denied => false,
                 NodeReadAccess::ContractStub => {
                     entry["redacted"] = json!(true);
-                    entry["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+                    entry["confidentialityMode"] = json!(meta.confidentiality_mode().as_str());
                     true
                 }
                 NodeReadAccess::RedactedSecret => {
@@ -348,10 +429,10 @@ pub(crate) fn filter_status_payload_for_policy(
             let Some(nid) = sup["nodeId"].as_str() else {
                 return false;
             };
-            let Some(node) = graph.get_node_arc(nid) else {
+            let Some(meta) = graph.get_node_meta(nid) else {
                 return false;
             };
-            match classify_node_read_access(&node, Some(policy)) {
+            match classify_node_meta_read_access(&meta, Some(policy)) {
                 NodeReadAccess::Denied => false,
                 NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret => {
                     if sup.get("base").is_some_and(Value::is_string) {
@@ -385,8 +466,8 @@ pub(crate) fn filter_status_payload_for_policy(
         conflicts.retain(|c| {
             let target_id = c["assumption"]["nodeId"].as_str();
             target_id.is_none_or(|nid| {
-                graph.get_node_arc(nid).is_none_or(|n| {
-                    classify_node_read_access(&n, Some(policy)) != NodeReadAccess::Denied
+                graph.get_node_meta(nid).is_none_or(|n| {
+                    classify_node_meta_read_access(&n, Some(policy)) != NodeReadAccess::Denied
                 })
             })
         });
@@ -419,8 +500,8 @@ pub(crate) fn filter_status_payload_for_policy(
                 targets.is_none_or(|ts| {
                     !ts.iter().any(|tid| {
                         tid.as_str().is_some_and(|nid| {
-                            graph.get_node_arc(nid).is_some_and(|n| {
-                                classify_node_read_access(&n, Some(policy))
+                            graph.get_node_meta(nid).is_some_and(|n| {
+                                classify_node_meta_read_access(&n, Some(policy))
                                     == NodeReadAccess::Denied
                             })
                         })
@@ -455,14 +536,14 @@ pub(crate) fn filter_ui_state_for_policy(
             let Some(nid) = entry["id"].as_str() else {
                 return false;
             };
-            let Some(node) = graph.get_node_arc(nid) else {
+            let Some(meta) = graph.get_node_meta(nid) else {
                 return false;
             };
-            match classify_node_read_access(&node, Some(policy)) {
+            match classify_node_meta_read_access(&meta, Some(policy)) {
                 NodeReadAccess::Denied => false,
                 NodeReadAccess::ContractStub => {
                     entry["redacted"] = json!(true);
-                    entry["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+                    entry["confidentialityMode"] = json!(meta.confidentiality_mode().as_str());
                     true
                 }
                 NodeReadAccess::RedactedSecret => {
@@ -479,10 +560,10 @@ pub(crate) fn filter_ui_state_for_policy(
             let Some(nid) = sup["nodeId"].as_str() else {
                 return false;
             };
-            let Some(node) = graph.get_node_arc(nid) else {
+            let Some(meta) = graph.get_node_meta(nid) else {
                 return false;
             };
-            match classify_node_read_access(&node, Some(policy)) {
+            match classify_node_meta_read_access(&meta, Some(policy)) {
                 NodeReadAccess::Denied => false,
                 NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret => {
                     sup["baseCode"] = json!("<REDACTED>");
@@ -502,8 +583,8 @@ pub(crate) fn filter_ui_state_for_policy(
         conflicts.retain(|c| {
             let target_id = c["assumption"]["nodeId"].as_str();
             target_id.is_none_or(|nid| {
-                graph.get_node_arc(nid).is_none_or(|n| {
-                    classify_node_read_access(&n, Some(policy)) != NodeReadAccess::Denied
+                graph.get_node_meta(nid).is_none_or(|n| {
+                    classify_node_meta_read_access(&n, Some(policy)) != NodeReadAccess::Denied
                 })
             })
         });
@@ -525,16 +606,17 @@ pub(crate) fn filter_ui_state_for_policy(
                 .and_then(Value::as_object_mut)
             {
                 summaries.retain(|id, _| {
-                    graph.get_node_arc(id).is_some_and(|n| {
-                        classify_node_read_access(&n, Some(policy)) == NodeReadAccess::Full
+                    graph.get_node_meta(id).is_some_and(|n| {
+                        classify_node_meta_read_access(&n, Some(policy)) == NodeReadAccess::Full
                     })
                 });
             }
             let visible = entry["mutatedNodes"].as_array().is_none_or(|ids| {
                 ids.iter().all(|v| {
                     v.as_str().is_none_or(|nid| {
-                        graph.get_node_arc(nid).is_none_or(|n| {
-                            classify_node_read_access(&n, Some(policy)) != NodeReadAccess::Denied
+                        graph.get_node_meta(nid).is_none_or(|n| {
+                            classify_node_meta_read_access(&n, Some(policy))
+                                != NodeReadAccess::Denied
                         })
                     })
                 })
@@ -928,13 +1010,13 @@ impl ReadTracking {
                 missing_refs.push(raw_ref.clone());
                 continue;
             };
-            let Some(node) = snap_graph.get_node_arc(&node_id) else {
+            let Some(meta) = snap_graph.try_get_node_meta(&node_id)? else {
                 missing_refs.push(raw_ref.clone());
                 continue;
             };
-            let access = classify_node_read_access(&node, policy_opt);
+            let access = classify_node_meta_read_access(&meta, policy_opt);
             if access == NodeReadAccess::Denied {
-                let reason = denied_read_reason(&node);
+                let reason = denied_read_reason_meta(&meta);
                 if first_denied_reason.is_none() {
                     first_denied_reason = Some(reason);
                 }
@@ -945,7 +1027,7 @@ impl ReadTracking {
                 filtered = true;
                 continue;
             }
-            permitted_seeds.insert(node.id.clone(), access);
+            permitted_seeds.insert(meta.id.clone(), access);
         }
 
         if permitted_seeds.is_empty() {
@@ -980,7 +1062,7 @@ impl ReadTracking {
         for current_depth in 0..depth {
             let mut next_layer_set: BTreeSet<NodeId> = BTreeSet::new();
             for uid in &current_layer {
-                let Some(u_node) = snap_graph.get_node_arc(uid) else {
+                let Some(u_meta) = snap_graph.try_get_node_meta(uid)? else {
                     continue;
                 };
                 let u_access = candidates
@@ -989,22 +1071,24 @@ impl ReadTracking {
 
                 if direction.includes_callees() {
                     if u_access == NodeReadAccess::Full
-                        && has_non_opaque_denied_callee(snap_graph, &u_node, policy_opt)
+                        && has_non_opaque_denied_callee_meta(snap_graph, &u_meta, policy_opt)
                     {
                         filtered = true;
                     }
-                    for link in collect_direct_callees(snap_graph, &u_node, u_access, policy_opt) {
-                        let Some(neighbor) = snap_graph.get_node_arc(&link.node_id) else {
+                    for link in
+                        collect_direct_callees_meta(snap_graph, &u_meta, u_access, policy_opt)
+                    {
+                        let Some(neighbor) = snap_graph.try_get_node_meta(&link.node_id)? else {
                             continue;
                         };
-                        let n_access = classify_node_read_access(&neighbor, policy_opt);
+                        let n_access = classify_node_meta_read_access(&neighbor, policy_opt);
                         if n_access == NodeReadAccess::Denied {
                             continue;
                         }
                         if let Some(existing) = candidates.get_mut(&neighbor.id) {
                             if existing.distance == current_depth + 1 {
                                 existing.as_callee = true;
-                                existing.discovered_from.insert(u_node.id.clone());
+                                existing.discovered_from.insert(u_meta.id.clone());
                                 existing.edge_kinds.extend(link.edge_kinds);
                                 if existing.via_resource.is_none() {
                                     existing.via_resource = link.via_resource;
@@ -1014,7 +1098,7 @@ impl ReadTracking {
                             expansion_capped = true;
                         } else {
                             let mut from = BTreeSet::new();
-                            from.insert(u_node.id.clone());
+                            from.insert(u_meta.id.clone());
                             candidates.insert(
                                 neighbor.id.clone(),
                                 ExpandedCandidate {
@@ -1035,21 +1119,21 @@ impl ReadTracking {
                 }
 
                 if direction.includes_callers() {
-                    if has_non_opaque_denied_caller(snap_graph, &u_node, policy_opt) {
+                    if has_non_opaque_denied_caller_meta(snap_graph, &u_meta, policy_opt) {
                         filtered = true;
                     }
-                    for link in collect_direct_callers(snap_graph, &u_node, policy_opt) {
-                        let Some(neighbor) = snap_graph.get_node_arc(&link.node_id) else {
+                    for link in collect_direct_callers_meta(snap_graph, &u_meta, policy_opt) {
+                        let Some(neighbor) = snap_graph.try_get_node_meta(&link.node_id)? else {
                             continue;
                         };
-                        let n_access = classify_node_read_access(&neighbor, policy_opt);
+                        let n_access = classify_node_meta_read_access(&neighbor, policy_opt);
                         if n_access == NodeReadAccess::Denied {
                             continue;
                         }
                         if let Some(existing) = candidates.get_mut(&neighbor.id) {
                             if existing.distance == current_depth + 1 {
                                 existing.as_caller = true;
-                                existing.discovered_from.insert(u_node.id.clone());
+                                existing.discovered_from.insert(u_meta.id.clone());
                                 existing.edge_kinds.extend(link.edge_kinds);
                                 if existing.via_resource.is_none() {
                                     existing.via_resource = link.via_resource;
@@ -1059,7 +1143,7 @@ impl ReadTracking {
                             expansion_capped = true;
                         } else {
                             let mut from = BTreeSet::new();
-                            from.insert(u_node.id.clone());
+                            from.insert(u_meta.id.clone());
                             candidates.insert(
                                 neighbor.id.clone(),
                                 ExpandedCandidate {
@@ -1089,7 +1173,7 @@ impl ReadTracking {
 
         let mut ordered: Vec<ExpandedCandidate> = candidates.into_values().collect();
         ordered.sort_by_cached_key(|c| {
-            snap_graph.get_node_arc(&c.node_id).map_or_else(
+            snap_graph.get_node_meta(&c.node_id).map_or_else(
                 || (c.distance, String::new(), String::new(), c.node_id.clone()),
                 |n| (c.distance, n.module.clone(), n.name.clone(), n.id.clone()),
             )
@@ -1107,7 +1191,7 @@ impl ReadTracking {
 
         let total_matching = ordered.len();
         let offset = snap.offset;
-        let mut page_nodes: Vec<(Arc<SemanticNode>, NodeReadAccess)> = Vec::new();
+        let mut page_nodes: Vec<(Arc<SemanticNodeMeta>, NodeReadAccess)> = Vec::new();
         let mut page_items: Vec<Value> = Vec::new();
         let mut used_bytes: usize = 0;
         let mut truncation_reason: Option<&'static str> = None;
@@ -1117,7 +1201,7 @@ impl ReadTracking {
                 truncation_reason = Some("limit");
                 break;
             }
-            let Some(node) = snap_graph.get_node_arc(&candidate.node_id) else {
+            let Some(meta) = snap_graph.try_get_node_meta(&candidate.node_id)? else {
                 continue;
             };
             let include_item_code = match code_mode {
@@ -1127,10 +1211,10 @@ impl ReadTracking {
             };
             let item = format_grouped_item(
                 snap_graph,
-                &node,
+                &meta,
                 candidate,
                 include_item_code,
-                sup_ids.contains(node.id.as_str()),
+                sup_ids.contains(meta.id.as_str()),
             )?;
             let item_bytes = serde_json::to_string(&item).map_or(0, |s| s.len());
             if !page_items.is_empty() && used_bytes.saturating_add(item_bytes) > max_bytes {
@@ -1138,7 +1222,7 @@ impl ReadTracking {
                 break;
             }
             used_bytes = used_bytes.saturating_add(item_bytes);
-            page_nodes.push((node, candidate.access));
+            page_nodes.push((meta, candidate.access));
             page_items.push(item);
         }
 
@@ -1252,24 +1336,17 @@ impl ReadTracking {
     {
         let node_id = resolve_symbol_alias(graph, raw_ref)
             .ok_or_else(|| format!("Node not found: {raw_ref}"))?;
-        let node_arc = graph
-            .get_node_arc(&node_id)
+        let meta_arc = graph
+            .try_get_node_meta(&node_id)?
             .ok_or_else(|| format!("Node not found: {node_id}"))?;
-        let node = node_arc.as_ref();
+        let meta = meta_arc.as_ref();
 
-        let access = classify_node_read_access(node, policy_opt);
+        let access = classify_node_meta_read_access(meta, policy_opt);
         if access == NodeReadAccess::Denied {
-            let reason = if node.is_opaque_scope() {
-                "opaque_scope_read_denied"
-            } else if node.kind.is_secret() {
-                "secret_scope_read_denied"
-            } else {
-                "read_module_denied"
-            };
-            return Ok(reject_read(reason, None));
+            return Ok(reject_read(denied_read_reason_meta(meta), None));
         }
 
-        let rendered = render_safe_node_code(node, graph)?;
+        let rendered = render_safe_code_for_meta(meta, graph)?;
 
         let read_tracked = match verify_signed_read(
             sig_opt,
@@ -1293,30 +1370,30 @@ impl ReadTracking {
             "ok": true,
             "frontier": frontier,
             "baseFrontier": frontier,
-            "nodeId": node.id,
-            "symbol": format!("{}::{}", node.module, node.name),
-            "module": node.module,
-            "file": effective_file_path(node),
-            "kind": node.kind,
-            "language": node.language,
-            "signature": node.contract.signature,
+            "nodeId": meta.id,
+            "symbol": format!("{}::{}", meta.module, meta.name),
+            "module": meta.module,
+            "file": effective_file_path_meta(meta),
+            "kind": meta.kind,
+            "language": meta.language,
+            "signature": meta.contract.signature,
             "code": rendered,
             "readTracked": read_tracked,
         });
         if access == NodeReadAccess::ContractStub {
             out["redacted"] = json!(true);
-            out["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
-            if let Some(scope_id) = node.confidentiality_scope() {
+            out["confidentialityMode"] = json!(meta.confidentiality_mode().as_str());
+            if let Some(scope_id) = meta.confidentiality_scope() {
                 out["scopeId"] = json!(scope_id);
             }
-        } else if node.kind.is_secret() {
+        } else if meta.kind.is_secret() {
             out["redacted"] = json!(true);
-            if let Some(ref meta) = node.secret_metadata {
-                out["scopeId"] = json!(meta.scope_id);
-                out["valueKind"] = json!(meta.value_kind);
-                out["requiredEnvs"] = json!(meta.required_envs);
-                out["configuredEnvs"] = json!(meta.encrypted_values.keys().collect::<Vec<_>>());
-                out["clientExposed"] = json!(meta.client_exposed);
+            if let Some(ref sm) = meta.secret_meta {
+                out["scopeId"] = json!(sm.scope_id);
+                out["valueKind"] = json!(sm.value_kind);
+                out["requiredEnvs"] = json!(sm.required_envs);
+                out["configuredEnvs"] = json!(sm.configured_envs);
+                out["clientExposed"] = json!(sm.client_exposed);
             }
         }
 
@@ -1324,7 +1401,7 @@ impl ReadTracking {
             let discovered = resolve_discovered(graph)?;
             let (has_sup, ctx_json) = build_symbol_context(
                 graph,
-                node,
+                meta,
                 access,
                 policy_opt,
                 context_data,
@@ -1351,29 +1428,21 @@ impl ReadTracking {
         policy_opt: Option<&CapabilityPolicy>,
         context_data: ReadContextRef<'_>,
     ) -> Result<Value, String> {
-        let (view_kind, raw_target, matched_nodes, canonical_target_label) =
+        let (view_kind, raw_target, matched_metas, canonical_target_label) =
             if let Some(raw_file) = file_arg {
                 let norm = normalize_rel_path(raw_file);
-                let mut exact: Vec<&SemanticNode> = graph
-                    .nodes
-                    .values()
-                    .filter(|n| effective_file_path(n).as_deref() == Some(norm.as_str()))
-                    .collect();
+                let mut exact = graph.get_node_metas_by_file(&norm);
                 let resolved_path = if exact.is_empty() {
                     let suffix = format!("/{norm}");
-                    let mut suffix_paths: BTreeSet<String> = BTreeSet::new();
-                    let mut suffix_nodes: Vec<&SemanticNode> = Vec::new();
-                    for n in graph.nodes.values() {
-                        if let Some(fp) = effective_file_path(n) {
-                            if fp.ends_with(&suffix) {
-                                suffix_paths.insert(fp);
-                                suffix_nodes.push(n);
-                            }
-                        }
-                    }
+                    let suffix_paths: Vec<String> = graph
+                        .get_files()
+                        .into_iter()
+                        .filter(|fp| fp.ends_with(&suffix))
+                        .collect();
                     if suffix_paths.len() == 1 {
-                        exact = suffix_nodes;
-                        suffix_paths.into_iter().next().unwrap_or(norm)
+                        let matched_fp = suffix_paths.into_iter().next().unwrap_or(norm);
+                        exact = graph.get_node_metas_by_file(&matched_fp);
+                        matched_fp
                     } else {
                         norm
                     }
@@ -1392,15 +1461,20 @@ impl ReadTracking {
             } else if let Some(raw_module) = module_arg {
                 let norm_dunder = raw_module.replace('/', "__").replace("::", "__");
                 let norm_slash = raw_module.replace("__", "/").replace("::", "/");
-                let matched: Vec<&SemanticNode> = graph
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        n.module == raw_module
-                            || n.module == norm_dunder
-                            || n.module.replace("__", "/") == norm_slash
-                    })
-                    .collect();
+                let mut matched = graph.get_node_metas_by_module(raw_module);
+                if matched.is_empty() && norm_dunder != raw_module {
+                    matched = graph.get_node_metas_by_module(&norm_dunder);
+                }
+                if matched.is_empty() {
+                    for candidate_mod in graph.get_modules() {
+                        if candidate_mod == raw_module
+                            || candidate_mod == norm_dunder
+                            || candidate_mod.replace("__", "/") == norm_slash
+                        {
+                            matched.extend(graph.get_node_metas_by_module(&candidate_mod));
+                        }
+                    }
+                }
                 if matched.is_empty() {
                     return Err(format!("Module not found: {raw_module}"));
                 }
@@ -1415,22 +1489,22 @@ impl ReadTracking {
                 return Err("ket_read requires nodeId, symbol, file, or module".to_string());
             };
 
-        let mut visible: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
+        let mut visible: Vec<(&SemanticNodeMeta, NodeReadAccess)> = Vec::new();
         let mut denied_opaque = false;
         let mut denied_secret = false;
         let mut denied_count = 0usize;
 
-        for node in matched_nodes {
-            let access = classify_node_read_access(node, policy_opt);
+        for meta in &matched_metas {
+            let access = classify_node_meta_read_access(meta, policy_opt);
             if access == NodeReadAccess::Denied {
                 denied_count += 1;
-                if node.is_opaque_scope() {
+                if meta.is_opaque_scope() {
                     denied_opaque = true;
-                } else if node.kind.is_secret() {
+                } else if meta.kind.is_secret() {
                     denied_secret = true;
                 }
             } else {
-                visible.push((node, access));
+                visible.push((meta.as_ref(), access));
             }
         }
 
@@ -1447,8 +1521,8 @@ impl ReadTracking {
 
         let access_by_id: BTreeMap<&str, NodeReadAccess> =
             visible.iter().map(|(n, a)| (n.id.as_str(), *a)).collect();
-        let raw_visible_refs: Vec<&SemanticNode> = visible.iter().map(|(n, _)| *n).collect();
-        let ordered = graph.order_module_nodes(&raw_visible_refs);
+        let raw_visible_refs: Vec<&SemanticNodeMeta> = visible.iter().map(|(n, _)| *n).collect();
+        let ordered = graph.order_module_node_metas(&raw_visible_refs);
 
         let sup_ids: BTreeSet<&str> = context_data
             .active_superpositions
@@ -1457,7 +1531,13 @@ impl ReadTracking {
             .collect();
 
         let (numbered_code, line_count, symbols, any_redacted, any_superposition) =
-            project_nodes_with_line_numbers(graph, &ordered, &access_by_id, policy_opt, &sup_ids)?;
+            project_node_metas_with_line_numbers(
+                graph,
+                &ordered,
+                &access_by_id,
+                policy_opt,
+                &sup_ids,
+            )?;
 
         let read_tracked_actor = match verify_signed_read(
             sig_opt,
@@ -1486,7 +1566,7 @@ impl ReadTracking {
         };
 
         let primary = ordered[0];
-        let resolved_file = ordered.iter().find_map(|n| effective_file_path(n));
+        let resolved_file = ordered.iter().find_map(|n| effective_file_path_meta(n));
         let mut out = json!({
             "ok": true,
             "view": view_kind,
@@ -1595,14 +1675,14 @@ fn verify_signed_read<'a>(
 }
 
 fn format_ref_summary(graph: &SemanticGraph, link: &ReferenceLink) -> Option<Value> {
-    let node = graph.get_node_arc(&link.node_id)?;
+    let meta = graph.get_node_meta(&link.node_id)?;
     let mut item = json!({
-        "nodeId": node.id,
-        "symbol": format!("{}::{}", node.module, node.name),
-        "module": node.module,
-        "name": node.name,
-        "kind": node.kind,
-        "signature": node.contract.signature,
+        "nodeId": meta.id,
+        "symbol": format!("{}::{}", meta.module, meta.name),
+        "module": meta.module,
+        "name": meta.name,
+        "kind": meta.kind,
+        "signature": meta.contract.signature,
         "edgeKinds": link.edge_kinds.iter().cloned().collect::<Vec<_>>(),
     });
     if let Some(ref via) = link.via_resource {
@@ -1613,14 +1693,14 @@ fn format_ref_summary(graph: &SemanticGraph, link: &ReferenceLink) -> Option<Val
 
 fn build_symbol_context(
     graph: &SemanticGraph,
-    node: &SemanticNode,
+    node: &SemanticNodeMeta,
     access: NodeReadAccess,
     policy_opt: Option<&CapabilityPolicy>,
     context_data: ReadContextRef<'_>,
     discovered: &DiscoveredWitnessIndex,
     raw_superpositions: bool,
 ) -> Result<(bool, Value), String> {
-    let outgoing_links = collect_direct_callees(graph, node, access, policy_opt);
+    let outgoing_links = collect_direct_callees_meta(graph, node, access, policy_opt);
     let outgoing_truncated = outgoing_links.len() > MAX_CONTEXT_REFS;
     let outgoing_entries: Vec<Value> = outgoing_links
         .iter()
@@ -1628,7 +1708,7 @@ fn build_symbol_context(
         .filter_map(|l| format_ref_summary(graph, l))
         .collect();
 
-    let incoming_links = collect_direct_callers(graph, node, policy_opt);
+    let incoming_links = collect_direct_callers_meta(graph, node, policy_opt);
     let incoming_truncated = incoming_links.len() > MAX_CONTEXT_REFS;
     let incoming_entries: Vec<Value> = incoming_links
         .iter()
@@ -1640,8 +1720,8 @@ fn build_symbol_context(
     let mut internal_import_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut sibling_types: Vec<Value> = Vec::new();
 
-    for sibling in graph.get_nodes_by_module_arc(&node.module) {
-        let sib_access = classify_node_read_access(&sibling, policy_opt);
+    for sibling in graph.get_node_metas_by_module(&node.module) {
+        let sib_access = classify_node_meta_read_access(&sibling, policy_opt);
         if sib_access == NodeReadAccess::Denied {
             continue;
         }
@@ -1663,10 +1743,11 @@ fn build_symbol_context(
                 ));
             }
             for edge in &sibling.edges {
-                if let Some(target) = graph.get_node_arc(&edge.to) {
+                if let Some(target) = graph.get_node_meta(&edge.to) {
                     if target.module != node.module
                         && !target.kind.is_polyglot_resource()
-                        && classify_node_read_access(&target, policy_opt) != NodeReadAccess::Denied
+                        && classify_node_meta_read_access(&target, policy_opt)
+                            != NodeReadAccess::Denied
                     {
                         internal_import_ids.insert(target.id.clone());
                     }
@@ -1674,9 +1755,10 @@ fn build_symbol_context(
             }
         } else if sib_access == NodeReadAccess::ContractStub {
             for ref_id in extract_contract_refs(&sibling.contract, sibling.is_span_indexed()) {
-                if let Some(target) = graph.get_node_arc(&ref_id) {
+                if let Some(target) = graph.get_node_meta(&ref_id) {
                     if target.module != node.module
-                        && classify_node_read_access(&target, policy_opt) != NodeReadAccess::Denied
+                        && classify_node_meta_read_access(&target, policy_opt)
+                            != NodeReadAccess::Denied
                     {
                         internal_import_ids.insert(target.id.clone());
                     }
@@ -1697,7 +1779,7 @@ fn build_symbol_context(
         .collect();
     let internal_imports: Vec<Value> = internal_import_ids
         .into_iter()
-        .filter_map(|id| graph.get_node_arc(&id))
+        .filter_map(|id| graph.get_node_meta(&id))
         .map(|target| {
             json!({
                 "nodeId": target.id,
@@ -1724,7 +1806,7 @@ fn build_symbol_context(
             "status": w.status,
         }));
     }
-    for w in discovered.witnesses_for_node_owned(graph, node)? {
+    for w in discovered.witnesses_for_node_meta_owned(graph, node)? {
         if is_suite_source_denied(graph, &w.id, policy_opt) {
             continue;
         }
@@ -1810,9 +1892,9 @@ fn build_symbol_context(
     Ok((has_active_sup, ctx))
 }
 
-fn generate_safe_file_imports(
+fn generate_safe_file_imports_meta(
     graph: &SemanticGraph,
-    ordered: &[&SemanticNode],
+    ordered: &[&SemanticNodeMeta],
     access_by_id: &BTreeMap<&str, NodeReadAccess>,
     policy_opt: Option<&CapabilityPolicy>,
 ) -> Vec<String> {
@@ -1839,10 +1921,10 @@ fn generate_safe_file_imports(
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
                 for tid in target_ids {
-                    if let Some(target) = graph.get_node_arc(&tid) {
+                    if let Some(target) = graph.get_node_meta(&tid) {
                         if matches!(target.language.as_str(), "ts" | "tsx")
                             && target.module != module
-                            && classify_node_read_access(&target, policy_opt)
+                            && classify_node_meta_read_access(&target, policy_opt)
                                 != NodeReadAccess::Denied
                         {
                             let spec = format!("./{}", target.module.replace("__", "/"));
@@ -1916,10 +1998,10 @@ fn generate_safe_file_imports(
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
                 for tid in target_ids {
-                    if let Some(target) = graph.get_node_arc(&tid) {
+                    if let Some(target) = graph.get_node_meta(&tid) {
                         if target.language == "py"
                             && target.module != module
-                            && classify_node_read_access(&target, policy_opt)
+                            && classify_node_meta_read_access(&target, policy_opt)
                                 != NodeReadAccess::Denied
                         {
                             by_mod
@@ -1950,10 +2032,10 @@ fn generate_safe_file_imports(
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
                 for tid in target_ids {
-                    if let Some(target) = graph.get_node_arc(&tid) {
+                    if let Some(target) = graph.get_node_meta(&tid) {
                         if target.language == "rs"
                             && target.module != module
-                            && classify_node_read_access(&target, policy_opt)
+                            && classify_node_meta_read_access(&target, policy_opt)
                                 != NodeReadAccess::Denied
                         {
                             let rust_mod = target
@@ -1986,9 +2068,9 @@ fn generate_safe_file_imports(
     lines
 }
 
-fn project_nodes_with_line_numbers(
+fn project_node_metas_with_line_numbers(
     graph: &SemanticGraph,
-    ordered: &[&SemanticNode],
+    ordered: &[&SemanticNodeMeta],
     access_by_id: &BTreeMap<&str, NodeReadAccess>,
     policy_opt: Option<&CapabilityPolicy>,
     sup_ids: &BTreeSet<&str>,
@@ -1999,17 +2081,20 @@ fn project_nodes_with_line_numbers(
     let mut any_superposition = false;
 
     if ordered.len() == 1 && ordered[0].kind == NodeKind::Asset {
-        let asset = ordered[0];
-        let body = if asset.blob_ref.is_some() && asset.body.is_empty() {
+        let asset_meta = ordered[0];
+        let body = if asset_meta.blob_ref.is_some() && asset_meta.body_byte_len == 0 {
             format!(
                 "/* binary asset: {} ({} bytes) */",
-                asset
+                asset_meta
                     .blob_ref
                     .as_ref()
                     .map_or("", |b| b.media_type.as_str()),
-                asset.blob_ref.as_ref().map_or(0, |b| b.byte_len)
+                asset_meta.blob_ref.as_ref().map_or(0, |b| b.byte_len)
             )
         } else {
+            let asset = graph
+                .try_get_node_arc(&asset_meta.id)?
+                .ok_or_else(|| format!("Node not found: {}", asset_meta.id))?;
             asset.body.clone()
         };
         for l in body.lines() {
@@ -2019,13 +2104,13 @@ fn project_nodes_with_line_numbers(
             lines.push(String::new());
         }
         let end_line = lines.len();
-        let has_sup = sup_ids.contains(asset.id.as_str());
+        let has_sup = sup_ids.contains(asset_meta.id.as_str());
         any_superposition |= has_sup;
         let mut sym = json!({
-            "nodeId": asset.id,
-            "symbol": format!("{}::{}", asset.module, asset.name),
-            "name": asset.name,
-            "kind": asset.kind,
+            "nodeId": asset_meta.id,
+            "symbol": format!("{}::{}", asset_meta.module, asset_meta.name),
+            "name": asset_meta.name,
+            "kind": asset_meta.kind,
             "startLine": 1,
             "endLine": end_line,
         });
@@ -2037,7 +2122,7 @@ fn project_nodes_with_line_numbers(
         if let Some(directive) = ordered.iter().find_map(|n| n.directive.as_deref()) {
             lines.push(format!("\"{directive}\";"));
         }
-        let imports = generate_safe_file_imports(graph, ordered, access_by_id, policy_opt);
+        let imports = generate_safe_file_imports_meta(graph, ordered, access_by_id, policy_opt);
         if !imports.is_empty() {
             if !lines.is_empty() {
                 lines.push(String::new());
@@ -2045,12 +2130,22 @@ fn project_nodes_with_line_numbers(
             lines.extend(imports);
         }
 
-        for node in ordered {
+        for meta in ordered {
             let access = access_by_id
-                .get(node.id.as_str())
+                .get(meta.id.as_str())
                 .copied()
                 .unwrap_or(NodeReadAccess::Full);
-            let rendered = render_safe_node_code(node, graph)?;
+            let (rendered, leading_trivia) = if access == NodeReadAccess::Full {
+                let full_node = graph
+                    .try_get_node_arc(&meta.id)?
+                    .ok_or_else(|| format!("Node not found: {}", meta.id))?;
+                (
+                    render_safe_node_code(&full_node, graph)?,
+                    full_node.leading_trivia.clone(),
+                )
+            } else {
+                (render_safe_code_for_meta(meta, graph)?, None)
+            };
             let trimmed = rendered.trim();
             if trimmed.is_empty() {
                 continue;
@@ -2059,8 +2154,7 @@ fn project_nodes_with_line_numbers(
                 lines.push(String::new());
             }
             let block = if access == NodeReadAccess::Full {
-                if let Some(trivia) = node
-                    .leading_trivia
+                if let Some(trivia) = leading_trivia
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2082,21 +2176,21 @@ fn project_nodes_with_line_numbers(
                 NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret
             );
             any_redacted |= is_redacted;
-            let has_sup = sup_ids.contains(node.id.as_str());
+            let has_sup = sup_ids.contains(meta.id.as_str());
             any_superposition |= has_sup;
 
             let mut sym = json!({
-                "nodeId": node.id,
-                "symbol": format!("{}::{}", node.module, node.name),
-                "name": node.name,
-                "kind": node.kind,
+                "nodeId": meta.id,
+                "symbol": format!("{}::{}", meta.module, meta.name),
+                "name": meta.name,
+                "kind": meta.kind,
                 "startLine": start_line,
                 "endLine": end_line,
             });
             if is_redacted {
                 sym["redacted"] = json!(true);
                 if access == NodeReadAccess::ContractStub {
-                    sym["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+                    sym["confidentialityMode"] = json!(meta.confidentiality_mode().as_str());
                 }
             }
             if has_sup {
@@ -2327,10 +2421,10 @@ fn parse_group_max_bytes(args: &Value) -> Result<usize, String> {
     }
 }
 
-fn denied_read_reason(node: &SemanticNode) -> &'static str {
-    if node.is_opaque_scope() {
+fn denied_read_reason_meta(meta: &SemanticNodeMeta) -> &'static str {
+    if meta.is_opaque_scope() {
         "opaque_scope_read_denied"
-    } else if node.kind.is_secret() {
+    } else if meta.kind.is_secret() {
         "secret_scope_read_denied"
     } else {
         "read_module_denied"
@@ -2339,48 +2433,48 @@ fn denied_read_reason(node: &SemanticNode) -> &'static str {
 
 fn sort_node_ids_deterministically(graph: &SemanticGraph, ids: &mut [NodeId]) {
     ids.sort_by_cached_key(|id| {
-        graph.get_node_arc(id).map_or_else(
+        graph.get_node_meta(id).map_or_else(
             || (String::new(), String::new(), id.clone()),
             |n| (n.module.clone(), n.name.clone(), n.id.clone()),
         )
     });
 }
 
-fn has_non_opaque_denied_callee(
+fn has_non_opaque_denied_callee_meta(
     graph: &SemanticGraph,
-    node: &SemanticNode,
+    node: &SemanticNodeMeta,
     policy_opt: Option<&CapabilityPolicy>,
 ) -> bool {
     let Some(policy) = policy_opt else {
         return false;
     };
     node.edges.iter().any(|e| {
-        graph.get_node_arc(&e.to).is_some_and(|n| {
+        graph.get_node_meta(&e.to).is_some_and(|n| {
             !n.is_opaque_scope()
-                && classify_node_read_access(&n, Some(policy)) == NodeReadAccess::Denied
+                && classify_node_meta_read_access(&n, Some(policy)) == NodeReadAccess::Denied
         })
     })
 }
 
-fn has_non_opaque_denied_caller(
+fn has_non_opaque_denied_caller_meta(
     graph: &SemanticGraph,
-    node: &SemanticNode,
+    node: &SemanticNodeMeta,
     policy_opt: Option<&CapabilityPolicy>,
 ) -> bool {
     let Some(policy) = policy_opt else {
         return false;
     };
     graph.incoming_referrers(&node.id).iter().any(|cid| {
-        graph.get_node_arc(cid).is_some_and(|n| {
+        graph.get_node_meta(cid).is_some_and(|n| {
             !n.is_opaque_scope()
-                && classify_node_read_access(&n, Some(policy)) == NodeReadAccess::Denied
+                && classify_node_meta_read_access(&n, Some(policy)) == NodeReadAccess::Denied
         })
     })
 }
 
 fn format_grouped_item(
     graph: &SemanticGraph,
-    node: &SemanticNode,
+    node: &SemanticNodeMeta,
     candidate: &ExpandedCandidate,
     include_code: bool,
     has_active_sup: bool,
@@ -2390,7 +2484,7 @@ fn format_grouped_item(
         "symbol": format!("{}::{}", node.module, node.name),
         "module": node.module,
         "name": node.name,
-        "file": effective_file_path(node),
+        "file": effective_file_path_meta(node),
         "kind": node.kind,
         "language": node.language,
         "signature": node.contract.signature,
@@ -2402,7 +2496,7 @@ fn format_grouped_item(
         item["behaviorTags"] = json!(node.contract.behavior_tags);
     }
     if include_code {
-        item["code"] = json!(render_safe_node_code(node, graph)?);
+        item["code"] = json!(render_safe_code_for_meta(node, graph)?);
     }
     if candidate.access == NodeReadAccess::ContractStub {
         item["redacted"] = json!(true);
@@ -2412,12 +2506,12 @@ fn format_grouped_item(
         }
     } else if candidate.access == NodeReadAccess::RedactedSecret {
         item["redacted"] = json!(true);
-        if let Some(ref meta) = node.secret_metadata {
-            item["scopeId"] = json!(meta.scope_id);
-            item["valueKind"] = json!(meta.value_kind);
-            item["requiredEnvs"] = json!(meta.required_envs);
-            item["configuredEnvs"] = json!(meta.encrypted_values.keys().collect::<Vec<_>>());
-            item["clientExposed"] = json!(meta.client_exposed);
+        if let Some(ref sm) = node.secret_meta {
+            item["scopeId"] = json!(sm.scope_id);
+            item["valueKind"] = json!(sm.value_kind);
+            item["requiredEnvs"] = json!(sm.required_envs);
+            item["configuredEnvs"] = json!(sm.configured_envs);
+            item["clientExposed"] = json!(sm.client_exposed);
         }
     }
     if !candidate.is_seed {
@@ -2443,7 +2537,7 @@ struct MergedCaller {
 #[allow(clippy::too_many_arguments)]
 fn build_grouped_context(
     graph: &SemanticGraph,
-    page_nodes: &[(Arc<SemanticNode>, NodeReadAccess)],
+    page_nodes: &[(Arc<SemanticNodeMeta>, NodeReadAccess)],
     policy_opt: Option<&CapabilityPolicy>,
     context_data: ReadContextRef<'_>,
     discovered: &DiscoveredWitnessIndex,
@@ -2453,18 +2547,20 @@ fn build_grouped_context(
 ) -> GroupedContextSummary {
     let returned_ids: BTreeSet<&str> = page_nodes.iter().map(|(n, _)| n.id.as_str()).collect();
 
-    let mut contract_map: BTreeMap<NodeId, (Arc<SemanticNode>, NodeReadAccess)> = BTreeMap::new();
+    let mut contract_map: BTreeMap<NodeId, (Arc<SemanticNodeMeta>, NodeReadAccess)> = BTreeMap::new();
     for (node, access) in page_nodes {
         let access = *access;
-        if access == NodeReadAccess::Full && has_non_opaque_denied_callee(graph, node, policy_opt) {
+        if access == NodeReadAccess::Full
+            && has_non_opaque_denied_callee_meta(graph, node, policy_opt)
+        {
             *filtered = true;
         }
-        for link in collect_direct_callees(graph, node, access, policy_opt) {
+        for link in collect_direct_callees_meta(graph, node, access, policy_opt) {
             if returned_ids.contains(link.node_id.as_str()) {
                 continue;
             }
-            if let Some(target) = graph.get_node_arc(&link.node_id) {
-                let t_access = classify_node_read_access(&target, policy_opt);
+            if let Some(target) = graph.get_node_meta(&link.node_id) {
+                let t_access = classify_node_meta_read_access(&target, policy_opt);
                 if t_access != NodeReadAccess::Denied {
                     contract_map
                         .entry(target.id.clone())
@@ -2473,7 +2569,7 @@ fn build_grouped_context(
             }
         }
     }
-    let mut contract_entries: Vec<(Arc<SemanticNode>, NodeReadAccess)> =
+    let mut contract_entries: Vec<(Arc<SemanticNodeMeta>, NodeReadAccess)> =
         contract_map.into_values().collect();
     contract_entries.sort_by(|(a, _), (b, _)| {
         a.module
@@ -2509,10 +2605,10 @@ fn build_grouped_context(
 
     let mut caller_map: BTreeMap<NodeId, MergedCaller> = BTreeMap::new();
     for (node, _) in page_nodes {
-        if has_non_opaque_denied_caller(graph, node, policy_opt) {
+        if has_non_opaque_denied_caller_meta(graph, node, policy_opt) {
             *filtered = true;
         }
-        for link in collect_direct_callers(graph, node, policy_opt) {
+        for link in collect_direct_callers_meta(graph, node, policy_opt) {
             let entry = caller_map
                 .entry(link.node_id.clone())
                 .or_insert_with(|| MergedCaller {
@@ -2534,7 +2630,7 @@ fn build_grouped_context(
         .into_iter()
         .take(MAX_CONTEXT_REFS)
         .filter_map(|cid| {
-            let caller = graph.get_node_arc(&cid)?;
+            let caller = graph.get_node_meta(&cid)?;
             let merged = caller_map.get(&cid)?;
             let mut entry = json!({
                 "nodeId": caller.id,
@@ -2553,9 +2649,10 @@ fn build_grouped_context(
         })
         .collect();
 
-    let page_node_refs: Vec<&SemanticNode> = page_nodes.iter().map(|(node, _)| node.as_ref()).collect();
+    let page_meta_refs: Vec<&SemanticNodeMeta> =
+        page_nodes.iter().map(|(meta, _)| meta.as_ref()).collect();
     let expanded_discovered: Vec<WitnessSummary> = discovered
-        .expanded_witnesses_for_nodes(graph, &page_node_refs)
+        .expanded_witnesses_for_node_metas(graph, &page_meta_refs)
         .into_iter()
         .map(|w| WitnessSummary {
             id: w.id,
@@ -2579,8 +2676,8 @@ fn build_grouped_context(
                 }
                 if let Some(pol) = policy_opt {
                     if w.target_nodes.iter().any(|tid| {
-                        graph.get_node_arc(tid).is_some_and(|n| {
-                            classify_node_read_access(&n, Some(pol)) == NodeReadAccess::Denied
+                        graph.get_node_meta(tid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, Some(pol)) == NodeReadAccess::Denied
                         })
                     }) {
                         return false;
@@ -2595,15 +2692,18 @@ fn build_grouped_context(
     let witnesses_json: Vec<Value> = visible_witnesses
         .into_iter()
         .map(|w| {
-            let visible_targets: Vec<&String> = w
-                .target_nodes
-                .iter()
-                .filter(|tid| {
-                    graph.get_node_arc(tid).is_none_or(|n| {
-                        classify_node_read_access(&n, policy_opt) != NodeReadAccess::Denied
+            let visible_targets: Vec<&String> = if policy_opt.is_none() {
+                w.target_nodes.iter().collect()
+            } else {
+                w.target_nodes
+                    .iter()
+                    .filter(|tid| {
+                        graph.get_node_meta(tid).is_none_or(|n| {
+                            classify_node_meta_read_access(&n, policy_opt) != NodeReadAccess::Denied
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            };
             json!({
                 "id": w.id,
                 "kind": w.kind,

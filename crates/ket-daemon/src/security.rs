@@ -202,6 +202,16 @@ pub fn sensitive_read(node: &ket_core::SemanticNode) -> bool {
         })
 }
 
+/// Classify whether reading `meta` touches a sensitive/restricted source without decoding node bodies.
+pub fn sensitive_read_meta(meta: &ket_core::SemanticNodeMeta) -> bool {
+    ket_core::node_meta_confidentiality_level(meta).is_restricted_target()
+        || std::env::var("KET_SENSITIVE_SOURCES").is_ok_and(|list| {
+            list.split(',')
+                .map(str::trim)
+                .any(|source| source == meta.id || source == meta.module)
+        })
+}
+
 type NodeEffectSignature = (bool, bool, Vec<(String, EdgeKind)>);
 
 fn node_effect_signature(

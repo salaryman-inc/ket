@@ -569,3 +569,85 @@ impl SecretMetadata {
         })
     }
 }
+
+/// Ciphertext-free public schema summary for a `NodeKind::Secret` node stored inside
+/// [`crate::types::SemanticNodeMeta`] so authorization and redacted schema rendering never
+/// decode encrypted secret bodies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretMetaSummary {
+    pub key_name: String,
+    #[serde(default)]
+    pub value_kind: SecretValueKind,
+    pub scope_id: String,
+    #[serde(default)]
+    pub required_envs: Vec<String>,
+    #[serde(default)]
+    pub configured_envs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub client_exposed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl SecretMetaSummary {
+    /// Extract the ciphertext-free public schema summary from a full [`SecretMetadata`].
+    pub fn from_secret_metadata(meta: &SecretMetadata) -> Self {
+        Self {
+            key_name: meta.key_name.clone(),
+            value_kind: meta.value_kind,
+            scope_id: meta.scope_id.clone(),
+            required_envs: meta.required_envs.clone(),
+            configured_envs: meta.encrypted_values.keys().cloned().collect(),
+            rotation_ttl_secs: meta.rotation_ttl_secs,
+            default_value: meta.default_value.clone(),
+            client_exposed: meta.client_exposed,
+            description: meta.description.clone(),
+        }
+    }
+
+    /// Render a single schema-only `.env` / `.env.example` assignment line with `<REDACTED:scope>`
+    /// placeholders for secrets and non-secret defaults when present.
+    pub fn redacted_env_line(&self) -> String {
+        if self.value_kind != SecretValueKind::Secret {
+            if let Some(ref def) = self.default_value {
+                return format!("{}={def}", self.key_name);
+            }
+        }
+        format!("{}=<REDACTED:{}>", self.key_name, self.scope_id)
+    }
+
+    /// Render a schema-only documentation comment describing the public contract of this key.
+    pub fn schema_comment_line(&self) -> String {
+        let mut req_envs = self.required_envs.clone();
+        req_envs.sort();
+        req_envs.dedup();
+        let mut parts = vec![
+            format!("type={}", self.value_kind.as_str()),
+            format!("scope={}", self.scope_id),
+        ];
+        if !req_envs.is_empty() {
+            parts.push(format!("required={}", req_envs.join(",")));
+        }
+        if let Some(ttl) = self.rotation_ttl_secs {
+            parts.push(format!("ttl={ttl}s"));
+        }
+        if self.client_exposed {
+            parts.push("client=true".to_string());
+        }
+        format!("# {} ({})", self.key_name, parts.join(" "))
+    }
+
+    /// Render the safe schema-only representation shown to unauthorized or agent lenses.
+    pub fn redacted_schema_view(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.schema_comment_line(),
+            self.redacted_env_line()
+        )
+    }
+}

@@ -227,9 +227,11 @@ async fn execute_session_request(
                 PhaseTimings::default(),
             ));
         }
+        let snap = state.snapshot();
+        let before_io = snap.graph.read_telemetry();
         let ser_start = Instant::now();
         let resp = resources::rpc(
-            &state.snapshot(),
+            &snap,
             Some(&state.events),
             &req,
             &mut session
@@ -239,6 +241,8 @@ async fn execute_session_request(
         );
         let mut t = PhaseTimings::default();
         t.serialization_us += PhaseTimings::elapsed_us(ser_start);
+        t.node_io
+            .add_assign(&snap.graph.read_telemetry().delta_since(&before_io));
         (resp, t)
     } else if method == "tools/call" {
         if !prepare_only && state.snapshot().disk_changed() {

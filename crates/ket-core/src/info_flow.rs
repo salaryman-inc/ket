@@ -282,6 +282,53 @@ pub fn node_confidentiality_level(node: &SemanticNode) -> ConfidentialityLevel {
     ConfidentialityLevel::Public
 }
 
+/// Returns `true` when lightweight `meta` belongs to a private encrypted lens.
+pub fn is_private_lens_meta(meta: &crate::types::SemanticNodeMeta) -> bool {
+    if meta
+        .confidentiality_scope
+        .as_deref()
+        .is_some_and(is_private_lens_scope)
+    {
+        return true;
+    }
+    if meta.module.starts_with(PRIVATE_LENS_MODULE_PREFIX)
+        || meta.language == PRIVATE_LENS_LANGUAGE
+        || meta.id.starts_with("private_lens_")
+    {
+        return true;
+    }
+    if meta
+        .file_path
+        .as_deref()
+        .is_some_and(is_restricted_export_path)
+    {
+        return true;
+    }
+    meta.contract.behavior_tags.iter().any(|t| {
+        t == "private_lens"
+            || t == "private-lens"
+            || t.starts_with("private_lens:")
+            || t.starts_with("private-lens:")
+    })
+}
+
+/// Classify the effective [`ConfidentialityLevel`] of lightweight `meta` without decoding node bodies.
+pub fn node_meta_confidentiality_level(meta: &crate::types::SemanticNodeMeta) -> ConfidentialityLevel {
+    if is_private_lens_meta(meta) {
+        return ConfidentialityLevel::PrivateLens;
+    }
+    if meta.is_opaque_scope()
+        || meta.module == OPAQUE_SCOPE_MODULE
+        || meta.language == OPAQUE_SCOPE_LANGUAGE
+    {
+        return ConfidentialityLevel::OpaqueScope;
+    }
+    if meta.is_body_only() {
+        return ConfidentialityLevel::BodyOnly;
+    }
+    ConfidentialityLevel::Public
+}
+
 fn envelope_level(body: &str) -> Option<ConfidentialityLevel> {
     let env = ConfidentialityEnvelope::try_parse_from_body(body)?;
     if is_private_lens_scope(&env.scope_id) {

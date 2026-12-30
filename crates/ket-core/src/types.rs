@@ -679,6 +679,202 @@ impl SemanticNode {
     }
 }
 
+/// Normalize a workspace-relative file path using forward slashes and stripping leading `./`.
+pub fn normalize_rel_path_str(path: &str) -> String {
+    let mut normalized = path.trim().replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_string();
+    }
+    normalized
+}
+
+/// Derive the canonical workspace-relative file path from lightweight node identity fields.
+pub fn effective_file_path_for_parts(
+    file_path: Option<&str>,
+    kind: &NodeKind,
+    name: &str,
+    module: &str,
+    language: &str,
+) -> Option<String> {
+    if let Some(fp) = file_path {
+        let norm = normalize_rel_path_str(fp);
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+    }
+    if *kind == NodeKind::Asset {
+        let norm = normalize_rel_path_str(name);
+        return (!norm.is_empty()).then_some(norm);
+    }
+    if kind.is_polyglot_resource() || kind.is_secret() {
+        return None;
+    }
+    let mod_path = module.replace("__", "/");
+    match language {
+        "ts" | "tsx" => Some(format!("{mod_path}.ts")),
+        "py" => Some(format!("{mod_path}.py")),
+        "rs" => Some(format!("src/{mod_path}.rs")),
+        "svelte" => Some(format!("{mod_path}.svelte")),
+        _ => None,
+    }
+}
+
+/// Derive the canonical workspace-relative file path for `node`.
+pub fn effective_file_path_for_node(node: &SemanticNode) -> Option<String> {
+    effective_file_path_for_parts(
+        node.file_path.as_deref(),
+        &node.kind,
+        &node.name,
+        &node.module,
+        &node.language,
+    )
+}
+
+/// Lightweight identity, relationship, authorization, and search metadata for a [`SemanticNode`].
+///
+/// Intentionally omits heavy body payloads (`body`, `symbol_spans`, `leading_trivia`,
+/// `source_layout`, `assumptions`, and encrypted ciphertexts) so symbol lookup, ACL checks,
+/// caller/callee traversal, witness lookup, contract-stub rendering, and selective search can
+/// run without decoding unrelated node bodies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticNodeMeta {
+    pub id: NodeId,
+    pub module: ModuleName,
+    pub kind: NodeKind,
+    pub name: String,
+    pub language: String,
+    pub file_path: Option<String>,
+    pub directive: Option<String>,
+    pub order_rank: Option<i64>,
+    pub previous_names: Vec<String>,
+    pub exported: bool,
+    pub is_default_export: bool,
+    pub contract: Contract,
+    pub edges: Vec<Edge>,
+    pub external_imports: Vec<ExternalImport>,
+    pub span_indexed: bool,
+    /// Sorted, deduplicated external `NodeId`s referenced by body spans or legacy templates.
+    pub body_refs: Vec<NodeId>,
+    /// True when the raw body contains `#[test]` or `#[tokio::test]`.
+    pub body_has_test_attr: bool,
+    /// Raw `body.len()` in bytes for diagnostics without decoding the body.
+    pub body_byte_len: u32,
+    pub confidentiality_mode: crate::secrets::ConfidentialityMode,
+    pub confidentiality_scope: Option<String>,
+    pub confidentiality_envelope_sha512: Option<String>,
+    pub secret_meta: Option<Box<crate::secrets::SecretMetaSummary>>,
+    pub blob_ref: Option<Box<BlobRef>>,
+}
+
+impl SemanticNodeMeta {
+    /// Extract lightweight metadata from a full [`SemanticNode`].
+    pub fn from_node(node: &SemanticNode) -> Self {
+        let confidentiality_mode = node.confidentiality_mode();
+        let (confidentiality_scope, confidentiality_envelope_sha512) = match &node.confidentiality {
+            Some(c) if c.mode != crate::secrets::ConfidentialityMode::Public => (
+                Some(c.scope_id.clone()),
+                Some(c.envelope.envelope_sha512.clone()),
+            ),
+            _ => (None, None),
+        };
+        let secret_meta = node
+            .secret_metadata
+            .as_deref()
+            .map(crate::secrets::SecretMetaSummary::from_secret_metadata)
+            .map(Box::new);
+        let body_has_test_attr =
+            node.body.contains("#[test]") || node.body.contains("#[tokio::test]");
+        let body_refs = crate::graph::extract_node_refs(node);
+        Self {
+            id: node.id.clone(),
+            module: node.module.clone(),
+            kind: node.kind.clone(),
+            name: node.name.clone(),
+            language: node.language.clone(),
+            file_path: node.file_path.clone(),
+            directive: node.directive.clone(),
+            order_rank: node.order_rank,
+            previous_names: node.previous_names.clone(),
+            exported: node.exported,
+            is_default_export: node.is_default_export,
+            contract: node.contract.clone(),
+            edges: node.edges.clone(),
+            external_imports: node.external_imports.clone(),
+            span_indexed: node.is_span_indexed(),
+            body_refs,
+            body_has_test_attr,
+            body_byte_len: u32::try_from(node.body.len()).unwrap_or(u32::MAX),
+            confidentiality_mode,
+            confidentiality_scope,
+            confidentiality_envelope_sha512,
+            secret_meta,
+            blob_ref: node.blob_ref.clone(),
+        }
+    }
+
+    /// Returns `true` when this node uses span-indexed projection rather than legacy templates.
+    pub const fn is_span_indexed(&self) -> bool {
+        self.span_indexed
+    }
+
+    /// Return the active [`crate::secrets::ConfidentialityMode`] for this node.
+    pub const fn confidentiality_mode(&self) -> crate::secrets::ConfidentialityMode {
+        self.confidentiality_mode
+    }
+
+    /// Return the confidentiality scope identifier if this node is encrypted (`BodyOnly` or `OpaqueScope`).
+    pub fn confidentiality_scope(&self) -> Option<&str> {
+        if self.confidentiality_mode == crate::secrets::ConfidentialityMode::Public {
+            None
+        } else {
+            self.confidentiality_scope.as_deref()
+        }
+    }
+
+    /// Returns `true` if this node carries a non-public confidentiality envelope.
+    pub fn is_confidential(&self) -> bool {
+        self.confidentiality_mode != crate::secrets::ConfidentialityMode::Public
+    }
+
+    /// Returns `true` if this node is encrypted in `ConfidentialityMode::BodyOnly` mode.
+    pub fn is_body_only(&self) -> bool {
+        self.confidentiality_mode == crate::secrets::ConfidentialityMode::BodyOnly
+    }
+
+    /// Returns `true` if this node is encrypted in `ConfidentialityMode::OpaqueScope` mode.
+    pub fn is_opaque_scope(&self) -> bool {
+        self.confidentiality_mode == crate::secrets::ConfidentialityMode::OpaqueScope
+    }
+
+    /// Derive the canonical workspace-relative file path for this node metadata.
+    pub fn effective_file_path(&self) -> Option<String> {
+        effective_file_path_for_parts(
+            self.file_path.as_deref(),
+            &self.kind,
+            &self.name,
+            &self.module,
+            &self.language,
+        )
+    }
+
+    /// Approximate heap byte cost for bounded cache accounting.
+    pub fn approx_heap_bytes(&self) -> usize {
+        192 + self.id.len()
+            + self.module.len()
+            + self.name.len()
+            + self.language.len()
+            + self.file_path.as_ref().map_or(0, String::len)
+            + self.directive.as_ref().map_or(0, String::len)
+            + self.contract.signature.len()
+            + self.contract.behavior_tags.len() * 24
+            + self.contract.signature_spans.len() * 48
+            + self.edges.len() * 40
+            + self.external_imports.len() * 48
+            + self.body_refs.len() * 32
+            + self.previous_names.len() * 24
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 #[allow(clippy::large_enum_variant)]

@@ -2,7 +2,8 @@
 //! read-restricted modules across TypeScript/Svelte (`.d.ts`), Python (`.pyi`), and Rust (`unimplemented!()`).
 
 use ket_core::{
-    render_contract_signature, NodeKind, ProjectedModule, SemanticGraph, SemanticNode,
+    render_contract_signature_meta, Contract, NodeKind, ProjectedModule, SemanticGraph,
+    SemanticNode, SemanticNodeMeta,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,19 +61,26 @@ pub fn stub_ts_import_specifier(specifier: &str) -> String {
         .to_string()
 }
 
-fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result<String, String> {
+fn render_ts_contract_stub_parts(
+    name: &str,
+    kind: &NodeKind,
+    exported: bool,
+    contract: &Contract,
+    span_indexed: bool,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
     if matches!(
-        node.name.as_str(),
+        name,
         "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
     ) {
         return Ok(String::new());
     }
-    let raw_sig = render_contract_signature(&node.contract, graph, Some(node))?;
+    let raw_sig = render_contract_signature_meta(contract, graph, Some(name), span_indexed)?;
     let sig = raw_sig.trim();
     if sig.is_empty() {
         return Ok(String::new());
     }
-    match node.kind {
+    match kind {
         NodeKind::Function => {
             let without_brace = sig.trim_end_matches('{').trim_end();
             let mut normalized = without_brace.to_string();
@@ -96,7 +104,7 @@ fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result
                 let cleaned = normalized
                     .strip_prefix("async ")
                     .unwrap_or(normalized.as_str());
-                let prefix = if node.exported { "export " } else { "" };
+                let prefix = if exported { "export " } else { "" };
                 if cleaned.starts_with("declare ") {
                     normalized = format!("{prefix}{cleaned}");
                 } else {
@@ -113,12 +121,12 @@ fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result
             if out.starts_with("export enum ") {
                 out = out.replacen("export enum ", "export declare enum ", 1);
             } else if out.starts_with("enum ") {
-                out = if node.exported {
+                out = if exported {
                     out.replacen("enum ", "export declare enum ", 1)
                 } else {
                     out.replacen("enum ", "declare enum ", 1)
                 };
-            } else if node.exported && !out.starts_with("export ") {
+            } else if exported && !out.starts_with("export ") {
                 out = format!("export {out}");
             }
             if !out.ends_with('}') && !out.ends_with(';') {
@@ -139,7 +147,7 @@ fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result
                 } else {
                     format!("export declare {rest} {{}}")
                 }
-            } else if node.exported {
+            } else if exported {
                 if header.starts_with("declare ") {
                     format!("export {header} {{}}")
                 } else {
@@ -164,7 +172,7 @@ fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result
                 } else {
                     format!("export declare {rest};")
                 }
-            } else if node.exported {
+            } else if exported {
                 if decl.starts_with("declare ") {
                     format!("export {decl};")
                 } else {
@@ -181,13 +189,19 @@ fn render_ts_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result
     }
 }
 
-fn render_py_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result<String, String> {
-    let raw_sig = render_contract_signature(&node.contract, graph, Some(node))?;
+fn render_py_contract_stub_parts(
+    name: &str,
+    kind: &NodeKind,
+    contract: &Contract,
+    span_indexed: bool,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    let raw_sig = render_contract_signature_meta(contract, graph, Some(name), span_indexed)?;
     let sig = raw_sig.trim();
     if sig.is_empty() {
         return Ok(String::new());
     }
-    match node.kind {
+    match kind {
         NodeKind::Function | NodeKind::Class => {
             let header = if sig.ends_with(':') {
                 sig.to_string()
@@ -218,17 +232,22 @@ fn rust_default_const_value(ty: &str) -> &'static str {
     }
 }
 
-fn render_rust_contract_stub(node: &SemanticNode, graph: &SemanticGraph) -> Result<String, String> {
-    let raw_sig = render_contract_signature(&node.contract, graph, Some(node))?;
+fn render_rust_contract_stub_parts(
+    name: &str,
+    kind: &NodeKind,
+    contract: &Contract,
+    span_indexed: bool,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    let raw_sig = render_contract_signature_meta(contract, graph, Some(name), span_indexed)?;
     let sig = raw_sig.trim();
     if sig.is_empty() {
         return Ok(String::new());
     }
-    match node.kind {
+    match kind {
         NodeKind::Function => {
             let header = sig.trim_end_matches('{').trim_end_matches(';').trim();
-            let needs_tauri_attr = node
-                .contract
+            let needs_tauri_attr = contract
                 .behavior_tags
                 .iter()
                 .any(|t| t == "tauri_command")
@@ -283,10 +302,84 @@ pub fn render_node_contract_stub(
             ));
     }
     match node.language.as_str() {
-        "ts" | "tsx" | "svelte" => render_ts_contract_stub(node, graph),
-        "py" => render_py_contract_stub(node, graph),
-        "rs" => render_rust_contract_stub(node, graph),
-        _ => Ok(render_contract_signature(&node.contract, graph, Some(node))?),
+        "ts" | "tsx" | "svelte" => render_ts_contract_stub_parts(
+            &node.name,
+            &node.kind,
+            node.exported,
+            &node.contract,
+            node.is_span_indexed(),
+            graph,
+        ),
+        "py" => render_py_contract_stub_parts(
+            &node.name,
+            &node.kind,
+            &node.contract,
+            node.is_span_indexed(),
+            graph,
+        ),
+        "rs" => render_rust_contract_stub_parts(
+            &node.name,
+            &node.kind,
+            &node.contract,
+            node.is_span_indexed(),
+            graph,
+        ),
+        _ => render_contract_signature_meta(
+            &node.contract,
+            graph,
+            Some(&node.name),
+            node.is_span_indexed(),
+        ),
+    }
+}
+
+/// Render a compilable interface stub directly from lightweight [`SemanticNodeMeta`] without
+/// decoding heavy node bodies.
+pub fn render_node_meta_contract_stub(
+    meta: &SemanticNodeMeta,
+    graph: &SemanticGraph,
+) -> Result<String, String> {
+    if meta.is_opaque_scope() {
+        return Ok(String::new());
+    }
+    if meta.kind.is_secret() {
+        return Ok(meta
+            .secret_meta
+            .as_deref()
+            .map_or_else(
+                || format!("{}=<REDACTED>", meta.name),
+                ket_core::SecretMetaSummary::redacted_schema_view,
+            ));
+    }
+    match meta.language.as_str() {
+        "ts" | "tsx" | "svelte" => render_ts_contract_stub_parts(
+            &meta.name,
+            &meta.kind,
+            meta.exported,
+            &meta.contract,
+            meta.is_span_indexed(),
+            graph,
+        ),
+        "py" => render_py_contract_stub_parts(
+            &meta.name,
+            &meta.kind,
+            &meta.contract,
+            meta.is_span_indexed(),
+            graph,
+        ),
+        "rs" => render_rust_contract_stub_parts(
+            &meta.name,
+            &meta.kind,
+            &meta.contract,
+            meta.is_span_indexed(),
+            graph,
+        ),
+        _ => render_contract_signature_meta(
+            &meta.contract,
+            graph,
+            Some(&meta.name),
+            meta.is_span_indexed(),
+        ),
     }
 }
 
@@ -336,7 +429,7 @@ pub fn project_contract_stub_module(
         let mut by_spec: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for n in &nodes {
             for e in &n.edges {
-                if let Some(target) = graph.get_node(&e.to) {
+                if let Some(target) = graph.get_node_meta(&e.to) {
                     if (target.language == "ts" || target.language == "tsx")
                         && target.module != module
                         && target.kind == NodeKind::Type
@@ -371,7 +464,7 @@ pub fn project_contract_stub_module(
     } else if lang == "rs" {
         for n in &nodes {
             for e in &n.edges {
-                if let Some(target) = graph.get_node(&e.to) {
+                if let Some(target) = graph.get_node_meta(&e.to) {
                     if target.language == "rs"
                         && target.module != module
                         && target.kind == NodeKind::Type
