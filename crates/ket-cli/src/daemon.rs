@@ -47,9 +47,18 @@ struct Start {
     profile: String,
     #[arg(long)]
     offline: bool,
-    /// Idle lifetime in seconds (default 1200, 0 disables)
+    /// Idle lifetime in seconds before managed daemon process exit (default 1200, 0 disables)
     #[arg(long)]
     idle_timeout_secs: Option<u64>,
+    /// Idle seconds before unloading inactive managed workspace state (default 60, 0 disables)
+    #[arg(long)]
+    workspace_unload_secs: Option<u64>,
+    /// Idle grace seconds before unloading under #349 memory pressure (default 10, 0 disables)
+    #[arg(long)]
+    pressure_idle_secs: Option<u64>,
+    /// Optional attributed live-byte ceiling that marks the workspace under pressure (e.g. `32MiB`)
+    #[arg(long)]
+    pressure_live_bytes: Option<String>,
     /// Optional total evictable workspace cache byte budget (e.g. `16MiB` or `4194304`)
     #[arg(long)]
     cache_budget_bytes: Option<String>,
@@ -124,6 +133,15 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
             .arg(&opts.profile);
         if let Some(timeout) = opts.idle_timeout_secs {
             cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
+        }
+        if let Some(unload) = opts.workspace_unload_secs {
+            cmd.arg("--workspace-unload-secs").arg(unload.to_string());
+        }
+        if let Some(pressure) = opts.pressure_idle_secs {
+            cmd.arg("--pressure-idle-secs").arg(pressure.to_string());
+        }
+        if let Some(limit) = &opts.pressure_live_bytes {
+            cmd.arg("--pressure-live-bytes").arg(limit);
         }
         if let Some(budget) = &opts.cache_budget_bytes {
             cmd.arg("--cache-budget-bytes").arg(budget);
@@ -261,17 +279,31 @@ impl Start {
             println!("Running at {}", background(&src, root, Some(&self))?.addr());
             return Ok(());
         }
-        let timeout = if self.foreground {
-            0
-        } else if let Some(seconds) = self.idle_timeout_secs {
-            seconds
+        let policy = if self.foreground {
+            ket_daemon::WorkspaceLifecyclePolicy::foreground_default()
         } else {
-            std::env::var("KET_DAEMON_IDLE_TIMEOUT_SECS")
-                .ok()
-                .map(|v| v.parse::<u64>())
-                .transpose()
-                .map_err(|_| "Invalid daemon idle timeout")?
-                .unwrap_or(1200)
+            let mut policy = ket_daemon::WorkspaceLifecyclePolicy::from_env_managed()?;
+            if let Some(seconds) = self.idle_timeout_secs {
+                policy.idle_exit_after = Duration::from_secs(seconds);
+            }
+            if let Some(seconds) = self.workspace_unload_secs {
+                policy.idle_unload_after = Duration::from_secs(seconds);
+            }
+            if let Some(seconds) = self.pressure_idle_secs {
+                policy.pressure_unload_after = Duration::from_secs(seconds);
+            }
+            if let Some(raw_limit) = &self.pressure_live_bytes {
+                let trimmed = raw_limit.trim();
+                if trimmed == "0" || trimmed.is_empty() {
+                    policy.pressure_live_bytes_threshold = None;
+                } else {
+                    let bytes = ket_core::parse_byte_size_str(trimmed).ok_or_else(|| {
+                        format!("Invalid --pressure-live-bytes value '{raw_limit}'")
+                    })?;
+                    policy.pressure_live_bytes_threshold = Some(bytes);
+                }
+            }
+            policy
         };
         let mut ws = KetWorkspaceServer::new(&src, store.clone(), parse_profile(&self.profile))?
             .with_unsafe_unsandboxed_witnesses(
@@ -305,18 +337,27 @@ impl Start {
             let _ = stop.try_send(());
         })
         .map_err(|e| e.to_string())?;
-        let daemon = KetHttpDaemon::start_with_auth(
+        let event_replay_capacity = std::env::var("KET_EVENT_REPLAY_CAPACITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
+        let idle_exit_after = policy.idle_exit_after;
+        let daemon = KetHttpDaemon::start_with_lifecycle(
             Arc::new(Mutex::new(ws)),
             self.port,
             std::env::var("KET_DAEMON_TOKEN").ok(),
+            event_replay_capacity,
+            policy,
+            Arc::new(ket_daemon::SystemClock::new()),
         )?;
         if let Some(remote) = origin {
-            daemon.subscribe_origin_with(remote.url, |url| bridge::RemoteAuthArgs::default().resolve_for(url))?;
+            daemon.subscribe_origin_with(remote.url, |url| {
+                bridge::RemoteAuthArgs::default().resolve_for(url)
+            })?;
         }
         println!("ket Rust daemon listening at {}", daemon.addr);
-        while !daemon.should_stop(Duration::from_secs(timeout))
-            && root.join(".ket/daemon.lock").exists()
-        {
+        while !daemon.should_stop(idle_exit_after) && root.join(".ket/daemon.lock").exists() {
             if stopped.recv_timeout(Duration::from_millis(100)).is_ok() {
                 break;
             }

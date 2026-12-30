@@ -309,6 +309,10 @@ fn foreground_ignores_idle_timeout_and_stops_via_authenticated_control() {
             "--foreground",
             "--idle-timeout-secs",
             "1",
+            "--workspace-unload-secs",
+            "1",
+            "--pressure-idle-secs",
+            "1",
         ])
         .spawn()
         .unwrap();
@@ -320,8 +324,88 @@ fn foreground_ignores_idle_timeout_and_stops_via_authenticated_control() {
     }
     thread::sleep(Duration::from_millis(1350));
     assert!(child.try_wait().unwrap().is_none());
+    let desc = repo.descriptor();
+    let addr = desc["addr"].as_str().unwrap();
+    let token = desc["token"].as_str().unwrap();
+    let metrics: Value = ureq::get(format!("{addr}/api/metrics"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(metrics["workspaceLifecycle"]["foreground"], true);
+    assert_eq!(metrics["workspaceLifecycle"]["state"], "active");
+    assert_eq!(metrics["workspaceLifecycle"]["unloadCount"], 0);
     repo.ok(&["daemon", "stop"]);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn managed_daemon_unloads_inactive_workspace_and_wakes_on_demand() {
+    let repo = Repo::new();
+    repo.ok(&[
+        "daemon",
+        "start",
+        "--workspace-unload-secs",
+        "1",
+        "--idle-timeout-secs",
+        "120",
+    ]);
+    let desc = repo.descriptor();
+    let addr = desc["addr"].as_str().unwrap();
+    let token = desc["token"].as_str().unwrap();
+    let pid_before = desc["pid"].clone();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut unloaded = false;
+    while Instant::now() < deadline {
+        let metrics: Value = ureq::get(format!("{addr}/api/metrics"))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap();
+        if metrics["workspaceLifecycle"]["state"] == "dormant" {
+            assert!(metrics["memoryAttribution"].is_null());
+            assert!(metrics["workspaceLifecycle"]["unloadCount"].as_u64().unwrap_or(0) >= 1);
+            unloaded = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(unloaded, "managed daemon did not unload inactive workspace");
+    assert_eq!(repo.descriptor()["pid"], pid_before);
+
+    let rpc: Value = ureq::post(format!("{addr}/rpc"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "ket_status", "arguments": {} }
+        }))
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let payload: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["frontier"], "F0");
+
+    let metrics_after: Value = ureq::get(format!("{addr}/api/metrics"))
+        .header("Authorization", format!("Bearer {token}"))
+        .call()
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    assert_eq!(metrics_after["workspaceLifecycle"]["state"], "active");
+    assert_eq!(metrics_after["workspaceLifecycle"]["wakeCount"], 1);
+    assert!(metrics_after["memoryAttribution"].is_object());
+    assert_eq!(repo.descriptor()["pid"], pid_before);
 }
 
 #[test]

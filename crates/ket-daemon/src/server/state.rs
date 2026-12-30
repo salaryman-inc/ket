@@ -1,5 +1,11 @@
 use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
+use super::http::Activity;
+use super::lifecycle::{
+    LifecycleClock, LifecycleEvaluation, MemoryPressureSignal, WorkspaceLifecyclePolicy,
+    WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
+};
+use super::mcp::Sessions;
 use crate::workspace::{
     build_explore_direct, build_explore_response, check_lens_edit_offline, check_tool_profile,
     compute_node_provenance, derive_snapshot_index, evaluate_lens_check_edit,
@@ -8,21 +14,23 @@ use crate::workspace::{
     unix_now_secs, DirectExploreInput, DiscoveredWitnessIndex, KetWorkspaceServer,
     LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance,
     PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses,
-    SearchIndexCache, WorkspaceDirFingerprint,
+    SearchIndexCache, WorkspaceDirFingerprint, WorkspaceOpenSpec,
 };
 use ket_core::{
     event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
     FrontierId, GraphOp, KetEvent, NodeId, PatchId, PhaseTimings, ReplayPlan, SemanticGraph,
     SseCursor, StreamConnectedPayload, SuperpositionNode, WorkspaceCacheBudgets,
+    WorkspaceMemoryReport,
 };
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use std::time::Instant;
-use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
 
 const MIN_BROADCAST_CAPACITY: usize = 128;
 const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
@@ -192,6 +200,14 @@ impl EventHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tx
             .subscribe()
+    }
+
+    pub(super) fn live_subscriber_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tx
+            .receiver_count()
     }
 
     pub(super) fn subscribe_with_cursor(
@@ -1743,15 +1759,151 @@ impl Snapshot {
     }
 }
 
-pub(super) struct Dispatcher {
+struct ActiveWorkspace {
     workspace: Arc<Mutex<KetWorkspaceServer>>,
+    snapshot: RwLock<Arc<Snapshot>>,
+}
+
+impl ActiveWorkspace {
+    fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|poisoned| {
+                self.snapshot.clear_poison();
+                poisoned.into_inner()
+            })
+            .clone()
+    }
+
+    fn lock_workspace_recovered(
+        &self,
+    ) -> Result<(MutexGuard<'_, KetWorkspaceServer>, bool), String> {
+        match self.workspace.lock() {
+            Ok(guard) => Ok((guard, false)),
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.invalidate_disk_revision();
+                self.workspace.clear_poison();
+                let _lock = guard.lock_current()?;
+                Ok((guard, true))
+            }
+        }
+    }
+
+    fn publish_snapshot_if_needed(
+        &self,
+        events: &EventHub,
+        ws: &mut KetWorkspaceServer,
+        force: bool,
+    ) -> Result<(), String> {
+        let previous = self.snapshot();
+        if force || previous.revision != ws.revision_id()? {
+            let current = Arc::new(Snapshot::capture(ws)?);
+            *self.snapshot.write().unwrap_or_else(|poisoned| {
+                self.snapshot.clear_poison();
+                poisoned.into_inner()
+            }) = current.clone();
+            current.changes(&previous, events);
+        }
+        Ok(())
+    }
+
+    fn build_memory_report(&self, ws: &KetWorkspaceServer) -> WorkspaceMemoryReport {
+        let view = self.snapshot();
+        let budgets = ws.cache_budgets();
+        view.apply_cache_budgets(&budgets);
+        let snap_view_metrics = view.view_cache_metrics(Arc::strong_count(&view));
+        let report = ws.memory_attribution();
+        let mut caches = report.caches;
+        caches.retain(|c| c.name != "snapshot_views");
+        caches.push(snap_view_metrics);
+        WorkspaceMemoryReport::build(report.budgets, report.baseline, caches)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DormantSummary {
+    revision: String,
+    frontier: String,
+    authority_fingerprint: String,
+    excised_count: usize,
+}
+
+type WakeOutcome = Result<Arc<ActiveWorkspace>, String>;
+
+enum WorkspaceSlot {
+    Active(Arc<ActiveWorkspace>),
+    Dormant {
+        summary: DormantSummary,
+        unloaded_at: Duration,
+    },
+    Waking {
+        rx: watch::Receiver<Option<WakeOutcome>>,
+    },
+    ShuttingDown,
+}
+
+impl WorkspaceSlot {
+    const fn state(&self) -> WorkspaceResidencyState {
+        match self {
+            Self::Active(_) => WorkspaceResidencyState::Active,
+            Self::Dormant { .. } => WorkspaceResidencyState::Dormant,
+            Self::Waking { .. } => WorkspaceResidencyState::Waking,
+            Self::ShuttingDown => WorkspaceResidencyState::ShuttingDown,
+        }
+    }
+}
+
+struct LifecycleMeta {
+    last_wake: Duration,
+    last_unload: Option<Duration>,
+    evictions_at_last_wake: u64,
+    unload_count: u64,
+    wake_count: u64,
+    failed_wake_count: u64,
+    retired_workers_total: u64,
+    backoff_level: u32,
+    last_unload_duration_us: Option<u64>,
+    last_wake_duration_us: Option<u64>,
+    last_unload_reason: Option<String>,
+    last_wake_error: Option<String>,
+    last_pressure: MemoryPressureSignal,
+    last_blocked_reasons: Vec<String>,
+}
+
+struct WriteActivityGuard(Arc<AtomicUsize>);
+
+impl Drop for WriteActivityGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn count_active_upload_leases(store_root: &std::path::Path, now_unix: u64) -> usize {
+    crate::gc::list_upload_leases(store_root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|lease| lease.expires_at_unix > now_unix)
+        .count()
+}
+
+pub(super) struct Dispatcher {
+    slot: Mutex<WorkspaceSlot>,
+    open_spec: Mutex<WorkspaceOpenSpec>,
+    store_root: PathBuf,
     writer: Arc<AsyncMutex<()>>,
     read_permits: Arc<Semaphore>,
-    snapshot: RwLock<Arc<Snapshot>>,
     registry: Arc<LanguageRegistry>,
     profile: McpProfile,
     tools: Vec<Value>,
     pub(super) events: Arc<EventHub>,
+    activity: Arc<Mutex<Activity>>,
+    sessions: Arc<Sessions>,
+    policy: WorkspaceLifecyclePolicy,
+    clock: Arc<dyn LifecycleClock>,
+    wake_hook: Option<WorkspaceWakeHook>,
+    in_flight_writes: Arc<AtomicUsize>,
+    lifecycle: Mutex<LifecycleMeta>,
 }
 
 fn configured_max_concurrent_reads() -> usize {
@@ -1766,12 +1918,36 @@ fn configured_max_concurrent_reads() -> usize {
 }
 
 impl Dispatcher {
+    #[cfg(test)]
     pub(super) fn new(
         workspace: Arc<Mutex<KetWorkspaceServer>>,
         event_replay_capacity: usize,
     ) -> Result<Self, String> {
+        let clock: Arc<dyn LifecycleClock> = Arc::new(super::lifecycle::SystemClock::new());
+        let activity = Arc::new(Mutex::new(Activity::new(clock.now_monotonic())));
+        let sessions = Arc::new(Sessions::new(Arc::clone(&clock)));
+        Self::new_with_lifecycle(
+            workspace,
+            event_replay_capacity,
+            activity,
+            sessions,
+            WorkspaceLifecyclePolicy::foreground_default(),
+            clock,
+            None,
+        )
+    }
+
+    pub(super) fn new_with_lifecycle(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        event_replay_capacity: usize,
+        activity: Arc<Mutex<Activity>>,
+        sessions: Arc<Sessions>,
+        policy: WorkspaceLifecyclePolicy,
+        clock: Arc<dyn LifecycleClock>,
+        wake_hook: Option<WorkspaceWakeHook>,
+    ) -> Result<Self, String> {
         let events = Arc::new(EventHub::new("local", event_replay_capacity));
-        let (snapshot, tools, profile) = {
+        let (snapshot, tools, profile, open_spec, initial_evictions) = {
             let mut ws = match workspace.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => {
@@ -1783,32 +1959,776 @@ impl Dispatcher {
             };
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events.clone()));
-            (
-                Snapshot::capture(&mut ws)?,
-                ws.get_tool_definitions(),
-                ws.profile,
-            )
+            let snap = Snapshot::capture(&mut ws)?;
+            let tools = ws.get_tool_definitions();
+            let profile = ws.profile;
+            let spec = ws.capture_open_spec();
+            let evictions = ws.memory_attribution().total_evictions;
+            (snap, tools, profile, spec, evictions)
         };
-        Ok(Self {
+        let store_root = open_spec.store_root.clone();
+        let now = clock.now_monotonic();
+        let active = Arc::new(ActiveWorkspace {
             workspace,
+            snapshot: RwLock::new(Arc::new(snapshot)),
+        });
+        Ok(Self {
+            slot: Mutex::new(WorkspaceSlot::Active(active)),
+            open_spec: Mutex::new(open_spec),
+            store_root,
             writer: Arc::default(),
             read_permits: Arc::new(Semaphore::new(configured_max_concurrent_reads())),
-            snapshot: RwLock::new(Arc::new(snapshot)),
             registry: Arc::new(create_default_language_registry()),
             profile,
             tools,
             events,
+            activity,
+            sessions,
+            policy,
+            clock,
+            wake_hook,
+            in_flight_writes: Arc::new(AtomicUsize::new(0)),
+            lifecycle: Mutex::new(LifecycleMeta {
+                last_wake: now,
+                last_unload: None,
+                evictions_at_last_wake: initial_evictions,
+                unload_count: 0,
+                wake_count: 0,
+                failed_wake_count: 0,
+                retired_workers_total: 0,
+                backoff_level: 0,
+                last_unload_duration_us: None,
+                last_wake_duration_us: None,
+                last_unload_reason: None,
+                last_wake_error: None,
+                last_pressure: MemoryPressureSignal::default(),
+                last_blocked_reasons: Vec::new(),
+            }),
         })
     }
 
-    pub(super) fn snapshot(&self) -> Arc<Snapshot> {
-        self.snapshot
-            .read()
-            .unwrap_or_else(|poisoned| {
-                self.snapshot.clear_poison();
-                poisoned.into_inner()
+    fn enter_write(&self) -> WriteActivityGuard {
+        self.in_flight_writes.fetch_add(1, Ordering::SeqCst);
+        WriteActivityGuard(Arc::clone(&self.in_flight_writes))
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        matches!(
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            WorkspaceSlot::Active(_)
+        )
+    }
+
+    pub(super) fn residency_state(&self) -> WorkspaceResidencyState {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state()
+    }
+
+    pub(super) fn mark_shutting_down(&self) {
+        let old = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *slot, WorkspaceSlot::ShuttingDown)
+        };
+        if let WorkspaceSlot::Active(active) = old {
+            if let Ok(ws) = active.workspace.try_lock() {
+                let retired = ws.release_idle_resources() + self.registry.retire_idle_workers();
+                self.lifecycle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retired_workers_total += retired as u64;
+            }
+            drop(active);
+        } else {
+            let retired = self.registry.retire_idle_workers();
+            if retired > 0 {
+                self.lifecycle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retired_workers_total += retired as u64;
+            }
+        }
+    }
+
+    async fn ensure_active(self: &Arc<Self>) -> Result<Arc<ActiveWorkspace>, String> {
+        let mut waiter = {
+            let mut slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => return Ok(Arc::clone(active)),
+                WorkspaceSlot::ShuttingDown => return Err("Daemon shutting down".into()),
+                WorkspaceSlot::Waking { rx } => rx.clone(),
+                WorkspaceSlot::Dormant {
+                    summary,
+                    unloaded_at,
+                } => {
+                    let summary = summary.clone();
+                    let unloaded_at = *unloaded_at;
+                    let (tx, rx) = watch::channel(None);
+                    *slot = WorkspaceSlot::Waking { rx: rx.clone() };
+                    let state = Arc::clone(self);
+                    tokio::spawn(async move {
+                        state.run_single_flight_wake(summary, unloaded_at, tx).await;
+                    });
+                    rx
+                }
+            }
+        };
+        let _ = waiter.wait_for(Option::is_some).await;
+        let result = waiter.borrow().clone();
+        result.unwrap_or_else(|| Err("Workspace wake channel closed".into()))
+    }
+
+    async fn run_single_flight_wake(
+        self: Arc<Self>,
+        summary: DormantSummary,
+        unloaded_at: Duration,
+        tx: watch::Sender<Option<WakeOutcome>>,
+    ) {
+        let wake_start = Instant::now();
+        let spec = self
+            .open_spec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let hook = self.wake_hook.clone();
+        let events = Arc::clone(&self.events);
+        let reopened = tokio::task::spawn_blocking(move || {
+            let mut ws = match hook {
+                Some(ref f) => f(&spec.source_dir, &spec.store_root, spec.profile)?,
+                None => KetWorkspaceServer::new_with_key_home(
+                    &spec.source_dir,
+                    Some(spec.store_root.clone()),
+                    spec.profile,
+                    spec.key_home_override.clone(),
+                )?,
+            };
+            ws.apply_open_spec(&spec);
+            let _lock = ws.lock_current()?;
+            ws.security = crate::security::Forwarder(Some(events));
+            let snap = Arc::new(Snapshot::capture(&mut ws)?);
+            let initial_evictions = ws.memory_attribution().total_evictions;
+            Ok::<_, String>((ws, snap, initial_evictions))
+        })
+        .await
+        .map_err(|e| format!("Workspace wake task failed: {e}"))
+        .and_then(|r| r);
+
+        let wake_us = wake_start.elapsed().as_micros() as u64;
+        let now = self.clock.now_monotonic();
+
+        match reopened {
+            Ok((ws, snap, initial_evictions)) => {
+                let active = Arc::new(ActiveWorkspace {
+                    workspace: Arc::new(Mutex::new(ws)),
+                    snapshot: RwLock::new(Arc::clone(&snap)),
+                });
+                let shutting_down = {
+                    let mut slot = self
+                        .slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(*slot, WorkspaceSlot::ShuttingDown) {
+                        true
+                    } else {
+                        *slot = WorkspaceSlot::Active(Arc::clone(&active));
+                        false
+                    }
+                };
+                if shutting_down {
+                    if let Ok(ws_guard) = active.workspace.try_lock() {
+                        let _ = ws_guard.release_idle_resources();
+                    }
+                    let _ = tx.send(Some(Err("Daemon shutting down".into())));
+                    return;
+                }
+                {
+                    let mut meta = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta.wake_count = meta.wake_count.saturating_add(1);
+                    meta.last_wake = now;
+                    meta.evictions_at_last_wake = initial_evictions;
+                    meta.last_wake_duration_us = Some(wake_us);
+                    meta.last_wake_error = None;
+                    meta.last_pressure = MemoryPressureSignal::default();
+                    if !self.policy.thrash_window.is_zero() {
+                        let dormant_for = now.saturating_sub(unloaded_at);
+                        if dormant_for < self.policy.thrash_window {
+                            meta.backoff_level = meta.backoff_level.saturating_add(1).min(8);
+                        } else {
+                            meta.backoff_level = 0;
+                        }
+                    }
+                }
+                if snap.revision != summary.revision {
+                    if snap.frontier != summary.frontier {
+                        self.events.publish(
+                            event_types::FRONTIER_ADVANCED,
+                            None,
+                            None,
+                            json!({
+                                "frontier": snap.frontier,
+                                "previousFrontier": summary.frontier,
+                                "merkleRoot": snap.graph.nodes.merkle_root_hex(),
+                                "tips": snap.tips,
+                            }),
+                        );
+                    }
+                    if snap.authority_fingerprint != summary.authority_fingerprint {
+                        self.events.publish(
+                            event_types::SECURITY_ACCESS_CHANGED,
+                            None,
+                            None,
+                            json!({ "frontier": snap.frontier }),
+                        );
+                    }
+                    if snap.excised.len() != summary.excised_count {
+                        self.events.publish(
+                            event_types::SECURITY_EXCISION,
+                            None,
+                            None,
+                            json!({
+                                "frontier": snap.frontier,
+                                "count": snap.excised.len(),
+                            }),
+                        );
+                    }
+                }
+                let _ = tx.send(Some(Ok(active)));
+            }
+            Err(err) => {
+                {
+                    let mut slot = self
+                        .slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !matches!(*slot, WorkspaceSlot::ShuttingDown) {
+                        *slot = WorkspaceSlot::Dormant {
+                            summary,
+                            unloaded_at,
+                        };
+                    }
+                }
+                {
+                    let mut meta = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta.failed_wake_count = meta.failed_wake_count.saturating_add(1);
+                    meta.last_wake_duration_us = Some(wake_us);
+                    meta.last_wake_error = Some(err.clone());
+                }
+                let _ = tx.send(Some(Err(err)));
+            }
+        }
+    }
+
+    pub(super) async fn ensure_snapshot(self: &Arc<Self>) -> Result<Arc<Snapshot>, String> {
+        Ok(self.ensure_active().await?.snapshot())
+    }
+
+    fn collect_external_protection(
+        &self,
+        now: Duration,
+        now_unix: u64,
+    ) -> (usize, usize, usize, usize, usize, usize, Duration, bool) {
+        let (active_requests, last_activity, shutdown) = {
+            let act = self
+                .activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (act.active, act.last, act.shutdown)
+        };
+        let active_writes = self.in_flight_writes.load(Ordering::SeqCst);
+        let active_event_subscribers = self.events.live_subscriber_count();
+        let protected_mcp_sessions = self
+            .sessions
+            .protected_session_count(now, self.policy.mcp_session_grace);
+        let active_advisory_leases = crate::advisory::cached_at(&self.store_root, now_unix).len();
+        let active_upload_leases = count_active_upload_leases(&self.store_root, now_unix);
+        (
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+            last_activity,
+            shutdown,
+        )
+    }
+
+    fn push_common_blocked_reasons(
+        blocked: &mut Vec<String>,
+        active_requests: usize,
+        active_writes: usize,
+        active_event_subscribers: usize,
+        protected_mcp_sessions: usize,
+        active_advisory_leases: usize,
+        active_upload_leases: usize,
+    ) {
+        if active_requests > 0 {
+            blocked.push("active_requests".to_owned());
+        }
+        if active_writes > 0 {
+            blocked.push("active_writes".to_owned());
+        }
+        if active_event_subscribers > 0 {
+            blocked.push("active_event_subscribers".to_owned());
+        }
+        if protected_mcp_sessions > 0 {
+            blocked.push("protected_mcp_sessions".to_owned());
+        }
+        if active_advisory_leases > 0 {
+            blocked.push("active_advisory_leases".to_owned());
+        }
+        if active_upload_leases > 0 {
+            blocked.push("active_upload_leases".to_owned());
+        }
+    }
+
+    /// Deterministically evaluate idle, `#349` memory pressure, protection guards, and
+    /// anti-thrashing backoff against the injected [`LifecycleClock`].
+    pub(super) fn evaluate_lifecycle(&self) -> LifecycleEvaluation {
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let (
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+            last_activity,
+            shutdown,
+        ) = self.collect_external_protection(now, now_unix);
+
+        let mut blocked_reasons = Vec::new();
+        Self::push_common_blocked_reasons(
+            &mut blocked_reasons,
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+        );
+
+        let active_opt = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => Some(Arc::clone(active)),
+                WorkspaceSlot::Dormant { .. } => {
+                    let idle_elapsed = now.saturating_sub(last_activity);
+                    let should_exit = shutdown
+                        || (self.policy.exit_enabled()
+                            && blocked_reasons.is_empty()
+                            && idle_elapsed >= self.policy.idle_exit_after);
+                    self.lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_blocked_reasons
+                        .clone_from(&blocked_reasons);
+                    return LifecycleEvaluation {
+                        state: WorkspaceResidencyState::Dormant,
+                        unloaded: false,
+                        should_exit,
+                        blocked_reasons,
+                    };
+                }
+                WorkspaceSlot::Waking { .. } => {
+                    blocked_reasons.push("waking".to_owned());
+                    self.lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .last_blocked_reasons
+                        .clone_from(&blocked_reasons);
+                    return LifecycleEvaluation {
+                        state: WorkspaceResidencyState::Waking,
+                        unloaded: false,
+                        should_exit: shutdown,
+                        blocked_reasons,
+                    };
+                }
+                WorkspaceSlot::ShuttingDown => {
+                    return LifecycleEvaluation {
+                        state: WorkspaceResidencyState::ShuttingDown,
+                        unloaded: false,
+                        should_exit: true,
+                        blocked_reasons: Vec::new(),
+                    };
+                }
+            }
+        };
+
+        let Some(active) = active_opt else {
+            unreachable!();
+        };
+
+        if self.policy.foreground {
+            self.lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_blocked_reasons
+                .clone_from(&blocked_reasons);
+            return LifecycleEvaluation {
+                state: WorkspaceResidencyState::Active,
+                unloaded: false,
+                should_exit: shutdown,
+                blocked_reasons,
+            };
+        }
+
+        let writer_guard = self.writer.try_lock();
+        if writer_guard.is_err() {
+            blocked_reasons.push("active_write_lock".to_owned());
+        }
+
+        let mut pressure = MemoryPressureSignal::default();
+        let mut unload_candidate: Option<(WorkspaceOpenSpec, DormantSummary, &'static str)> = None;
+
+        if let Ok(ws) = active.workspace.try_lock() {
+            for reason in ws.pending_persistence_reasons() {
+                blocked_reasons.push(reason.to_owned());
+            }
+            let report = active.build_memory_report(&ws);
+            let (evictions_at_wake, mut backoff_level, last_wake, wake_count) = {
+                let mut meta = self
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if meta.backoff_level > 0
+                    && !self.policy.max_unload_backoff.is_zero()
+                    && now.saturating_sub(meta.last_wake)
+                        >= self.policy.max_unload_backoff.saturating_mul(2)
+                {
+                    meta.backoff_level = 0;
+                }
+                (
+                    meta.evictions_at_last_wake,
+                    meta.backoff_level,
+                    meta.last_wake,
+                    meta.wake_count,
+                )
+            };
+            let evictions_since_wake = report.total_evictions.saturating_sub(evictions_at_wake);
+            pressure = self.policy.evaluate_pressure(&report, evictions_since_wake);
+            if wake_count > 0
+                && !self.policy.min_residency_after_wake.is_zero()
+                && now.saturating_sub(last_wake) < self.policy.min_residency_after_wake
+            {
+                blocked_reasons.push("min_residency".to_owned());
+            }
+            let idle_elapsed = now.saturating_sub(last_activity);
+            let threshold = self
+                .policy
+                .effective_unload_threshold(pressure.under_pressure, backoff_level);
+            if blocked_reasons.is_empty()
+                && writer_guard.is_ok()
+                && threshold.is_some_and(|t| idle_elapsed >= t)
+            {
+                let view = active.snapshot();
+                let spec = ws.capture_open_spec();
+                let summary = DormantSummary {
+                    revision: view.revision.clone(),
+                    frontier: view.frontier.clone(),
+                    authority_fingerprint: view.authority_fingerprint.clone(),
+                    excised_count: view.excised.len(),
+                };
+                let reason = if pressure.under_pressure {
+                    "memory_pressure"
+                } else {
+                    "idle"
+                };
+                unload_candidate = Some((spec, summary, reason));
+            }
+            backoff_level = backoff_level.min(8);
+            let _ = backoff_level;
+        } else {
+            blocked_reasons.push("workspace_locked".to_owned());
+        }
+
+        if let Some((spec, summary, reason)) = unload_candidate {
+            let unload_start = Instant::now();
+            let transitioned = {
+                let act = self
+                    .activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let recheck_now = self.clock.now_monotonic();
+                let recheck_unix = self.clock.now_unix_secs();
+                let still_clear = act.active == 0
+                    && !act.shutdown
+                    && self.in_flight_writes.load(Ordering::SeqCst) == 0
+                    && self.events.live_subscriber_count() == 0
+                    && self
+                        .sessions
+                        .protected_session_count(recheck_now, self.policy.mcp_session_grace)
+                        == 0
+                    && crate::advisory::cached_at(&self.store_root, recheck_unix).is_empty()
+                    && count_active_upload_leases(&self.store_root, recheck_unix) == 0;
+                if still_clear && matches!(*slot, WorkspaceSlot::Active(_)) {
+                    *slot = WorkspaceSlot::Dormant {
+                        summary,
+                        unloaded_at: recheck_now,
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if transitioned {
+                *self
+                    .open_spec
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = spec;
+                let retired = if let Ok(ws) = active.workspace.try_lock() {
+                    ws.release_idle_resources() + self.registry.retire_idle_workers()
+                } else {
+                    self.registry.retire_idle_workers()
+                };
+                drop(active);
+                drop(writer_guard);
+                let unload_us = unload_start.elapsed().as_micros() as u64;
+                {
+                    let mut meta = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    meta.unload_count = meta.unload_count.saturating_add(1);
+                    meta.retired_workers_total =
+                        meta.retired_workers_total.saturating_add(retired as u64);
+                    meta.last_unload = Some(now);
+                    meta.last_unload_duration_us = Some(unload_us);
+                    meta.last_unload_reason = Some(reason.to_owned());
+                    meta.last_pressure = pressure;
+                    meta.last_blocked_reasons.clear();
+                }
+                let idle_elapsed = now.saturating_sub(last_activity);
+                let should_exit = shutdown
+                    || (self.policy.exit_enabled() && idle_elapsed >= self.policy.idle_exit_after);
+                return LifecycleEvaluation {
+                    state: WorkspaceResidencyState::Dormant,
+                    unloaded: true,
+                    should_exit,
+                    blocked_reasons: Vec::new(),
+                };
+            }
+        }
+
+        drop(writer_guard);
+        let idle_elapsed = now.saturating_sub(last_activity);
+        let exit_blocked = blocked_reasons.iter().any(|r| r != "min_residency");
+        let should_exit = shutdown
+            || (self.policy.exit_enabled()
+                && !exit_blocked
+                && idle_elapsed >= self.policy.idle_exit_after);
+        {
+            let mut meta = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            meta.last_pressure = pressure;
+            meta.last_blocked_reasons.clone_from(&blocked_reasons);
+        }
+        LifecycleEvaluation {
+            state: WorkspaceResidencyState::Active,
+            unloaded: false,
+            should_exit,
+            blocked_reasons,
+        }
+    }
+
+    pub(super) fn should_exit(&self, timeout: Duration) -> bool {
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let (
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+            last_activity,
+            shutdown,
+        ) = self.collect_external_protection(now, now_unix);
+        if shutdown {
+            return true;
+        }
+        if self.policy.foreground || timeout.is_zero() {
+            return false;
+        }
+        if active_requests > 0
+            || active_writes > 0
+            || active_event_subscribers > 0
+            || protected_mcp_sessions > 0
+            || active_advisory_leases > 0
+            || active_upload_leases > 0
+        {
+            return false;
+        }
+        if now.saturating_sub(last_activity) < timeout {
+            return false;
+        }
+        let active_opt = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => Some(Arc::clone(active)),
+                WorkspaceSlot::Dormant { .. } => None,
+                WorkspaceSlot::Waking { .. } => return false,
+                WorkspaceSlot::ShuttingDown => return true,
+            }
+        };
+        if let Some(active) = active_opt {
+            if self.writer.try_lock().is_err() {
+                return false;
+            }
+            let Ok(ws) = active.workspace.try_lock() else {
+                return false;
+            };
+            if !ws.pending_persistence_reasons().is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn lifecycle_report(&self) -> WorkspaceLifecycleReport {
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let (
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+            last_activity,
+            _,
+        ) = self.collect_external_protection(now, now_unix);
+        let state = self.residency_state();
+        let meta = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut blocked_reasons = Vec::new();
+        Self::push_common_blocked_reasons(
+            &mut blocked_reasons,
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+        );
+        for reason in &meta.last_blocked_reasons {
+            if !blocked_reasons.contains(reason) {
+                blocked_reasons.push(reason.clone());
+            }
+        }
+        let pressure = if state == WorkspaceResidencyState::Active {
+            meta.last_pressure.clone()
+        } else {
+            MemoryPressureSignal::default()
+        };
+        let effective_unload_after_ms = self
+            .policy
+            .effective_unload_threshold(pressure.under_pressure, meta.backoff_level)
+            .map(|d| d.as_millis() as u64);
+        let idle_exit_after_ms = self
+            .policy
+            .exit_enabled()
+            .then_some(self.policy.idle_exit_after.as_millis() as u64);
+        let backoff_multiplier = 1u32.checked_shl(meta.backoff_level.min(8)).unwrap_or(256);
+        WorkspaceLifecycleReport {
+            state,
+            foreground: self.policy.foreground,
+            idle_elapsed_ms: now.saturating_sub(last_activity).as_millis() as u64,
+            effective_unload_after_ms,
+            idle_exit_after_ms,
+            active_requests,
+            active_writes,
+            active_event_subscribers,
+            protected_mcp_sessions,
+            active_advisory_leases,
+            active_upload_leases,
+            blocked_reasons,
+            pressure,
+            unload_count: meta.unload_count,
+            wake_count: meta.wake_count,
+            failed_wake_count: meta.failed_wake_count,
+            retired_workers_total: meta.retired_workers_total,
+            backoff_level: meta.backoff_level,
+            backoff_multiplier,
+            last_unload_duration_us: meta.last_unload_duration_us,
+            last_wake_duration_us: meta.last_wake_duration_us,
+            last_unload_reason: meta.last_unload_reason.clone(),
+            last_wake_error: meta.last_wake_error.clone(),
+        }
+    }
+
+    /// Return current `#349` memory attribution (when resident) and workspace lifecycle report
+    /// without waking a dormant workspace.
+    pub(super) async fn metrics_report(
+        self: &Arc<Self>,
+    ) -> Result<(Option<WorkspaceMemoryReport>, WorkspaceLifecycleReport), String> {
+        let active_opt = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => Some(Arc::clone(active)),
+                _ => None,
+            }
+        };
+        let memory = if let Some(active) = active_opt {
+            let state = Arc::clone(self);
+            let report = tokio::task::spawn_blocking(move || {
+                let (mut ws, recovered) = active.lock_workspace_recovered()?;
+                let _lock = ws.lock_current()?;
+                if recovered {
+                    active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                }
+                Ok::<_, String>(active.build_memory_report(&ws))
             })
-            .clone()
+            .await
+            .map_err(|e| format!("Workspace metrics task failed: {e}"))??;
+            let mut meta = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let evictions_since_wake = report
+                .total_evictions
+                .saturating_sub(meta.evictions_at_last_wake);
+            meta.last_pressure = self.policy.evaluate_pressure(&report, evictions_since_wake);
+            Some(report)
+        } else {
+            None
+        };
+        Ok((memory, self.lifecycle_report()))
     }
 
     /// Evaluate a single-file lens edit strictly read-only against the in-memory `Snapshot`,
@@ -1817,7 +2737,8 @@ impl Dispatcher {
         self: &Arc<Self>,
         req: LensCheckEditRequest,
     ) -> Result<LensCheckEditReport, String> {
-        let view = self.snapshot();
+        let _write_guard = self.enter_write();
+        let view = self.ensure_snapshot().await?;
         let registry = self.registry.clone();
         tokio::task::spawn_blocking(move || {
             if WorkspaceDirFingerprint::capture(&view.store_root) != view.fingerprint {
@@ -1860,38 +2781,6 @@ impl Dispatcher {
         .map_err(|e| format!("Check-edit task failed: {e}"))?
     }
 
-    fn lock_workspace_recovered(
-        &self,
-    ) -> Result<(MutexGuard<'_, KetWorkspaceServer>, bool), String> {
-        match self.workspace.lock() {
-            Ok(guard) => Ok((guard, false)),
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.invalidate_disk_revision();
-                self.workspace.clear_poison();
-                let _lock = guard.lock_current()?;
-                Ok((guard, true))
-            }
-        }
-    }
-
-    fn publish_snapshot_if_needed(
-        &self,
-        ws: &mut KetWorkspaceServer,
-        force: bool,
-    ) -> Result<(), String> {
-        let previous = self.snapshot();
-        if force || previous.revision != ws.revision_id()? {
-            let current = Arc::new(Snapshot::capture(ws)?);
-            *self.snapshot.write().unwrap_or_else(|poisoned| {
-                self.snapshot.clear_poison();
-                poisoned.into_inner()
-            }) = current.clone();
-            current.changes(&previous, &self.events);
-        }
-        Ok(())
-    }
-
     pub(super) async fn ui_state_for(
         self: &Arc<Self>,
         view: &Arc<Snapshot>,
@@ -1931,38 +2820,19 @@ impl Dispatcher {
         Ok((*arc).clone())
     }
 
-    pub(super) async fn memory_attribution(
-        self: &Arc<Self>,
-    ) -> Result<ket_core::WorkspaceMemoryReport, String> {
-        let view = self.snapshot();
-        let view_for_budget = Arc::clone(&view);
-        self.query(move |ws| {
-            let budgets = ws.cache_budgets();
-            view_for_budget.apply_cache_budgets(&budgets);
-            let snap_view_metrics =
-                view_for_budget.view_cache_metrics(Arc::strong_count(&view_for_budget));
-            let mut report = ws.memory_attribution();
-            let mut caches = report.caches;
-            caches.retain(|c| c.name != "snapshot_views");
-            caches.push(snap_view_metrics);
-            report = ket_core::WorkspaceMemoryReport::build(report.budgets, report.baseline, caches);
-            Ok(report)
-        })
-        .await
-    }
-
     async fn query_timed<T: Send + 'static>(
         self: &Arc<Self>,
         operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
     ) -> Result<(T, PhaseTimings), String> {
+        let active = self.ensure_active().await?;
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
             let lock_start = Instant::now();
-            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
             let sync_queue_us = PhaseTimings::elapsed_us(lock_start);
             if recovered {
-                state.publish_snapshot_if_needed(&mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
             }
             let result = operation(&mut ws);
             let mut timings = ws.last_phase_timings;
@@ -1978,12 +2848,13 @@ impl Dispatcher {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
+        let active = self.ensure_active().await?;
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
             if recovered {
-                state.publish_snapshot_if_needed(&mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
             }
             operation(&mut ws)
         })
@@ -1998,17 +2869,19 @@ impl Dispatcher {
     }
 
     async fn check_timed(self: &Arc<Self>, args: Value) -> Result<(Value, PhaseTimings), String> {
+        let _write_guard = self.enter_write();
+        let active = self.ensure_active().await?;
         let mut timings = PhaseTimings::default();
         let state = self.clone();
         let (prepared, prep_timings) = tokio::task::spawn_blocking(move || {
             let mut t = PhaseTimings::default();
             let q_start = Instant::now();
-            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
             t.queue_us += PhaseTimings::elapsed_us(q_start);
             if recovered {
                 let pub_start = Instant::now();
-                state.publish_snapshot_if_needed(&mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                 let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                 t.snapshot_publish_us += pub_us;
                 t.storage_us += pub_us;
@@ -2047,21 +2920,24 @@ impl Dispatcher {
         self: &Arc<Self>,
         operation: impl FnOnce(&mut KetWorkspaceServer) -> Result<T, String> + Send + 'static,
     ) -> Result<(T, PhaseTimings), String> {
+        let write_guard = self.enter_write();
+        let active = self.ensure_active().await?;
         let q_start = Instant::now();
         let permit = self.writer.clone().lock_owned().await;
         let async_queue_us = q_start.elapsed().as_secs_f64() * 1e6;
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
             let _permit = permit;
             let lock_start = Instant::now();
-            let (mut ws, recovered) = state.lock_workspace_recovered()?;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let sync_queue_us = lock_start.elapsed().as_secs_f64() * 1e6;
             let result = operation(&mut ws);
             let mut timings = ws.last_phase_timings;
             timings.queue_us += async_queue_us + sync_queue_us;
             let _lock = ws.lock_current()?;
             let pub_start = Instant::now();
-            state.publish_snapshot_if_needed(&mut ws, recovered)?;
+            active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
             let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
             timings.snapshot_publish_us += pub_us;
             timings.storage_us += pub_us;
@@ -2073,6 +2949,9 @@ impl Dispatcher {
 
     /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
     pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
         self.write(|ws| {
             ws.refresh_superpositions()?;
             ws.spawn_due_webhook_flush();
@@ -2088,15 +2967,18 @@ impl Dispatcher {
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
+        let _write_guard = self.enter_write();
         for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+            let active = self.ensure_active().await?;
             let state = self.clone();
             let patch_for_prep = patch.clone();
             let cert_for_prep = cert.clone();
+            let active_for_prep = Arc::clone(&active);
             let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
                 if recovered {
-                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                 }
                 Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
             })
@@ -2120,10 +3002,10 @@ impl Dispatcher {
             let committed =
                 tokio::task::spawn_blocking(move || -> Result<Option<LensPatchOutcome>, String> {
                     let _permit = permit;
-                    let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                    let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
                     if recovered {
-                        state.publish_snapshot_if_needed(&mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                     }
                     if !ws.matches_preverified(&preverified) {
                         return Ok(None);
@@ -2133,7 +3015,7 @@ impl Dispatcher {
                         ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
                     });
                     let _lock = ws.lock_current()?;
-                    state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
                     res.map(Some)
                 })
                 .await
@@ -2151,6 +3033,7 @@ impl Dispatcher {
         self: &Arc<Self>,
         req: Value,
     ) -> Result<(Value, PhaseTimings), String> {
+        let _write_guard = self.enter_write();
         let mut timings = PhaseTimings::default();
         let name = req["params"]["name"]
             .as_str()
@@ -2169,18 +3052,20 @@ impl Dispatcher {
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
             }
+            let active = self.ensure_active().await?;
             let state = self.clone();
             let name_for_prep = name.clone();
             let args_for_prep = args.clone();
+            let active_for_prep = Arc::clone(&active);
             let (maybe_job, prep_t) = tokio::task::spawn_blocking(move || -> Result<_, String> {
                 let mut t = PhaseTimings::default();
                 let q_start = Instant::now();
-                let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
                 t.queue_us += PhaseTimings::elapsed_us(q_start);
                 if recovered {
                     let pub_start = Instant::now();
-                    state.publish_snapshot_if_needed(&mut ws, true)?;
+                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                     let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                     t.snapshot_publish_us += pub_us;
                     t.storage_us += pub_us;
@@ -2226,12 +3111,12 @@ impl Dispatcher {
                     let _permit = permit;
                     let mut t = PhaseTimings::default();
                     let l_start = Instant::now();
-                    let (mut ws, recovered) = state.lock_workspace_recovered()?;
+                    let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
                     t.queue_us += async_q_us + PhaseTimings::elapsed_us(l_start);
                     if recovered {
                         let pub_start = Instant::now();
-                        state.publish_snapshot_if_needed(&mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                         let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                         t.snapshot_publish_us += pub_us;
                         t.storage_us += pub_us;
@@ -2259,7 +3144,7 @@ impl Dispatcher {
                         .saturating_add(ws.last_phase_timings.cache_misses);
                     let _lock = ws.lock_current()?;
                     let pub_start = Instant::now();
-                    state.publish_snapshot_if_needed(&mut ws, recovered)?;
+                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
                     let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                     t.snapshot_publish_us += pub_us;
                     t.storage_us += pub_us;
@@ -2305,7 +3190,7 @@ impl Dispatcher {
             req["method"].as_str(),
             Some("resources/list" | "resources/templates/list" | "resources/read")
         ) {
-            let snap = self.snapshot();
+            let snap = self.ensure_snapshot().await?;
             let before_io = snap.graph.read_telemetry();
             let ser_start = Instant::now();
             let resp = super::resources::rpc(
@@ -2351,7 +3236,8 @@ impl Dispatcher {
             t.queue_us += PhaseTimings::elapsed_us(q_start);
 
             let profile = self.profile;
-            let view = self.snapshot();
+            let view = self.ensure_snapshot().await?;
+            let view_frontier = view.frontier.clone();
             let tools = self.tools.clone();
             let events = self.events.clone();
             let req_for_read = req.clone();
@@ -2438,7 +3324,7 @@ impl Dispatcher {
             t.serialization_us += (total_us - tool_us).max(0.0);
             if security_rejected {
                 let ctx = crate::security::Context {
-                    frontier_id: Some(self.snapshot().frontier.clone()),
+                    frontier_id: Some(view_frontier),
                     ..Default::default()
                 };
                 let (event, payload) =
@@ -2446,7 +3332,7 @@ impl Dispatcher {
                 crate::security::export(&self.events.publish(event, None, None, payload));
             }
             if security_rejected && self.poll_external_refresh().await.is_ok() {
-                let refreshed = self.snapshot();
+                let refreshed = self.ensure_snapshot().await?;
                 let tools = self.tools.clone();
                 let events = self.events.clone();
                 let resp = tokio::task::spawn_blocking(move || {
@@ -2471,6 +3357,7 @@ impl Dispatcher {
             "ket_proposal_create" | "ket_proposal_revise" | "ket_proposal_combine"
         ) && req["params"]["arguments"]["prepareOnly"] != true
         {
+            let _write_guard = self.enter_write();
             let args = req["params"]["arguments"].clone();
             let tool = name.to_owned();
             let state = self.clone();
@@ -2498,6 +3385,7 @@ impl Dispatcher {
             ));
         }
         if name == "ket_proposal_verify" && req["params"]["arguments"]["prepareOnly"] != true {
+            let _write_guard = self.enter_write();
             let args = req["params"]["arguments"].clone();
             let job = self.query(move |ws| Ok(ws.proposal_worker(args))).await?;
             let result = tokio::task::spawn_blocking(job)

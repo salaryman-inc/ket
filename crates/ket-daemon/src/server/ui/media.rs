@@ -16,7 +16,9 @@ pub(super) async fn preview(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let view = state.snapshot();
+    let Ok(view) = state.ensure_snapshot().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let policy = match resolve_ui_read_policy(&view, &uri, &headers) {
         Ok(p) => p,
         Err(e) => return *e,

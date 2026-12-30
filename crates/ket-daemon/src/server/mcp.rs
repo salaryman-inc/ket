@@ -5,6 +5,7 @@ use super::freshness::{
     attach_frontier_notice, format_frontier_notice, had_concurrent_external_drift_during_call,
     is_prepare_only_tool_call, response_allows_notice, SessionWatermark,
 };
+use super::lifecycle::LifecycleClock;
 use super::resources::{self, Subscriptions, UpdateMeta};
 use super::state::{Dispatcher, EventRecord, Snapshot};
 use super::VERSIONS;
@@ -96,6 +97,7 @@ struct Session {
     version: String,
     subscriptions: Mutex<Subscriptions>,
     stream_guard: Arc<AsyncMutex<()>>,
+    last_sse_disconnect: Mutex<Option<Duration>>,
     last_delivered_seq: Mutex<u64>,
     server_notifications_tx: mpsc::Sender<Value>,
     server_notifications_rx: Arc<AsyncMutex<mpsc::Receiver<Value>>>,
@@ -105,6 +107,25 @@ struct Session {
     in_flight: Mutex<HashMap<String, Arc<CancelHandle>>>,
     closed_flag: AtomicBool,
     closed: Notify,
+}
+
+struct SseDisconnectGuard {
+    session: Arc<Session>,
+    clock: Arc<dyn LifecycleClock>,
+    _stream_guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for SseDisconnectGuard {
+    fn drop(&mut self) {
+        if !self.session.is_closed() {
+            *self
+                .session
+                .last_sse_disconnect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(self.clock.now_monotonic());
+        }
+    }
 }
 
 impl Session {
@@ -117,31 +138,106 @@ impl Session {
             let _ = self.server_notifications_tx.try_send(payload);
         }
     }
+
+    fn is_protected(&self, now: Duration, grace: Duration) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        if !self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return true;
+        }
+        if !self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return true;
+        }
+        if !self
+            .owned_patches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            return true;
+        }
+        if self.stream_guard.try_lock().is_err() {
+            return true;
+        }
+        if !grace.is_zero() {
+            let disconnected = *self
+                .last_sse_disconnect
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(disconnected_at) = disconnected {
+                if now.saturating_sub(disconnected_at) < grace {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
-#[derive(Default)]
-struct Sessions(Mutex<HashMap<String, (Instant, Arc<Session>)>>);
+pub(super) struct Sessions {
+    clock: Arc<dyn LifecycleClock>,
+    inner: Mutex<HashMap<String, (Duration, Arc<Session>)>>,
+}
 
 impl Sessions {
-    fn start(&self, dispatcher: &Dispatcher, version: &str) -> Result<String, StatusCode> {
-        let id = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    pub(super) fn new(clock: Arc<dyn LifecycleClock>) -> Self {
+        Self {
+            clock,
+            inner: Mutex::default(),
+        }
+    }
+
+    pub(super) fn protected_session_count(&self, now: Duration, grace: Duration) -> usize {
         let mut sessions = self
-            .0
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         sessions.retain(|_, (last, session)| {
-            Arc::strong_count(session) > 1 || last.elapsed() < Duration::from_mins(30)
+            Arc::strong_count(session) > 1
+                || now.saturating_sub(*last) < Duration::from_mins(30)
+        });
+        sessions
+            .values()
+            .filter(|(_, session)| session.is_protected(now, grace))
+            .count()
+    }
+
+    fn start(
+        &self,
+        snapshot: &Snapshot,
+        latest_seq: u64,
+        version: &str,
+    ) -> Result<String, StatusCode> {
+        let id = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let now = self.clock.now_monotonic();
+        let mut sessions = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, (last, session)| {
+            Arc::strong_count(session) > 1 || now.saturating_sub(*last) < Duration::from_mins(30)
         });
         if sessions.len() >= 256 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let initial_watermark = dispatcher.snapshot().watermark();
-        let (_, _, latest_seq) = dispatcher.events.cursor_window();
+        let initial_watermark = snapshot.watermark();
         let (notif_tx, notif_rx) = mpsc::channel(SERVER_NOTIFICATION_CAPACITY);
         let session = Session {
             version: version.into(),
             subscriptions: Mutex::default(),
             stream_guard: Arc::new(AsyncMutex::new(())),
+            last_sse_disconnect: Mutex::new(None),
             last_delivered_seq: Mutex::new(latest_seq),
             server_notifications_tx: notif_tx,
             server_notifications_rx: Arc::new(AsyncMutex::new(notif_rx)),
@@ -152,7 +248,7 @@ impl Sessions {
             closed_flag: AtomicBool::new(false),
             closed: Notify::new(),
         };
-        sessions.insert(id.clone(), (Instant::now(), Arc::new(session)));
+        sessions.insert(id.clone(), (now, Arc::new(session)));
         Ok(id)
     }
 
@@ -161,8 +257,9 @@ impl Sessions {
             .get(SESSION_ID)
             .and_then(|v| v.to_str().ok())
             .ok_or(StatusCode::BAD_REQUEST)?;
+        let now = self.clock.now_monotonic();
         let mut sessions = self
-            .0
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (last, session) = sessions.get_mut(id).ok_or(StatusCode::NOT_FOUND)?;
@@ -172,7 +269,7 @@ impl Sessions {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        *last = Instant::now();
+        *last = now;
         let session = session.clone();
         if remove {
             sessions.remove(id);
@@ -181,10 +278,10 @@ impl Sessions {
     }
 }
 
-pub(super) fn routes() -> Router<Arc<Dispatcher>> {
+pub(super) fn routes(sessions: Arc<Sessions>) -> Router<Arc<Dispatcher>> {
     Router::new()
         .route("/mcp", post(request).get(events).delete(terminate))
-        .layer(Extension(Arc::new(Sessions::default())))
+        .layer(Extension(sessions))
 }
 
 static BENCH_TIMINGS_FLAG: AtomicBool = AtomicBool::new(false);
@@ -214,7 +311,11 @@ async fn execute_session_request(
         }
     }
     let result = if method.starts_with("resources/") {
-        if state.snapshot().disk_changed() {
+        let initial_snap = state
+            .ensure_snapshot()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if initial_snap.disk_changed() {
             let _ = state.poll_external_refresh().await;
         }
         if cancel.is_cancelled() || session.is_closed() {
@@ -227,7 +328,10 @@ async fn execute_session_request(
                 PhaseTimings::default(),
             ));
         }
-        let snap = state.snapshot();
+        let snap = state
+            .ensure_snapshot()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let before_io = snap.graph.read_telemetry();
         let ser_start = Instant::now();
         let resp = resources::rpc(
@@ -245,7 +349,11 @@ async fn execute_session_request(
             .add_assign(&snap.graph.read_telemetry().delta_since(&before_io));
         (resp, t)
     } else if method == "tools/call" {
-        if !prepare_only && state.snapshot().disk_changed() {
+        let initial_snap = state
+            .ensure_snapshot()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !prepare_only && initial_snap.disk_changed() {
             let _ = state.poll_external_refresh().await;
         }
         if cancel.is_cancelled() || session.is_closed() {
@@ -258,7 +366,10 @@ async fn execute_session_request(
                 PhaseTimings::default(),
             ));
         }
-        let pre_snapshot = state.snapshot();
+        let pre_snapshot = state
+            .ensure_snapshot()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let pre_watermark = pre_snapshot.watermark();
         let tool_name = req["params"]["name"]
             .as_str()
@@ -277,7 +388,10 @@ async fn execute_session_request(
             && !session.is_closed()
             && response_allows_notice(&rpc_resp)
         {
-            let post_snapshot = state.snapshot();
+            let post_snapshot = state
+                .ensure_snapshot()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if matches!(tool_name.as_str(), "ket_land" | "ket_edit") {
                 if let Some(result) = rpc_resp
                     .pointer("/result/content/0/text")
@@ -382,12 +496,18 @@ async fn request(
         if req.get("id").is_none() || headers.contains_key(SESSION_ID) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        let snapshot = state
+            .ensure_snapshot()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let (rpc, t) = state
             .rpc_timed(req)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let (_, _, latest_seq) = state.events.cursor_window();
         let id = sessions.start(
-            &state,
+            &snapshot,
+            latest_seq,
             rpc["result"]["protocolVersion"]
                 .as_str()
                 .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -630,6 +750,15 @@ async fn events(
         .clone()
         .try_lock_owned()
         .map_err(|_| StatusCode::CONFLICT)?;
+    *session
+        .last_sse_disconnect
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    let disconnect_guard = SseDisconnectGuard {
+        session: Arc::clone(&session),
+        clock: Arc::clone(&sessions.clock),
+        _stream_guard: stream_guard,
+    };
     let notif_rx = session
         .server_notifications_rx
         .clone()
@@ -646,7 +775,10 @@ async fn events(
         }
         other => other,
     };
-    let snapshot = state.snapshot();
+    let snapshot = state
+        .ensure_snapshot()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let sub = state
         .events
         .subscribe_with_cursor(resume_cursor, snapshot.frontier.clone());
@@ -672,7 +804,7 @@ async fn events(
 
     let updates = stream::unfold(
         (
-            stream_guard,
+            disconnect_guard,
             rx,
             notif_rx,
             session,
@@ -682,7 +814,7 @@ async fn events(
             initial_pending,
         ),
         |(
-            stream_guard,
+            disconnect_guard,
             mut rx,
             mut notif_rx,
             session,
@@ -719,7 +851,7 @@ async fn events(
                         return Some((
                             Ok::<_, Infallible>(message),
                             (
-                                stream_guard,
+                                disconnect_guard,
                                 rx,
                                 notif_rx,
                                 session,
@@ -742,7 +874,7 @@ async fn events(
                             return Some((
                                 Ok::<_, Infallible>(message),
                                 (
-                                    stream_guard,
+                                    disconnect_guard,
                                     rx,
                                     notif_rx,
                                     session,
@@ -793,7 +925,9 @@ async fn events(
                     batch.extend(recovered);
                 }
                 if !batch.is_empty() {
-                    let snapshot = state.snapshot();
+                    let Ok(snapshot) = state.ensure_snapshot().await else {
+                        return None;
+                    };
                     let subs = session
                         .subscriptions
                         .lock()
