@@ -1,7 +1,8 @@
 use crate::incremental::{attach_rust_source_layouts, try_project_incremental_rust_module};
 use crate::rust_scope::{
     bind_rust_body_scoped, extract_rust_contract, parse_rust_source_syn,
-    render_rust_node_capture_safe, ParsedRustFile, ParsedRustItem,
+    parse_rust_source_syn_index_only, render_rust_node_capture_safe, ParsedRustFile,
+    ParsedRustItem,
 };
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Contract, Edge,
@@ -9,12 +10,12 @@ use ket_core::{
     SemanticGraph, SemanticNode,
 };
 use ket_lang::registry::{LanguageBindRequest, LanguageBindResult, LanguageIngestOutput};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-const MAX_PARALLEL_WORKERS: usize = 8;
+const MAX_PARALLEL_WORKERS: usize = 16;
 const PARSE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
@@ -475,27 +476,137 @@ fn parse_rust_batch<'a>(
     }
 }
 
+fn parse_rust_source_index_only(source: &str) -> Vec<(NodeKind, String)> {
+    if let Ok(items) = parse_rust_source_syn_index_only(source) {
+        return items;
+    }
+    parse_rust_source_fallback(source)
+        .items
+        .into_iter()
+        .map(|item| (item.kind, item.name))
+        .collect()
+}
+
+type IndexedRustEntry = (String, ModuleName, Vec<(NodeKind, String)>);
+
+fn index_rust_batch(
+    source_dir: &Path,
+    files: &[PathBuf],
+    sources: &crate::Sources<'_>,
+) -> Result<Vec<IndexedRustEntry>, String> {
+    let index_one = |abs: &Path| -> Result<IndexedRustEntry, String> {
+        let rel = rel_posix(source_dir, abs);
+        let module = file_to_rust_mod(source_dir, abs);
+        let src = *sources.get(abs).ok_or("Missing source")?;
+        let items = parse_rust_source_index_only(src);
+        Ok((rel, module, items))
+    };
+
+    if files.len() >= PARALLEL_FILE_THRESHOLD {
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_WORKERS)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in files.chunks(chunk_size) {
+                let handle = thread::Builder::new()
+                    .name("ket-rs-index".into())
+                    .stack_size(PARSE_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|p| index_one(p))
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .map_err(|e| format!("Failed to spawn rust index worker: {e}"))?;
+                handles.push(handle);
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .map_err(|_| "rust index worker panicked".to_string())?,
+                );
+            }
+            Ok::<_, String>(out)
+        })?;
+        let mut combined = Vec::with_capacity(files.len());
+        for res in chunk_results {
+            combined.extend(res?);
+        }
+        Ok(combined)
+    } else {
+        files.iter().map(|p| index_one(p)).collect()
+    }
+}
+
 struct RustStagedParse {
     root: PathBuf,
-    global_lookup: BTreeMap<String, RustLookupEntry>,
-    mod_lookup: BTreeMap<String, BTreeMap<String, RustLookupEntry>>,
-    used_ids: BTreeSet<NodeId>,
-    override_ids: BTreeMap<(String, usize), NodeId>,
+    mod_lookup: HashMap<String, HashMap<String, RustLookupEntry>>,
+    used_ids: HashSet<NodeId>,
+    override_ids: HashMap<(String, usize), NodeId>,
 }
 
 impl RustStagedParse {
-    const fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf) -> Self {
         Self {
             root,
-            global_lookup: BTreeMap::new(),
-            mod_lookup: BTreeMap::new(),
-            used_ids: BTreeSet::new(),
-            override_ids: BTreeMap::new(),
+            mod_lookup: HashMap::new(),
+            used_ids: HashSet::new(),
+            override_ids: HashMap::new(),
+        }
+    }
+
+    fn lookup_mod_sym(&self, module: &str, ident: &str) -> Option<&RustLookupEntry> {
+        self.mod_lookup.get(module).and_then(|m| m.get(ident))
+    }
+
+    fn lookup_prefixed_mod_sym(
+        &self,
+        prefix: &str,
+        module: &str,
+        ident: &str,
+    ) -> Option<&RustLookupEntry> {
+        if prefix.is_empty() {
+            return self.lookup_mod_sym(module, ident);
+        }
+        let mut key = String::with_capacity(prefix.len() + module.len());
+        key.push_str(prefix);
+        key.push_str(module);
+        self.lookup_mod_sym(&key, ident)
+    }
+
+    fn index_item_summaries(&mut self, entries: Vec<IndexedRustEntry>) {
+        for (rel, module, items) in entries {
+            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            for (idx, (kind, name)) in items.into_iter().enumerate() {
+                let prefix = rust_item_prefix(&kind);
+                let base_id = format!("rs_{prefix}_{module}_{name}");
+                let id = if self.used_ids.insert(base_id.clone()) {
+                    base_id
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{base_id}__{suffix}");
+                        if self.used_ids.insert(candidate.clone()) {
+                            self.override_ids
+                                .insert((rel.clone(), idx), candidate.clone());
+                            break candidate;
+                        }
+                        suffix += 1;
+                    }
+                };
+                mod_entry.insert(name.clone(), (id, module.clone(), kind, rel.clone(), name));
+            }
         }
     }
 
     fn index_parsed(&mut self, parsed_files: &[(String, ModuleName, &str, ParsedRustFile)]) {
         for (rel, module, _, parsed) in parsed_files {
+            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
             for (idx, item) in parsed.items.iter().enumerate() {
                 let prefix = rust_item_prefix(&item.kind);
                 let base_id = format!("rs_{prefix}_{module}_{}", item.name);
@@ -520,12 +631,7 @@ impl RustStagedParse {
                     rel.clone(),
                     item.name.clone(),
                 );
-                self.mod_lookup
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(item.name.clone(), entry.clone());
-                self.global_lookup
-                    .insert(format!("{module}::{}", item.name), entry);
+                mod_entry.insert(item.name.clone(), entry);
             }
         }
     }
@@ -547,7 +653,7 @@ impl RustStagedParse {
         let mut resolved_targets: BTreeMap<NodeId, RustLookupEntry> = BTreeMap::new();
         let mut imported_bindings: Vec<(String, String, RustLookupEntry)> = Vec::new();
         for (local_name, (im, isym)) in &parsed.internal_imports {
-            if let Some(entry) = self.global_lookup.get(&format!("{prefix}{im}::{isym}")) {
+            if let Some(entry) = self.lookup_prefixed_mod_sym(&prefix, im, isym) {
                 imported_bindings.push((local_name.clone(), im.clone(), entry.clone()));
                 resolved_targets.insert(entry.0.clone(), entry.clone());
             }
@@ -572,13 +678,15 @@ impl RustStagedParse {
                 item.allow_self_bind,
                 |ident, mod_hint| {
                     if let Some(mh) = mod_hint {
-                        if let Some(v) = self.global_lookup.get(&format!("{prefix}{mh}::{ident}")) {
+                        if let Some(v) = self.lookup_prefixed_mod_sym(&prefix, mh, ident) {
                             item_resolved.borrow_mut().push(v.clone());
                             return Some((v.0.clone(), v.1.clone(), v.2.clone()));
                         }
-                        if let Some(v) = self.global_lookup.get(&format!("{mh}::{ident}")) {
-                            item_resolved.borrow_mut().push(v.clone());
-                            return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                        if !prefix.is_empty() {
+                            if let Some(v) = self.lookup_mod_sym(mh, ident) {
+                                item_resolved.borrow_mut().push(v.clone());
+                                return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                            }
                         }
                         return None;
                     }
@@ -586,13 +694,10 @@ impl RustStagedParse {
                         return Some((v.0.clone(), v.1.clone(), v.2.clone()));
                     }
                     if let Some((im, isym)) = parsed.internal_imports.get(ident) {
-                        return self
-                            .global_lookup
-                            .get(&format!("{prefix}{im}::{isym}"))
-                            .map(|v| {
-                                item_resolved.borrow_mut().push(v.clone());
-                                (v.0.clone(), v.1.clone(), v.2.clone())
-                            });
+                        return self.lookup_prefixed_mod_sym(&prefix, im, isym).map(|v| {
+                            item_resolved.borrow_mut().push(v.clone());
+                            (v.0.clone(), v.1.clone(), v.2.clone())
+                        });
                     }
                     None
                 },
@@ -714,8 +819,8 @@ impl RustStagedParse {
 
 impl crate::StagedParse for RustStagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
-        let parsed = parse_rust_batch(&self.root, files, sources)?;
-        self.index_parsed(&parsed);
+        let indexed = index_rust_batch(&self.root, files, sources)?;
+        self.index_item_summaries(indexed);
         Ok(())
     }
 
@@ -724,8 +829,60 @@ impl crate::StagedParse for RustStagedParse {
         files: &[PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<Vec<Vec<SemanticNode>>, String> {
-        let parsed = parse_rust_batch(&self.root, files, sources)?;
-        self.bind_parsed_batch(parsed)
+        let emit_one = |abs: &Path| -> Result<Vec<SemanticNode>, String> {
+            let rel = rel_posix(&self.root, abs);
+            let module = file_to_rust_mod(&self.root, abs);
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let parsed = parse_rust_source(src);
+            Ok(self.bind_parsed_file(&rel, &module, src, parsed))
+        };
+        if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let chunk_size = files.len().div_ceil(workers);
+            let chunk_results: Vec<Result<Vec<Vec<SemanticNode>>, String>> =
+                thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(chunk_size) {
+                        let this = &*self;
+                        let handle = thread::Builder::new()
+                            .name("ket-rs-emit".into())
+                            .stack_size(PARSE_WORKER_STACK_BYTES)
+                            .spawn_scoped(scope, move || {
+                                chunk
+                                    .iter()
+                                    .map(|abs| {
+                                        let rel = rel_posix(&this.root, abs);
+                                        let module = file_to_rust_mod(&this.root, abs);
+                                        let src = *sources.get(abs).ok_or("Missing source")?;
+                                        let parsed = parse_rust_source(src);
+                                        Ok(this.bind_parsed_file(&rel, &module, src, parsed))
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()
+                            })
+                            .map_err(|e| format!("Failed to spawn rust emit worker: {e}"))?;
+                        handles.push(handle);
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        out.push(
+                            handle
+                                .join()
+                                .map_err(|_| "rust emit worker panicked".to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(out)
+                })?;
+            let mut combined = Vec::with_capacity(files.len());
+            for chunk in chunk_results {
+                combined.extend(chunk?);
+            }
+            Ok(combined)
+        } else {
+            files.iter().map(|p| emit_one(p)).collect()
+        }
     }
 }
 

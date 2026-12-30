@@ -22,7 +22,7 @@ use ket_core::{
     Contract, Edge, EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph, SemanticNode,
     SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WitnessResult,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// Built-in deterministic witness ID for Markdown/MDX documentation link integrity.
@@ -1161,17 +1161,39 @@ pub fn relative_link_path(from_file: &str, to_file: &str) -> String {
     rel.join("/")
 }
 
-struct GraphLookupIndex {
-    file_to_target: BTreeMap<String, NodeId>,
-    qualified_symbols: BTreeMap<String, NodeId>,
-    unique_symbols: BTreeMap<String, Option<NodeId>>,
+fn collect_qualified_module_hints<'a>(
+    mentions: impl IntoIterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    let mut modules = HashSet::new();
+    for mention in mentions {
+        for (pos, _) in mention.match_indices("::") {
+            if pos > 0 {
+                modules.insert(&mention[..pos]);
+            }
+        }
+        for (pos, _) in mention.match_indices('.') {
+            if pos > 0 {
+                modules.insert(&mention[..pos]);
+            }
+        }
+    }
+    modules
 }
 
-impl GraphLookupIndex {
-    fn build(graph: &SemanticGraph) -> Self {
-        let mut file_to_target: BTreeMap<String, (u8, NodeId)> = BTreeMap::new();
-        let mut qualified_symbols: BTreeMap<String, NodeId> = BTreeMap::new();
-        let mut unique_symbols: BTreeMap<String, Option<NodeId>> = BTreeMap::new();
+struct GraphLookupIndex<'a> {
+    file_to_target: HashMap<&'a str, &'a NodeId>,
+    qualified_symbols: HashMap<String, &'a NodeId>,
+    unique_symbols: HashMap<&'a str, Option<&'a NodeId>>,
+}
+
+impl<'a> GraphLookupIndex<'a> {
+    fn build(graph: &'a SemanticGraph, qualified_modules: &HashSet<&str>) -> Self {
+        let mut file_to_target: HashMap<&'a str, (u8, &'a NodeId)> =
+            HashMap::with_capacity(graph.nodes.len() / 4);
+        let mut qualified_symbols: HashMap<String, &'a NodeId> = HashMap::new();
+        let mut unique_symbols: HashMap<&'a str, Option<&'a NodeId>> =
+            HashMap::with_capacity(graph.nodes.len() / 2);
+        let check_qualified = !qualified_modules.is_empty();
 
         for node in graph.nodes.values() {
             if let Some(ref fp) = node.file_path {
@@ -1181,10 +1203,10 @@ impl GraphLookupIndex {
                     NodeKind::Function | NodeKind::Type | NodeKind::Class | NodeKind::Const => 2,
                     _ => 3,
                 };
-                match file_to_target.get(fp) {
+                match file_to_target.get(fp.as_str()) {
                     Some((cur_prio, _)) if *cur_prio <= prio => {}
                     _ => {
-                        file_to_target.insert(fp.clone(), (prio, node.id.clone()));
+                        file_to_target.insert(fp.as_str(), (prio, &node.id));
                     }
                 }
             }
@@ -1200,16 +1222,18 @@ impl GraphLookupIndex {
                     | NodeKind::GraphQlType
                     | NodeKind::GraphQlOperation
             ) {
-                let qual = format!("{}::{}", node.module, node.name);
-                qualified_symbols.insert(qual, node.id.clone());
-                let dot_qual = format!("{}.{}", node.module, node.name);
-                qualified_symbols.insert(dot_qual, node.id.clone());
-                match unique_symbols.get(&node.name) {
+                if check_qualified && qualified_modules.contains(node.module.as_str()) {
+                    let qual = format!("{}::{}", node.module, node.name);
+                    qualified_symbols.insert(qual, &node.id);
+                    let dot_qual = format!("{}.{}", node.module, node.name);
+                    qualified_symbols.insert(dot_qual, &node.id);
+                }
+                match unique_symbols.get(node.name.as_str()) {
                     None => {
-                        unique_symbols.insert(node.name.clone(), Some(node.id.clone()));
+                        unique_symbols.insert(node.name.as_str(), Some(&node.id));
                     }
-                    Some(Some(existing)) if existing != &node.id => {
-                        unique_symbols.insert(node.name.clone(), None);
+                    Some(Some(existing)) if *existing != &node.id => {
+                        unique_symbols.insert(node.name.as_str(), None);
                     }
                     Some(_) => {}
                 }
@@ -1226,17 +1250,17 @@ impl GraphLookupIndex {
         }
     }
 
-    fn resolve_file(&self, resolved_path: &str) -> Option<&NodeId> {
-        self.file_to_target.get(resolved_path)
+    fn resolve_file(&self, resolved_path: &str) -> Option<&'a NodeId> {
+        self.file_to_target.get(resolved_path).copied()
     }
 
-    fn resolve_symbol(&self, mention: &str) -> Option<&NodeId> {
+    fn resolve_symbol(&self, mention: &str) -> Option<&'a NodeId> {
         if let Some(id) = self.qualified_symbols.get(mention) {
-            return Some(id);
+            return Some(*id);
         }
         self.unique_symbols
             .get(mention)
-            .and_then(Option::as_ref)
+            .and_then(|opt| *opt)
     }
 }
 
@@ -1249,7 +1273,13 @@ fn populate_block_links_and_edges(
     if !format.is_markdown() {
         return;
     }
-    let idx = GraphLookupIndex::build(graph);
+    let mentions = if matches!(node.kind, NodeKind::CodeBlock) {
+        Vec::new()
+    } else {
+        extract_markdown_code_symbol_mentions(&node.body)
+    };
+    let qualified_modules = collect_qualified_module_hints(mentions.iter().map(String::as_str));
+    let idx = GraphLookupIndex::build(graph, &qualified_modules);
     let mut seen_edges = BTreeSet::new();
     let mut spans = Vec::new();
 
@@ -1288,7 +1318,7 @@ fn populate_block_links_and_edges(
                 }
             }
         }
-        for mention in extract_markdown_code_symbol_mentions(&node.body) {
+        for mention in mentions {
             if let Some(sym_id) = idx.resolve_symbol(&mention) {
                 if sym_id != &node.id && seen_edges.insert((sym_id.clone(), EdgeKind::References)) {
                     node.edges.push(Edge {
@@ -1330,92 +1360,118 @@ fn extract_codeblock_identifiers(code: &str) -> Vec<String> {
 /// Markdown/MDX nodes inside `graph` so moving or deleting a referenced file/image is tracked
 /// through graph edges.
 pub fn bind_markdown_links_in_graph(graph: &mut SemanticGraph) -> usize {
-    let idx = GraphLookupIndex::build(graph);
-    let candidates: Vec<NodeId> = graph
+    let candidates: Vec<(NodeId, Vec<String>)> = graph
         .nodes
         .values()
         .filter(|n| is_markdown_link_source(n))
-        .map(|n| n.id.clone())
+        .map(|n| {
+            let mentions = if matches!(n.kind, NodeKind::CodeBlock) {
+                Vec::new()
+            } else {
+                extract_markdown_code_symbol_mentions(&n.body)
+            };
+            (n.id.clone(), mentions)
+        })
         .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
 
     let mut bound_count = 0usize;
-    for nid in candidates {
-        let Some(mut node) = graph.get_node(&nid).cloned() else {
-            continue;
-        };
-        let Some(fp) = node.file_path.clone() else {
-            continue;
-        };
-        let mut new_edges = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut new_spans = Vec::new();
+    let changed_nodes: Vec<SemanticNode> = {
+        let qualified_modules = collect_qualified_module_hints(
+            candidates
+                .iter()
+                .flat_map(|(_, mentions)| mentions.iter().map(String::as_str)),
+        );
+        let idx = GraphLookupIndex::build(graph, &qualified_modules);
+        let mut updates = Vec::new();
+        for (nid, mentions) in &candidates {
+            let Some(mut node) = graph.get_node(nid).cloned() else {
+                continue;
+            };
+            let Some(fp) = node.file_path.clone() else {
+                continue;
+            };
+            let mut new_edges = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut new_spans = Vec::new();
 
-        if matches!(node.kind, NodeKind::CodeBlock) {
-            for token in extract_codeblock_identifiers(&node.body) {
-                if let Some(sym_id) = idx.resolve_symbol(&token) {
-                    if sym_id != &node.id && seen.insert((sym_id.clone(), EdgeKind::References)) {
-                        new_edges.push(Edge {
-                            to: sym_id.clone(),
-                            kind: EdgeKind::References,
-                        });
-                        bound_count += 1;
-                    }
-                }
-            }
-        } else {
-            for link in extract_markdown_links(&node.body) {
-                if let Some(resolved) = resolve_relative_resource_path(&fp, &link.path_only) {
-                    if let Some(target_id) = idx.resolve_file(&resolved) {
-                        if target_id != &node.id
-                            && seen.insert((target_id.clone(), EdgeKind::UsesResource))
+            if matches!(node.kind, NodeKind::CodeBlock) {
+                for token in extract_codeblock_identifiers(&node.body) {
+                    if let Some(sym_id) = idx.resolve_symbol(&token) {
+                        if sym_id != &node.id
+                            && seen.insert((sym_id.clone(), EdgeKind::References))
                         {
                             new_edges.push(Edge {
-                                to: target_id.clone(),
-                                kind: EdgeKind::UsesResource,
+                                to: sym_id.clone(),
+                                kind: EdgeKind::References,
                             });
                             bound_count += 1;
                         }
-                        new_spans.push(SymbolSpanRef {
-                            start: link.path_start,
-                            end: link.path_end,
-                            target: SymbolRefTarget::Node {
-                                node_id: target_id.clone(),
-                            },
-                            kind: SymbolSpanKind::Reference,
-                            binding_mode: SpanBindingMode::Direct,
-                        });
+                    }
+                }
+            } else {
+                for link in extract_markdown_links(&node.body) {
+                    if let Some(resolved) = resolve_relative_resource_path(&fp, &link.path_only) {
+                        if let Some(target_id) = idx.resolve_file(&resolved) {
+                            if target_id != &node.id
+                                && seen.insert((target_id.clone(), EdgeKind::UsesResource))
+                            {
+                                new_edges.push(Edge {
+                                    to: target_id.clone(),
+                                    kind: EdgeKind::UsesResource,
+                                });
+                                bound_count += 1;
+                            }
+                            new_spans.push(SymbolSpanRef {
+                                start: link.path_start,
+                                end: link.path_end,
+                                target: SymbolRefTarget::Node {
+                                    node_id: target_id.clone(),
+                                },
+                                kind: SymbolSpanKind::Reference,
+                                binding_mode: SpanBindingMode::Direct,
+                            });
+                        }
+                    }
+                }
+                for mention in mentions {
+                    if let Some(sym_id) = idx.resolve_symbol(mention) {
+                        if sym_id != &node.id
+                            && seen.insert((sym_id.clone(), EdgeKind::References))
+                        {
+                            new_edges.push(Edge {
+                                to: sym_id.clone(),
+                                kind: EdgeKind::References,
+                            });
+                            bound_count += 1;
+                        }
                     }
                 }
             }
-            for mention in extract_markdown_code_symbol_mentions(&node.body) {
-                if let Some(sym_id) = idx.resolve_symbol(&mention) {
-                    if sym_id != &node.id && seen.insert((sym_id.clone(), EdgeKind::References)) {
-                        new_edges.push(Edge {
-                            to: sym_id.clone(),
-                            kind: EdgeKind::References,
-                        });
-                        bound_count += 1;
-                    }
-                }
-            }
-        }
 
-        new_spans.sort_by_key(|s| (s.start, s.end));
-        let mut changed = if node.symbol_spans == new_spans {
-            false
-        } else {
-            node.symbol_spans = new_spans;
-            true
-        };
-        for edge in new_edges {
-            if !node.edges.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
-                node.edges.push(edge);
-                changed = true;
+            new_spans.sort_by_key(|s| (s.start, s.end));
+            let mut changed = if node.symbol_spans == new_spans {
+                false
+            } else {
+                node.symbol_spans = new_spans;
+                true
+            };
+            for edge in new_edges {
+                if !node.edges.iter().any(|e| e.to == edge.to && e.kind == edge.kind) {
+                    node.edges.push(edge);
+                    changed = true;
+                }
+            }
+            if changed {
+                updates.push(node);
             }
         }
-        if changed {
-            graph.upsert_node(node);
-        }
+        updates
+    };
+    if !changed_nodes.is_empty() {
+        graph.apply_link_batch(changed_nodes, Vec::new(), Vec::new());
     }
     bound_count
 }
@@ -1441,39 +1497,50 @@ fn is_markdown_link_source(node: &SemanticNode) -> bool {
 /// Extract `UsesResource` (file/image links) and `References` (code symbols) edges for all
 /// Markdown/MDX nodes in `graph`.
 pub fn extract_markdown_link_edges(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-    let idx = GraphLookupIndex::build(graph);
-    let mut out = PolyglotResourceLinkResult::default();
-    let mut seen = BTreeSet::new();
+    let sources: Vec<&SemanticNode> = graph
+        .nodes
+        .values()
+        .filter(|n| is_markdown_link_source(n))
+        .collect();
+    if sources.is_empty() {
+        return PolyglotResourceLinkResult::default();
+    }
 
-    for node in graph.nodes.values() {
-        if !is_markdown_link_source(node) {
-            continue;
-        }
-        let fp = node.file_path.as_deref().unwrap_or(&node.name);
-        if matches!(node.kind, NodeKind::CodeBlock) {
-            for token in extract_codeblock_identifiers(&node.body) {
-                if let Some(sym_id) = idx.resolve_symbol(&token) {
-                    if sym_id != &node.id
-                        && seen.insert((node.id.clone(), sym_id.clone(), EdgeKind::References))
-                    {
-                        out.added_edges.push((
-                            node.id.clone(),
-                            Edge {
-                                to: sym_id.clone(),
-                                kind: EdgeKind::References,
-                            },
-                        ));
-                    }
-                }
+    let extracted: Vec<(&SemanticNode, Vec<ExtractedDocLink>, Vec<String>)> = sources
+        .into_iter()
+        .map(|node| {
+            if matches!(node.kind, NodeKind::CodeBlock) {
+                (node, Vec::new(), extract_codeblock_identifiers(&node.body))
+            } else {
+                (
+                    node,
+                    extract_markdown_links(&node.body),
+                    extract_markdown_code_symbol_mentions(&node.body),
+                )
             }
-        } else {
-            for link in extract_markdown_links(&node.body) {
+        })
+        .collect();
+
+    let qualified_modules = collect_qualified_module_hints(
+        extracted
+            .iter()
+            .filter(|(node, _, _)| !matches!(node.kind, NodeKind::CodeBlock))
+            .flat_map(|(_, _, mentions)| mentions.iter().map(String::as_str)),
+    );
+    let idx = GraphLookupIndex::build(graph, &qualified_modules);
+    let mut out = PolyglotResourceLinkResult::default();
+    let mut seen: HashSet<(&str, &str, EdgeKind)> = HashSet::new();
+
+    for (node, links, tokens_or_mentions) in &extracted {
+        let fp = node.file_path.as_deref().unwrap_or(&node.name);
+        if !matches!(node.kind, NodeKind::CodeBlock) {
+            for link in links {
                 if let Some(resolved) = resolve_relative_resource_path(fp, &link.path_only) {
                     if let Some(target_id) = idx.resolve_file(&resolved) {
                         if target_id != &node.id
                             && seen.insert((
-                                node.id.clone(),
-                                target_id.clone(),
+                                node.id.as_str(),
+                                target_id.as_str(),
                                 EdgeKind::UsesResource,
                             ))
                         {
@@ -1488,19 +1555,19 @@ pub fn extract_markdown_link_edges(graph: &SemanticGraph) -> PolyglotResourceLin
                     }
                 }
             }
-            for mention in extract_markdown_code_symbol_mentions(&node.body) {
-                if let Some(sym_id) = idx.resolve_symbol(&mention) {
-                    if sym_id != &node.id
-                        && seen.insert((node.id.clone(), sym_id.clone(), EdgeKind::References))
-                    {
-                        out.added_edges.push((
-                            node.id.clone(),
-                            Edge {
-                                to: sym_id.clone(),
-                                kind: EdgeKind::References,
-                            },
-                        ));
-                    }
+        }
+        for mention in tokens_or_mentions {
+            if let Some(sym_id) = idx.resolve_symbol(mention) {
+                if sym_id != &node.id
+                    && seen.insert((node.id.as_str(), sym_id.as_str(), EdgeKind::References))
+                {
+                    out.added_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: sym_id.clone(),
+                            kind: EdgeKind::References,
+                        },
+                    ));
                 }
             }
         }

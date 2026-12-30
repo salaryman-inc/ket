@@ -21,7 +21,7 @@ use ket_core::{
     NodeKind, SemanticGraph, SemanticNode, WitnessResult,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -703,7 +703,7 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
 
     fn extract_contracts(&self, graph: &SemanticGraph) -> Result<PolyglotResourceLinkResult, String> {
         let mut out = PolyglotResourceLinkResult::default();
-        let docs = collect_structured_documents(graph);
+        let docs = collect_contract_structured_documents(graph);
         extract_locale_parity_contracts(&docs, &mut out);
         extract_json_schema_contracts(&docs, &mut out);
         Ok(out)
@@ -2515,6 +2515,290 @@ struct StructuredDocSnapshot {
     entries: BTreeMap<String, (String, &'static str)>,
     raw_json_value: Option<Value>,
     parse_error: Option<String>,
+}
+
+fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {
+    let mut entry_groups: HashMap<&str, Vec<&SemanticNode>> = HashMap::new();
+    let mut candidates: BTreeMap<&str, (&SemanticNode, StructuredFormat, bool)> = BTreeMap::new();
+    let codecs = StorageCodecRegistry::default();
+    let store = graph.store_root().map(ChunkStore::open_readonly);
+
+    for node in graph.nodes.values() {
+        match node.kind {
+            NodeKind::ResourceEntry => {
+                if let Some(ref fp) = node.file_path {
+                    entry_groups.entry(fp.as_str()).or_default().push(node);
+                }
+            }
+            NodeKind::ResourceDocument => {
+                if let Some(ref fp) = node.file_path {
+                    if let Some(format) = StructuredDataResourceAdapter::format_from_doc_node(node, fp)
+                    {
+                        candidates.insert(fp.as_str(), (node, format, true));
+                    }
+                }
+            }
+            NodeKind::Asset => {
+                let fp = node.file_path.as_deref().unwrap_or(&node.name);
+                if !candidates.contains_key(fp) {
+                    if let Some(format) = StructuredFormat::detect(fp, "") {
+                        if node.blob_ref.is_some() && store.is_none() {
+                            continue;
+                        }
+                        candidates.insert(fp, (node, format, false));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let mut locale_dirs: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut json_paths: HashSet<&str> = HashSet::new();
+    for (&fp, &(_, format, _)) in &candidates {
+        if matches!(format, StructuredFormat::Json | StructuredFormat::Yaml) {
+            if let Some(dir) = locale_group_dir(fp) {
+                locale_dirs.entry(dir).or_default().push(fp);
+            }
+        }
+        if format == StructuredFormat::Json {
+            json_paths.insert(fp);
+        }
+    }
+
+    let mut need_entries: HashSet<&str> = HashSet::new();
+    for paths in locale_dirs.values() {
+        if paths.len() >= 2 {
+            for &p in paths {
+                need_entries.insert(p);
+            }
+        }
+    }
+
+    let mut need_json: HashSet<&str> = HashSet::new();
+    let mut parsed_json_cache: HashMap<&str, (Option<Value>, Option<String>)> = HashMap::new();
+
+    for (&fp, &(node, format, is_doc)) in &candidates {
+        if format != StructuredFormat::Json || fp.ends_with(".schema.json") {
+            continue;
+        }
+        let has_sibling_schema = fp.strip_suffix(".json").is_some_and(|stem| {
+            let sibling = format!("{stem}.schema.json");
+            if let Some(&target_fp) = json_paths.get(sibling.as_str()) {
+                need_json.insert(fp);
+                need_json.insert(target_fp);
+                true
+            } else {
+                false
+            }
+        });
+
+        let may_have_schema_ref = if is_doc {
+            node.blob_ref.is_none()
+                && (node.body.contains("$schema")
+                    || node.body.contains("\\u0024schema")
+                    || entry_groups
+                        .get(fp)
+                        .is_some_and(|entries| entries.iter().any(|e| e.name == "$schema")))
+        } else if node.blob_ref.is_some() {
+            store.is_some()
+        } else {
+            node.body.contains("$schema") || node.body.contains("\\u0024schema")
+        };
+
+        if !may_have_schema_ref && !has_sibling_schema {
+            continue;
+        }
+
+        let parsed_val = if is_doc {
+            if let Some(entry_nodes) = entry_groups.get(fp) {
+                if node.blob_ref.is_none() {
+                    let mut current_raw = BTreeMap::new();
+                    for en in entry_nodes {
+                        current_raw.insert(en.name.clone(), en.body.clone());
+                    }
+                    match project_json_lossless(&node.body, &current_raw) {
+                        Ok(rendered) => match serde_json::from_str::<Value>(&rendered) {
+                            Ok(val) => (Some(val), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        },
+                        Err(e) => (None, Some(e)),
+                    }
+                } else {
+                    (None, None)
+                }
+            } else if node.blob_ref.is_none() {
+                match serde_json::from_str::<Value>(&node.body) {
+                    Ok(val) => (Some(val), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            } else {
+                (None, None)
+            }
+        } else if node.blob_ref.is_none() {
+            match serde_json::from_str::<Value>(&node.body) {
+                Ok(val) => (Some(val), None),
+                Err(e) => (None, Some(e.to_string())),
+            }
+        } else if let Ok(bytes) = asset_bytes_with_store(node, store.as_ref(), &codecs) {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if text.contains("$schema") || text.contains("\\u0024schema") || has_sibling_schema {
+                    match serde_json::from_str::<Value>(text) {
+                        Ok(val) => (Some(val), None),
+                        Err(e) => (None, Some(e.to_string())),
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if let Some(schema_ref) = parsed_val
+            .0
+            .as_ref()
+            .and_then(|v| v.get("$schema"))
+            .and_then(Value::as_str)
+        {
+            if let Some(resolved) = resolve_relative_resource_path(fp, schema_ref) {
+                if let Some(&target_fp) = json_paths.get(resolved.as_str()) {
+                    need_json.insert(fp);
+                    need_json.insert(target_fp);
+                }
+            }
+        }
+        if need_json.contains(fp) {
+            parsed_json_cache.insert(fp, parsed_val);
+        }
+    }
+
+    let mut out = Vec::new();
+    for (&fp, &(node, format, is_doc)) in &candidates {
+        let want_entries = need_entries.contains(fp);
+        let want_json = need_json.contains(fp);
+        if !want_entries && !want_json {
+            continue;
+        }
+        let mut entries_map = BTreeMap::new();
+        let mut raw_json_value = None;
+        let mut parse_error = None;
+
+        if is_doc {
+            if let Some(entry_nodes) = entry_groups.get(fp) {
+                if want_entries {
+                    for en in entry_nodes {
+                        let vtype = en
+                            .contract
+                            .signature
+                            .rsplit(':')
+                            .next()
+                            .map_or("string", normalize_static_value_type);
+                        entries_map.insert(en.name.clone(), (en.body.clone(), vtype));
+                    }
+                }
+                if want_json && format == StructuredFormat::Json && node.blob_ref.is_none() {
+                    if let Some((val, err)) = parsed_json_cache.remove(fp) {
+                        raw_json_value = val;
+                        parse_error = err;
+                    } else {
+                        let mut current_raw = BTreeMap::new();
+                        for en in entry_nodes {
+                            current_raw.insert(en.name.clone(), en.body.clone());
+                        }
+                        match project_json_lossless(&node.body, &current_raw) {
+                            Ok(rendered) => match serde_json::from_str::<Value>(&rendered) {
+                                Ok(val) => raw_json_value = Some(val),
+                                Err(e) => parse_error = Some(e.to_string()),
+                            },
+                            Err(e) => parse_error = Some(e),
+                        }
+                    }
+                }
+            } else if node.blob_ref.is_none() {
+                if want_entries {
+                    match StructuredDataResourceAdapter::parse_entries(format, &node.body) {
+                        Ok(parsed) => {
+                            for e in parsed {
+                                entries_map.insert(e.key_path, (e.value_raw, e.value_type));
+                            }
+                        }
+                        Err(e) => parse_error = Some(e),
+                    }
+                }
+                if want_json && format == StructuredFormat::Json {
+                    if let Some((val, err)) = parsed_json_cache.remove(fp) {
+                        raw_json_value = val;
+                        if parse_error.is_none() {
+                            parse_error = err;
+                        }
+                    } else {
+                        match serde_json::from_str::<Value>(&node.body) {
+                            Ok(val) => raw_json_value = Some(val),
+                            Err(e) => parse_error = Some(e.to_string()),
+                        }
+                    }
+                }
+            }
+        } else {
+            if node.blob_ref.is_some() && store.is_none() {
+                continue;
+            }
+            let owned_bytes;
+            let text: &str = if node.blob_ref.is_none() && node.is_span_indexed() {
+                &node.body
+            } else {
+                let Ok(bytes) = asset_bytes_with_store(node, store.as_ref(), &codecs) else {
+                    continue;
+                };
+                owned_bytes = bytes;
+                let Ok(s) = std::str::from_utf8(&owned_bytes) else {
+                    continue;
+                };
+                s
+            };
+            if want_entries {
+                match StructuredDataResourceAdapter::parse_entries(format, text) {
+                    Ok(parsed) => {
+                        for e in parsed {
+                            entries_map.insert(e.key_path, (e.value_raw, e.value_type));
+                        }
+                    }
+                    Err(e) => parse_error = Some(e),
+                }
+            }
+            if want_json && format == StructuredFormat::Json {
+                if let Some((val, err)) = parsed_json_cache.remove(fp) {
+                    raw_json_value = val;
+                    if parse_error.is_none() {
+                        parse_error = err;
+                    }
+                } else {
+                    match serde_json::from_str::<Value>(text) {
+                        Ok(val) => raw_json_value = Some(val),
+                        Err(e) => parse_error = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+
+        out.push(StructuredDocSnapshot {
+            file_path: fp.to_string(),
+            doc_node_id: node.id.clone(),
+            format,
+            entries: entries_map,
+            raw_json_value,
+            parse_error,
+        });
+    }
+
+    out
 }
 
 fn collect_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {

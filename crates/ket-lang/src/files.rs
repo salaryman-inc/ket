@@ -2,6 +2,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 const SKIP: &[&str] = &[
     "node_modules",
@@ -202,55 +204,82 @@ impl ProjectIgnores {
     }
 }
 
-fn load_dir_gitignore(dir: &Path) -> Result<Option<Gitignore>, String> {
-    let mut builder = GitignoreBuilder::new(dir);
-    let mut found = false;
-    for name in [".gitignore", ".ketignore"] {
-        let file = dir.join(name);
-        if file.is_file() && !file.is_symlink() {
-            found = true;
-            if let Some(err) = builder.add(file) {
-                return Err(err.to_string());
-            }
-        }
-    }
-    if !found {
-        return Ok(None);
-    }
-    builder.build().map(Some).map_err(|e| e.to_string())
+struct RuleNode {
+    matcher: Gitignore,
+    parent: Option<Arc<Self>>,
 }
 
-fn matched_in_stack(stack: &[Gitignore], path: &Path, is_dir: bool) -> bool {
-    for matcher in stack.iter().rev() {
-        let matched = matcher.matched(path, is_dir);
+fn matched_in_chain(chain: Option<&Arc<RuleNode>>, path: &Path, is_dir: bool) -> bool {
+    let mut cur = chain;
+    while let Some(node) = cur {
+        let matched = node.matcher.matched(path, is_dir);
         if matched.is_ignore() {
             return true;
         }
         if matched.is_whitelist() {
             return false;
         }
+        cur = node.parent.as_ref();
     }
     false
 }
 
-fn walk_project_dir(
+fn build_dir_gitignore(
+    dir: &Path,
+    has_gitignore: bool,
+    has_ketignore: bool,
+) -> Result<Option<Gitignore>, String> {
+    if !has_gitignore && !has_ketignore {
+        return Ok(None);
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    if has_gitignore {
+        if let Some(err) = builder.add(dir.join(".gitignore")) {
+            return Err(err.to_string());
+        }
+    }
+    if has_ketignore {
+        if let Some(err) = builder.add(dir.join(".ketignore")) {
+            return Err(err.to_string());
+        }
+    }
+    builder.build().map(Some).map_err(|e| e.to_string())
+}
+
+fn scan_project_dir(
     root: &Path,
     dir: &Path,
-    rule_stack: &mut Vec<Gitignore>,
-    files: &mut Vec<PathBuf>,
+    parent_chain: Option<Arc<RuleNode>>,
+    out_files: &mut Vec<PathBuf>,
+    out_subdirs: &mut Vec<(PathBuf, Option<Arc<RuleNode>>)>,
 ) -> Result<(), String> {
-    let mut pushed = false;
-    let mut loaded_rules = false;
+    let mut entries = Vec::new();
+    let mut has_gitignore = false;
+    let mut has_ketignore = false;
+
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let path = entry.path();
         let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let file_name = entry.file_name();
+        if kind.is_file() && !kind.is_symlink() {
+            if file_name == ".gitignore" {
+                has_gitignore = true;
+            } else if file_name == ".ketignore" {
+                has_ketignore = true;
+            }
+        }
+        entries.push((entry.path(), file_name, kind));
+    }
+
+    let mut active_chain = parent_chain;
+    let mut rules_loaded = false;
+
+    for (path, file_name, kind) in entries {
         let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
         let is_dir = kind.is_dir();
         if !is_dir && is_ignored_local_file(rel) {
             continue;
         }
-        let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
             return Err(format!(
                 "Invalid non-UTF-8 project path {}",
@@ -263,32 +292,126 @@ fn walk_project_dir(
         if let Err(reason) = ket_core::validate_path_component(name_str) {
             return Err(format!("Unsafe project path {}: {reason}", rel.display()));
         }
-        if !loaded_rules {
-            loaded_rules = true;
-            if let Some(matcher) = load_dir_gitignore(dir)? {
-                rule_stack.push(matcher);
-                pushed = true;
+        if !rules_loaded {
+            rules_loaded = true;
+            if let Some(matcher) = build_dir_gitignore(dir, has_gitignore, has_ketignore)? {
+                active_chain = Some(Arc::new(RuleNode {
+                    matcher,
+                    parent: active_chain,
+                }));
             }
         }
-        if matched_in_stack(rule_stack, &path, is_dir) {
+        if matched_in_chain(active_chain.as_ref(), &path, is_dir) {
             continue;
         }
         if is_dir {
-            walk_project_dir(root, &path, rule_stack, files)?;
+            out_subdirs.push((path, active_chain.clone()));
         } else if kind.is_file() {
-            files.push(path);
+            out_files.push(path);
         }
-    }
-    if pushed {
-        rule_stack.pop();
     }
     Ok(())
 }
 
+struct ParallelWalkState {
+    queue: Vec<(PathBuf, Option<Arc<RuleNode>>)>,
+    active: usize,
+    error: Option<String>,
+}
+
 pub fn project_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut rule_stack = Vec::new();
     let mut files = Vec::new();
-    walk_project_dir(root, root, &mut rule_stack, &mut files)?;
+    let mut initial_dirs = Vec::new();
+    scan_project_dir(root, root, None, &mut files, &mut initial_dirs)?;
+
+    if initial_dirs.is_empty() {
+        files.sort();
+        return Ok(files);
+    }
+
+    let worker_count = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8);
+
+    if worker_count <= 1 || initial_dirs.len() == 1 {
+        let mut stack = initial_dirs;
+        while let Some((dir, chain)) = stack.pop() {
+            scan_project_dir(root, &dir, chain, &mut files, &mut stack)?;
+        }
+        files.sort();
+        return Ok(files);
+    }
+
+    let state = Mutex::new(ParallelWalkState {
+        queue: initial_dirs,
+        active: 0,
+        error: None,
+    });
+    let condvar = Condvar::new();
+    let all_files = Mutex::new(files);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let state_ref = &state;
+            let cv_ref = &condvar;
+            let files_ref = &all_files;
+            scope.spawn(move || {
+                let mut local_files = Vec::new();
+                let mut local_dirs = Vec::new();
+                loop {
+                    let task = {
+                        let mut guard = state_ref.lock().unwrap();
+                        loop {
+                            if guard.error.is_some() {
+                                return;
+                            }
+                            if let Some(item) = guard.queue.pop() {
+                                guard.active += 1;
+                                break Some(item);
+                            }
+                            if guard.active == 0 {
+                                cv_ref.notify_all();
+                                break None;
+                            }
+                            guard = cv_ref.wait(guard).unwrap();
+                        }
+                    };
+                    let Some((dir, chain)) = task else {
+                        break;
+                    };
+                    local_dirs.clear();
+                    let res = scan_project_dir(root, &dir, chain, &mut local_files, &mut local_dirs);
+                    let mut guard = state_ref.lock().unwrap();
+                    guard.active -= 1;
+                    match res {
+                        Ok(()) => {
+                            if !local_dirs.is_empty() {
+                                guard.queue.append(&mut local_dirs);
+                                cv_ref.notify_all();
+                            } else if guard.queue.is_empty() && guard.active == 0 {
+                                cv_ref.notify_all();
+                            }
+                        }
+                        Err(e) => {
+                            if guard.error.is_none() {
+                                guard.error = Some(e);
+                            }
+                            cv_ref.notify_all();
+                            return;
+                        }
+                    }
+                }
+                if !local_files.is_empty() {
+                    files_ref.lock().unwrap().append(&mut local_files);
+                }
+            });
+        }
+    });
+
+    if let Some(err) = state.into_inner().unwrap().error {
+        return Err(err);
+    }
+    let mut files = all_files.into_inner().unwrap();
     files.sort();
     Ok(files)
 }

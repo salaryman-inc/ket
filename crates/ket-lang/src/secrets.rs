@@ -449,12 +449,16 @@ pub fn extract_env_var_refs(node: &SemanticNode) -> Vec<EnvVarReference> {
     let mut found = BTreeSet::new();
     match node.language.as_str() {
         "ts" | "tsx" | "js" | "jsx" | "svelte" => {
-            extract_dot_or_bracket_env_refs(code, "process.env", false, &mut found);
-            extract_dot_or_bracket_env_refs(code, "import.meta.env", true, &mut found);
-            extract_js_destructured_env_refs(code, "process.env", false, &mut found);
-            extract_js_destructured_env_refs(code, "import.meta.env", true, &mut found);
+            if code.contains("process.env") {
+                extract_dot_or_bracket_env_refs(code, "process.env", false, &mut found);
+                extract_js_destructured_env_refs(code, "process.env", false, &mut found);
+            }
+            if code.contains("import.meta.env") {
+                extract_dot_or_bracket_env_refs(code, "import.meta.env", true, &mut found);
+                extract_js_destructured_env_refs(code, "import.meta.env", true, &mut found);
+            }
         }
-        "rs" => {
+        "rs" if code.contains("env") => {
             for pat in [
                 "std::env::var",
                 "std::env::var_os",
@@ -463,13 +467,19 @@ pub fn extract_env_var_refs(node: &SemanticNode) -> Vec<EnvVarReference> {
                 "option_env!",
                 "env!",
             ] {
-                extract_call_env_refs(code, pat, &mut found);
+                if code.contains(pat) {
+                    extract_call_env_refs(code, pat, &mut found);
+                }
             }
         }
-        "py" => {
-            extract_dot_or_bracket_env_refs(code, "os.environ", false, &mut found);
-            extract_call_env_refs(code, "os.environ.get", &mut found);
-            extract_call_env_refs(code, "os.getenv", &mut found);
+        "py" if code.contains("os.") => {
+            if code.contains("os.environ") {
+                extract_dot_or_bracket_env_refs(code, "os.environ", false, &mut found);
+                extract_call_env_refs(code, "os.environ.get", &mut found);
+            }
+            if code.contains("os.getenv") {
+                extract_call_env_refs(code, "os.getenv", &mut found);
+            }
         }
         _ => {}
     }
@@ -618,6 +628,19 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
         };
     }
 
+    let contract_meta: BTreeMap<&str, (String, String)> = declared
+        .iter()
+        .map(|(k, decl)| {
+            (
+                k.as_str(),
+                (
+                    hash_contract(&decl.contract),
+                    format_contract_summary(&decl.contract),
+                ),
+            )
+        })
+        .collect();
+
     for node in graph.nodes.values() {
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
@@ -626,10 +649,16 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
         {
             continue;
         }
+        let refs = extract_env_var_refs(node);
+        if refs.is_empty() {
+            continue;
+        }
         let mut linked = BTreeSet::new();
-        for env_ref in extract_env_var_refs(node) {
+        for env_ref in refs {
             if let Some(decl) = declared.get(&env_ref.key) {
                 if linked.insert(decl.node_id.clone()) {
+                    let (expected_contract_hash, expected_summary) =
+                        contract_meta[env_ref.key.as_str()].clone();
                     added_edges.push((
                         node.id.clone(),
                         Edge {
@@ -641,8 +670,8 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
                         node.id.clone(),
                         Assumption::Contract {
                             node_id: decl.node_id.clone(),
-                            expected_contract_hash: hash_contract(&decl.contract),
-                            expected_summary: format_contract_summary(&decl.contract),
+                            expected_contract_hash,
+                            expected_summary,
                         },
                     ));
                 }

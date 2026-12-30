@@ -202,10 +202,15 @@ fn token_stream_bounds(stream: TokenStream) -> Option<(usize, usize)> {
     found.then_some((min_start, max_end))
 }
 
-fn token_stream_bounds_after(stream: TokenStream, min_allowed: usize) -> Option<(usize, usize)> {
+fn token_stream_bounds_with_after(
+    stream: TokenStream,
+    min_allowed: usize,
+) -> Option<(usize, usize, Option<usize>)> {
     let mut min_start = usize::MAX;
     let mut max_end = 0usize;
+    let mut after_min_start = usize::MAX;
     let mut found = false;
+    let mut found_after = false;
     let mut stack = vec![stream];
 
     while let Some(current) = stack.pop() {
@@ -213,24 +218,28 @@ fn token_stream_bounds_after(stream: TokenStream, min_allowed: usize) -> Option<
             if let TokenTree::Group(g) = tt {
                 let open = g.span_open().byte_range();
                 let close = g.span_close().byte_range();
+                min_start = min_start.min(open.start);
+                max_end = max_end.max(close.end);
+                found = true;
                 if open.start >= min_allowed {
-                    min_start = min_start.min(open.start);
-                    max_end = max_end.max(close.end);
-                    found = true;
+                    after_min_start = after_min_start.min(open.start);
+                    found_after = true;
                 }
                 stack.push(g.stream());
             } else {
                 let range = tt.span().byte_range();
+                min_start = min_start.min(range.start);
+                max_end = max_end.max(range.end);
+                found = true;
                 if range.start >= min_allowed {
-                    min_start = min_start.min(range.start);
-                    max_end = max_end.max(range.end);
-                    found = true;
+                    after_min_start = after_min_start.min(range.start);
+                    found_after = true;
                 }
             }
         }
     }
 
-    found.then_some((min_start, max_end))
+    found.then_some((min_start, max_end, found_after.then_some(after_min_start)))
 }
 
 fn item_outer_attrs(item: &Item) -> &[Attribute] {
@@ -317,6 +326,107 @@ fn unique_impl_name(base: String, used: &mut BTreeSet<String>) -> String {
     }
 }
 
+/// Extract only `(NodeKind, name)` item summaries for Pass-1 indexing without materializing
+/// bodies, trivia, or full token streams.
+pub(crate) fn parse_rust_source_syn_index_only(source: &str) -> Result<Vec<(NodeKind, String)>, String> {
+    if exceeds_safe_syn_depth(source) {
+        return Err("source exceeds safe syn nesting depth".into());
+    }
+    let file = syn::parse_file(source).map_err(|e| e.to_string())?;
+    let mut items = Vec::with_capacity(file.items.len());
+    let mut used_names = BTreeSet::new();
+    let mut seq = 0i64;
+
+    for item in &file.items {
+        match item {
+            Item::Use(_) => {}
+            Item::Mod(m) if m.content.is_none() => {}
+            Item::Mod(m) => {
+                seq += 1;
+                let name = unique_impl_name(m.ident.to_string(), &mut used_names);
+                items.push((NodeKind::Statement, name));
+            }
+            Item::Fn(f) => {
+                seq += 1;
+                let name = f.sig.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Function, name));
+            }
+            Item::Struct(s) => {
+                seq += 1;
+                let name = s.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Type, name));
+            }
+            Item::Enum(e) => {
+                seq += 1;
+                let name = e.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Type, name));
+            }
+            Item::Trait(t) => {
+                seq += 1;
+                let name = t.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Type, name));
+            }
+            Item::Type(t) => {
+                seq += 1;
+                let name = t.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Type, name));
+            }
+            Item::Union(u) => {
+                seq += 1;
+                let name = u.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Type, name));
+            }
+            Item::Const(c) => {
+                seq += 1;
+                let name = c.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Const, name));
+            }
+            Item::Static(s) => {
+                seq += 1;
+                let name = s.ident.to_string();
+                used_names.insert(name.clone());
+                items.push((NodeKind::Const, name));
+            }
+            Item::Impl(imp) => {
+                seq += 1;
+                let self_ty = type_head_name(&imp.self_ty);
+                let base_name = if let Some((_, trait_path, _)) = &imp.trait_ {
+                    format!("impl_{}_for_{self_ty}", path_last_ident(trait_path))
+                } else {
+                    format!("impl_{self_ty}")
+                };
+                let name = unique_impl_name(base_name, &mut used_names);
+                items.push((NodeKind::Statement, name));
+            }
+            Item::Macro(m) => {
+                seq += 1;
+                let name = if let Some(id) = &m.ident {
+                    let s = id.to_string();
+                    used_names.insert(s.clone());
+                    s
+                } else {
+                    unique_impl_name(format!("__macro_{seq}__"), &mut used_names)
+                };
+                items.push((NodeKind::Statement, name));
+            }
+            _ => {
+                seq += 1;
+                let name = unique_impl_name(format!("__item_{seq}__"), &mut used_names);
+                items.push((NodeKind::Statement, name));
+            }
+        }
+    }
+
+    Ok(items)
+}
+
 /// Parse a Rust source file losslessly using `syn` + `proc-macro2` byte spans.
 pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, String> {
     if exceeds_safe_syn_depth(source) {
@@ -345,13 +455,6 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
 
     let mut seq = 0i64;
     for item in &file.items {
-        let Some((full_start, full_end)) = token_stream_bounds(item.to_token_stream()) else {
-            continue;
-        };
-        if full_end > source.len() || full_start > full_end {
-            continue;
-        }
-
         let outer_attrs = item_outer_attrs(item);
         let attrs_end = outer_attrs
             .iter()
@@ -359,10 +462,21 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
             .filter_map(|a| token_stream_bounds(a.to_token_stream()))
             .map(|(_, e)| e)
             .max()
-            .unwrap_or(full_start);
+            .unwrap_or(0);
 
-        let body_start = token_stream_bounds_after(item.to_token_stream(), attrs_end)
-            .map_or(full_start, |(s, _)| s);
+        let Some((full_start, full_end, body_start_after)) =
+            token_stream_bounds_with_after(item.to_token_stream(), attrs_end)
+        else {
+            continue;
+        };
+        if full_end > source.len() || full_start > full_end {
+            continue;
+        }
+        let body_start = if attrs_end == 0 {
+            full_start
+        } else {
+            body_start_after.unwrap_or(full_start)
+        };
         let trivia_slice = if body_start >= cursor && body_start <= source.len() {
             source[cursor..body_start].trim()
         } else {
