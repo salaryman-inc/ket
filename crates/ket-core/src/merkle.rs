@@ -149,6 +149,15 @@ impl<V> LeafNode<V> {
         }
     }
 
+    fn collect_all_arcs(&self, out: &mut Vec<Arc<V>>) {
+        out.push(Arc::clone(&self.value));
+        if let Some(ov) = &self.overflow {
+            for (_, v) in ov.iter() {
+                out.push(Arc::clone(v));
+            }
+        }
+    }
+
     fn collect_keys(&self, out: &mut BTreeSet<String>) {
         out.insert(self.key.to_string());
         if let Some(ov) = &self.overflow {
@@ -357,6 +366,17 @@ impl<V> TrieNode<V> {
             Self::Branch(branch) => {
                 for child in branch.children.iter().flatten() {
                     child.collect_all(out);
+                }
+            }
+        }
+    }
+
+    fn collect_all_arcs(&self, out: &mut Vec<Arc<V>>) {
+        match self {
+            Self::Leaf(leaf) => leaf.collect_all_arcs(out),
+            Self::Branch(branch) => {
+                for child in branch.children.iter().flatten() {
+                    child.collect_all_arcs(out);
                 }
             }
         }
@@ -778,6 +798,15 @@ impl<V> MerkleNodeMap<V> {
             .map(|(_, v)| v)
             .collect::<Vec<_>>()
             .into_iter()
+    }
+
+    /// Collect shared `Arc<V>` handles to all values in a single traversal without hashing keys.
+    pub fn values_arc(&self) -> Vec<Arc<V>> {
+        let mut out = Vec::with_capacity(self.len());
+        if let Some(ref r) = self.root {
+            r.collect_all_arcs(&mut out);
+        }
+        out
     }
 
     /// Collect all keys in deterministic sorted order.

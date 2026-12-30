@@ -434,7 +434,7 @@ pub(crate) fn matches_file_filter(pattern: &str, file_path: Option<&str>) -> boo
     candidate == trimmed || candidate.starts_with(&format!("{trimmed}/"))
 }
 
-fn is_test_node(node: &SemanticNode) -> bool {
+pub(crate) fn is_test_node(node: &SemanticNode) -> bool {
     if node
         .contract
         .behavior_tags
@@ -469,7 +469,7 @@ fn is_test_node(node: &SemanticNode) -> bool {
     false
 }
 
-fn signature_has_keyword(signature: &str, keyword: &str) -> bool {
+pub(crate) fn signature_has_keyword(signature: &str, keyword: &str) -> bool {
     signature
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|tok| tok == keyword)
@@ -1088,7 +1088,7 @@ fn sort_reference_links(
     out
 }
 
-enum QueryMatcher {
+pub(crate) enum QueryMatcher {
     Substring {
         needle: String,
         case_sensitive: bool,
@@ -1130,7 +1130,7 @@ impl QueryMatcher {
         Ok(Self::Regex(Box::new(re)))
     }
 
-    fn is_match(&self, text: &str) -> bool {
+    pub(crate) fn is_match_fast(&self, text: &str) -> bool {
         match self {
             Self::Substring {
                 needle,
@@ -1139,17 +1139,20 @@ impl QueryMatcher {
             Self::Substring {
                 needle,
                 case_sensitive: false,
-            } => text.to_ascii_lowercase().contains(needle.as_str()),
+            } => super::search_index::contains_ascii_ci(text.as_bytes(), needle.as_bytes()),
             Self::Regex(re) => re.is_match(text),
         }
     }
 }
 
-fn collect_code_context_lines(code: &str, matcher: &QueryMatcher) -> (Vec<usize>, Vec<Value>) {
+pub(crate) fn collect_code_context_lines(
+    code: &str,
+    matcher: &QueryMatcher,
+) -> (Vec<usize>, Vec<Value>) {
     let lines: Vec<&str> = code.lines().collect();
     let mut matched_indices = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
-        if matcher.is_match(line) {
+        if matcher.is_match_fast(line) {
             matched_indices.push(idx);
         }
     }
@@ -1185,18 +1188,21 @@ fn collect_code_context_lines(code: &str, matcher: &QueryMatcher) -> (Vec<usize>
     (matched_line_numbers, context_lines)
 }
 
-/// Execute `ket_search` supporting substring/regex search across rendered code, symbols, and
-/// signatures, `callersOf` / `calleesOf` semantic & polyglot reference traversal, snapshot-pinned
-/// pagination (`cursor`, `pinSnapshot`), and strict read confidentiality and access control.
-pub(crate) fn execute_search<'a, S>(
+/// Execute `ket_search` using an optional [`super::search_index::SearchIndexCache`] for
+/// indexed candidate lookup, falling back to direct execution for graph queries (`callersOf` /
+/// `calleesOf`) and pinned historical snapshots.
+pub(crate) fn execute_search_with_index<'a, S, M>(
     live_graph: &'a SemanticGraph,
     live_frontier: &'a str,
     policy: Option<&CapabilityPolicy>,
     args: &Value,
+    search_index: Option<&super::search_index::SearchIndexCache>,
     lookup_snapshot: S,
+    find_snapshot_by_merkle: M,
 ) -> Result<Value, String>
 where
     S: Fn(&str) -> Option<&'a SemanticGraph>,
+    M: Fn(&str) -> Option<&'a SemanticGraph>,
 {
     let query = args["query"]
         .as_str()
@@ -1265,6 +1271,86 @@ where
         Ok(snap) => snap,
         Err(stale_reply) => return Ok(stale_reply),
     };
+
+    // Use the persisted/incremental search index for live non-graph queries.
+    if incoming_target.is_none() && outgoing_source.is_none() && !resolved.pinned_snapshot {
+        if let Some(cache) = search_index {
+            let idx = cache.get_or_update(resolved.graph, find_snapshot_by_merkle);
+            let params = super::search_index::IndexedSearchParams {
+                graph: resolved.graph,
+                frontier: resolved.frontier.as_str(),
+                live_frontier,
+                merkle_root: resolved.merkle_root.as_str(),
+                pinned_snapshot: resolved.pinned_snapshot,
+                offset: resolved.offset,
+                limit,
+                query_hash: query_hash.as_str(),
+                query,
+                use_regex,
+                case_sensitive,
+                matcher: matcher.as_ref(),
+                module_filter,
+                file_filter,
+                kind_filter,
+                policy,
+            };
+            return super::search_index::execute_indexed_search(&idx, &params);
+        }
+    }
+
+    execute_search_unindexed_resolved(
+        &resolved,
+        live_frontier,
+        policy,
+        incoming_target,
+        outgoing_source,
+        module_filter,
+        file_filter,
+        kind_filter,
+        limit,
+        &query_hash,
+        matcher.as_ref(),
+    )
+}
+
+/// Execute `ket_search` exhaustively without a candidate index (used by parity tests and as the
+/// unindexed reference implementation).
+#[cfg(test)]
+pub(crate) fn execute_search_exhaustive<'a, S>(
+    live_graph: &'a SemanticGraph,
+    live_frontier: &'a str,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+    lookup_snapshot: S,
+) -> Result<Value, String>
+where
+    S: Fn(&str) -> Option<&'a SemanticGraph>,
+{
+    execute_search_with_index(
+        live_graph,
+        live_frontier,
+        policy,
+        args,
+        None,
+        lookup_snapshot,
+        |_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_search_unindexed_resolved(
+    resolved: &ResolvedSnapshot<'_>,
+    live_frontier: &str,
+    policy: Option<&CapabilityPolicy>,
+    incoming_target: Option<&str>,
+    outgoing_source: Option<&str>,
+    module_filter: Option<&str>,
+    file_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    limit: usize,
+    query_hash: &str,
+    matcher: Option<&QueryMatcher>,
+) -> Result<Value, String> {
     let graph = resolved.graph;
     let frontier = resolved.frontier.as_str();
     let offset = resolved.offset;
@@ -1412,11 +1498,11 @@ where
         let mut matched_lines = Vec::new();
         let mut context_lines = Vec::new();
 
-        if let Some(ref re) = matcher {
-            if re.is_match(&node.name) || re.is_match(&symbol) {
+        if let Some(re) = matcher {
+            if re.is_match_fast(&node.name) || re.is_match_fast(&symbol) {
                 matched_in.push("symbol");
             }
-            if re.is_match(&node.contract.signature) {
+            if re.is_match_fast(&node.contract.signature) {
                 matched_in.push("signature");
             }
             let rendered = render_safe_node_code(node, graph)?;
@@ -1499,7 +1585,7 @@ where
     let next_offset = offset.saturating_add(results.len());
     let truncated = next_offset < total_matching;
     let next_cursor = truncated.then(|| {
-        SnapshotCursor::new(frontier, &resolved.merkle_root, &query_hash, next_offset).encode()
+        SnapshotCursor::new(frontier, &resolved.merkle_root, query_hash, next_offset).encode()
     });
     let mut out = json!({
         "ok": true,

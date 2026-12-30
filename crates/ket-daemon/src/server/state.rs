@@ -2,11 +2,12 @@ use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use crate::workspace::{
     build_explore_response, check_lens_edit_offline, check_tool_profile, compute_node_provenance,
-    evaluate_lens_check_edit, execute_search, filter_status_payload_for_policy,
+    evaluate_lens_check_edit, execute_search_with_index, filter_status_payload_for_policy,
     format_superpositions_for_mcp, reject_read, render_safe_node_code,
     replay_frontier_graph_readonly, unix_now_secs, KetWorkspaceServer, LensCheckEditReport,
     LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance, PreparedCheck,
-    ReadAuthoritySnapshot, ReadContextData, ReadTracking, WorkspaceDirFingerprint,
+    ReadAuthoritySnapshot, ReadContextData, ReadTracking, SearchIndexCache,
+    WorkspaceDirFingerprint,
 };
 use ket_core::{
     event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
@@ -291,6 +292,7 @@ pub(super) struct Snapshot {
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
     tracking: ReadTracking,
+    search_index: SearchIndexCache,
     read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
     pub(super) authority_fingerprint: String,
@@ -699,6 +701,7 @@ impl Snapshot {
             graph: ws.repo.graph.clone(),
             tips,
             tracking: ws.read_tracking.clone(),
+            search_index: ws.search_index.clone(),
             read_context,
             authority,
             authority_fingerprint,
@@ -1545,9 +1548,19 @@ impl Snapshot {
                 } else {
                     None
                 };
-                execute_search(&self.graph, &self.frontier, policy.as_ref(), args, |fid| {
-                    self.frontier_snapshots.get(fid)
-                })
+                execute_search_with_index(
+                    &self.graph,
+                    &self.frontier,
+                    policy.as_ref(),
+                    args,
+                    Some(&self.search_index),
+                    |fid| self.frontier_snapshots.get(fid),
+                    |merkle| {
+                        self.frontier_snapshots
+                            .values()
+                            .find(|g| g.merkle_root_hex() == merkle)
+                    },
+                )
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
             "ket_tracks" => Ok(self.tracks.clone()),
