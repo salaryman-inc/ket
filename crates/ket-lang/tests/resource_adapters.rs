@@ -163,7 +163,7 @@ impl ResourceAdapter for MagicBinResourceAdapter {
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
-            blob_ref: Some(blob_ref.clone()),
+            blob_ref: Some(Box::new(blob_ref.clone())),
             secret_metadata: None,
             confidentiality: None,
             source_layout: None,
@@ -212,7 +212,7 @@ impl ResourceAdapter for MagicBinResourceAdapter {
         };
         let blob_ref = node
             .blob_ref
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| "Missing BlobRef on magic_bin node".to_string())?;
         let store = chunk_store.ok_or_else(|| "ChunkStore required".to_string())?;
         let bytes = store.reconstruct_blob_with_registry(blob_ref, codecs)?;

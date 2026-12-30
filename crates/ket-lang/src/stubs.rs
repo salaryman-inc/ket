@@ -276,7 +276,7 @@ pub fn render_node_contract_stub(
     if node.kind.is_secret() {
         return Ok(node
             .secret_metadata
-            .as_ref()
+            .as_deref()
             .map_or_else(
                 || format!("{}=<REDACTED>", node.name),
                 ket_core::SecretMetadata::redacted_schema_view,

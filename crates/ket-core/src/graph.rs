@@ -1,4 +1,6 @@
-use crate::merkle::{MerkleNodeMap, MerkleValue, PersistentMap};
+use crate::merkle::{
+    EntryAction, FastMap, MerkleNodeMap, MerkleValue, PersistentMap, PersistentSet,
+};
 use crate::types::{
     Assumption, CausalConflict, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind,
     PatchId, QueryKind, SemanticNode, SourceLayout, SpanBindingMode, SuperpositionVariant,
@@ -8,7 +10,7 @@ use crate::witness::{WitnessIndex, WitnessSelection};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha384, Sha512};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -577,7 +579,7 @@ pub fn remap_symbol_spans(spans: &mut [SymbolSpanRef], id_map: &BTreeMap<NodeId,
 
 /// Remap node IDs recorded inside [`SourceLayout`] using `id_map`.
 pub fn remap_source_layout(
-    layout: &mut Option<SourceLayout>,
+    layout: &mut Option<Box<SourceLayout>>,
     id_map: &BTreeMap<NodeId, NodeId>,
 ) {
     let Some(layout) = layout.as_mut() else {
@@ -921,29 +923,40 @@ pub fn resolve_template(
     Ok(out)
 }
 
-type PersistentNodeSet = PersistentMap<()>;
+type PersistentNodeSet = PersistentSet;
+type PersistentNodeSetMap = FastMap<PersistentNodeSet>;
 
-fn set_insert(map: &mut PersistentMap<PersistentNodeSet>, key: &str, value: &str) {
-    map.mutate_entry(key, |slot| {
-        if let Some(arc) = slot {
-            Arc::make_mut(arc).insert_key(value);
-        } else {
-            let mut set = PersistentMap::new();
-            set.insert_key(value);
-            *slot = Some(Arc::new(set));
+fn set_insert(map: &mut PersistentNodeSetMap, key: &str, value: &str) {
+    map.update_entry(key, |slot| match slot {
+        Some(set) => {
+            set.insert(value);
+            EntryAction::Keep
         }
+        None => EntryAction::Insert(PersistentSet::one(Arc::from(value))),
     });
 }
 
-fn set_remove(map: &mut PersistentMap<PersistentNodeSet>, key: &str, value: &str) {
-    map.mutate_entry(key, |slot| {
-        if let Some(arc) = slot {
-            let set = Arc::make_mut(arc);
-            set.remove_key(value);
+fn set_insert_arc(map: &mut PersistentNodeSetMap, key: &str, value: &Arc<str>) {
+    map.update_entry(key, |slot| match slot {
+        Some(set) => {
+            set.insert_arc(Arc::clone(value));
+            EntryAction::Keep
+        }
+        None => EntryAction::Insert(PersistentSet::one(Arc::clone(value))),
+    });
+}
+
+fn set_remove(map: &mut PersistentNodeSetMap, key: &str, value: &str) {
+    map.update_entry(key, |slot| match slot {
+        Some(set) => {
+            set.remove(value);
             if set.is_empty() {
-                *slot = None;
+                EntryAction::Remove
+            } else {
+                EntryAction::Keep
             }
         }
+        None => EntryAction::Keep,
     });
 }
 
@@ -956,10 +969,10 @@ fn set_remove(map: &mut PersistentMap<PersistentNodeSet>, key: &str, value: &str
 #[derive(Debug, Clone, Default)]
 pub struct SemanticGraph {
     pub nodes: MerkleNodeMap<SemanticNode>,
-    by_module: PersistentMap<PersistentNodeSet>,
-    by_name: PersistentMap<PersistentNodeSet>,
-    reverse_edges: PersistentMap<PersistentNodeSet>,
-    by_assumed_resource: PersistentMap<PersistentNodeSet>,
+    by_module: PersistentNodeSetMap,
+    by_name: PersistentNodeSetMap,
+    reverse_edges: PersistentNodeSetMap,
+    by_assumed_resource: PersistentNodeSetMap,
     nodes_with_assumptions: PersistentNodeSet,
     polyglot_resources: PersistentNodeSet,
     restricted_nodes: PersistentNodeSet,
@@ -1033,11 +1046,30 @@ impl SemanticGraph {
         self.store_root.as_deref().or(self.project_root.as_deref())
     }
 
+    /// Bulk-construct a `SemanticGraph` from already-wrapped `Arc<SemanticNode>` handles,
+    /// avoiding a contiguous `Vec<SemanticNode>` intermediate buffer on large checkpoint loads.
+    pub fn from_arcs(nodes: Vec<Arc<SemanticNode>>) -> Self {
+        if nodes.len() < PARALLEL_GRAPH_BUILD_THRESHOLD {
+            let mut graph = Self::default();
+            for node in nodes {
+                let id_arc: Arc<str> = Arc::from(node.id.as_str());
+                if let Some(old) = graph.nodes.get(&node.id).cloned() {
+                    graph.unindex_node(&old);
+                }
+                graph.index_node(&node);
+                graph.nodes.insert_deferred_arc_key(id_arc, node);
+            }
+            graph.nodes.finalize_hashes();
+            return graph;
+        }
+        Self::build_parallel_from_arcs(nodes)
+    }
+
     /// Bulk-construct a `SemanticGraph` with in-place index building and a single
     /// bottom-up SHA-512 Merkle hash pass over `nodes`.
     ///
     /// Above `PARALLEL_GRAPH_BUILD_THRESHOLD`, constructs the primary Merkle trie and
-    /// all three derived secondary indexes concurrently via `std::thread::scope`.
+    /// all derived secondary indexes concurrently via `std::thread::scope`.
     pub fn new(nodes: impl IntoIterator<Item = SemanticNode>) -> Self {
         let list: Vec<SemanticNode> = nodes.into_iter().collect();
         if list.len() < PARALLEL_GRAPH_BUILD_THRESHOLD {
@@ -1052,13 +1084,30 @@ impl SemanticGraph {
             graph.nodes.finalize_hashes();
             return graph;
         }
+        let arcs: Vec<Arc<SemanticNode>> = list.into_iter().map(Arc::new).collect();
+        Self::build_parallel_from_arcs(arcs)
+    }
 
-        let mut deduped: BTreeMap<NodeId, Arc<SemanticNode>> = BTreeMap::new();
+    fn build_parallel_from_arcs(list: Vec<Arc<SemanticNode>>) -> Self {
+        let mut unique_nodes: Vec<(Arc<str>, Arc<SemanticNode>)> = Vec::with_capacity(list.len());
+        let mut seen_idx: HashMap<Arc<str>, usize> = HashMap::with_capacity(list.len());
         for node in list {
-            deduped.insert(node.id.clone(), Arc::new(node));
+            if let Some(&idx) = seen_idx.get(node.id.as_str()) {
+                unique_nodes[idx].1 = node;
+            } else {
+                let id_arc: Arc<str> = Arc::from(node.id.as_str());
+                let idx = unique_nodes.len();
+                seen_idx.insert(Arc::clone(&id_arc), idx);
+                unique_nodes.push((id_arc, node));
+            }
         }
-        let unique_nodes: Vec<Arc<SemanticNode>> = deduped.into_values().collect();
+        drop(seen_idx);
         let slice = unique_nodes.as_slice();
+        let id_intern: HashMap<&str, Arc<str>> = slice
+            .iter()
+            .map(|(id_arc, _)| (id_arc.as_ref(), Arc::clone(id_arc)))
+            .collect();
+        let id_intern_ref = &id_intern;
 
         let (
             mut primary,
@@ -1068,57 +1117,112 @@ impl SemanticGraph {
             (by_assumed_resource, nodes_with_assumptions, polyglot_resources, restricted_nodes),
         ) = thread::scope(|scope| {
                 let h_mod = scope.spawn(|| {
-                    let mut map = PersistentMap::new();
-                    for n in slice {
-                        set_insert(&mut map, &n.module, &n.id);
+                    let mut grouped: HashMap<&str, Vec<Arc<str>>> =
+                        HashMap::with_capacity(slice.len() / 4);
+                    for (id_arc, n) in slice {
+                        grouped
+                            .entry(n.module.as_str())
+                            .or_default()
+                            .push(Arc::clone(id_arc));
+                    }
+                    let mut map = FastMap::new();
+                    for (module, mut ids) in grouped {
+                        ids.sort_unstable();
+                        ids.dedup();
+                        map.insert_arc(Arc::from(module), PersistentSet::from_sorted_unique(ids));
                     }
                     map
                 });
                 let h_name = scope.spawn(|| {
-                    let mut map = PersistentMap::new();
-                    for n in slice {
-                        set_insert(&mut map, &n.name, &n.id);
+                    let mut grouped: HashMap<&str, Vec<Arc<str>>> =
+                        HashMap::with_capacity(slice.len() / 2);
+                    for (id_arc, n) in slice {
+                        grouped
+                            .entry(n.name.as_str())
+                            .or_default()
+                            .push(Arc::clone(id_arc));
+                    }
+                    let mut map = FastMap::new();
+                    for (name, mut ids) in grouped {
+                        ids.sort_unstable();
+                        ids.dedup();
+                        map.insert_arc(Arc::from(name), PersistentSet::from_sorted_unique(ids));
                     }
                     map
                 });
                 let h_rev = scope.spawn(|| {
-                    let mut map = PersistentMap::new();
-                    for n in slice {
+                    let mut grouped: HashMap<&str, Vec<Arc<str>>> =
+                        HashMap::with_capacity(slice.len() / 2);
+                    for (id_arc, n) in slice {
                         for e in &n.edges {
-                            set_insert(&mut map, &e.to, &n.id);
+                            grouped
+                                .entry(e.to.as_str())
+                                .or_default()
+                                .push(Arc::clone(id_arc));
                         }
                         visit_node_refs(n, |r| {
-                            set_insert(&mut map, r, &n.id);
+                            grouped.entry(r).or_default().push(Arc::clone(id_arc));
                         });
+                    }
+                    let mut map = FastMap::new();
+                    for (target, mut ids) in grouped {
+                        ids.sort_unstable();
+                        ids.dedup();
+                        let target_arc = id_intern_ref
+                            .get(target)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::from(target));
+                        map.insert_arc(target_arc, PersistentSet::from_sorted_unique(ids));
                     }
                     map
                 });
                 let h_assumes = scope.spawn(|| {
-                    let mut by_res = PersistentMap::new();
-                    let mut with_assumes = PersistentMap::new();
-                    let mut polyglot = PersistentMap::new();
-                    let mut restricted = PersistentMap::new();
-                    for n in slice {
+                    let mut by_res_grouped: HashMap<&str, Vec<Arc<str>>> = HashMap::new();
+                    let mut with_assumes_ids = Vec::new();
+                    let mut polyglot_ids = Vec::new();
+                    let mut restricted_ids = Vec::new();
+                    for (id_arc, n) in slice {
                         if !n.assumptions.is_empty() {
-                            with_assumes.insert_key(&n.id);
+                            with_assumes_ids.push(Arc::clone(id_arc));
                             for a in &n.assumptions {
                                 if let Some(target) = assumption_target_id(a) {
-                                    set_insert(&mut by_res, target, &n.id);
+                                    by_res_grouped
+                                        .entry(target)
+                                        .or_default()
+                                        .push(Arc::clone(id_arc));
                                 }
                             }
                         }
                         if n.kind.is_polyglot_resource() {
-                            polyglot.insert_key(&n.id);
+                            polyglot_ids.push(Arc::clone(id_arc));
                         }
                         if crate::info_flow::node_confidentiality_level(n).is_restricted_target() {
-                            restricted.insert_key(&n.id);
+                            restricted_ids.push(Arc::clone(id_arc));
                         }
                     }
-                    (by_res, with_assumes, polyglot, restricted)
+                    let mut by_res = FastMap::new();
+                    for (target, mut ids) in by_res_grouped {
+                        ids.sort_unstable();
+                        ids.dedup();
+                        let target_arc = id_intern_ref
+                            .get(target)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::from(target));
+                        by_res.insert_arc(target_arc, PersistentSet::from_sorted_unique(ids));
+                    }
+                    with_assumes_ids.sort_unstable();
+                    polyglot_ids.sort_unstable();
+                    restricted_ids.sort_unstable();
+                    (
+                        by_res,
+                        PersistentSet::from_sorted_unique(with_assumes_ids),
+                        PersistentSet::from_sorted_unique(polyglot_ids),
+                        PersistentSet::from_sorted_unique(restricted_ids),
+                    )
                 });
                 let mut primary = MerkleNodeMap::new();
-                for n in slice {
-                    primary.insert_deferred_arc(n.id.clone(), Arc::clone(n));
+                for (id_arc, n) in slice {
+                    primary.insert_deferred_arc_key(Arc::clone(id_arc), Arc::clone(n));
                 }
                 (
                     primary,
@@ -1129,6 +1233,8 @@ impl SemanticGraph {
                 )
             });
 
+        drop(id_intern);
+        drop(unique_nodes);
         primary.finalize_hashes();
 
         Self {
@@ -1429,7 +1535,7 @@ impl SemanticGraph {
     pub fn assumption_dependents(&self, resource_id: &str) -> BTreeSet<NodeId> {
         self.by_assumed_resource
             .get(resource_id)
-            .map_or_else(BTreeSet::new, PersistentMap::keys_sorted)
+            .map_or_else(BTreeSet::new, PersistentSet::keys_sorted)
     }
 
     /// Return all node IDs that currently store one or more assumptions.
@@ -1468,27 +1574,28 @@ impl SemanticGraph {
     }
 
     fn index_node(&mut self, node: &SemanticNode) {
-        set_insert(&mut self.by_module, &node.module, &node.id);
-        set_insert(&mut self.by_name, &node.name, &node.id);
+        let id_arc: Arc<str> = Arc::from(node.id.as_str());
+        set_insert_arc(&mut self.by_module, &node.module, &id_arc);
+        set_insert_arc(&mut self.by_name, &node.name, &id_arc);
         for e in &node.edges {
-            set_insert(&mut self.reverse_edges, &e.to, &node.id);
+            set_insert_arc(&mut self.reverse_edges, &e.to, &id_arc);
         }
         visit_node_refs(node, |r| {
-            set_insert(&mut self.reverse_edges, r, &node.id);
+            set_insert_arc(&mut self.reverse_edges, r, &id_arc);
         });
         if !node.assumptions.is_empty() {
-            self.nodes_with_assumptions.insert_key(&node.id);
+            self.nodes_with_assumptions.insert_arc(Arc::clone(&id_arc));
             for a in &node.assumptions {
                 if let Some(target) = assumption_target_id(a) {
-                    set_insert(&mut self.by_assumed_resource, target, &node.id);
+                    set_insert_arc(&mut self.by_assumed_resource, target, &id_arc);
                 }
             }
         }
         if node.kind.is_polyglot_resource() {
-            self.polyglot_resources.insert_key(&node.id);
+            self.polyglot_resources.insert_arc(Arc::clone(&id_arc));
         }
         if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
-            self.restricted_nodes.insert_key(&node.id);
+            self.restricted_nodes.insert_arc(id_arc);
         }
     }
 
@@ -1502,7 +1609,7 @@ impl SemanticGraph {
             set_remove(&mut self.reverse_edges, r, &node.id);
         });
         if !node.assumptions.is_empty() {
-            self.nodes_with_assumptions.remove_key(&node.id);
+            self.nodes_with_assumptions.remove(&node.id);
             for a in &node.assumptions {
                 if let Some(target) = assumption_target_id(a) {
                     set_remove(&mut self.by_assumed_resource, target, &node.id);
@@ -1510,10 +1617,10 @@ impl SemanticGraph {
             }
         }
         if node.kind.is_polyglot_resource() {
-            self.polyglot_resources.remove_key(&node.id);
+            self.polyglot_resources.remove(&node.id);
         }
         if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
-            self.restricted_nodes.remove_key(&node.id);
+            self.restricted_nodes.remove(&node.id);
         }
     }
 
@@ -1527,9 +1634,9 @@ impl SemanticGraph {
             return;
         }
         if old_assumptions.is_empty() && !new_assumptions.is_empty() {
-            self.nodes_with_assumptions.insert_key(node_id);
+            self.nodes_with_assumptions.insert(node_id);
         } else if !old_assumptions.is_empty() && new_assumptions.is_empty() {
-            self.nodes_with_assumptions.remove_key(node_id);
+            self.nodes_with_assumptions.remove(node_id);
         }
         let old_targets: BTreeSet<&str> = old_assumptions
             .iter()
@@ -1599,9 +1706,9 @@ impl SemanticGraph {
         let new_poly = new.kind.is_polyglot_resource();
         if old_poly != new_poly {
             if new_poly {
-                self.polyglot_resources.insert_key(&new.id);
+                self.polyglot_resources.insert(&new.id);
             } else {
-                self.polyglot_resources.remove_key(&old.id);
+                self.polyglot_resources.remove(&old.id);
             }
         }
         let old_restricted =
@@ -1610,9 +1717,9 @@ impl SemanticGraph {
             crate::info_flow::node_confidentiality_level(new).is_restricted_target();
         if old_restricted != new_restricted {
             if new_restricted {
-                self.restricted_nodes.insert_key(&new.id);
+                self.restricted_nodes.insert(&new.id);
             } else {
-                self.restricted_nodes.remove_key(&old.id);
+                self.restricted_nodes.remove(&old.id);
             }
         }
     }
@@ -1620,11 +1727,13 @@ impl SemanticGraph {
     /// Return all polyglot resource nodes (`HttpRoute`, `DbTable`, `DbColumn`, `GraphQlType`,
     /// `GraphQlOperation`, `TauriCommand`) via the persistent index in `O(|resources| log N)`.
     pub fn polyglot_resource_nodes(&self) -> Vec<&SemanticNode> {
-        self.polyglot_resources
-            .keys_sorted()
-            .into_iter()
-            .filter_map(|id| self.nodes.get(&id))
-            .collect()
+        let mut out = Vec::with_capacity(self.polyglot_resources.len());
+        self.polyglot_resources.visit_keys_sorted(|id| {
+            if let Some(n) = self.nodes.get(id) {
+                out.push(n);
+            }
+        });
+        out
     }
 
     /// Return all `OpaqueScope` and `PrivateLens` restricted node IDs in `O(|restricted| log N)`.
@@ -1655,10 +1764,13 @@ impl SemanticGraph {
         let Some(ids) = self.by_module.get(module) else {
             return Vec::new();
         };
-        ids.keys_sorted()
-            .into_iter()
-            .filter_map(|id| self.nodes.get(&id))
-            .collect()
+        let mut out = Vec::with_capacity(ids.len());
+        ids.visit_keys_sorted(|id| {
+            if let Some(n) = self.nodes.get(id) {
+                out.push(n);
+            }
+        });
+        out
     }
 
     /// Lookup all nodes with symbol `name` in deterministic sorted order via the symbol index.
@@ -1666,10 +1778,13 @@ impl SemanticGraph {
         let Some(ids) = self.by_name.get(name) else {
             return Vec::new();
         };
-        ids.keys_sorted()
-            .into_iter()
-            .filter_map(|id| self.nodes.get(&id))
-            .collect()
+        let mut out = Vec::with_capacity(ids.len());
+        ids.visit_keys_sorted(|id| {
+            if let Some(n) = self.nodes.get(id) {
+                out.push(n);
+            }
+        });
+        out
     }
 
     /// Visit all nodes with symbol `name` via the symbol index without allocating intermediate collections.
@@ -1686,10 +1801,17 @@ impl SemanticGraph {
     /// Lookup a node by `(module, name)` via the symbol index.
     pub fn find_by_module_and_name(&self, module: &str, name: &str) -> Option<&SemanticNode> {
         let ids = self.by_name.get(name)?;
-        ids.keys_sorted()
-            .into_iter()
-            .filter_map(|id| self.nodes.get(&id))
-            .find(|n| n.module == module)
+        let mut found = None;
+        ids.visit_keys_sorted(|id| {
+            if found.is_none() {
+                if let Some(n) = self.nodes.get(id) {
+                    if n.module == module {
+                        found = Some(n);
+                    }
+                }
+            }
+        });
+        found
     }
 
     /// Lookup an asset node by its current `file_path` (or legacy `name` fallback),
@@ -2104,12 +2226,15 @@ impl SemanticGraph {
                 let secret_metadata = if old.kind.is_secret() {
                     serde_json::from_str::<crate::secrets::SecretMetadata>(new_body)
                         .ok()
+                        .map(Box::new)
                         .or_else(|| old.secret_metadata.clone())
                 } else {
                     old.secret_metadata.clone()
                 };
-                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
-                    .or_else(|| old.confidentiality.clone());
+                let confidentiality =
+                    crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
+                        .map(Box::new)
+                        .or_else(|| old.confidentiality.clone());
                 let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
@@ -2135,7 +2260,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
-                    blob_ref: new_blob_ref.clone(),
+                    blob_ref: new_blob_ref.clone().map(Box::new),
                     secret_metadata,
                     confidentiality,
                     source_layout: if is_confidential {
@@ -2162,12 +2287,15 @@ impl SemanticGraph {
                 let secret_metadata = if old.kind.is_secret() {
                     serde_json::from_str::<crate::secrets::SecretMetadata>(new_body)
                         .ok()
+                        .map(Box::new)
                         .or_else(|| old.secret_metadata.clone())
                 } else {
                     old.secret_metadata.clone()
                 };
-                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
-                    .or_else(|| old.confidentiality.clone());
+                let confidentiality =
+                    crate::secrets::ConfidentialityEnvelope::try_parse_from_body(new_body)
+                        .map(Box::new)
+                        .or_else(|| old.confidentiality.clone());
                 let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
@@ -2193,7 +2321,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
-                    blob_ref: new_blob_ref.clone(),
+                    blob_ref: new_blob_ref.clone().map(Box::new),
                     secret_metadata,
                     confidentiality,
                     source_layout: if is_confidential {
@@ -2330,12 +2458,15 @@ impl SemanticGraph {
                 let secret_metadata = if old.kind.is_secret() {
                     serde_json::from_str::<crate::secrets::SecretMetadata>(unified_body)
                         .ok()
+                        .map(Box::new)
                         .or_else(|| old.secret_metadata.clone())
                 } else {
                     old.secret_metadata.clone()
                 };
-                let confidentiality = crate::secrets::ConfidentialityEnvelope::try_parse_from_body(unified_body)
-                    .or_else(|| old.confidentiality.clone());
+                let confidentiality =
+                    crate::secrets::ConfidentialityEnvelope::try_parse_from_body(unified_body)
+                        .map(Box::new)
+                        .or_else(|| old.confidentiality.clone());
                 let is_confidential = confidentiality.is_some();
                 let node = SemanticNode {
                     id: old.id.clone(),
@@ -2361,7 +2492,7 @@ impl SemanticGraph {
                     symbol_spans,
                     span_indexed,
                     assumptions: old.assumptions.clone(),
-                    blob_ref: unified_blob_ref.clone(),
+                    blob_ref: unified_blob_ref.clone().map(Box::new),
                     secret_metadata,
                     confidentiality,
                     source_layout: if is_confidential {

@@ -564,9 +564,9 @@ fn project(
                     .file_hashes
                     .insert(rel.clone(), blob_ref.sha512.clone());
                 if mode.should_materialize(&node.id, rel) {
-                    blob_assets.insert(rel.clone(), (node.id.clone(), blob_ref.clone()));
+                    blob_assets.insert(rel.clone(), (node.id.clone(), (**blob_ref).clone()));
                 } else {
-                    manifest.lazy_assets.insert(rel.clone(), blob_ref.clone());
+                    manifest.lazy_assets.insert(rel.clone(), (**blob_ref).clone());
                 }
             } else {
                 manifest

@@ -3157,7 +3157,7 @@ mod tests {
         let d0 = compute_node_projection_digest(&n0);
         let d1 = compute_node_projection_digest(&n1);
         let d2 = compute_node_projection_digest(&n2);
-        n0.source_layout = Some(SourceLayout {
+        n0.source_layout = Some(Box::new(SourceLayout {
             prefix: "\n".to_string(),
             prefix_sep_len: 1,
             suffix: String::new(),
@@ -3170,19 +3170,19 @@ mod tests {
             import_deps: vec![],
             projection_digest: Some("p".to_string()),
             node_projection_digest: Some(d0),
-        });
-        n1.source_layout = Some(SourceLayout {
+        }));
+        n1.source_layout = Some(Box::new(SourceLayout {
             prefix: "\n\n".to_string(),
             prefix_sep_len: 2,
             node_projection_digest: Some(d1),
             ..SourceLayout::default()
-        });
-        n2.source_layout = Some(SourceLayout {
+        }));
+        n2.source_layout = Some(Box::new(SourceLayout {
             prefix: "\n\n".to_string(),
             prefix_sep_len: 2,
             node_projection_digest: Some(d2),
             ..SourceLayout::default()
-        });
+        }));
         let base = SemanticGraph::new([n0, n1.clone(), n2]);
 
         let p_rm0 = make_patch("p_rm0", "a", vec![GraphOp::RemoveNode { node_id: "n0".into() }]);
@@ -3236,6 +3236,51 @@ mod tests {
                 .as_ref()
                 .and_then(|l| l.file_header.as_deref()),
             Some("// header\n")
+        );
+    }
+
+    #[test]
+    fn semantic_node_stays_compact_and_from_arcs_matches_new_across_parallel_threshold() {
+        assert!(
+            std::mem::size_of::<SemanticNode>() <= 512,
+            "SemanticNode inline size regressed to {} bytes",
+            std::mem::size_of::<SemanticNode>()
+        );
+        let count = 4_200usize;
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut n = make_fn(
+                &format!("fn_{i:05}"),
+                &format!("mod_{:03}", i % 64),
+                &format!("sym_{:04}", i % 512),
+                &format!("pub fn sym() -> usize {{ {i} }}"),
+            );
+            if i > 0 {
+                n.edges.push(Edge {
+                    to: format!("fn_{:05}", i - 1),
+                    kind: EdgeKind::Calls,
+                });
+            }
+            nodes.push(n);
+        }
+        let g_new = SemanticGraph::new(nodes.clone());
+        let arcs: Vec<std::sync::Arc<SemanticNode>> =
+            nodes.into_iter().map(std::sync::Arc::new).collect();
+        let g_arcs = SemanticGraph::from_arcs(arcs);
+
+        assert_eq!(g_new.merkle_root_hex(), g_arcs.merkle_root_hex());
+        assert_eq!(g_new.get_modules(), g_arcs.get_modules());
+        assert_eq!(
+            g_new.get_nodes_by_module("mod_007").len(),
+            g_arcs.get_nodes_by_module("mod_007").len()
+        );
+        assert_eq!(
+            g_new.find_by_name("sym_0010").len(),
+            g_arcs.find_by_name("sym_0010").len()
+        );
+        assert_eq!(
+            g_new.incoming_referrers("fn_00000"),
+            g_arcs.incoming_referrers("fn_00000")
         );
     }
 }

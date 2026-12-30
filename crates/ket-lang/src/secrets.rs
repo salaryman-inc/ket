@@ -1069,7 +1069,7 @@ pub fn render_redacted_env_projection(graph: &SemanticGraph) -> Option<String> {
         .nodes
         .values()
         .filter(|n| n.kind.is_secret())
-        .filter_map(|n| n.secret_metadata.as_ref())
+        .filter_map(|n| n.secret_metadata.as_deref())
         .collect();
     if metas.is_empty() {
         return None;

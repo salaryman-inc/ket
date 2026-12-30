@@ -92,7 +92,7 @@ fn bodies(ws: &KetWorkspaceServer, s: &SuperpositionNode) -> Result<Vec<String>,
             .map(|v| {
                 let mut node = s.base.clone();
                 node.body.clone_from(&v.body);
-                node.blob_ref.clone_from(&v.blob_ref);
+                node.blob_ref = v.blob_ref.clone().map(Box::new);
                 ws.text_asset(&node)
             })
             .collect();

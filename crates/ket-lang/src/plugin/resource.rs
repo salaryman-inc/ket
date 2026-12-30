@@ -355,7 +355,7 @@ impl Handler {
                 let node = if let Some(store) = input.chunk_store {
                     let parent = graph
                         .and_then(|g| g.get_node(&node_id(&self.id, path, key)))
-                        .and_then(|n| n.blob_ref.as_ref());
+                        .and_then(|n| n.blob_ref.as_deref());
                     if let Some(blob) = parent.filter(|p| p.sha512 == crate::sha512_hex(slice)) {
                         crate::asset_node_from_blob_ref(None, path, blob.clone())
                     } else if part.blob {
@@ -1111,7 +1111,7 @@ impl ResourceAdapter for Handler {
                         new_body: node.body,
                         new_edges: vec![],
                         new_symbol_spans: Some(vec![]),
-                        new_blob_ref: node.blob_ref,
+                        new_blob_ref: node.blob_ref.map(|b| *b),
                     });
                 } else if prev.body != node.body || prev.blob_ref != node.blob_ref {
                     diff.modified.push(node.name);
@@ -1120,7 +1120,7 @@ impl ResourceAdapter for Handler {
                         new_body: node.body,
                         new_edges: vec![],
                         new_symbol_spans: Some(vec![]),
-                        new_blob_ref: node.blob_ref,
+                        new_blob_ref: node.blob_ref.map(|b| *b),
                     });
                 }
             } else {

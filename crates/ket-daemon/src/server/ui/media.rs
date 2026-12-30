@@ -80,7 +80,7 @@ pub(super) async fn preview(
         let mut node = n.clone();
         if node.id == id {
             node.body.clone_from(&v.body);
-            node.blob_ref.clone_from(&v.blob_ref);
+            node.blob_ref = v.blob_ref.clone().map(Box::new);
         }
         size = size.saturating_add(
             node.blob_ref

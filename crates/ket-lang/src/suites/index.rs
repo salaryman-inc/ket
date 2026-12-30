@@ -873,6 +873,197 @@ impl WitnessIndex {
             .collect()
     }
 
+    /// Count discovered witnesses matching the explore summary filter and optional ACL predicate
+    /// without expanding quadratic `target_nodes` vectors.
+    pub fn count_visible_suites<P>(
+        &self,
+        graph: &SemanticGraph,
+        matching_nodes: Option<&[&SemanticNode]>,
+        is_denied: Option<P>,
+    ) -> (usize, bool)
+    where
+        P: Fn(&SemanticNode) -> bool,
+    {
+        match (matching_nodes, is_denied) {
+            (None, None) => {
+                let mut count = 0usize;
+                for idx in 0..self.suites.len() as u32 {
+                    if self.suite_has_any_live_or_empty_target(graph, idx) {
+                        count += 1;
+                    }
+                }
+                (count, false)
+            }
+            (Some(nodes), None) => {
+                let mut matched_set: HashSet<u32> = HashSet::new();
+                let mut tmp: Vec<u32> = Vec::new();
+                for &node in nodes {
+                    tmp.clear();
+                    self.collect_matching_suite_indices(graph, node, &mut tmp);
+                    matched_set.extend(tmp.iter().copied());
+                }
+                (matched_set.len(), false)
+            }
+            (None, Some(check_denied)) => {
+                let mut count = 0usize;
+                let mut any_denied = false;
+                for idx in 0..self.suites.len() as u32 {
+                    if self.suite_has_denied_target(graph, idx, &check_denied) {
+                        any_denied = true;
+                    } else if self.suite_has_any_live_or_empty_target(graph, idx) {
+                        count += 1;
+                    }
+                }
+                (count, any_denied)
+            }
+            (Some(nodes), Some(check_denied)) => {
+                let mut matched_set: HashSet<u32> = HashSet::new();
+                let mut tmp: Vec<u32> = Vec::new();
+                for &node in nodes {
+                    tmp.clear();
+                    self.collect_matching_suite_indices(graph, node, &mut tmp);
+                    matched_set.extend(tmp.iter().copied());
+                }
+                let mut count = 0usize;
+                let mut any_denied = false;
+                for idx in matched_set {
+                    if self.suite_has_denied_target(graph, idx, &check_denied) {
+                        any_denied = true;
+                    } else {
+                        count += 1;
+                    }
+                }
+                if !any_denied {
+                    for idx in 0..self.suites.len() as u32 {
+                        if self.suite_has_denied_target(graph, idx, &check_denied) {
+                            any_denied = true;
+                            break;
+                        }
+                    }
+                }
+                (count, any_denied)
+            }
+        }
+    }
+
+    fn suite_has_any_live_or_empty_target(&self, graph: &SemanticGraph, suite_idx: u32) -> bool {
+        match self.suites[suite_idx as usize] {
+            SuiteRef::Builtin {
+                source_idx,
+                case_idx,
+            } => {
+                let src = &self.builtin_sources[source_idx as usize];
+                let case = &src.cases[case_idx as usize];
+                let lang_str = src.language.as_str();
+                if case.resolved_direct_targets.iter().any(|tid| graph.get_node(tid).is_some()) {
+                    return true;
+                }
+                let mut any_unbound_live = false;
+                for &ident_id in &case.unbound_idents {
+                    let ident = self.intern.resolve(ident_id);
+                    graph.visit_nodes_by_name(ident, |symbol| {
+                        if symbol.language == lang_str {
+                            any_unbound_live = true;
+                        }
+                    });
+                    if any_unbound_live {
+                        return true;
+                    }
+                }
+                if case.resolved_direct_targets.is_empty() {
+                    return !case.self_if_targets_empty || graph.get_node(&src.source_node_id).is_some();
+                }
+                false
+            }
+            SuiteRef::Plugin {
+                bucket_idx,
+                case_idx,
+            } => {
+                let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                w.target_nodes.is_empty()
+                    || w.target_nodes.iter().any(|tid| graph.get_node(tid).is_some())
+            }
+        }
+    }
+
+    fn suite_has_denied_target<P>(
+        &self,
+        graph: &SemanticGraph,
+        suite_idx: u32,
+        check_denied: &P,
+    ) -> bool
+    where
+        P: Fn(&SemanticNode) -> bool,
+    {
+        match self.suites[suite_idx as usize] {
+            SuiteRef::Builtin {
+                source_idx,
+                case_idx,
+            } => {
+                let src = &self.builtin_sources[source_idx as usize];
+                let case = &src.cases[case_idx as usize];
+                let lang_str = src.language.as_str();
+                let mut any_target = !case.resolved_direct_targets.is_empty();
+                for tid in &case.resolved_direct_targets {
+                    if let Some(node) = graph.get_node(tid) {
+                        if check_denied(node) {
+                            return true;
+                        }
+                    }
+                }
+                let mut denied = false;
+                for &ident_id in &case.unbound_idents {
+                    let ident = self.intern.resolve(ident_id);
+                    graph.visit_nodes_by_name(ident, |symbol| {
+                        if symbol.language == lang_str {
+                            any_target = true;
+                            if check_denied(symbol) {
+                                denied = true;
+                            }
+                        }
+                    });
+                    if denied {
+                        return true;
+                    }
+                }
+                if case.self_if_targets_empty && !any_target {
+                    if let Some(node) = graph.get_node(&src.source_node_id) {
+                        return check_denied(node);
+                    }
+                }
+                false
+            }
+            SuiteRef::Plugin {
+                bucket_idx,
+                case_idx,
+            } => {
+                let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                w.target_nodes
+                    .iter()
+                    .any(|tid| graph.get_node(tid).is_some_and(check_denied))
+            }
+        }
+    }
+
+    /// Release in-memory edit metadata after successfully persisting `encoded_bytes` to `path`,
+    /// keeping the hot read index resident while deferring edit metadata until an edit occurs.
+    pub fn defer_edit_metadata_to_file(&mut self, path: &Path, encoded_bytes: &[u8]) {
+        if encoded_bytes.len() < HEADER_LEN {
+            return;
+        }
+        let Ok(hdr) = parse_header(&encoded_bytes[..HEADER_LEN], encoded_bytes.len() as u64) else {
+            return;
+        };
+        self.edit_meta = EditMetaState::Deferred(DeferredEditSource::File {
+            path: path.to_path_buf(),
+            offset: (HEADER_LEN + hdr.hot_comp_len) as u64,
+            compressed_len: hdr.edit_comp_len,
+            uncompressed_len: hdr.edit_uncomp_len,
+            sha512: hdr.edit_sha512,
+        });
+        self.watch_maps = None;
+    }
+
     /// Encode this index into a v2 split-section `zstd`-compressed binary envelope where each
     /// section is independently protected by `SHA-512`.
     pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {

@@ -221,10 +221,12 @@ impl KetWorkspaceServer {
                     && !sup.variants.iter().any(|v| v.patch_id == patch.id)
             })
             || !(live == &sup.base
-                || sup
-                    .variants
-                    .iter()
-                    .any(|v| v.body == live.body && v.blob_ref == live.blob_ref))
+                || {
+                    let live_blob = live.blob_ref.as_deref();
+                    sup.variants
+                        .iter()
+                        .any(|v| v.body == live.body && v.blob_ref.as_ref() == live_blob)
+                })
         {
             return Err("Ambiguous writers or stale live asset".into());
         }
@@ -250,7 +252,7 @@ impl KetWorkspaceServer {
             }
             let mut node = sup.base.clone();
             node.body.clone_from(&v.body);
-            node.blob_ref.clone_from(&v.blob_ref);
+            node.blob_ref = v.blob_ref.clone().map(Box::new);
             self.text_asset(&node)
         };
         text_merge::merge(

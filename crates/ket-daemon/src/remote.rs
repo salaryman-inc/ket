@@ -700,7 +700,7 @@ trait RemoteStore {
             validate(&header.blob_hash)?;
             let node = ws.object_store.get_node_blob(&header.blob_hash)?;
             if let Some(ref blob_ref) = node.blob_ref {
-                blob_refs.push(blob_ref.clone());
+                blob_refs.push((**blob_ref).clone());
             } else if let Some(hash) = ket_lang::legacy_binary_asset_digest(&node) {
                 let bytes = ket_lang::asset_bytes(&node)?;
                 self.put_bytes(hash, "bin", &bytes, stats)?;
@@ -754,7 +754,7 @@ trait RemoteStore {
             }
             ket_core::validate_node_paths(&node)?;
             if let Some(ref br) = node.blob_ref {
-                blob_refs.push(br.clone());
+                blob_refs.push((**br).clone());
             }
             nodes.push(node);
         }

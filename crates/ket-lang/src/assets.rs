@@ -69,7 +69,7 @@ pub fn asset_node_from_blob_ref(
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
-        blob_ref: Some(blob_ref),
+        blob_ref: Some(Box::new(blob_ref)),
         secret_metadata: None,
         confidentiality: None,
         source_layout: None,
