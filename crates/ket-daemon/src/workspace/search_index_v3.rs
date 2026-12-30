@@ -961,7 +961,7 @@ pub(super) fn save_v3_segment(
 
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(8)
+        .min(16)
         .min(raw_sections.len().max(1));
     let compress_one = |raw: &Vec<u8>| -> Result<(Vec<u8>, u32, [u8; 32]), String> {
         let comp = ket_lang::zstd_compress_block(raw, SEARCH_ZSTD_LEVEL)

@@ -300,7 +300,7 @@ pub fn parse_ts_imports_batch(files: &[(String, String)]) -> Result<Vec<Vec<Pars
     }
     let worker_count = thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, MAX_PARALLEL_WORKERS)
+        .clamp(1, 8)
         .min(files.len());
     if worker_count <= 1 {
         return Ok(files
@@ -308,30 +308,46 @@ pub fn parse_ts_imports_batch(files: &[(String, String)]) -> Result<Vec<Vec<Pars
             .map(|(path, source)| parse_ts_imports_with_oxc(path, source))
             .collect());
     }
-    let chunk_size = files.len().div_ceil(worker_count);
-    let mut results: Vec<Vec<ParsedTsImport>> = Vec::with_capacity(files.len());
-    thread::scope(|scope| -> Result<(), String> {
-        let mut handles = Vec::new();
-        for chunk in files.chunks(chunk_size) {
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let worker_results: Vec<Vec<(usize, Vec<ParsedTsImport>)>> = thread::scope(|scope| {
+        let next_ref = &next_idx;
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
             let handle = thread::Builder::new()
                 .stack_size(PARSE_WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    chunk
-                        .iter()
-                        .map(|(path, source)| parse_ts_imports_with_oxc(path, source))
-                        .collect::<Vec<_>>()
+                    let mut part = Vec::new();
+                    loop {
+                        let start = next_ref.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                        if start >= files.len() {
+                            break;
+                        }
+                        let end = (start + 8).min(files.len());
+                        for (offset, (path, source)) in files[start..end].iter().enumerate() {
+                            part.push((start + offset, parse_ts_imports_with_oxc(path, source)));
+                        }
+                    }
+                    part
                 })
                 .map_err(|e| format!("Failed to spawn TS import parser worker: {e}"))?;
             handles.push(handle);
         }
+        let mut out = Vec::with_capacity(handles.len());
         for handle in handles {
-            let chunk_out = handle
-                .join()
-                .map_err(|_| "TS import parser worker panicked".to_string())?;
-            results.extend(chunk_out);
+            out.push(
+                handle
+                    .join()
+                    .map_err(|_| "TS import parser worker panicked".to_string())?,
+            );
         }
-        Ok(())
+        Ok::<_, String>(out)
     })?;
+    let mut results: Vec<Vec<ParsedTsImport>> = vec![Vec::new(); files.len()];
+    for part in worker_results {
+        for (idx, imps) in part {
+            results[idx] = imps;
+        }
+    }
     Ok(results)
 }
 
@@ -861,37 +877,50 @@ fn index_ts_batch(
             .map_or(1, std::num::NonZeroUsize::get)
             .min(MAX_PARALLEL_WORKERS)
             .min(ts_files.len());
-        let chunk_size = ts_files.len().div_ceil(workers);
-        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in ts_files.chunks(chunk_size) {
-                let handle = thread::Builder::new()
-                    .name("ket-ts-index".into())
-                    .stack_size(PARSE_WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        chunk
-                            .iter()
-                            .map(|p| index_one(p))
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                    .map_err(|e| format!("Failed to spawn ts index worker: {e}"))?;
-                handles.push(handle);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<(usize, IndexedTsEntry)>, String>> =
+            thread::scope(|scope| {
+                let next_ref = &next_idx;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let handle = thread::Builder::new()
+                        .name("ket-ts-index".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut part = Vec::new();
+                            loop {
+                                let start = next_ref
+                                    .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                if start >= ts_files.len() {
+                                    break;
+                                }
+                                let end = (start + 4).min(ts_files.len());
+                                for (offset, abs) in ts_files[start..end].iter().enumerate() {
+                                    part.push((start + offset, index_one(abs)?));
+                                }
+                            }
+                            Ok::<_, String>(part)
+                        })
+                        .map_err(|e| format!("Failed to spawn ts index worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "ts index worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+        let mut ordered: Vec<Option<IndexedTsEntry>> = vec![None; ts_files.len()];
+        for res in worker_results {
+            for (idx, item) in res? {
+                ordered[idx] = Some(item);
             }
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                out.push(
-                    handle
-                        .join()
-                        .map_err(|_| "ts index worker panicked".to_string())?,
-                );
-            }
-            Ok::<_, String>(out)
-        })?;
-        let mut combined = Vec::with_capacity(ts_files.len());
-        for res in chunk_results {
-            combined.extend(res?);
         }
-        Ok(combined)
+        Ok(ordered.into_iter().flatten().collect())
     } else {
         ts_files.iter().map(|p| index_one(p)).collect()
     }
@@ -1144,9 +1173,84 @@ impl TsStagedParse {
     }
 }
 
+type EmitNodePart = Vec<(usize, Vec<SemanticNode>)>;
+type EmitJsonPart = Vec<(usize, Vec<String>)>;
+
 impl crate::StagedParse for TsStagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
         let indexed = index_ts_batch(&self.root, files, sources)?;
+        self.index_decl_summaries(indexed);
+        Ok(())
+    }
+
+    fn index_files_owned(&mut self, files: &[(PathBuf, String)]) -> Result<(), String> {
+        let index_one = |abs: &Path, src: &str| -> IndexedTsEntry {
+            let rel = rel_posix(&self.root, abs);
+            let module = file_to_ts_module(&self.root, abs);
+            let decls = parse_ts_for_index(&rel, src);
+            (abs.to_path_buf(), rel, module, decls)
+        };
+        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let root = self.root.as_path();
+            let worker_results: Vec<Vec<(usize, IndexedTsEntry)>> = thread::scope(|scope| {
+                let next_ref = &next_idx;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let handle = thread::Builder::new()
+                        .name("ket-ts-index".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut part = Vec::new();
+                            loop {
+                                let start = next_ref
+                                    .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                if start >= files.len() {
+                                    break;
+                                }
+                                let end = (start + 4).min(files.len());
+                                for (offset, (abs, src)) in files[start..end].iter().enumerate() {
+                                    let rel = rel_posix(root, abs);
+                                    let module = file_to_ts_module(root, abs);
+                                    let decls = parse_ts_for_index(&rel, src);
+                                    part.push((
+                                        start + offset,
+                                        (abs.clone(), rel, module, decls),
+                                    ));
+                                }
+                            }
+                            part
+                        })
+                        .map_err(|e| format!("Failed to spawn ts index worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "ts index worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+            let mut ordered: Vec<Option<IndexedTsEntry>> = vec![None; files.len()];
+            for res in worker_results {
+                for (idx, item) in res {
+                    ordered[idx] = Some(item);
+                }
+            }
+            ordered.into_iter().flatten().collect()
+        } else {
+            files
+                .iter()
+                .map(|(abs, src)| index_one(abs, src))
+                .collect()
+        };
         self.index_decl_summaries(indexed);
         Ok(())
     }
@@ -1168,26 +1272,37 @@ impl crate::StagedParse for TsStagedParse {
                 .map_or(1, std::num::NonZeroUsize::get)
                 .min(MAX_PARALLEL_WORKERS)
                 .min(files.len());
-            let chunk_size = files.len().div_ceil(workers);
-            let chunk_results: Vec<Result<Vec<Vec<SemanticNode>>, String>> =
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_results: Vec<Result<EmitNodePart, String>> =
                 thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in files.chunks(chunk_size) {
-                        let this = &*self;
+                    let next_ref = &next_idx;
+                    let this = &*self;
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
                         let handle = thread::Builder::new()
                             .name("ket-ts-emit".into())
                             .stack_size(PARSE_WORKER_STACK_BYTES)
                             .spawn_scoped(scope, move || {
-                                chunk
-                                    .iter()
-                                    .map(|abs| {
+                                let mut part = Vec::new();
+                                loop {
+                                    let start = next_ref
+                                        .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                    if start >= files.len() {
+                                        break;
+                                    }
+                                    let end = (start + 4).min(files.len());
+                                    for (offset, abs) in files[start..end].iter().enumerate() {
                                         let rel = rel_posix(&this.root, abs);
                                         let module = file_to_ts_module(&this.root, abs);
                                         let src = *sources.get(abs).ok_or("Missing source")?;
                                         let parsed = parse_ts_with_oxc(&rel, src);
-                                        Ok(this.bind_parsed_file(abs, &rel, &module, src, parsed))
-                                    })
-                                    .collect::<Result<Vec<_>, String>>()
+                                        part.push((
+                                            start + offset,
+                                            this.bind_parsed_file(abs, &rel, &module, src, parsed),
+                                        ));
+                                    }
+                                }
+                                Ok::<_, String>(part)
                             })
                             .map_err(|e| format!("Failed to spawn ts emit worker: {e}"))?;
                         handles.push(handle);
@@ -1202,13 +1317,90 @@ impl crate::StagedParse for TsStagedParse {
                     }
                     Ok::<_, String>(out)
                 })?;
-            let mut combined = Vec::with_capacity(files.len());
-            for chunk in chunk_results {
-                combined.extend(chunk?);
+            let mut ordered: Vec<Vec<SemanticNode>> = vec![Vec::new(); files.len()];
+            for res in worker_results {
+                for (idx, nodes) in res? {
+                    ordered[idx] = nodes;
+                }
             }
-            Ok(combined)
+            Ok(ordered)
         } else {
             files.iter().map(|p| emit_one(p)).collect()
+        }
+    }
+
+    fn emit_files_serialized(
+        &mut self,
+        files: &[(PathBuf, String)],
+    ) -> Result<Vec<Vec<String>>, String> {
+        let emit_one = |this: &Self, abs: &Path, src: &str| -> Result<Vec<String>, String> {
+            let rel = rel_posix(&this.root, abs);
+            let module = file_to_ts_module(&this.root, abs);
+            let parsed = parse_ts_with_oxc(&rel, src);
+            let nodes = this.bind_parsed_file(abs, &rel, &module, src, parsed);
+            let mut encoded = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                encoded.push(serde_json::to_string(node).map_err(|e| e.to_string())?);
+            }
+            Ok(encoded)
+        };
+        if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_results: Vec<Result<EmitJsonPart, String>> =
+                thread::scope(|scope| {
+                    let next_ref = &next_idx;
+                    let this = &*self;
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let handle = thread::Builder::new()
+                            .name("ket-ts-emit".into())
+                            .stack_size(PARSE_WORKER_STACK_BYTES)
+                            .spawn_scoped(scope, move || {
+                                let mut part = Vec::new();
+                                loop {
+                                    let start = next_ref
+                                        .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                    if start >= files.len() {
+                                        break;
+                                    }
+                                    let end = (start + 4).min(files.len());
+                                    for (offset, (abs, src)) in
+                                        files[start..end].iter().enumerate()
+                                    {
+                                        part.push((start + offset, emit_one(this, abs, src)?));
+                                    }
+                                }
+                                Ok::<_, String>(part)
+                            })
+                            .map_err(|e| format!("Failed to spawn ts emit worker: {e}"))?;
+                        handles.push(handle);
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        out.push(
+                            handle
+                                .join()
+                                .map_err(|_| "ts emit worker panicked".to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(out)
+                })?;
+            let mut ordered: Vec<Vec<String>> = vec![Vec::new(); files.len()];
+            for res in worker_results {
+                for (idx, nodes) in res? {
+                    ordered[idx] = nodes;
+                }
+            }
+            Ok(ordered)
+        } else {
+            files
+                .iter()
+                .map(|(abs, src)| emit_one(self, abs, src))
+                .collect()
         }
     }
 }
@@ -1219,6 +1411,16 @@ pub struct TypeScriptLanguageAdapter;
 impl crate::Adapter for TypeScriptLanguageAdapter {
     fn merge_units(&self, source: &str) -> Result<ket_lang::source_merge::Units, String> {
         merge_script_units(source)
+    }
+
+    fn analyze_ts_imports_batch(
+        &self,
+        files: &[(String, String)],
+    ) -> Result<Option<String>, String> {
+        let parsed = parse_ts_imports_batch(files)?;
+        serde_json::to_string(&parsed)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
     #[allow(clippy::unnecessary_literal_bound)]
     fn id(&self) -> &str {

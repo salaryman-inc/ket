@@ -343,6 +343,22 @@ impl ExternalPluginAdapter {
         serde_json::from_value(reply).map_err(|e| e.to_string())
     }
 
+    pub(crate) fn invoke_rpc_typed<P: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<T, String> {
+        if self.capabilities.get().is_some_and(|c| c.protocol == V2) {
+            return self
+                .session
+                .invoke_typed(self, method, params, &self.sandbox_policy)
+                .map(|(res, _)| res);
+        }
+        let params_val = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        let (val, _) = self.invoke_rpc(method, &params_val, None)?;
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub(crate) fn invoke_rpc(
         &self,
         method: &str,
@@ -777,13 +793,31 @@ impl ExternalPluginAdapter {
         &self,
         source_dir: &Path,
         files: &[PathBuf],
-        mut on_node: F,
+        on_node: F,
     ) -> Result<(usize, Vec<ModuleName>), String>
     where
         F: FnMut(SemanticNode),
     {
-        const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_PARSE_CHUNK_FILES: usize = 256;
+        let (edges, modules, _) =
+            self.ingest_files_streaming_inner(source_dir, files, false, on_node)?;
+        Ok((edges, modules))
+    }
+
+    fn ingest_files_streaming_inner<F>(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+        skip_non_text: bool,
+        mut on_node: F,
+    ) -> Result<(usize, Vec<ModuleName>, usize), String>
+    where
+        F: FnMut(SemanticNode),
+    {
+        type ChunkEntry = (usize, String, String);
+        type ChunkMetaSlot = std::sync::Mutex<Option<Vec<ChunkEntry>>>;
+        type SubPart = (Vec<ChunkEntry>, Vec<String>, String);
+        const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_PARSE_CHUNK_FILES: usize = 512;
 
         let caps = self.capabilities()?;
         let model = caps.source_model.as_deref() == Some("ket.source/v1");
@@ -802,17 +836,13 @@ impl ExternalPluginAdapter {
         };
 
         let mut accept_typed_results =
-            |file_offset: usize,
-             entries: &[(String, String)],
+            |entries: &[(usize, String, String)],
              results: Vec<Vec<SemanticNode>>|
              -> Result<(), String> {
                 if entries.len() != results.len() {
                     return Err("Malformed source batch".into());
                 }
-                for (local_idx, ((rel, module), file_nodes)) in
-                    entries.iter().zip(results).enumerate()
-                {
-                    let global_idx = file_offset + local_idx;
+                for ((global_idx, rel, module), file_nodes) in entries.iter().zip(results) {
                     for mut node in file_nodes {
                         if node.language.is_empty() {
                             node.language.clone_from(&self.pin.id);
@@ -834,7 +864,7 @@ impl ExternalPluginAdapter {
                             ));
                         }
                         if let Some(prev_idx) =
-                            seen_ids.insert(std::sync::Arc::from(node.id.as_str()), global_idx)
+                            seen_ids.insert(std::sync::Arc::from(node.id.as_str()), *global_idx)
                         {
                             let prev_file = rel_posix(source_dir, &files[prev_idx]);
                             return Err(format!(
@@ -853,6 +883,20 @@ impl ExternalPluginAdapter {
                 Ok(())
             };
 
+        let read_source = |abs: &Path| -> Result<Option<String>, String> {
+            if skip_non_text {
+                let bytes = fs::read(abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+                if bytes.contains(&0) {
+                    return Ok(None);
+                }
+                Ok(String::from_utf8(bytes).ok())
+            } else {
+                fs::read_to_string(abs)
+                    .map(Some)
+                    .map_err(|e| format!("{}: {e}", abs.display()))
+            }
+        };
+
         let config = if model && self.pin.id == "ts" {
             source_dir.ancestors().take(4).find_map(|d| {
                 let path = d.join("tsconfig.json");
@@ -867,92 +911,96 @@ impl ExternalPluginAdapter {
             None
         };
 
-        let mut total_source_bytes = 0u64;
         let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
         if model && caps.bounded_parse && files.len() > 1 {
-            let sizes: Vec<u64> = if files.len() >= 128 {
-                let workers = std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(8)
-                    .min(files.len());
-                let stride = files.len().div_ceil(workers);
-                let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in files.chunks(stride) {
-                        handles.push(scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|abs| {
-                                    fs::metadata(abs)
-                                        .map(|m| m.len())
-                                        .map_err(|e| format!("{}: {e}", abs.display()))
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("metadata worker"))
-                        .collect()
-                });
-                let mut combined = Vec::with_capacity(files.len());
-                for part in parts {
-                    combined.extend(part?);
+            if files.len() > MAX_PARSE_CHUNK_FILES {
+                let mut start = 0usize;
+                while start < files.len() {
+                    let end = (start + MAX_PARSE_CHUNK_FILES).min(files.len());
+                    chunk_ranges.push((start, end));
+                    start = end;
                 }
-                combined
             } else {
-                files
-                    .iter()
-                    .map(|abs| {
-                        fs::metadata(abs)
-                            .map(|m| m.len())
-                            .map_err(|e| format!("{}: {e}", abs.display()))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
+                let sizes: Vec<u64> = if files.len() >= 128 {
+                    let workers = std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZeroUsize::get)
+                        .min(16)
+                        .min(files.len());
+                    let stride = files.len().div_ceil(workers);
+                    let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in files.chunks(stride) {
+                            handles.push(scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|abs| {
+                                        fs::metadata(abs)
+                                            .map(|m| m.len())
+                                            .map_err(|e| format!("{}: {e}", abs.display()))
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("metadata worker"))
+                            .collect()
+                    });
+                    let mut combined = Vec::with_capacity(files.len());
+                    for part in parts {
+                        combined.extend(part?);
+                    }
+                    combined
+                } else {
+                    files
+                        .iter()
+                        .map(|abs| {
+                            fs::metadata(abs)
+                                .map(|m| m.len())
+                                .map_err(|e| format!("{}: {e}", abs.display()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
 
-            let mut chunk_start = 0usize;
-            let mut chunk_bytes = 0usize;
-            for (idx, sz) in sizes.into_iter().enumerate() {
-                total_source_bytes = total_source_bytes.saturating_add(sz);
-                let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
-                if idx > chunk_start
-                    && (idx - chunk_start >= MAX_PARSE_CHUNK_FILES
-                        || chunk_bytes.saturating_add(sz_usize) > MAX_PARSE_CHUNK_SOURCE_BYTES)
-                {
-                    chunk_ranges.push((chunk_start, idx));
-                    chunk_start = idx;
-                    chunk_bytes = 0;
+                let mut total_source_bytes = 0u64;
+                let mut chunk_start = 0usize;
+                let mut chunk_bytes = 0usize;
+                for (idx, sz) in sizes.into_iter().enumerate() {
+                    total_source_bytes = total_source_bytes.saturating_add(sz);
+                    let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
+                    if idx > chunk_start
+                        && (idx - chunk_start >= MAX_PARSE_CHUNK_FILES
+                            || chunk_bytes.saturating_add(sz_usize) > MAX_PARSE_CHUNK_SOURCE_BYTES)
+                    {
+                        chunk_ranges.push((chunk_start, idx));
+                        chunk_start = idx;
+                        chunk_bytes = 0;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(sz_usize);
                 }
-                chunk_bytes = chunk_bytes.saturating_add(sz_usize);
-            }
-            if chunk_start < files.len() {
-                chunk_ranges.push((chunk_start, files.len()));
+                if chunk_start < files.len() && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64 {
+                    chunk_ranges.push((chunk_start, files.len()));
+                } else if chunk_ranges.is_empty()
+                    && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64
+                {
+                    chunk_ranges.push((0, files.len()));
+                }
             }
         }
 
-        let use_staged = model
-            && caps.bounded_parse
-            && files.len() > 1
-            && (chunk_ranges.len() > 1
-                || files.len() > MAX_PARSE_CHUNK_FILES
-                || total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64);
+        let use_staged = model && caps.bounded_parse && files.len() > 1 && !chunk_ranges.is_empty();
 
+        let mut ingested_file_count = 0usize;
         if use_staged {
             let config_val = config.unwrap_or(Value::Null);
-            let mut chunk_meta: Vec<Vec<(String, String)>> = Vec::with_capacity(chunk_ranges.len());
-            for &(start, end) in &chunk_ranges {
-                let mut entries = Vec::with_capacity(end - start);
-                for abs in &files[start..end] {
-                    let rel = rel_posix(source_dir, abs);
-                    let module = module_for(abs, &rel);
-                    entries.push((rel, module));
-                }
-                chunk_meta.push(entries);
-            }
+            let filtered_meta: Vec<ChunkMetaSlot> = (0..chunk_ranges.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
 
             let chunk_ranges_ref = &chunk_ranges;
-            let chunk_meta_ref = &chunk_meta;
+            let filtered_meta_ref = &filtered_meta;
+            let read_source_ref = &read_source;
+            let module_for_ref = &module_for;
             let _ = self.session.parse_staged(
                 self,
                 &config_val,
@@ -961,68 +1009,132 @@ impl ExternalPluginAdapter {
                 |chunk_idx| {
                     let (start, end) = chunk_ranges_ref[chunk_idx];
                     let slice = &files[start..end];
-                    let meta = &chunk_meta_ref[chunk_idx];
-                    let sources: Vec<String> = if slice.len() >= 16 {
+                    let (kept_entries, paths, params_json) = if slice.len() >= 16 {
                         let workers = std::thread::available_parallelism()
                             .map_or(1, std::num::NonZeroUsize::get)
-                            .min(4)
+                            .min(6)
                             .min(slice.len());
                         let stride = slice.len().div_ceil(workers);
-                        let parts: Vec<Result<Vec<String>, String>> =
-                            std::thread::scope(|scope| {
-                                let mut handles = Vec::new();
-                                for sub in slice.chunks(stride) {
-                                    handles.push(scope.spawn(move || {
-                                        sub.iter()
-                                            .map(|abs| {
-                                                fs::read_to_string(abs).map_err(|e| {
-                                                    format!("{}: {e}", abs.display())
-                                                })
-                                            })
-                                            .collect::<Result<Vec<_>, _>>()
-                                    }));
-                                }
-                                handles
-                                    .into_iter()
-                                    .map(|h| h.join().expect("chunk reader worker"))
-                                    .collect()
-                            });
-                        let mut out = Vec::with_capacity(slice.len());
+                        let parts: Vec<Result<SubPart, String>> = std::thread::scope(|scope| {
+                            let mut handles = Vec::new();
+                            for (chunk_i, sub_files) in slice.chunks(stride).enumerate() {
+                                let base_idx = start + chunk_i * stride;
+                                handles.push(scope.spawn(move || {
+                                    let mut entries = Vec::with_capacity(sub_files.len());
+                                    let mut sub_paths = Vec::with_capacity(sub_files.len());
+                                    let mut frag = Vec::with_capacity(sub_files.len() * 512);
+                                    for (rel_off, abs) in sub_files.iter().enumerate() {
+                                        if let Some(src) = read_source_ref(abs)? {
+                                            let rel = rel_posix(source_dir, abs);
+                                            let module = module_for_ref(abs, &rel);
+                                            if !frag.is_empty() {
+                                                frag.push(b',');
+                                            }
+                                            serde_json::to_writer(
+                                                &mut frag,
+                                                &session::StagedFilePayload {
+                                                    file_path: rel.as_str(),
+                                                    module: module.as_str(),
+                                                    source: src.as_str(),
+                                                },
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                            sub_paths.push(rel.clone());
+                                            entries.push((base_idx + rel_off, rel, module));
+                                        }
+                                    }
+                                    let frag_str =
+                                        String::from_utf8(frag).map_err(|e| e.to_string())?;
+                                    Ok::<_, String>((entries, sub_paths, frag_str))
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("chunk reader worker"))
+                                .collect()
+                        });
+                        let mut kept_entries = Vec::with_capacity(slice.len());
+                        let mut paths = Vec::with_capacity(slice.len());
+                        let mut frags = Vec::with_capacity(parts.len());
+                        let mut total_frag_len = 16usize;
                         for part in parts {
-                            out.extend(part?);
+                            let (e, p, f) = part?;
+                            kept_entries.extend(e);
+                            paths.extend(p);
+                            if !f.is_empty() {
+                                total_frag_len += f.len() + 1;
+                                frags.push(f);
+                            }
                         }
-                        out
+                        let params_json = if frags.is_empty() {
+                            String::new()
+                        } else {
+                            let mut out = String::with_capacity(total_frag_len);
+                            out.push_str("{\"files\":[");
+                            for (i, f) in frags.into_iter().enumerate() {
+                                if i > 0 {
+                                    out.push(',');
+                                }
+                                out.push_str(&f);
+                            }
+                            out.push_str("]}");
+                            out
+                        };
+                        (kept_entries, paths, params_json)
                     } else {
-                        slice
-                            .iter()
-                            .map(|abs| {
-                                fs::read_to_string(abs)
-                                    .map_err(|e| format!("{}: {e}", abs.display()))
-                            })
-                            .collect::<Result<Vec<_>, _>>()?
+                        let mut kept_entries = Vec::with_capacity(slice.len());
+                        let mut kept_pairs = Vec::with_capacity(slice.len());
+                        let mut kept_sources = Vec::with_capacity(slice.len());
+                        for (rel_off, abs) in slice.iter().enumerate() {
+                            if let Some(src) = read_source_ref(abs)? {
+                                let rel = rel_posix(source_dir, abs);
+                                let module = module_for_ref(abs, &rel);
+                                kept_entries.push((start + rel_off, rel.clone(), module.clone()));
+                                kept_pairs.push((rel, module));
+                                kept_sources.push(src);
+                            }
+                        }
+                        let paths = kept_pairs.iter().map(|(rel, _)| rel.clone()).collect();
+                        let params_json = if kept_pairs.is_empty() {
+                            String::new()
+                        } else {
+                            session::serialize_staged_chunk_params(&kept_pairs, &kept_sources)?
+                        };
+                        (kept_entries, paths, params_json)
                     };
-                    let paths = meta.iter().map(|(rel, _)| rel.clone()).collect();
-                    let params_json = session::serialize_staged_chunk_params(meta, &sources)?;
+                    *filtered_meta_ref[chunk_idx]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(kept_entries);
                     Ok((paths, params_json))
                 },
                 |chunk_idx, parsed| {
-                    accept_typed_results(
-                        chunk_ranges_ref[chunk_idx].0,
-                        &chunk_meta_ref[chunk_idx],
-                        parsed,
-                    )
+                    let entries = filtered_meta_ref[chunk_idx]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                        .unwrap_or_default();
+                    ingested_file_count += entries.len();
+                    if entries.is_empty() && parsed.is_empty() {
+                        return Ok(());
+                    }
+                    accept_typed_results(&entries, parsed)
                 },
             )?;
         } else {
             let mut entries = Vec::with_capacity(files.len());
             let mut requests = Vec::with_capacity(files.len());
-            for abs in files {
+            for (global_idx, abs) in files.iter().enumerate() {
+                let Some(source) = read_source(abs)? else {
+                    continue;
+                };
                 let rel = rel_posix(source_dir, abs);
                 let module = module_for(abs, &rel);
-                let source =
-                    fs::read_to_string(abs).map_err(|e| format!("{}: {e}", abs.display()))?;
-                entries.push((rel.clone(), module.clone()));
+                entries.push((global_idx, rel.clone(), module.clone()));
                 requests.push(json!({"filePath":rel,"module":module,"source":source}));
+            }
+            ingested_file_count = entries.len();
+            if entries.is_empty() {
+                return Ok((0, Vec::new(), 0));
             }
             let results = if model {
                 let (mut v, _) = self.invoke_rpc(
@@ -1043,7 +1155,7 @@ impl ExternalPluginAdapter {
                 self.batch("plugin/parse_file", &requests)?
             };
             let mut typed_results = Vec::with_capacity(results.len());
-            for ((rel, _), res_val) in entries.iter().zip(results) {
+            for ((_, rel, _), res_val) in entries.iter().zip(results) {
                 let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
                     format!(
                         "Invalid plugin/parse_file response from \"{}\" for '{}': {e}",
@@ -1052,10 +1164,10 @@ impl ExternalPluginAdapter {
                 })?;
                 typed_results.push(parsed.nodes);
             }
-            accept_typed_results(0, &entries, typed_results)?;
+            accept_typed_results(&entries, typed_results)?;
         }
 
-        Ok((total_edges, modules.into_iter().collect()))
+        Ok((total_edges, modules.into_iter().collect(), ingested_file_count))
     }
 }
 
@@ -1174,6 +1286,25 @@ impl LanguageAdapter for ExternalPluginAdapter {
         Ok(LanguageIngestArcs {
             nodes,
             files_ingested: files.len(),
+            assets_ingested: 0,
+            edges_resolved,
+            modules,
+        })
+    }
+
+    fn ingest_candidate_files_arcs(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestArcs, String> {
+        let mut nodes = Vec::new();
+        let (edges_resolved, modules, files_ingested) =
+            self.ingest_files_streaming_inner(source_dir, files, true, |node| {
+                nodes.push(std::sync::Arc::new(node));
+            })?;
+        Ok(LanguageIngestArcs {
+            nodes,
+            files_ingested,
             assets_ingested: 0,
             edges_resolved,
             modules,

@@ -12,8 +12,8 @@ use crate::checkpoint_codec::{
 };
 use crate::object_pack::{
     build_and_write_object_pack, decode_sha384_hex, is_valid_sha384_hex,
-    read_all_nodes_from_pack_parallel, read_and_build_graph_from_pack_parallel, PackCatalog,
-    PACK_OBJECT_THRESHOLD,
+    read_all_nodes_from_pack_parallel, read_and_build_graph_from_pack_parallel, KpackDirectLayout,
+    PackCatalog, PACK_OBJECT_THRESHOLD,
 };
 use ket_core::{
     hash_contract, prehash_semantic_node, CausalDag, CausalPatch, GraphAuxMeta, ModuleName, NodeId,
@@ -1203,6 +1203,7 @@ struct NodeBlobBatchResult {
     headers: Vec<NodeHeader>,
     serialized_nodes: Vec<Vec<u8>>,
     pack_ref: Option<CheckpointPackRef>,
+    direct_pack_layout: Option<KpackDirectLayout>,
     new_blobs_written: usize,
     deduplicated_blobs: usize,
     bytes_written: usize,
@@ -1583,10 +1584,14 @@ impl ContentObjectStore {
                     extra_nodes,
                 });
                 let new_blobs = written_pack.entry_count + loose_only_nodes.len();
+                let direct_pack_layout = loose_only_nodes
+                    .is_empty()
+                    .then_some(written_pack.direct_layout);
                 return Ok(NodeBlobBatchResult {
                     headers,
                     serialized_nodes: Vec::new(),
                     pack_ref,
+                    direct_pack_layout,
                     new_blobs_written: new_blobs,
                     deduplicated_blobs: nodes.len().saturating_sub(new_blobs),
                     bytes_written: written_pack.bytes_written + bin_bytes_written + loose_bytes,
@@ -1761,6 +1766,7 @@ impl ContentObjectStore {
                 headers,
                 serialized_nodes: Vec::new(),
                 pack_ref,
+                direct_pack_layout: None,
                 new_blobs_written,
                 deduplicated_blobs,
                 bytes_written,
@@ -1849,6 +1855,7 @@ impl ContentObjectStore {
             headers,
             serialized_nodes,
             pack_ref: None,
+            direct_pack_layout: None,
             new_blobs_written,
             deduplicated_blobs,
             bytes_written,
@@ -2295,6 +2302,28 @@ impl ContentObjectStore {
         Ok(stats)
     }
 
+    /// Write a named genesis checkpoint and, when backed by a single public `.kpack`, construct
+    /// `.kgraph` directly from `graph` and return the opened verified file-backed [`SemanticGraph`].
+    pub(crate) fn write_genesis_checkpoint_locked(
+        &self,
+        graph: &SemanticGraph,
+    ) -> Result<(FrontierCheckpoint, Option<SemanticGraph>), String> {
+        let (_, cp, backed) = self.write_checkpoint_delta_locked_inner(
+            Some("genesis"),
+            "F0",
+            0,
+            0,
+            graph,
+            None,
+            None,
+            None,
+            DEFAULT_MAX_DELTA_CHAIN_LEN,
+            false,
+            true,
+        )?;
+        Ok((cp, backed))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_checkpoint_delta_locked(
         &self,
@@ -2309,6 +2338,37 @@ impl ContentObjectStore {
         max_delta_chain_len: usize,
         retain_full_headers: bool,
     ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
+        let (stats, cp, _) = self.write_checkpoint_delta_locked_inner(
+            name,
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            history_hash,
+            prefix_cache,
+            prev,
+            max_delta_chain_len,
+            retain_full_headers,
+            false,
+        )?;
+        Ok((stats, cp))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_checkpoint_delta_locked_inner(
+        &self,
+        name: Option<&str>,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        graph: &SemanticGraph,
+        history_hash: Option<String>,
+        prefix_cache: Option<&CheckpointPrefixCache>,
+        prev: Option<(&SemanticGraph, &str, &FrontierCheckpoint)>,
+        max_delta_chain_len: usize,
+        retain_full_headers: bool,
+        return_backed_graph: bool,
+    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint, Option<SemanticGraph>), String> {
         let merkle_root_hex = graph.merkle_root_hex();
         let prefix_encoded = if name.is_none() {
             prefix_cache.map(schema::encode).transpose()?
@@ -2421,18 +2481,54 @@ impl ContentObjectStore {
                             delta_chain_len,
                             bytes_written,
                         };
-                        return Ok((stats, checkpoint));
+                        return Ok((stats, checkpoint, None));
                     }
                 }
             }
         }
 
-        let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
-        let mut batch =
-            self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex))?;
+        let should_prebuild_kgraph = !self.read_only
+            && return_backed_graph
+            && graph.nodes.len() >= PACK_OBJECT_THRESHOLD
+            && !graph.has_restricted_nodes()
+            && !graph.has_secret_nodes();
+
+        let (batch_res, prepared_kgraph) = if should_prebuild_kgraph {
+            std::thread::scope(|scope| {
+                let merkle_ref = merkle_root_hex.as_str();
+                let prep_handle = scope.spawn(move || {
+                    crate::graph_store::PreparedDirectGraphIndex::build_from_graph(
+                        graph, merkle_ref,
+                    )
+                });
+                let t_blobs = std::time::Instant::now();
+                let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
+                let batch =
+                    self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex));
+                ket_core::startup_profile_span(
+                    "checkpoint.put_node_blobs",
+                    t_blobs,
+                    &format!("nodes={}", all_nodes.len()),
+                );
+                let prepared_direct = prep_handle.join().ok().and_then(Result::ok);
+                (batch, prepared_direct)
+            })
+        } else {
+            let t_blobs = std::time::Instant::now();
+            let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
+            let batch = self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex));
+            ket_core::startup_profile_span(
+                "checkpoint.put_node_blobs",
+                t_blobs,
+                &format!("nodes={}", all_nodes.len()),
+            );
+            (batch, None)
+        };
+        let mut batch = batch_res?;
         let new_blobs_written = batch.new_blobs_written;
         let deduplicated_blobs = batch.deduplicated_blobs;
         let mut bytes_written = batch.bytes_written;
+        let t_manifest = std::time::Instant::now();
         batch.headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
         let checkpoint_shell = FrontierCheckpoint {
@@ -2480,6 +2576,12 @@ impl ContentObjectStore {
         } else {
             Self::encode_checkpoint_pack_from_blobs(&merkle_root_hex, &batch.serialized_nodes)?
         };
+        ket_core::startup_profile_span(
+            "checkpoint.encode_manifest",
+            t_manifest,
+            &format!("bytes={}", encoded_bytes.len()),
+        );
+        let t_pub = std::time::Instant::now();
         bytes_written += self.publish_checkpoint_files(
             name,
             frontier_id,
@@ -2487,18 +2589,49 @@ impl ContentObjectStore {
             &pack,
             prefix_encoded.as_deref(),
         )?;
+        ket_core::startup_profile_span("checkpoint.publish_files", t_pub, "");
 
+        let mut backed_graph = None;
         if !self.read_only {
             if let Some(ref pack_ref) = batch.pack_ref {
                 if pack_ref.object_packs.len() == 1 && pack_ref.extra_nodes.is_empty() {
+                    let t_kgraph = std::time::Instant::now();
                     let pack_id = &pack_ref.object_packs[0];
                     let kpack_path = self.packs_dir.join(format!("{pack_id}.kpack"));
-                    let _ = crate::graph_store::open_or_build_file_backed_graph(
-                        &self.store_root,
-                        &kpack_path,
-                        pack_id,
-                        &merkle_root_hex,
-                    );
+                    let built = match (batch.direct_pack_layout, prepared_kgraph) {
+                        (Some(direct_layout), Some(prepared)) => {
+                            crate::graph_store::finish_and_open_file_backed_graph(
+                                &self.store_root,
+                                &kpack_path,
+                                pack_id,
+                                &merkle_root_hex,
+                                &prepared,
+                                direct_layout,
+                            )
+                        }
+                        (Some(direct_layout), None) => {
+                            crate::graph_store::build_and_open_file_backed_graph_from_memory(
+                                &self.store_root,
+                                &kpack_path,
+                                pack_id,
+                                &merkle_root_hex,
+                                direct_layout,
+                                graph,
+                            )
+                        }
+                        (None, _) => crate::graph_store::open_or_build_file_backed_graph(
+                            &self.store_root,
+                            &kpack_path,
+                            pack_id,
+                            &merkle_root_hex,
+                        ),
+                    };
+                    if return_backed_graph {
+                        if let Ok(fb) = built {
+                            backed_graph = Some(fb);
+                        }
+                    }
+                    ket_core::startup_profile_span("checkpoint.build_kgraph", t_kgraph, "");
                 }
             }
         }
@@ -2514,6 +2647,7 @@ impl ContentObjectStore {
                 bytes_written,
             },
             checkpoint,
+            backed_graph,
         ))
     }
 

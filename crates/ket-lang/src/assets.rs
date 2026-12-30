@@ -154,16 +154,58 @@ pub fn try_asset_node_from_file(
     parent_blob_ref: Option<&BlobRef>,
     registry: &StorageCodecRegistry,
 ) -> Result<SemanticNode, String> {
+    try_asset_node_from_file_checked(path, relative, store, parent_blob_ref, registry, true)
+}
+
+pub(crate) fn try_asset_node_from_file_checked(
+    path: &Path,
+    relative: &str,
+    store: Option<&ChunkStore>,
+    parent_blob_ref: Option<&BlobRef>,
+    registry: &StorageCodecRegistry,
+    check_derived_sidecar: bool,
+) -> Result<SemanticNode, String> {
+    use std::io::Read as _;
     ket_core::validate_relative_path(relative)
         .map_err(|e| format!("Unsafe asset path {relative}: {e}"))?;
     if let Some(chunk_store) = store {
-        let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if meta.len() >= BINARY_INLINE_THRESHOLD as u64 || crate::derived::has_sidecar(path) {
+        if check_derived_sidecar && crate::derived::has_sidecar(path) {
             let blob_ref =
                 chunk_store.ingest_file_streaming(path, relative, parent_blob_ref, registry)?;
             return Ok(asset_node_from_blob_ref(None, relative, blob_ref));
         }
-        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if len >= BINARY_INLINE_THRESHOLD as u64 {
+            drop(file);
+            let blob_ref =
+                chunk_store.ingest_file_streaming(path, relative, parent_blob_ref, registry)?;
+            return Ok(asset_node_from_blob_ref(None, relative, blob_ref));
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() < BINARY_INLINE_THRESHOLD
+            && !bytes.contains(&0)
+            && !bytes.starts_with(LEGACY_BLOB_PREFIX.as_bytes())
+        {
+            match String::from_utf8(bytes) {
+                Ok(text) => return Ok(text_asset_node(None, relative, text)),
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    return try_asset_node_with_store(
+                        relative,
+                        &raw,
+                        chunk_store,
+                        parent_blob_ref,
+                        registry,
+                    );
+                }
+            }
+        }
         return try_asset_node_with_store(relative, &bytes, chunk_store, parent_blob_ref, registry);
     }
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

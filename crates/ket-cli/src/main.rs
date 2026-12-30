@@ -1133,6 +1133,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Provenance { action } => return provenance::run(*action),
         Commands::Secret { action } => return secret::run(*action),
         Commands::Serve(args) => {
+            ket_core::startup_profile_mark_epoch();
             let ServeArgs {
                 src_dir,
                 profile,

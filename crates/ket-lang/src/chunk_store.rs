@@ -453,57 +453,57 @@ impl ChunkStore {
         let Some(ref batch_lock) = self.batch else {
             return Ok(());
         };
-        let (chunks, manifests, need_sweep) = {
-            let mut guard = batch_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let need_sweep = !guard.swept_stale;
-            guard.swept_stale = true;
-            if guard.pending_chunks.is_empty() && guard.pending_manifests.is_empty() {
-                return Ok(());
-            }
-            let chunks: Vec<(String, PathBuf, Vec<u8>)> = guard
-                .pending_chunks
-                .drain()
-                .map(|(h, (p, b))| (h, p, b))
-                .collect();
-            let manifests: Vec<(String, PathBuf, Vec<u8>)> = guard
-                .pending_manifests
-                .drain()
-                .map(|(h, (p, b))| (h, p, b))
-                .collect();
-            guard.buffered_bytes = 0;
-            (chunks, manifests, need_sweep)
-        };
+        let mut guard = batch_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let need_sweep = !guard.swept_stale;
+        guard.swept_stale = true;
+        if guard.pending_chunks.is_empty() && guard.pending_manifests.is_empty() {
+            return Ok(());
+        }
         let staging_parent = self.staging_parent();
         if need_sweep {
             sweep_stale_chunk_staging_dirs(staging_parent);
         }
-        if chunks.len() + manifests.len() >= CHUNK_PACK_THRESHOLD {
-            let chunk_pairs: Vec<(String, Vec<u8>)> =
-                chunks.into_iter().map(|(h, _, b)| (h, b)).collect();
-            let manifest_pairs: Vec<(String, Vec<u8>)> =
-                manifests.into_iter().map(|(h, _, b)| (h, b)).collect();
+        if guard.pending_chunks.len() + guard.pending_manifests.len() >= CHUNK_PACK_THRESHOLD {
+            let chunk_pairs: Vec<(String, Vec<u8>)> = guard
+                .pending_chunks
+                .iter()
+                .map(|(h, (_, b))| (h.clone(), b.clone()))
+                .collect();
+            let manifest_pairs: Vec<(String, Vec<u8>)> = guard
+                .pending_manifests
+                .iter()
+                .map(|(h, (_, b))| (h.clone(), b.clone()))
+                .collect();
             build_and_write_chunk_pack(&self.packs_dir, &chunk_pairs, &manifest_pairs)?;
             if let Ok(mut catalog) = self.pack_catalog.write() {
                 let _ = catalog.refresh(&self.packs_dir);
             }
+            guard.pending_chunks.clear();
+            guard.pending_manifests.clear();
+            guard.buffered_bytes = 0;
             return Ok(());
         }
-        if !chunks.is_empty() {
-            let refs: Vec<(&Path, &[u8])> = chunks
-                .iter()
-                .map(|(_, p, b)| (p.as_path(), b.as_slice()))
+        if !guard.pending_chunks.is_empty() {
+            let refs: Vec<(&Path, &[u8])> = guard
+                .pending_chunks
+                .values()
+                .map(|(p, b)| (p.as_path(), b.as_slice()))
                 .collect();
             write_chunk_phase_batch(&self.chunks_dir, staging_parent, &refs)?;
         }
-        if !manifests.is_empty() {
-            let refs: Vec<(&Path, &[u8])> = manifests
-                .iter()
-                .map(|(_, p, b)| (p.as_path(), b.as_slice()))
+        if !guard.pending_manifests.is_empty() {
+            let refs: Vec<(&Path, &[u8])> = guard
+                .pending_manifests
+                .values()
+                .map(|(p, b)| (p.as_path(), b.as_slice()))
                 .collect();
             write_chunk_phase_batch(&self.manifests_dir, staging_parent, &refs)?;
         }
+        guard.pending_chunks.clear();
+        guard.pending_manifests.clear();
+        guard.buffered_bytes = 0;
         Ok(())
     }
 

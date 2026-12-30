@@ -990,24 +990,35 @@ impl ResourceRegistry {
 
     /// Legacy assets participate in built-in checks without being adopted by a plugin.
     fn graph_adapters(&self, graph: &SemanticGraph) -> BTreeSet<String> {
-        graph
-            .nodes
-            .values()
-            .filter_map(|node| {
-                if let Some(id) = adapter_id_from_language(&node.language) {
-                    return Some(id.to_owned());
+        let mut out = BTreeSet::new();
+        let target_count = self.factories.len();
+        if target_count == 0 {
+            return out;
+        }
+        for node in graph.nodes.values() {
+            let maybe_id = if let Some(id) = adapter_id_from_language(&node.language) {
+                Some(id.to_owned())
+            } else if node.kind == NodeKind::Asset {
+                node.file_path.as_deref().and_then(|path| {
+                    let media = node.blob_ref.as_ref().map_or_else(
+                        || infer_media_type(path, node.body.as_bytes()),
+                        |b| b.media_type.clone(),
+                    );
+                    self.registered_id(path, &media, node.body.as_bytes())
+                })
+            } else {
+                None
+            };
+            if let Some(id) = maybe_id {
+                if self.factories.contains_key(&id) {
+                    out.insert(id);
+                    if out.len() >= target_count {
+                        break;
+                    }
                 }
-                if node.kind != NodeKind::Asset {
-                    return None;
-                }
-                let path = node.file_path.as_deref()?;
-                let media = node.blob_ref.as_ref().map_or_else(
-                    || infer_media_type(path, node.body.as_bytes()),
-                    |b| b.media_type.clone(),
-                );
-                self.registered_id(path, &media, node.body.as_bytes())
-            })
-            .collect()
+            }
+        }
+        out
     }
 
     /// Extract cross-file contracts from all adapters relevant to nodes present in `graph`.
@@ -1015,17 +1026,59 @@ impl ResourceRegistry {
         &self,
         graph: &SemanticGraph,
     ) -> Result<PolyglotResourceLinkResult, String> {
+        let t_ga = std::time::Instant::now();
         let adapter_ids = self.graph_adapters(graph);
+        ket_core::startup_profile_span("resource.graph_adapters", t_ga, "");
+        let t_pc = std::time::Instant::now();
         let mut combined = crate::plugin::resource::contracts(graph, None)?;
-        for id in adapter_ids
+        ket_core::startup_profile_span("resource.plugin_contracts", t_pc, "");
+        let active_ids: Vec<&String> = adapter_ids
             .iter()
             .filter(|id| self.factories.contains_key(*id))
-        {
-            let adapter = self.local_adapter(id)?;
-            let res = adapter.extract_contracts(graph)?;
-            combined.added_nodes.extend(res.added_nodes);
-            combined.added_edges.extend(res.added_edges);
-            combined.added_assumptions.extend(res.added_assumptions);
+            .collect();
+        if active_ids.len() <= 1 {
+            for id in active_ids {
+                let t_ad = std::time::Instant::now();
+                let adapter = self.local_adapter(id)?;
+                let res = adapter.extract_contracts(graph)?;
+                ket_core::startup_profile_span(&format!("resource.adapter.{id}"), t_ad, "");
+                combined.added_nodes.extend(res.added_nodes);
+                combined.added_edges.extend(res.added_edges);
+                combined.added_assumptions.extend(res.added_assumptions);
+            }
+        } else {
+            let adapters: Vec<(&str, Arc<dyn ResourceAdapter>)> = active_ids
+                .into_iter()
+                .map(|id| Ok((id.as_str(), self.local_adapter(id)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            let results: Vec<Result<PolyglotResourceLinkResult, String>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(adapters.len());
+                    for (id, adapter) in &adapters {
+                        let id = *id;
+                        let adapter = Arc::clone(adapter);
+                        handles.push(scope.spawn(move || {
+                            let t_ad = std::time::Instant::now();
+                            let res = adapter.extract_contracts(graph)?;
+                            ket_core::startup_profile_span(
+                                &format!("resource.adapter.{id}"),
+                                t_ad,
+                                "",
+                            );
+                            Ok(res)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("resource contract worker panicked"))
+                        .collect()
+                });
+            for res in results {
+                let res = res?;
+                combined.added_nodes.extend(res.added_nodes);
+                combined.added_edges.extend(res.added_edges);
+                combined.added_assumptions.extend(res.added_assumptions);
+            }
         }
         Ok(combined)
     }

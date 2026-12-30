@@ -227,10 +227,20 @@ pub(crate) fn render_safe_node_code_cow<'a>(
             let target_name = match &span.target {
                 SymbolRefTarget::SelfDecl => node.name.as_str(),
                 SymbolRefTarget::Node { node_id } => {
-                    target_arc = graph.get_node_arc(node_id).ok_or_else(|| {
-                        format!("Dangling symbol reference {node_id} during projection")
-                    })?;
-                    target_arc.name.as_str()
+                    if graph.is_file_backed() {
+                        target_arc = graph.get_node_arc(node_id).ok_or_else(|| {
+                            format!("Dangling symbol reference {node_id} during projection")
+                        })?;
+                        target_arc.name.as_str()
+                    } else {
+                        graph
+                            .get_node(node_id)
+                            .ok_or_else(|| {
+                                format!("Dangling symbol reference {node_id} during projection")
+                            })?
+                            .name
+                            .as_str()
+                    }
                 }
             };
             if &code[span.start..span.end] != target_name {
@@ -1473,6 +1483,7 @@ impl BaseSegment {
             }
         }
 
+        let t_sort = std::time::Instant::now();
         let base_merkle_root = graph.merkle_root_hex();
         let mut sorted_nodes = graph.nodes.values_arc();
         sorted_nodes.sort_unstable_by(|a, b| {
@@ -1483,6 +1494,12 @@ impl BaseSegment {
         });
         let doc_count = sorted_nodes.len();
         let bitset_word_len = doc_count.div_ceil(64);
+        ket_core::startup_profile_span(
+            "search.build_sort",
+            t_sort,
+            &format!("docs={doc_count}"),
+        );
+        let t_trigrams = std::time::Instant::now();
 
         let num_threads = if doc_count < PARALLEL_BUILD_THRESHOLD {
             1
@@ -1492,7 +1509,6 @@ impl BaseSegment {
                 .clamp(1, MAX_BUILD_THREADS)
         };
 
-        let chunk_size = doc_count.div_ceil(num_threads).max(1);
         let chunks: Vec<ChunkOutput> = if num_threads == 1 {
             let mut doc_infos = Vec::with_capacity(doc_count);
             let mut postings: HashMap<u32, ChunkPosting> = HashMap::new();
@@ -1513,14 +1529,28 @@ impl BaseSegment {
             }]
         } else {
             let slice = sorted_nodes.as_slice();
+            let total_weight: u64 = slice
+                .iter()
+                .map(|n| (n.body.len() + n.contract.signature.len() + 256) as u64)
+                .sum();
+            let target_per_range = (total_weight / (num_threads as u64)).max(1);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_threads);
+            let mut cur_start = 0usize;
+            let mut cur_weight = 0u64;
+            for (idx, n) in slice.iter().enumerate() {
+                cur_weight += (n.body.len() + n.contract.signature.len() + 256) as u64;
+                if ranges.len() + 1 < num_threads && cur_weight >= target_per_range {
+                    ranges.push((cur_start, idx + 1));
+                    cur_start = idx + 1;
+                    cur_weight = 0;
+                }
+            }
+            if cur_start < doc_count {
+                ranges.push((cur_start, doc_count));
+            }
             thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(num_threads);
-                for t in 0..num_threads {
-                    let start = t * chunk_size;
-                    if start >= doc_count {
-                        break;
-                    }
-                    let end = (start + chunk_size).min(doc_count);
+                let mut handles = Vec::with_capacity(ranges.len());
+                for (start, end) in ranges {
                     handles.push(scope.spawn(move || {
                         let mut doc_infos = Vec::with_capacity(end - start);
                         let mut postings: HashMap<u32, ChunkPosting> =
@@ -1556,6 +1586,12 @@ impl BaseSegment {
             raw_docs.extend(ch.doc_infos);
             chunk_postings.push(ch.postings);
         }
+        ket_core::startup_profile_span(
+            "search.build_trigrams",
+            t_trigrams,
+            &format!("threads={num_threads}"),
+        );
+        let t_merge = std::time::Instant::now();
 
         let mut mod_groups: BTreeMap<(String, String), (Vec<u32>, bool)> = BTreeMap::new();
         let mut file_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -1724,100 +1760,145 @@ impl BaseSegment {
         };
         all_trigrams.sort_unstable();
 
-        let mut total_bitset_trigrams = 0usize;
-        let mut total_posting_bytes = 0usize;
-        for &tg in &all_trigrams {
-            let mut total_count = 0u32;
-            for map in &chunk_postings {
-                if let Some(cp) = map.get(&tg) {
-                    total_count += cp.count;
-                }
-            }
-            let use_bitset =
-                doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
-            if use_bitset {
-                total_bitset_trigrams += 1;
-            } else {
-                let mut prev_last: Option<u32> = None;
+        let merge_slice = |tgs: &[u32]| -> (Vec<TrigramEntry>, Vec<u8>, Vec<u64>) {
+            let mut local_bitsets = 0usize;
+            let mut local_bytes = 0usize;
+            for &tg in tgs {
+                let mut total_count = 0u32;
                 for map in &chunk_postings {
                     if let Some(cp) = map.get(&tg) {
-                        let first_delta = match prev_last {
-                            None => cp.first_doc,
-                            Some(prev) => cp.first_doc - prev,
-                        };
-                        total_posting_bytes += varint_u32_len(first_delta) + cp.tail_bytes.len();
-                        prev_last = Some(cp.last_doc);
+                        total_count += cp.count;
                     }
                 }
-            }
-        }
-
-        let mut trigram_entries: Vec<TrigramEntry> = Vec::with_capacity(all_trigrams.len());
-        let mut posting_bytes: Vec<u8> = Vec::with_capacity(total_posting_bytes);
-        let mut bitset_words: Vec<u64> =
-            Vec::with_capacity(total_bitset_trigrams.saturating_mul(bitset_word_len));
-
-        for tg in all_trigrams {
-            let mut total_count = 0u32;
-            for map in &chunk_postings {
-                if let Some(cp) = map.get(&tg) {
-                    total_count += cp.count;
-                }
-            }
-            let use_bitset =
-                doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
-            if use_bitset {
-                let word_offset = bitset_words.len() as u64;
-                bitset_words.resize(bitset_words.len() + bitset_word_len, 0u64);
-                let target = &mut bitset_words[word_offset as usize..];
-                for map in &chunk_postings {
-                    if let Some(cp) = map.get(&tg) {
-                        let mut doc = cp.first_doc;
-                        target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
-                        let mut pos = 0usize;
-                        for _ in 1..cp.count {
-                            if let Some(delta) = read_varint_u32(&cp.tail_bytes, &mut pos) {
-                                doc += delta;
-                                target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
-                            }
+                let use_bitset =
+                    doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
+                if use_bitset {
+                    local_bitsets += 1;
+                } else {
+                    let mut prev_last: Option<u32> = None;
+                    for map in &chunk_postings {
+                        if let Some(cp) = map.get(&tg) {
+                            let first_delta = match prev_last {
+                                None => cp.first_doc,
+                                Some(prev) => cp.first_doc - prev,
+                            };
+                            local_bytes += varint_u32_len(first_delta) + cp.tail_bytes.len();
+                            prev_last = Some(cp.last_doc);
                         }
                     }
                 }
-                trigram_entries.push(TrigramEntry {
-                    trigram: tg,
-                    count: total_count,
-                    is_bitset: 1,
-                    offset: word_offset,
-                    byte_len: 0,
-                });
-            } else {
-                let byte_offset = posting_bytes.len() as u64;
-                let mut prev_last: Option<u32> = None;
+            }
+            let mut entries: Vec<TrigramEntry> = Vec::with_capacity(tgs.len());
+            let mut pbytes: Vec<u8> = Vec::with_capacity(local_bytes);
+            let mut bwords: Vec<u64> =
+                Vec::with_capacity(local_bitsets.saturating_mul(bitset_word_len));
+            for &tg in tgs {
+                let mut total_count = 0u32;
                 for map in &chunk_postings {
                     if let Some(cp) = map.get(&tg) {
-                        let first_delta = match prev_last {
-                            None => cp.first_doc,
-                            Some(prev) => cp.first_doc - prev,
-                        };
-                        write_varint_u32(first_delta, &mut posting_bytes);
-                        posting_bytes.extend_from_slice(&cp.tail_bytes);
-                        prev_last = Some(cp.last_doc);
+                        total_count += cp.count;
                     }
                 }
-                let byte_len = (posting_bytes.len() as u64 - byte_offset) as u32;
-                trigram_entries.push(TrigramEntry {
-                    trigram: tg,
-                    count: total_count,
-                    is_bitset: 0,
-                    offset: byte_offset,
-                    byte_len,
-                });
+                let use_bitset =
+                    doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
+                if use_bitset {
+                    let word_offset = bwords.len() as u64;
+                    bwords.resize(bwords.len() + bitset_word_len, 0u64);
+                    let target = &mut bwords[word_offset as usize..];
+                    for map in &chunk_postings {
+                        if let Some(cp) = map.get(&tg) {
+                            let mut doc = cp.first_doc;
+                            target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
+                            let mut pos = 0usize;
+                            for _ in 1..cp.count {
+                                if let Some(delta) = read_varint_u32(&cp.tail_bytes, &mut pos) {
+                                    doc += delta;
+                                    target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
+                                }
+                            }
+                        }
+                    }
+                    entries.push(TrigramEntry {
+                        trigram: tg,
+                        count: total_count,
+                        is_bitset: 1,
+                        offset: word_offset,
+                        byte_len: 0,
+                    });
+                } else {
+                    let byte_offset = pbytes.len() as u64;
+                    let mut prev_last: Option<u32> = None;
+                    for map in &chunk_postings {
+                        if let Some(cp) = map.get(&tg) {
+                            let first_delta = match prev_last {
+                                None => cp.first_doc,
+                                Some(prev) => cp.first_doc - prev,
+                            };
+                            write_varint_u32(first_delta, &mut pbytes);
+                            pbytes.extend_from_slice(&cp.tail_bytes);
+                            prev_last = Some(cp.last_doc);
+                        }
+                    }
+                    let byte_len = (pbytes.len() as u64 - byte_offset) as u32;
+                    entries.push(TrigramEntry {
+                        trigram: tg,
+                        count: total_count,
+                        is_bitset: 0,
+                        offset: byte_offset,
+                        byte_len,
+                    });
+                }
             }
-        }
+            (entries, pbytes, bwords)
+        };
+
+        let (mut trigram_entries, mut posting_bytes, mut bitset_words) =
+            if num_threads <= 1 || all_trigrams.len() < 4096 {
+                merge_slice(&all_trigrams)
+            } else {
+                let merge_threads = num_threads.min(all_trigrams.len().div_ceil(2048));
+                let tg_chunk = all_trigrams.len().div_ceil(merge_threads);
+                let parts: Vec<(Vec<TrigramEntry>, Vec<u8>, Vec<u64>)> = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for slice in all_trigrams.chunks(tg_chunk) {
+                        handles.push(scope.spawn(move || merge_slice(slice)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("search merge worker panicked"))
+                        .collect()
+                });
+                let total_entries: usize = parts.iter().map(|p| p.0.len()).sum();
+                let total_pbytes: usize = parts.iter().map(|p| p.1.len()).sum();
+                let total_bwords: usize = parts.iter().map(|p| p.2.len()).sum();
+                let mut entries = Vec::with_capacity(total_entries);
+                let mut pbytes = Vec::with_capacity(total_pbytes);
+                let mut bwords = Vec::with_capacity(total_bwords);
+                for (mut pe, pb, bw) in parts {
+                    let p_off = pbytes.len() as u64;
+                    let b_off = bwords.len() as u64;
+                    for e in &mut pe {
+                        if e.is_bitset != 0 {
+                            e.offset += b_off;
+                        } else {
+                            e.offset += p_off;
+                        }
+                    }
+                    entries.extend(pe);
+                    pbytes.extend_from_slice(&pb);
+                    bwords.extend_from_slice(&bw);
+                }
+                (entries, pbytes, bwords)
+            };
 
         drop(chunk_postings);
         string_arena.shrink_to_fit();
         docs.shrink_to_fit();
+        ket_core::startup_profile_span(
+            "search.build_merge",
+            t_merge,
+            &format!("trigrams={}", trigram_entries.len()),
+        );
         modules.shrink_to_fit();
         module_doc_ids.shrink_to_fit();
         files.shrink_to_fit();
@@ -3483,6 +3564,39 @@ impl SearchIndexCache {
         arc
     }
 
+    /// Prebuild and persist the v3 file-backed search index from `graph` without retaining
+    /// `graph` in memory so callers can immediately swap to a file-backed [`SemanticGraph`].
+    pub(crate) fn prewarm_from_graph(&self, graph: &SemanticGraph) {
+        let mut built = SearchIndex::build(graph);
+        built.indexed_graph = None;
+        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.current = Some(arc);
+    }
+
+    /// Attach the lightweight (typically file-backed) `SemanticGraph` snapshot to a prewarmed
+    /// search index entry so subsequent edits can compute incremental diffs in `O(|diff|)`.
+    pub(crate) fn attach_indexed_graph(&self, graph: &SemanticGraph) {
+        let target_merkle = graph.merkle_root_hex();
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref current) = guard.current {
+            if current.merkle_root() == target_merkle {
+                let updated = Arc::new(SearchIndex {
+                    base: Arc::clone(&current.base),
+                    overlay: current.overlay.clone(),
+                    indexed_graph: Some(graph.clone()),
+                });
+                guard.current = Some(updated);
+            }
+        }
+    }
+
     pub(crate) fn rebuild_fresh(&self, graph: &SemanticGraph) -> Arc<SearchIndex> {
         let mut guard = self
             .inner
@@ -3508,7 +3622,9 @@ impl SearchIndexCache {
         let index_path = dir.join(INDEX_FILE_NAME);
         let delta_path = dir.join(DELTA_FILE_NAME);
         if write_full_base {
+            let t_save = std::time::Instant::now();
             if index.base.save_to_file(&index_path).is_ok() {
+                ket_core::startup_profile_span("search.save_v3", t_save, "");
                 if index.overlay.is_empty() {
                     let _ = fs::remove_file(&delta_path);
                 } else {
@@ -3516,6 +3632,7 @@ impl SearchIndexCache {
                         .overlay
                         .save_to_file(&index.base.base_merkle_root, &delta_path);
                 }
+                let t_reopen = std::time::Instant::now();
                 if let Some(reopened) = BaseSegment::load_from_file(&index_path) {
                     if reopened.is_file_backed()
                         && reopened.base_merkle_root == index.base.base_merkle_root
@@ -3523,6 +3640,7 @@ impl SearchIndexCache {
                         index.base = Arc::new(reopened);
                     }
                 }
+                ket_core::startup_profile_span("search.reopen_v3", t_reopen, "");
             }
         } else if !index.overlay.is_empty() {
             let _ = index

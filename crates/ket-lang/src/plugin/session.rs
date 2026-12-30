@@ -5,6 +5,7 @@ use ket_core::SemanticNode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::Write as _;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,9 +57,31 @@ struct RpcTypedEnvelope<T> {
     result: Option<T>,
 }
 
+struct RawEmitChunk {
+    idx: usize,
+    paths: Vec<String>,
+    pages: Vec<(u64, &'static str, String, Option<ParsePageResult>)>,
+}
+
+enum EmitInput {
+    Cached {
+        idx: usize,
+        paths: Vec<String>,
+        chunk_id: usize,
+    },
+    Inline {
+        idx: usize,
+        paths: Vec<String>,
+        params_json: String,
+    },
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ParseIndexResult {
     indexed: Option<u64>,
+    #[serde(default)]
+    cached_chunk: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +246,37 @@ impl Session {
         self.exchange(adapter, method, params, policy, None)
     }
 
+    pub(super) fn invoke_typed<P: Serialize, T: DeserializeOwned>(
+        &self,
+        adapter: &ExternalPluginAdapter,
+        method: &str,
+        params: &P,
+        policy: &SandboxPolicy,
+    ) -> Result<(T, SandboxTelemetry), String> {
+        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        worker.sequence += 1;
+        let mut buf = Vec::with_capacity(128);
+        let _ = write!(
+            buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"{method}\",\"params\":",
+            worker.sequence
+        );
+        serde_json::to_writer(&mut buf, params).map_err(|e| e.to_string())?;
+        buf.push(b'}');
+        let line = String::from_utf8(buf).map_err(|e| e.to_string())?;
+        let result: T = worker.reply_typed_raw(line, method, policy, Instant::now())?;
+        worker.last = Instant::now();
+        let telemetry = worker.child.telemetry().clone();
+        if !idle_timeout().is_zero()
+            && !policy.bypass_verification_cache
+            && !policy.has_redactions()
+        {
+            *guard = Some(worker);
+        }
+        Ok((result, telemetry))
+    }
+
     pub(super) fn exchange(
         &self,
         adapter: &ExternalPluginAdapter,
@@ -308,8 +362,15 @@ impl Session {
         FOut: FnMut(usize, Vec<Vec<SemanticNode>>) -> Result<(), String>,
     {
         let mut guard = self.0.lock().map_err(|e| e.to_string())?;
+        let t_spawn = Instant::now();
         let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        ket_core::startup_profile_span(
+            &format!("worker.{}.spawn", adapter.pin.id),
+            t_spawn,
+            &format!("chunks={chunk_count}"),
+        );
 
+        let t_begin = Instant::now();
         worker.sequence += 1;
         let begin = json!({
             "jsonrpc": "2.0",
@@ -322,42 +383,11 @@ impl Session {
         });
         let _ = worker.reply(&begin, policy, Instant::now())?;
         worker.last = Instant::now();
+        ket_core::startup_profile_span(&format!("worker.{}.parse_begin", adapter.pin.id), t_begin, "");
 
+        let t_index = Instant::now();
         let load_ref = &load_chunk;
-        std::thread::scope(|scope| -> Result<(), String> {
-            let (tx, rx) = mpsc::sync_channel::<Result<(Vec<String>, String), String>>(2);
-            scope.spawn(move || {
-                for idx in 0..chunk_count {
-                    let res = load_ref(idx);
-                    let is_err = res.is_err();
-                    if tx.send(res).is_err() || is_err {
-                        break;
-                    }
-                }
-            });
-            for _ in 0..chunk_count {
-                let (paths, params_json) = rx
-                    .recv()
-                    .map_err(|_| "Staged parse index loader terminated unexpectedly".to_string())??;
-                worker.sequence += 1;
-                let line = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_index\",\"params\":{params_json}}}",
-                    worker.sequence
-                );
-                let reply: ParseIndexResult = worker
-                    .reply_typed_raw(line, "plugin/parse_index", policy, Instant::now())
-                    .map_err(|err| annotate_file_error(err, &paths))?;
-                if reply.indexed != Some(paths.len() as u64) {
-                    return Err(annotate_file_error(
-                        "Invalid plugin/parse_index response length".into(),
-                        &paths,
-                    ));
-                }
-                worker.last = Instant::now();
-            }
-            Ok(())
-        })?;
-
+        let mut cached_chunks: Vec<Option<(Vec<String>, usize)>> = vec![None; chunk_count];
         std::thread::scope(|scope| -> Result<(), String> {
             let (tx, rx) = mpsc::sync_channel::<Result<(usize, Vec<String>, String), String>>(2);
             scope.spawn(move || {
@@ -372,21 +402,266 @@ impl Session {
             for _ in 0..chunk_count {
                 let (idx, paths, params_json) = rx
                     .recv()
-                    .map_err(|_| "Staged parse emit loader terminated unexpectedly".to_string())??;
+                    .map_err(|_| "Staged parse index loader terminated unexpectedly".to_string())??;
+                if paths.is_empty() {
+                    cached_chunks[idx] = Some((Vec::new(), usize::MAX));
+                    continue;
+                }
                 worker.sequence += 1;
                 let line = format!(
-                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_emit\",\"params\":{params_json}}}",
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_index\",\"params\":{params_json}}}",
                     worker.sequence
                 );
-                let first: ParsePageResult = worker
-                    .reply_typed_raw(line, "plugin/parse_emit", policy, Instant::now())
+                let reply: ParseIndexResult = worker
+                    .reply_typed_raw(line, "plugin/parse_index", policy, Instant::now())
                     .map_err(|err| annotate_file_error(err, &paths))?;
-                let parsed = collect_parse_pages_typed(&mut worker, first, &paths, policy)?;
+                if reply.indexed != Some(paths.len() as u64) {
+                    return Err(annotate_file_error(
+                        "Invalid plugin/parse_index response length".into(),
+                        &paths,
+                    ));
+                }
+                if let Some(cid) = reply.cached_chunk {
+                    cached_chunks[idx] = Some((paths, cid));
+                }
                 worker.last = Instant::now();
-                on_chunk_result(idx, parsed)?;
             }
             Ok(())
         })?;
+        ket_core::startup_profile_span(
+            &format!("worker.{}.parse_index", adapter.pin.id),
+            t_index,
+            &format!("chunks={chunk_count}"),
+        );
+
+        let t_emit = Instant::now();
+        std::thread::scope(|scope| -> Result<(), String> {
+            let (load_tx, load_rx) = mpsc::sync_channel::<Result<EmitInput, String>>(4);
+            let (raw_tx, raw_rx) = mpsc::sync_channel::<Result<RawEmitChunk, String>>(4);
+            scope.spawn(move || {
+                for (idx, cached) in cached_chunks.into_iter().enumerate() {
+                    let res = match cached {
+                        Some((paths, chunk_id)) => Ok(EmitInput::Cached {
+                            idx,
+                            paths,
+                            chunk_id,
+                        }),
+                        None => load_ref(idx).map(|(paths, params_json)| EmitInput::Inline {
+                            idx,
+                            paths,
+                            params_json,
+                        }),
+                    };
+                    let is_err = res.is_err();
+                    if load_tx.send(res).is_err() || is_err {
+                        break;
+                    }
+                }
+            });
+            let worker_ref = &mut worker;
+            scope.spawn(move || {
+                for _ in 0..chunk_count {
+                    let loaded = match load_rx.recv() {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => {
+                            let _ = raw_tx.send(Err(e));
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = raw_tx.send(Err(
+                                "Staged parse emit loader terminated unexpectedly".to_string(),
+                            ));
+                            return;
+                        }
+                    };
+                    let (idx, paths, line_body) = match loaded {
+                        EmitInput::Cached {
+                            idx,
+                            paths,
+                            chunk_id,
+                        } => {
+                            if paths.is_empty() {
+                                if raw_tx
+                                    .send(Ok(RawEmitChunk {
+                                        idx,
+                                        paths,
+                                        pages: Vec::new(),
+                                    }))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                            (idx, paths, format!("{{\"cachedChunk\":{chunk_id}}}"))
+                        }
+                        EmitInput::Inline {
+                            idx,
+                            paths,
+                            params_json,
+                        } => {
+                            if paths.is_empty() {
+                                if raw_tx
+                                    .send(Ok(RawEmitChunk {
+                                        idx,
+                                        paths,
+                                        pages: Vec::new(),
+                                    }))
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                            (idx, paths, params_json)
+                        }
+                    };
+                    let mut pages: Vec<(u64, &'static str, String, Option<ParsePageResult>)> =
+                        Vec::new();
+                    worker_ref.sequence += 1;
+                    let mut seq = worker_ref.sequence;
+                    let mut method: &'static str = "plugin/parse_emit";
+                    let line = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{seq},\"method\":\"plugin/parse_emit\",\"params\":{line_body}}}"
+                    );
+                    let mut raw_res = worker_ref
+                        .exchange_raw_line(line, policy, Instant::now())
+                        .map_err(|err| annotate_file_error(err, &paths));
+                    loop {
+                        let raw = match raw_res {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = raw_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                        let trimmed = raw.trim_end();
+                        let more = if trimmed.ends_with(",\"more\":true}}") {
+                            pages.push((seq, method, raw, None));
+                            true
+                        } else if trimmed.ends_with(",\"more\":false}}") {
+                            pages.push((seq, method, raw, None));
+                            false
+                        } else {
+                            match decode_typed_envelope::<ParsePageResult>(
+                                &raw, seq, method, policy,
+                            )
+                            .map_err(|err| annotate_file_error(err, &paths))
+                            {
+                                Ok(parsed) => {
+                                    let has_more = parsed.more;
+                                    pages.push((seq, method, String::new(), Some(parsed)));
+                                    has_more
+                                }
+                                Err(e) => {
+                                    let _ = raw_tx.send(Err(e));
+                                    return;
+                                }
+                            }
+                        };
+                        worker_ref.last = Instant::now();
+                        if !more {
+                            break;
+                        }
+                        worker_ref.sequence += 1;
+                        seq = worker_ref.sequence;
+                        method = "plugin/parse_next";
+                        let next = format!(
+                            "{{\"jsonrpc\":\"2.0\",\"id\":{seq},\"method\":\"plugin/parse_next\",\"params\":{{}}}}"
+                        );
+                        raw_res = worker_ref
+                            .exchange_raw_line(next, policy, Instant::now())
+                            .map_err(|err| annotate_file_error(err, &paths));
+                    }
+                    if raw_tx.send(Ok(RawEmitChunk { idx, paths, pages })).is_err() {
+                        return;
+                    }
+                }
+            });
+
+            for _ in 0..chunk_count {
+                let raw_chunk = raw_rx
+                    .recv()
+                    .map_err(|_| "Staged parse emit I/O thread terminated unexpectedly".to_string())??;
+                if raw_chunk.paths.is_empty() {
+                    on_chunk_result(raw_chunk.idx, Vec::new())?;
+                    continue;
+                }
+                let decoded_pages: Vec<ParsePageResult> = if raw_chunk.pages.len() >= 2 {
+                    let decode_workers = std::thread::available_parallelism()
+                        .map_or(1, std::num::NonZeroUsize::get)
+                        .min(8)
+                        .min(raw_chunk.pages.len());
+                    let pages_slice = raw_chunk.pages.as_slice();
+                    let paths_ref = raw_chunk.paths.as_slice();
+                    let next_page = std::sync::atomic::AtomicUsize::new(0);
+                    let worker_parts: Vec<Result<Vec<(usize, ParsePageResult)>, String>> =
+                        std::thread::scope(|dscope| {
+                            let next_ref = &next_page;
+                            let mut handles = Vec::with_capacity(decode_workers);
+                            for _ in 0..decode_workers {
+                                handles.push(dscope.spawn(move || {
+                                    let mut part = Vec::new();
+                                    loop {
+                                        let p_idx = next_ref
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if p_idx >= pages_slice.len() {
+                                            break;
+                                        }
+                                        let (seq, method, ref raw, ref pre) = pages_slice[p_idx];
+                                        let decoded = if pre.is_some() {
+                                            continue;
+                                        } else {
+                                            decode_typed_envelope::<ParsePageResult>(
+                                                raw, seq, method, policy,
+                                            )
+                                            .map_err(|err| annotate_file_error(err, paths_ref))?
+                                        };
+                                        part.push((p_idx, decoded));
+                                    }
+                                    Ok::<_, String>(part)
+                                }));
+                            }
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("parse page decoder panicked"))
+                                .collect()
+                        });
+                    let mut ordered: Vec<Option<ParsePageResult>> = raw_chunk
+                        .pages
+                        .into_iter()
+                        .map(|(_, _, _, pre)| pre)
+                        .collect();
+                    for part in worker_parts {
+                        for (p_idx, page) in part? {
+                            ordered[p_idx] = Some(page);
+                        }
+                    }
+                    ordered.into_iter().flatten().collect()
+                } else {
+                    let mut out = Vec::with_capacity(raw_chunk.pages.len());
+                    for (seq, method, raw, pre) in raw_chunk.pages {
+                        let page = match pre {
+                            Some(p) => p,
+                            None => decode_typed_envelope::<ParsePageResult>(
+                                &raw, seq, method, policy,
+                            )
+                            .map_err(|err| annotate_file_error(err, &raw_chunk.paths))?,
+                        };
+                        out.push(page);
+                    }
+                    out
+                };
+                let parsed = assemble_decoded_parse_pages(decoded_pages, &raw_chunk.paths)?;
+                on_chunk_result(raw_chunk.idx, parsed)?;
+            }
+            Ok(())
+        })?;
+        ket_core::startup_profile_span(
+            &format!("worker.{}.parse_emit", adapter.pin.id),
+            t_emit,
+            &format!("chunks={chunk_count}"),
+        );
 
         worker.sequence += 1;
         let finish = json!({
@@ -633,37 +908,70 @@ fn collect_parse_pages(
     Ok(files)
 }
 
-fn is_indexed_page_typed(result: &ParsePageResult) -> bool {
-    result.node_chunk.is_some()
-        || result
+fn decode_typed_envelope<T: DeserializeOwned>(
+    response: &str,
+    expected_seq: u64,
+    method: &str,
+    policy: &SandboxPolicy,
+) -> Result<T, String> {
+    let envelope: RpcTypedEnvelope<T> =
+        serde_json::from_str(response).map_err(|e| e.to_string())?;
+    if envelope.jsonrpc != "2.0"
+        || envelope.id != Some(expected_seq)
+        || envelope.error.is_some()
+    {
+        let detail: String = envelope
+            .error
+            .as_ref()
+            .and_then(|err| err.message.as_deref())
+            .unwrap_or("invalid envelope")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect();
+        let detail = if policy.has_redactions() {
+            policy.redaction_registry().redact_text(&detail)
+        } else {
+            detail
+        };
+        return Err(format!(
+            "Invalid or rejected plugin response for \"{method}\": {detail}"
+        ));
+    }
+    envelope.result.ok_or_else(|| "Missing plugin result".into())
+}
+
+fn assemble_decoded_parse_pages(
+    pages: Vec<ParsePageResult>,
+    file_paths: &[String],
+) -> Result<Vec<Vec<SemanticNode>>, String> {
+    let expected = file_paths.len();
+    let Some(first) = pages.first() else {
+        return Err("Invalid parse page: empty page sequence".into());
+    };
+    let indexed = first.node_chunk.is_some()
+        || first
             .files
             .as_ref()
             .and_then(|arr| arr.first())
             .and_then(|entry| entry.file_index)
-            .is_some()
-}
+            .is_some();
 
-fn collect_parse_pages_typed(
-    worker: &mut Worker,
-    mut result: ParsePageResult,
-    file_paths: &[String],
-    policy: &SandboxPolicy,
-) -> Result<Vec<Vec<SemanticNode>>, String> {
-    let expected = file_paths.len();
-    if is_indexed_page_typed(&result) {
+    if indexed {
         let mut assembled: Vec<Vec<SemanticNode>> = vec![Vec::new(); expected];
         let mut completed: Vec<bool> = vec![false; expected];
         let mut cursor = 0usize;
         let mut active_node: Option<(usize, Vec<u8>)> = None;
+        let page_count = pages.len();
 
-        loop {
+        for (page_idx, result) in pages.into_iter().enumerate() {
             let more = result.more;
+            let is_last_page = page_idx + 1 == page_count;
+            if more == is_last_page {
+                return Err("Invalid parse page: mismatched pagination continuation flag".into());
+            }
             if let Some(chunk) = result.node_chunk {
-                if result
-                    .files
-                    .as_ref()
-                    .is_some_and(|arr| !arr.is_empty())
-                {
+                if result.files.as_ref().is_some_and(|arr| !arr.is_empty()) {
                     return Err("Invalid parse page: mixed nodeChunk and files".into());
                 }
                 let file_idx = chunk
@@ -799,17 +1107,6 @@ fn collect_parse_pages_typed(
                     return Err("Invalid parse page: no forward progress".into());
                 }
             }
-            if !more {
-                break;
-            }
-            worker.sequence += 1;
-            let next = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_next\",\"params\":{{}}}}",
-                worker.sequence
-            );
-            result = worker
-                .reply_typed_raw(next, "plugin/parse_next", policy, Instant::now())
-                .map_err(|err| annotate_file_error(err, file_paths))?;
         }
 
         if active_node.is_some() {
@@ -825,7 +1122,12 @@ fn collect_parse_pages_typed(
     }
 
     let mut files: Vec<Vec<SemanticNode>> = Vec::with_capacity(expected);
-    loop {
+    let page_count = pages.len();
+    for (page_idx, result) in pages.into_iter().enumerate() {
+        let is_last_page = page_idx + 1 == page_count;
+        if result.more == is_last_page {
+            return Err("Invalid parse page: mismatched pagination continuation flag".into());
+        }
         let page = result.files.ok_or("Invalid parse page")?;
         if page.is_empty() || page.len() > expected.saturating_sub(files.len()) {
             return Err("Invalid parse page length".into());
@@ -836,17 +1138,6 @@ fn collect_parse_pages_typed(
                 .ok_or("Invalid parse page: missing nodes array")?;
             files.push(nodes);
         }
-        if !result.more {
-            break;
-        }
-        worker.sequence += 1;
-        let next = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_next\",\"params\":{{}}}}",
-            worker.sequence
-        );
-        result = worker
-            .reply_typed_raw(next, "plugin/parse_next", policy, Instant::now())
-            .map_err(|err| annotate_file_error(err, file_paths))?;
     }
     if files.len() != expected {
         return Err("Invalid parse page length".into());
@@ -855,13 +1146,12 @@ fn collect_parse_pages_typed(
 }
 
 impl Worker {
-    fn reply_typed_raw<T: DeserializeOwned>(
+    fn exchange_raw_line(
         &mut self,
         line: String,
-        method: &str,
         policy: &SandboxPolicy,
         start: Instant,
-    ) -> Result<T, String> {
+    ) -> Result<String, String> {
         let response = self
             .child
             .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
@@ -879,31 +1169,18 @@ impl Worker {
                 policy.max_output_bytes
             ));
         }
-        let envelope: RpcTypedEnvelope<T> =
-            serde_json::from_str(&response).map_err(|e| e.to_string())?;
-        if envelope.jsonrpc != "2.0"
-            || envelope.id != Some(self.sequence)
-            || envelope.error.is_some()
-        {
-            let detail: String = envelope
-                .error
-                .as_ref()
-                .and_then(|err| err.message.as_deref())
-                .unwrap_or("invalid envelope")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(256)
-                .collect();
-            let detail = if policy.has_redactions() {
-                policy.redaction_registry().redact_text(&detail)
-            } else {
-                detail
-            };
-            return Err(format!(
-                "Invalid or rejected plugin response for \"{method}\": {detail}"
-            ));
-        }
-        envelope.result.ok_or_else(|| "Missing plugin result".into())
+        Ok(response)
+    }
+
+    fn reply_typed_raw<T: DeserializeOwned>(
+        &mut self,
+        line: String,
+        method: &str,
+        policy: &SandboxPolicy,
+        start: Instant,
+    ) -> Result<T, String> {
+        let response = self.exchange_raw_line(line, policy, start)?;
+        decode_typed_envelope(&response, self.sequence, method, policy)
     }
 
     fn reply(

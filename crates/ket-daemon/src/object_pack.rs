@@ -15,8 +15,7 @@ use ket_core::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
-use ket_crypto::{fast_sha384, fast_sha512, schema};
-use sha2::{Digest, Sha384};
+use ket_crypto::{fast_sha384, fast_sha512, schema, FastSha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -112,6 +111,16 @@ pub(crate) struct ObjectPackIndex {
     entries: Vec<IndexEntry>,
 }
 
+/// Exact pack layout emitted during pack construction so `.kgraph` can be built directly
+/// from in-memory nodes without re-reading or re-decoding the `.kpack`.
+#[derive(Debug)]
+pub(crate) struct KpackDirectLayout {
+    pub(crate) flags: u32,
+    pub(crate) file_len: u64,
+    pub(crate) blocks: Vec<crate::graph_store::KpackBlockInfo>,
+    pub(crate) node_locs: Vec<crate::graph_store::NodeLocEntry>,
+}
+
 /// Result returned when building and durably publishing an object packfile.
 #[derive(Debug)]
 pub(crate) struct WrittenObjectPack {
@@ -119,6 +128,7 @@ pub(crate) struct WrittenObjectPack {
     pub(crate) headers: Vec<NodeHeader>,
     pub(crate) entry_count: usize,
     pub(crate) bytes_written: usize,
+    pub(crate) direct_layout: KpackDirectLayout,
 }
 
 /// Cached catalog of `.ket/objects/packs/*.kpack` files for `O(log N)` random blob lookups.
@@ -721,7 +731,7 @@ fn build_block_slice_with_buf(
 
 struct HashingWriter<W> {
     inner: W,
-    hasher: Sha384,
+    hasher: FastSha384,
     written: usize,
 }
 
@@ -729,7 +739,7 @@ impl<W: Write> HashingWriter<W> {
     fn new(inner: W) -> Self {
         Self {
             inner,
-            hasher: Sha384::new(),
+            hasher: FastSha384::new(),
             written: 0,
         }
     }
@@ -742,7 +752,7 @@ impl<W: Write> HashingWriter<W> {
     }
 
     fn finish_with_footer(mut self) -> io::Result<([u8; 48], usize, W)> {
-        let sha: [u8; 48] = self.hasher.finalize().into();
+        let sha: [u8; 48] = self.hasher.finalize();
         self.inner.write_all(&sha)?;
         self.inner.write_all(PACK_FOOTER_MAGIC)?;
         self.inner.flush()?;
@@ -757,6 +767,7 @@ pub(crate) fn build_and_write_object_pack(
     packs_dir: &Path,
     nodes: &[&SemanticNode],
 ) -> Result<WrittenObjectPack, String> {
+    let t_sort = std::time::Instant::now();
     let mut ordered_nodes: Vec<&SemanticNode> = nodes.to_vec();
     ordered_nodes.sort_unstable_by(|a, b| {
         (
@@ -773,6 +784,12 @@ pub(crate) fn build_and_write_object_pack(
             ))
     });
     let slices = partition_nodes_into_blocks(&ordered_nodes);
+    ket_core::startup_profile_span(
+        "kpack.sort_partition",
+        t_sort,
+        &format!("nodes={} blocks={}", ordered_nodes.len(), slices.len()),
+    );
+    let t_blocks = std::time::Instant::now();
     let workers = worker_count_for(slices.len()).min(MAX_PACK_BUILD_WORKERS);
 
     let mut prepared_blocks: Vec<PreparedBlock> = if workers == 1 {
@@ -806,13 +823,20 @@ pub(crate) fn build_and_write_object_pack(
             Ok::<_, String>(all)
         })?
     };
+    ket_core::startup_profile_span(
+        "kpack.encode_hash_compress",
+        t_blocks,
+        &format!("workers={workers} blocks={}", prepared_blocks.len()),
+    );
 
+    let t_assemble = std::time::Instant::now();
     let block_count = prepared_blocks.len();
     let total_entries: usize = prepared_blocks.iter().map(|b| b.entries.len()).sum();
 
     let mut block_metas = Vec::with_capacity(block_count);
     let mut index_entries = Vec::with_capacity(total_entries);
     let mut headers = Vec::with_capacity(total_entries);
+    let mut node_locs = Vec::with_capacity(total_entries);
 
     let mut cur_offset = HEADER_LEN as u64;
     for (block_idx, block) in prepared_blocks.iter_mut().enumerate() {
@@ -826,6 +850,13 @@ pub(crate) fn build_and_write_object_pack(
         cur_offset += u64::from(compressed_len);
         for (mut entry, header) in std::mem::take(&mut block.entries) {
             entry.block_idx = block_idx as u32;
+            node_locs.push(crate::graph_store::NodeLocEntry {
+                node_id: header.id.clone(),
+                block_idx: entry.block_idx,
+                offset_in_block: entry.offset_in_block,
+                raw_len: entry.raw_len,
+                sha384: entry.sha384,
+            });
             index_entries.push(entry);
             headers.push(header);
         }
@@ -835,7 +866,13 @@ pub(crate) fn build_and_write_object_pack(
     index_entries.dedup_by(|a, b| a.sha384 == b.sha384);
     let entry_count = index_entries.len();
     let index_offset = cur_offset;
+    ket_core::startup_profile_span(
+        "kpack.assemble_index",
+        t_assemble,
+        &format!("entries={entry_count}"),
+    );
 
+    let t_write = std::time::Instant::now();
     ensure_directory(packs_dir)?;
     let err = |e: io::Error| format!("Atomic pack write in {}: {e}", packs_dir.display());
     let tmp = tempfile::Builder::new()
@@ -896,7 +933,13 @@ pub(crate) fn build_and_write_object_pack(
         let (sha, written, _) = writer.finish_with_footer().map_err(err)?;
         (sha, written)
     };
+    ket_core::startup_profile_span(
+        "kpack.write_and_hash",
+        t_write,
+        &format!("bytes={total_written}"),
+    );
 
+    let t_sync = std::time::Instant::now();
     let pack_id = hex::encode(pack_sha384);
     let pack_path = packs_dir.join(format!("{pack_id}.kpack"));
     let bytes_written = if pack_path.is_file() {
@@ -912,12 +955,28 @@ pub(crate) fn build_and_write_object_pack(
         sync_directory(packs_dir)?;
         total_written
     };
+    ket_core::startup_profile_span("kpack.sync_rename", t_sync, "");
+
+    let direct_blocks = block_metas
+        .into_iter()
+        .map(|b| crate::graph_store::KpackBlockInfo {
+            file_offset: b.file_offset,
+            compressed_len: b.compressed_len,
+            uncompressed_len: b.uncompressed_len,
+        })
+        .collect();
 
     Ok(WrittenObjectPack {
         pack_id,
         headers,
         entry_count,
         bytes_written,
+        direct_layout: KpackDirectLayout {
+            flags: FLAG_ZSTD,
+            file_len: total_written as u64,
+            blocks: direct_blocks,
+            node_locs,
+        },
     })
 }
 

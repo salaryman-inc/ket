@@ -68,9 +68,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand_core::{OsRng, RngCore};
 
-use crate::object_store::{
-    CheckpointPrefixCache, ContentObjectStore, FrontierCheckpoint, DEFAULT_MAX_DELTA_CHAIN_LEN,
-};
+use crate::object_store::{CheckpointPrefixCache, ContentObjectStore, FrontierCheckpoint};
 use crate::remote::ExcisionSyncRecord;
 use crate::transaction::{
     bytes_digest, combine_revision, file_digest, file_sha512_state, file_tail_fingerprint,
@@ -2184,6 +2182,7 @@ impl KetWorkspaceServer {
         let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
+        let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
         let cp_start = Instant::now();
         let (genesis_graph, genesis_cp) =
             if let Some(genesis_cp) = object_store.load_checkpoint_meta("genesis")? {
@@ -2200,29 +2199,77 @@ impl KetWorkspaceServer {
                     portable.inherit_settings(&registry);
                     registry = portable;
                 }
+                let t_ingest = Instant::now();
                 let codecs = StorageCodecRegistry::default();
                 let ingested = registry.ingest_polyglot_repo_with_store(
                     &source_dir,
                     Some(object_store.chunk_store()),
                     &codecs,
                 )?;
+                ket_core::startup_profile_span(
+                    "workspace.genesis_ingest",
+                    t_ingest,
+                    &format!(
+                        "files={} assets={} nodes={}",
+                        ingested.files_ingested, ingested.assets_ingested, ingested.nodes_extracted
+                    ),
+                );
                 let mut graph = ingested.graph.with_store_root(&store_root);
-                let (_, genesis_cp) = object_store.write_checkpoint_delta_locked(
-                    Some("genesis"),
-                    "F0",
-                    0,
-                    0,
-                    &graph,
-                    None,
-                    None,
-                    None,
-                    DEFAULT_MAX_DELTA_CHAIN_LEN,
-                    false,
-                )?;
-                witness_index::build_and_persist_genesis(&store_root, &registry, &graph);
-                graph.clear_lazy_indexes();
+                let t_persist_all = Instant::now();
+                let (cp_res, (), ()) = std::thread::scope(|scope| {
+                    let cp_handle = scope.spawn(|| {
+                        let t_cp = Instant::now();
+                        let res = object_store.write_genesis_checkpoint_locked(&graph);
+                        ket_core::startup_profile_span("workspace.genesis_checkpoint", t_cp, "");
+                        res
+                    });
+                    let wit_handle = scope.spawn(|| {
+                        let t_wit = Instant::now();
+                        witness_index::build_and_persist_genesis(&store_root, &registry, &graph);
+                        ket_core::startup_profile_span(
+                            "workspace.genesis_witness_index",
+                            t_wit,
+                            "",
+                        );
+                    });
+                    let search_handle = scope.spawn(|| {
+                        let t_search = Instant::now();
+                        search_index.prewarm_from_graph(&graph);
+                        ket_core::startup_profile_span(
+                            "workspace.genesis_search_index",
+                            t_search,
+                            "",
+                        );
+                    });
+                    let cp_res = cp_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Genesis checkpoint worker panicked".into()));
+                    let _ = wit_handle.join();
+                    let _ = search_handle.join();
+                    (cp_res, (), ())
+                });
+                let (genesis_cp, maybe_backed) = cp_res?;
+                ket_core::startup_profile_span(
+                    "workspace.genesis_parallel_persist",
+                    t_persist_all,
+                    "",
+                );
+                let t_clean = Instant::now();
+                let final_graph = if let Some(backed) = maybe_backed {
+                    let _ = std::thread::Builder::new()
+                        .name("ket-genesis-reclaim".into())
+                        .spawn(move || drop(graph));
+                    backed
+                        .with_project_root(&source_dir)
+                        .with_store_root(&store_root)
+                } else {
+                    graph.clear_lazy_indexes();
+                    graph
+                };
+                search_index.attach_indexed_graph(&final_graph);
                 let _ = registry.retire_idle_workers();
-                (graph, genesis_cp)
+                ket_core::startup_profile_span("workspace.genesis_cleanup", t_clean, "");
+                (final_graph, genesis_cp)
             };
         let latest_cp = object_store.load_checkpoint_meta("latest")?;
         timings.checkpoint_hydrate_us = elapsed_us(cp_start);
@@ -2494,7 +2541,7 @@ impl KetWorkspaceServer {
             key_id: None,
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
             last_phase_timings: ket_core::PhaseTimings::default(),
-            search_index: SearchIndexCache::new(Some(ket_dir.join("search"))),
+            search_index,
         };
 
         if let Some(st) = parsed_state {

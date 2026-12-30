@@ -264,6 +264,14 @@ pub(crate) fn request<T: DeserializeOwned>(
     serde_json::from_value(worker(id)?.invoke_rpc(method, params, None)?.0)
         .map_err(|e| e.to_string())
 }
+
+pub(crate) fn request_typed<P: serde::Serialize, T: DeserializeOwned>(
+    id: &str,
+    method: &str,
+    params: &P,
+) -> Result<T, String> {
+    worker(id)?.invoke_rpc_typed(method, params)
+}
 pub(crate) fn analyze<T: DeserializeOwned>(
     id: &str,
     kind: &str,
@@ -313,6 +321,13 @@ macro_rules! proxy {
             files: &[std::path::PathBuf],
         ) -> Result<crate::registry::LanguageIngestArcs, String> {
             crate::official::worker($id)?.ingest_files_arcs(root, files)
+        }
+        fn ingest_candidate_files_arcs(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+        ) -> Result<crate::registry::LanguageIngestArcs, String> {
+            crate::official::worker($id)?.ingest_candidate_files_arcs(root, files)
         }
         fn retire_idle_worker(&self) -> bool {
             crate::official::retire_idle_worker_by_id($id)

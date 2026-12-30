@@ -131,11 +131,11 @@ pub(crate) fn persist_best_effort(store_root: &Path, index: &mut WitnessIndex) -
     if !ket_dir.is_dir() || is_symlink_path(&ket_dir) || is_symlink_path(&path) {
         return false;
     }
-    let Ok(bytes) = index.encode_binary() else {
+    let Ok(bytes) = index.encode_binary_with_hasher(ket_crypto::fast_sha512) else {
         return false;
     };
     if write_atomic(&path, &bytes).is_ok() {
-        index.defer_edit_metadata_to_file(&path, &bytes);
+        index.defer_edit_metadata_to_file_with_hasher(&path, &bytes, ket_crypto::fast_sha512);
         true
     } else {
         false
@@ -149,8 +149,20 @@ pub(crate) fn build_and_persist_genesis(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
 ) {
+    let t_build = std::time::Instant::now();
     if let Ok(mut idx) = WitnessIndex::build(registry, graph) {
-        let _ = persist_best_effort(store_root, &mut idx);
+        ket_core::startup_profile_span("witness.build", t_build, "");
+        let t_persist = std::time::Instant::now();
+        if !idx.has_uncacheable_plugin() {
+            let ket_dir = store_root.join(".ket");
+            let path = witness_index_path(store_root);
+            if ket_dir.is_dir() && !is_symlink_path(&ket_dir) && !is_symlink_path(&path) {
+                if let Ok(bytes) = idx.encode_binary_with_hasher(ket_crypto::fast_sha512) {
+                    let _ = write_atomic(&path, &bytes);
+                }
+            }
+        }
+        ket_core::startup_profile_span("witness.encode_write_sync", t_persist, "");
     }
 }
 

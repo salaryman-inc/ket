@@ -117,6 +117,45 @@ pub fn fast_sha384(data: &[u8]) -> [u8; 48] {
     out
 }
 
+/// Incremental hardware-accelerated FIPS 180-4 SHA-384 hasher backed by `ring`.
+pub struct FastSha384 {
+    ctx: ring::digest::Context,
+}
+
+impl std::fmt::Debug for FastSha384 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastSha384").finish_non_exhaustive()
+    }
+}
+
+impl Default for FastSha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FastSha384 {
+    /// Start a new incremental SHA-384 digest.
+    pub fn new() -> Self {
+        Self {
+            ctx: ring::digest::Context::new(&ring::digest::SHA384),
+        }
+    }
+
+    /// Feed a slice of bytes into the running digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data);
+    }
+
+    /// Finalize and return the 48-byte SHA-384 digest.
+    pub fn finalize(self) -> [u8; 48] {
+        let digest = self.ctx.finish();
+        let mut out = [0u8; 48];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
 /// Compute a FIPS 180-4 SHA-512 digest using `ring`'s hardware-accelerated implementation.
 pub fn fast_sha512(data: &[u8]) -> [u8; 64] {
     let digest = ring::digest::digest(&ring::digest::SHA512, data);

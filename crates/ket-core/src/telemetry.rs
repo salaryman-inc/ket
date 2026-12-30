@@ -1167,3 +1167,41 @@ where
         }
     }
 }
+
+static STARTUP_PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static STARTUP_PROFILE_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Returns `true` when `KET_PROFILE_STARTUP` is enabled in the process environment.
+pub fn startup_profile_enabled() -> bool {
+    *STARTUP_PROFILE_ENABLED.get_or_init(|| {
+        std::env::var_os("KET_PROFILE_STARTUP")
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    })
+}
+
+/// Anchor the monotonic epoch used for `KET_PROFILE_STARTUP` phase timestamps.
+pub fn startup_profile_mark_epoch() {
+    if startup_profile_enabled() {
+        let _ = STARTUP_PROFILE_EPOCH.get_or_init(Instant::now);
+    }
+}
+
+/// Emit a structured JSON phase record to `stderr` when `KET_PROFILE_STARTUP` is active.
+pub fn startup_profile_span(phase: &str, start: Instant, detail: &str) {
+    if !startup_profile_enabled() {
+        return;
+    }
+    let epoch = *STARTUP_PROFILE_EPOCH.get_or_init(|| start);
+    let end = Instant::now();
+    let start_ms = start.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
+    let end_ms = end.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
+    let dur_ms = end.saturating_duration_since(start).as_secs_f64() * 1000.0;
+    let record = json!({
+        "phase": phase,
+        "start_ms": (start_ms * 100.0).round() / 100.0,
+        "end_ms": (end_ms * 100.0).round() / 100.0,
+        "dur_ms": (dur_ms * 100.0).round() / 100.0,
+        "detail": detail,
+    });
+    eprintln!("KET_PROFILE {record}");
+}
