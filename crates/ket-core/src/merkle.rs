@@ -11,7 +11,8 @@ use std::collections::hash_map::RandomState;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::BuildHasher;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const PARALLEL_MERKLE_THRESHOLD: usize = 4_096;
@@ -26,20 +27,83 @@ pub trait MerkleValue {
     fn merkle_digest(&self) -> [u8; 64];
 }
 
-fn hash_key_merkle(key: &str) -> [u8; 64] {
-    let mut h = Sha512::new();
-    h.update(b"ket-key-v2:");
-    h.update(key.as_bytes());
-    h.finalize().into()
+/// Function pointer computing a FIPS 180-4 SHA-512 digest.
+pub type Sha512Fn = fn(&[u8]) -> [u8; 64];
+
+/// Default SHA-512 implementation backed by `sha2::Sha512`.
+pub fn default_sha512(data: &[u8]) -> [u8; 64] {
+    Sha512::digest(data).into()
 }
 
-fn hash_key_fast(key: &str) -> u64 {
+/// Pre-hashed entry for lock-free 16-way parallel [`MerkleNodeMap`] bulk construction.
+#[derive(Debug)]
+pub struct PrehashedMerkleEntry<V> {
+    pub key_hash: [u8; 64],
+    pub key: Arc<str>,
+    pub value: Arc<V>,
+    pub leaf_hash: [u8; 64],
+}
+
+/// Compute the versioned Merkle trie key hash for `key` using `sha512`.
+pub fn hash_key_merkle_with(key: &str, sha512: Sha512Fn) -> [u8; 64] {
+    const PREFIX: &[u8] = b"ket-key-v2:";
+    let total = PREFIX.len() + key.len();
+    if total <= 256 {
+        let mut buf = [0u8; 256];
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        buf[PREFIX.len()..total].copy_from_slice(key.as_bytes());
+        return sha512(&buf[..total]);
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(PREFIX);
+    buf.extend_from_slice(key.as_bytes());
+    sha512(&buf)
+}
+
+/// Compute the versioned single-entry Merkle leaf digest using `sha512`.
+pub fn compute_single_leaf_hash_with(
+    key_hash: &[u8; 64],
+    key: &str,
+    value_digest: &[u8; 64],
+    sha512: Sha512Fn,
+) -> [u8; 64] {
+    const PREFIX: &[u8] = b"ket-merkle-leaf-v2:";
+    let total = PREFIX.len() + 64 + 8 + key.len() + 64;
+    if total <= 512 {
+        let mut buf = [0u8; 512];
+        let mut pos = 0usize;
+        buf[pos..pos + PREFIX.len()].copy_from_slice(PREFIX);
+        pos += PREFIX.len();
+        buf[pos..pos + 64].copy_from_slice(key_hash);
+        pos += 64;
+        buf[pos..pos + 8].copy_from_slice(&(key.len() as u64).to_be_bytes());
+        pos += 8;
+        buf[pos..pos + key.len()].copy_from_slice(key.as_bytes());
+        pos += key.len();
+        buf[pos..pos + 64].copy_from_slice(value_digest);
+        pos += 64;
+        return sha512(&buf[..pos]);
+    }
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(PREFIX);
+    buf.extend_from_slice(key_hash);
+    buf.extend_from_slice(&(key.len() as u64).to_be_bytes());
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(value_digest);
+    sha512(&buf)
+}
+
+fn hash_key_merkle(key: &str) -> [u8; 64] {
+    hash_key_merkle_with(key, default_sha512)
+}
+
+pub(crate) fn hash_key_fast(key: &str) -> u64 {
     FAST_KEY_HASHER
         .get_or_init(RandomState::new)
         .hash_one(key)
 }
 
-const fn nibble_at_bytes(hash: &[u8; 64], depth: usize) -> usize {
+pub(crate) const fn nibble_at_bytes(hash: &[u8; 64], depth: usize) -> usize {
     let byte = hash[depth / 2];
     if depth.is_multiple_of(2) {
         (byte >> 4) as usize
@@ -48,11 +112,11 @@ const fn nibble_at_bytes(hash: &[u8; 64], depth: usize) -> usize {
     }
 }
 
-const fn nibble_at_u64(hash: u64, depth: usize) -> usize {
+pub(crate) const fn nibble_at_u64(hash: u64, depth: usize) -> usize {
     ((hash >> (depth * 4)) & 0x0f) as usize
 }
 
-fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 64] {
+fn compute_branch_hash_with<V>(children: &[Option<TrieNode<V>>; 16], sha512: Sha512Fn) -> [u8; 64] {
     let mut buf = [0u8; 21 + 16 * 65];
     buf[..21].copy_from_slice(b"ket-merkle-branch-v2:");
     let mut pos = 21usize;
@@ -64,7 +128,11 @@ fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 64] {
             pos += 64;
         }
     }
-    Sha512::digest(&buf[..pos]).into()
+    sha512(&buf[..pos])
+}
+
+fn compute_branch_hash<V>(children: &[Option<TrieNode<V>>; 16]) -> [u8; 64] {
+    compute_branch_hash_with(children, default_sha512)
 }
 
 #[derive(Clone, Copy)]
@@ -402,6 +470,24 @@ impl<V> TrieNode<V> {
         }
     }
 
+    fn visit_arcs<'a>(&'a self, f: &mut impl FnMut(&'a Arc<str>, &'a Arc<V>)) {
+        match self {
+            Self::Leaf(leaf) => {
+                f(&leaf.key, &leaf.value);
+                if let Some(ov) = &leaf.overflow {
+                    for (k, v) in ov.iter() {
+                        f(k, v);
+                    }
+                }
+            }
+            Self::Branch(branch) => {
+                for child in branch.children.iter().flatten() {
+                    child.visit_arcs(f);
+                }
+            }
+        }
+    }
+
     fn collect_keys(&self, out: &mut BTreeSet<String>, visit: &mut impl FnMut()) {
         visit();
         match self {
@@ -570,6 +656,91 @@ impl<V: MerkleValue> TrieNode<V> {
                     }
                 }
                 branch.content_hash = compute_branch_hash(&branch.children);
+                branch.dirty = false;
+            }
+        }
+    }
+
+    fn insert_prehashed_in_place(
+        slot: &mut Option<Self>,
+        entry: PrehashedMerkleEntry<V>,
+        depth: usize,
+    ) {
+        let Some(existing) = slot else {
+            *slot = Some(Self::Leaf(Arc::new(LeafNode {
+                key_hash: entry.key_hash,
+                key: entry.key,
+                value: entry.value,
+                overflow: None,
+                content_hash: entry.leaf_hash,
+                dirty: false,
+            })));
+            return;
+        };
+
+        match existing {
+            Self::Leaf(leaf_arc) => {
+                if leaf_arc.key_hash == entry.key_hash || depth >= 128 {
+                    let leaf = Arc::make_mut(leaf_arc);
+                    if leaf.overflow.is_none() && *leaf.key == *entry.key {
+                        leaf.value = entry.value;
+                        leaf.content_hash = entry.leaf_hash;
+                        leaf.dirty = false;
+                    } else {
+                        leaf.upsert(&entry.key, entry.value);
+                        leaf.dirty = true;
+                    }
+                    return;
+                }
+
+                let old_kh = leaf_arc.key_hash;
+                let old_leaf = Self::Leaf(Arc::clone(leaf_arc));
+                let mut children: [Option<Self>; 16] = std::array::from_fn(|_| None);
+                let old_idx = nibble_at_bytes(&old_kh, depth);
+                children[old_idx] = Some(old_leaf);
+                let new_idx = nibble_at_bytes(&entry.key_hash, depth);
+                Self::insert_prehashed_in_place(&mut children[new_idx], entry, depth + 1);
+                let len = children.iter().flatten().map(Self::len).sum();
+                *existing = Self::Branch(Arc::new(BranchNode {
+                    children,
+                    len,
+                    content_hash: [0u8; 64],
+                    dirty: true,
+                }));
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let idx = nibble_at_bytes(&entry.key_hash, depth);
+                let prev_child_len = branch.children[idx].as_ref().map_or(0, Self::len);
+                Self::insert_prehashed_in_place(&mut branch.children[idx], entry, depth + 1);
+                let next_child_len = branch.children[idx].as_ref().map_or(0, Self::len);
+                branch.len = branch.len - prev_child_len + next_child_len;
+                branch.dirty = true;
+            }
+        }
+    }
+
+    fn finalize_prehashed_branches(&mut self, sha512: Sha512Fn) {
+        if !self.is_dirty() {
+            return;
+        }
+        match self {
+            Self::Leaf(leaf_arc) => {
+                let leaf = Arc::make_mut(leaf_arc);
+                leaf.content_hash = leaf.compute_hash();
+                leaf.dirty = false;
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let mut total = 0usize;
+                for child in branch.children.iter_mut().flatten() {
+                    if child.is_dirty() {
+                        child.finalize_prehashed_branches(sha512);
+                    }
+                    total += child.len();
+                }
+                branch.len = total;
+                branch.content_hash = compute_branch_hash_with(&branch.children, sha512);
                 branch.dirty = false;
             }
         }
@@ -858,6 +1029,27 @@ impl<V> MerkleNodeMap<V> {
         }
         out
     }
+
+    pub(crate) fn partitions(&self) -> Vec<SubtreeView<'_, V>> {
+        match &self.root {
+            None => Vec::new(),
+            Some(TrieNode::Leaf(_)) => vec![SubtreeView(self.root.as_ref().expect("root"))],
+            Some(TrieNode::Branch(branch)) => branch
+                .children
+                .iter()
+                .flatten()
+                .map(SubtreeView)
+                .collect(),
+        }
+    }
+}
+
+pub(crate) struct SubtreeView<'a, V>(&'a TrieNode<V>);
+
+impl<'a, V> SubtreeView<'a, V> {
+    pub(crate) fn visit(&self, mut f: impl FnMut(&'a Arc<str>, &'a Arc<V>)) {
+        self.0.visit_arcs(&mut f);
+    }
 }
 
 impl<V: MerkleValue> MerkleNodeMap<V> {
@@ -977,6 +1169,261 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         } else {
             root.finalize_hashes();
         }
+    }
+
+    /// Bulk-construct a `MerkleNodeMap` from 256 top-byte (`key_hash[0]`) shards using dynamic
+    /// work-stealing across heterogeneous CPU cores, collapsing single-leaf subtrees identically
+    /// to incremental insertion.
+    pub fn from_prehashed_byte_shards(
+        worker_shards: Vec<Vec<Vec<PrehashedMerkleEntry<V>>>>,
+        sha512: Sha512Fn,
+    ) -> Self
+    where
+        V: Send + Sync,
+    {
+        let mut by_byte: Vec<Vec<Vec<PrehashedMerkleEntry<V>>>> =
+            (0..256).map(|_| Vec::new()).collect();
+        let mut total = 0usize;
+        for worker in worker_shards {
+            for (byte_idx, entries) in worker.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    total += entries.len();
+                    by_byte[byte_idx].push(entries);
+                }
+            }
+        }
+        if total == 0 {
+            return Self::new();
+        }
+        let build_byte = |vecs: Vec<Vec<PrehashedMerkleEntry<V>>>| -> Option<TrieNode<V>> {
+            if vecs.is_empty() {
+                return None;
+            }
+            let mut slot = None;
+            for entries in vecs {
+                for entry in entries {
+                    TrieNode::insert_prehashed_in_place(&mut slot, entry, 2);
+                }
+            }
+            if let Some(ref mut node) = slot {
+                node.finalize_prehashed_branches(sha512);
+            }
+            slot
+        };
+
+        let mut byte_nodes: Vec<Option<TrieNode<V>>> = if total < 512 {
+            by_byte.into_iter().map(build_byte).collect()
+        } else {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(32);
+            if workers <= 1 {
+                by_byte.into_iter().map(build_byte).collect()
+            } else {
+                type ShardVecs<T> = Vec<Vec<PrehashedMerkleEntry<T>>>;
+                let slots: Vec<Mutex<Option<ShardVecs<V>>>> =
+                    by_byte.into_iter().map(|v| Mutex::new(Some(v))).collect();
+                let results: Vec<Mutex<Option<TrieNode<V>>>> =
+                    (0..256).map(|_| Mutex::new(None)).collect();
+                let next_idx = AtomicUsize::new(0);
+                thread::scope(|scope| {
+                    let slots_ref = slots.as_slice();
+                    let results_ref = results.as_slice();
+                    let next_ref = &next_idx;
+                    for _ in 0..workers {
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= 256 {
+                                break;
+                            }
+                            let vecs = slots_ref[idx]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            if let Some(vecs) = vecs {
+                                let built = build_byte(vecs);
+                                *results_ref[idx]
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = built;
+                            }
+                        });
+                    }
+                });
+                results
+                    .into_iter()
+                    .map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+                    .collect()
+            }
+        };
+
+        let mut top_children: [Option<TrieNode<V>>; 16] = std::array::from_fn(|_| None);
+        for (hi, top_slot) in top_children.iter_mut().enumerate() {
+            let mut sub: [Option<TrieNode<V>>; 16] = std::array::from_fn(|_| None);
+            let mut non_empty = 0usize;
+            let mut only_lo = 0usize;
+            for lo in 0..16 {
+                if let Some(node) = byte_nodes[hi * 16 + lo].take() {
+                    sub[lo] = Some(node);
+                    non_empty += 1;
+                    only_lo = lo;
+                }
+            }
+            if non_empty == 0 {
+                continue;
+            }
+            if non_empty == 1 && matches!(sub[only_lo], Some(TrieNode::Leaf(_))) {
+                *top_slot = sub[only_lo].take();
+            } else {
+                let len = sub.iter().flatten().map(TrieNode::len).sum();
+                let content_hash = compute_branch_hash_with(&sub, sha512);
+                *top_slot = Some(TrieNode::Branch(Arc::new(BranchNode {
+                    children: sub,
+                    len,
+                    content_hash,
+                    dirty: false,
+                })));
+            }
+        }
+
+        let mut non_empty = 0usize;
+        let mut only_hi = 0usize;
+        for (hi, child) in top_children.iter().enumerate() {
+            if child.is_some() {
+                non_empty += 1;
+                only_hi = hi;
+            }
+        }
+        if non_empty == 0 {
+            return Self::new();
+        }
+        if non_empty == 1 && matches!(top_children[only_hi], Some(TrieNode::Leaf(_))) {
+            return Self {
+                root: top_children[only_hi].take(),
+            };
+        }
+        let len = top_children.iter().flatten().map(TrieNode::len).sum();
+        let content_hash = compute_branch_hash_with(&top_children, sha512);
+        Self {
+            root: Some(TrieNode::Branch(Arc::new(BranchNode {
+                children: top_children,
+                len,
+                content_hash,
+                dirty: false,
+            }))),
+        }
+    }
+
+    /// Bulk-construct a `MerkleNodeMap` from 16 top-level nibble shards (each a list of worker
+    /// vectors of pre-hashed entries) with zero single-threaded merge copy and dynamic
+    /// work-stealing across the 16 subtrees.
+    pub fn from_prehashed_bucket_shards(
+        shards: [Vec<Vec<PrehashedMerkleEntry<V>>>; 16],
+        sha512: Sha512Fn,
+    ) -> Self
+    where
+        V: Send + Sync,
+    {
+        let total: usize = shards
+            .iter()
+            .map(|vecs| vecs.iter().map(Vec::len).sum::<usize>())
+            .sum();
+        if total == 0 {
+            return Self::new();
+        }
+        let build_shard = |vecs: Vec<Vec<PrehashedMerkleEntry<V>>>| -> Option<TrieNode<V>> {
+            let mut slot = None;
+            for entries in vecs {
+                for entry in entries {
+                    TrieNode::insert_prehashed_in_place(&mut slot, entry, 1);
+                }
+            }
+            if let Some(ref mut node) = slot {
+                node.finalize_prehashed_branches(sha512);
+            }
+            slot
+        };
+
+        let mut children: [Option<TrieNode<V>>; 16] = if total < 512 {
+            shards.map(build_shard)
+        } else {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(16);
+            if workers <= 1 {
+                shards.map(build_shard)
+            } else {
+                type ShardVecs<T> = Vec<Vec<PrehashedMerkleEntry<T>>>;
+                let slots: [Mutex<Option<ShardVecs<V>>>; 16] =
+                    shards.map(|v| Mutex::new(Some(v)));
+                let results: [Mutex<Option<TrieNode<V>>>; 16] =
+                    std::array::from_fn(|_| Mutex::new(None));
+                let next_idx = AtomicUsize::new(0);
+                thread::scope(|scope| {
+                    let slots_ref = &slots;
+                    let results_ref = &results;
+                    let next_ref = &next_idx;
+                    for _ in 0..workers {
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= 16 {
+                                break;
+                            }
+                            let vecs = slots_ref[idx]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            if let Some(vecs) = vecs {
+                                let built = build_shard(vecs);
+                                *results_ref[idx]
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = built;
+                            }
+                        });
+                    }
+                });
+                results.map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+            }
+        };
+
+        let mut non_empty = 0usize;
+        let mut only_idx = 0usize;
+        for (idx, child) in children.iter().enumerate() {
+            if child.is_some() {
+                non_empty += 1;
+                only_idx = idx;
+            }
+        }
+        if non_empty == 0 {
+            return Self::new();
+        }
+        if non_empty == 1 && matches!(children[only_idx], Some(TrieNode::Leaf(_))) {
+            return Self {
+                root: children[only_idx].take(),
+            };
+        }
+        let len = children.iter().flatten().map(TrieNode::len).sum();
+        let content_hash = compute_branch_hash_with(&children, sha512);
+        Self {
+            root: Some(TrieNode::Branch(Arc::new(BranchNode {
+                children,
+                len,
+                content_hash,
+                dirty: false,
+            }))),
+        }
+    }
+
+    /// Bulk-construct a `MerkleNodeMap` from 16 top-level nibble buckets whose entries already
+    /// carry precomputed `key_hash` and `leaf_hash` digests, building all 16 subtrees and
+    /// branch hashes in parallel.
+    pub fn from_prehashed_buckets(
+        buckets: [Vec<PrehashedMerkleEntry<V>>; 16],
+        sha512: Sha512Fn,
+    ) -> Self
+    where
+        V: Send + Sync,
+    {
+        Self::from_prehashed_bucket_shards(buckets.map(|b| vec![b]), sha512)
     }
 
     /// Bulk-construct a `MerkleNodeMap` in a single bottom-up hash pass.
@@ -1952,6 +2399,109 @@ impl<V: Clone> FastMap<V> {
         let kh = hash_key_fast(key);
         FastTrieNode::update_in_place(&mut self.root, KeyArg::Borrowed(key), kh, 0, &mut update_fn);
     }
+
+    pub(crate) fn from_prehashed_buckets(buckets: [Vec<(u64, Arc<str>, V)>; 16]) -> Self
+    where
+        V: Send + Sync,
+    {
+        let total: usize = buckets.iter().map(Vec::len).sum();
+        if total == 0 {
+            return Self::new();
+        }
+        let build_bucket = |entries: Vec<(u64, Arc<str>, V)>| -> Option<Arc<FastTrieNode<V>>> {
+            if entries.is_empty() {
+                return None;
+            }
+            let mut slot = None;
+            for (kh, key, value) in entries {
+                let mut val_slot = Some(value);
+                FastTrieNode::update_in_place(
+                    &mut slot,
+                    KeyArg::Shared(key),
+                    kh,
+                    1,
+                    &mut |_| {
+                        val_slot
+                            .take()
+                            .map_or(EntryAction::Keep, EntryAction::Insert)
+                    },
+                );
+            }
+            slot
+        };
+
+        let mut built: [Option<Arc<FastTrieNode<V>>>; 16] = if total < 512 {
+            buckets.map(build_bucket)
+        } else {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(16);
+            if workers <= 1 {
+                buckets.map(build_bucket)
+            } else {
+                type BucketSlot<T> = Mutex<Option<Vec<(u64, Arc<str>, T)>>>;
+                let slots: [BucketSlot<V>; 16] = buckets.map(|v| Mutex::new(Some(v)));
+                let results: [Mutex<Option<Arc<FastTrieNode<V>>>>; 16] =
+                    std::array::from_fn(|_| Mutex::new(None));
+                let next_idx = AtomicUsize::new(0);
+                thread::scope(|scope| {
+                    let slots_ref = &slots;
+                    let results_ref = &results;
+                    let next_ref = &next_idx;
+                    for _ in 0..workers {
+                        scope.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= 16 {
+                                break;
+                            }
+                            let entries = slots_ref[idx]
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
+                            if let Some(entries) = entries {
+                                let node = build_bucket(entries);
+                                *results_ref[idx]
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+                            }
+                        });
+                    }
+                });
+                results.map(|m| m.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
+            }
+        };
+
+        let mut bitmap = 0u16;
+        let mut children = Vec::with_capacity(16);
+        let mut total_len = 0u32;
+        for (nibble, slot) in built.iter_mut().enumerate() {
+            if let Some(child) = slot.take() {
+                bitmap |= 1u16 << nibble;
+                total_len += child.len() as u32;
+                children.push(child);
+            }
+        }
+        if children.is_empty() {
+            return Self::new();
+        }
+        if children.len() == 1
+            && matches!(
+                children[0].as_ref(),
+                FastTrieNode::Single { .. } | FastTrieNode::Collision { .. }
+            )
+        {
+            return Self {
+                root: Some(children.pop().expect("single child")),
+            };
+        }
+        Self {
+            root: Some(Arc::new(FastTrieNode::Branch {
+                bitmap,
+                len: total_len,
+                children: children.into_boxed_slice(),
+            })),
+        }
+    }
 }
 
 /// Fast non-hashed persistent `Arc`-shared map for derived secondary indexes
@@ -2246,6 +2796,85 @@ mod tests {
         assert_eq!(snap.len(), snap_ref.len());
         for (k, expected_set) in &snap_ref {
             assert_eq!(snap.get(k).unwrap().keys_sorted(), *expected_set);
+        }
+    }
+
+    #[test]
+    fn prehashed_byte_shards_match_incremental_merkle_root_across_shapes() {
+        let build_entry = |k: &str, payload: &[u8]| -> PrehashedMerkleEntry<BytesVal> {
+            let val = Arc::new(BytesVal(payload.to_vec()));
+            let key_hash = hash_key_merkle_with(k, default_sha512);
+            let value_digest = val.merkle_digest();
+            let leaf_hash =
+                compute_single_leaf_hash_with(&key_hash, k, &value_digest, default_sha512);
+            PrehashedMerkleEntry {
+                key_hash,
+                key: Arc::from(k),
+                value: val,
+                leaf_hash,
+            }
+        };
+
+        let empty_shards: Vec<Vec<Vec<PrehashedMerkleEntry<BytesVal>>>> = Vec::new();
+        let empty = MerkleNodeMap::from_prehashed_byte_shards(empty_shards, default_sha512);
+        assert!(empty.is_empty());
+        assert_eq!(empty.merkle_root_bytes(), [0u8; 64]);
+
+        let mut single_worker: Vec<Vec<PrehashedMerkleEntry<BytesVal>>> =
+            (0..256).map(|_| Vec::new()).collect();
+        let single_entry = build_entry("only_key", b"only_val");
+        single_worker[single_entry.key_hash[0] as usize].push(single_entry);
+        let single_fast =
+            MerkleNodeMap::from_prehashed_byte_shards(vec![single_worker], default_sha512);
+        let single_ref = MerkleNodeMap::from_entries([(
+            "only_key".to_string(),
+            BytesVal(b"only_val".to_vec()),
+        )]);
+        assert_eq!(single_fast.len(), 1);
+        assert_eq!(single_fast.merkle_root_hex(), single_ref.merkle_root_hex());
+
+        let mut ref_entries = Vec::new();
+        let mut workers: Vec<Vec<Vec<PrehashedMerkleEntry<BytesVal>>>> = (0..4)
+            .map(|_| (0..256).map(|_| Vec::new()).collect())
+            .collect();
+        for i in 0..5000usize {
+            let k = format!("node_{i:05}");
+            let payload = format!("body_{i:05}");
+            ref_entries.push((k.clone(), BytesVal(payload.as_bytes().to_vec())));
+            let entry = build_entry(&k, payload.as_bytes());
+            let byte_idx = entry.key_hash[0] as usize;
+            workers[i % 4][byte_idx].push(entry);
+        }
+        let dup = build_entry("node_00042", b"updated_body_00042");
+        let dup_byte = dup.key_hash[0] as usize;
+        workers[3][dup_byte].push(dup);
+        ref_entries.push(("node_00042".to_string(), BytesVal(b"updated_body_00042".to_vec())));
+
+        let fast_map = MerkleNodeMap::from_prehashed_byte_shards(workers, default_sha512);
+        let ref_map = MerkleNodeMap::from_entries(ref_entries);
+        assert_eq!(fast_map.len(), ref_map.len());
+        assert_eq!(fast_map.merkle_root_hex(), ref_map.merkle_root_hex());
+        assert_eq!(fast_map.get("node_00042").unwrap().0, b"updated_body_00042");
+        assert!(fast_map.diff_keys(&ref_map).is_empty());
+    }
+
+    #[test]
+    fn fast_map_from_prehashed_buckets_matches_sequential_inserts() {
+        let mut seq = FastMap::new();
+        let mut buckets: [Vec<(u64, Arc<str>, u32)>; 16] = std::array::from_fn(|_| Vec::new());
+        for i in 0..2000u32 {
+            let key = format!("sym_{i:04}");
+            let kh = hash_key_fast(&key);
+            let arc: Arc<str> = Arc::from(key.as_str());
+            seq.insert_arc(Arc::clone(&arc), i);
+            buckets[nibble_at_u64(kh, 0)].push((kh, arc, i));
+        }
+        let parallel = FastMap::from_prehashed_buckets(buckets);
+        assert_eq!(parallel.len(), seq.len());
+        assert_eq!(parallel.keys_sorted(), seq.keys_sorted());
+        for i in 0..2000u32 {
+            let key = format!("sym_{i:04}");
+            assert_eq!(parallel.get(&key), Some(&i));
         }
     }
 }

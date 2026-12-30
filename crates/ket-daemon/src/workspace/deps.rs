@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -121,24 +122,47 @@ struct State {
     last_synced: Fingerprints,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct Dependencies {
     dir: PathBuf,
-    host: Fingerprints,
+    genesis: SemanticGraph,
+    host: OnceLock<Fingerprints>,
     pub(super) config: Option<DependencyConfig>,
     pub(super) signed: bool,
     pub(super) cert_grants: BTreeMap<String, bool>,
+}
+
+impl Clone for Dependencies {
+    fn clone(&self) -> Self {
+        let host = OnceLock::new();
+        if let Some(existing) = self.host.get() {
+            let _ = host.set(existing.clone());
+        }
+        Self {
+            dir: self.dir.clone(),
+            genesis: self.genesis.clone(),
+            host,
+            config: self.config.clone(),
+            signed: self.signed,
+            cert_grants: self.cert_grants.clone(),
+        }
+    }
 }
 
 impl Dependencies {
     pub(super) fn new(dir: &Path, genesis: &SemanticGraph) -> Self {
         Self {
             dir: dir.to_owned(),
-            host: fingerprints(genesis),
+            genesis: genesis.clone(),
+            host: OnceLock::new(),
             config: None,
             signed: true,
             cert_grants: BTreeMap::new(),
         }
+    }
+
+    fn host_fingerprints(&self) -> &Fingerprints {
+        self.host.get_or_init(|| fingerprints(&self.genesis))
     }
 
     pub(super) fn has_dependencies(&self, graph: &SemanticGraph) -> bool {
@@ -147,7 +171,7 @@ impl Dependencies {
 
     fn wanted(&self, graph: &SemanticGraph) -> Fingerprints {
         let mut wanted = fingerprints(graph);
-        for key in self.host.keys() {
+        for key in self.host_fingerprints().keys() {
             wanted
                 .entry(key.clone())
                 .or_insert_with(|| hex::encode(Sha384::digest(format!("empty:{key}"))));
@@ -181,9 +205,10 @@ impl Dependencies {
     }
 
     fn missing<'a>(&self, state: &State, wanted: &'a Fingerprints) -> Vec<&'a str> {
+        let host = self.host_fingerprints();
         wanted
             .iter()
-            .filter(|(k, h)| self.host.get(*k) != Some(*h) && self.installed(state, h).is_none())
+            .filter(|(k, h)| host.get(*k) != Some(*h) && self.installed(state, h).is_none())
             .map(|(k, _)| k.as_str())
             .collect()
     }

@@ -8,16 +8,17 @@
 
 use crate::object_pack::{
     build_and_write_object_pack, decode_sha384_hex, is_valid_sha384_hex,
-    read_all_nodes_from_pack_parallel, PackCatalog, PACK_OBJECT_THRESHOLD,
+    read_all_nodes_from_pack_parallel, read_and_build_graph_from_pack_parallel, PackCatalog,
+    PACK_OBJECT_THRESHOLD,
 };
 use ket_core::{
-    hash_contract, CausalDag, CausalPatch, ModuleName, NodeId, NodeKind, PatchId, SemanticGraph,
-    SemanticNode, Witness, WitnessIndex,
+    hash_contract, prehash_semantic_node, CausalDag, CausalPatch, GraphAuxMeta, ModuleName, NodeId,
+    NodeKind, PatchId, PrehashedMerkleEntry, SemanticGraph, SemanticNode, Witness, WitnessIndex,
 };
 use ket_crypto::persistence::{
     ensure_directory, sweep_stale_staging_dirs, write_atomic, write_atomic_batch, WorkspaceLock,
 };
-use ket_crypto::schema;
+use ket_crypto::{fast_sha512, schema};
 use ket_lang::{
     asset_bytes, asset_bytes_with_store, encode_legacy_binary_asset_body,
     legacy_binary_asset_digest, ChunkStore, StorageCodecRegistry,
@@ -26,11 +27,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 const STREAM_READ_BUFFER_BYTES: usize = 256 * 1024;
+const FAST_META_MIN_FILE_BYTES: u64 = 64 * 1024;
+const FAST_META_PREFIX_BYTES: usize = 64 * 1024;
+const FAST_META_SUFFIX_BYTES: u64 = 1024;
+const LEGACY_PACK_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Maximum delta packs chained onto a base checkpoint pack before automatic compaction.
 pub const DEFAULT_MAX_DELTA_CHAIN_LEN: usize = 32;
@@ -356,6 +362,321 @@ impl<'de> serde::Deserialize<'de> for CompactNodeVec {
         }
         deserializer.deserialize_seq(SeqVisitor).map(Self)
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn try_read_canonical_base_checkpoint_meta_fast(path: &Path) -> Option<FrontierCheckpoint> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < FAST_META_MIN_FILE_BYTES {
+        return None;
+    }
+
+    let prefix_len = usize::try_from(file_len.min(FAST_META_PREFIX_BYTES as u64)).ok()?;
+    let mut prefix = vec![0u8; prefix_len];
+    file.read_exact(&mut prefix).ok()?;
+
+    let expected_prefix = format!(r#"{{"schemaVersion":{},"#, schema::VERSION);
+    if !prefix.starts_with(expected_prefix.as_bytes()) {
+        return None;
+    }
+    let headers_key = br#","nodeHeaders":{"#;
+    let headers_pos = find_subslice(&prefix, headers_key)?;
+    let before_headers = &prefix[..headers_pos];
+    if find_subslice(&before_headers[expected_prefix.len()..], br#""schemaVersion""#).is_some()
+        || find_subslice(before_headers, br#""nodeHeaders""#).is_some()
+        || find_subslice(before_headers, br#""baseCheckpoint""#).is_some()
+    {
+        return None;
+    }
+
+    let mut meta_json = Vec::with_capacity(headers_pos + headers_key.len() + 2);
+    meta_json.extend_from_slice(before_headers);
+    meta_json.extend_from_slice(br#","nodeHeaders":{}}"#);
+    let cp: FrontierCheckpoint = serde_json::from_slice(&meta_json).ok()?;
+    if cp.base_checkpoint.is_some() {
+        return None;
+    }
+
+    let tail_start = file_len.saturating_sub(FAST_META_SUFFIX_BYTES);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail_buf = Vec::with_capacity(FAST_META_SUFFIX_BYTES as usize);
+    file.read_to_end(&mut tail_buf).ok()?;
+    let trimmed = tail_buf.trim_ascii_end();
+    let suffix_ok = if let Some(before_close) = trimmed.strip_suffix(br#""}}}"#) {
+        before_close.len() >= 96 + 13
+            && before_close[before_close.len() - 96..]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+            && &before_close[before_close.len() - 96 - 13..before_close.len() - 96]
+                == br#","blobHash":""#
+    } else {
+        false
+    };
+    if !suffix_ok {
+        return None;
+    }
+    Some(cp)
+}
+
+struct LegacyNodeBatch {
+    bytes: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+}
+
+fn try_hydrate_canonical_full_pack_fast<F>(
+    path: &Path,
+    expected_merkle_root: &str,
+    store_root: &Path,
+    hydrate_asset: F,
+) -> Option<SemanticGraph>
+where
+    F: Fn(SemanticNode) -> Result<SemanticNode, String> + Sync,
+{
+    type WorkerOut = ([Vec<PrehashedMerkleEntry<SemanticNode>>; 16], GraphAuxMeta);
+
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(STREAM_READ_BUFFER_BYTES, file);
+    let expected_prefix = format!(r#"{{"schemaVersion":{},"merkleRootHex":""#, schema::VERSION);
+    let prefix_bytes = expected_prefix.as_bytes();
+    let buf = reader.fill_buf().ok()?;
+    if buf.len() < prefix_bytes.len() || &buf[..prefix_bytes.len()] != prefix_bytes {
+        return None;
+    }
+    let after_prefix = &buf[prefix_bytes.len()..];
+    let quote_pos = after_prefix.iter().position(|&b| b == b'"')?;
+    let merkle_slice = &after_prefix[..quote_pos];
+    if merkle_slice.iter().any(|&b| b == b'\\' || b < 0x20) {
+        return None;
+    }
+    let merkle_root_hex = std::str::from_utf8(merkle_slice).ok()?;
+    if merkle_root_hex != expected_merkle_root {
+        return None;
+    }
+    let nodes_key = br#"","nodes":["#;
+    let rest = &after_prefix[quote_pos..];
+    if rest.len() < nodes_key.len() || &rest[..nodes_key.len()] != nodes_key {
+        return None;
+    }
+    let consume_len = prefix_bytes.len() + quote_pos + nodes_key.len();
+    reader.consume(consume_len);
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(16);
+    let hydrate_ref = &hydrate_asset;
+
+    let (tx, rx) = mpsc::sync_channel::<LegacyNodeBatch>(workers.max(2));
+    let shared_rx = Mutex::new(rx);
+    let failed = AtomicBool::new(false);
+
+    let (scan_ok, partials) = std::thread::scope(|scope| {
+        let rx_ref = &shared_rx;
+        let failed_ref = &failed;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || -> Option<WorkerOut> {
+                    let mut local_buckets: [Vec<PrehashedMerkleEntry<SemanticNode>>; 16] =
+                        std::array::from_fn(|_| Vec::new());
+                    let mut local_aux = GraphAuxMeta::default();
+                    let mut scratch = Vec::with_capacity(8192);
+                    loop {
+                        let batch = {
+                            let guard = rx_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.recv()
+                        };
+                        let Ok(batch) = batch else {
+                            break;
+                        };
+                        if failed_ref.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        for &(s, e) in &batch.ranges {
+                            let Ok(mut node) =
+                                serde_json::from_slice::<SemanticNode>(&batch.bytes[s..e])
+                            else {
+                                failed_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            compact_node(&mut node);
+                            let Ok(node) = hydrate_ref(node) else {
+                                failed_ref.store(true, Ordering::Relaxed);
+                                break;
+                            };
+                            let (nibble, entry) =
+                                prehash_semantic_node(Arc::new(node), &mut scratch, fast_sha512);
+                            local_aux.record_node(&entry.key, &entry.value);
+                            local_buckets[nibble].push(entry);
+                        }
+                    }
+                    (!failed_ref.load(Ordering::Relaxed)).then_some((local_buckets, local_aux))
+                })
+            })
+            .collect();
+
+        let scan_res = (|| -> Option<()> {
+            let mut cur_bytes = Vec::with_capacity(LEGACY_PACK_BATCH_BYTES + 64 * 1024);
+            let mut cur_ranges: Vec<(usize, usize)> = Vec::with_capacity(512);
+            let mut node_start = 0usize;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut expecting_value_or_end = true;
+            let mut saw_any_node = false;
+            let mut finished_array = false;
+
+            loop {
+                if failed_ref.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let chunk = reader.fill_buf().ok()?;
+                if chunk.is_empty() {
+                    return None;
+                }
+                let mut idx = 0usize;
+                while idx < chunk.len() {
+                    if depth == 0 {
+                        let b = chunk[idx];
+                        if b.is_ascii_whitespace() {
+                            idx += 1;
+                            continue;
+                        }
+                        if expecting_value_or_end {
+                            if b == b']' && !saw_any_node {
+                                idx += 1;
+                                finished_array = true;
+                                break;
+                            }
+                            if b != b'{' {
+                                return None;
+                            }
+                            node_start = cur_bytes.len();
+                            cur_bytes.push(b'{');
+                            depth = 1;
+                            expecting_value_or_end = false;
+                            saw_any_node = true;
+                            idx += 1;
+                        } else if b == b',' {
+                            expecting_value_or_end = true;
+                            idx += 1;
+                        } else if b == b']' {
+                            idx += 1;
+                            finished_array = true;
+                            break;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        let start = idx;
+                        while idx < chunk.len() && depth > 0 {
+                            let b = chunk[idx];
+                            idx += 1;
+                            if in_string {
+                                if escaped {
+                                    escaped = false;
+                                } else if b == b'\\' {
+                                    escaped = true;
+                                } else if b == b'"' {
+                                    in_string = false;
+                                }
+                            } else if b == b'"' {
+                                in_string = true;
+                            } else if b == b'{' {
+                                depth += 1;
+                            } else if b == b'}' {
+                                depth -= 1;
+                            }
+                        }
+                        cur_bytes.extend_from_slice(&chunk[start..idx]);
+                        if depth == 0 {
+                            cur_ranges.push((node_start, cur_bytes.len()));
+                            if cur_bytes.len() >= LEGACY_PACK_BATCH_BYTES {
+                                let bytes = std::mem::replace(
+                                    &mut cur_bytes,
+                                    Vec::with_capacity(LEGACY_PACK_BATCH_BYTES + 64 * 1024),
+                                );
+                                let ranges =
+                                    std::mem::replace(&mut cur_ranges, Vec::with_capacity(512));
+                                tx.send(LegacyNodeBatch { bytes, ranges }).ok()?;
+                            }
+                        }
+                    }
+                }
+                reader.consume(idx);
+                if finished_array {
+                    break;
+                }
+            }
+
+            if !cur_ranges.is_empty() {
+                tx.send(LegacyNodeBatch {
+                    bytes: cur_bytes,
+                    ranges: cur_ranges,
+                })
+                .ok()?;
+            }
+            drop(tx);
+
+            let mut saw_close_brace = false;
+            loop {
+                let chunk = reader.fill_buf().ok()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for &b in chunk {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b'}' && !saw_close_brace {
+                        saw_close_brace = true;
+                    } else {
+                        return None;
+                    }
+                }
+                let n = chunk.len();
+                reader.consume(n);
+            }
+            saw_close_brace.then_some(())
+        })();
+
+        let mut parts = Vec::with_capacity(handles.len());
+        let mut all_ok = scan_res.is_some();
+        for handle in handles {
+            match handle.join().ok().flatten() {
+                Some(part) => parts.push(part),
+                None => all_ok = false,
+            }
+        }
+        (all_ok, parts)
+    });
+
+    if !scan_ok {
+        return None;
+    }
+
+    let mut shards: [Vec<Vec<PrehashedMerkleEntry<SemanticNode>>>; 16] =
+        std::array::from_fn(|_| Vec::new());
+    let mut aux_meta = GraphAuxMeta::default();
+    for (local_buckets, local_aux) in partials {
+        aux_meta.merge(local_aux);
+        for (dst, src) in shards.iter_mut().zip(local_buckets) {
+            if !src.is_empty() {
+                dst.push(src);
+            }
+        }
+    }
+
+    Some(
+        SemanticGraph::from_prehashed_shards(shards, aux_meta, fast_sha512)
+            .with_store_root(store_root),
+    )
 }
 
 fn try_read_canonical_full_pack_fast(path: &Path) -> Option<LoadedCheckpointPack> {
@@ -2243,6 +2564,9 @@ impl ContentObjectStore {
         if !path.exists() {
             return Ok(None);
         }
+        if let Some(cp) = try_read_canonical_base_checkpoint_meta_fast(&path) {
+            return Ok(Some(cp));
+        }
         let (cp, skipped_headers) = read_checkpoint_streaming(&path, true)?;
         if cp.base_checkpoint.is_some() && skipped_headers {
             return self.load_raw_checkpoint(name);
@@ -2331,11 +2655,82 @@ impl ContentObjectStore {
         Ok(Some(graph))
     }
 
+    fn try_hydrate_pack_direct(
+        &self,
+        pack_name: &str,
+        expected_merkle_root: &str,
+        expected_headers: Option<&BTreeMap<NodeId, NodeHeader>>,
+    ) -> Result<Option<SemanticGraph>, String> {
+        if expected_headers.is_some() {
+            return Ok(None);
+        }
+        validate_checkpoint_label(pack_name)?;
+        let path = self.checkpoints_dir.join(format!("{pack_name}.pack"));
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(None);
+        }
+        if let Some(graph) = try_hydrate_canonical_full_pack_fast(
+            &path,
+            expected_merkle_root,
+            &self.store_root,
+            |node| self.hydrate_asset(node),
+        ) {
+            if graph.merkle_root_hex() == expected_merkle_root {
+                return Ok(Some(graph));
+            }
+            return Ok(None);
+        }
+        let file_len = fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+        if file_len > 256 * 1024 {
+            return Ok(None);
+        }
+        let Some(StoredCheckpointPack::PackRef(pack_ref)) = read_stored_pack_streaming(&path)? else {
+            return Ok(None);
+        };
+        if pack_ref.merkle_root_hex != expected_merkle_root
+            || pack_ref.object_packs.len() != 1
+            || !pack_ref.extra_nodes.is_empty()
+        {
+            return Ok(None);
+        }
+        let pack_id = &pack_ref.object_packs[0];
+        if !is_valid_sha384_hex(pack_id) {
+            return Ok(None);
+        }
+        let pack_path = self.pack_path(pack_id);
+        if !pack_path.is_file() {
+            return Ok(None);
+        }
+        let Ok(graph) = read_and_build_graph_from_pack_parallel(
+            &pack_path,
+            pack_id,
+            &self.store_root,
+            |node| self.hydrate_asset(node),
+        ) else {
+            return Ok(None);
+        };
+        Ok((graph.merkle_root_hex() == expected_merkle_root).then_some(graph))
+    }
+
     fn hydrate_graph_internal(
         &self,
         manifest_name: Option<&str>,
         checkpoint: &FrontierCheckpoint,
     ) -> Result<SemanticGraph, String> {
+        let expected_headers = (!checkpoint.node_headers.is_empty())
+            .then_some(&checkpoint.node_headers);
+        if checkpoint.base_checkpoint.is_none() {
+            for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
+                if let Some(graph) = self.try_hydrate_pack_direct(
+                    label,
+                    &checkpoint.merkle_root_hex,
+                    expected_headers,
+                )? {
+                    return Ok(graph);
+                }
+            }
+        }
+
         let packed_nodes = if let Some(base_label) = checkpoint.base_checkpoint.as_deref() {
             if checkpoint.delta_packs.is_empty() {
                 None
@@ -2349,8 +2744,6 @@ impl ContentObjectStore {
             }
         } else {
             let mut found = None;
-            let expected_headers = (!checkpoint.node_headers.is_empty())
-                .then_some(&checkpoint.node_headers);
             for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
                 found = self.try_read_pack(
                     label,

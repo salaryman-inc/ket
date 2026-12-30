@@ -111,7 +111,7 @@ pub(crate) fn load_persisted(store_root: &Path) -> Option<WitnessIndex> {
     if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
         return None;
     }
-    let index = WitnessIndex::decode_binary_file(&path).ok()?;
+    let index = WitnessIndex::decode_binary_file_with_hasher(&path, ket_crypto::fast_sha512).ok()?;
     if index.has_uncacheable_plugin() {
         return None;
     }

@@ -35,9 +35,9 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{mpsc, Arc, OnceLock, RwLock};
 use std::thread;
 
 const INDEX_MAGIC: &[u8; 8] = b"KETSIDX1";
@@ -1558,7 +1558,7 @@ impl BaseSegment {
     }
 
     fn load_from_file(path: &Path) -> Option<Self> {
-        let mut r = HashingFileReader::open(path, *INDEX_MAGIC)?;
+        let mut r = StreamingFastHashReader::open(path, *INDEX_MAGIC)?;
 
         let version = r.read_u32()?;
         if version != FORMAT_VERSION {
@@ -1569,23 +1569,23 @@ impl BaseSegment {
         let bitset_word_len = doc_count.div_ceil(64);
         let arena_len = usize::try_from(r.read_u64()?).ok()?;
         let string_arena = r.read_vec(arena_len)?;
+        let arena_str = std::str::from_utf8(&string_arena).ok()?;
 
-        if doc_count.checked_mul(33)? > r.remaining() {
-            return None;
-        }
+        let docs_byte_len = doc_count.checked_mul(33)?;
+        let docs_bytes = r.read_vec(docs_byte_len)?;
         let mut docs = Vec::with_capacity(doc_count);
-        for _ in 0..doc_count {
-            let node_id_off = r.read_u32()?;
-            let node_id_len = r.read_u32()?;
-            let name_off = r.read_u32()?;
-            let name_len = r.read_u32()?;
-            let module_idx = r.read_u32()?;
-            let file_idx = r.read_u32()?;
-            let kind_bits = r.read_u32()?;
-            let scope_idx = r.read_u32()?;
-            let flags = r.read_u8()?;
-            check_arena_str(&string_arena, node_id_off, node_id_len)?;
-            check_arena_str(&string_arena, name_off, name_len)?;
+        for chunk in docs_bytes.as_chunks::<33>().0 {
+            let node_id_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let node_id_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let name_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let name_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let module_idx = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let file_idx = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+            let kind_bits = u32::from_le_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
+            let scope_idx = u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
+            let flags = chunk[32];
+            check_arena_str_utf8(arena_str, node_id_off, node_id_len)?;
+            check_arena_str_utf8(arena_str, name_off, name_len)?;
             docs.push(BaseDocMeta {
                 node_id_off,
                 node_id_len,
@@ -1598,22 +1598,21 @@ impl BaseSegment {
                 flags,
             });
         }
+        drop(docs_bytes);
 
         let mod_count = r.read_u32()? as usize;
-        if mod_count.checked_mul(25)? > r.remaining() {
-            return None;
-        }
+        let mods_bytes = r.read_vec(mod_count.checked_mul(25)?)?;
         let mut modules = Vec::with_capacity(mod_count);
-        for _ in 0..mod_count {
-            let raw_off = r.read_u32()?;
-            let raw_len = r.read_u32()?;
-            let slash_off = r.read_u32()?;
-            let slash_len = r.read_u32()?;
-            let doc_ids_off = r.read_u32()?;
-            let doc_ids_len = r.read_u32()?;
-            let has_module_acl_nodes = r.read_u8()? != 0;
-            check_arena_str(&string_arena, raw_off, raw_len)?;
-            check_arena_str(&string_arena, slash_off, slash_len)?;
+        for chunk in mods_bytes.as_chunks::<25>().0 {
+            let raw_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let raw_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let slash_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let slash_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let doc_ids_off = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let doc_ids_len = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+            let has_module_acl_nodes = chunk[24] != 0;
+            check_arena_str_utf8(arena_str, raw_off, raw_len)?;
+            check_arena_str_utf8(arena_str, slash_off, slash_len)?;
             modules.push(ModuleBucket {
                 raw_off,
                 raw_len,
@@ -1624,6 +1623,7 @@ impl BaseSegment {
                 has_module_acl_nodes,
             });
         }
+        drop(mods_bytes);
         let module_doc_ids = r.read_u32_vec()?;
         for m in &modules {
             let end = (m.doc_ids_off as usize).checked_add(m.doc_ids_len as usize)?;
@@ -1636,16 +1636,14 @@ impl BaseSegment {
         }
 
         let file_count = r.read_u32()? as usize;
-        if file_count.checked_mul(16)? > r.remaining() {
-            return None;
-        }
+        let files_bytes = r.read_vec(file_count.checked_mul(16)?)?;
         let mut files = Vec::with_capacity(file_count);
-        for _ in 0..file_count {
-            let path_off = r.read_u32()?;
-            let path_len = r.read_u32()?;
-            let doc_ids_off = r.read_u32()?;
-            let doc_ids_len = r.read_u32()?;
-            check_arena_str(&string_arena, path_off, path_len)?;
+        for chunk in files_bytes.as_chunks::<16>().0 {
+            let path_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let path_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let doc_ids_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let doc_ids_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            check_arena_str_utf8(arena_str, path_off, path_len)?;
             files.push(FileBucket {
                 path_off,
                 path_len,
@@ -1653,6 +1651,7 @@ impl BaseSegment {
                 doc_ids_len,
             });
         }
+        drop(files_bytes);
         let file_doc_ids = r.read_u32_vec()?;
         for f in &files {
             let end = (f.doc_ids_off as usize).checked_add(f.doc_ids_len as usize)?;
@@ -1665,16 +1664,15 @@ impl BaseSegment {
         }
 
         let scope_count = r.read_u32()? as usize;
-        if scope_count.checked_mul(8)? > r.remaining() {
-            return None;
-        }
+        let scopes_bytes = r.read_vec(scope_count.checked_mul(8)?)?;
         let mut scopes = Vec::with_capacity(scope_count);
-        for _ in 0..scope_count {
-            let off = r.read_u32()?;
-            let len = r.read_u32()?;
-            check_arena_str(&string_arena, off, len)?;
+        for chunk in scopes_bytes.as_chunks::<8>().0 {
+            let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            check_arena_str_utf8(arena_str, off, len)?;
             scopes.push(ScopeEntry { off, len });
         }
+        drop(scopes_bytes);
         let opaque_scope_indices = r.read_u32_vec()?;
         let secret_scope_indices = r.read_u32_vec()?;
         let opaque_doc_count = r.read_u32()?;
@@ -1711,16 +1709,17 @@ impl BaseSegment {
         }
 
         let tg_count = r.read_u32()? as usize;
-        if tg_count.checked_mul(21)? > r.remaining() {
-            return None;
-        }
+        let tg_bytes = r.read_vec(tg_count.checked_mul(21)?)?;
         let mut trigram_entries = Vec::with_capacity(tg_count);
-        for _ in 0..tg_count {
-            let trigram = r.read_u32()?;
-            let count = r.read_u32()?;
-            let is_bitset = r.read_u8()?;
-            let offset = r.read_u64()?;
-            let byte_len = r.read_u32()?;
+        for chunk in tg_bytes.as_chunks::<21>().0 {
+            let trigram = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let count = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let is_bitset = chunk[8];
+            let offset = u64::from_le_bytes([
+                chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+                chunk[16],
+            ]);
+            let byte_len = u32::from_le_bytes([chunk[17], chunk[18], chunk[19], chunk[20]]);
             trigram_entries.push(TrigramEntry {
                 trigram,
                 count,
@@ -1729,18 +1728,13 @@ impl BaseSegment {
                 byte_len,
             });
         }
+        drop(tg_bytes);
 
         let posting_len = usize::try_from(r.read_u64()?).ok()?;
         let posting_bytes = r.read_vec(posting_len)?;
 
         let bitset_len = usize::try_from(r.read_u64()?).ok()?;
-        if bitset_len.checked_mul(8)? > r.remaining() {
-            return None;
-        }
-        let mut bitset_words = Vec::with_capacity(bitset_len);
-        for _ in 0..bitset_len {
-            bitset_words.push(r.read_u64()?);
-        }
+        let bitset_words = r.read_u64_vec(bitset_len)?;
 
         if !r.finish_and_verify() {
             return None;
@@ -3495,7 +3489,7 @@ fn verify_hashed_payload(raw: &[u8], magic: [u8; 8]) -> Option<&[u8]> {
         return None;
     }
     let payload_end = raw.len() - 32;
-    let digest = Sha256::digest(&raw[..payload_end]);
+    let digest = ket_crypto::fast_sha256(&raw[..payload_end]);
     if digest.as_slice() != &raw[payload_end..] {
         return None;
     }
@@ -3527,30 +3521,51 @@ fn write_u32_vec(w: &mut impl Write, vals: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
-struct HashingFileReader {
-    reader: BufReader<File>,
-    hasher: Sha256,
+struct StreamingFastHashReader {
+    file: File,
+    tx: Option<mpsc::SyncSender<(Vec<u8>, usize)>>,
+    free_rx: mpsc::Receiver<Vec<u8>>,
+    hash_handle: Option<thread::JoinHandle<[u8; 32]>>,
+    hash_buf: Vec<u8>,
     remaining: usize,
 }
 
-impl HashingFileReader {
+const STREAM_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const STREAM_HASH_POOL_COUNT: usize = 4;
+
+impl StreamingFastHashReader {
     fn open(path: &Path, magic: [u8; 8]) -> Option<Self> {
-        let file = File::open(path).ok()?;
+        let mut file = File::open(path).ok()?;
         let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
         if file_len < magic.len() + 32 {
             return None;
         }
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut hdr = [0u8; 8];
-        reader.read_exact(&mut hdr).ok()?;
+        file.read_exact(&mut hdr).ok()?;
         if hdr != magic {
             return None;
         }
-        let mut hasher = Sha256::new();
-        hasher.update(hdr);
+        let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(STREAM_HASH_POOL_COUNT);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(STREAM_HASH_POOL_COUNT);
+        for _ in 0..STREAM_HASH_POOL_COUNT {
+            let _ = free_tx.send(vec![0u8; STREAM_HASH_CHUNK_BYTES]);
+        }
+        let hash_handle = thread::spawn(move || {
+            let mut hasher = ket_crypto::FastSha256::new();
+            hasher.update(&hdr);
+            while let Ok((buf, len)) = rx.recv() {
+                hasher.update(&buf[..len]);
+                let _ = free_tx.send(buf);
+            }
+            hasher.finalize()
+        });
+        let hash_buf = free_rx.recv().ok()?;
         Some(Self {
-            reader,
-            hasher,
+            file,
+            tx: Some(tx),
+            free_rx,
+            hash_handle: Some(hash_handle),
+            hash_buf: Vec::with_capacity(hash_buf.capacity()),
             remaining: file_len - magic.len() - 32,
         })
     }
@@ -3559,20 +3574,48 @@ impl HashingFileReader {
         self.remaining
     }
 
+    fn take_pool_buf(&self) -> Vec<u8> {
+        self.free_rx
+            .recv()
+            .unwrap_or_else(|_| vec![0u8; STREAM_HASH_CHUNK_BYTES])
+    }
+
+    fn flush_hash_buf(&mut self) {
+        if !self.hash_buf.is_empty() {
+            let len = self.hash_buf.len();
+            let mut next = self.take_pool_buf();
+            next.clear();
+            let full = std::mem::replace(&mut self.hash_buf, next);
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send((full, len));
+            }
+        }
+    }
+
+    fn feed_hash(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let space = STREAM_HASH_CHUNK_BYTES.saturating_sub(self.hash_buf.len());
+            if space == 0 {
+                self.flush_hash_buf();
+                continue;
+            }
+            let take = bytes.len().min(space);
+            self.hash_buf.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.hash_buf.len() == STREAM_HASH_CHUNK_BYTES {
+                self.flush_hash_buf();
+            }
+        }
+    }
+
     fn read_exact_hashed(&mut self, buf: &mut [u8]) -> Option<()> {
         if buf.len() > self.remaining {
             return None;
         }
-        self.reader.read_exact(buf).ok()?;
-        self.hasher.update(&*buf);
+        self.file.read_exact(buf).ok()?;
+        self.feed_hash(buf);
         self.remaining -= buf.len();
         Some(())
-    }
-
-    fn read_u8(&mut self) -> Option<u8> {
-        let mut b = [0u8; 1];
-        self.read_exact_hashed(&mut b)?;
-        Some(b[0])
     }
 
     fn read_u32(&mut self) -> Option<u32> {
@@ -3604,12 +3647,61 @@ impl HashingFileReader {
 
     fn read_u32_vec(&mut self) -> Option<Vec<u32>> {
         let len = self.read_u32()? as usize;
-        if len.checked_mul(4)? > self.remaining {
+        let byte_len = len.checked_mul(4)?;
+        if byte_len > self.remaining {
             return None;
         }
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(self.read_u32()?);
+        let mut out = vec![0u32; len];
+        let chunk_elems = STREAM_HASH_CHUNK_BYTES / 4;
+        let mut offset = 0usize;
+        while offset < len {
+            let take = (len - offset).min(chunk_elems);
+            let nbytes = take * 4;
+            let mut buf = self.take_pool_buf();
+            buf.resize(nbytes, 0);
+            self.file.read_exact(&mut buf).ok()?;
+            self.remaining -= nbytes;
+            for (dst, chunk) in out[offset..offset + take]
+                .iter_mut()
+                .zip(buf.as_chunks::<4>().0)
+            {
+                *dst = u32::from_le_bytes(*chunk);
+            }
+            self.flush_hash_buf();
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send((buf, nbytes));
+            }
+            offset += take;
+        }
+        Some(out)
+    }
+
+    fn read_u64_vec(&mut self, len: usize) -> Option<Vec<u64>> {
+        let byte_len = len.checked_mul(8)?;
+        if byte_len > self.remaining {
+            return None;
+        }
+        let mut out = vec![0u64; len];
+        let chunk_elems = STREAM_HASH_CHUNK_BYTES / 8;
+        let mut offset = 0usize;
+        while offset < len {
+            let take = (len - offset).min(chunk_elems);
+            let nbytes = take * 8;
+            let mut buf = self.take_pool_buf();
+            buf.resize(nbytes, 0);
+            self.file.read_exact(&mut buf).ok()?;
+            self.remaining -= nbytes;
+            for (dst, chunk) in out[offset..offset + take]
+                .iter_mut()
+                .zip(buf.as_chunks::<8>().0)
+            {
+                *dst = u64::from_le_bytes(*chunk);
+            }
+            self.flush_hash_buf();
+            if let Some(ref tx) = self.tx {
+                let _ = tx.send((buf, nbytes));
+            }
+            offset += take;
         }
         Some(out)
     }
@@ -3618,12 +3710,25 @@ impl HashingFileReader {
         if self.remaining != 0 {
             return false;
         }
+        self.flush_hash_buf();
+        self.tx.take();
         let mut expected = [0u8; 32];
-        if self.reader.read_exact(&mut expected).is_err() {
+        if self.file.read_exact(&mut expected).is_err() {
             return false;
         }
-        let digest = self.hasher.finalize();
-        digest.as_slice() == expected
+        self.hash_handle
+            .take()
+            .and_then(|h| h.join().ok())
+            .is_some_and(|digest| digest == expected)
+    }
+}
+
+impl Drop for StreamingFastHashReader {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.hash_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -3668,24 +3773,22 @@ impl<'a> SliceReader<'a> {
 
     fn read_u32_vec(&mut self) -> Option<Vec<u32>> {
         let len = self.read_u32()? as usize;
-        if len.checked_mul(4)? > self.remaining() {
-            return None;
-        }
-        let mut out = Vec::with_capacity(len);
-        for _ in 0..len {
-            out.push(self.read_u32()?);
+        let byte_len = len.checked_mul(4)?;
+        let bytes = self.read_bytes(byte_len)?;
+        let mut out = vec![0u32; len];
+        for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(*chunk);
         }
         Some(out)
     }
 }
 
-fn check_arena_str(arena: &[u8], off: u32, len: u32) -> Option<()> {
+fn check_arena_str_utf8(arena: &str, off: u32, len: u32) -> Option<()> {
     let start = off as usize;
     let end = start.checked_add(len as usize)?;
-    if end > arena.len() {
+    if end > arena.len() || !arena.is_char_boundary(start) || !arena.is_char_boundary(end) {
         return None;
     }
-    std::str::from_utf8(&arena[start..end]).ok()?;
     Some(())
 }
 
