@@ -149,6 +149,15 @@ impl<V> LeafNode<V> {
         }
     }
 
+    fn collect_values<'a>(&'a self, out: &mut Vec<&'a V>) {
+        out.push(self.value.as_ref());
+        if let Some(ov) = &self.overflow {
+            for (_, v) in ov.iter() {
+                out.push(v.as_ref());
+            }
+        }
+    }
+
     fn collect_all_arcs(&self, out: &mut Vec<Arc<V>>) {
         out.push(Arc::clone(&self.value));
         if let Some(ov) = &self.overflow {
@@ -371,6 +380,17 @@ impl<V> TrieNode<V> {
         }
     }
 
+    fn collect_values<'a>(&'a self, out: &mut Vec<&'a V>) {
+        match self {
+            Self::Leaf(leaf) => leaf.collect_values(out),
+            Self::Branch(branch) => {
+                for child in branch.children.iter().flatten() {
+                    child.collect_values(out);
+                }
+            }
+        }
+    }
+
     fn collect_all_arcs(&self, out: &mut Vec<Arc<V>>) {
         match self {
             Self::Leaf(leaf) => leaf.collect_all_arcs(out),
@@ -395,10 +415,31 @@ impl<V> TrieNode<V> {
     }
 }
 
+enum KeyArg<'a> {
+    Borrowed(&'a str),
+    Shared(Arc<str>),
+}
+
+impl KeyArg<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(arc) => arc,
+        }
+    }
+
+    fn into_arc(self) -> Arc<str> {
+        match self {
+            Self::Borrowed(s) => Arc::from(s),
+            Self::Shared(arc) => arc,
+        }
+    }
+}
+
 impl<V: MerkleValue> TrieNode<V> {
     fn insert_in_place(
         slot: &mut Option<Self>,
-        key: &str,
+        key: KeyArg<'_>,
         kh: [u8; 64],
         value: Arc<V>,
         depth: usize,
@@ -407,7 +448,7 @@ impl<V: MerkleValue> TrieNode<V> {
         let Some(existing) = slot else {
             let mut leaf = LeafNode {
                 key_hash: kh,
-                key: Arc::from(key),
+                key: key.into_arc(),
                 value,
                 overflow: None,
                 content_hash: [0u8; 64],
@@ -424,7 +465,7 @@ impl<V: MerkleValue> TrieNode<V> {
             Self::Leaf(leaf_arc) => {
                 if leaf_arc.key_hash == kh || depth >= 128 {
                     let leaf = Arc::make_mut(leaf_arc);
-                    leaf.upsert(key, value);
+                    leaf.upsert(key.as_str(), value);
                     match mode {
                         InsertMode::EagerHash => {
                             leaf.content_hash = leaf.compute_hash();
@@ -793,11 +834,11 @@ impl<V> MerkleNodeMap<V> {
 
     /// Iterate over all `&value` references.
     pub fn values(&self) -> std::vec::IntoIter<&V> {
-        self.entries()
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect::<Vec<_>>()
-            .into_iter()
+        let mut out = Vec::with_capacity(self.len());
+        if let Some(ref r) = self.root {
+            r.collect_values(&mut out);
+        }
+        out.into_iter()
     }
 
     /// Collect shared `Arc<V>` handles to all values in a single traversal without hashing keys.
@@ -830,7 +871,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     pub(crate) fn insert_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
         TrieNode::insert_in_place(
             &mut self.root,
-            key,
+            KeyArg::Borrowed(key),
             kh,
             Arc::new(value),
             0,
@@ -841,7 +882,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     pub(crate) fn insert_dirty_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
         TrieNode::insert_in_place(
             &mut self.root,
-            key,
+            KeyArg::Borrowed(key),
             kh,
             Arc::new(value),
             0,
@@ -861,7 +902,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         let kh = hash_key_merkle(&key);
         TrieNode::insert_in_place(
             &mut self.root,
-            &key,
+            KeyArg::Borrowed(&key),
             kh,
             Arc::new(value),
             0,
@@ -875,7 +916,19 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         let kh = hash_key_merkle(&key);
         TrieNode::insert_in_place(
             &mut self.root,
-            &key,
+            KeyArg::Borrowed(&key),
+            kh,
+            value,
+            0,
+            InsertMode::DeferredBulk,
+        );
+    }
+
+    pub(crate) fn insert_deferred_arc_key(&mut self, key: Arc<str>, value: Arc<V>) {
+        let kh = hash_key_merkle(&key);
+        TrieNode::insert_in_place(
+            &mut self.root,
+            KeyArg::Shared(key),
             kh,
             value,
             0,
@@ -971,52 +1024,610 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     }
 }
 
+const SMALL_SET_MAX: usize = 32;
+const SMALL_SET_DEMOTE: usize = 16;
+
+#[inline]
+const fn bitmap_slot(bitmap: u16, nibble: usize) -> usize {
+    let bit = 1u16 << nibble;
+    (bitmap & (bit - 1)).count_ones() as usize
+}
+
 #[derive(Debug, Clone)]
-enum FastTrieNode<V> {
-    Leaf {
+enum SetTrieNode {
+    Single {
         key_hash: u64,
-        entries: Vec<(String, Arc<V>)>,
+        key: Arc<str>,
+    },
+    Collision {
+        key_hash: u64,
+        keys: Vec<Arc<str>>,
     },
     Branch {
-        children: Box<[Option<Arc<Self>>; 16]>,
-        len: usize,
+        bitmap: u16,
+        len: u32,
+        children: Box<[Arc<Self>]>,
+    },
+}
+
+impl SetTrieNode {
+    const fn len(&self) -> usize {
+        match self {
+            Self::Single { .. } => 1,
+            Self::Collision { keys, .. } => keys.len(),
+            Self::Branch { len, .. } => *len as usize,
+        }
+    }
+
+    fn collect_keys(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Single { key, .. } => {
+                out.insert(key.to_string());
+            }
+            Self::Collision { keys, .. } => {
+                for k in keys {
+                    out.insert(k.to_string());
+                }
+            }
+            Self::Branch { children, .. } => {
+                for child in children {
+                    child.collect_keys(out);
+                }
+            }
+        }
+    }
+
+    fn collect_arcs(&self, out: &mut Vec<Arc<str>>) {
+        match self {
+            Self::Single { key, .. } => out.push(Arc::clone(key)),
+            Self::Collision { keys, .. } => {
+                for k in keys {
+                    out.push(Arc::clone(k));
+                }
+            }
+            Self::Branch { children, .. } => {
+                for child in children {
+                    child.collect_arcs(out);
+                }
+            }
+        }
+    }
+
+    fn visit_keys<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+        match self {
+            Self::Single { key, .. } => f(key),
+            Self::Collision { keys, .. } => {
+                for k in keys {
+                    f(k);
+                }
+            }
+            Self::Branch { children, .. } => {
+                for child in children {
+                    child.visit_keys(f);
+                }
+            }
+        }
+    }
+
+    fn insert(slot: &mut Option<Arc<Self>>, key: KeyArg<'_>, kh: u64, depth: usize) -> bool {
+        let Some(existing_arc) = slot else {
+            *slot = Some(Arc::new(Self::Single {
+                key_hash: kh,
+                key: key.into_arc(),
+            }));
+            return true;
+        };
+
+        let existing_mut = Arc::make_mut(existing_arc);
+        match existing_mut {
+            Self::Single {
+                key_hash,
+                key: existing_key,
+            } => {
+                if *key_hash == kh && &**existing_key == key.as_str() {
+                    return false;
+                }
+                if *key_hash == kh || depth >= 16 {
+                    let old_key = Arc::clone(existing_key);
+                    *existing_mut = Self::Collision {
+                        key_hash: *key_hash,
+                        keys: vec![old_key, key.into_arc()],
+                    };
+                    return true;
+                }
+                let old_kh = *key_hash;
+                let old_node = Arc::new(Self::Single {
+                    key_hash: old_kh,
+                    key: Arc::clone(existing_key),
+                });
+                let old_nibble = nibble_at_u64(old_kh, depth);
+                let new_nibble = nibble_at_u64(kh, depth);
+                if old_nibble == new_nibble {
+                    let mut child_slot = Some(old_node);
+                    Self::insert(&mut child_slot, key, kh, depth + 1);
+                    let child = child_slot.expect("non-empty child");
+                    let len = child.len() as u32;
+                    *existing_mut = Self::Branch {
+                        bitmap: 1u16 << old_nibble,
+                        len,
+                        children: vec![child].into_boxed_slice(),
+                    };
+                } else {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                    });
+                    let bitmap = (1u16 << old_nibble) | (1u16 << new_nibble);
+                    let children = if old_nibble < new_nibble {
+                        vec![old_node, new_node].into_boxed_slice()
+                    } else {
+                        vec![new_node, old_node].into_boxed_slice()
+                    };
+                    *existing_mut = Self::Branch {
+                        bitmap,
+                        len: 2,
+                        children,
+                    };
+                }
+                true
+            }
+            Self::Collision { key_hash, keys } => {
+                if *key_hash == kh || depth >= 16 {
+                    if keys.iter().any(|k| &**k == key.as_str()) {
+                        return false;
+                    }
+                    keys.push(key.into_arc());
+                    return true;
+                }
+                let old_kh = *key_hash;
+                let old_keys = std::mem::take(keys);
+                let old_len = old_keys.len();
+                let old_node = Arc::new(Self::Collision {
+                    key_hash: old_kh,
+                    keys: old_keys,
+                });
+                let old_nibble = nibble_at_u64(old_kh, depth);
+                let new_nibble = nibble_at_u64(kh, depth);
+                if old_nibble == new_nibble {
+                    let mut child_slot = Some(old_node);
+                    Self::insert(&mut child_slot, key, kh, depth + 1);
+                    let child = child_slot.expect("non-empty child");
+                    let len = child.len() as u32;
+                    *existing_mut = Self::Branch {
+                        bitmap: 1u16 << old_nibble,
+                        len,
+                        children: vec![child].into_boxed_slice(),
+                    };
+                } else {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                    });
+                    let bitmap = (1u16 << old_nibble) | (1u16 << new_nibble);
+                    let children = if old_nibble < new_nibble {
+                        vec![old_node, new_node].into_boxed_slice()
+                    } else {
+                        vec![new_node, old_node].into_boxed_slice()
+                    };
+                    *existing_mut = Self::Branch {
+                        bitmap,
+                        len: (old_len + 1) as u32,
+                        children,
+                    };
+                }
+                true
+            }
+            Self::Branch {
+                bitmap,
+                len,
+                children,
+            } => {
+                let nibble = nibble_at_u64(kh, depth);
+                let bit = 1u16 << nibble;
+                let pos = bitmap_slot(*bitmap, nibble);
+                if (*bitmap & bit) != 0 {
+                    let mut child_slot = Some(Arc::clone(&children[pos]));
+                    let inserted = Self::insert(&mut child_slot, key, kh, depth + 1);
+                    if inserted {
+                        children[pos] = child_slot.expect("non-empty child after insert");
+                        *len += 1;
+                    }
+                    inserted
+                } else {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                    });
+                    let mut next = Vec::with_capacity(children.len() + 1);
+                    next.extend(children[..pos].iter().cloned());
+                    next.push(new_node);
+                    next.extend(children[pos..].iter().cloned());
+                    *children = next.into_boxed_slice();
+                    *bitmap |= bit;
+                    *len += 1;
+                    true
+                }
+            }
+        }
+    }
+
+    fn remove(slot: &mut Option<Arc<Self>>, key: &str, kh: u64, depth: usize) -> bool {
+        let Some(existing_arc) = slot else {
+            return false;
+        };
+        let existing_mut = Arc::make_mut(existing_arc);
+        match existing_mut {
+            Self::Single {
+                key_hash,
+                key: existing_key,
+            } => {
+                if *key_hash == kh && &**existing_key == key {
+                    *slot = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Collision { key_hash, keys } => {
+                if *key_hash != kh {
+                    return false;
+                }
+                let Some(pos) = keys.iter().position(|k| &**k == key) else {
+                    return false;
+                };
+                keys.remove(pos);
+                if keys.is_empty() {
+                    *slot = None;
+                } else if keys.len() == 1 {
+                    let remaining = keys.pop().expect("single remaining key");
+                    *existing_mut = Self::Single {
+                        key_hash: *key_hash,
+                        key: remaining,
+                    };
+                }
+                true
+            }
+            Self::Branch {
+                bitmap,
+                len,
+                children,
+            } => {
+                let nibble = nibble_at_u64(kh, depth);
+                let bit = 1u16 << nibble;
+                if (*bitmap & bit) == 0 {
+                    return false;
+                }
+                let pos = bitmap_slot(*bitmap, nibble);
+                let mut child_slot = Some(Arc::clone(&children[pos]));
+                let removed = Self::remove(&mut child_slot, key, kh, depth + 1);
+                if !removed {
+                    return false;
+                }
+                *len -= 1;
+                if let Some(updated_child) = child_slot {
+                    children[pos] = updated_child;
+                } else if children.len() == 1 {
+                    *slot = None;
+                    return true;
+                } else {
+                    let mut next = Vec::with_capacity(children.len() - 1);
+                    next.extend(children[..pos].iter().cloned());
+                    next.extend(children[pos + 1..].iter().cloned());
+                    *children = next.into_boxed_slice();
+                    *bitmap &= !bit;
+                    if children.len() == 1
+                        && matches!(children[0].as_ref(), Self::Single { .. } | Self::Collision { .. })
+                    {
+                        let only = Arc::clone(&children[0]);
+                        *slot = Some(only);
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+enum PersistentSetInner {
+    #[default]
+    Empty,
+    One(Arc<str>),
+    Small(Arc<[Arc<str>]>),
+    Large(Arc<SetTrieNode>),
+}
+
+/// Compact persistent string set with `O(1)` structural-sharing `Clone` and shared `Arc<str>` keys.
+///
+/// Single-element sets incur zero extra heap allocation, small sets (`<= 32`) use a single sorted
+/// contiguous `Arc<[Arc<str>]>` slice, and larger sets promote to a bitmap-indexed HAMT.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PersistentSet {
+    inner: PersistentSetInner,
+}
+
+impl PersistentSet {
+    pub(crate) const fn new() -> Self {
+        Self {
+            inner: PersistentSetInner::Empty,
+        }
+    }
+
+    pub(crate) const fn one(key: Arc<str>) -> Self {
+        Self {
+            inner: PersistentSetInner::One(key),
+        }
+    }
+
+    pub(crate) fn from_sorted_unique(mut keys: Vec<Arc<str>>) -> Self {
+        match keys.len() {
+            0 => Self::new(),
+            1 => Self::one(keys.pop().expect("single key")),
+            n if n <= SMALL_SET_MAX => Self {
+                inner: PersistentSetInner::Small(Arc::from(keys)),
+            },
+            _ => {
+                let mut root = None;
+                for key in keys {
+                    let kh = hash_key_fast(&key);
+                    SetTrieNode::insert(&mut root, KeyArg::Shared(key), kh, 0);
+                }
+                Self {
+                    inner: root.map_or(PersistentSetInner::Empty, PersistentSetInner::Large),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.inner {
+            PersistentSetInner::Empty => 0,
+            PersistentSetInner::One(_) => 1,
+            PersistentSetInner::Small(s) => s.len(),
+            PersistentSetInner::Large(root) => root.len(),
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self.inner, PersistentSetInner::Empty)
+    }
+
+    pub(crate) fn insert_arc(&mut self, key: Arc<str>) -> bool {
+        self.insert_arg(KeyArg::Shared(key))
+    }
+
+    pub(crate) fn insert(&mut self, key: &str) -> bool {
+        self.insert_arg(KeyArg::Borrowed(key))
+    }
+
+    fn insert_arg(&mut self, key: KeyArg<'_>) -> bool {
+        match &mut self.inner {
+            PersistentSetInner::Empty => {
+                self.inner = PersistentSetInner::One(key.into_arc());
+                true
+            }
+            PersistentSetInner::One(existing) => {
+                if &**existing == key.as_str() {
+                    return false;
+                }
+                let a = Arc::clone(existing);
+                let b = key.into_arc();
+                let pair = if *a < *b { [a, b] } else { [b, a] };
+                self.inner = PersistentSetInner::Small(Arc::from(pair));
+                true
+            }
+            PersistentSetInner::Small(slice) => {
+                let s = key.as_str();
+                match slice.binary_search_by(|item| item.as_ref().cmp(s)) {
+                    Ok(_) => false,
+                    Err(pos) => {
+                        if slice.len() < SMALL_SET_MAX {
+                            let mut next = Vec::with_capacity(slice.len() + 1);
+                            next.extend(slice[..pos].iter().cloned());
+                            next.push(key.into_arc());
+                            next.extend(slice[pos..].iter().cloned());
+                            self.inner = PersistentSetInner::Small(Arc::from(next));
+                        } else {
+                            let mut root = None;
+                            for existing in slice.iter() {
+                                let kh = hash_key_fast(existing);
+                                SetTrieNode::insert(
+                                    &mut root,
+                                    KeyArg::Shared(Arc::clone(existing)),
+                                    kh,
+                                    0,
+                                );
+                            }
+                            let kh = hash_key_fast(key.as_str());
+                            SetTrieNode::insert(&mut root, key, kh, 0);
+                            self.inner = PersistentSetInner::Large(root.expect("non-empty root"));
+                        }
+                        true
+                    }
+                }
+            }
+            PersistentSetInner::Large(root) => {
+                let kh = hash_key_fast(key.as_str());
+                let mut slot = Some(Arc::clone(root));
+                let inserted = SetTrieNode::insert(&mut slot, key, kh, 0);
+                if inserted {
+                    *root = slot.expect("non-empty root after insert");
+                }
+                inserted
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        match &mut self.inner {
+            PersistentSetInner::Empty => false,
+            PersistentSetInner::One(existing) => {
+                if &**existing == key {
+                    self.inner = PersistentSetInner::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            PersistentSetInner::Small(slice) => {
+                let Ok(pos) = slice.binary_search_by(|item| item.as_ref().cmp(key)) else {
+                    return false;
+                };
+                if slice.len() == 2 {
+                    self.inner = PersistentSetInner::One(Arc::clone(&slice[1 - pos]));
+                } else {
+                    let mut next = Vec::with_capacity(slice.len() - 1);
+                    next.extend(slice[..pos].iter().cloned());
+                    next.extend(slice[pos + 1..].iter().cloned());
+                    self.inner = PersistentSetInner::Small(Arc::from(next));
+                }
+                true
+            }
+            PersistentSetInner::Large(root) => {
+                let kh = hash_key_fast(key);
+                let mut slot = Some(Arc::clone(root));
+                let removed = SetTrieNode::remove(&mut slot, key, kh, 0);
+                if !removed {
+                    return false;
+                }
+                match slot {
+                    None => self.inner = PersistentSetInner::Empty,
+                    Some(next_root) if next_root.len() <= SMALL_SET_DEMOTE => {
+                        let mut arcs = Vec::with_capacity(next_root.len());
+                        next_root.collect_arcs(&mut arcs);
+                        arcs.sort_unstable();
+                        self.inner = Self::from_sorted_unique(arcs).inner;
+                    }
+                    Some(next_root) => {
+                        *root = next_root;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub(crate) fn keys_sorted(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match &self.inner {
+            PersistentSetInner::Empty => {}
+            PersistentSetInner::One(k) => {
+                out.insert(k.to_string());
+            }
+            PersistentSetInner::Small(slice) => {
+                for k in slice.iter() {
+                    out.insert(k.to_string());
+                }
+            }
+            PersistentSetInner::Large(root) => {
+                root.collect_keys(&mut out);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn visit_keys<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        match &self.inner {
+            PersistentSetInner::Empty => {}
+            PersistentSetInner::One(k) => f(k),
+            PersistentSetInner::Small(slice) => {
+                for k in slice.iter() {
+                    f(k);
+                }
+            }
+            PersistentSetInner::Large(root) => {
+                root.visit_keys(&mut f);
+            }
+        }
+    }
+
+    pub(crate) fn visit_keys_sorted<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        match &self.inner {
+            PersistentSetInner::Empty => {}
+            PersistentSetInner::One(k) => f(k),
+            PersistentSetInner::Small(slice) => {
+                for k in slice.iter() {
+                    f(k);
+                }
+            }
+            PersistentSetInner::Large(root) => {
+                let mut refs: Vec<&'a str> = Vec::with_capacity(root.len());
+                root.visit_keys(&mut |k| refs.push(k));
+                refs.sort_unstable();
+                for k in refs {
+                    f(k);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FastTrieNode<V> {
+    Single {
+        key_hash: u64,
+        key: Arc<str>,
+        value: V,
+    },
+    Collision {
+        key_hash: u64,
+        entries: Vec<(Arc<str>, V)>,
+    },
+    Branch {
+        bitmap: u16,
+        len: u32,
+        children: Box<[Arc<Self>]>,
     },
 }
 
 impl<V> FastTrieNode<V> {
     const fn len(&self) -> usize {
         match self {
-            Self::Leaf { entries, .. } => entries.len(),
-            Self::Branch { len, .. } => *len,
+            Self::Single { .. } => 1,
+            Self::Collision { entries, .. } => entries.len(),
+            Self::Branch { len, .. } => *len as usize,
         }
     }
 
-    fn get(&self, key: &str, kh: u64, depth: usize) -> Option<&Arc<V>> {
+    fn get(&self, key: &str, kh: u64, depth: usize) -> Option<&V> {
         match self {
-            Self::Leaf { key_hash, entries } => {
+            Self::Single {
+                key_hash,
+                key: existing,
+                value,
+            } => (*key_hash == kh && &**existing == key).then_some(value),
+            Self::Collision { key_hash, entries } => {
                 if *key_hash != kh {
                     return None;
                 }
-                entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+                entries.iter().find(|(k, _)| &**k == key).map(|(_, v)| v)
             }
-            Self::Branch { children, .. } => {
-                let idx = nibble_at_u64(kh, depth);
-                children[idx]
-                    .as_ref()
-                    .and_then(|c| c.get(key, kh, depth + 1))
+            Self::Branch {
+                bitmap, children, ..
+            } => {
+                let nibble = nibble_at_u64(kh, depth);
+                let bit = 1u16 << nibble;
+                if (*bitmap & bit) == 0 {
+                    return None;
+                }
+                let slot = bitmap_slot(*bitmap, nibble);
+                children[slot].get(key, kh, depth + 1)
             }
         }
     }
 
     fn collect_keys(&self, out: &mut BTreeSet<String>) {
         match self {
-            Self::Leaf { entries, .. } => {
+            Self::Single { key, .. } => {
+                out.insert(key.to_string());
+            }
+            Self::Collision { entries, .. } => {
                 for (k, _) in entries {
-                    out.insert(k.clone());
+                    out.insert(k.to_string());
                 }
             }
             Self::Branch { children, .. } => {
-                for child in children.iter().flatten() {
+                for child in children {
                     child.collect_keys(out);
                 }
             }
@@ -1025,13 +1636,14 @@ impl<V> FastTrieNode<V> {
 
     fn visit_keys<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
         match self {
-            Self::Leaf { entries, .. } => {
+            Self::Single { key, .. } => f(key),
+            Self::Collision { entries, .. } => {
                 for (k, _) in entries {
-                    f(k.as_str());
+                    f(k);
                 }
             }
             Self::Branch { children, .. } => {
-                for child in children.iter().flatten() {
+                for child in children {
                     child.visit_keys(f);
                 }
             }
@@ -1039,21 +1651,26 @@ impl<V> FastTrieNode<V> {
     }
 }
 
+pub(crate) enum EntryAction<V> {
+    Keep,
+    Remove,
+    Insert(V),
+}
+
 impl<V: Clone> FastTrieNode<V> {
-    fn mutate_entry(
+    fn update_in_place(
         slot: &mut Option<Arc<Self>>,
-        key: String,
+        key: KeyArg<'_>,
         kh: u64,
         depth: usize,
-        mutate_fn: &mut dyn FnMut(&mut Option<Arc<V>>),
+        update_fn: &mut dyn FnMut(Option<&mut V>) -> EntryAction<V>,
     ) {
         let Some(existing_arc) = slot else {
-            let mut val: Option<Arc<V>> = None;
-            mutate_fn(&mut val);
-            if let Some(v) = val {
-                *slot = Some(Arc::new(Self::Leaf {
+            if let EntryAction::Insert(v) = update_fn(None) {
+                *slot = Some(Arc::new(Self::Single {
                     key_hash: kh,
-                    entries: vec![(key, v)],
+                    key: key.into_arc(),
+                    value: v,
                 }));
             }
             return;
@@ -1061,63 +1678,279 @@ impl<V: Clone> FastTrieNode<V> {
 
         let existing_mut = Arc::make_mut(existing_arc);
         match existing_mut {
-            Self::Leaf { key_hash, entries } => {
-                if *key_hash == kh || depth >= 16 {
-                    if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
-                        let mut val = Some(Arc::clone(&entries[pos].1));
-                        mutate_fn(&mut val);
-                        if let Some(next_v) = val {
-                            entries[pos].1 = next_v;
-                        } else {
-                            entries.remove(pos);
+            Self::Single {
+                key_hash,
+                key: existing_key,
+                value,
+            } => {
+                if *key_hash == kh && &**existing_key == key.as_str() {
+                    match update_fn(Some(value)) {
+                        EntryAction::Keep => {}
+                        EntryAction::Remove => {
+                            *slot = None;
                         }
-                    } else {
-                        let mut val = None;
-                        mutate_fn(&mut val);
-                        if let Some(v) = val {
-                            entries.push((key, v));
+                        EntryAction::Insert(v) => {
+                            *value = v;
                         }
-                    }
-                    if entries.is_empty() {
-                        *slot = None;
                     }
                     return;
                 }
-
-                let mut probe = None;
-                mutate_fn(&mut probe);
-                let Some(new_v) = probe else {
+                let EntryAction::Insert(new_v) = update_fn(None) else {
                     return;
                 };
-
+                if *key_hash == kh || depth >= 16 {
+                    let old_key = Arc::clone(existing_key);
+                    let old_val = value.clone();
+                    *existing_mut = Self::Collision {
+                        key_hash: *key_hash,
+                        entries: vec![(old_key, old_val), (key.into_arc(), new_v)],
+                    };
+                    return;
+                }
                 let old_kh = *key_hash;
-                let old_leaf = Self::Leaf {
+                let old_node = Arc::new(Self::Single {
                     key_hash: old_kh,
-                    entries: std::mem::take(entries),
-                };
-                let mut children: Box<[Option<Arc<Self>>; 16]> =
-                    Box::new(std::array::from_fn(|_| None));
-                let old_idx = nibble_at_u64(old_kh, depth);
-                children[old_idx] = Some(Arc::new(old_leaf));
-                let new_idx = nibble_at_u64(kh, depth);
-                let mut inserted = Some(new_v);
-                Self::mutate_entry(&mut children[new_idx], key, kh, depth + 1, &mut |dst| {
-                    *dst = inserted.take();
+                    key: Arc::clone(existing_key),
+                    value: value.clone(),
                 });
-                let len = children.iter().flatten().map(|c| c.len()).sum();
-                *existing_mut = Self::Branch { children, len };
+                let old_nibble = nibble_at_u64(old_kh, depth);
+                let new_nibble = nibble_at_u64(kh, depth);
+                if old_nibble == new_nibble {
+                    let mut child_slot = Some(old_node);
+                    let mut inserted = Some(new_v);
+                    Self::update_in_place(&mut child_slot, key, kh, depth + 1, &mut |_| {
+                        inserted
+                            .take()
+                            .map_or(EntryAction::Keep, EntryAction::Insert)
+                    });
+                    let child = child_slot.expect("non-empty child");
+                    let len = child.len() as u32;
+                    *existing_mut = Self::Branch {
+                        bitmap: 1u16 << old_nibble,
+                        len,
+                        children: vec![child].into_boxed_slice(),
+                    };
+                } else {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                        value: new_v,
+                    });
+                    let bitmap = (1u16 << old_nibble) | (1u16 << new_nibble);
+                    let children = if old_nibble < new_nibble {
+                        vec![old_node, new_node].into_boxed_slice()
+                    } else {
+                        vec![new_node, old_node].into_boxed_slice()
+                    };
+                    *existing_mut = Self::Branch {
+                        bitmap,
+                        len: 2,
+                        children,
+                    };
+                }
             }
-            Self::Branch { children, len } => {
-                let idx = nibble_at_u64(kh, depth);
-                let prev_len = children[idx].as_ref().map_or(0, |c| c.len());
-                Self::mutate_entry(&mut children[idx], key, kh, depth + 1, mutate_fn);
-                let next_len = children[idx].as_ref().map_or(0, |c| c.len());
-                *len = *len - prev_len + next_len;
-                if *len == 0 {
-                    *slot = None;
+            Self::Collision { key_hash, entries } => {
+                if *key_hash == kh || depth >= 16 {
+                    if let Some(pos) = entries.iter().position(|(k, _)| &**k == key.as_str()) {
+                        match update_fn(Some(&mut entries[pos].1)) {
+                            EntryAction::Keep => {}
+                            EntryAction::Insert(v) => {
+                                entries[pos].1 = v;
+                            }
+                            EntryAction::Remove => {
+                                entries.remove(pos);
+                                if entries.is_empty() {
+                                    *slot = None;
+                                } else if entries.len() == 1 {
+                                    let (k, v) = entries.pop().expect("single remaining entry");
+                                    *existing_mut = Self::Single {
+                                        key_hash: *key_hash,
+                                        key: k,
+                                        value: v,
+                                    };
+                                }
+                            }
+                        }
+                    } else if let EntryAction::Insert(new_v) = update_fn(None) {
+                        entries.push((key.into_arc(), new_v));
+                    }
+                    return;
+                }
+                let EntryAction::Insert(new_v) = update_fn(None) else {
+                    return;
+                };
+                let old_kh = *key_hash;
+                let old_entries = std::mem::take(entries);
+                let old_len = old_entries.len();
+                let old_node = Arc::new(Self::Collision {
+                    key_hash: old_kh,
+                    entries: old_entries,
+                });
+                let old_nibble = nibble_at_u64(old_kh, depth);
+                let new_nibble = nibble_at_u64(kh, depth);
+                if old_nibble == new_nibble {
+                    let mut child_slot = Some(old_node);
+                    let mut inserted = Some(new_v);
+                    Self::update_in_place(&mut child_slot, key, kh, depth + 1, &mut |_| {
+                        inserted
+                            .take()
+                            .map_or(EntryAction::Keep, EntryAction::Insert)
+                    });
+                    let child = child_slot.expect("non-empty child");
+                    let len = child.len() as u32;
+                    *existing_mut = Self::Branch {
+                        bitmap: 1u16 << old_nibble,
+                        len,
+                        children: vec![child].into_boxed_slice(),
+                    };
+                } else {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                        value: new_v,
+                    });
+                    let bitmap = (1u16 << old_nibble) | (1u16 << new_nibble);
+                    let children = if old_nibble < new_nibble {
+                        vec![old_node, new_node].into_boxed_slice()
+                    } else {
+                        vec![new_node, old_node].into_boxed_slice()
+                    };
+                    *existing_mut = Self::Branch {
+                        bitmap,
+                        len: (old_len + 1) as u32,
+                        children,
+                    };
+                }
+            }
+            Self::Branch {
+                bitmap,
+                len,
+                children,
+            } => {
+                let nibble = nibble_at_u64(kh, depth);
+                let bit = 1u16 << nibble;
+                let pos = bitmap_slot(*bitmap, nibble);
+                if (*bitmap & bit) != 0 {
+                    let prev_len = children[pos].len();
+                    let mut child_slot = Some(Arc::clone(&children[pos]));
+                    Self::update_in_place(&mut child_slot, key, kh, depth + 1, update_fn);
+                    let next_len = child_slot.as_ref().map_or(0, |c| c.len());
+                    *len = (*len as usize - prev_len + next_len) as u32;
+                    if let Some(updated) = child_slot {
+                        children[pos] = updated;
+                    } else if children.len() == 1 {
+                        *slot = None;
+                    } else {
+                        let mut next = Vec::with_capacity(children.len() - 1);
+                        next.extend(children[..pos].iter().cloned());
+                        next.extend(children[pos + 1..].iter().cloned());
+                        *children = next.into_boxed_slice();
+                        *bitmap &= !bit;
+                        if children.len() == 1
+                            && matches!(
+                                children[0].as_ref(),
+                                Self::Single { .. } | Self::Collision { .. }
+                            )
+                        {
+                            let only = Arc::clone(&children[0]);
+                            *slot = Some(only);
+                        }
+                    }
+                } else if let EntryAction::Insert(new_v) = update_fn(None) {
+                    let new_node = Arc::new(Self::Single {
+                        key_hash: kh,
+                        key: key.into_arc(),
+                        value: new_v,
+                    });
+                    let mut next = Vec::with_capacity(children.len() + 1);
+                    next.extend(children[..pos].iter().cloned());
+                    next.push(new_node);
+                    next.extend(children[pos..].iter().cloned());
+                    *children = next.into_boxed_slice();
+                    *bitmap |= bit;
+                    *len += 1;
                 }
             }
         }
+    }
+}
+
+/// Internal bitmap-indexed persistent HAMT storing `V` inline without an extra `Arc<V>` hop.
+pub(crate) struct FastMap<V> {
+    root: Option<Arc<FastTrieNode<V>>>,
+}
+
+impl<V> Clone for FastMap<V> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+        }
+    }
+}
+
+impl<V> Default for FastMap<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> fmt::Debug for FastMap<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FastMap").field("len", &self.len()).finish()
+    }
+}
+
+impl<V> FastMap<V> {
+    pub(crate) const fn new() -> Self {
+        Self { root: None }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.root.as_ref().map_or(0, |r| r.len())
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&V> {
+        let kh = hash_key_fast(key);
+        self.root.as_ref().and_then(|r| r.get(key, kh, 0))
+    }
+
+    pub(crate) fn keys_sorted(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(ref r) = self.root {
+            r.collect_keys(&mut out);
+        }
+        out
+    }
+
+    pub(crate) fn visit_keys<'a>(&'a self, mut f: impl FnMut(&'a str)) {
+        if let Some(ref r) = self.root {
+            r.visit_keys(&mut f);
+        }
+    }
+}
+
+impl<V: Clone> FastMap<V> {
+    pub(crate) fn insert_arc(&mut self, key: Arc<str>, value: V) {
+        let kh = hash_key_fast(&key);
+        let mut val_slot = Some(value);
+        FastTrieNode::update_in_place(&mut self.root, KeyArg::Shared(key), kh, 0, &mut |_| {
+            val_slot
+                .take()
+                .map_or(EntryAction::Keep, EntryAction::Insert)
+        });
+    }
+
+    pub(crate) fn update_entry(
+        &mut self,
+        key: &str,
+        mut update_fn: impl FnMut(Option<&mut V>) -> EntryAction<V>,
+    ) {
+        let kh = hash_key_fast(key);
+        FastTrieNode::update_in_place(&mut self.root, KeyArg::Borrowed(key), kh, 0, &mut update_fn);
     }
 }
 
@@ -1127,13 +1960,13 @@ impl<V: Clone> FastTrieNode<V> {
 /// Cloning is `O(1)` via structural sharing, updates use `Arc::make_mut` in-place mutation
 /// when uniquely owned, and zero cryptographic hashing is spent on derived index buckets.
 pub struct PersistentMap<V> {
-    root: Option<Arc<FastTrieNode<V>>>,
+    inner: FastMap<Arc<V>>,
 }
 
 impl<V> Clone for PersistentMap<V> {
     fn clone(&self) -> Self {
         Self {
-            root: self.root.clone(),
+            inner: self.inner.clone(),
         }
     }
 }
@@ -1155,42 +1988,34 @@ impl<V> fmt::Debug for PersistentMap<V> {
 impl<V> PersistentMap<V> {
     /// Create an empty `PersistentMap`.
     pub const fn new() -> Self {
-        Self { root: None }
+        Self {
+            inner: FastMap::new(),
+        }
     }
 
     /// Number of stored keys in `O(1)`.
     pub fn len(&self) -> usize {
-        self.root.as_ref().map_or(0, |r| r.len())
+        self.inner.len()
     }
 
     /// Returns `true` if empty.
     pub const fn is_empty(&self) -> bool {
-        self.root.is_none()
+        self.inner.is_empty()
     }
 
     /// Lookup a value by key in `O(log_16 N)`.
     pub fn get(&self, key: &str) -> Option<&V> {
-        let kh = hash_key_fast(key);
-        self.root
-            .as_ref()
-            .and_then(|r| r.get(key, kh, 0))
-            .map(Arc::as_ref)
+        self.inner.get(key).map(Arc::as_ref)
     }
 
     /// Collect all keys in sorted order.
     pub fn keys_sorted(&self) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
-        if let Some(ref r) = self.root {
-            r.collect_keys(&mut out);
-        }
-        out
+        self.inner.keys_sorted()
     }
 
     /// Visit every stored key without allocating a temporary collection.
-    pub fn visit_keys<'a>(&'a self, mut f: impl FnMut(&'a str)) {
-        if let Some(ref r) = self.root {
-            r.visit_keys(&mut f);
-        }
+    pub fn visit_keys<'a>(&'a self, f: impl FnMut(&'a str)) {
+        self.inner.visit_keys(f);
     }
 }
 
@@ -1218,8 +2043,22 @@ impl<V: Clone> PersistentMap<V> {
     where
         F: FnMut(&mut Option<Arc<V>>),
     {
-        let kh = hash_key_fast(key);
-        FastTrieNode::mutate_entry(&mut self.root, key.to_string(), kh, 0, &mut f);
+        self.inner.update_entry(key, |slot| {
+            if let Some(existing) = slot {
+                let mut opt = Some(Arc::clone(existing));
+                f(&mut opt);
+                if let Some(next_v) = opt {
+                    *existing = next_v;
+                    EntryAction::Keep
+                } else {
+                    EntryAction::Remove
+                }
+            } else {
+                let mut opt = None;
+                f(&mut opt);
+                opt.map_or(EntryAction::Keep, EntryAction::Insert)
+            }
+        });
     }
 }
 
@@ -1294,6 +2133,119 @@ mod tests {
         assert_eq!(map.len(), 128);
         for i in 0..128u32 {
             assert_eq!(map.get(&format!("key_{i}")), Some(&i));
+        }
+    }
+
+    #[test]
+    fn persistent_set_transitions_and_preserves_cow_snapshots() {
+        let mut set = PersistentSet::new();
+        let mut expected = BTreeSet::new();
+        assert!(set.is_empty());
+
+        assert!(set.insert("item_000"));
+        assert!(!set.insert("item_000"));
+        expected.insert("item_000".to_string());
+        let snap_one = set.clone();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.keys_sorted(), expected);
+
+        for i in 1..=SMALL_SET_MAX {
+            let k = format!("item_{i:03}");
+            assert!(set.insert(&k));
+            expected.insert(k);
+        }
+        let snap_small = set.clone();
+        assert_eq!(set.len(), SMALL_SET_MAX + 1);
+        assert_eq!(set.keys_sorted(), expected);
+
+        for i in (SMALL_SET_MAX + 1)..120 {
+            let k = format!("item_{i:03}");
+            assert!(set.insert_arc(Arc::from(k.as_str())));
+            expected.insert(k);
+        }
+        let snap_large = set.clone();
+        assert_eq!(set.len(), 120);
+        assert_eq!(set.keys_sorted(), expected);
+
+        let mut visited = Vec::new();
+        set.visit_keys_sorted(|k| visited.push(k.to_string()));
+        assert_eq!(visited, expected.iter().cloned().collect::<Vec<_>>());
+
+        for i in 10..120 {
+            let k = format!("item_{i:03}");
+            assert!(set.remove(&k));
+            assert!(!set.remove(&k));
+            expected.remove(&k);
+        }
+        assert_eq!(set.len(), 10);
+        assert_eq!(set.keys_sorted(), expected);
+
+        for i in 1..10 {
+            let k = format!("item_{i:03}");
+            assert!(set.remove(&k));
+            expected.remove(&k);
+        }
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.keys_sorted(), expected);
+
+        assert!(set.remove("item_000"));
+        assert!(set.is_empty());
+        assert!(set.keys_sorted().is_empty());
+
+        assert_eq!(snap_one.len(), 1);
+        assert_eq!(snap_one.keys_sorted(), BTreeSet::from(["item_000".to_string()]));
+        assert_eq!(snap_small.len(), SMALL_SET_MAX + 1);
+        assert_eq!(snap_large.len(), 120);
+    }
+
+    #[test]
+    fn fast_map_bitmap_hamt_preserves_cow_snapshots_and_collapses_branches() {
+        let mut map: FastMap<PersistentSet> = FastMap::new();
+        let mut ref_map: std::collections::BTreeMap<String, BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+
+        for i in 0..256usize {
+            let k = format!("mod_{i:03}");
+            let mut s = PersistentSet::new();
+            let mut rs = BTreeSet::new();
+            for j in 0..3 {
+                let v = format!("node_{i:03}_{j}");
+                s.insert(&v);
+                rs.insert(v);
+            }
+            map.insert_arc(Arc::from(k.as_str()), s);
+            ref_map.insert(k, rs);
+        }
+        let snap = map.clone();
+        let snap_ref = ref_map.clone();
+
+        for i in 0..200usize {
+            let k = format!("mod_{i:03}");
+            map.update_entry(&k, |_| EntryAction::Remove);
+            ref_map.remove(&k);
+        }
+        for i in 200..220usize {
+            let k = format!("mod_{i:03}");
+            let added = format!("node_{i:03}_extra");
+            map.update_entry(&k, |slot| match slot {
+                Some(set) => {
+                    set.insert(&added);
+                    EntryAction::Keep
+                }
+                None => EntryAction::Keep,
+            });
+            ref_map.get_mut(&k).unwrap().insert(added);
+        }
+
+        assert_eq!(map.len(), ref_map.len());
+        assert_eq!(map.keys_sorted(), ref_map.keys().cloned().collect());
+        for (k, expected_set) in &ref_map {
+            assert_eq!(map.get(k).unwrap().keys_sorted(), *expected_set);
+        }
+
+        assert_eq!(snap.len(), snap_ref.len());
+        for (k, expected_set) in &snap_ref {
+            assert_eq!(snap.get(k).unwrap().keys_sorted(), *expected_set);
         }
     }
 }

@@ -34,7 +34,7 @@ pub(super) fn summarize(
     *budget -= 1;
     let before = ws.review_asset_bytes(base).ok()?;
     let mut node = base.clone();
-    node.blob_ref = blob.cloned();
+    node.blob_ref = blob.cloned().map(Box::new);
     node.body = body.into();
     let after = ws.review_asset_bytes(&node).ok()?;
     viewer.summarize(path, &before, &after).ok()

@@ -594,7 +594,7 @@ fn policy_narrowing_confidentiality_and_scope_isolation_invalidate_caches() {
         .id
         .clone();
     if let Some(mut node) = ws.repo.graph.get_node(&secret_id).cloned() {
-        node.confidentiality = Some(ConfidentialityEnvelope {
+        node.confidentiality = Some(Box::new(ConfidentialityEnvelope {
             mode: ConfidentialityMode::OpaqueScope,
             scope_id: "vault-tier-1".into(),
             envelope: EncryptedEnvValue {
@@ -613,7 +613,7 @@ fn policy_narrowing_confidentiality_and_scope_isolation_invalidate_caches() {
                 signature: None,
                 updated_at_unix: 1,
             },
-        });
+        }));
         ws.repo.graph.upsert_node(node);
     }
 

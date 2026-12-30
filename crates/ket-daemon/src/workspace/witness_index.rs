@@ -63,6 +63,19 @@ impl DiscoveredWitnessIndex {
             .map(|w| json!({ "id": w.id, "targetNodes": w.target_nodes }))
             .collect()
     }
+
+    pub(crate) fn count_visible_suites<P>(
+        &self,
+        graph: &SemanticGraph,
+        matching_nodes: Option<&[&SemanticNode]>,
+        is_denied: Option<P>,
+    ) -> (usize, bool)
+    where
+        P: Fn(&SemanticNode) -> bool,
+    {
+        self.inner
+            .count_visible_suites(graph, matching_nodes, is_denied)
+    }
 }
 
 /// In-memory cached witness index paired with its structurally-shared `SemanticGraph` snapshot
@@ -121,7 +134,12 @@ pub(crate) fn persist_best_effort(store_root: &Path, index: &mut WitnessIndex) -
     let Ok(bytes) = index.encode_binary() else {
         return false;
     };
-    write_atomic(&path, &bytes).is_ok()
+    if write_atomic(&path, &bytes).is_ok() {
+        index.defer_edit_metadata_to_file(&path, &bytes);
+        true
+    } else {
+        false
+    }
 }
 
 /// Build and persist a fresh witness index for a newly initialized workspace (`genesis`).

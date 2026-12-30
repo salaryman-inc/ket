@@ -165,7 +165,7 @@ fn build_public_surface_graph(
                 continue;
             }
             if let Some(ref blob_ref) = node.blob_ref {
-                blob_assets.push((rel.to_string(), blob_ref.clone()));
+                blob_assets.push((rel.to_string(), (**blob_ref).clone()));
                 continue;
             }
         }

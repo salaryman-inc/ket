@@ -1248,7 +1248,7 @@ impl KetRepo {
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
-                                            blob_ref: cur_node.blob_ref.clone(),
+                                            blob_ref: cur_node.blob_ref.as_deref().cloned(),
                                         },
                                         SuperpositionVariant {
                                             goal_id: p.goal_id.clone(),
@@ -1326,7 +1326,7 @@ impl KetRepo {
                                             symbol_spans: cur_node
                                                 .is_span_indexed()
                                                 .then(|| cur_node.symbol_spans.clone()),
-                                            blob_ref: cur_node.blob_ref.clone(),
+                                            blob_ref: cur_node.blob_ref.as_deref().cloned(),
                                         },
                                         SuperpositionVariant {
                                             goal_id: p.goal_id.clone(),

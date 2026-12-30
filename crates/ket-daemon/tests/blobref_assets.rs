@@ -154,7 +154,7 @@ fn concurrent_asset_move_and_byte_edit_commute_with_stable_creation_node_id() {
             &bytes_v2,
             "application/octet-stream",
             Some("icons_moved.bin"),
-            moved_asset.blob_ref.as_ref(),
+            moved_asset.blob_ref.as_deref(),
             &ket_lang::StorageCodecRegistry::default(),
         )
         .unwrap();
@@ -227,7 +227,7 @@ fn concurrent_asset_move_and_byte_edit_commute_with_stable_creation_node_id() {
         final_node.file_path.as_deref(),
         Some("assets/icons_final.bin")
     );
-    assert_eq!(final_node.blob_ref.as_ref(), Some(&blob_ref_v2));
+    assert_eq!(final_node.blob_ref.as_deref(), Some(&blob_ref_v2));
 }
 
 #[test]

@@ -154,7 +154,7 @@ impl StructuredDataResourceAdapter {
             try_asset_node(relative_path, bytes)?
         };
         let blob_ref = if let Some(br) = asset.blob_ref {
-            br
+            *br
         } else {
             let media_type = format.media_type().to_string();
             if let Some(store) = chunk_store {
@@ -192,7 +192,7 @@ impl StructuredDataResourceAdapter {
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
-            blob_ref: Some(blob_ref),
+            blob_ref: Some(Box::new(blob_ref)),
             secret_metadata: None,
             confidentiality: None,
             source_layout: None,
@@ -384,7 +384,7 @@ impl StructuredDataResourceAdapter {
                 input.chunk_store,
                 input.codec_registry,
             )?;
-            let blob_ref = doc.blob_ref.clone();
+            let blob_ref = doc.blob_ref.as_deref().cloned();
             return Ok(ResourceIngestOutput {
                 adapter_id: RESOURCE_ADAPTER_STRUCTURED.to_string(),
                 nodes: vec![doc],
@@ -464,7 +464,7 @@ impl StructuredDataResourceAdapter {
                     new_body: String::new(),
                     new_edges: Vec::new(),
                     new_symbol_spans: Some(Vec::new()),
-                    new_blob_ref: offloaded.blob_ref,
+                    new_blob_ref: offloaded.blob_ref.map(|b| *b),
                 });
             } else {
                 ops.push(GraphOp::AddNode { node: offloaded });
@@ -673,7 +673,7 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
             return Ok(Some(ProjectedResource {
                 file_path: file_path.to_string(),
                 bytes,
-                blob_ref: Some(blob_ref.clone()),
+                blob_ref: Some((**blob_ref).clone()),
                 media_type: blob_ref.media_type.clone(),
             }));
         }

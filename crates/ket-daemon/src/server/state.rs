@@ -1,12 +1,13 @@
 use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use crate::workspace::{
-    build_explore_response, check_lens_edit_offline, check_tool_profile, compute_node_provenance,
-    derive_snapshot_index, evaluate_lens_check_edit, execute_search_with_index,
-    filter_status_payload_for_policy, format_superpositions_for_mcp, reject_read,
-    render_safe_node_code, replay_frontier_graph_readonly, unix_now_secs, DiscoveredWitnessIndex,
-    KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile,
-    NodeChangeProvenance, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
+    build_explore_direct, build_explore_response, check_lens_edit_offline, check_tool_profile,
+    compute_node_provenance, derive_snapshot_index, evaluate_lens_check_edit,
+    execute_search_with_index, filter_status_payload_for_policy, format_superpositions_for_mcp,
+    has_explore_options, reject_read, render_safe_node_code, replay_frontier_graph_readonly,
+    unix_now_secs, DirectExploreInput, DiscoveredWitnessIndex, KetWorkspaceServer,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance,
+    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses,
     SearchIndexCache, WorkspaceDirFingerprint,
 };
 use ket_core::{
@@ -619,7 +620,7 @@ impl Snapshot {
         let tracks = ws.call_tool_locked("ket_tracks", &Value::Null)?;
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
-        let read_context = ws.build_read_context_data()?;
+        let read_context = ws.build_read_context_data();
         let entries = ws.log.entries.try_as_slice()?;
         let mut patch_meta = BTreeMap::new();
         let mut patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>> = BTreeMap::new();
@@ -726,6 +727,31 @@ impl Snapshot {
         })
     }
 
+    pub(super) fn discovered_witnesses(&self) -> Result<Arc<DiscoveredWitnessIndex>, String> {
+        if let Some(existing) = self.read_context.discovered_witnesses.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let mut slot = None;
+        let genesis = self
+            .frontier_snapshots
+            .get("F0")
+            .unwrap_or(&self.graph);
+        let (idx, _) = crate::workspace::resolve_live_witness_index(
+            &mut slot,
+            &self.store_root,
+            &self.registry,
+            &self.graph,
+            genesis,
+            &self.frontier_snapshots,
+        )?;
+        let _ = self.read_context.discovered_witnesses.set(Arc::clone(&idx));
+        Ok(self
+            .read_context
+            .discovered_witnesses
+            .get()
+            .map_or(idx, Arc::clone))
+    }
+
     pub(super) fn status_json(&self) -> &Value {
         self.status_cache.get_or_init(|| {
             let nodes: Vec<Value> = self
@@ -769,6 +795,9 @@ impl Snapshot {
                 Some(&self.finality),
                 false,
             );
+            let test_witnesses = self
+                .discovered_witnesses()
+                .map_or_default(|idx| idx.expand_status_json(&self.graph));
             json!({
                 "ok": true,
                 "frontier": self.frontier,
@@ -783,7 +812,7 @@ impl Snapshot {
                 "counterexamples": counterexamples,
                 "secretAudit": self.secret_audit,
                 "registeredWitnesses": self.registered_witnesses,
-                "testWitnesses": self.read_context.discovered_witnesses.expand_status_json(&self.graph),
+                "testWitnesses": test_witnesses,
             })
         })
     }
@@ -1501,6 +1530,49 @@ impl Snapshot {
                 } else {
                     None
                 };
+                if has_explore_options(args) {
+                    let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
+                    let discovered = if summary_only {
+                        Some(self.discovered_witnesses()?)
+                    } else {
+                        None
+                    };
+                    let secret_audit_filtered = policy.as_ref().is_some_and(|pol| {
+                        self.secret_audit.as_object().is_some_and(|audit| {
+                            ["scopes", "secrets", "needsRotation"].iter().any(|key| {
+                                audit
+                                    .get(*key)
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|arr| {
+                                        arr.iter().any(|item| {
+                                            !item["scopeId"]
+                                                .as_str()
+                                                .is_some_and(|s| pol.allows_secret_scope(s))
+                                        })
+                                    })
+                            })
+                        })
+                    });
+                    let quarantined_patch_count =
+                        self.quarantined_patches.as_array().map_or(0, Vec::len);
+                    let input = DirectExploreInput {
+                        frontier: &self.frontier,
+                        graph: &self.graph,
+                        pending_patch_ids: &self.pending_patch_ids,
+                        quarantined_patch_count,
+                        active_superpositions: &self.active_superpositions,
+                        active_causal_conflicts: &self.active_causal_conflicts,
+                        finality: &self.finality,
+                        registered_witnesses: RegisteredWitnesses::Summaries(
+                            &self.read_context.registered_witnesses,
+                        ),
+                        discovered_witnesses: discovered.as_deref(),
+                        secret_audit_filtered,
+                    };
+                    let mut result = build_explore_direct(&input, policy.as_ref(), args)?;
+                    crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                    return Ok(result);
+                }
                 let base_status = if policy.is_some() {
                     self.status_json_with_opaque()
                 } else {
@@ -1570,6 +1642,7 @@ impl Snapshot {
                     unix_now_secs(),
                     self.read_context.as_ref(),
                     |target_graph| {
+                        let live_witnesses = self.discovered_witnesses()?;
                         let mut cache = self
                             .historical_witnesses
                             .lock()
@@ -1577,7 +1650,7 @@ impl Snapshot {
                         derive_snapshot_index(
                             &mut cache,
                             &self.graph,
-                            &self.read_context.discovered_witnesses,
+                            &live_witnesses,
                             target_graph,
                             &self.registry,
                         )

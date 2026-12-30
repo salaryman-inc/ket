@@ -264,9 +264,9 @@ impl ReadOnlyWorkspaceSnapshot {
         let object_store = ContentObjectStore::open_readonly(root)?;
         let registry = create_default_language_registry();
 
-        let genesis_graph = if let Some(genesis_cp) = object_store.load_raw_checkpoint("genesis")? {
+        let genesis_graph = if let Some(genesis_cp) = object_store.load_checkpoint_meta("genesis")? {
             object_store
-                .hydrate_graph(&genesis_cp)?
+                .hydrate_graph_named("genesis", &genesis_cp)?
                 .with_project_root(&source_dir)
                 .with_store_root(&source_dir)
         } else {
@@ -287,7 +287,7 @@ impl ReadOnlyWorkspaceSnapshot {
         }
 
         let mut replayed_from = 0usize;
-        if let Some(cp) = object_store.load_raw_checkpoint("latest")? {
+        if let Some(cp) = object_store.load_checkpoint_meta("latest")? {
             if cp.log_entry_count <= log_entries.len() {
                 let tip = if cp.log_entry_count == 0 {
                     None
@@ -299,7 +299,9 @@ impl ReadOnlyWorkspaceSnapshot {
                 let expected_history_hash =
                     KetWorkspaceServer::prefix_hash_from_tip(tip, &excised_patch_ids);
                 if cp.history_hash.as_deref() == Some(expected_history_hash.as_str()) {
-                    if let Ok(hydrated) = object_store.hydrate_graph(&cp) {
+                    if let Ok(hydrated) =
+                        object_store.hydrate_graph_with_base("latest", &cp, "genesis", &genesis_graph)
+                    {
                         repo.graph = hydrated
                             .with_project_root(&source_dir)
                             .with_store_root(&source_dir);

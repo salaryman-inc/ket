@@ -3,12 +3,13 @@
 
 use super::read::{
     classify_node_read_access, filter_status_payload_for_policy, render_safe_node_code,
-    NodeReadAccess,
+    NodeReadAccess, RegisteredWitnesses,
 };
 use super::superposition::format_superpositions_for_mcp;
+use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
-    extract_contract_refs, extract_node_refs, EdgeKind, FinalityController, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SuperpositionNode,
+    extract_contract_refs, extract_node_refs, CausalConflict, EdgeKind, FinalityController, NodeId,
+    NodeKind, SemanticGraph, SemanticNode, SuperpositionNode,
 };
 use ket_crypto::CapabilityPolicy;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
@@ -592,6 +593,312 @@ fn node_explore_entry(node: &SemanticNode, access: NodeReadAccess) -> Value {
         }
     }
     item
+}
+
+/// Returns `true` when `args` requests filtered, paginated, or summary-only `ket_explore` output
+/// that can be computed directly from the graph without materializing a full `ket_status` payload.
+pub(crate) fn has_explore_options(args: &Value) -> bool {
+    let has_str = |k: &str| args[k].as_str().map(str::trim).is_some_and(|s| !s.is_empty());
+    has_str("module")
+        || has_str("file")
+        || has_str("kind")
+        || has_str("query")
+        || !args["limit"].is_null()
+        || !args["cursor"].is_null()
+        || args["summaryOnly"].as_bool().unwrap_or(false)
+}
+
+/// Borrowed workspace state for direct filtered or summary-only `ket_explore` evaluation.
+pub(crate) struct DirectExploreInput<'a> {
+    pub(crate) frontier: &'a str,
+    pub(crate) graph: &'a SemanticGraph,
+    pub(crate) pending_patch_ids: &'a [String],
+    pub(crate) quarantined_patch_count: usize,
+    pub(crate) active_superpositions: &'a [SuperpositionNode],
+    pub(crate) active_causal_conflicts: &'a [CausalConflict],
+    pub(crate) finality: &'a FinalityController,
+    pub(crate) registered_witnesses: RegisteredWitnesses<'a>,
+    pub(crate) discovered_witnesses: Option<&'a DiscoveredWitnessIndex>,
+    pub(crate) secret_audit_filtered: bool,
+}
+
+fn causal_conflict_allowed(
+    conflict: &CausalConflict,
+    graph: &SemanticGraph,
+    policy: &CapabilityPolicy,
+) -> bool {
+    let target_id = match &conflict.assumption {
+        ket_core::Assumption::Contract { node_id, .. }
+        | ket_core::Assumption::BehaviorTag { node_id, .. } => Some(node_id.as_str()),
+        ket_core::Assumption::Query { .. } => None,
+    };
+    target_id.is_none_or(|nid| {
+        graph
+            .get_node(nid)
+            .is_none_or(|n| classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied)
+    })
+}
+
+/// Build filtered, paginated, or `summaryOnly` `ket_explore` output directly from the graph and
+/// factored witness index without materializing all nodes or expanding quadratic witness lists.
+pub(crate) fn build_explore_direct(
+    input: &DirectExploreInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let module_filter = args["module"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let file_filter = args["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_filter = args["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_filter = args["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let limit = parse_positive_limit(args, MAX_EXPLORE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+    let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
+    let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+
+    let has_node_filters = module_filter.is_some()
+        || file_filter.is_some()
+        || kind_filter.is_some()
+        || query_filter.is_some();
+
+    let formatted_superpositions = format_superpositions_for_mcp(
+        input.active_superpositions,
+        input.graph,
+        policy,
+        None,
+        Some(input.finality),
+        raw_superpositions,
+    );
+
+    let mut acl_filtered = input.secret_audit_filtered
+        || (formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some());
+
+    let mut matching: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
+    for node in input.graph.nodes.values() {
+        let access = classify_node_read_access(node, policy);
+        if access == NodeReadAccess::Denied {
+            if policy.is_some() {
+                acl_filtered = true;
+            }
+            continue;
+        }
+        if let Some(m) = module_filter {
+            if !matches_module_filter(m, &node.module) {
+                continue;
+            }
+        }
+        if let Some(f) = file_filter {
+            let fp = effective_file_path(node);
+            if !matches_file_filter(f, fp.as_deref()) {
+                continue;
+            }
+        }
+        if let Some(k) = kind_filter {
+            if !matches_kind_filter(k, node) {
+                continue;
+            }
+        }
+        if let Some(ref q) = query_filter {
+            if !matches_explore_query(q, node) {
+                continue;
+            }
+        }
+        matching.push((node, access));
+    }
+    matching.sort_by(|(a, _), (b, _)| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let active_superpositions: Vec<Value> = if has_node_filters {
+        let matching_ids: BTreeSet<&str> = matching.iter().map(|(n, _)| n.id.as_str()).collect();
+        formatted_superpositions
+            .into_iter()
+            .filter(|sup| {
+                sup["nodeId"]
+                    .as_str()
+                    .is_some_and(|nid| matching_ids.contains(nid))
+            })
+            .collect()
+    } else {
+        formatted_superpositions
+    };
+
+    let active_causal_conflicts: Vec<Value> = input
+        .active_causal_conflicts
+        .iter()
+        .filter(|c| {
+            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
+            if !allowed {
+                acl_filtered = true;
+            }
+            allowed
+        })
+        .map(|c| json!(c))
+        .collect();
+
+    if summary_only {
+        let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
+        for sup in &active_superpositions {
+            if let Some(nid) = sup["nodeId"].as_str() {
+                if let Some(node) = input.graph.get_node(nid) {
+                    *sup_by_module.entry(node.module.clone()).or_default() += 1;
+                }
+            }
+        }
+        let mut by_kind_total: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut modules_map: BTreeMap<String, ModuleSummaryBucket> = BTreeMap::new();
+        for (node, _) in &matching {
+            let k = node_kind_str(&node.kind);
+            *by_kind_total.entry(k).or_default() += 1;
+            let entry = modules_map.entry(node.module.clone()).or_default();
+            if let Some(fp) = effective_file_path(node) {
+                entry.files.insert(fp);
+            }
+            entry.node_count += 1;
+            *entry.by_kind.entry(k).or_default() += 1;
+        }
+        let modules: Vec<Value> = modules_map
+            .into_iter()
+            .map(|(module, bucket)| {
+                let sup_count = sup_by_module.get(&module).copied().unwrap_or(0);
+                json!({
+                    "module": module,
+                    "files": bucket.files.into_iter().collect::<Vec<_>>(),
+                    "nodeCount": bucket.node_count,
+                    "byKind": bucket.by_kind,
+                    "activeSuperpositions": sup_count,
+                })
+            })
+            .collect();
+
+        let matching_ids: Option<BTreeSet<&str>> = has_node_filters
+            .then(|| matching.iter().map(|(n, _)| n.id.as_str()).collect());
+        let registered_targets = |targets: &[NodeId]| -> bool {
+            if let Some(pol) = policy {
+                if targets.iter().any(|tid| {
+                    input
+                        .graph
+                        .get_node(tid)
+                        .is_some_and(|n| classify_node_read_access(n, Some(pol)) == NodeReadAccess::Denied)
+                }) {
+                    return false;
+                }
+            }
+            if targets.is_empty() {
+                !has_node_filters
+            } else if let Some(ref ids) = matching_ids {
+                targets.iter().any(|tid| ids.contains(tid.as_str()))
+            } else {
+                targets.iter().any(|tid| {
+                    input.graph.get_node(tid).is_some_and(|n| {
+                        classify_node_read_access(n, policy) != NodeReadAccess::Denied
+                    })
+                })
+            }
+        };
+        let registered_count = match input.registered_witnesses {
+            RegisteredWitnesses::Index(idx) => idx
+                .iter()
+                .filter(|w| registered_targets(&w.target_nodes))
+                .count(),
+            RegisteredWitnesses::Summaries(s) => s
+                .iter()
+                .filter(|w| registered_targets(&w.target_nodes))
+                .count(),
+        };
+        let discovered_count = if let Some(disc) = input.discovered_witnesses {
+            let matching_node_refs: Option<Vec<&SemanticNode>> =
+                has_node_filters.then(|| matching.iter().map(|(n, _)| *n).collect());
+            let (cnt, denied_any) = if let Some(pol) = policy {
+                disc.count_visible_suites(
+                    input.graph,
+                    matching_node_refs.as_deref(),
+                    Some(|n: &SemanticNode| {
+                        classify_node_read_access(n, Some(pol)) == NodeReadAccess::Denied
+                    }),
+                )
+            } else {
+                disc.count_visible_suites::<fn(&SemanticNode) -> bool>(
+                    input.graph,
+                    matching_node_refs.as_deref(),
+                    None,
+                )
+            };
+            if denied_any {
+                acl_filtered = true;
+            }
+            cnt
+        } else {
+            0
+        };
+
+        let mut out = json!({
+            "ok": true,
+            "frontier": input.frontier,
+            "summaryOnly": true,
+            "nodeCount": matching.len(),
+            "totalMatching": matching.len(),
+            "moduleCount": modules.len(),
+            "modules": modules,
+            "byKind": by_kind_total,
+            "activeSuperpositionCount": active_superpositions.len(),
+            "activeCausalConflictCount": active_causal_conflicts.len(),
+            "totalConflictCount": active_superpositions.len() + active_causal_conflicts.len(),
+            "pendingPatchCount": input.pending_patch_ids.len(),
+            "quarantinedPatchCount": input.quarantined_patch_count,
+            "witnessCount": registered_count + discovered_count,
+            "finalityCount": input.finality.records.len(),
+        });
+        if acl_filtered {
+            out["filtered"] = json!(true);
+        }
+        return Ok(out);
+    }
+
+    let total_matching = matching.len();
+    let offset = cursor.unwrap_or(0);
+    let page_limit = limit.unwrap_or_else(|| total_matching.max(1));
+    let page_nodes: Vec<Value> = matching
+        .iter()
+        .skip(offset)
+        .take(page_limit)
+        .map(|(n, access)| node_explore_entry(n, *access))
+        .collect();
+    let returned = page_nodes.len();
+    let truncated = offset.saturating_add(returned) < total_matching;
+    let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
+
+    let mut out = json!({
+        "ok": true,
+        "frontier": input.frontier,
+        "nodeCount": returned,
+        "totalMatching": total_matching,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+        "nodes": page_nodes,
+        "pendingPatches": input.pending_patch_ids,
+        "activeSuperpositions": active_superpositions,
+        "activeCausalConflicts": active_causal_conflicts,
+    });
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Build the `ket_explore` response from a base status payload and graph, applying read

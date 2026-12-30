@@ -456,16 +456,16 @@ pub struct SemanticNode {
     pub assumptions: Vec<Assumption>,
     /// Optional pointer-only binary asset reference (never embeds raw or base64 bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blob_ref: Option<BlobRef>,
+    pub blob_ref: Option<Box<BlobRef>>,
     /// Typed public schema contract and per-environment encrypted values for `NodeKind::Secret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_metadata: Option<crate::secrets::SecretMetadata>,
+    pub secret_metadata: Option<Box<crate::secrets::SecretMetadata>>,
     /// Optional confidentiality scope envelope for `BodyOnly` or `OpaqueScope` encrypted nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confidentiality: Option<crate::secrets::ConfidentialityEnvelope>,
+    pub confidentiality: Option<Box<crate::secrets::ConfidentialityEnvelope>>,
     /// Optional lossless source-layout partition metadata for exact round-trip projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_layout: Option<SourceLayout>,
+    pub source_layout: Option<Box<SourceLayout>>,
 }
 
 fn default_ts_lang() -> String {
@@ -733,9 +733,9 @@ impl GraphOp {
     }
 
     /// Return the [`BlobRef`] carried by this operation, if any.
-    pub const fn blob_ref(&self) -> Option<&BlobRef> {
+    pub fn blob_ref(&self) -> Option<&BlobRef> {
         match self {
-            Self::AddNode { node } => node.blob_ref.as_ref(),
+            Self::AddNode { node } => node.blob_ref.as_deref(),
             Self::MutateBody { new_blob_ref, .. }
             | Self::ChangeContract { new_blob_ref, .. } => new_blob_ref.as_ref(),
             Self::ResolveSuperposition {

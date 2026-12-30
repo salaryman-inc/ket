@@ -21,8 +21,12 @@ use ket_lang::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const STREAM_READ_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Maximum delta packs chained onto a base checkpoint pack before automatic compaction.
 pub const DEFAULT_MAX_DELTA_CHAIN_LEN: usize = 32;
@@ -236,11 +240,532 @@ pub struct CheckpointDeltaPack {
     pub removed: Vec<NodeId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadedCheckpointPack {
+    pub(crate) merkle_root_hex: String,
+    pub(crate) nodes: Vec<Arc<SemanticNode>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StoredCheckpointPack {
-    Full(CheckpointPack),
+    Full(LoadedCheckpointPack),
     Delta(CheckpointDeltaPack),
+}
+
+fn compact_node(node: &mut SemanticNode) {
+    if node.previous_names.capacity() > node.previous_names.len() {
+        node.previous_names.shrink_to_fit();
+    }
+    if node.contract.behavior_tags.capacity() > node.contract.behavior_tags.len() {
+        node.contract.behavior_tags.shrink_to_fit();
+    }
+    if node.contract.signature_spans.capacity() > node.contract.signature_spans.len() {
+        node.contract.signature_spans.shrink_to_fit();
+    }
+    if node.edges.capacity() > node.edges.len() {
+        node.edges.shrink_to_fit();
+    }
+    if node.external_imports.capacity() > node.external_imports.len() {
+        node.external_imports.shrink_to_fit();
+    }
+    if node.symbol_spans.capacity() > node.symbol_spans.len() {
+        node.symbol_spans.shrink_to_fit();
+    }
+    if node.assumptions.capacity() > node.assumptions.len() {
+        node.assumptions.shrink_to_fit();
+    }
+    if let Some(ref mut layout) = node.source_layout {
+        if layout.module_node_ids.capacity() > layout.module_node_ids.len() {
+            layout.module_node_ids.shrink_to_fit();
+        }
+        if layout.import_deps.capacity() > layout.import_deps.len() {
+            layout.import_deps.shrink_to_fit();
+        }
+    }
+}
+
+struct CompactNodeArcVec(Vec<Arc<SemanticNode>>);
+
+impl<'de> serde::Deserialize<'de> for CompactNodeArcVec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+            type Value = Vec<Arc<SemanticNode>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of SemanticNode objects")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut nodes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(mut node) = seq.next_element::<SemanticNode>()? {
+                    compact_node(&mut node);
+                    nodes.push(Arc::new(node));
+                }
+                nodes.shrink_to_fit();
+                Ok(nodes)
+            }
+        }
+        deserializer.deserialize_seq(SeqVisitor).map(Self)
+    }
+}
+
+struct CompactNodeVec(Vec<SemanticNode>);
+
+impl<'de> serde::Deserialize<'de> for CompactNodeVec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+            type Value = Vec<SemanticNode>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of SemanticNode objects")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut nodes = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(mut node) = seq.next_element::<SemanticNode>()? {
+                    compact_node(&mut node);
+                    nodes.push(node);
+                }
+                nodes.shrink_to_fit();
+                Ok(nodes)
+            }
+        }
+        deserializer.deserialize_seq(SeqVisitor).map(Self)
+    }
+}
+
+fn try_read_canonical_full_pack_fast(path: &Path) -> Option<LoadedCheckpointPack> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(STREAM_READ_BUFFER_BYTES, file);
+    let expected_prefix = format!(r#"{{"schemaVersion":{},"merkleRootHex":""#, schema::VERSION);
+    let prefix_bytes = expected_prefix.as_bytes();
+    let buf = reader.fill_buf().ok()?;
+    if buf.len() < prefix_bytes.len() || &buf[..prefix_bytes.len()] != prefix_bytes {
+        return None;
+    }
+    let after_prefix = &buf[prefix_bytes.len()..];
+    let quote_pos = after_prefix.iter().position(|&b| b == b'"')?;
+    let merkle_slice = &after_prefix[..quote_pos];
+    if merkle_slice.iter().any(|&b| b == b'\\' || b < 0x20) {
+        return None;
+    }
+    let merkle_root_hex = std::str::from_utf8(merkle_slice).ok()?.to_owned();
+    let nodes_key = br#"","nodes":["#;
+    let rest = &after_prefix[quote_pos..];
+    if rest.len() < nodes_key.len() || &rest[..nodes_key.len()] != nodes_key {
+        return None;
+    }
+    let consume_len = prefix_bytes.len() + quote_pos + nodes_key.len();
+    reader.consume(consume_len);
+
+    let mut nodes: Vec<Arc<SemanticNode>> = Vec::new();
+    let mut node_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut expecting_value_or_end = true;
+    let mut finished_array = false;
+
+    loop {
+        let chunk = reader.fill_buf().ok()?;
+        if chunk.is_empty() {
+            return None;
+        }
+        let mut idx = 0usize;
+        while idx < chunk.len() {
+            if depth == 0 {
+                let b = chunk[idx];
+                if b.is_ascii_whitespace() {
+                    idx += 1;
+                    continue;
+                }
+                if expecting_value_or_end {
+                    if b == b']' && nodes.is_empty() {
+                        idx += 1;
+                        finished_array = true;
+                        break;
+                    }
+                    if b != b'{' {
+                        return None;
+                    }
+                    node_buf.clear();
+                    node_buf.push(b'{');
+                    depth = 1;
+                    expecting_value_or_end = false;
+                    idx += 1;
+                } else if b == b',' {
+                    expecting_value_or_end = true;
+                    idx += 1;
+                } else if b == b']' {
+                    idx += 1;
+                    finished_array = true;
+                    break;
+                } else {
+                    return None;
+                }
+            } else {
+                let start = idx;
+                while idx < chunk.len() && depth > 0 {
+                    let b = chunk[idx];
+                    idx += 1;
+                    if in_string {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_string = false;
+                        }
+                    } else if b == b'"' {
+                        in_string = true;
+                    } else if b == b'{' {
+                        depth += 1;
+                    } else if b == b'}' {
+                        depth -= 1;
+                    }
+                }
+                node_buf.extend_from_slice(&chunk[start..idx]);
+                if depth == 0 {
+                    let mut node: SemanticNode = serde_json::from_slice(&node_buf).ok()?;
+                    compact_node(&mut node);
+                    nodes.push(Arc::new(node));
+                }
+            }
+        }
+        reader.consume(idx);
+        if finished_array {
+            break;
+        }
+    }
+
+    let mut saw_close_brace = false;
+    loop {
+        let chunk = reader.fill_buf().ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        for &b in chunk {
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if b == b'}' && !saw_close_brace {
+                saw_close_brace = true;
+            } else {
+                return None;
+            }
+        }
+        let n = chunk.len();
+        reader.consume(n);
+    }
+    if !saw_close_brace {
+        return None;
+    }
+    nodes.shrink_to_fit();
+    Some(LoadedCheckpointPack {
+        merkle_root_hex,
+        nodes,
+    })
+}
+
+fn parse_schema_version_field<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+    saw_schema_version: &mut bool,
+    schema_err: &mut Option<String>,
+) -> Result<(), A::Error> {
+    if *saw_schema_version {
+        let msg = "duplicate field `schemaVersion`".to_string();
+        *schema_err = Some(msg.clone());
+        return Err(serde::de::Error::custom(msg));
+    }
+    *saw_schema_version = true;
+    let version = map.next_value::<serde_json::Value>()?;
+    if version.as_u64() != Some(u64::from(schema::VERSION)) {
+        let msg = format!(
+            "Unsupported schemaVersion {version}. Upgrade ket before opening this store (supported: {}).",
+            schema::VERSION
+        );
+        *schema_err = Some(msg.clone());
+        return Err(serde::de::Error::custom(msg));
+    }
+    Ok(())
+}
+
+fn read_stored_pack_streaming(path: &Path) -> Result<Option<StoredCheckpointPack>, String> {
+    struct StoredPackVisitor<'a> {
+        schema_err: &'a mut Option<String>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for StoredPackVisitor<'_> {
+        type Value = StoredCheckpointPack;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a checkpoint pack JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut saw_schema_version = false;
+            let mut merkle_root_hex: Option<String> = None;
+            let mut base_merkle_root_hex: Option<String> = None;
+            let mut nodes: Option<Vec<Arc<SemanticNode>>> = None;
+            let mut upserted: Option<Vec<SemanticNode>> = None;
+            let mut removed: Option<Vec<NodeId>> = None;
+
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "schemaVersion" => {
+                        parse_schema_version_field(&mut map, &mut saw_schema_version, self.schema_err)?;
+                    }
+                    "merkleRootHex" => {
+                        if merkle_root_hex.is_some() {
+                            return Err(serde::de::Error::duplicate_field("merkleRootHex"));
+                        }
+                        merkle_root_hex = Some(map.next_value()?);
+                    }
+                    "baseMerkleRootHex" => {
+                        if base_merkle_root_hex.is_some() {
+                            return Err(serde::de::Error::duplicate_field("baseMerkleRootHex"));
+                        }
+                        base_merkle_root_hex = Some(map.next_value()?);
+                    }
+                    "nodes" => {
+                        if nodes.is_some() {
+                            return Err(serde::de::Error::duplicate_field("nodes"));
+                        }
+                        nodes = Some(map.next_value::<CompactNodeArcVec>()?.0);
+                    }
+                    "upserted" => {
+                        if upserted.is_some() {
+                            return Err(serde::de::Error::duplicate_field("upserted"));
+                        }
+                        upserted = Some(map.next_value::<CompactNodeVec>()?.0);
+                    }
+                    "removed" => {
+                        if removed.is_some() {
+                            return Err(serde::de::Error::duplicate_field("removed"));
+                        }
+                        removed = Some(map.next_value()?);
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            if let (Some(merkle), Some(full_nodes)) = (merkle_root_hex.as_ref(), nodes) {
+                if base_merkle_root_hex.is_none() && upserted.is_none() && removed.is_none() {
+                    return Ok(StoredCheckpointPack::Full(LoadedCheckpointPack {
+                        merkle_root_hex: merkle.clone(),
+                        nodes: full_nodes,
+                    }));
+                }
+            }
+            if let (Some(base), Some(merkle), Some(upserted_nodes), Some(removed_ids)) =
+                (base_merkle_root_hex, merkle_root_hex, upserted, removed)
+            {
+                return Ok(StoredCheckpointPack::Delta(CheckpointDeltaPack {
+                    base_merkle_root_hex: base,
+                    merkle_root_hex: merkle,
+                    upserted: upserted_nodes,
+                    removed: removed_ids,
+                }));
+            }
+            Err(serde::de::Error::custom(
+                "data did not match any checkpoint pack variant",
+            ))
+        }
+    }
+
+    if let Some(fast) = try_read_canonical_full_pack_fast(path) {
+        return Ok(Some(StoredCheckpointPack::Full(fast)));
+    }
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let reader = BufReader::with_capacity(STREAM_READ_BUFFER_BYTES, file);
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let mut schema_err: Option<String> = None;
+    let parsed = serde::Deserializer::deserialize_map(
+        &mut deserializer,
+        StoredPackVisitor {
+            schema_err: &mut schema_err,
+        },
+    );
+    if let Some(err) = schema_err {
+        return Err(format!("{}: {err}", path.display()));
+    }
+    match parsed {
+        Ok(pack) => {
+            if deserializer.end().is_ok() {
+                Ok(Some(pack))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn read_checkpoint_streaming(
+    path: &Path,
+    skip_base_headers: bool,
+) -> Result<(FrontierCheckpoint, bool), String> {
+    struct CheckpointVisitor<'a> {
+        skip_base_headers: bool,
+        schema_err: &'a mut Option<String>,
+        skipped_headers: &'a mut bool,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for CheckpointVisitor<'_> {
+        type Value = FrontierCheckpoint;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a FrontierCheckpoint JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut saw_schema_version = false;
+            let mut frontier_id: Option<String> = None;
+            let mut frontier_index: Option<usize> = None;
+            let mut merkle_root_hex: Option<String> = None;
+            let mut log_entry_count: Option<usize> = None;
+            let mut history_hash: Option<Option<String>> = None;
+            let mut prefix_cache_sha512: Option<Option<String>> = None;
+            let mut base_checkpoint: Option<Option<String>> = None;
+            let mut delta_packs: Option<Vec<String>> = None;
+            let mut removed_node_ids: Option<Vec<NodeId>> = None;
+            let mut node_headers: Option<BTreeMap<NodeId, NodeHeader>> = None;
+
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "schemaVersion" => {
+                        parse_schema_version_field(&mut map, &mut saw_schema_version, self.schema_err)?;
+                    }
+                    "frontierId" => {
+                        if frontier_id.is_some() {
+                            return Err(serde::de::Error::duplicate_field("frontierId"));
+                        }
+                        frontier_id = Some(map.next_value()?);
+                    }
+                    "frontierIndex" => {
+                        if frontier_index.is_some() {
+                            return Err(serde::de::Error::duplicate_field("frontierIndex"));
+                        }
+                        frontier_index = Some(map.next_value()?);
+                    }
+                    "merkleRootHex" => {
+                        if merkle_root_hex.is_some() {
+                            return Err(serde::de::Error::duplicate_field("merkleRootHex"));
+                        }
+                        merkle_root_hex = Some(map.next_value()?);
+                    }
+                    "logEntryCount" => {
+                        if log_entry_count.is_some() {
+                            return Err(serde::de::Error::duplicate_field("logEntryCount"));
+                        }
+                        log_entry_count = Some(map.next_value()?);
+                    }
+                    "historyHash" => {
+                        if history_hash.is_some() {
+                            return Err(serde::de::Error::duplicate_field("historyHash"));
+                        }
+                        history_hash = Some(map.next_value()?);
+                    }
+                    "prefixCacheSha512" => {
+                        if prefix_cache_sha512.is_some() {
+                            return Err(serde::de::Error::duplicate_field("prefixCacheSha512"));
+                        }
+                        prefix_cache_sha512 = Some(map.next_value()?);
+                    }
+                    "baseCheckpoint" => {
+                        if base_checkpoint.is_some() {
+                            return Err(serde::de::Error::duplicate_field("baseCheckpoint"));
+                        }
+                        base_checkpoint = Some(map.next_value()?);
+                    }
+                    "deltaPacks" => {
+                        if delta_packs.is_some() {
+                            return Err(serde::de::Error::duplicate_field("deltaPacks"));
+                        }
+                        delta_packs = Some(map.next_value()?);
+                    }
+                    "removedNodeIds" => {
+                        if removed_node_ids.is_some() {
+                            return Err(serde::de::Error::duplicate_field("removedNodeIds"));
+                        }
+                        removed_node_ids = Some(map.next_value()?);
+                    }
+                    "nodeHeaders" => {
+                        if node_headers.is_some() || *self.skipped_headers {
+                            return Err(serde::de::Error::duplicate_field("nodeHeaders"));
+                        }
+                        let is_delta = base_checkpoint.as_ref().is_some_and(Option::is_some);
+                        if self.skip_base_headers && !is_delta {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            *self.skipped_headers = true;
+                            node_headers = Some(BTreeMap::new());
+                        } else {
+                            node_headers = Some(map.next_value()?);
+                        }
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            Ok(FrontierCheckpoint {
+                frontier_id: frontier_id
+                    .ok_or_else(|| serde::de::Error::missing_field("frontierId"))?,
+                frontier_index: frontier_index
+                    .ok_or_else(|| serde::de::Error::missing_field("frontierIndex"))?,
+                merkle_root_hex: merkle_root_hex
+                    .ok_or_else(|| serde::de::Error::missing_field("merkleRootHex"))?,
+                log_entry_count: log_entry_count
+                    .ok_or_else(|| serde::de::Error::missing_field("logEntryCount"))?,
+                history_hash: history_hash.flatten(),
+                prefix_cache_sha512: prefix_cache_sha512.flatten(),
+                base_checkpoint: base_checkpoint.flatten(),
+                delta_packs: delta_packs.unwrap_or_default(),
+                removed_node_ids: removed_node_ids.unwrap_or_default(),
+                node_headers: node_headers
+                    .ok_or_else(|| serde::de::Error::missing_field("nodeHeaders"))?,
+            })
+        }
+    }
+
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let reader = BufReader::with_capacity(STREAM_READ_BUFFER_BYTES, file);
+    let mut deserializer = serde_json::Deserializer::from_reader(reader);
+    let mut schema_err: Option<String> = None;
+    let mut skipped_headers = false;
+    let parsed = serde::Deserializer::deserialize_map(
+        &mut deserializer,
+        CheckpointVisitor {
+            skip_base_headers,
+            schema_err: &mut schema_err,
+            skipped_headers: &mut skipped_headers,
+        },
+    );
+    if let Some(err) = schema_err {
+        return Err(format!("{}: {err}", path.display()));
+    }
+    let cp = parsed.map_err(|e| format!("{}: {e}", path.display()))?;
+    deserializer
+        .end()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((cp, skipped_headers))
 }
 
 /// Statistics returned after writing a Frontier checkpoint.
@@ -607,21 +1132,33 @@ impl ContentObjectStore {
         if !path.try_exists().map_err(|e| e.to_string())? {
             return Ok(None);
         }
-        let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Err(e) = schema::current(&raw) {
-            if e.is_data() {
-                return Err(format!("{}: {e}", path.display()));
-            }
-            return Ok(None);
+        read_stored_pack_streaming(&path)
+    }
+
+    fn hydrate_asset_arc(&self, mut node: Arc<SemanticNode>) -> Result<Arc<SemanticNode>, String> {
+        if let Some(ref blob_ref) = node.blob_ref {
+            blob_ref.validate()?;
+            return Ok(node);
         }
-        Ok(serde_json::from_slice::<StoredCheckpointPack>(&raw).ok())
+        if let Some(hash) = legacy_binary_asset_digest(&node) {
+            if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("Invalid binary digest for {}", node.name));
+            }
+            let path = self.blob_path(hash).with_extension("bin");
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if hex::encode(Sha384::digest(&bytes)) != hash {
+                return Err(format!("Corrupt binary asset {}", node.name));
+            }
+            Arc::make_mut(&mut node).body = encode_legacy_binary_asset_body(&bytes);
+        }
+        Ok(node)
     }
 
     fn try_read_pack(
         &self,
         pack_name: &str,
         expected_merkle_root: &str,
-    ) -> Result<Option<Vec<SemanticNode>>, String> {
+    ) -> Result<Option<Vec<Arc<SemanticNode>>>, String> {
         let Some(StoredCheckpointPack::Full(pack)) = self.try_read_stored_pack(pack_name)? else {
             return Ok(None);
         };
@@ -634,7 +1171,7 @@ impl ContentObjectStore {
         delta_packs: &[String],
         frontier_id: &str,
         expected_merkle_root: &str,
-    ) -> Result<Option<Vec<SemanticNode>>, String> {
+    ) -> Result<Option<Vec<Arc<SemanticNode>>>, String> {
         let base_stored = self.try_read_stored_pack(base_label)?;
         let mut loaded_deltas = Vec::with_capacity(delta_packs.len());
         for (idx, label) in delta_packs.iter().enumerate() {
@@ -648,7 +1185,7 @@ impl ContentObjectStore {
             return Ok(None);
         };
         let mut cur_root = base_pack.merkle_root_hex;
-        let mut delta_map: HashMap<NodeId, Option<SemanticNode>> = HashMap::new();
+        let mut delta_map: HashMap<NodeId, Option<Arc<SemanticNode>>> = HashMap::new();
         for stored in loaded_deltas {
             let Some(StoredCheckpointPack::Delta(delta)) = stored else {
                 return Ok(None);
@@ -661,7 +1198,7 @@ impl ContentObjectStore {
                 delta_map.insert(id, None);
             }
             for node in delta.upserted {
-                delta_map.insert(node.id.clone(), Some(node));
+                delta_map.insert(node.id.clone(), Some(Arc::new(node)));
             }
         }
         if cur_root != expected_merkle_root {
@@ -1082,7 +1619,25 @@ impl ContentObjectStore {
         if !path.exists() {
             return Ok(None);
         }
-        schema::read(&path).map(Some)
+        read_checkpoint_streaming(&path, false).map(|(cp, _)| Some(cp))
+    }
+
+    /// Read a [`FrontierCheckpoint`] manifest while skipping `nodeHeaders` on full base
+    /// checkpoints so cold reads avoid materializing an `O(N)` header map in memory.
+    pub(crate) fn load_checkpoint_meta(
+        &self,
+        name: &str,
+    ) -> Result<Option<FrontierCheckpoint>, String> {
+        validate_checkpoint_label(name)?;
+        let path = self.checkpoints_dir.join(format!("{name}.json"));
+        if !path.exists() {
+            return Ok(None);
+        }
+        let (cp, skipped_headers) = read_checkpoint_streaming(&path, true)?;
+        if cp.base_checkpoint.is_some() && skipped_headers {
+            return self.load_raw_checkpoint(name);
+        }
+        Ok(Some(cp))
     }
 
     /// Resolve the complete `node_headers` map for a full or delta [`FrontierCheckpoint`].
@@ -1128,10 +1683,49 @@ impl ContentObjectStore {
         self.load_named_checkpoint("latest")
     }
 
-    /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] using a single-file
-    /// sequential pack or base+delta pack chain when available (falling back to `.ket/objects/`
-    /// blobs if any pack or delta is missing or corrupt) and verify its Merkle root.
-    pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
+    fn try_hydrate_from_base_deltas(
+        &self,
+        base_graph: &SemanticGraph,
+        delta_packs: &[String],
+        frontier_id: &str,
+        expected_merkle_root: &str,
+    ) -> Result<Option<SemanticGraph>, String> {
+        let mut loaded_deltas = Vec::with_capacity(delta_packs.len());
+        for (idx, label) in delta_packs.iter().enumerate() {
+            let mut stored = self.try_read_stored_pack(label)?;
+            if stored.is_none() && idx + 1 == delta_packs.len() && label == frontier_id {
+                stored = self.try_read_stored_pack("latest")?;
+            }
+            let Some(StoredCheckpointPack::Delta(delta)) = stored else {
+                return Ok(None);
+            };
+            loaded_deltas.push(delta);
+        }
+        let mut cur_root = base_graph.merkle_root_hex();
+        let mut graph = base_graph.clone().with_store_root(&self.store_root);
+        for delta in loaded_deltas {
+            if delta.base_merkle_root_hex != cur_root {
+                return Ok(None);
+            }
+            cur_root = delta.merkle_root_hex;
+            for id in delta.removed {
+                graph.remove_node(&id);
+            }
+            for node in delta.upserted {
+                graph.upsert_node(self.hydrate_asset(node)?);
+            }
+        }
+        if cur_root != expected_merkle_root || graph.merkle_root_hex() != expected_merkle_root {
+            return Ok(None);
+        }
+        Ok(Some(graph))
+    }
+
+    fn hydrate_graph_internal(
+        &self,
+        manifest_name: Option<&str>,
+        checkpoint: &FrontierCheckpoint,
+    ) -> Result<SemanticGraph, String> {
         let packed_nodes = if let Some(base_label) = checkpoint.base_checkpoint.as_deref() {
             if checkpoint.delta_packs.is_empty() {
                 None
@@ -1154,21 +1748,32 @@ impl ContentObjectStore {
             found
         };
 
-        if let Some(ns) = packed_nodes {
-            let hydrated = ns
-                .into_iter()
-                .map(|n| self.hydrate_asset(n))
-                .collect::<Result<Vec<_>, _>>()?;
-            let graph = SemanticGraph::new(hydrated).with_store_root(&self.store_root);
+        if let Some(mut ns) = packed_nodes {
+            for slot in &mut ns {
+                let current = Arc::clone(slot);
+                *slot = self.hydrate_asset_arc(current)?;
+            }
+            let graph = SemanticGraph::from_arcs(ns).with_store_root(&self.store_root);
             if graph.merkle_root_hex() == checkpoint.merkle_root_hex {
                 return Ok(graph);
             }
         }
 
-        let headers = self.resolve_headers(checkpoint)?;
+        let reloaded = if checkpoint.node_headers.is_empty() {
+            manifest_name
+                .map(|name| self.load_raw_checkpoint(name))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let effective_cp = reloaded.as_ref().unwrap_or(checkpoint);
+        let headers = self.resolve_headers(effective_cp)?;
         let mut loaded = Vec::with_capacity(headers.len());
         for header in headers.values() {
-            loaded.push(self.get_node_blob(&header.blob_hash)?);
+            let mut node = self.get_node_blob(&header.blob_hash)?;
+            compact_node(&mut node);
+            loaded.push(node);
         }
         let graph = SemanticGraph::new(loaded).with_store_root(&self.store_root);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
@@ -1179,6 +1784,52 @@ impl ContentObjectStore {
             ));
         }
         Ok(graph)
+    }
+
+    /// Hydrate a full [`SemanticGraph`] from a [`FrontierCheckpoint`] using a single-file
+    /// sequential pack or base+delta pack chain when available (falling back to `.ket/objects/`
+    /// blobs if any pack or delta is missing or corrupt) and verify its Merkle root.
+    pub fn hydrate_graph(&self, checkpoint: &FrontierCheckpoint) -> Result<SemanticGraph, String> {
+        self.hydrate_graph_internal(None, checkpoint)
+    }
+
+    /// Hydrate a [`SemanticGraph`] for a named checkpoint manifest loaded via
+    /// [`Self::load_checkpoint_meta`], reloading full headers only if pack hydration falls back
+    /// to individual object blobs.
+    pub(crate) fn hydrate_graph_named(
+        &self,
+        manifest_name: &str,
+        checkpoint: &FrontierCheckpoint,
+    ) -> Result<SemanticGraph, String> {
+        self.hydrate_graph_internal(Some(manifest_name), checkpoint)
+    }
+
+    /// Hydrate `checkpoint` while structurally sharing nodes with an already-hydrated
+    /// `base_graph` whenever `checkpoint` matches `base_graph` or chains delta packs onto
+    /// `base_label`.
+    pub(crate) fn hydrate_graph_with_base(
+        &self,
+        manifest_name: &str,
+        checkpoint: &FrontierCheckpoint,
+        base_label: &str,
+        base_graph: &SemanticGraph,
+    ) -> Result<SemanticGraph, String> {
+        if checkpoint.merkle_root_hex == base_graph.merkle_root_hex() {
+            return Ok(base_graph.clone().with_store_root(&self.store_root));
+        }
+        if checkpoint.base_checkpoint.as_deref() == Some(base_label)
+            && !checkpoint.delta_packs.is_empty()
+        {
+            if let Some(shared) = self.try_hydrate_from_base_deltas(
+                base_graph,
+                &checkpoint.delta_packs,
+                &checkpoint.frontier_id,
+                &checkpoint.merkle_root_hex,
+            )? {
+                return Ok(shared);
+            }
+        }
+        self.hydrate_graph_named(manifest_name, checkpoint)
     }
 
     /// Hydrate only a requested subset of nodes (demand-driven neighborhood faulting).

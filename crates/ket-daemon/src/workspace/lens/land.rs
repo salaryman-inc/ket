@@ -791,7 +791,7 @@ fn asset_edit_from_node(
             new_body: node.body,
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
-            new_blob_ref: node.blob_ref,
+            new_blob_ref: node.blob_ref.map(|b| *b),
         }
     } else {
         if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
@@ -822,7 +822,7 @@ fn asset_edit(
             rel,
             bytes,
             store,
-            existing.and_then(|n| n.blob_ref.as_ref()),
+            existing.and_then(|n| n.blob_ref.as_deref()),
             codecs,
         )?
     } else {
@@ -846,7 +846,7 @@ pub(super) fn node_matches_op(
             return false;
         }
     }
-    if node.blob_ref.as_ref() != new_blob_ref {
+    if node.blob_ref.as_deref() != new_blob_ref {
         return false;
     }
     if node.body == new_body {
@@ -1134,7 +1134,7 @@ fn plan_lens_path_streaming(
             &path,
             rel,
             chunk_store,
-            first.and_then(|n| n.blob_ref.as_ref()),
+            first.and_then(|n| n.blob_ref.as_deref()),
             codecs,
         )?;
         return Ok(asset_edit_from_node(
@@ -1291,7 +1291,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                                 new_body: node.body,
                                 new_edges: node.edges,
                                 new_symbol_spans: is_span.then_some(node.symbol_spans),
-                                new_blob_ref: node.blob_ref,
+                                new_blob_ref: node.blob_ref.map(|b| *b),
                             });
                         }
                     } else if old.contract.signature != node.contract.signature {
@@ -1305,7 +1305,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                             new_body: node.body,
                             new_edges: node.edges,
                             new_symbol_spans: new_spans,
-                            new_blob_ref: node.blob_ref,
+                            new_blob_ref: node.blob_ref.map(|b| *b),
                         });
                     } else if old.body != node.body
                         || old.edges != node.edges
@@ -1317,7 +1317,7 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                             new_body: node.body,
                             new_edges: node.edges,
                             new_symbol_spans: new_spans,
-                            new_blob_ref: node.blob_ref,
+                            new_blob_ref: node.blob_ref.map(|b| *b),
                         });
                     }
                 }

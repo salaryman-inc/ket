@@ -389,7 +389,8 @@ impl KetWorkspaceServer {
         let mut meta = if let Some(ref existing) = existing_node {
             let mut m = existing
                 .secret_metadata
-                .clone()
+                .as_deref()
+                .cloned()
                 .ok_or_else(|| format!("Node '{node_id}' exists without secretMetadata"))?;
             m.value_kind = req.value_kind;
             if m.encrypted_values.is_empty() {
@@ -1209,7 +1210,7 @@ impl KetWorkspaceServer {
                 stub_node.symbol_spans.clear();
                 stub_node.leading_trivia = None;
                 stub_node.source_layout = None;
-                stub_node.confidentiality = Some(ket_core::ConfidentialityEnvelope {
+                stub_node.confidentiality = Some(Box::new(ket_core::ConfidentialityEnvelope {
                     mode: ConfidentialityMode::BodyOnly,
                     scope_id: format!("restricted/{}", node.module),
                     envelope: ket_core::EncryptedEnvValue {
@@ -1228,7 +1229,7 @@ impl KetWorkspaceServer {
                         signature: None,
                         updated_at_unix: 0,
                     },
-                });
+                }));
                 out_nodes.push(stub_node);
             }
         }

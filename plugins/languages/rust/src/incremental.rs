@@ -245,7 +245,7 @@ pub(crate) fn attach_rust_source_layouts(
         let prefix = source[prefix_start..s].to_string();
         let prefix_sep_len = attached_starts[idx].saturating_sub(prefix_start);
         let node_proj_digest = compute_node_projection_digest(node);
-        node.source_layout = Some(if idx == 0 {
+        node.source_layout = Some(Box::new(if idx == 0 {
             SourceLayout {
                 prefix,
                 prefix_sep_len,
@@ -275,7 +275,7 @@ pub(crate) fn attach_rust_source_layouts(
                 projection_digest: None,
                 node_projection_digest: Some(node_proj_digest),
             }
-        });
+        }));
     }
 }
 

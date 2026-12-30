@@ -89,7 +89,7 @@ fn ignores_nested_rules_and_exports_assets_without_typescript() {
         "extra.wasm",
         &[0xff, 2],
         &chunk_store,
-        old_wasm.blob_ref.as_ref(),
+        old_wasm.blob_ref.as_deref(),
         &codecs,
     )
     .unwrap();
