@@ -1,5 +1,5 @@
 use super::{ExternalPluginAdapter, SandboxPolicy, SandboxTelemetry};
-use crate::sandbox::{spawn_sandboxed_interactive, SandboxBackend, SandboxedChild};
+use crate::sandbox::{spawn_sandboxed_interactive, SandboxedChild};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ket_core::SemanticNode;
 use serde::de::DeserializeOwned;
@@ -131,34 +131,29 @@ pub(super) fn serialize_staged_chunk_params(
     serde_json::to_string(&ParseFilesParams { files: &payloads }).map_err(|e| e.to_string())
 }
 
-thread_local! {
-    static LAUNCHER: Arc<()> = Arc::new(());
-}
-
-/// Bubblewrap's --die-with-parent follows the launching Linux thread, even
-/// when the process-wide adapter survives a daemon runtime shutdown.
-#[derive(Debug)]
-struct Launcher(Option<std::sync::Weak<()>>);
-
-impl Launcher {
-    fn capture(backend: &str) -> Self {
-        Self(
-            (backend == SandboxBackend::LinuxBubblewrap.as_str())
-                .then(|| LAUNCHER.with(Arc::downgrade)),
-        )
-    }
-
-    fn alive(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|owner| owner.strong_count() != 0)
-    }
+/// Bubblewrap's --die-with-parent follows the launching Linux thread. Keep
+/// that thread alive across request handoffs until the child has been dropped.
+fn launch_owned<T: Send + 'static>(
+    launch: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<(T, mpsc::Sender<()>), String> {
+    let (ready, result) = mpsc::sync_channel(0);
+    let (owner, released) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("ket-worker-parent".into())
+        .spawn(move || {
+            if ready.send(launch()).is_ok() {
+                let _ = released.recv();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let child = result.recv().map_err(|e| e.to_string())??;
+    Ok((child, owner))
 }
 
 #[derive(Debug)]
 struct Worker {
-    launcher: Launcher,
     child: SandboxedChild,
+    _launcher: Option<mpsc::Sender<()>>,
     _scratch: tempfile::TempDir,
     policy: SandboxPolicy,
     last: Instant,
@@ -192,18 +187,28 @@ impl Session {
         let idle = idle_timeout();
         if let Some(old) = guard
             .take()
-            .filter(|w| &w.policy == policy && w.last.elapsed() < idle && w.launcher.alive())
+            .filter(|w| &w.policy == policy && w.last.elapsed() < idle)
         {
             return Ok(old);
         }
         let (scratch, program, args) = adapter.stage()?;
-        let child = spawn_sandboxed_interactive(
-            &program,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            scratch.path(),
-            policy,
-        )
-        .map_err(|e| e.to_string())?;
+        let cwd = scratch.path().to_owned();
+        let launch_policy = policy.clone();
+        let launch = move || {
+            spawn_sandboxed_interactive(
+                &program,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                &cwd,
+                &launch_policy,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let (child, launcher) = if cfg!(target_os = "linux") {
+            let (child, owner) = launch_owned(launch)?;
+            (child, Some(owner))
+        } else {
+            (launch()?, None)
+        };
         self.1.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
             std::thread::spawn(move || {
@@ -226,7 +231,7 @@ impl Session {
             });
         });
         Ok(Worker {
-            launcher: Launcher::capture(&child.telemetry().backend),
+            _launcher: launcher,
             child,
             _scratch: scratch,
             policy: policy.clone(),
@@ -1238,18 +1243,29 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{Launcher, SandboxBackend};
+    use super::{launch_owned, mpsc, Duration};
 
     #[test]
-    fn bubblewrap_session_expires_with_its_launching_thread() {
-        let (bound, independent) = std::thread::spawn(|| {
-            let bound = Launcher::capture(SandboxBackend::LinuxBubblewrap.as_str());
-            assert!(bound.alive());
-            (bound, Launcher::capture("other"))
+    fn worker_parent_survives_request_handoff_until_retirement() {
+        let (exit, exited) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            thread_local! {
+                static EXIT: std::cell::OnceCell<mpsc::Sender<()>> = const { std::cell::OnceCell::new() };
+            }
+            let ((), owner) = launch_owned(move || {
+                EXIT.with(|slot| slot.set(exit).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            owner
         })
         .join()
         .unwrap();
-        assert!(!bound.alive());
-        assert!(independent.alive());
+        assert_eq!(exited.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(owner);
+        assert_eq!(
+            exited.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }
