@@ -39,11 +39,6 @@ fn sync_directory(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Sync directory {}: {e}", dir.display()))
 }
 
-#[cfg(not(unix))]
-const fn sync_directory(_dir: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 #[cfg(target_os = "macos")]
 fn fsync_file(file: &File) -> io::Result<()> {
     nix::unistd::fsync(file).map_err(io::Error::from)
@@ -60,12 +55,16 @@ fn ensure_directory(dir: &Path) -> Result<(), String> {
     if dir.is_dir() {
         return Ok(());
     }
-    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty() && *p != dir) {
+    #[cfg(unix)]
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty() && *p != dir);
+    #[cfg(unix)]
+    if let Some(parent) = parent {
         ensure_directory(parent)?;
-        fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    if let Some(parent) = parent {
         sync_directory(parent)?;
-    } else {
-        fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
     }
     Ok(())
 }
