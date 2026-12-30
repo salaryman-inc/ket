@@ -122,14 +122,14 @@ fn unavailable_restricted_binary_and_exhausted_inputs_never_become_empty_files()
     assert!(!serde_json::to_string(&diff).unwrap().contains("secret"));
     file.file_path = Some("Buildfile".into());
     file.body.clear();
-    file.blob_ref = Some(ket_core::BlobRef {
+    file.blob_ref = Some(Box::new(ket_core::BlobRef {
         sha512: "a".repeat(128),
         byte_len: 24,
         media_type: "text/plain".into(),
         tree_root: "b".repeat(128),
         codec_id: "raw".into(),
         chunk_manifest: None,
-    });
+    }));
     let diff = compare(&file);
     assert_eq!(diff.changes[0].omitted, Some("unavailable"));
     assert!(diff.changes[0].hunks.is_empty());

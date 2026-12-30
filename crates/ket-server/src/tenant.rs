@@ -5698,7 +5698,7 @@ impl TenantManager {
                                 }
                                 TenantNodeReadAccess::Full => {
                                     if n.kind.is_secret() {
-                                        let schema_view = n.secret_metadata.as_ref().map_or_else(
+                                        let schema_view = n.secret_metadata.as_deref().map_or_else(
                                             || format!("{}=<REDACTED>", n.name),
                                             ket_core::SecretMetadata::redacted_schema_view,
                                         );

@@ -1180,7 +1180,7 @@ fn node_matches_op(
             return false;
         }
     }
-    if node.blob_ref.as_ref() != new_blob_ref {
+    if node.blob_ref.as_deref() != new_blob_ref {
         return false;
     }
     if node.body == new_body {
@@ -1344,7 +1344,7 @@ fn bind_asset_payload(
         ket_core::validate_node_paths(old)?;
         let rel = old.file_path.as_deref().unwrap_or(&old.name);
         let updated = if let Some(store) = chunk_store {
-            try_asset_node_with_store(rel, code.as_bytes(), store, old.blob_ref.as_ref(), &codecs)?
+            try_asset_node_with_store(rel, code.as_bytes(), store, old.blob_ref.as_deref(), &codecs)?
         } else {
             try_asset_node(rel, code.as_bytes())?
         };
@@ -1353,7 +1353,7 @@ fn bind_asset_payload(
             new_body: updated.body,
             new_edges: vec![],
             new_symbol_spans: Some(vec![]),
-            new_blob_ref: updated.blob_ref,
+            new_blob_ref: updated.blob_ref.map(|b| *b),
         }]);
     }
     let mut node = if let Some(store) = chunk_store {
@@ -1402,7 +1402,7 @@ fn merge_op(accumulated: &mut Vec<GraphOp>, incoming: GraphOp) {
                             node.symbol_spans = spans;
                             node.span_indexed = true;
                         }
-                        node.blob_ref = new_blob_ref;
+                        node.blob_ref = new_blob_ref.map(Box::new);
                         return;
                     }
                     GraphOp::MutateBody {
@@ -1457,7 +1457,7 @@ fn merge_op(accumulated: &mut Vec<GraphOp>, incoming: GraphOp) {
                             node.symbol_spans = spans;
                             node.span_indexed = true;
                         }
-                        node.blob_ref = new_blob_ref;
+                        node.blob_ref = new_blob_ref.map(Box::new);
                         return;
                     }
                     GraphOp::MutateBody { .. } | GraphOp::ChangeContract { .. } => {

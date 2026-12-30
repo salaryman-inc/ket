@@ -166,6 +166,14 @@ fn packed_large_workspace_creation_manifest_parity_subset_delta_reopen_and_fsck(
         "parallel manifest encoder must produce bit-for-bit identical JSON"
     );
 
+    {
+        let mut metadata_only = cp.clone();
+        metadata_only.node_headers.clear();
+        let hydrated = ws.object_store.hydrate_graph(&metadata_only).unwrap();
+        assert_eq!(hydrated.merkle_root_hex(), genesis_root);
+        assert_eq!(hydrated.nodes.len(), expected_nodes);
+    }
+
     let target_ids = vec![
         cp.node_headers.keys().next().unwrap().clone(),
         cp.node_headers.keys().nth(expected_nodes / 2).unwrap().clone(),
@@ -440,7 +448,7 @@ fn packed_workspace_keeps_confidential_and_secret_nodes_loose_and_supports_gc() 
         span_indexed: false,
         assumptions: vec![],
         blob_ref: None,
-        secret_metadata: Some(SecretMetadata {
+        secret_metadata: Some(Box::new(SecretMetadata {
             key_name: "API_KEY".into(),
             value_kind: SecretValueKind::Secret,
             scope_id: "secrets/prod".into(),
@@ -450,7 +458,7 @@ fn packed_workspace_keeps_confidential_and_secret_nodes_loose_and_supports_gc() 
             client_exposed: false,
             description: None,
             encrypted_values: BTreeMap::new(),
-        }),
+        })),
         confidentiality: None,
         source_layout: None,
     };
@@ -480,7 +488,7 @@ fn packed_workspace_keeps_confidential_and_secret_nodes_loose_and_supports_gc() 
         assumptions: vec![],
         blob_ref: None,
         secret_metadata: None,
-        confidentiality: Some(ConfidentialityEnvelope {
+        confidentiality: Some(Box::new(ConfidentialityEnvelope {
             mode: ConfidentialityMode::BodyOnly,
             scope_id: "scope/ip".into(),
             envelope: EncryptedEnvValue {
@@ -499,7 +507,7 @@ fn packed_workspace_keeps_confidential_and_secret_nodes_loose_and_supports_gc() 
                 signature: None,
                 updated_at_unix: 1000,
             },
-        }),
+        })),
         source_layout: None,
     };
     nodes.push(secret_node);

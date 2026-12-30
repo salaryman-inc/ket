@@ -142,7 +142,7 @@ pub fn contracts(graph: &SemanticGraph) -> Result<BTreeMap<NodeId, DerivedFrom>,
                 recipe_id: d.recipe.recipe_id,
                 recipe_hash: d.recipe_hash,
                 tool_fingerprint: d.recipe.tool_fingerprint,
-                output_blob_ref: output.blob_ref.clone(),
+                output_blob_ref: output.blob_ref.as_deref().cloned(),
             },
         );
     }

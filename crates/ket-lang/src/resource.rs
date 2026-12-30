@@ -238,7 +238,7 @@ impl ResourceAdapter for OpaqueBlobResourceAdapter {
         } else {
             try_asset_node(input.relative_path, input.bytes)?
         };
-        let blob_ref = node.blob_ref.clone();
+        let blob_ref = node.blob_ref.as_deref().cloned();
         Ok(ResourceIngestOutput {
             adapter_id: RESOURCE_ADAPTER_OPAQUE.to_string(),
             nodes: vec![node],
@@ -262,7 +262,7 @@ impl ResourceAdapter for OpaqueBlobResourceAdapter {
                 file_path,
                 new_bytes,
                 store,
-                existing.and_then(|n| n.blob_ref.as_ref()),
+                existing.and_then(|n| n.blob_ref.as_deref()),
                 codecs,
             )?
         } else {
@@ -289,7 +289,7 @@ impl ResourceAdapter for OpaqueBlobResourceAdapter {
                         new_body: updated.body,
                         new_edges: old.edges.clone(),
                         new_symbol_spans: Some(old.symbol_spans.clone()),
-                        new_blob_ref: updated.blob_ref,
+                        new_blob_ref: updated.blob_ref.map(|b| *b),
                     }],
                     ResourceDiffSummary {
                         file_path: file_path.to_string(),
@@ -350,7 +350,7 @@ impl ResourceAdapter for OpaqueBlobResourceAdapter {
         Ok(Some(ProjectedResource {
             file_path: file_path.to_string(),
             bytes,
-            blob_ref: node.blob_ref.clone(),
+            blob_ref: node.blob_ref.as_deref().cloned(),
             media_type,
         }))
     }

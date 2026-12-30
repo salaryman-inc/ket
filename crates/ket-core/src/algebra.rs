@@ -167,7 +167,7 @@ fn try_commute_secret_env_mutations(
             }
         }
     }
-    Some(merged)
+    Some(*merged)
 }
 
 /// Apply a set of concurrent `CausalPatch`es cleanly onto `base`:

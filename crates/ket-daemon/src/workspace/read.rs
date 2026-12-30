@@ -16,7 +16,7 @@ use ket_crypto::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const DEFAULT_MAX_TRACKED_ACTORS: usize = 256;
 pub(crate) const DEFAULT_MAX_TRACKED_NODES_PER_ACTOR: usize = 512;
@@ -64,11 +64,31 @@ pub(crate) struct ReadContextData {
     pub(crate) active_superpositions: Vec<SuperpositionNode>,
     pub(crate) active_causal_conflicts: Vec<CausalConflict>,
     pub(crate) registered_witnesses: Vec<WitnessSummary>,
-    pub(crate) discovered_witnesses: Arc<DiscoveredWitnessIndex>,
+    pub(crate) discovered_witnesses: OnceLock<Arc<DiscoveredWitnessIndex>>,
     pub(crate) finality: FinalityController,
 }
 
 impl ReadContextData {
+    pub(crate) fn new(
+        active_superpositions: Vec<SuperpositionNode>,
+        active_causal_conflicts: Vec<CausalConflict>,
+        registered_witnesses: Vec<WitnessSummary>,
+        discovered_witnesses: Option<Arc<DiscoveredWitnessIndex>>,
+        finality: FinalityController,
+    ) -> Self {
+        let cell = OnceLock::new();
+        if let Some(idx) = discovered_witnesses {
+            let _ = cell.set(idx);
+        }
+        Self {
+            active_superpositions,
+            active_causal_conflicts,
+            registered_witnesses,
+            discovered_witnesses: cell,
+            finality,
+        }
+    }
+
     pub(crate) fn as_ref(&self) -> ReadContextRef<'_> {
         ReadContextRef {
             active_superpositions: &self.active_superpositions,
@@ -271,7 +291,7 @@ pub(crate) fn render_safe_node_code(
         return ket_lang::render_node_contract_stub(node, graph);
     }
     if node.kind.is_secret() {
-        return Ok(node.secret_metadata.as_ref().map_or_else(
+        return Ok(node.secret_metadata.as_deref().map_or_else(
             || format!("{}=<REDACTED>", node.name),
             ket_core::SecretMetadata::redacted_schema_view,
         ));

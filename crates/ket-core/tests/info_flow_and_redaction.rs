@@ -74,7 +74,7 @@ fn make_body_only_node(id: &str, module: &str, name: &str) -> SemanticNode {
     let mut node = make_public_node(id, module, name);
     let env = make_envelope(id, "code/proprietary", ConfidentialityMode::BodyOnly);
     node.body = env.canonical_body_json().unwrap();
-    node.confidentiality = Some(env);
+    node.confidentiality = Some(Box::new(env));
     node
 }
 
@@ -102,7 +102,7 @@ fn make_opaque_node(id: &str, scope_id: &str) -> SemanticNode {
         assumptions: vec![],
         blob_ref: None,
         secret_metadata: None,
-        confidentiality: Some(env),
+        confidentiality: Some(Box::new(env)),
         source_layout: None,
     }
 }

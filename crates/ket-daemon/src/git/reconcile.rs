@@ -226,7 +226,7 @@ pub(super) fn delta(
                 new_body: new.body.clone(),
                 new_edges: new.edges.clone(),
                 new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
-                new_blob_ref: new.blob_ref.clone(),
+                new_blob_ref: new.blob_ref.as_deref().cloned(),
             };
             if body_equal(old, cur) {
                 delta.clean.push(op);

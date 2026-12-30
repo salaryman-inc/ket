@@ -165,8 +165,8 @@ impl OpaqueNodePlaintext {
             symbol_spans: node.symbol_spans.clone(),
             span_indexed: node.span_indexed,
             assumptions: node.assumptions.clone(),
-            blob_ref: node.blob_ref.clone(),
-            source_layout: node.source_layout.clone(),
+            blob_ref: node.blob_ref.as_deref().cloned(),
+            source_layout: node.source_layout.as_deref().cloned(),
         }
     }
 
@@ -192,10 +192,10 @@ impl OpaqueNodePlaintext {
             symbol_spans: self.symbol_spans,
             span_indexed: self.span_indexed,
             assumptions: self.assumptions,
-            blob_ref: self.blob_ref,
+            blob_ref: self.blob_ref.map(Box::new),
             secret_metadata: None,
             confidentiality: None,
-            source_layout: self.source_layout,
+            source_layout: self.source_layout.map(Box::new),
         }
     }
 }
@@ -563,7 +563,7 @@ impl SecretMetadata {
             span_indexed: true,
             assumptions: vec![],
             blob_ref: None,
-            secret_metadata: Some(self.clone()),
+            secret_metadata: Some(Box::new(self.clone())),
             confidentiality: None,
             source_layout: None,
         })

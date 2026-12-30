@@ -1254,7 +1254,7 @@ pub fn encrypt_body_only_node(
         span_indexed: node.span_indexed,
         leading_trivia: node.leading_trivia.clone(),
         edges: node.edges.clone(),
-        source_layout: node.source_layout.clone(),
+        source_layout: node.source_layout.as_deref().cloned(),
     };
     let plain_bytes = serde_json::to_vec(&plaintext)
         .map_err(|e| format!("Serialize BodyOnlyPlaintext: {e}"))?;
@@ -1308,7 +1308,7 @@ pub fn encrypt_body_only_node(
         assumptions: node.assumptions.clone(),
         blob_ref: None,
         secret_metadata: None,
-        confidentiality: Some(conf),
+        confidentiality: Some(Box::new(conf)),
         source_layout: None,
     })
 }
@@ -1344,7 +1344,7 @@ pub fn decrypt_body_only_node(
     restored.leading_trivia = payload.leading_trivia;
     restored.edges = payload.edges;
     restored.confidentiality = None;
-    restored.source_layout = payload.source_layout;
+    restored.source_layout = payload.source_layout.map(Box::new);
     Ok(restored)
 }
 
@@ -1422,7 +1422,7 @@ pub fn encrypt_opaque_node(
         assumptions: vec![],
         blob_ref: None,
         secret_metadata: None,
-        confidentiality: Some(conf),
+        confidentiality: Some(Box::new(conf)),
         source_layout: None,
     })
 }

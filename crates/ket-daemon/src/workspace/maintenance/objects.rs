@@ -397,7 +397,7 @@ fn check_pack(
                                 && nodes.iter().all(|n| {
                                     graph
                                         .get_node(&n.id)
-                                        .is_some_and(|g| ContentObjectStore::stored_node(g) == *n)
+                                        .is_some_and(|g| ContentObjectStore::stored_node(g) == **n)
                                 });
                             if all_match {
                                 if plan.migrate && !current {

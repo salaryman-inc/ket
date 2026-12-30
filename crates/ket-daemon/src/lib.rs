@@ -3831,14 +3831,14 @@ mod tests {
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
-            blob_ref: Some(BlobRef {
+            blob_ref: Some(Box::new(BlobRef {
                 sha512: "not-a-valid-sha512".into(),
                 byte_len: 1,
                 media_type: "application/octet-stream".into(),
                 codec_id: "raw".into(),
                 chunk_manifest: None,
                 tree_root: String::new(),
-            }),
+            })),
             secret_metadata: None,
             confidentiality: None,
             source_layout: None,

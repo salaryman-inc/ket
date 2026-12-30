@@ -32,7 +32,8 @@ mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub(crate) use access::{policy_fingerprint, ReadAuthoritySnapshot};
 pub(crate) use discovery::{
-    build_explore_response, effective_file_path, execute_search_with_index, node_kind_str,
+    build_explore_direct, build_explore_response, effective_file_path, execute_search_with_index,
+    has_explore_options, node_kind_str, DirectExploreInput,
 };
 pub(crate) use search_index::SearchIndexCache;
 pub(crate) use read::{
@@ -41,7 +42,8 @@ pub(crate) use read::{
     ReadContextRef, ReadTracking, RegisteredWitnesses, WitnessSummary,
 };
 pub(crate) use witness_index::{
-    derive_snapshot_index, CachedWitnessState, DiscoveredWitnessIndex,
+    derive_snapshot_index, resolve_live_index as resolve_live_witness_index, CachedWitnessState,
+    DiscoveredWitnessIndex,
 };
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
@@ -744,6 +746,19 @@ struct LastCheckpointState {
     graph: SemanticGraph,
     label: String,
     checkpoint: FrontierCheckpoint,
+}
+
+impl LastCheckpointState {
+    fn new(graph: SemanticGraph, label: String, mut checkpoint: FrontierCheckpoint) -> Self {
+        if checkpoint.base_checkpoint.is_none() {
+            checkpoint.node_headers.clear();
+        }
+        Self {
+            graph,
+            label,
+            checkpoint,
+        }
+    }
 }
 
 fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -2165,9 +2180,9 @@ impl KetWorkspaceServer {
 
         let cp_start = Instant::now();
         let (genesis_graph, genesis_cp) =
-            if let Some(genesis_cp) = object_store.load_raw_checkpoint("genesis")? {
+            if let Some(genesis_cp) = object_store.load_checkpoint_meta("genesis")? {
                 let graph = object_store
-                    .hydrate_graph(&genesis_cp)?
+                    .hydrate_graph_named("genesis", &genesis_cp)?
                     .with_project_root(&source_dir)
                     .with_store_root(&store_root);
                 (graph, genesis_cp)
@@ -2200,7 +2215,7 @@ impl KetWorkspaceServer {
                 witness_index::build_and_persist_genesis(&store_root, &registry, &graph);
                 (graph, genesis_cp)
             };
-        let latest_cp = object_store.load_raw_checkpoint("latest")?;
+        let latest_cp = object_store.load_checkpoint_meta("latest")?;
         timings.checkpoint_hydrate_us = elapsed_us(cp_start);
 
         let empty_excised = BTreeSet::new();
@@ -2390,11 +2405,11 @@ impl KetWorkspaceServer {
             last_persisted_log: RefCell::new(last_persisted_log),
             log_append_state: RefCell::new(Some(log_append_state)),
             metrics_append_state: RefCell::new(Some(metrics_append_state)),
-            last_checkpoint: RefCell::new(Some(LastCheckpointState {
-                graph: genesis_graph_for_cp,
-                label: "genesis".to_string(),
-                checkpoint: genesis_cp,
-            })),
+            last_checkpoint: RefCell::new(Some(LastCheckpointState::new(
+                genesis_graph_for_cp,
+                "genesis".to_string(),
+                genesis_cp,
+            ))),
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
             quarantined_patches: Vec::new(),
@@ -2434,7 +2449,7 @@ impl KetWorkspaceServer {
                 let hydrate_start = Instant::now();
                 server.repo.graph = server
                     .object_store
-                    .hydrate_graph(&cp)?
+                    .hydrate_graph_with_base("latest", &cp, "genesis", &server.genesis_graph)?
                     .with_project_root(&server.source_dir);
                 timings.checkpoint_hydrate_us += elapsed_us(hydrate_start);
                 server.repo.frontier_index = cp.frontier_index;
@@ -2448,16 +2463,16 @@ impl KetWorkspaceServer {
                 server.repo.registered_witnesses = registered_witnesses;
                 server.checkpoint_replayed_from = cp.log_entry_count;
                 let cp_label = cp.frontier_id.clone();
-                server.last_checkpoint.replace(Some(LastCheckpointState {
-                    graph: server.repo.graph.clone(),
-                    label: cp_label,
-                    checkpoint: cp,
-                }));
+                server.last_checkpoint.replace(Some(LastCheckpointState::new(
+                    server.repo.graph.clone(),
+                    cp_label,
+                    cp,
+                )));
             } else if cp.history_hash.as_ref() == Some(&server.history_hash(cp.log_entry_count)) {
                 let hydrate_start = Instant::now();
                 server.repo.graph = server
                     .object_store
-                    .hydrate_graph(&cp)?
+                    .hydrate_graph_with_base("latest", &cp, "genesis", &server.genesis_graph)?
                     .with_project_root(&server.source_dir);
                 timings.checkpoint_hydrate_us += elapsed_us(hydrate_start);
                 server.repo.frontier_index = cp.frontier_index;
@@ -2465,11 +2480,11 @@ impl KetWorkspaceServer {
                 server.checkpoint_replayed_from = cp.log_entry_count;
                 let cp_log_count = cp.log_entry_count;
                 let cp_label = cp.frontier_id.clone();
-                server.last_checkpoint.replace(Some(LastCheckpointState {
-                    graph: server.repo.graph.clone(),
-                    label: cp_label,
-                    checkpoint: cp,
-                }));
+                server.last_checkpoint.replace(Some(LastCheckpointState::new(
+                    server.repo.graph.clone(),
+                    cp_label,
+                    cp,
+                )));
                 let dag_start = Instant::now();
                 server.hydrate_dag_from_log(cp_log_count);
                 timings.dag_restore_us = elapsed_us(dag_start);
@@ -4482,7 +4497,7 @@ impl KetWorkspaceServer {
                     rel,
                     code.as_bytes(),
                     self.object_store.chunk_store(),
-                    existing.blob_ref.as_ref(),
+                    existing.blob_ref.as_deref(),
                     &codecs,
                 )?;
                 return Ok(LanguageBindResult {
@@ -4491,7 +4506,7 @@ impl KetWorkspaceServer {
                         new_body: updated.body,
                         new_edges: vec![],
                         new_symbol_spans: Some(vec![]),
-                        new_blob_ref: updated.blob_ref,
+                        new_blob_ref: updated.blob_ref.map(|b| *b),
                     }],
                     assumes: vec![],
                     bound_symbols: vec![],
@@ -6322,11 +6337,11 @@ impl KetWorkspaceServer {
             prev_ref,
             DEFAULT_MAX_DELTA_CHAIN_LEN,
         )?;
-        self.last_checkpoint.replace(Some(LastCheckpointState {
-            graph: self.repo.graph.clone(),
-            label: frontier_id,
-            checkpoint: written_cp,
-        }));
+        self.last_checkpoint.replace(Some(LastCheckpointState::new(
+            self.repo.graph.clone(),
+            frontier_id,
+            written_cp,
+        )));
         witness_index::sync_loaded_index_on_checkpoint(
             &mut self.cached_discovered_witnesses.borrow_mut(),
             &self.store_root,
@@ -7266,7 +7281,7 @@ impl KetWorkspaceServer {
         Ok(None)
     }
 
-    pub(crate) fn build_read_context_data(&self) -> Result<ReadContextData, String> {
+    pub(crate) fn build_read_context_data(&self) -> ReadContextData {
         let registered_witnesses: Vec<WitnessSummary> = self
             .repo
             .registered_witnesses
@@ -7279,14 +7294,20 @@ impl KetWorkspaceServer {
                 status: "verified",
             })
             .collect();
-        let discovered_witnesses = self.discovered_witnesses_cached()?;
-        Ok(ReadContextData {
-            active_superpositions: self.repo.active_superpositions.clone(),
-            active_causal_conflicts: self.repo.active_causal_conflicts.clone(),
+        let current_root = self.repo.graph.merkle_root_hex();
+        let cached_witnesses = self
+            .cached_discovered_witnesses
+            .borrow()
+            .as_ref()
+            .filter(|c| c.merkle_root == current_root)
+            .map(|c| Arc::clone(&c.index));
+        ReadContextData::new(
+            self.repo.active_superpositions.clone(),
+            self.repo.active_causal_conflicts.clone(),
             registered_witnesses,
-            discovered_witnesses,
-            finality: self.finality.clone(),
-        })
+            cached_witnesses,
+            self.finality.clone(),
+        )
     }
 
     pub(crate) fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -7307,6 +7328,60 @@ impl KetWorkspaceServer {
                 } else {
                     None
                 };
+                if name == "ket_explore" && discovery::has_explore_options(args) {
+                    let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
+                    let discovered = if summary_only {
+                        Some(self.discovered_witnesses_cached()?)
+                    } else {
+                        None
+                    };
+                    let secret_audit_filtered = actor_policy.as_ref().is_some_and(|pol| {
+                        self.audit_secrets().is_ok_and(|audit| {
+                            audit
+                                .scopes
+                                .iter()
+                                .any(|s| !pol.allows_secret_scope(&s.scope_id))
+                                || audit
+                                    .secrets
+                                    .iter()
+                                    .any(|s| !pol.allows_secret_scope(&s.scope_id))
+                                || audit
+                                    .needs_rotation
+                                    .iter()
+                                    .any(|s| !pol.allows_secret_scope(&s.scope_id))
+                        })
+                    });
+                    let pending_patch_ids: Vec<String> = self
+                        .repo
+                        .pending_patches
+                        .iter()
+                        .map(|p| p.id.clone())
+                        .collect();
+                    let frontier = self.repo.frontier_id();
+                    let input = discovery::DirectExploreInput {
+                        frontier: &frontier,
+                        graph: &self.repo.graph,
+                        pending_patch_ids: &pending_patch_ids,
+                        quarantined_patch_count: self.quarantined_patches.len(),
+                        active_superpositions: &self.repo.active_superpositions,
+                        active_causal_conflicts: &self.repo.active_causal_conflicts,
+                        finality: &self.finality,
+                        registered_witnesses: RegisteredWitnesses::Index(
+                            &self.repo.registered_witnesses,
+                        ),
+                        discovered_witnesses: discovered.as_deref(),
+                        secret_audit_filtered,
+                    };
+                    let mut result =
+                        discovery::build_explore_direct(&input, actor_policy.as_ref(), args)?;
+                    add_goals(
+                        &mut result,
+                        &json!(self.goal_views(None, None)),
+                        actor_policy.as_ref(),
+                        args,
+                    );
+                    return Ok(result);
+                }
                 let integrity = self.log.verify_integrity(Some(&self.keys));
                 let nodes: Vec<Value> = self
                     .repo
@@ -8340,7 +8415,7 @@ impl KetWorkspaceServer {
                     for variant in &mut hydrated.variants {
                         let mut node = sup.base.clone();
                         node.body.clone_from(&variant.body);
-                        node.blob_ref.clone_from(&variant.blob_ref);
+                        node.blob_ref = variant.blob_ref.clone().map(Box::new);
                         variant.body = self.text_asset(&node)?;
                         variant.blob_ref = None;
                     }

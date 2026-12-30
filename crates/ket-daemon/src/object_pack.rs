@@ -9,6 +9,7 @@
 
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{hash_contract, SemanticNode};
+use std::sync::Arc;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::schema;
 use sha2::{Digest, Sha384};
@@ -764,7 +765,7 @@ pub(crate) fn build_and_write_object_pack(
 pub(crate) fn read_all_nodes_from_pack_parallel(
     path: &Path,
     expected_pack_id: &str,
-) -> Result<Vec<SemanticNode>, String> {
+) -> Result<Vec<Arc<SemanticNode>>, String> {
     let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if raw.len() < HEADER_LEN + FOOTER_LEN {
         return Err(format!("Truncated object pack {}", path.display()));
@@ -794,7 +795,7 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
         per_block[entry.block_idx as usize].push((entry.offset_in_block, entry.raw_len));
     }
 
-    let decode_block_idx = |block_idx: usize| -> Result<Vec<SemanticNode>, String> {
+    let decode_block_idx = |block_idx: usize| -> Result<Vec<Arc<SemanticNode>>, String> {
         let meta = blocks[block_idx];
         let start = meta.file_offset as usize;
         let end = start + meta.compressed_len as usize;
@@ -804,9 +805,10 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
         for &(off, len) in ranges {
             let s = off as usize;
             let e = s + len as usize;
-            let node: SemanticNode = serde_json::from_slice(&raw_block[s..e])
+            let mut node: SemanticNode = serde_json::from_slice(&raw_block[s..e])
                 .map_err(|err| format!("Corrupt packed node in {}: {err}", path.display()))?;
-            out.push(node);
+            crate::object_store::compact_node(&mut node);
+            out.push(Arc::new(node));
         }
         Ok(out)
     };

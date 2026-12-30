@@ -34,8 +34,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
@@ -933,13 +933,35 @@ impl BaseSegment {
         self.node_id_map().get(node_id).copied()
     }
 
+    fn find_doc_by_canonical(&self, module: &str, name: &str, node_id: &str) -> Option<u32> {
+        self.docs
+            .binary_search_by(|d| {
+                let m = &self.modules[d.module_idx as usize];
+                let dm = self.arena_str(m.raw_off, m.raw_len);
+                let dn = self.arena_str(d.name_off, d.name_len);
+                let did = self.arena_str(d.node_id_off, d.node_id_len);
+                (dm, dn, did).cmp(&(module, name, node_id))
+            })
+            .ok()
+            .map(|idx| idx as u32)
+    }
+
     fn ensure_doc_nodes(&self, graph: &SemanticGraph) -> &[Option<Arc<SemanticNode>>] {
         self.doc_nodes.get_or_init(|| {
             let mut slots: Vec<Option<Arc<SemanticNode>>> = vec![None; self.docs.len()];
-            let id_map = self.node_id_map();
-            for node in graph.nodes.values_arc() {
-                if let Some(&doc_id) = id_map.get(node.id.as_str()) {
-                    slots[doc_id as usize] = Some(node);
+            if let Some(id_map) = self.node_id_to_doc.get() {
+                for node in graph.nodes.values_arc() {
+                    if let Some(&doc_id) = id_map.get(node.id.as_str()) {
+                        slots[doc_id as usize] = Some(node);
+                    }
+                }
+            } else {
+                for node in graph.nodes.values_arc() {
+                    if let Some(doc_id) =
+                        self.find_doc_by_canonical(&node.module, &node.name, &node.id)
+                    {
+                        slots[doc_id as usize] = Some(node);
+                    }
                 }
             }
             slots
@@ -1421,6 +1443,12 @@ impl BaseSegment {
             }
         }
 
+        drop(chunk_postings);
+        string_arena.shrink_to_fit();
+        trigram_entries.shrink_to_fit();
+        posting_bytes.shrink_to_fit();
+        bitset_words.shrink_to_fit();
+
         let doc_nodes_lock = OnceLock::new();
         let _ = doc_nodes_lock.set(sorted_nodes.into_iter().map(Some).collect());
 
@@ -1530,9 +1558,7 @@ impl BaseSegment {
     }
 
     fn load_from_file(path: &Path) -> Option<Self> {
-        let raw = fs::read(path).ok()?;
-        let payload = verify_hashed_payload(&raw, *INDEX_MAGIC)?;
-        let mut r = SliceReader::new(payload);
+        let mut r = HashingFileReader::open(path, *INDEX_MAGIC)?;
 
         let version = r.read_u32()?;
         if version != FORMAT_VERSION {
@@ -1542,8 +1568,11 @@ impl BaseSegment {
         let doc_count = r.read_u32()? as usize;
         let bitset_word_len = doc_count.div_ceil(64);
         let arena_len = usize::try_from(r.read_u64()?).ok()?;
-        let string_arena = r.read_bytes(arena_len)?.to_vec();
+        let string_arena = r.read_vec(arena_len)?;
 
+        if doc_count.checked_mul(33)? > r.remaining() {
+            return None;
+        }
         let mut docs = Vec::with_capacity(doc_count);
         for _ in 0..doc_count {
             let node_id_off = r.read_u32()?;
@@ -1571,6 +1600,9 @@ impl BaseSegment {
         }
 
         let mod_count = r.read_u32()? as usize;
+        if mod_count.checked_mul(25)? > r.remaining() {
+            return None;
+        }
         let mut modules = Vec::with_capacity(mod_count);
         for _ in 0..mod_count {
             let raw_off = r.read_u32()?;
@@ -1604,6 +1636,9 @@ impl BaseSegment {
         }
 
         let file_count = r.read_u32()? as usize;
+        if file_count.checked_mul(16)? > r.remaining() {
+            return None;
+        }
         let mut files = Vec::with_capacity(file_count);
         for _ in 0..file_count {
             let path_off = r.read_u32()?;
@@ -1630,6 +1665,9 @@ impl BaseSegment {
         }
 
         let scope_count = r.read_u32()? as usize;
+        if scope_count.checked_mul(8)? > r.remaining() {
+            return None;
+        }
         let mut scopes = Vec::with_capacity(scope_count);
         for _ in 0..scope_count {
             let off = r.read_u32()?;
@@ -1665,7 +1703,7 @@ impl BaseSegment {
         for _ in 0..dep_map_len {
             let target = r.read_string()?;
             let dep_count = r.read_u32()? as usize;
-            let mut deps = Vec::with_capacity(dep_count);
+            let mut deps = Vec::with_capacity(dep_count.min(r.remaining() / 4));
             for _ in 0..dep_count {
                 deps.push(r.read_string()?);
             }
@@ -1673,6 +1711,9 @@ impl BaseSegment {
         }
 
         let tg_count = r.read_u32()? as usize;
+        if tg_count.checked_mul(21)? > r.remaining() {
+            return None;
+        }
         let mut trigram_entries = Vec::with_capacity(tg_count);
         for _ in 0..tg_count {
             let trigram = r.read_u32()?;
@@ -1690,15 +1731,18 @@ impl BaseSegment {
         }
 
         let posting_len = usize::try_from(r.read_u64()?).ok()?;
-        let posting_bytes = r.read_bytes(posting_len)?.to_vec();
+        let posting_bytes = r.read_vec(posting_len)?;
 
         let bitset_len = usize::try_from(r.read_u64()?).ok()?;
+        if bitset_len.checked_mul(8)? > r.remaining() {
+            return None;
+        }
         let mut bitset_words = Vec::with_capacity(bitset_len);
         for _ in 0..bitset_len {
             bitset_words.push(r.read_u64()?);
         }
 
-        if r.remaining() != 0 {
+        if !r.finish_and_verify() {
             return None;
         }
         for te in &trigram_entries {
@@ -3483,6 +3527,106 @@ fn write_u32_vec(w: &mut impl Write, vals: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
+struct HashingFileReader {
+    reader: BufReader<File>,
+    hasher: Sha256,
+    remaining: usize,
+}
+
+impl HashingFileReader {
+    fn open(path: &Path, magic: [u8; 8]) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if file_len < magic.len() + 32 {
+            return None;
+        }
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr).ok()?;
+        if hdr != magic {
+            return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(hdr);
+        Some(Self {
+            reader,
+            hasher,
+            remaining: file_len - magic.len() - 32,
+        })
+    }
+
+    const fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn read_exact_hashed(&mut self, buf: &mut [u8]) -> Option<()> {
+        if buf.len() > self.remaining {
+            return None;
+        }
+        self.reader.read_exact(buf).ok()?;
+        self.hasher.update(&*buf);
+        self.remaining -= buf.len();
+        Some(())
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        self.read_exact_hashed(&mut b)?;
+        Some(b[0])
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let mut b = [0u8; 4];
+        self.read_exact_hashed(&mut b)?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let mut b = [0u8; 8];
+        self.read_exact_hashed(&mut b)?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn read_vec(&mut self, len: usize) -> Option<Vec<u8>> {
+        if len > self.remaining {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact_hashed(&mut buf)?;
+        Some(buf)
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_vec(len)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    fn read_u32_vec(&mut self) -> Option<Vec<u32>> {
+        let len = self.read_u32()? as usize;
+        if len.checked_mul(4)? > self.remaining {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u32()?);
+        }
+        Some(out)
+    }
+
+    fn finish_and_verify(mut self) -> bool {
+        if self.remaining != 0 {
+            return false;
+        }
+        let mut expected = [0u8; 32];
+        if self.reader.read_exact(&mut expected).is_err() {
+            return false;
+        }
+        let digest = self.hasher.finalize();
+        digest.as_slice() == expected
+    }
+}
+
 struct SliceReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -3514,13 +3658,6 @@ impl<'a> SliceReader<'a> {
     fn read_u32(&mut self) -> Option<u32> {
         let b = self.read_bytes(4)?;
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64(&mut self) -> Option<u64> {
-        let b = self.read_bytes(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
     }
 
     fn read_string(&mut self) -> Option<String> {
@@ -3845,7 +3982,7 @@ mod tests {
             "STRIPE_KEY: string",
             "SUPER_SECRET_PLAINTEXT_999111",
         );
-        secret_node.secret_metadata = Some(ket_core::SecretMetadata {
+        secret_node.secret_metadata = Some(Box::new(ket_core::SecretMetadata {
             scope_id: "secrets/prod".to_string(),
             key_name: "STRIPE_KEY".to_string(),
             value_kind: ket_core::SecretValueKind::Secret,
@@ -3855,7 +3992,7 @@ mod tests {
             client_exposed: false,
             description: Some("Stripe key".to_string()),
             encrypted_values: BTreeMap::new(),
-        });
+        }));
         nodes.push(secret_node);
 
         let graph0 = SemanticGraph::new(nodes);

@@ -341,7 +341,7 @@ pub fn plan_media_moves(
                 new_body: node.body,
                 new_edges: node.edges,
                 new_symbol_spans: Some(node.symbol_spans),
-                new_blob_ref: node.blob_ref,
+                new_blob_ref: node.blob_ref.map(|b| *b),
             });
         }
     }

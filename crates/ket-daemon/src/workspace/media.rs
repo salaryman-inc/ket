@@ -23,7 +23,7 @@ impl KetWorkspaceServer {
         let mut candidate = self.repo.graph.clone();
         let mut node = sup.base.clone();
         node.body.clone_from(&variant.body);
-        node.blob_ref.clone_from(&variant.blob_ref);
+        node.blob_ref = variant.blob_ref.clone().map(Box::new);
         node.contract.clone_from(&variant.contract);
         candidate.upsert_node(node);
         let registry = self.registry.resources();
