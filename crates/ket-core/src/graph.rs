@@ -292,26 +292,48 @@ const fn edge_kind_code(kind: &EdgeKind) -> u8 {
     }
 }
 
+struct Sha384Writer(Sha384);
+
+impl std::io::Write for Sha384Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct CanonicalContractNoSpans<'a> {
+    #[serde(rename = "behaviorTags")]
+    behavior_tags: &'a [&'a str],
+    signature: &'a str,
+}
+
 pub fn hash_contract(contract: &Contract) -> String {
-    let mut tags = contract.behavior_tags.clone();
-    tags.sort();
-    let canonical = if contract.signature_spans.is_empty() {
-        serde_json::json!({
-            "signature": contract.signature.trim(),
-            "behaviorTags": tags,
-        })
-        .to_string()
+    let mut tags: Vec<&str> = contract.behavior_tags.iter().map(String::as_str).collect();
+    if tags.len() > 1 {
+        tags.sort_unstable();
+    }
+    let mut writer = Sha384Writer(Sha384::new());
+    let signature = contract.signature.trim();
+    if contract.signature_spans.is_empty() {
+        let payload = CanonicalContractNoSpans {
+            behavior_tags: &tags,
+            signature,
+        };
+        let _ = serde_json::to_writer(&mut writer, &payload);
     } else {
-        serde_json::json!({
-            "signature": contract.signature.trim(),
+        let payload = serde_json::json!({
+            "signature": signature,
             "behaviorTags": tags,
             "signatureSpans": &contract.signature_spans,
-        })
-        .to_string()
-    };
-    let mut hasher = Sha384::new();
-    hasher.update(canonical.as_bytes());
-    hex::encode(hasher.finalize())
+        });
+        let _ = serde_json::to_writer(&mut writer, &payload);
+    }
+    hex::encode(writer.0.finalize())
 }
 
 pub fn hash_body(body: &str) -> String {
@@ -2731,5 +2753,69 @@ mod verification_cone_tests {
             deleted_cone.contains("fn_a") && deleted_cone.contains("fn_b"),
             "deleted asset must include all non-asset nodes: {deleted_cone:?}"
         );
+    }
+
+    #[test]
+    fn hash_contract_streaming_matches_canonical_json_reference() {
+        let reference = |contract: &Contract| -> String {
+            let mut tags = contract.behavior_tags.clone();
+            tags.sort();
+            let canonical = if contract.signature_spans.is_empty() {
+                serde_json::json!({
+                    "signature": contract.signature.trim(),
+                    "behaviorTags": tags,
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "signature": contract.signature.trim(),
+                    "behaviorTags": tags,
+                    "signatureSpans": &contract.signature_spans,
+                })
+                .to_string()
+            };
+            let mut h = Sha384::new();
+            h.update(canonical.as_bytes());
+            hex::encode(h.finalize())
+        };
+
+        let cases = [
+            Contract {
+                signature: "  fn foo(a: &str) -> Result<\"ok\"\\n>  ".into(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            Contract {
+                signature: "export function compute(x: number): number".into(),
+                behavior_tags: vec!["zeta".into(), "alpha".into(), "mid".into()],
+                signature_spans: vec![],
+            },
+            Contract {
+                signature: "fn bar(v: MyType) -> OtherType".into(),
+                behavior_tags: vec!["pure".into()],
+                signature_spans: vec![
+                    SymbolSpanRef {
+                        start: 10,
+                        end: 16,
+                        target: SymbolRefTarget::Node {
+                            node_id: "type_m_MyType".into(),
+                        },
+                        kind: SymbolSpanKind::TypeReference,
+                        binding_mode: SpanBindingMode::Direct,
+                    },
+                    SymbolSpanRef {
+                        start: 3,
+                        end: 6,
+                        target: SymbolRefTarget::SelfDecl,
+                        kind: SymbolSpanKind::Declaration,
+                        binding_mode: SpanBindingMode::Direct,
+                    },
+                ],
+            },
+        ];
+
+        for contract in &cases {
+            assert_eq!(hash_contract(contract), reference(contract));
+        }
     }
 }

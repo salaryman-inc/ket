@@ -12,14 +12,314 @@ use crate::storage_codec::{
 };
 use ket_core::BlobRef;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// File size threshold above which `ingest_file_streaming` uses bounded-memory streaming `FastCDC`
 /// instead of reading the full file into RAM.
 pub const STREAMING_INGEST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+const CHUNK_STAGING_DIR_PREFIX: &str = ".staging-chunks-";
+const CHUNK_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CHUNK_BATCH_MAX_FILES: usize = 256;
+const CHUNK_BATCH_PARALLEL_THRESHOLD: usize = 16;
+const CHUNK_BATCH_MAX_WORKERS: usize = 4;
+#[cfg(all(unix, not(target_os = "macos")))]
+const UNIX_CHUNK_SYNC_SIZE: usize = 32;
+
+type StagedChunkItem<'a> = (usize, &'a Path, &'a [u8]);
+type ChunkDirGroup<'a> = (&'a Path, Vec<StagedChunkItem<'a>>);
+
+#[cfg(unix)]
+fn sync_directory(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("Sync directory {}: {e}", dir.display()))
+}
+
+#[cfg(target_os = "macos")]
+fn fsync_file(file: &File) -> io::Result<()> {
+    nix::unistd::fsync(file).map_err(io::Error::from)
+}
+
+#[cfg(target_os = "macos")]
+fn sync_directory_data(dir: &Path) -> Result<(), String> {
+    File::open(dir)
+        .and_then(|f| fsync_file(&f))
+        .map_err(|e| format!("Sync directory {}: {e}", dir.display()))
+}
+
+fn ensure_directory(dir: &Path) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty() && *p != dir);
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        ensure_directory(parent)?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        sync_directory(parent)?;
+    }
+    Ok(())
+}
+
+fn ensure_shard_dirs_batched(root_dir: &Path, dirs: &BTreeSet<&Path>) -> Result<(), String> {
+    ensure_directory(root_dir)?;
+    let mut parents_to_sync: BTreeSet<PathBuf> = BTreeSet::new();
+    for &dir in dirs {
+        if dir.is_dir() {
+            continue;
+        }
+        let mut cur = dir;
+        while !cur.is_dir() {
+            let Some(parent) = cur.parent().filter(|p| !p.as_os_str().is_empty() && *p != cur)
+            else {
+                break;
+            };
+            parents_to_sync.insert(parent.to_path_buf());
+            cur = parent;
+        }
+        fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    }
+    if parents_to_sync.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if parents_to_sync.len() == 1 {
+            if let Some(only) = parents_to_sync.iter().next() {
+                sync_directory(only)?;
+            }
+        } else {
+            let mut synced_under_root = false;
+            for parent in &parents_to_sync {
+                sync_directory_data(parent)?;
+                if parent.starts_with(root_dir) {
+                    synced_under_root = true;
+                } else {
+                    sync_directory(parent)?;
+                }
+            }
+            if synced_under_root {
+                sync_directory(root_dir)?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for parent in &parents_to_sync {
+            sync_directory(parent)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parents_to_sync;
+        Ok(())
+    }
+}
+
+fn create_staged_chunk_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn stage_chunk_groups(staging_dir: &Path, groups: &[ChunkDirGroup<'_>]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        for (_, items) in groups {
+            for &(idx, target, bytes) in items {
+                let err = |e: io::Error| format!("Atomic write {}: {e}", target.display());
+                let staged = staging_dir.join(format!("{idx:08x}"));
+                let mut file = create_staged_chunk_file(&staged).map_err(err)?;
+                file.write_all(bytes).map_err(err)?;
+                fsync_file(&file).map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut pending: Vec<(File, &Path)> = Vec::with_capacity(UNIX_CHUNK_SYNC_SIZE);
+        for (_, items) in groups {
+            for &(idx, target, bytes) in items {
+                let err = |e: io::Error| format!("Atomic write {}: {e}", target.display());
+                let staged = staging_dir.join(format!("{idx:08x}"));
+                let mut file = create_staged_chunk_file(&staged).map_err(err)?;
+                file.write_all(bytes).map_err(err)?;
+                pending.push((file, target));
+                if pending.len() >= UNIX_CHUNK_SYNC_SIZE {
+                    for (f, t) in &pending {
+                        f.sync_all()
+                            .map_err(|e| format!("Atomic write {}: {e}", t.display()))?;
+                    }
+                    pending.clear();
+                }
+            }
+        }
+        for (f, t) in &pending {
+            f.sync_all()
+                .map_err(|e| format!("Atomic write {}: {e}", t.display()))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        for (_, items) in groups {
+            for &(idx, target, bytes) in items {
+                let err = |e: io::Error| format!("Atomic write {}: {e}", target.display());
+                let staged = staging_dir.join(format!("{idx:08x}"));
+                let mut file = create_staged_chunk_file(&staged).map_err(err)?;
+                file.write_all(bytes).map_err(err)?;
+                file.sync_all().map_err(err)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn publish_chunk_groups(staging_dir: &Path, groups: &[ChunkDirGroup<'_>]) -> Result<(), String> {
+    for (dir, items) in groups {
+        let mut renamed_any = false;
+        for &(idx, target, bytes) in items {
+            let staged = staging_dir.join(format!("{idx:08x}"));
+            match fs::rename(&staged, target) {
+                Ok(()) => renamed_any = true,
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                    let _ = fs::remove_file(&staged);
+                    write_file_atomic(target, bytes)?;
+                }
+                Err(e) => return Err(format!("Atomic write {}: {e}", target.display())),
+            }
+        }
+        if renamed_any {
+            #[cfg(target_os = "macos")]
+            sync_directory_data(dir)?;
+            #[cfg(all(unix, not(target_os = "macos")))]
+            sync_directory(dir)?;
+            #[cfg(not(unix))]
+            let _ = dir;
+        }
+    }
+    Ok(())
+}
+
+fn sweep_stale_chunk_staging_dirs(staging_parent: &Path) {
+    let Ok(entries) = fs::read_dir(staging_parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_staging = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(CHUNK_STAGING_DIR_PREFIX));
+        if is_staging
+            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn write_chunk_phase_batch(
+    root_dir: &Path,
+    staging_parent: &Path,
+    entries: &[(&Path, &[u8])],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if entries.len() == 1 {
+        return write_file_atomic(entries[0].0, entries[0].1);
+    }
+
+    let mut by_dir: BTreeMap<&Path, Vec<StagedChunkItem<'_>>> = BTreeMap::new();
+    let mut target_dirs: BTreeSet<&Path> = BTreeSet::new();
+    for (idx, &(path, bytes)) in entries.iter().enumerate() {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        target_dirs.insert(dir);
+        by_dir.entry(dir).or_default().push((idx, path, bytes));
+    }
+
+    ensure_shard_dirs_batched(root_dir, &target_dirs)?;
+    ensure_directory(staging_parent)?;
+    let staging_dir = tempfile::Builder::new()
+        .prefix(CHUNK_STAGING_DIR_PREFIX)
+        .tempdir_in(staging_parent)
+        .map_err(|e| format!("Create chunk staging directory in {}: {e}", staging_parent.display()))?;
+    let staging_path = staging_dir.path();
+
+    let groups: Vec<ChunkDirGroup<'_>> = by_dir.into_iter().collect();
+    let worker_count = if entries.len() >= CHUNK_BATCH_PARALLEL_THRESHOLD {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(CHUNK_BATCH_MAX_WORKERS)
+            .min(groups.len())
+    } else {
+        1
+    };
+
+    let mut buckets: Vec<Vec<ChunkDirGroup<'_>>> = (0..worker_count).map(|_| Vec::new()).collect();
+    for (idx, group) in groups.into_iter().enumerate() {
+        buckets[idx % worker_count].push(group);
+    }
+
+    let run_buckets = |f: fn(&Path, &[ChunkDirGroup<'_>]) -> Result<(), String>| -> Result<(), String> {
+        if worker_count == 1 {
+            f(staging_path, &buckets[0])
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = buckets
+                    .iter()
+                    .map(|bucket| scope.spawn(move || f(staging_path, bucket)))
+                    .collect();
+                let mut first_err = None;
+                for handle in handles {
+                    let res = handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Chunk batch worker panicked".into()));
+                    if let Err(e) = res {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                first_err.map_or(Ok(()), Err)
+            })
+        }
+    };
+
+    run_buckets(stage_chunk_groups)?;
+    #[cfg(target_os = "macos")]
+    sync_directory(staging_path)?;
+    run_buckets(publish_chunk_groups)?;
+    #[cfg(target_os = "macos")]
+    sync_directory(root_dir)?;
+
+    staging_dir.close().map_err(|e| {
+        format!(
+            "Cleanup chunk staging directory in {}: {e}",
+            staging_parent.display()
+        )
+    })
+}
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
@@ -40,12 +340,31 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct ChunkWriteBatchState {
+    pending_chunks: HashMap<String, (PathBuf, Vec<u8>)>,
+    pending_manifests: HashMap<String, (PathBuf, Vec<u8>)>,
+    buffered_bytes: usize,
+    swept_stale: bool,
+}
+
+impl ChunkWriteBatchState {
+    fn total_files(&self) -> usize {
+        self.pending_chunks.len() + self.pending_manifests.len()
+    }
+
+    fn should_flush(&self) -> bool {
+        self.buffered_bytes >= CHUNK_BATCH_MAX_BYTES || self.total_files() >= CHUNK_BATCH_MAX_FILES
+    }
+}
+
 /// Content-addressed chunk and manifest store rooted at `.ket/objects/chunks/`.
 #[derive(Debug, Clone)]
 pub struct ChunkStore {
     backing: Option<Box<Self>>,
     chunks_dir: PathBuf,
     manifests_dir: PathBuf,
+    batch: Option<Arc<Mutex<ChunkWriteBatchState>>>,
 }
 
 impl ChunkStore {
@@ -59,6 +378,7 @@ impl ChunkStore {
             backing: None,
             chunks_dir,
             manifests_dir,
+            batch: None,
         })
     }
 
@@ -70,6 +390,7 @@ impl ChunkStore {
             backing: None,
             chunks_dir,
             manifests_dir,
+            batch: None,
         }
     }
 
@@ -81,7 +402,75 @@ impl ChunkStore {
             backing: None,
             chunks_dir,
             manifests_dir,
+            batch: None,
         }
+    }
+
+    /// Return a handle sharing this store's paths with a bounded-memory durable write batch.
+    ///
+    /// Callers must call [`Self::flush_batch`] before treating ingested assets as durable.
+    pub fn with_write_batch(&self) -> Self {
+        Self {
+            backing: self.backing.clone(),
+            chunks_dir: self.chunks_dir.clone(),
+            manifests_dir: self.manifests_dir.clone(),
+            batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::default()))),
+        }
+    }
+
+    fn staging_parent(&self) -> &Path {
+        if self.chunks_dir.file_name().is_some_and(|n| n == "chunks") {
+            if let Some(objects_dir) = self.chunks_dir.parent() {
+                if objects_dir.file_name().is_some_and(|n| n == "objects") {
+                    if let Some(ket_dir) = objects_dir.parent() {
+                        return ket_dir;
+                    }
+                }
+            }
+        }
+        self.chunks_dir.parent().unwrap_or(&self.chunks_dir)
+    }
+
+    /// Durably flush all buffered chunks (first) and manifests (second) to disk.
+    pub fn flush_batch(&self) -> Result<(), String> {
+        let Some(ref batch_lock) = self.batch else {
+            return Ok(());
+        };
+        let (chunks, manifests, need_sweep) = {
+            let mut guard = batch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let need_sweep = !guard.swept_stale;
+            guard.swept_stale = true;
+            if guard.pending_chunks.is_empty() && guard.pending_manifests.is_empty() {
+                return Ok(());
+            }
+            let chunks: Vec<(PathBuf, Vec<u8>)> =
+                guard.pending_chunks.drain().map(|(_, v)| v).collect();
+            let manifests: Vec<(PathBuf, Vec<u8>)> =
+                guard.pending_manifests.drain().map(|(_, v)| v).collect();
+            guard.buffered_bytes = 0;
+            (chunks, manifests, need_sweep)
+        };
+        let staging_parent = self.staging_parent();
+        if need_sweep {
+            sweep_stale_chunk_staging_dirs(staging_parent);
+        }
+        if !chunks.is_empty() {
+            let refs: Vec<(&Path, &[u8])> = chunks
+                .iter()
+                .map(|(p, b)| (p.as_path(), b.as_slice()))
+                .collect();
+            write_chunk_phase_batch(&self.chunks_dir, staging_parent, &refs)?;
+        }
+        if !manifests.is_empty() {
+            let refs: Vec<(&Path, &[u8])> = manifests
+                .iter()
+                .map(|(p, b)| (p.as_path(), b.as_slice()))
+                .collect();
+            write_chunk_phase_batch(&self.manifests_dir, staging_parent, &refs)?;
+        }
+        Ok(())
     }
 
     /// Stage preview writes separately while resolving parents from the durable store.
@@ -119,13 +508,33 @@ impl ChunkStore {
             .join(format!("{manifest_sha512}.json")))
     }
 
-    /// Returns `true` when chunk `sha512` is present on disk.
+    /// Returns `true` when chunk `sha512` is present on disk or staged in the active write batch.
     pub fn has_chunk_file(&self, sha512: &str) -> bool {
+        if let Some(ref batch_lock) = self.batch {
+            if batch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_chunks
+                .contains_key(sha512)
+            {
+                return true;
+            }
+        }
         self.chunk_path(sha512).is_ok_and(|p| p.is_file())
     }
 
-    /// Returns `true` when manifest `manifest_sha512` is present on disk.
+    /// Returns `true` when manifest `manifest_sha512` is present on disk or staged in the active write batch.
     pub fn has_manifest_file(&self, manifest_sha512: &str) -> bool {
+        if let Some(ref batch_lock) = self.batch {
+            if batch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_manifests
+                .contains_key(manifest_sha512)
+            {
+                return true;
+            }
+        }
         self.manifest_path(manifest_sha512).is_ok_and(|p| p.is_file())
     }
 
@@ -140,6 +549,25 @@ impl ChunkStore {
             ));
         }
         let path = self.chunk_path(sha512)?;
+        if let Some(ref batch_lock) = self.batch {
+            let should_flush = {
+                let mut guard = batch_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.pending_chunks.contains_key(sha512) || path.is_file() {
+                    return Ok(false);
+                }
+                guard.buffered_bytes = guard.buffered_bytes.saturating_add(bytes.len());
+                guard
+                    .pending_chunks
+                    .insert(sha512.to_string(), (path, bytes.to_vec()));
+                guard.should_flush()
+            };
+            if should_flush {
+                self.flush_batch()?;
+            }
+            return Ok(true);
+        }
         if path.is_file() {
             return Ok(false);
         }
@@ -149,6 +577,22 @@ impl ChunkStore {
 
     /// Read and `SHA-512`-verify chunk bytes from disk.
     pub fn get_chunk_verified(&self, sha512: &str) -> Result<Vec<u8>, String> {
+        if let Some(ref batch_lock) = self.batch {
+            if let Some((_, bytes)) = batch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_chunks
+                .get(sha512)
+            {
+                let actual = sha512_hex(bytes);
+                if actual != sha512 {
+                    return Err(format!(
+                        "Corrupt staged chunk {sha512}: computed {actual}"
+                    ));
+                }
+                return Ok(bytes.clone());
+            }
+        }
         let path = self.chunk_path(sha512)?;
         if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
             return parent.get_chunk_verified(sha512);
@@ -186,6 +630,25 @@ impl ChunkStore {
             .map_err(|e| format!("Invalid ChunkManifest JSON {manifest_sha512}: {e}"))?;
         manifest.validate_structure()?;
         let path = self.manifest_path(manifest_sha512)?;
+        if let Some(ref batch_lock) = self.batch {
+            let should_flush = {
+                let mut guard = batch_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.pending_manifests.contains_key(manifest_sha512) || path.is_file() {
+                    return Ok(false);
+                }
+                guard.buffered_bytes = guard.buffered_bytes.saturating_add(raw.len());
+                guard
+                    .pending_manifests
+                    .insert(manifest_sha512.to_string(), (path, raw.to_vec()));
+                guard.should_flush()
+            };
+            if should_flush {
+                self.flush_batch()?;
+            }
+            return Ok(true);
+        }
         if path.is_file() {
             return Ok(false);
         }
@@ -195,6 +658,22 @@ impl ChunkStore {
 
     /// Read raw manifest JSON bytes after verifying its `SHA-512` digest.
     pub fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>, String> {
+        if let Some(ref batch_lock) = self.batch {
+            if let Some((_, raw)) = batch_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pending_manifests
+                .get(manifest_sha512)
+            {
+                let actual = sha512_hex(raw);
+                if actual != manifest_sha512 {
+                    return Err(format!(
+                        "Corrupt staged chunk manifest {manifest_sha512}: computed {actual}"
+                    ));
+                }
+                return Ok(raw.clone());
+            }
+        }
         let path = self.manifest_path(manifest_sha512)?;
         if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
             return parent.get_manifest_raw(manifest_sha512);
@@ -349,6 +828,7 @@ impl ChunkStore {
             recipe,
         };
         manifest.validate_structure()?;
+        self.flush_batch()?;
 
         let mut verify_hasher = Sha512::new();
         let mut verify_len = 0u64;

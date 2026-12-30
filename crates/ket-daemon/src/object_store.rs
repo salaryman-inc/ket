@@ -6,6 +6,10 @@
 //! `hydrate_subset`, and hydrates full checkpoints in one sequential read (`O(1)` file opens)
 //! without replaying the audit log from genesis.
 
+use crate::object_pack::{
+    build_and_write_object_pack, decode_sha384_hex, is_valid_sha384_hex,
+    read_all_nodes_from_pack_parallel, PackCatalog, PACK_OBJECT_THRESHOLD,
+};
 use ket_core::{
     hash_contract, CausalDag, CausalPatch, ModuleName, NodeId, NodeKind, PatchId, SemanticGraph,
     SemanticNode, Witness, WitnessIndex,
@@ -24,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const STREAM_READ_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -240,6 +244,17 @@ pub struct CheckpointDeltaPack {
     pub removed: Vec<NodeId>,
 }
 
+/// Compact checkpoint pack manifest referencing content-addressed object pack(s) under
+/// `.ket/objects/packs/` instead of duplicating node JSON bytes into `.ket/checkpoints/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckpointPackRef {
+    pub(crate) merkle_root_hex: String,
+    pub(crate) object_packs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) extra_nodes: Vec<SemanticNode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoadedCheckpointPack {
     pub(crate) merkle_root_hex: String,
@@ -250,9 +265,10 @@ pub(crate) struct LoadedCheckpointPack {
 pub(crate) enum StoredCheckpointPack {
     Full(LoadedCheckpointPack),
     Delta(CheckpointDeltaPack),
+    PackRef(CheckpointPackRef),
 }
 
-fn compact_node(node: &mut SemanticNode) {
+pub(crate) fn compact_node(node: &mut SemanticNode) {
     if node.previous_names.capacity() > node.previous_names.len() {
         node.previous_names.shrink_to_fit();
     }
@@ -519,6 +535,8 @@ fn read_stored_pack_streaming(path: &Path) -> Result<Option<StoredCheckpointPack
             let mut base_merkle_root_hex: Option<String> = None;
             let mut nodes: Option<Vec<Arc<SemanticNode>>> = None;
             let mut upserted: Option<Vec<SemanticNode>> = None;
+            let mut object_packs: Option<Vec<String>> = None;
+            let mut extra_nodes = None;
             let mut removed: Option<Vec<NodeId>> = None;
 
             while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -544,6 +562,18 @@ fn read_stored_pack_streaming(path: &Path) -> Result<Option<StoredCheckpointPack
                         }
                         nodes = Some(map.next_value::<CompactNodeArcVec>()?.0);
                     }
+                    "objectPacks" => {
+                        if object_packs.is_some() {
+                            return Err(serde::de::Error::duplicate_field("objectPacks"));
+                        }
+                        object_packs = Some(map.next_value()?);
+                    }
+                    "extraNodes" => {
+                        if extra_nodes.is_some() {
+                            return Err(serde::de::Error::duplicate_field("extraNodes"));
+                        }
+                        extra_nodes = Some(map.next_value::<CompactNodeVec>()?.0);
+                    }
                     "upserted" => {
                         if upserted.is_some() {
                             return Err(serde::de::Error::duplicate_field("upserted"));
@@ -562,6 +592,16 @@ fn read_stored_pack_streaming(path: &Path) -> Result<Option<StoredCheckpointPack
                 }
             }
 
+            if let Some(packs) = object_packs {
+                if nodes.is_some() || base_merkle_root_hex.is_some() || upserted.is_some() || removed.is_some() {
+                    return Err(serde::de::Error::custom("ambiguous checkpoint pack"));
+                }
+                return Ok(StoredCheckpointPack::PackRef(CheckpointPackRef {
+                    merkle_root_hex: merkle_root_hex.ok_or_else(|| serde::de::Error::missing_field("merkleRootHex"))?,
+                    object_packs: packs,
+                    extra_nodes: extra_nodes.unwrap_or_default(),
+                }));
+            }
             if let (Some(merkle), Some(full_nodes)) = (merkle_root_hex.as_ref(), nodes) {
                 if base_merkle_root_hex.is_none() && upserted.is_none() && removed.is_none() {
                     return Ok(StoredCheckpointPack::Full(LoadedCheckpointPack {
@@ -801,13 +841,18 @@ pub struct ContentObjectStore {
     store_root: PathBuf,
     root: PathBuf,
     objects_dir: PathBuf,
+    packs_dir: PathBuf,
     checkpoints_dir: PathBuf,
     chunks: ChunkStore,
+    pack_catalog: Arc<RwLock<PackCatalog>>,
 }
+
+type ComputedNodeBlob = (usize, [u8; 48], NodeHeader, Option<Vec<u8>>);
 
 struct NodeBlobBatchResult {
     headers: Vec<NodeHeader>,
     serialized_nodes: Vec<Vec<u8>>,
+    pack_ref: Option<CheckpointPackRef>,
     new_blobs_written: usize,
     deduplicated_blobs: usize,
     bytes_written: usize,
@@ -818,6 +863,7 @@ impl ContentObjectStore {
         let store_root_buf = store_root.as_ref().to_path_buf();
         let ket_dir = store_root_buf.join(".ket");
         let objects_dir = ket_dir.join("objects");
+        let packs_dir = objects_dir.join("packs");
         let checkpoints_dir = ket_dir.join("checkpoints");
         let new_store = !objects_dir.try_exists().map_err(|e| e.to_string())?;
         ensure_directory(&objects_dir)?;
@@ -833,8 +879,10 @@ impl ContentObjectStore {
             store_root: store_root_buf,
             root: ket_dir,
             objects_dir,
+            packs_dir,
             checkpoints_dir,
             chunks,
+            pack_catalog: Arc::new(RwLock::new(PackCatalog::default())),
         })
     }
 
@@ -844,6 +892,7 @@ impl ContentObjectStore {
         let store_root_buf = store_root.as_ref().to_path_buf();
         let ket_dir = store_root_buf.join(".ket");
         let objects_dir = ket_dir.join("objects");
+        let packs_dir = objects_dir.join("packs");
         let checkpoints_dir = ket_dir.join("checkpoints");
         let schema_path = objects_dir.join("schema.json");
         if schema_path.try_exists().map_err(|e| e.to_string())? {
@@ -854,9 +903,19 @@ impl ContentObjectStore {
             store_root: store_root_buf,
             root: ket_dir,
             objects_dir,
+            packs_dir,
             checkpoints_dir,
             chunks,
+            pack_catalog: Arc::new(RwLock::new(PackCatalog::default())),
         })
+    }
+
+    pub(crate) fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    pub(crate) fn pack_path(&self, pack_id: &str) -> PathBuf {
+        self.packs_dir.join(format!("{pack_id}.kpack"))
     }
 
     /// Workspace root containing `.ket/`.
@@ -1001,14 +1060,201 @@ impl ContentObjectStore {
         Ok((hash, true, bytes_written))
     }
 
+    fn has_existing_node_objects(&self) -> Result<bool, String> {
+        if !self.objects_dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        let chunks_name = std::ffi::OsStr::new("chunks");
+        let schema_name = std::ffi::OsStr::new("schema.json");
+        for entry in fs::read_dir(&self.objects_dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            if name == chunks_name || name == schema_name {
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn encode_checkpoint_manifest_parallel(
+        checkpoint: &FrontierCheckpoint,
+        sorted_headers: &[NodeHeader],
+    ) -> Result<String, String> {
+        if sorted_headers.len() < PACK_OBJECT_THRESHOLD {
+            return schema::encode(checkpoint);
+        }
+        let empty_cp = FrontierCheckpoint {
+            frontier_id: checkpoint.frontier_id.clone(),
+            frontier_index: checkpoint.frontier_index,
+            merkle_root_hex: checkpoint.merkle_root_hex.clone(),
+            log_entry_count: checkpoint.log_entry_count,
+            history_hash: checkpoint.history_hash.clone(),
+            prefix_cache_sha512: checkpoint.prefix_cache_sha512.clone(),
+            base_checkpoint: checkpoint.base_checkpoint.clone(),
+            delta_packs: checkpoint.delta_packs.clone(),
+            removed_node_ids: checkpoint.removed_node_ids.clone(),
+            node_headers: BTreeMap::new(),
+        };
+        let shell = schema::encode(&empty_cp)?;
+        let prefix = shell
+            .strip_suffix("}}")
+            .ok_or_else(|| "Unexpected FrontierCheckpoint JSON envelope".to_string())?;
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(sorted_headers.len());
+        let chunk_size = sorted_headers.len().div_ceil(workers);
+        let parts: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = sorted_headers
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        let mut buf = Vec::with_capacity(chunk.len() * 320);
+                        for (idx, header) in chunk.iter().enumerate() {
+                            if idx > 0 {
+                                buf.push(b',');
+                            }
+                            serde_json::to_writer(&mut buf, &header.id)
+                                .map_err(|e| e.to_string())?;
+                            buf.push(b':');
+                            serde_json::to_writer(&mut buf, header)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Ok::<_, String>(buf)
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| "Checkpoint manifest encoder thread panicked".to_string())??;
+                out.push(part);
+            }
+            Ok::<_, String>(out)
+        })?;
+
+        let total_parts_len: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(prefix.len() + total_parts_len + parts.len() + 2);
+        out.extend_from_slice(prefix.as_bytes());
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 && !part.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(part);
+        }
+        out.extend_from_slice(b"}}");
+        String::from_utf8(out).map_err(|e| e.to_string())
+    }
+
     fn put_node_blobs_batch_locked(
         &self,
         nodes: &[&SemanticNode],
         retain_serialized: bool,
+        merkle_root_hex: Option<&str>,
     ) -> Result<NodeBlobBatchResult, String> {
         sweep_stale_staging_dirs(&self.root);
+
+        let mut pending_bins: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut queued_bin_paths: HashSet<PathBuf> = HashSet::new();
+        let mut bin_bytes_written = 0usize;
+
+        let empty_store = !self.has_existing_node_objects()?;
+
+        for &node in nodes {
+            if let Some(ref blob_ref) = node.blob_ref {
+                blob_ref.validate()?;
+            } else if let Some(hash) = legacy_binary_asset_digest(node) {
+                let bin_bytes = asset_bytes(node)?;
+                let bin_path = self.blob_path(hash).with_extension("bin");
+                if !queued_bin_paths.contains(&bin_path) && (empty_store || !bin_path.exists()) {
+                    bin_bytes_written += bin_bytes.len();
+                    queued_bin_paths.insert(bin_path.clone());
+                    pending_bins.push((bin_path, bin_bytes));
+                }
+            }
+        }
+
+        if empty_store {
+            let mut public_nodes = Vec::with_capacity(nodes.len());
+            let mut loose_only_nodes = Vec::new();
+            for &node in nodes {
+                if node.is_confidential() || node.kind.is_secret() {
+                    loose_only_nodes.push(node);
+                } else {
+                    public_nodes.push(node);
+                }
+            }
+            if public_nodes.len() >= PACK_OBJECT_THRESHOLD {
+                let written_pack = build_and_write_object_pack(&self.packs_dir, &public_nodes)?;
+                let mut headers = written_pack.headers;
+                let mut extra_nodes = Vec::with_capacity(loose_only_nodes.len());
+                let mut pending_loose: Vec<(PathBuf, Vec<u8>)> =
+                    Vec::with_capacity(loose_only_nodes.len());
+                let mut loose_bytes = 0usize;
+                for &node in &loose_only_nodes {
+                    let json_bytes = Self::serialize_stored_node(node)?;
+                    let blob_hash = hex::encode(Sha384::digest(&json_bytes));
+                    let json_path = self.blob_path(&blob_hash);
+                    loose_bytes += json_bytes.len();
+                    pending_loose.push((json_path, json_bytes));
+                    extra_nodes.push(Self::stored_node(node));
+                    headers.push(NodeHeader {
+                        id: node.id.clone(),
+                        module: node.module.clone(),
+                        name: node.name.clone(),
+                        kind: node.kind.clone(),
+                        language: node.language.clone(),
+                        contract_hash: hash_contract(&node.contract),
+                        blob_hash,
+                    });
+                }
+                if !pending_bins.is_empty() || !pending_loose.is_empty() {
+                    let mut batch: Vec<(&Path, &[u8])> =
+                        Vec::with_capacity(pending_bins.len() + pending_loose.len());
+                    for (path, bytes) in &pending_bins {
+                        batch.push((path.as_path(), bytes.as_slice()));
+                    }
+                    for (path, bytes) in &pending_loose {
+                        batch.push((path.as_path(), bytes.as_slice()));
+                    }
+                    write_atomic_batch(&self.objects_dir, &self.root, &batch)?;
+                }
+                if let Ok(mut catalog) = self.pack_catalog.write() {
+                    let _ = catalog.refresh(&self.packs_dir);
+                }
+                let pack_ref = merkle_root_hex.map(|root| CheckpointPackRef {
+                    merkle_root_hex: root.to_owned(),
+                    object_packs: vec![written_pack.pack_id],
+                    extra_nodes,
+                });
+                let new_blobs = written_pack.entry_count + loose_only_nodes.len();
+                return Ok(NodeBlobBatchResult {
+                    headers,
+                    serialized_nodes: Vec::new(),
+                    pack_ref,
+                    new_blobs_written: new_blobs,
+                    deduplicated_blobs: nodes.len().saturating_sub(new_blobs),
+                    bytes_written: written_pack.bytes_written + bin_bytes_written + loose_bytes,
+                });
+            }
+        }
+
+        let has_packs = {
+            let mut catalog = self
+                .pack_catalog
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.has_any_packs(&self.packs_dir)?
+        };
+
         let mut shard_exists: HashMap<[u8; 2], bool> = HashMap::with_capacity(256);
-        let mut blob_exists_on_disk = |hash: &str, path: &Path| -> bool {
+        let mut loose_exists_on_disk = |hash: &str, path: &Path| -> bool {
+            if empty_store {
+                return false;
+            }
             let Some(prefix) = hash.get(..2) else {
                 return path.exists();
             };
@@ -1020,39 +1266,186 @@ impl ContentObjectStore {
             dir_present && path.exists()
         };
 
+        if has_packs && nodes.len() >= PACK_OBJECT_THRESHOLD {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(8)
+                .min(nodes.len());
+            let chunk_size = nodes.len().div_ceil(workers);
+            let computed: Vec<ComputedNodeBlob> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = nodes
+                        .chunks(chunk_size)
+                        .enumerate()
+                        .map(|(chunk_idx, slice)| {
+                            let base_idx = chunk_idx * chunk_size;
+                            scope.spawn(move || {
+                                let mut part = Vec::with_capacity(slice.len());
+                                for (local_idx, &node) in slice.iter().enumerate() {
+                                    let json_bytes = Self::serialize_stored_node(node)?;
+                                    let sha_bytes: [u8; 48] = Sha384::digest(&json_bytes).into();
+                                    let blob_hash = hex::encode(sha_bytes);
+                                    let header = NodeHeader {
+                                        id: node.id.clone(),
+                                        module: node.module.clone(),
+                                        name: node.name.clone(),
+                                        kind: node.kind.clone(),
+                                        language: node.language.clone(),
+                                        contract_hash: hash_contract(&node.contract),
+                                        blob_hash,
+                                    };
+                                    let keep_bytes = (node.is_confidential()
+                                        || node.kind.is_secret())
+                                    .then_some(json_bytes);
+                                    part.push((base_idx + local_idx, sha_bytes, header, keep_bytes));
+                                }
+                                Ok::<_, String>(part)
+                            })
+                        })
+                        .collect();
+                    let mut all = Vec::with_capacity(nodes.len());
+                    for handle in handles {
+                        let part = handle
+                            .join()
+                            .map_err(|_| "Node serialization worker panicked".to_string())??;
+                        all.extend(part);
+                    }
+                    Ok::<_, String>(all)
+                })?;
+
+            let mut covering_packs: BTreeSet<String> = BTreeSet::new();
+            let mut new_public_nodes: Vec<&SemanticNode> = Vec::new();
+            let mut extra_nodes: Vec<SemanticNode> = Vec::new();
+            let mut pending_loose: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+            let mut queued_loose: HashSet<PathBuf> = HashSet::new();
+            let mut headers = Vec::with_capacity(nodes.len());
+            let mut new_blobs_written = 0usize;
+            let mut deduplicated_blobs = 0usize;
+            let mut bytes_written = bin_bytes_written;
+
+            {
+                let catalog = self
+                    .pack_catalog
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (idx, sha_bytes, header, maybe_secret_bytes) in computed {
+                    let node = nodes[idx];
+                    let is_secret = node.is_confidential() || node.kind.is_secret();
+                    if !is_secret {
+                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes) {
+                            covering_packs.insert(pack.pack_id.clone());
+                            deduplicated_blobs += 1;
+                            headers.push(header);
+                            continue;
+                        }
+                    }
+                    let json_path = self.blob_path(&header.blob_hash);
+                    if queued_loose.contains(&json_path)
+                        || loose_exists_on_disk(&header.blob_hash, &json_path)
+                    {
+                        deduplicated_blobs += 1;
+                        extra_nodes.push(Self::stored_node(node));
+                    } else if is_secret {
+                        let json_bytes = match maybe_secret_bytes {
+                            Some(b) => b,
+                            None => Self::serialize_stored_node(node)?,
+                        };
+                        new_blobs_written += 1;
+                        bytes_written += json_bytes.len();
+                        queued_loose.insert(json_path.clone());
+                        pending_loose.push((json_path, json_bytes));
+                        extra_nodes.push(Self::stored_node(node));
+                    } else {
+                        new_public_nodes.push(node);
+                    }
+                    headers.push(header);
+                }
+            }
+
+            if new_public_nodes.len() >= PACK_OBJECT_THRESHOLD {
+                let written_pack =
+                    build_and_write_object_pack(&self.packs_dir, &new_public_nodes)?;
+                covering_packs.insert(written_pack.pack_id);
+                new_blobs_written += written_pack.entry_count;
+                bytes_written += written_pack.bytes_written;
+                if let Ok(mut catalog) = self.pack_catalog.write() {
+                    let _ = catalog.refresh(&self.packs_dir);
+                }
+            } else {
+                for &node in &new_public_nodes {
+                    let json_bytes = Self::serialize_stored_node(node)?;
+                    let blob_hash = hex::encode(Sha384::digest(&json_bytes));
+                    let json_path = self.blob_path(&blob_hash);
+                    if queued_loose.contains(&json_path) {
+                        deduplicated_blobs += 1;
+                    } else {
+                        new_blobs_written += 1;
+                        bytes_written += json_bytes.len();
+                        queued_loose.insert(json_path.clone());
+                        pending_loose.push((json_path, json_bytes));
+                    }
+                    extra_nodes.push(Self::stored_node(node));
+                }
+            }
+
+            if !pending_bins.is_empty() || !pending_loose.is_empty() {
+                let mut batch: Vec<(&Path, &[u8])> =
+                    Vec::with_capacity(pending_bins.len() + pending_loose.len());
+                for (path, bytes) in &pending_bins {
+                    batch.push((path.as_path(), bytes.as_slice()));
+                }
+                for (path, bytes) in &pending_loose {
+                    batch.push((path.as_path(), bytes.as_slice()));
+                }
+                write_atomic_batch(&self.objects_dir, &self.root, &batch)?;
+            }
+
+            let pack_ref = merkle_root_hex.map(|root| CheckpointPackRef {
+                merkle_root_hex: root.to_owned(),
+                object_packs: covering_packs.into_iter().collect(),
+                extra_nodes,
+            });
+            return Ok(NodeBlobBatchResult {
+                headers,
+                serialized_nodes: Vec::new(),
+                pack_ref,
+                new_blobs_written,
+                deduplicated_blobs,
+                bytes_written,
+            });
+        }
+
         let mut headers = Vec::with_capacity(nodes.len());
         let mut serialized_nodes = if retain_serialized {
             Vec::with_capacity(nodes.len())
         } else {
             Vec::new()
         };
-        let mut pending_bins: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut pending_node_indices: Vec<(PathBuf, usize)> = Vec::new();
         let mut pending_json_owned: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut queued_paths: HashSet<PathBuf> = HashSet::with_capacity(nodes.len());
         let mut new_blobs_written = 0usize;
         let mut deduplicated_blobs = 0usize;
-        let mut bytes_written = 0usize;
+        let mut bytes_written = bin_bytes_written;
+
+        let catalog_guard = has_packs.then(|| {
+            self.pack_catalog
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
 
         for &node in nodes {
-            if let Some(ref blob_ref) = node.blob_ref {
-                blob_ref.validate()?;
-            } else if let Some(hash) = legacy_binary_asset_digest(node) {
-                let bin_bytes = asset_bytes(node)?;
-                let bin_path = self.blob_path(hash).with_extension("bin");
-                if !queued_paths.contains(&bin_path) && !blob_exists_on_disk(hash, &bin_path) {
-                    bytes_written += bin_bytes.len();
-                    queued_paths.insert(bin_path.clone());
-                    pending_bins.push((bin_path, bin_bytes));
-                }
-            }
             let json_bytes = Self::serialize_stored_node(node)?;
-            let mut h = Sha384::new();
-            h.update(&json_bytes);
-            let blob_hash = hex::encode(h.finalize());
+            let sha_bytes: [u8; 48] = Sha384::digest(&json_bytes).into();
+            let blob_hash = hex::encode(sha_bytes);
             let json_path = self.blob_path(&blob_hash);
-            let needs_write =
-                !queued_paths.contains(&json_path) && !blob_exists_on_disk(&blob_hash, &json_path);
+            let exists_in_pack = !(node.is_confidential() || node.kind.is_secret())
+                && catalog_guard
+                    .as_ref()
+                    .is_some_and(|c| c.contains_hash(&sha_bytes));
+            let needs_write = !exists_in_pack
+                && !queued_paths.contains(&json_path)
+                && !loose_exists_on_disk(&blob_hash, &json_path);
 
             if retain_serialized {
                 let node_idx = serialized_nodes.len();
@@ -1084,6 +1477,7 @@ impl ContentObjectStore {
                 blob_hash,
             });
         }
+        drop(catalog_guard);
 
         let mut batch: Vec<(&Path, &[u8])> = Vec::with_capacity(
             pending_bins.len() + pending_node_indices.len() + pending_json_owned.len(),
@@ -1102,6 +1496,7 @@ impl ContentObjectStore {
         Ok(NodeBlobBatchResult {
             headers,
             serialized_nodes,
+            pack_ref: None,
             new_blobs_written,
             deduplicated_blobs,
             bytes_written,
@@ -1110,17 +1505,192 @@ impl ContentObjectStore {
 
     /// Demand-driven read of a single `SemanticNode` blob by its `SHA-384` content hash.
     pub fn get_node_blob(&self, hash: &str) -> Result<SemanticNode, String> {
-        if hash.len() != 96 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid SHA-384 object address {hash}"));
-        }
+        let hash_bytes = decode_sha384_hex(hash)?;
         let path = self.blob_path(hash);
-        let raw = fs::read(&path)
-            .map_err(|e| format!("Missing object blob {hash} at {}: {e}", path.display()))?;
-        if hex::encode(Sha384::digest(&raw)) != hash {
-            return Err(format!("SHA-384 mismatch for object {hash}"));
+        if path.is_file() {
+            let raw = fs::read(&path)
+                .map_err(|e| format!("Missing object blob {hash} at {}: {e}", path.display()))?;
+            let actual: [u8; 48] = Sha384::digest(&raw).into();
+            if actual != hash_bytes {
+                return Err(format!("SHA-384 mismatch for object {hash}"));
+            }
+            let node =
+                schema::decode(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
+            return self.hydrate_asset(node);
         }
+        let packed_raw = {
+            let mut catalog = self
+                .pack_catalog
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.lookup_blob_bytes(&self.packs_dir, &hash_bytes)?
+        };
+        let raw = packed_raw.ok_or_else(|| {
+            format!(
+                "Missing object blob {hash} at {} (and not found in object packs)",
+                path.display()
+            )
+        })?;
         let node = schema::decode(&raw).map_err(|e| format!("Corrupt object blob {hash}: {e}"))?;
         self.hydrate_asset(node)
+    }
+
+    /// Load all nodes referenced by `headers` from `.ket/objects/` (loose files + batched
+    /// per-block pack reads), verifying every blob's `SHA-384` digest.
+    pub(crate) fn load_nodes_for_headers(
+        &self,
+        headers: &BTreeMap<NodeId, NodeHeader>,
+    ) -> Result<Vec<(NodeId, SemanticNode)>, String> {
+        let mut results: Vec<Option<(NodeId, SemanticNode)>> = vec![None; headers.len()];
+        let mut packed_requests: Vec<(usize, String, [u8; 48])> = Vec::new();
+
+        for (slot, (id, header)) in headers.iter().enumerate() {
+            let hash_bytes = decode_sha384_hex(&header.blob_hash)?;
+            let loose_path = self.blob_path(&header.blob_hash);
+            if loose_path.is_file() {
+                let raw = fs::read(&loose_path).map_err(|e| {
+                    format!(
+                        "Missing object blob {} at {}: {e}",
+                        header.blob_hash,
+                        loose_path.display()
+                    )
+                })?;
+                let actual: [u8; 48] = Sha384::digest(&raw).into();
+                if actual != hash_bytes {
+                    return Err(format!("SHA-384 mismatch for object {}", header.blob_hash));
+                }
+                let node = schema::decode(&raw)
+                    .map_err(|e| format!("Corrupt object blob {}: {e}", header.blob_hash))?;
+                results[slot] = Some((id.clone(), self.hydrate_asset(node)?));
+            } else {
+                packed_requests.push((slot, id.clone(), hash_bytes));
+            }
+        }
+
+        if !packed_requests.is_empty() {
+            let hashes: Vec<[u8; 48]> = packed_requests.iter().map(|(_, _, h)| *h).collect();
+            let loaded = {
+                let mut catalog = self
+                    .pack_catalog
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                catalog.load_many_blobs(&self.packs_dir, &hashes)?
+            };
+            for (slot, id, hash_bytes) in packed_requests {
+                let raw = loaded.get(&hash_bytes).ok_or_else(|| {
+                    format!(
+                        "Missing object blob {} for node {id}",
+                        hex::encode(hash_bytes)
+                    )
+                })?;
+                let node = schema::decode(raw).map_err(|e| {
+                    format!(
+                        "Corrupt packed object blob {}: {e}",
+                        hex::encode(hash_bytes)
+                    )
+                })?;
+                results[slot] = Some((id, self.hydrate_asset(node)?));
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
+    }
+
+    /// Build a [`CheckpointPackRef`] for `checkpoint` if its blobs are backed by `.kpack`
+    /// archives and the checkpoint is at or above [`PACK_OBJECT_THRESHOLD`].
+    pub(crate) fn build_pack_ref_for_checkpoint(
+        &self,
+        checkpoint: &FrontierCheckpoint,
+        graph: &SemanticGraph,
+    ) -> Result<Option<CheckpointPackRef>, String> {
+        if checkpoint.node_headers.len() < PACK_OBJECT_THRESHOLD {
+            return Ok(None);
+        }
+        let mut catalog = self
+            .pack_catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !catalog.has_any_packs(&self.packs_dir)? {
+            return Ok(None);
+        }
+        let mut packs = BTreeSet::new();
+        let mut extra_nodes = Vec::new();
+        for (id, header) in &checkpoint.node_headers {
+            let hash_bytes = decode_sha384_hex(&header.blob_hash)?;
+            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes) {
+                packs.insert(pack.pack_id.clone());
+            } else if let Some(node) = graph.get_node(id) {
+                extra_nodes.push(Self::stored_node(node));
+            } else {
+                return Ok(None);
+            }
+        }
+        if packs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(CheckpointPackRef {
+            merkle_root_hex: checkpoint.merkle_root_hex.clone(),
+            object_packs: packs.into_iter().collect(),
+            extra_nodes,
+        }))
+    }
+
+    pub(crate) fn try_read_pack_ref_nodes(
+        &self,
+        pack_ref: &CheckpointPackRef,
+        expected_headers: Option<&BTreeMap<NodeId, NodeHeader>>,
+    ) -> Option<Vec<Arc<SemanticNode>>> {
+        for pack_id in &pack_ref.object_packs {
+            if !is_valid_sha384_hex(pack_id) {
+                return None;
+            }
+            let path = self.pack_path(pack_id);
+            if !path.is_file() {
+                return None;
+            }
+        }
+        if pack_ref.object_packs.len() == 1 && pack_ref.extra_nodes.is_empty() {
+            let pack_id = &pack_ref.object_packs[0];
+            let path = self.pack_path(pack_id);
+            let Ok(nodes) = read_all_nodes_from_pack_parallel(&path, pack_id) else {
+                return None;
+            };
+            if let Some(headers) = expected_headers {
+                if nodes.len() == headers.len() {
+                    return Some(nodes);
+                }
+                let wanted: HashSet<&str> = headers.keys().map(String::as_str).collect();
+                let filtered: Vec<Arc<SemanticNode>> = nodes
+                    .into_iter()
+                    .filter(|n| wanted.contains(n.id.as_str()))
+                    .collect();
+                return (filtered.len() == headers.len()).then_some(filtered);
+            }
+            return Some(nodes);
+        }
+
+        let mut merged: HashMap<NodeId, Arc<SemanticNode>> = HashMap::new();
+        for pack_id in &pack_ref.object_packs {
+            let path = self.pack_path(pack_id);
+            let Ok(nodes) = read_all_nodes_from_pack_parallel(&path, pack_id) else {
+                return None;
+            };
+            for node in nodes {
+                merged.insert(node.id.clone(), node);
+            }
+        }
+        for node in &pack_ref.extra_nodes {
+            merged.insert(node.id.clone(), Arc::new(node.clone()));
+        }
+        if let Some(headers) = expected_headers {
+            let mut selected = Vec::with_capacity(headers.len());
+            for id in headers.keys() {
+                let node = merged.remove(id)?;
+                selected.push(node);
+            }
+            return Some(selected);
+        }
+        Some(merged.into_values().collect())
     }
 
     fn try_read_stored_pack(
@@ -1158,11 +1728,20 @@ impl ContentObjectStore {
         &self,
         pack_name: &str,
         expected_merkle_root: &str,
+        expected_headers: Option<&BTreeMap<NodeId, NodeHeader>>,
     ) -> Result<Option<Vec<Arc<SemanticNode>>>, String> {
-        let Some(StoredCheckpointPack::Full(pack)) = self.try_read_stored_pack(pack_name)? else {
-            return Ok(None);
-        };
-        Ok((pack.merkle_root_hex == expected_merkle_root).then_some(pack.nodes))
+        match self.try_read_stored_pack(pack_name)? {
+            Some(StoredCheckpointPack::Full(pack)) => {
+                Ok((pack.merkle_root_hex == expected_merkle_root).then_some(pack.nodes))
+            }
+            Some(StoredCheckpointPack::PackRef(pack_ref)) => {
+                if pack_ref.merkle_root_hex != expected_merkle_root {
+                    return Ok(None);
+                }
+                Ok(self.try_read_pack_ref_nodes(&pack_ref, expected_headers))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn try_read_delta_chain(
@@ -1181,10 +1760,24 @@ impl ContentObjectStore {
             }
             loaded_deltas.push(stored);
         }
-        let Some(StoredCheckpointPack::Full(base_pack)) = base_stored else {
-            return Ok(None);
+        let (base_root, base_nodes) = match base_stored {
+            Some(StoredCheckpointPack::Full(base_pack)) => {
+                (base_pack.merkle_root_hex, base_pack.nodes)
+            }
+            Some(StoredCheckpointPack::PackRef(pack_ref)) => {
+                let base_headers = self
+                    .load_raw_checkpoint(base_label)?
+                    .map(|cp| cp.node_headers);
+                let Some(nodes) =
+                    self.try_read_pack_ref_nodes(&pack_ref, base_headers.as_ref())
+                else {
+                    return Ok(None);
+                };
+                (pack_ref.merkle_root_hex, nodes)
+            }
+            _ => return Ok(None),
         };
-        let mut cur_root = base_pack.merkle_root_hex;
+        let mut cur_root = base_root;
         let mut delta_map: HashMap<NodeId, Option<Arc<SemanticNode>>> = HashMap::new();
         for stored in loaded_deltas {
             let Some(StoredCheckpointPack::Delta(delta)) = stored else {
@@ -1204,8 +1797,8 @@ impl ContentObjectStore {
         if cur_root != expected_merkle_root {
             return Ok(None);
         }
-        let mut merged = Vec::with_capacity(base_pack.nodes.len() + delta_map.len());
-        for node in base_pack.nodes {
+        let mut merged = Vec::with_capacity(base_nodes.len() + delta_map.len());
+        for node in base_nodes {
             match delta_map.remove(&node.id) {
                 Some(Some(updated)) => merged.push(updated),
                 Some(None) => {}
@@ -1422,7 +2015,7 @@ impl ContentObjectStore {
                                 removed.push(id.clone());
                             }
                         }
-                        let batch = self.put_node_blobs_batch_locked(&upserted_refs, false)?;
+                        let batch = self.put_node_blobs_batch_locked(&upserted_refs, false, None)?;
                         let new_blobs_written = batch.new_blobs_written;
                         let mut bytes_written = batch.bytes_written;
                         for header in batch.headers {
@@ -1479,30 +2072,47 @@ impl ContentObjectStore {
         }
 
         let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
-        let batch = self.put_node_blobs_batch_locked(&all_nodes, true)?;
+        let mut batch =
+            self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex))?;
         let new_blobs_written = batch.new_blobs_written;
         let deduplicated_blobs = batch.deduplicated_blobs;
         let mut bytes_written = batch.bytes_written;
-        let mut node_headers = BTreeMap::new();
-        for header in batch.headers {
-            node_headers.insert(header.id.clone(), header);
-        }
+        batch.headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
-        let checkpoint = FrontierCheckpoint {
+        let checkpoint_shell = FrontierCheckpoint {
             frontier_id: frontier_id.to_string(),
             frontier_index,
             merkle_root_hex: merkle_root_hex.clone(),
             log_entry_count,
-            node_headers,
+            node_headers: BTreeMap::new(),
             history_hash,
             prefix_cache_sha512,
             base_checkpoint: None,
             delta_packs: Vec::new(),
             removed_node_ids: Vec::new(),
         };
-        let encoded = schema::encode(&checkpoint)?;
-        let pack =
-            Self::encode_checkpoint_pack_from_blobs(&merkle_root_hex, &batch.serialized_nodes)?;
+        let encoded = if batch.headers.len() >= PACK_OBJECT_THRESHOLD {
+            Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &batch.headers)?
+        } else {
+            let mut full_cp = checkpoint_shell.clone();
+            for header in &batch.headers {
+                full_cp.node_headers.insert(header.id.clone(), header.clone());
+            }
+            schema::encode(&full_cp)?
+        };
+        let mut node_headers = BTreeMap::new();
+        for header in batch.headers {
+            node_headers.insert(header.id.clone(), header);
+        }
+        let checkpoint = FrontierCheckpoint {
+            node_headers,
+            ..checkpoint_shell
+        };
+        let pack = if let Some(ref pack_ref) = batch.pack_ref {
+            schema::encode(pack_ref)?
+        } else {
+            Self::encode_checkpoint_pack_from_blobs(&merkle_root_hex, &batch.serialized_nodes)?
+        };
         bytes_written += self.publish_checkpoint_files(
             name,
             frontier_id,
@@ -1739,8 +2349,14 @@ impl ContentObjectStore {
             }
         } else {
             let mut found = None;
+            let expected_headers = (!checkpoint.node_headers.is_empty())
+                .then_some(&checkpoint.node_headers);
             for label in [&*checkpoint.frontier_id, "latest", "genesis"] {
-                found = self.try_read_pack(label, &checkpoint.merkle_root_hex)?;
+                found = self.try_read_pack(
+                    label,
+                    &checkpoint.merkle_root_hex,
+                    expected_headers,
+                )?;
                 if found.is_some() {
                     break;
                 }
@@ -1769,13 +2385,15 @@ impl ContentObjectStore {
         };
         let effective_cp = reloaded.as_ref().unwrap_or(checkpoint);
         let headers = self.resolve_headers(effective_cp)?;
-        let mut loaded = Vec::with_capacity(headers.len());
-        for header in headers.values() {
-            let mut node = self.get_node_blob(&header.blob_hash)?;
-            compact_node(&mut node);
-            loaded.push(node);
-        }
-        let graph = SemanticGraph::new(loaded).with_store_root(&self.store_root);
+        let loaded: Vec<_> = self
+            .load_nodes_for_headers(&headers)?
+            .into_iter()
+            .map(|(_, mut node)| {
+                compact_node(&mut node);
+                Arc::new(node)
+            })
+            .collect();
+        let graph = SemanticGraph::from_arcs(loaded).with_store_root(&self.store_root);
         if graph.merkle_root_hex() != checkpoint.merkle_root_hex {
             return Err(format!(
                 "Checkpoint Merkle root mismatch: expected {}, got {}",

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const STAGING_DIR_PREFIX: &str = ".staging-objects-";
+const CHUNK_STAGING_DIR_PREFIX: &str = ".staging-chunks-";
 const PARALLEL_BATCH_THRESHOLD: usize = 16;
 const MAX_BATCH_WORKERS: usize = 4;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -220,7 +221,9 @@ pub fn sweep_stale_staging_dirs(staging_parent: &Path) {
         let is_staging = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| name.starts_with(STAGING_DIR_PREFIX));
+            .is_some_and(|name| {
+                name.starts_with(STAGING_DIR_PREFIX) || name.starts_with(CHUNK_STAGING_DIR_PREFIX)
+            });
         if is_staging
             && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
         {

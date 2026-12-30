@@ -3,7 +3,10 @@ use super::{
     PatchLogStore, Plan, Result, WorkspaceState,
 };
 use crate::{
-    object_store::{validate_checkpoint_label, CheckpointDeltaPack, CheckpointPack},
+    object_pack::{is_valid_sha384_hex, verify_pack_exhaustive},
+    object_store::{
+        validate_checkpoint_label, CheckpointDeltaPack, CheckpointPack, CheckpointPackRef,
+    },
     CheckpointPrefixCache, FrontierCheckpoint,
 };
 use ket_core::{hash_contract, BlobRef, CausalDag, SemanticGraph, WitnessIndex};
@@ -37,6 +40,7 @@ pub(super) fn inspect(
     }
     let store = ContentObjectStore::open(root)?;
     let chunks_dir = blobs.join("chunks");
+    let packs_dir = blobs.join("packs");
     let mut count = 0;
     let mut verified_manifests: BTreeMap<String, ChunkManifest> = BTreeMap::new();
     for shard in children(&blobs)? {
@@ -45,6 +49,10 @@ pub(super) fn inspect(
         }
         if shard == chunks_dir {
             count += inspect_chunk_store(store.chunk_store(), &mut verified_manifests)?;
+            continue;
+        }
+        if shard == packs_dir {
+            count += inspect_object_packs(&packs_dir)?;
             continue;
         }
         if !exists(&shard)? || !shard.is_dir() {
@@ -196,7 +204,7 @@ pub(super) fn inspect(
             let expected_delta = expected_delta_pack(prev_graph, graph);
             check_delta_pack(plan, &pack_path, &expected_delta)?;
         } else {
-            check_pack(plan, &pack_path, graph, cp)?;
+            check_pack(plan, &store, &pack_path, graph, cp)?;
         }
     }
 
@@ -310,15 +318,43 @@ fn check_prefix_cache(
     Ok(())
 }
 
+fn inspect_object_packs(packs_dir: &Path) -> Result<usize> {
+    if !exists(packs_dir)? || !packs_dir.is_dir() {
+        return Err(format!("Invalid object packs directory {}", packs_dir.display()));
+    }
+    let mut count = 0usize;
+    for path in children(packs_dir)? {
+        if !exists(&path)? || !path.is_file() {
+            return Err(format!("Invalid object pack entry {}", path.display()));
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("kpack") {
+            return Err(format!("Unexpected object pack file {}", path.display()));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("Invalid object pack filename {}", path.display()))?;
+        if !is_valid_sha384_hex(stem) {
+            return Err(format!("Invalid object pack SHA-384 name {}", path.display()));
+        }
+        count += verify_pack_exhaustive(&path, stem)?;
+    }
+    Ok(count)
+}
+
 fn graph_from_objects(
     store: &ContentObjectStore,
     cp: &FrontierCheckpoint,
 ) -> Result<SemanticGraph> {
-    let mut nodes = Vec::new();
-    for (id, h) in &cp.node_headers {
-        let node = store.get_node_blob(&h.blob_hash)?;
-        if node.id != *id
-            || h.id != *id
+    let loaded = store.load_nodes_for_headers(&cp.node_headers)?;
+    let mut nodes = Vec::with_capacity(loaded.len());
+    for (id, node) in loaded {
+        let h = cp
+            .node_headers
+            .get(&id)
+            .ok_or_else(|| format!("Missing node header for {id}"))?;
+        if node.id != id
+            || h.id != id
             || node.name != h.name
             || node.kind != h.kind
             || node.module != h.module
@@ -338,6 +374,7 @@ fn graph_from_objects(
 
 fn check_pack(
     plan: &mut Plan,
+    store: &ContentObjectStore,
     path: &Path,
     graph: &SemanticGraph,
     cp: &FrontierCheckpoint,
@@ -347,26 +384,45 @@ fn check_pack(
     } else {
         None
     };
-    let expected = CheckpointPack {
-        merkle_root_hex: cp.merkle_root_hex.clone(),
-        nodes: graph
-            .nodes
-            .values()
-            .map(ContentObjectStore::stored_node)
-            .collect(),
-    };
     if let Some(data) = original.as_ref() {
         match schema::current(data) {
             Err(e) if e.is_data() => return Err(format!("{}: {e}", path.display())),
             Ok(current) => {
-                if serde_json::from_slice::<CheckpointPack>(data).is_ok_and(|pack| {
-                    pack.merkle_root_hex == expected.merkle_root_hex && pack.nodes == expected.nodes
-                }) {
-                    if plan.migrate && !current {
-                        let updated = schema::upgrade(std::str::from_utf8(data).map_err(io)?)?;
-                        plan.replace(path, original, updated.into_bytes());
+                if let Ok(pack_ref) = serde_json::from_slice::<CheckpointPackRef>(data) {
+                    if pack_ref.merkle_root_hex == cp.merkle_root_hex {
+                        if let Some(nodes) =
+                            store.try_read_pack_ref_nodes(&pack_ref, Some(&cp.node_headers))
+                        {
+                            let all_match = nodes.len() == graph.nodes.len()
+                                && nodes.iter().all(|n| {
+                                    graph
+                                        .get_node(&n.id)
+                                        .is_some_and(|g| ContentObjectStore::stored_node(g) == **n)
+                                });
+                            if all_match {
+                                if plan.migrate && !current {
+                                    let updated =
+                                        schema::upgrade(std::str::from_utf8(data).map_err(io)?)?;
+                                    plan.replace(path, original, updated.into_bytes());
+                                }
+                                return Ok(());
+                            }
+                        }
                     }
-                    return Ok(());
+                } else if let Ok(pack) = serde_json::from_slice::<CheckpointPack>(data) {
+                    let expected_nodes: Vec<_> = graph
+                        .nodes
+                        .values()
+                        .map(ContentObjectStore::stored_node)
+                        .collect();
+                    if pack.merkle_root_hex == cp.merkle_root_hex && pack.nodes == expected_nodes {
+                        if plan.migrate && !current {
+                            let updated =
+                                schema::upgrade(std::str::from_utf8(data).map_err(io)?)?;
+                            plan.replace(path, original, updated.into_bytes());
+                        }
+                        return Ok(());
+                    }
                 }
             }
             Err(_) => {}
@@ -378,7 +434,19 @@ fn check_pack(
             path.display()
         ));
     }
-    plan.replace(path, original, schema::encode(&expected)?.into_bytes());
+    if let Some(pack_ref) = store.build_pack_ref_for_checkpoint(cp, graph)? {
+        plan.replace(path, original, schema::encode(&pack_ref)?.into_bytes());
+    } else {
+        let expected = CheckpointPack {
+            merkle_root_hex: cp.merkle_root_hex.clone(),
+            nodes: graph
+                .nodes
+                .values()
+                .map(ContentObjectStore::stored_node)
+                .collect(),
+        };
+        plan.replace(path, original, schema::encode(&expected)?.into_bytes());
+    }
     Ok(())
 }
 

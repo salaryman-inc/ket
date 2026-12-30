@@ -24,7 +24,7 @@ tracing.workspace = true
 workspace = true
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.32", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal", "fs"] }
 
 [target."cfg(windows)".dependencies]
 junction = "1"

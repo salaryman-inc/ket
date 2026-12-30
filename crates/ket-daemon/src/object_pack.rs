@@ -1,0 +1,944 @@
+//! Content-addressed, zstd-blocked, binary-searchable object packfiles under
+//! `.ket/objects/packs/<sha384>.kpack`.
+//!
+//! Eliminates hundreds of thousands of loose per-node files during large workspace
+//! creation while preserving exact `SHA-384` node blob addressing, `O(log N)` random
+//! single-blob lookup (`get_node_blob` / `hydrate_subset`), parallel full hydration,
+//! fail-closed `schemaVersion` checking, `0o600` Unix permissions, and exhaustive
+//! `ket fsck` verification.
+
+use crate::object_store::{ContentObjectStore, NodeHeader};
+use ket_core::{hash_contract, SemanticNode};
+use std::sync::Arc;
+use ket_crypto::persistence::{ensure_directory, sync_directory};
+use ket_crypto::schema;
+use sha2::{Digest, Sha384};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Minimum number of newly written public blobs before packing into `.ket/objects/packs/`.
+pub(crate) const PACK_OBJECT_THRESHOLD: usize = 2048;
+
+const PACK_MAGIC: &[u8; 8] = b"KETOPK1\0";
+const PACK_FOOTER_MAGIC: &[u8; 8] = b"KPK1END\0";
+const PACK_SCHEMA_VERSION: u32 = 1;
+const FLAG_ZSTD: u32 = 1;
+const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 4 + 8;
+const BLOCK_META_LEN: usize = 8 + 4 + 4;
+const INDEX_ENTRY_LEN: usize = 48 + 4 + 4 + 4;
+const FOOTER_LEN: usize = 48 + 8;
+const TARGET_BLOCK_BYTES: usize = 256 * 1024;
+const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+const ZSTD_LEVEL: i32 = 1;
+const MAX_PACK_WORKERS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+struct BlockMeta {
+    file_offset: u64,
+    compressed_len: u32,
+    uncompressed_len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    sha384: [u8; 48],
+    block_idx: u32,
+    offset_in_block: u32,
+    raw_len: u32,
+}
+
+/// Parsed in-memory index of a `.ket/objects/packs/<sha384>.kpack` file.
+#[derive(Debug, Clone)]
+pub(crate) struct ObjectPackIndex {
+    pub(crate) pack_id: String,
+    pub(crate) path: PathBuf,
+    flags: u32,
+    blocks: Vec<BlockMeta>,
+    entries: Vec<IndexEntry>,
+}
+
+/// Result returned when building and durably publishing an object packfile.
+#[derive(Debug)]
+pub(crate) struct WrittenObjectPack {
+    pub(crate) pack_id: String,
+    pub(crate) headers: Vec<NodeHeader>,
+    pub(crate) entry_count: usize,
+    pub(crate) bytes_written: usize,
+}
+
+/// Cached catalog of `.ket/objects/packs/*.kpack` files for `O(log N)` random blob lookups.
+#[derive(Debug, Default)]
+pub(crate) struct PackCatalog {
+    packs: Vec<ObjectPackIndex>,
+    loaded_ids: HashMap<String, usize>,
+    initialized: bool,
+}
+
+impl PackCatalog {
+    pub(crate) fn refresh(&mut self, packs_dir: &Path) -> Result<(), String> {
+        self.initialized = true;
+        if !packs_dir.try_exists().map_err(|e| e.to_string())? || !packs_dir.is_dir() {
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(packs_dir).map_err(|e| format!("{}: {e}", packs_dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("kpack") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_valid_sha384_hex(stem) && !self.loaded_ids.contains_key(stem) {
+                names.push((stem.to_owned(), path));
+            }
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        for (pack_id, path) in names {
+            let index = ObjectPackIndex::open(&path, &pack_id)?;
+            let slot = self.packs.len();
+            self.packs.push(index);
+            self.loaded_ids.insert(pack_id, slot);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_any_packs(&mut self, packs_dir: &Path) -> Result<bool, String> {
+        if !self.initialized {
+            self.refresh(packs_dir)?;
+        }
+        Ok(!self.packs.is_empty())
+    }
+
+    pub(crate) fn contains_hash(&self, hash: &[u8; 48]) -> bool {
+        self.packs.iter().any(|p| p.find_entry(hash).is_some())
+    }
+
+    pub(crate) fn find_pack_for_hash(&self, hash: &[u8; 48]) -> Option<&ObjectPackIndex> {
+        self.packs.iter().find(|p| p.find_entry(hash).is_some())
+    }
+
+    pub(crate) fn lookup_blob_bytes(
+        &mut self,
+        packs_dir: &Path,
+        hash: &[u8; 48],
+    ) -> Result<Option<Vec<u8>>, String> {
+        if !self.initialized {
+            self.refresh(packs_dir)?;
+        }
+        if let Some(pack) = self.find_pack_for_hash(hash) {
+            return pack.read_blob_bytes(hash);
+        }
+        self.refresh(packs_dir)?;
+        if let Some(pack) = self.find_pack_for_hash(hash) {
+            return pack.read_blob_bytes(hash);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn load_many_blobs(
+        &mut self,
+        packs_dir: &Path,
+        hashes: &[[u8; 48]],
+    ) -> Result<HashMap<[u8; 48], Vec<u8>>, String> {
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if !self.initialized {
+            self.refresh(packs_dir)?;
+        }
+        let mut by_pack: HashMap<usize, Vec<[u8; 48]>> = HashMap::new();
+        let mut missing = Vec::new();
+        for &h in hashes {
+            if let Some((idx, _)) = self
+                .packs
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.find_entry(&h).is_some())
+            {
+                by_pack.entry(idx).or_default().push(h);
+            } else {
+                missing.push(h);
+            }
+        }
+        if !missing.is_empty() {
+            self.refresh(packs_dir)?;
+            for h in missing {
+                if let Some((idx, _)) = self
+                    .packs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.find_entry(&h).is_some())
+                {
+                    by_pack.entry(idx).or_default().push(h);
+                }
+            }
+        }
+        let mut out = HashMap::with_capacity(hashes.len());
+        for (pack_idx, pack_hashes) in by_pack {
+            let loaded = self.packs[pack_idx].read_blobs_batched(&pack_hashes)?;
+            out.extend(loaded);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn is_valid_sha384_hex(s: &str) -> bool {
+    s.len() == 96 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn decode_sha384_hex(hex_str: &str) -> Result<[u8; 48], String> {
+    if !is_valid_sha384_hex(hex_str) {
+        return Err(format!("Invalid SHA-384 object address {hex_str}"));
+    }
+    let decoded = hex::decode(hex_str).map_err(|e| format!("Invalid SHA-384 hex {hex_str}: {e}"))?;
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| "Truncated object pack header or table".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
+    let slice = bytes
+        .get(offset..offset + 8)
+        .ok_or_else(|| "Truncated object pack header or table".to_string())?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn parse_header_bytes(
+    path: &Path,
+    header: &[u8; HEADER_LEN],
+    file_len: u64,
+) -> Result<(u32, usize, usize, u64), String> {
+    if &header[0..8] != PACK_MAGIC {
+        return Err(format!("Corrupt object pack {}: invalid magic", path.display()));
+    }
+    let version = read_u32_le(header, 8)?;
+    if version == 0 || version > PACK_SCHEMA_VERSION {
+        return Err(format!(
+            "{}: Unsupported object pack schemaVersion {version}. Upgrade ket.",
+            path.display()
+        ));
+    }
+    let flags = read_u32_le(header, 12)?;
+    if (flags & !FLAG_ZSTD) != 0 {
+        return Err(format!(
+            "{}: Unsupported object pack flags {flags}. Upgrade ket.",
+            path.display()
+        ));
+    }
+    let entry_count = read_u32_le(header, 16)? as usize;
+    let block_count = read_u32_le(header, 20)? as usize;
+    let index_offset = read_u64_le(header, 24)?;
+    let block_table_bytes = (block_count as u64)
+        .checked_mul(BLOCK_META_LEN as u64)
+        .ok_or_else(|| format!("Corrupt object pack {}: block table overflow", path.display()))?;
+    let entry_table_bytes = (entry_count as u64)
+        .checked_mul(INDEX_ENTRY_LEN as u64)
+        .ok_or_else(|| format!("Corrupt object pack {}: index overflow", path.display()))?;
+    let expected_end = index_offset
+        .checked_add(block_table_bytes)
+        .and_then(|v| v.checked_add(entry_table_bytes))
+        .and_then(|v| v.checked_add(FOOTER_LEN as u64))
+        .ok_or_else(|| format!("Corrupt object pack {}: size overflow", path.display()))?;
+    if index_offset < HEADER_LEN as u64 || expected_end != file_len {
+        return Err(format!(
+            "Corrupt object pack {}: layout mismatch (index_offset={index_offset}, expected_end={expected_end}, file_len={file_len})",
+            path.display()
+        ));
+    }
+    Ok((flags, entry_count, block_count, index_offset))
+}
+
+type ParsedPackTables = (Vec<BlockMeta>, Vec<IndexEntry>, [u8; 48]);
+
+fn parse_tables_and_footer(
+    path: &Path,
+    expected_pack_id: &str,
+    index_offset: u64,
+    entry_count: usize,
+    block_count: usize,
+    tail: &[u8],
+) -> Result<ParsedPackTables, String> {
+    let mut pos = 0usize;
+    let mut blocks = Vec::with_capacity(block_count);
+    for _ in 0..block_count {
+        let file_offset = read_u64_le(tail, pos)?;
+        let compressed_len = read_u32_le(tail, pos + 8)?;
+        let uncompressed_len = read_u32_le(tail, pos + 12)?;
+        pos += BLOCK_META_LEN;
+        if uncompressed_len as usize > MAX_UNCOMPRESSED_BLOCK_BYTES {
+            return Err(format!(
+                "Corrupt object pack {}: block exceeds maximum uncompressed size",
+                path.display()
+            ));
+        }
+        let block_end = file_offset
+            .checked_add(u64::from(compressed_len))
+            .ok_or_else(|| format!("Corrupt object pack {}: block offset overflow", path.display()))?;
+        if file_offset < HEADER_LEN as u64 || block_end > index_offset {
+            return Err(format!(
+                "Corrupt object pack {}: block range out of bounds",
+                path.display()
+            ));
+        }
+        blocks.push(BlockMeta {
+            file_offset,
+            compressed_len,
+            uncompressed_len,
+        });
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut prev_hash: Option<[u8; 48]> = None;
+    for _ in 0..entry_count {
+        let mut sha384 = [0u8; 48];
+        sha384.copy_from_slice(
+            tail.get(pos..pos + 48)
+                .ok_or_else(|| format!("Truncated object pack {}", path.display()))?,
+        );
+        let block_idx = read_u32_le(tail, pos + 48)?;
+        let offset_in_block = read_u32_le(tail, pos + 52)?;
+        let raw_len = read_u32_le(tail, pos + 56)?;
+        pos += INDEX_ENTRY_LEN;
+
+        if let Some(prev) = prev_hash {
+            if sha384 <= prev {
+                return Err(format!(
+                    "Corrupt object pack {}: index not strictly sorted",
+                    path.display()
+                ));
+            }
+        }
+        prev_hash = Some(sha384);
+
+        let block = blocks.get(block_idx as usize).ok_or_else(|| {
+            format!(
+                "Corrupt object pack {}: entry block_idx {block_idx} out of range",
+                path.display()
+            )
+        })?;
+        let end = offset_in_block
+            .checked_add(raw_len)
+            .ok_or_else(|| format!("Corrupt object pack {}: blob range overflow", path.display()))?;
+        if end > block.uncompressed_len {
+            return Err(format!(
+                "Corrupt object pack {}: blob range exceeds uncompressed block",
+                path.display()
+            ));
+        }
+        entries.push(IndexEntry {
+            sha384,
+            block_idx,
+            offset_in_block,
+            raw_len,
+        });
+    }
+
+    let footer = tail
+        .get(pos..pos + FOOTER_LEN)
+        .ok_or_else(|| format!("Truncated object pack footer {}", path.display()))?;
+    if &footer[48..56] != PACK_FOOTER_MAGIC {
+        return Err(format!(
+            "Corrupt object pack {}: invalid footer magic",
+            path.display()
+        ));
+    }
+    let mut footer_sha384 = [0u8; 48];
+    footer_sha384.copy_from_slice(&footer[0..48]);
+    let expected_bytes = decode_sha384_hex(expected_pack_id)?;
+    if footer_sha384 != expected_bytes {
+        return Err(format!(
+            "SHA-384 mismatch in object pack footer for {}",
+            path.display()
+        ));
+    }
+    Ok((blocks, entries, footer_sha384))
+}
+
+fn decompress_block(flags: u32, compressed: &[u8], uncompressed_len: u32) -> Result<Vec<u8>, String> {
+    let expected_len = uncompressed_len as usize;
+    if expected_len > MAX_UNCOMPRESSED_BLOCK_BYTES {
+        return Err("Object pack block exceeds maximum uncompressed size".into());
+    }
+    if (flags & FLAG_ZSTD) != 0 {
+        let out = ket_lang::zstd_decompress_block(compressed, expected_len)
+            .map_err(|e| format!("Corrupt zstd object pack block: {e}"))?;
+        if out.len() != expected_len {
+            return Err(format!(
+                "Object pack block size mismatch: expected {expected_len}, got {}",
+                out.len()
+            ));
+        }
+        Ok(out)
+    } else {
+        if compressed.len() != expected_len {
+            return Err(format!(
+                "Raw object pack block size mismatch: expected {expected_len}, got {}",
+                compressed.len()
+            ));
+        }
+        Ok(compressed.to_vec())
+    }
+}
+
+impl ObjectPackIndex {
+    pub(crate) fn open(path: &Path, expected_pack_id: &str) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if file_len < (HEADER_LEN + FOOTER_LEN) as u64 {
+            return Err(format!("Truncated object pack {}", path.display()));
+        }
+        let mut header = [0u8; HEADER_LEN];
+        file.read_exact(&mut header)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (flags, entry_count, block_count, index_offset) =
+            parse_header_bytes(path, &header, file_len)?;
+        let tail_len = usize::try_from(file_len - index_offset)
+            .map_err(|_| format!("Object pack index too large: {}", path.display()))?;
+        let mut tail = vec![0u8; tail_len];
+        file.seek(SeekFrom::Start(index_offset))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        file.read_exact(&mut tail)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (blocks, entries, _) = parse_tables_and_footer(
+            path,
+            expected_pack_id,
+            index_offset,
+            entry_count,
+            block_count,
+            &tail,
+        )?;
+        Ok(Self {
+            pack_id: expected_pack_id.to_owned(),
+            path: path.to_path_buf(),
+            flags,
+            blocks,
+            entries,
+        })
+    }
+
+    pub(crate) fn blob_hashes_hex(&self) -> Vec<String> {
+        self.entries.iter().map(|e| hex::encode(e.sha384)).collect()
+    }
+
+    fn find_entry(&self, hash: &[u8; 48]) -> Option<IndexEntry> {
+        self.entries
+            .binary_search_by(|e| e.sha384.cmp(hash))
+            .ok()
+            .map(|idx| self.entries[idx])
+    }
+
+    pub(crate) fn read_blob_bytes(&self, hash: &[u8; 48]) -> Result<Option<Vec<u8>>, String> {
+        let Some(entry) = self.find_entry(hash) else {
+            return Ok(None);
+        };
+        let block = self.blocks[entry.block_idx as usize];
+        let mut file = File::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        file.seek(SeekFrom::Start(block.file_offset))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let mut compressed = vec![0u8; block.compressed_len as usize];
+        file.read_exact(&mut compressed)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let raw_block = decompress_block(self.flags, &compressed, block.uncompressed_len)?;
+        let start = entry.offset_in_block as usize;
+        let end = start + entry.raw_len as usize;
+        let slice = raw_block
+            .get(start..end)
+            .ok_or_else(|| format!("Corrupt object pack {}: slice out of range", self.path.display()))?;
+        let actual: [u8; 48] = Sha384::digest(slice).into();
+        if &actual != hash {
+            return Err(format!(
+                "SHA-384 mismatch for packed object {} in {}",
+                hex::encode(hash),
+                self.path.display()
+            ));
+        }
+        Ok(Some(slice.to_vec()))
+    }
+
+    pub(crate) fn read_blobs_batched(
+        &self,
+        hashes: &[[u8; 48]],
+    ) -> Result<HashMap<[u8; 48], Vec<u8>>, String> {
+        let mut by_block: HashMap<u32, Vec<IndexEntry>> = HashMap::new();
+        for hash in hashes {
+            if let Some(entry) = self.find_entry(hash) {
+                by_block.entry(entry.block_idx).or_default().push(entry);
+            }
+        }
+        if by_block.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut block_ids: Vec<u32> = by_block.keys().copied().collect();
+        block_ids.sort_unstable();
+        let mut file = File::open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let mut out = HashMap::with_capacity(hashes.len());
+        let mut compressed = Vec::new();
+        for block_idx in block_ids {
+            let block = self.blocks[block_idx as usize];
+            compressed.resize(block.compressed_len as usize, 0);
+            file.seek(SeekFrom::Start(block.file_offset))
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            file.read_exact(&mut compressed)
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            let raw_block = decompress_block(self.flags, &compressed, block.uncompressed_len)?;
+            for entry in &by_block[&block_idx] {
+                let start = entry.offset_in_block as usize;
+                let end = start + entry.raw_len as usize;
+                let slice = raw_block.get(start..end).ok_or_else(|| {
+                    format!(
+                        "Corrupt object pack {}: slice out of range",
+                        self.path.display()
+                    )
+                })?;
+                let actual: [u8; 48] = Sha384::digest(slice).into();
+                if actual != entry.sha384 {
+                    return Err(format!(
+                        "SHA-384 mismatch for packed object {} in {}",
+                        hex::encode(entry.sha384),
+                        self.path.display()
+                    ));
+                }
+                out.insert(entry.sha384, slice.to_vec());
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn worker_count_for(items: usize) -> usize {
+    if items <= 1 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_PACK_WORKERS)
+        .min(items)
+}
+
+const fn estimated_node_bytes(node: &SemanticNode) -> usize {
+    256 + node.body.len()
+        + node.contract.signature.len()
+        + node.edges.len() * 48
+        + node.symbol_spans.len() * 48
+}
+
+struct PreparedBlock {
+    compressed: Vec<u8>,
+    uncompressed_len: u32,
+    entries: Vec<(IndexEntry, NodeHeader)>,
+}
+
+fn partition_nodes_into_blocks<'a>(nodes: &'a [&'a SemanticNode]) -> Vec<&'a [&'a SemanticNode]> {
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (idx, node) in nodes.iter().enumerate() {
+        let est = estimated_node_bytes(node);
+        if idx > start && acc + est > TARGET_BLOCK_BYTES {
+            slices.push(&nodes[start..idx]);
+            start = idx;
+            acc = 0;
+        }
+        acc += est;
+    }
+    if start < nodes.len() {
+        slices.push(&nodes[start..]);
+    }
+    slices
+}
+
+fn build_block_slice(slice: &[&SemanticNode]) -> Result<PreparedBlock, String> {
+    let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES.min(slice.len() * 512 + 4096));
+    let mut entries = Vec::with_capacity(slice.len());
+    for &node in slice {
+        let offset = raw_buf.len();
+        if ket_lang::legacy_binary_asset_digest(node).is_some() {
+            serde_json::to_writer(&mut raw_buf, &ContentObjectStore::stored_node(node))
+                .map_err(|e| e.to_string())?;
+        } else {
+            serde_json::to_writer(&mut raw_buf, node).map_err(|e| e.to_string())?;
+        }
+        let raw_slice = &raw_buf[offset..];
+        let raw_len = u32::try_from(raw_slice.len())
+            .map_err(|_| format!("Node {} exceeds 4 GiB pack blob limit", node.id))?;
+        let offset_u32 = u32::try_from(offset)
+            .map_err(|_| format!("Block overflow serializing node {}", node.id))?;
+        let sha384: [u8; 48] = Sha384::digest(raw_slice).into();
+        let header = NodeHeader {
+            id: node.id.clone(),
+            module: node.module.clone(),
+            name: node.name.clone(),
+            kind: node.kind.clone(),
+            language: node.language.clone(),
+            contract_hash: hash_contract(&node.contract),
+            blob_hash: hex::encode(sha384),
+        };
+        entries.push((
+            IndexEntry {
+                sha384,
+                block_idx: 0,
+                offset_in_block: offset_u32,
+                raw_len,
+            },
+            header,
+        ));
+    }
+    let uncompressed_len = u32::try_from(raw_buf.len())
+        .map_err(|_| "Uncompressed object pack block exceeds u32".to_string())?;
+    if raw_buf.len() > MAX_UNCOMPRESSED_BLOCK_BYTES {
+        return Err(format!(
+            "Single node block of {} bytes exceeds maximum pack block size",
+            raw_buf.len()
+        ));
+    }
+    let compressed = ket_lang::zstd_compress_block(&raw_buf, ZSTD_LEVEL)
+        .map_err(|e| format!("zstd pack compress: {e}"))?;
+    Ok(PreparedBlock {
+        compressed,
+        uncompressed_len,
+        entries,
+    })
+}
+
+fn write_pack_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_directory(dir)?;
+    let err = |e: io::Error| format!("Atomic pack write {}: {e}", path.display());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ket-pack-tmp-")
+        .tempfile_in(dir)
+        .map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+    }
+    tmp.write_all(bytes).map_err(err)?;
+    tmp.as_file().sync_all().map_err(err)?;
+    let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
+    if let Err(e) = fs::rename(&sibling, path) {
+        let _ = fs::remove_file(&sibling);
+        return Err(err(e));
+    }
+    sync_directory(dir)
+}
+
+/// Build and durably publish a content-addressed `.ket/objects/packs/<sha384>.kpack` archive
+/// for `nodes` in parallel across CPU cores.
+pub(crate) fn build_and_write_object_pack(
+    packs_dir: &Path,
+    nodes: &[&SemanticNode],
+) -> Result<WrittenObjectPack, String> {
+    let slices = partition_nodes_into_blocks(nodes);
+    let workers = worker_count_for(slices.len());
+
+    let prepared_blocks: Vec<PreparedBlock> = if workers == 1 {
+        slices
+            .iter()
+            .map(|s| build_block_slice(s))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let chunk_size = slices.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = slices
+                .chunks(chunk_size)
+                .map(|worker_slices| {
+                    scope.spawn(move || {
+                        worker_slices
+                            .iter()
+                            .map(|s| build_block_slice(s))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(slices.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| "Object pack worker thread panicked".to_string())??;
+                all.extend(part);
+            }
+            Ok::<_, String>(all)
+        })?
+    };
+
+    let block_count = prepared_blocks.len();
+    let total_compressed: usize = prepared_blocks.iter().map(|b| b.compressed.len()).sum();
+    let total_entries: usize = prepared_blocks.iter().map(|b| b.entries.len()).sum();
+
+    let mut block_metas = Vec::with_capacity(block_count);
+    let mut index_entries = Vec::with_capacity(total_entries);
+    let mut headers = Vec::with_capacity(total_entries);
+
+    let mut cur_offset = HEADER_LEN as u64;
+    for (block_idx, block) in prepared_blocks.iter().enumerate() {
+        let compressed_len = u32::try_from(block.compressed.len())
+            .map_err(|_| "Compressed block exceeds u32".to_string())?;
+        block_metas.push(BlockMeta {
+            file_offset: cur_offset,
+            compressed_len,
+            uncompressed_len: block.uncompressed_len,
+        });
+        cur_offset += u64::from(compressed_len);
+        for (mut entry, header) in block.entries.iter().cloned() {
+            entry.block_idx = block_idx as u32;
+            index_entries.push(entry);
+            headers.push(header);
+        }
+    }
+
+    index_entries.sort_unstable_by_key(|a| a.sha384);
+    index_entries.dedup_by(|a, b| a.sha384 == b.sha384);
+    let entry_count = index_entries.len();
+
+    let index_offset = cur_offset;
+    let total_size = HEADER_LEN
+        + total_compressed
+        + block_count * BLOCK_META_LEN
+        + entry_count * INDEX_ENTRY_LEN
+        + FOOTER_LEN;
+    let mut buf = Vec::with_capacity(total_size);
+    buf.extend_from_slice(PACK_MAGIC);
+    buf.extend_from_slice(&PACK_SCHEMA_VERSION.to_le_bytes());
+    buf.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
+    buf.extend_from_slice(&(entry_count as u32).to_le_bytes());
+    buf.extend_from_slice(&(block_count as u32).to_le_bytes());
+    buf.extend_from_slice(&index_offset.to_le_bytes());
+
+    for block in &prepared_blocks {
+        buf.extend_from_slice(&block.compressed);
+    }
+    for meta in &block_metas {
+        buf.extend_from_slice(&meta.file_offset.to_le_bytes());
+        buf.extend_from_slice(&meta.compressed_len.to_le_bytes());
+        buf.extend_from_slice(&meta.uncompressed_len.to_le_bytes());
+    }
+    for entry in &index_entries {
+        buf.extend_from_slice(&entry.sha384);
+        buf.extend_from_slice(&entry.block_idx.to_le_bytes());
+        buf.extend_from_slice(&entry.offset_in_block.to_le_bytes());
+        buf.extend_from_slice(&entry.raw_len.to_le_bytes());
+    }
+    let pack_sha384: [u8; 48] = Sha384::digest(&buf).into();
+    buf.extend_from_slice(&pack_sha384);
+    buf.extend_from_slice(PACK_FOOTER_MAGIC);
+
+    let pack_id = hex::encode(pack_sha384);
+    let pack_path = packs_dir.join(format!("{pack_id}.kpack"));
+    let bytes_written = if pack_path.is_file() {
+        0
+    } else {
+        write_pack_atomic(&pack_path, &buf)?;
+        buf.len()
+    };
+
+    Ok(WrittenObjectPack {
+        pack_id,
+        headers,
+        entry_count,
+        bytes_written,
+    })
+}
+
+/// Read, integrity-verify, and parallel-decode all [`SemanticNode`]s from a `.kpack` file.
+pub(crate) fn read_all_nodes_from_pack_parallel(
+    path: &Path,
+    expected_pack_id: &str,
+) -> Result<Vec<Arc<SemanticNode>>, String> {
+    let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() < HEADER_LEN + FOOTER_LEN {
+        return Err(format!("Truncated object pack {}", path.display()));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header.copy_from_slice(&raw[..HEADER_LEN]);
+    let (flags, entry_count, block_count, index_offset) =
+        parse_header_bytes(path, &header, raw.len() as u64)?;
+    let (blocks, entries, footer_sha384) = parse_tables_and_footer(
+        path,
+        expected_pack_id,
+        index_offset,
+        entry_count,
+        block_count,
+        &raw[index_offset as usize..],
+    )?;
+    let computed_sha384: [u8; 48] = Sha384::digest(&raw[..raw.len() - FOOTER_LEN]).into();
+    if computed_sha384 != footer_sha384 {
+        return Err(format!(
+            "SHA-384 mismatch for object pack {}",
+            path.display()
+        ));
+    }
+
+    let mut per_block: Vec<Vec<(u32, u32)>> = vec![Vec::new(); block_count];
+    for entry in &entries {
+        per_block[entry.block_idx as usize].push((entry.offset_in_block, entry.raw_len));
+    }
+
+    let decode_block_idx = |block_idx: usize| -> Result<Vec<Arc<SemanticNode>>, String> {
+        let meta = blocks[block_idx];
+        let start = meta.file_offset as usize;
+        let end = start + meta.compressed_len as usize;
+        let raw_block = decompress_block(flags, &raw[start..end], meta.uncompressed_len)?;
+        let ranges = &per_block[block_idx];
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(off, len) in ranges {
+            let s = off as usize;
+            let e = s + len as usize;
+            let mut node: SemanticNode = serde_json::from_slice(&raw_block[s..e])
+                .map_err(|err| format!("Corrupt packed node in {}: {err}", path.display()))?;
+            crate::object_store::compact_node(&mut node);
+            out.push(Arc::new(node));
+        }
+        Ok(out)
+    };
+
+    let workers = worker_count_for(block_count);
+    if workers == 1 {
+        let mut all = Vec::with_capacity(entry_count);
+        for idx in 0..block_count {
+            all.extend(decode_block_idx(idx)?);
+        }
+        return Ok(all);
+    }
+
+    let chunk_size = block_count.div_ceil(workers);
+    let block_indices: Vec<usize> = (0..block_count).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = block_indices
+            .chunks(chunk_size)
+            .map(|indices| {
+                scope.spawn(move || {
+                    let mut part = Vec::new();
+                    for &idx in indices {
+                        part.extend(decode_block_idx(idx)?);
+                    }
+                    Ok::<_, String>(part)
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(entry_count);
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| "Object pack hydration worker panicked".to_string())??;
+            all.extend(part);
+        }
+        Ok(all)
+    })
+}
+
+/// Exhaustively verify an object packfile for `ket fsck`: validates header, schema version,
+/// full-file `SHA-384`, sorted index, every block, and every blob's `SHA-384` + JSON decode.
+pub(crate) fn verify_pack_exhaustive(
+    path: &Path,
+    expected_pack_id: &str,
+) -> Result<usize, String> {
+    let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() < HEADER_LEN + FOOTER_LEN {
+        return Err(format!("Truncated object pack {}", path.display()));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header.copy_from_slice(&raw[..HEADER_LEN]);
+    let (flags, entry_count, block_count, index_offset) =
+        parse_header_bytes(path, &header, raw.len() as u64)?;
+    let (blocks, entries, footer_sha384) = parse_tables_and_footer(
+        path,
+        expected_pack_id,
+        index_offset,
+        entry_count,
+        block_count,
+        &raw[index_offset as usize..],
+    )?;
+    let computed_sha384: [u8; 48] = Sha384::digest(&raw[..raw.len() - FOOTER_LEN]).into();
+    if computed_sha384 != footer_sha384 {
+        return Err(format!(
+            "SHA-384 mismatch for object pack {}",
+            path.display()
+        ));
+    }
+
+    let mut per_block: Vec<Vec<IndexEntry>> = vec![Vec::new(); block_count];
+    for &entry in &entries {
+        per_block[entry.block_idx as usize].push(entry);
+    }
+
+    let verify_block = |block_idx: usize| -> Result<(), String> {
+        let meta = blocks[block_idx];
+        let start = meta.file_offset as usize;
+        let end = start + meta.compressed_len as usize;
+        let raw_block = decompress_block(flags, &raw[start..end], meta.uncompressed_len)?;
+        for entry in &per_block[block_idx] {
+            let s = entry.offset_in_block as usize;
+            let e = s + entry.raw_len as usize;
+            let slice = &raw_block[s..e];
+            let actual: [u8; 48] = Sha384::digest(slice).into();
+            if actual != entry.sha384 {
+                return Err(format!(
+                    "SHA-384 mismatch for packed object {} in {}",
+                    hex::encode(entry.sha384),
+                    path.display()
+                ));
+            }
+            let _: SemanticNode = schema::decode(slice).map_err(|err| {
+                format!(
+                    "Corrupt packed object {} in {}: {err}",
+                    hex::encode(entry.sha384),
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    };
+
+    let workers = worker_count_for(block_count);
+    if workers == 1 {
+        for idx in 0..block_count {
+            verify_block(idx)?;
+        }
+    } else {
+        let chunk_size = block_count.div_ceil(workers);
+        let block_indices: Vec<usize> = (0..block_count).collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = block_indices
+                .chunks(chunk_size)
+                .map(|indices| {
+                    scope.spawn(move || {
+                        for &idx in indices {
+                            verify_block(idx)?;
+                        }
+                        Ok::<_, String>(())
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle
+                    .join()
+                    .map_err(|_| "Object pack fsck worker panicked".to_string())??;
+            }
+            Ok::<_, String>(())
+        })?;
+    }
+
+    Ok(entry_count)
+}

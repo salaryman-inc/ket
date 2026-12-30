@@ -1,6 +1,7 @@
 pub mod advisory;
 pub mod gc;
 pub mod git;
+pub(crate) mod object_pack;
 pub mod object_store;
 pub mod plugins;
 pub mod range;

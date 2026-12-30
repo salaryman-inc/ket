@@ -16,6 +16,16 @@ pub use assets::{
     write_asset_with_store, BINARY_INLINE_THRESHOLD, LEGACY_BLOB_PREFIX,
 };
 pub use chunk_store::{ChunkStore, STREAMING_INGEST_THRESHOLD_BYTES};
+
+/// Compress a single contiguous block using `zstd` at `level`.
+pub fn zstd_compress_block(bytes: &[u8], level: i32) -> Result<Vec<u8>, String> {
+    zstd::bulk::compress(bytes, level).map_err(|e| format!("zstd compress: {e}"))
+}
+
+/// Decompress a single `zstd`-compressed block with a strict upper bound of `capacity` bytes.
+pub fn zstd_decompress_block(bytes: &[u8], capacity: usize) -> Result<Vec<u8>, String> {
+    zstd::bulk::decompress(bytes, capacity).map_err(|e| format!("zstd decompress: {e}"))
+}
 pub use storage_codec::{
     build_chunk_tree, fastcdc_boundaries, fastcdc_boundaries_with_params, fastcdc_next_cut,
     infer_media_type, sha512_hex, validate_sha512_hex, verify_chunk_tree, zstd_compress_delta,

@@ -24,20 +24,20 @@ const IGNORED_LOCAL_FILES: &[&str] = &[
 ];
 
 fn is_ignored_local_file(relative: &Path) -> bool {
-    let mut parts = Vec::new();
-    for part in relative.components() {
-        let Component::Normal(name) = part else {
-            return false;
-        };
-        let Some(s) = name.to_str() else {
-            return false;
-        };
-        parts.push(s);
-    }
-    let normalized = parts.join("/");
-    IGNORED_LOCAL_FILES
-        .iter()
-        .any(|ignored| normalized.eq_ignore_ascii_case(ignored))
+    let mut parts = relative.components();
+    let (Some(Component::Normal(first)), Some(Component::Normal(second)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some(dir), Some(file)) = (first.to_str(), second.to_str()) else {
+        return false;
+    };
+    IGNORED_LOCAL_FILES.iter().any(|ignored| {
+        ignored
+            .split_once('/')
+            .is_some_and(|(d, f)| dir.eq_ignore_ascii_case(d) && file.eq_ignore_ascii_case(f))
+    })
 }
 
 #[allow(clippy::missing_const_for_fn)]
@@ -202,26 +202,93 @@ impl ProjectIgnores {
     }
 }
 
-pub fn project_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut ignores = ProjectIgnores::new(root);
-    let mut dirs = vec![root.to_path_buf()];
-    let mut files = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
-            if ignores.ignored(rel, kind.is_dir())? {
-                continue;
-            }
-            if kind.is_dir() {
-                dirs.push(path);
-            } else if kind.is_file() {
-                files.push(path);
+fn load_dir_gitignore(dir: &Path) -> Result<Option<Gitignore>, String> {
+    let mut builder = GitignoreBuilder::new(dir);
+    let mut found = false;
+    for name in [".gitignore", ".ketignore"] {
+        let file = dir.join(name);
+        if file.is_file() && !file.is_symlink() {
+            found = true;
+            if let Some(err) = builder.add(file) {
+                return Err(err.to_string());
             }
         }
     }
+    if !found {
+        return Ok(None);
+    }
+    builder.build().map(Some).map_err(|e| e.to_string())
+}
+
+fn matched_in_stack(stack: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    for matcher in stack.iter().rev() {
+        let matched = matcher.matched(path, is_dir);
+        if matched.is_ignore() {
+            return true;
+        }
+        if matched.is_whitelist() {
+            return false;
+        }
+    }
+    false
+}
+
+fn walk_project_dir(
+    root: &Path,
+    dir: &Path,
+    rule_stack: &mut Vec<Gitignore>,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let mut pushed = false;
+    let mut loaded_rules = false;
+    for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+        let is_dir = kind.is_dir();
+        if !is_dir && is_ignored_local_file(rel) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return Err(format!(
+                "Invalid non-UTF-8 project path {}",
+                rel.display()
+            ));
+        };
+        if SKIP.iter().any(|skip| name_str.eq_ignore_ascii_case(skip)) || kind.is_symlink() {
+            continue;
+        }
+        if let Err(reason) = ket_core::validate_path_component(name_str) {
+            return Err(format!("Unsafe project path {}: {reason}", rel.display()));
+        }
+        if !loaded_rules {
+            loaded_rules = true;
+            if let Some(matcher) = load_dir_gitignore(dir)? {
+                rule_stack.push(matcher);
+                pushed = true;
+            }
+        }
+        if matched_in_stack(rule_stack, &path, is_dir) {
+            continue;
+        }
+        if is_dir {
+            walk_project_dir(root, &path, rule_stack, files)?;
+        } else if kind.is_file() {
+            files.push(path);
+        }
+    }
+    if pushed {
+        rule_stack.pop();
+    }
+    Ok(())
+}
+
+pub fn project_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut rule_stack = Vec::new();
+    let mut files = Vec::new();
+    walk_project_dir(root, root, &mut rule_stack, &mut files)?;
     files.sort();
     Ok(files)
 }
