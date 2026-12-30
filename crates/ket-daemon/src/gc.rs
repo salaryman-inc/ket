@@ -1,6 +1,7 @@
 //! Safe concurrent two-phase mark-and-sweep garbage collection, upload-in-progress
 //! leases, and crypto-shredding coordination for local `.ket/` stores.
 
+use crate::object_pack::{is_valid_sha384_hex, ObjectPackIndex};
 use crate::object_store::{validate_checkpoint_label, FrontierCheckpoint};
 use crate::workspace::{LocalLensManifest, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore, KetWorkspaceServer};
@@ -246,16 +247,34 @@ struct GcMarkState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalObjectKind {
-    NodeBlob { hash: String, path: PathBuf },
-    LegacyBin { hash: String, path: PathBuf },
-    ChunkManifest { hash: String, path: PathBuf },
-    Chunk { hash: String, path: PathBuf },
+    NodeBlob {
+        hash: String,
+        path: PathBuf,
+    },
+    ObjectPack {
+        hash: String,
+        path: PathBuf,
+        blob_hashes: Vec<String>,
+    },
+    LegacyBin {
+        hash: String,
+        path: PathBuf,
+    },
+    ChunkManifest {
+        hash: String,
+        path: PathBuf,
+    },
+    Chunk {
+        hash: String,
+        path: PathBuf,
+    },
 }
 
 impl LocalObjectKind {
     fn mark_key(&self) -> String {
         match self {
             Self::NodeBlob { hash, .. } => format!("blob:{hash}.json"),
+            Self::ObjectPack { hash, .. } => format!("pack:{hash}.kpack"),
             Self::LegacyBin { hash, .. } => format!("bin:{hash}.bin"),
             Self::ChunkManifest { hash, .. } => format!("manifest:{hash}.json"),
             Self::Chunk { hash, .. } => format!("chunk:{hash}.chunk"),
@@ -265,6 +284,7 @@ impl LocalObjectKind {
     fn path(&self) -> &Path {
         match self {
             Self::NodeBlob { path, .. }
+            | Self::ObjectPack { path, .. }
             | Self::LegacyBin { path, .. }
             | Self::ChunkManifest { path, .. }
             | Self::Chunk { path, .. } => path,
@@ -274,7 +294,7 @@ impl LocalObjectKind {
     const fn delete_order(&self) -> u8 {
         match self {
             Self::ChunkManifest { .. } => 0,
-            Self::NodeBlob { .. } => 1,
+            Self::NodeBlob { .. } | Self::ObjectPack { .. } => 1,
             Self::LegacyBin { .. } => 2,
             Self::Chunk { .. } => 3,
         }
@@ -300,6 +320,9 @@ impl LiveRootSet {
     fn contains(&self, obj: &LocalObjectKind) -> bool {
         match obj {
             LocalObjectKind::NodeBlob { hash, .. } => self.node_blobs.contains(hash),
+            LocalObjectKind::ObjectPack { blob_hashes, .. } => {
+                blob_hashes.iter().any(|h| self.node_blobs.contains(h))
+            }
             LocalObjectKind::LegacyBin { hash, .. } => self.legacy_bins.contains(hash),
             LocalObjectKind::ChunkManifest { hash, .. } => self.manifests.contains(hash),
             LocalObjectKind::Chunk { hash, .. } => self.chunks.contains(hash),
@@ -625,12 +648,13 @@ fn enumerate_local_objects(
     }
     let chunks_dir = store.chunk_store().chunks_dir().to_path_buf();
     let manifests_dir = store.chunk_store().manifests_dir().to_path_buf();
+    let packs_dir = store.packs_dir().to_path_buf();
     let schema_file = objects_dir.join("schema.json");
 
     for shard_entry in fs::read_dir(&objects_dir).map_err(|e| e.to_string())? {
         let shard_entry = shard_entry.map_err(|e| e.to_string())?;
         let shard_path = shard_entry.path();
-        if shard_path == schema_file || shard_path == chunks_dir {
+        if shard_path == schema_file || shard_path == chunks_dir || shard_path == packs_dir {
             continue;
         }
         if !shard_path.is_dir() {
@@ -663,6 +687,33 @@ fn enumerate_local_objects(
                 )),
                 _ => {}
             }
+        }
+    }
+
+    if packs_dir.try_exists().map_err(|e| e.to_string())? && packs_dir.is_dir() {
+        for file_entry in fs::read_dir(&packs_dir).map_err(|e| e.to_string())? {
+            let file_entry = file_entry.map_err(|e| e.to_string())?;
+            let path = file_entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("kpack") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_valid_sha384_hex(stem) {
+                continue;
+            }
+            let len = file_entry.metadata().map_or(0, |m| m.len());
+            let blob_hashes = ObjectPackIndex::open(&path, stem)
+                .map_or_default(|idx| idx.blob_hashes_hex());
+            out.push((
+                LocalObjectKind::ObjectPack {
+                    hash: stem.to_string(),
+                    path,
+                    blob_hashes,
+                },
+                len,
+            ));
         }
     }
 
@@ -726,17 +777,31 @@ fn enumerate_local_objects(
     Ok(out)
 }
 
-fn collect_node_blob_refs(
+fn collect_checkpoint_node_refs(
     store: &ContentObjectStore,
-    blob_hash: &str,
+    cp: &FrontierCheckpoint,
     target: &mut LiveRootSet,
 ) {
-    target.node_blobs.insert(blob_hash.to_string());
-    if let Ok(node) = store.get_node_blob(blob_hash) {
-        if let Some(ref blob_ref) = node.blob_ref {
-            target.record_blob_ref(store.chunk_store(), blob_ref);
-        } else if let Some(bin_hash) = legacy_binary_asset_digest(&node) {
-            target.legacy_bins.insert(bin_hash.to_string());
+    for header in cp.node_headers.values() {
+        target.node_blobs.insert(header.blob_hash.clone());
+    }
+    if let Ok(loaded) = store.load_nodes_for_headers(&cp.node_headers) {
+        for (_, node) in loaded {
+            if let Some(ref blob_ref) = node.blob_ref {
+                target.record_blob_ref(store.chunk_store(), blob_ref);
+            } else if let Some(bin_hash) = legacy_binary_asset_digest(&node) {
+                target.legacy_bins.insert(bin_hash.to_string());
+            }
+        }
+    } else {
+        for header in cp.node_headers.values() {
+            if let Ok(node) = store.get_node_blob(&header.blob_hash) {
+                if let Some(ref blob_ref) = node.blob_ref {
+                    target.record_blob_ref(store.chunk_store(), blob_ref);
+                } else if let Some(bin_hash) = legacy_binary_asset_digest(&node) {
+                    target.legacy_bins.insert(bin_hash.to_string());
+                }
+            }
         }
     }
 }
@@ -882,14 +947,10 @@ pub(crate) fn run_local_gc_locked(
                 declared != current_hash
             });
         if is_superseded_by_excision {
-            for header in cp.node_headers.values() {
-                collect_node_blob_refs(&store, &header.blob_hash, &mut candidates.excised_patches);
-            }
+            collect_checkpoint_node_refs(&store, cp, &mut candidates.excised_patches);
             superseded_checkpoints.push((label.clone(), path.clone()));
         } else {
-            for header in cp.node_headers.values() {
-                collect_node_blob_refs(&store, &header.blob_hash, &mut live);
-            }
+            collect_checkpoint_node_refs(&store, cp, &mut live);
         }
     }
 

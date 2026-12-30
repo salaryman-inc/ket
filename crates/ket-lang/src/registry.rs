@@ -1435,6 +1435,8 @@ fn unrepresented_files<'a>(
     resource_registry: Option<&crate::resource::ResourceRegistry>,
     opaque: &BTreeSet<String>,
 ) -> Result<Vec<SemanticNode>, String> {
+    let batched_store = chunk_store.map(crate::chunk_store::ChunkStore::with_write_batch);
+    let effective_store = batched_store.as_ref();
     let represented: BTreeSet<_> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
     let mut assets = Vec::new();
     for path in files {
@@ -1451,24 +1453,27 @@ fn unrepresented_files<'a>(
                     assets.push(crate::try_asset_node_from_file(
                         &path,
                         &rel,
-                        chunk_store,
+                        effective_store,
                         None,
                         codec_registry,
                     )?);
                     continue;
                 }
-                let out = res_reg.ingest_path(&path, &rel, chunk_store, codec_registry)?;
+                let out = res_reg.ingest_path(&path, &rel, effective_store, codec_registry)?;
                 assets.extend(out.nodes);
             } else {
                 assets.push(crate::try_asset_node_from_file(
                     &path,
                     &rel,
-                    chunk_store,
+                    effective_store,
                     None,
                     codec_registry,
                 )?);
             }
         }
+    }
+    if let Some(ref store) = batched_store {
+        store.flush_batch()?;
     }
     Ok(assets)
 }
