@@ -402,7 +402,7 @@ fn capability_cache_reuses_valid_entries_and_invalidates_on_dir_replace_ttl_or_i
 
     #[cfg(unix)]
     {
-        fs::remove_dir_all(&lens).unwrap();
+        fs::rename(&lens, tmp.path().join("previous-lens")).unwrap();
         fs::create_dir_all(&lens).unwrap();
         let _ = cap_cache.get_or_probe(&cache, &lens, &opts, &backend, &OsVolumeDetector);
         assert_eq!(

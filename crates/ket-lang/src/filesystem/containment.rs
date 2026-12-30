@@ -540,6 +540,8 @@ pub fn is_same_file(a: &Path, b: &Path) -> bool {
 /// the underlying directory, volume, and permission mode remain unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirIdentity {
+    /// Distinguish recycled inode numbers on filesystems that expose birth time.
+    pub created: Option<std::time::SystemTime>,
     pub canon_path: PathBuf,
     #[cfg(unix)]
     pub dev: u64,
@@ -564,6 +566,7 @@ pub fn capture_dir_identity(dir: &Path) -> Result<DirIdentity, MaterializationEr
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         Ok(DirIdentity {
+            created: meta.created().ok(),
             canon_path,
             dev: meta.dev(),
             ino: meta.ino(),
@@ -575,6 +578,7 @@ pub fn capture_dir_identity(dir: &Path) -> Result<DirIdentity, MaterializationEr
     {
         use std::os::windows::fs::MetadataExt;
         Ok(DirIdentity {
+            created: meta.created().ok(),
             canon_path,
             readonly: meta.permissions().readonly(),
             file_attributes: meta.file_attributes(),
@@ -583,6 +587,7 @@ pub fn capture_dir_identity(dir: &Path) -> Result<DirIdentity, MaterializationEr
     #[cfg(not(any(unix, windows)))]
     {
         Ok(DirIdentity {
+            created: meta.created().ok(),
             canon_path,
             readonly: meta.permissions().readonly(),
         })
