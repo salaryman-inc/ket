@@ -248,6 +248,7 @@ jobs:
           node --test examples/pure-agent-swarm/model.test.mjs
           node --test benchmarks/live-swarm/suite.test.mjs
           node --test benchmarks/mcp-latency/suite.test.mjs
+          node --test benchmarks/projection/suite.test.mjs
 
   macos-ci:
     name: macOS CI (Clippy & OS Tests)

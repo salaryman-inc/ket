@@ -1642,6 +1642,15 @@ impl SemanticGraph {
         })
     }
 
+    pub(crate) fn warm_reverse_edges(&self) {
+        let _ = self.reverse_edges_index();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_initialized_reverse_edges(&self) -> bool {
+        self.reverse_edges.get_if_init().is_some()
+    }
+
     fn reverse_edges_index(&self) -> &PersistentNodeSetMap {
         self.reverse_edges.get_or_init(|| {
             self.build_parallel_set_map(|id_arc, node, buckets| {

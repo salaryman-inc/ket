@@ -279,3 +279,85 @@ jobs:
         run: |
           node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
           node benchmarks/mcp-latency/verify.mjs target/mcp-latency
+
+  projection-benchmark:
+    name: Nightly Projection Guard Benchmark (Release, Pinned Workers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: nightly-projection-release
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install bubblewrap for Linux sandboxed language workers
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap apparmor-profiles apparmor-utils
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
+
+      - name: Build release Rust and TypeScript workers with pinned CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p ket-lang-rust -p ket-lang-ts
+          export KET_BUNDLED_LANGUAGE_DIGESTS
+          KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 -c '
+          import hashlib, pathlib
+          root = pathlib.Path("target/release")
+          print(" ".join(
+              f"{name}={hashlib.sha512((root / f\"ket-lang-{name}\").read_bytes()).hexdigest()}"
+              for name in ("rust", "ts")
+          ))
+          ')
+          cargo build --release --locked -p ket-cli
+
+      - name: Run release projection guard benchmark and verify relative invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/ket bench --suite projection --samples 5 \
+            --out target/projection-bench --check-regressions
+          node benchmarks/projection/verify.mjs target/projection-bench/bench.json \
+            --require-release-pinned
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f target/projection-bench/bench.md ]; then
+            cat target/projection-bench/bench.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload projection benchmark report
+        if: always() && hashFiles('target/projection-bench/bench.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: projection-benchmark-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/projection-bench/
+          retention-days: 30
