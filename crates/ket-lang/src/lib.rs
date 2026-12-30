@@ -6,6 +6,7 @@ pub mod chunk_pack;
 pub mod chunk_store;
 pub mod contracts;
 mod files;
+pub mod filesystem;
 mod formatters;
 pub mod storage_codec;
 pub mod source_merge;
@@ -87,6 +88,20 @@ pub use storage_codec::{
 pub use files::{
     output_path, project_files, resolve_output_file, verify_canonical_parent_within_root,
     write_output_file, ProjectIgnores,
+};
+pub use filesystem::{
+    classify_io_error, default_clone_backend, force_copy_env_enabled,
+    probe_filesystem_capabilities, probe_filesystem_capabilities_with, redact_path_for_logs,
+    sweep_interrupted_staging, CapabilityAssessment, CapabilityCache, CapabilityCacheConfig,
+    CapabilityStatus, CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind,
+    CloneOutcome, DataClass, EffectiveStrategies, FallbackReason, FileConfidentiality,
+    FileMaterializeRequest, FilesystemCapabilityReport, FilesystemMaterializer,
+    ForcedFallbackCloneBackend, ImmutabilityMechanism, MaterializationError,
+    MaterializationErrorKind, MaterializationOutcome, MaterializationStrategy, MaterializerConfig,
+    MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions,
+    SharedCapabilityCache, SourceImmutabilityProof, StrategyDecision, StreamMaterializeRequest,
+    SweepReport, ToolLinkSemantics, UnsupportedCloneBackend, VolumeDetector, VolumeRelationship,
+    FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
 };
 pub mod migration_witness;
 pub mod official;
