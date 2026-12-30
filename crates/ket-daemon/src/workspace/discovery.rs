@@ -1163,9 +1163,10 @@ pub(crate) fn collect_direct_callers(
         if caller_id == target.id {
             continue;
         }
-        let Some(caller) = graph.get_node(&caller_id) else {
+        let Some(caller_arc) = graph.get_node_arc(&caller_id) else {
             continue;
         };
+        let caller = caller_arc.as_ref();
         let access = classify_node_read_access(caller, policy);
         if access == NodeReadAccess::Denied {
             continue;
@@ -1216,9 +1217,10 @@ pub(crate) fn collect_direct_callers(
         if edge.kind != EdgeKind::Implements {
             continue;
         }
-        let Some(resource) = graph.get_node(&edge.to) else {
+        let Some(resource_arc) = graph.get_node_arc(&edge.to) else {
             continue;
         };
+        let resource = resource_arc.as_ref();
         if !resource.kind.is_polyglot_resource()
             || classify_node_read_access(resource, policy) == NodeReadAccess::Denied
         {
@@ -1228,9 +1230,10 @@ pub(crate) fn collect_direct_callers(
             if consumer_id == target.id {
                 continue;
             }
-            let Some(consumer) = graph.get_node(&consumer_id) else {
+            let Some(consumer_arc) = graph.get_node_arc(&consumer_id) else {
                 continue;
             };
+            let consumer = consumer_arc.as_ref();
             if classify_node_read_access(consumer, policy) == NodeReadAccess::Denied {
                 continue;
             }
@@ -1273,9 +1276,10 @@ pub(crate) fn collect_direct_callees(
             if ref_id == source.id {
                 continue;
             }
-            let Some(callee) = graph.get_node(&ref_id) else {
+            let Some(callee_arc) = graph.get_node_arc(&ref_id) else {
                 continue;
             };
+            let callee = callee_arc.as_ref();
             if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
                 continue;
             }
@@ -1295,9 +1299,10 @@ pub(crate) fn collect_direct_callees(
         if edge.kind == EdgeKind::OrderedAfter || edge.to == source.id {
             continue;
         }
-        let Some(callee) = graph.get_node(&edge.to) else {
+        let Some(callee_arc) = graph.get_node_arc(&edge.to) else {
             continue;
         };
+        let callee = callee_arc.as_ref();
         if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
             continue;
         }
@@ -1317,9 +1322,10 @@ pub(crate) fn collect_direct_callees(
                 if provider_id == source.id {
                     continue;
                 }
-                let Some(provider) = graph.get_node(&provider_id) else {
+                let Some(provider_arc) = graph.get_node_arc(&provider_id) else {
                     continue;
                 };
+                let provider = provider_arc.as_ref();
                 if provider.kind == NodeKind::Asset
                     || classify_node_read_access(provider, policy) == NodeReadAccess::Denied
                 {
@@ -1357,9 +1363,10 @@ pub(crate) fn collect_direct_callees(
         if ref_id == source.id || links.contains_key(&ref_id) {
             continue;
         }
-        let Some(callee) = graph.get_node(&ref_id) else {
+        let Some(callee_arc) = graph.get_node_arc(&ref_id) else {
             continue;
         };
+        let callee = callee_arc.as_ref();
         if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
             continue;
         }
@@ -1380,19 +1387,18 @@ fn sort_reference_links(
     graph: &SemanticGraph,
     links: BTreeMap<NodeId, ReferenceLink>,
 ) -> Vec<ReferenceLink> {
-    let mut out: Vec<ReferenceLink> = links.into_values().collect();
-    out.sort_by(|a, b| {
-        let na = graph.get_node(&a.node_id);
-        let nb = graph.get_node(&b.node_id);
-        let ka = na.map_or(("", "", a.node_id.as_str()), |n| {
-            (n.module.as_str(), n.name.as_str(), n.id.as_str())
-        });
-        let kb = nb.map_or(("", "", b.node_id.as_str()), |n| {
-            (n.module.as_str(), n.name.as_str(), n.id.as_str())
-        });
-        ka.cmp(&kb)
-    });
-    out
+    let mut keyed: Vec<((String, String, String), ReferenceLink)> = links
+        .into_values()
+        .map(|link| {
+            let key = graph.get_node_arc(&link.node_id).map_or_else(
+                || (String::new(), String::new(), link.node_id.clone()),
+                |n| (n.module.clone(), n.name.clone(), n.id.clone()),
+            );
+            (key, link)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    keyed.into_iter().map(|(_, link)| link).collect()
 }
 
 pub(crate) enum QueryMatcher {
@@ -1581,7 +1587,6 @@ where
 
     if incoming_target.is_none() && outgoing_source.is_none() && !resolved.pinned_snapshot {
         if let Some(cache) = search_index {
-            let idx = cache.get_or_update(resolved.graph, find_snapshot_by_merkle);
             let params = super::search_index::IndexedSearchParams {
                 graph: resolved.graph,
                 frontier: resolved.frontier.as_str(),
@@ -1600,7 +1605,12 @@ where
                 kind_filter,
                 policy,
             };
-            return super::search_index::execute_indexed_search(&idx, &params);
+            return super::search_index::execute_indexed_search_with_cache(
+                cache,
+                resolved.graph,
+                &params,
+                find_snapshot_by_merkle,
+            );
         }
     }
 

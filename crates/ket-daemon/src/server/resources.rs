@@ -107,9 +107,9 @@ fn read_node_payload(
 ) -> Result<Value, (i32, String)> {
     let node = view
         .graph
-        .get_node(node_id)
+        .get_node_arc(node_id)
         .ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
-    let access = classify_node_read_access(node, policy);
+    let access = classify_node_read_access(&node, policy);
     if access == NodeReadAccess::Denied {
         return Err((
             -32003,
@@ -120,8 +120,8 @@ fn read_node_payload(
             },
         ));
     }
-    let code = render_safe_node_code(node, &view.graph).map_err(|e| (-32000, e))?;
-    let mut safe_node = node.clone();
+    let code = render_safe_node_code(&node, &view.graph).map_err(|e| (-32000, e))?;
+    let mut safe_node = (*node).clone();
     if matches!(
         access,
         NodeReadAccess::ContractStub | NodeReadAccess::RedactedSecret
@@ -359,9 +359,9 @@ fn dispatch(
             .ok_or_else(|| (-32002, format!("Resource not found: {uri}")))?;
         let node = view
             .graph
-            .get_node(&node_id)
+            .get_node_arc(&node_id)
             .ok_or_else(|| (-32002, format!("Resource not found: {uri}")))?;
-        if classify_node_read_access(node, policy.as_ref()) == NodeReadAccess::Denied {
+        if classify_node_read_access(&node, policy.as_ref()) == NodeReadAccess::Denied {
             return Err((-32003, format!("Read denied for symbol '{symbol}'")));
         }
         if method == "resources/subscribe" {
@@ -375,12 +375,12 @@ fn dispatch(
     }
 
     let node_id = uri.strip_prefix("ket://node/");
-    let node = node_id.and_then(|id| view.graph.get_node(id));
+    let node = node_id.and_then(|id| view.graph.get_node_arc(id));
     if !RESOURCES.iter().any(|(u, _)| *u == uri) && node.is_none() {
         return Err((-32002, format!("Resource not found: {uri}")));
     }
     if let Some(target_node) = node {
-        if classify_node_read_access(target_node, policy.as_ref()) == NodeReadAccess::Denied {
+        if classify_node_read_access(&target_node, policy.as_ref()) == NodeReadAccess::Denied {
             return Err((
                 -32003,
                 if target_node.is_opaque_scope() {

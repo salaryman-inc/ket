@@ -100,8 +100,8 @@ impl RedactionRegistry {
             return;
         }
         for id in graph.restricted_node_ids() {
-            if let Some(node) = graph.get_node(&id) {
-                if node_confidentiality_level(node).is_restricted_target() {
+            if let Some(node) = graph.get_node_arc(&id) {
+                if node_confidentiality_level(&node).is_restricted_target() {
                     self.register_opaque_identifier(&node.id);
                     if let Some(ref fp) = node.file_path {
                         self.register_opaque_identifier(fp);

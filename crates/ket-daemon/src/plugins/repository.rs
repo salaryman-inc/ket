@@ -131,20 +131,21 @@ impl Contract {
     }
 
     pub fn read(graph: &SemanticGraph) -> Result<Option<Self>> {
-        let mut nodes = graph
-            .nodes
-            .values()
-            .filter(|n| n.file_path.as_deref() == Some(FILE));
-        let Some(node) = nodes.next() else {
+        let ids = graph.plugin_contract_node_ids();
+        if ids.is_empty() {
             return Ok(None);
-        };
-        if nodes.next().is_some()
-            || node.kind != ket_core::NodeKind::Asset
-            || node.blob_ref.is_some()
-        {
+        }
+        if ids.len() > 1 {
             return Err("Expected one inline ket.plugins asset".into());
         }
-        Self::decode(&ket_lang::asset_bytes(node)?).map(Some)
+        let id = ids.into_iter().next().expect("single plugin contract id");
+        let Some(node) = graph.get_node_arc(&id) else {
+            return Ok(None);
+        };
+        if node.kind != ket_core::NodeKind::Asset || node.blob_ref.is_some() {
+            return Err("Expected one inline ket.plugins asset".into());
+        }
+        Self::decode(&ket_lang::asset_bytes(&node)?).map(Some)
     }
 
     /// Compare the selected contract with the last value observed by an authorized client.

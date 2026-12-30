@@ -45,10 +45,10 @@ pub use graph::{
     compute_module_projection_digest, compute_node_projection_digest, extract_contract_refs,
     extract_node_refs, extract_span_refs, extract_template_refs, format_contract_summary,
     hash_body, hash_contract, normalize_self_spans, normalize_ws_with_spans, prehash_semantic_node,
-    remap_source_layout, remap_symbol_spans, render_contract_signature,
-    render_contract_signature_normalized, render_node_body, render_span_indexed,
-    render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
-    visit_template_refs, GraphAuxMeta, SemanticGraph,
+    prehash_semantic_node_with_digest, remap_source_layout, remap_symbol_spans,
+    render_contract_signature, render_contract_signature_normalized, render_node_body,
+    render_span_indexed, render_variant_body, resolve_template, visit_contract_refs,
+    visit_graph_op_refs, visit_template_refs, GraphAuxMeta, GraphIndexBacking, SemanticGraph,
 };
 pub use info_flow::{
     format_info_flow_violations, is_private_lens_node, is_private_lens_scope,
@@ -59,7 +59,9 @@ pub use info_flow::{
     PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE, PRIVATE_LENS_MODULE_PREFIX,
 };
 pub use merkle::{
-    default_sha512, MerkleNodeMap, MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
+    compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
+    MerkleBacking, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary, MerkleValue, PersistentMap,
+    PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,

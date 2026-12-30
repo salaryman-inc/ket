@@ -2,6 +2,7 @@ pub mod advisory;
 pub(crate) mod checkpoint_codec;
 pub mod gc;
 pub mod git;
+pub(crate) mod graph_store;
 pub(crate) mod log_pack;
 pub(crate) mod object_pack;
 pub mod object_store;
