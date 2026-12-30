@@ -3286,4 +3286,58 @@ mod tests {
             g_arcs.incoming_referrers("fn_00000")
         );
     }
+
+    #[test]
+    fn remove_patch_warms_base_reverse_edges_and_detects_dangling_references() {
+        let count = 4_200usize;
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut n = make_fn(
+                &format!("fn_{i:05}"),
+                &format!("mod_{:03}", i % 64),
+                &format!("sym_{i:05}"),
+                &format!("pub fn sym_{i:05}() -> usize {{ {i} }}"),
+            );
+            if i == 1 {
+                n.edges.push(Edge {
+                    to: "fn_00000".to_string(),
+                    kind: EdgeKind::Calls,
+                });
+            }
+            nodes.push(n);
+        }
+        let base = SemanticGraph::new(nodes);
+        assert!(!base.has_initialized_reverse_edges());
+
+        let dangling = apply_patch_set(
+            &base,
+            &[make_patch(
+                "rm_referenced",
+                "a",
+                vec![GraphOp::RemoveNode {
+                    node_id: "fn_00000".to_string(),
+                }],
+            )],
+        );
+        assert!(base.has_initialized_reverse_edges());
+        assert_eq!(dangling.structural_conflicts.len(), 1);
+        assert_eq!(
+            dangling.structural_conflicts[0].kind,
+            StructuralConflictKind::DanglingReference
+        );
+
+        let clean = apply_patch_set(
+            &base,
+            &[make_patch(
+                "rm_leaf",
+                "a",
+                vec![GraphOp::RemoveNode {
+                    node_id: "fn_04199".to_string(),
+                }],
+            )],
+        );
+        assert!(clean.structural_conflicts.is_empty());
+        assert!(clean.graph.has_initialized_reverse_edges());
+        assert!(clean.graph.get_node("fn_04199").is_none());
+    }
 }

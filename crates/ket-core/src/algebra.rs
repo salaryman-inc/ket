@@ -237,14 +237,13 @@ fn apply_operations(
     patches: &[CausalPatch],
     compute_merkle: bool,
 ) -> ApplyPatchSetResult {
-    let mut graph = base.clone();
     let mut structural_conflicts = Vec::new();
     let mut superpositions = Vec::new();
     let mut causal_conflicts = Vec::new();
 
     if patches.is_empty() {
         return ApplyPatchSetResult {
-            graph,
+            graph: base.clone(),
             superpositions,
             causal_conflicts,
             structural_conflicts,
@@ -331,6 +330,11 @@ fn apply_operations(
             }
         }
     }
+
+    if has_remove {
+        base.warm_reverse_edges();
+    }
+    let mut graph = base.clone();
 
     let collect_active_patch_ids = || -> Vec<PatchId> {
         if all_patches_active {

@@ -1,6 +1,7 @@
 mod agents;
 mod mcp;
 mod mcp_relay;
+mod projection;
 mod proposals;
 mod proxy_concurrency;
 mod scale;
@@ -27,6 +28,7 @@ pub(super) enum Suite {
     A,
     B,
     Mcp,
+    Projection,
     Proposals,
     ProxyConcurrency,
 }
@@ -84,6 +86,20 @@ pub(super) struct Options {
     /// Workspace seeding mode for Suite MCP (`auto` uses disk up to 10k and in-memory daemon above 10k)
     #[arg(long, value_enum, default_value = "auto")]
     seed_mode: SeedMode,
+    /// Optional read-only sample corpora for Suite Projection (e.g. rs=/path/to/rs0,ts=/path/to/ts0)
+    #[arg(long, value_delimiter = ',')]
+    #[serde(skip)]
+    corpus: Vec<String>,
+    /// Optional baseline bench.json for relative regression checks in Suite Projection
+    #[arg(long)]
+    #[serde(skip)]
+    baseline: Option<PathBuf>,
+    /// Enforce stable relative regression checks and fail on material degradation
+    #[arg(long)]
+    check_regressions: bool,
+    /// Maximum allowed relative ratio degradation factor against --baseline
+    #[arg(long, default_value_t = 2.0)]
+    max_regression_factor: f64,
     /// Write both bench.json and bench.md to this directory
     #[arg(long)]
     #[serde(skip)]
@@ -102,6 +118,8 @@ struct Report<'a> {
     rows: Vec<Row>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp_details: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection_checks: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +159,7 @@ impl Report<'_> {
             Suite::A,
             Suite::B,
             Suite::Mcp,
+            Suite::Projection,
             Suite::Proposals,
             Suite::ProxyConcurrency,
         ] {
@@ -153,6 +172,7 @@ impl Report<'_> {
                 Suite::A => "Suite A",
                 Suite::B => "Suite B",
                 Suite::Mcp => "Suite MCP",
+                Suite::Projection => "Suite Projection",
                 Suite::Proposals => "Suite Proposals",
                 Suite::ProxyConcurrency => "Suite Proxy Concurrency",
                 Suite::All => "Suite All",
@@ -187,6 +207,37 @@ impl Report<'_> {
                 md.push('\n');
             }
         }
+        if let Some(checks) = &self.projection_checks {
+            let passed = checks["passed"].as_bool().unwrap_or(false);
+            writeln!(
+                md,
+                "### Projection Regression Checks\n\n- passed = {passed}\n"
+            )?;
+            if let Some(items) = checks["checks"].as_array() {
+                writeln!(
+                    md,
+                    "| Check | Kind | Status | Observed | Threshold | Detail |"
+                )?;
+                writeln!(md, "| --- | --- | --- | --- | --- | --- |")?;
+                for item in items {
+                    let name = item["name"].as_str().unwrap_or("—");
+                    let kind = item["kind"].as_str().unwrap_or("—");
+                    let status = if item["passed"].as_bool().unwrap_or(false) {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    };
+                    let observed = item["observed"].as_str().unwrap_or("—");
+                    let threshold = item["threshold"].as_str().unwrap_or("—");
+                    let detail = item["detail"].as_str().unwrap_or("—");
+                    writeln!(
+                        md,
+                        "| {name} | {kind} | {status} | {observed} | {threshold} | {detail} |"
+                    )?;
+                }
+                md.push('\n');
+            }
+        }
         Ok(md)
     }
 }
@@ -217,7 +268,7 @@ impl Options {
         }
         if matches!(
             self.suite,
-            Suite::Mcp | Suite::Proposals | Suite::ProxyConcurrency
+            Suite::Mcp | Suite::Projection | Suite::Proposals | Suite::ProxyConcurrency
         ) {
             environment.insert(
                 "build profile",
@@ -239,12 +290,22 @@ impl Options {
                     .map_or_else(|_| "unknown".into(), |n| n.get().to_string()),
             );
         }
+        if self.suite == Suite::Projection {
+            environment.insert("workers pinned", (!cfg!(debug_assertions)).to_string());
+            if let Ok(digest) = ket_lang::official::bundled_digest("rs") {
+                environment.insert("pinned rust worker sha512", digest);
+            }
+            if let Ok(digest) = ket_lang::official::bundled_digest("ts") {
+                environment.insert("pinned ts worker sha512", digest);
+            }
+        }
         let mut report = Report {
             schema_version: 1,
             options: self,
             environment,
             rows: vec![],
             mcp_details: None,
+            projection_checks: None,
         };
         if matches!(self.suite, Suite::All | Suite::A) {
             agents::run(&mut report)?;
@@ -254,6 +315,9 @@ impl Options {
         }
         if self.suite == Suite::Mcp {
             mcp::run(&mut report)?;
+        }
+        if self.suite == Suite::Projection {
+            projection::run(&mut report)?;
         }
         if self.suite == Suite::Proposals {
             proposals::run(&mut report)?;
@@ -269,6 +333,21 @@ impl Options {
             fs::write(dir.join("bench.md"), &markdown)?;
         }
         println!("{}", if self.json { json } else { markdown });
+        if self.check_regressions {
+            if let Some(checks) = &report.projection_checks {
+                if !checks["passed"].as_bool().unwrap_or(false) {
+                    let failures: Vec<&str> = checks["failures"]
+                        .as_array()
+                        .map_or_default(|arr| arr.iter().filter_map(Value::as_str).collect());
+                    return Err(format!(
+                        "Projection regression checks failed ({} failure(s)): {}",
+                        failures.len(),
+                        failures.join("; ")
+                    )
+                    .into());
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -68,6 +68,26 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo test --locked -p ket-cli --t
 target/release/ket bench --suite proposals --samples 7 --out target/release-proposals
 ```
 
+## Suite Projection (Targeted Rust & TypeScript Projection Guard)
+
+[Targeted Rust & TypeScript projection performance guard](docs/projection-performance-benchmark.md) and [projection benchmark runner docs](benchmarks/projection/README.md) guard `bind_edit`, `apply_patch_set`, targeted `project_modules` vs full `project`, `RemoveNode` restoration, and representative cross-file changes (rename, dependency addition, move) across `40`, `120`, and `400` modules with pinned release workers and stable relative regression detection (nightly / manual only; kept off PR CI):
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --test projection_guard_invariants
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test bench_projection
+node --test benchmarks/projection/suite.test.mjs
+
+# Pinned release workers + nightly/manual multi-size benchmark
+CARGO_INCREMENTAL=0 cargo build --release --locked -p ket-lang-rust -p ket-lang-ts
+KET_BUNDLED_LANGUAGE_DIGESTS="rust=$(shasum -a 512 target/release/ket-lang-rust | awk '{print $1}') ts=$(shasum -a 512 target/release/ket-lang-ts | awk '{print $1}')" \
+  CARGO_INCREMENTAL=0 cargo build --release --locked -p ket-cli
+target/release/ket bench --suite projection --samples 5 --out target/projection-bench --check-regressions
+node benchmarks/projection/verify.mjs target/projection-bench/bench.json --require-release-pinned
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.
