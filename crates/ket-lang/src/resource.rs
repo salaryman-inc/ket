@@ -989,30 +989,34 @@ impl ResourceRegistry {
     }
 
     /// Legacy assets participate in built-in checks without being adopted by a plugin.
-    fn graph_adapters(&self, graph: &SemanticGraph) -> BTreeSet<String> {
+    fn graph_adapter_ids<'a>(
+        &'a self,
+        graph: &'a SemanticGraph,
+    ) -> impl Iterator<Item = String> + 'a {
+        graph.nodes.values().filter_map(|node| {
+            if let Some(id) = adapter_id_from_language(&node.language) {
+                return Some(id.to_owned());
+            }
+            if node.kind != NodeKind::Asset {
+                return None;
+            }
+            let path = node.file_path.as_deref()?;
+            let media = node.blob_ref.as_ref().map_or_else(
+                || infer_media_type(path, node.body.as_bytes()),
+                |b| b.media_type.clone(),
+            );
+            self.registered_id(path, &media, node.body.as_bytes())
+        })
+    }
+
+    /// Contract extraction handles plugins separately, so only local factories matter here.
+    fn local_contract_adapters(&self, graph: &SemanticGraph) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        let target_count = self.factories.len();
-        if target_count == 0 {
-            return out;
-        }
-        for node in graph.nodes.values() {
-            let maybe_id = if let Some(id) = adapter_id_from_language(&node.language) {
-                Some(id.to_owned())
-            } else if node.kind == NodeKind::Asset {
-                node.file_path.as_deref().and_then(|path| {
-                    let media = node.blob_ref.as_ref().map_or_else(
-                        || infer_media_type(path, node.body.as_bytes()),
-                        |b| b.media_type.clone(),
-                    );
-                    self.registered_id(path, &media, node.body.as_bytes())
-                })
-            } else {
-                None
-            };
-            if let Some(id) = maybe_id {
+        if !self.factories.is_empty() {
+            for id in self.graph_adapter_ids(graph) {
                 if self.factories.contains_key(&id) {
                     out.insert(id);
-                    if out.len() >= target_count {
+                    if out.len() == self.factories.len() {
                         break;
                     }
                 }
@@ -1027,17 +1031,13 @@ impl ResourceRegistry {
         graph: &SemanticGraph,
     ) -> Result<PolyglotResourceLinkResult, String> {
         let t_ga = std::time::Instant::now();
-        let adapter_ids = self.graph_adapters(graph);
+        let adapter_ids = self.local_contract_adapters(graph);
         ket_core::startup_profile_span("resource.graph_adapters", t_ga, "");
         let t_pc = std::time::Instant::now();
         let mut combined = crate::plugin::resource::contracts(graph, None)?;
         ket_core::startup_profile_span("resource.plugin_contracts", t_pc, "");
-        let active_ids: Vec<&String> = adapter_ids
-            .iter()
-            .filter(|id| self.factories.contains_key(*id))
-            .collect();
-        if active_ids.len() <= 1 {
-            for id in active_ids {
+        if adapter_ids.len() <= 1 {
+            for id in &adapter_ids {
                 let t_ad = std::time::Instant::now();
                 let adapter = self.local_adapter(id)?;
                 let res = adapter.extract_contracts(graph)?;
@@ -1047,8 +1047,8 @@ impl ResourceRegistry {
                 combined.added_assumptions.extend(res.added_assumptions);
             }
         } else {
-            let adapters: Vec<(&str, Arc<dyn ResourceAdapter>)> = active_ids
-                .into_iter()
+            let adapters: Vec<(&str, Arc<dyn ResourceAdapter>)> = adapter_ids
+                .iter()
                 .map(|id| Ok((id.as_str(), self.local_adapter(id)?)))
                 .collect::<Result<Vec<_>, String>>()?;
             let results: Vec<Result<PolyglotResourceLinkResult, String>> =
@@ -1133,7 +1133,7 @@ impl ResourceRegistry {
 
     /// Execute deterministic verification witnesses for every resource class present in `graph`.
     pub fn verify_resources(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
-        let adapter_ids = self.graph_adapters(graph);
+        let adapter_ids: BTreeSet<_> = self.graph_adapter_ids(graph).collect();
         let mut results = Vec::new();
         for id in &adapter_ids {
             let assigned = graph.nodes.values().any(|n| {
