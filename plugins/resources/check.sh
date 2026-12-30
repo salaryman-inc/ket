@@ -3,6 +3,7 @@ set -euo pipefail
 export KET_RESOURCE_BIN_DIR="${CARGO_TARGET_DIR:-$PWD/target}/release"
 cargo build --locked --release -p ket-resource-markdown -p ket-resource-structured -p ket-resource-database -p ket-resource-dataset -p ket-resource-model -p ket-resource-archive -p ket-resource-pdf -p ket-resource-media -p ket-resource-vector
 cargo build --locked -p ket-cli
+cargo build --locked -p ket-lang --example resource_manifests
 ket="${CARGO_TARGET_DIR:-$PWD/target}/debug/ket"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
@@ -10,7 +11,7 @@ export KET_HOME="$scratch/home"
 platform=$(rustc -vV | awk '/^host:/ {print $2}' | awk -F- '{print ($3 == "darwin" ? "macos" : $3) "-" $1}')
 key=$(cargo metadata --locked --format-version 1 --no-deps |
   cargo run --locked --quiet -p ket-daemon --example resource_catalog -- test "$scratch/catalog" "$platform=$KET_RESOURCE_BIN_DIR")
-python3 plugins/resources/containers.py "$ket" "$scratch" "$key" "$KET_RESOURCE_BIN_DIR"
+python3 plugins/resources/containers.py "$ket" "$scratch" "$key" "$KET_RESOURCE_BIN_DIR" "$(dirname "$ket")/examples/resource_manifests"
 mkdir "$scratch/repo"
 "$ket" plugin --root "$scratch/repo" source add fixture "$scratch/catalog" --public-key "$key"
 for id in markdown structured vector media; do

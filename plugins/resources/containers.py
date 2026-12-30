@@ -65,8 +65,10 @@ def run(*args):
 
 
 def manifests():
-    return {m["sha512"]: m for p in (root / ".ket/objects/chunks/manifests").glob("*/*.json")
-            for m in [json.loads(p.read_bytes())]}
+    chunks = root / ".ket/objects/chunks"
+    paths = [*(chunks / "manifests").glob("*/*.json"), *(chunks / "packs").glob("*.kcpack")]
+    output = subprocess.check_output([reader, *paths], cwd=root, text=True)
+    return {m["sha512"]: m for m in map(json.loads, output.splitlines())}
 
 
 def leaves(index, data):
@@ -74,7 +76,7 @@ def leaves(index, data):
             index[hashlib.sha512(data).hexdigest()]["tree"]["leaves"]}
 
 
-ket, scratch, key, binaries = sys.argv[1:]
+ket, scratch, key, binaries, reader = sys.argv[1:]
 tmp = Path(scratch)
 root = tmp / "containers"
 root.mkdir()

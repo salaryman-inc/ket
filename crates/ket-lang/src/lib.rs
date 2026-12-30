@@ -2,6 +2,7 @@ mod assets;
 mod blood;
 pub use blood::BloodLanguageAdapter;
 pub mod cache;
+pub mod chunk_pack;
 pub mod chunk_store;
 pub mod contracts;
 mod files;
@@ -14,6 +15,9 @@ pub use assets::{
     encode_legacy_binary_asset_body, is_binary_or_large_asset, legacy_binary_asset_digest,
     stable_creation_asset_id, try_asset_node, try_asset_node_from_file, try_asset_node_with_store,
     write_asset_with_store, BINARY_INLINE_THRESHOLD, LEGACY_BLOB_PREFIX,
+};
+pub use chunk_pack::{
+    verify_chunk_pack_exhaustive, ChunkPackEntryKind, ChunkPackIndex, CHUNK_PACK_THRESHOLD,
 };
 pub use chunk_store::{ChunkStore, STREAMING_INGEST_THRESHOLD_BYTES};
 

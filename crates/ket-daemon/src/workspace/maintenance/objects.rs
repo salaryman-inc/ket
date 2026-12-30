@@ -3,6 +3,7 @@ use super::{
     PatchLogStore, Plan, Result, WorkspaceState,
 };
 use crate::{
+    checkpoint_codec::{decode_compact_checkpoint, is_compact_checkpoint_bytes},
     object_pack::{is_valid_sha384_hex, verify_pack_exhaustive},
     object_store::{
         validate_checkpoint_label, CheckpointDeltaPack, CheckpointPack, CheckpointPackRef,
@@ -11,7 +12,10 @@ use crate::{
 };
 use ket_core::{hash_contract, BlobRef, CausalDag, SemanticGraph, WitnessIndex};
 use ket_crypto::schema;
-use ket_lang::{sha512_hex, ChunkManifest, ChunkStore, StorageCodecRegistry};
+use ket_lang::{
+    sha512_hex, validate_sha512_hex, verify_chunk_pack_exhaustive, ChunkManifest, ChunkStore,
+    StorageCodecRegistry,
+};
 use sha2::{Digest, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -91,7 +95,12 @@ pub(super) fn inspect(
         if path.extension().is_none_or(|s| s != "json") {
             return Err(format!("Unexpected checkpoint file {}", path.display()));
         }
-        let cp: FrontierCheckpoint = plan.record(&path)?;
+        let raw_manifest = read(&path)?;
+        let cp: FrontierCheckpoint = if is_compact_checkpoint_bytes(&raw_manifest) {
+            decode_compact_checkpoint(&path, &raw_manifest)?
+        } else {
+            plan.record(&path)?
+        };
         if cp.frontier_id != format!("F{}", cp.frontier_index)
             || cp.frontier_index > cp.log_entry_count
             || cp.log_entry_count > log.entries.len()
@@ -505,17 +514,51 @@ fn check_delta_pack(
     Ok(())
 }
 
+fn inspect_chunk_packs(
+    packs_dir: &Path,
+    manifest_hashes: &mut Vec<String>,
+) -> Result<usize> {
+    if !exists(packs_dir)? || !packs_dir.is_dir() {
+        return Err(format!("Invalid chunk packs directory {}", packs_dir.display()));
+    }
+    let mut count = 0usize;
+    for path in children(packs_dir)? {
+        if !exists(&path)? || !path.is_file() {
+            return Err(format!("Invalid chunk pack entry {}", path.display()));
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("kcpack") {
+            return Err(format!("Unexpected chunk pack file {}", path.display()));
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("Invalid chunk pack filename {}", path.display()))?;
+        validate_sha512_hex(stem)
+            .map_err(|_| format!("Invalid chunk pack SHA-512 name {}", path.display()))?;
+        let (entries, packed_manifests) = verify_chunk_pack_exhaustive(&path, stem)?;
+        count += entries;
+        manifest_hashes.extend(packed_manifests);
+    }
+    Ok(count)
+}
+
 fn inspect_chunk_store(
     chunk_store: &ChunkStore,
     verified_manifests: &mut BTreeMap<String, ChunkManifest>,
 ) -> Result<usize> {
     let chunks_dir = chunk_store.chunks_dir();
     let manifests_dir = chunk_store.manifests_dir();
+    let packs_dir = chunk_store.packs_dir();
     let codecs = StorageCodecRegistry::default();
     let mut count = 0usize;
+    let mut manifest_hashes = Vec::new();
 
     for entry in children(chunks_dir)? {
         if entry == manifests_dir {
+            continue;
+        }
+        if entry == packs_dir {
+            count += inspect_chunk_packs(packs_dir, &mut manifest_hashes)?;
             continue;
         }
         if !exists(&entry)? || !entry.is_dir() {
@@ -539,7 +582,6 @@ fn inspect_chunk_store(
                 manifests_dir.display()
             ));
         }
-        let mut manifest_hashes = Vec::new();
         for shard in children(manifests_dir)? {
             if !exists(&shard)? || !shard.is_dir() {
                 return Err(format!("Invalid chunk manifest shard {}", shard.display()));
@@ -558,12 +600,15 @@ fn inspect_chunk_store(
                 count += 1;
             }
         }
-        for hash in manifest_hashes {
-            let manifest = chunk_store
-                .verify_manifest_and_chain(&hash, &codecs)
-                .map_err(|e| format!("Chunk manifest {hash} failed verification: {e}"))?;
-            verified_manifests.insert(hash, manifest);
-        }
+    }
+
+    manifest_hashes.sort();
+    manifest_hashes.dedup();
+    for hash in manifest_hashes {
+        let manifest = chunk_store
+            .verify_manifest_and_chain(&hash, &codecs)
+            .map_err(|e| format!("Chunk manifest {hash} failed verification: {e}"))?;
+        verified_manifests.insert(hash, manifest);
     }
 
     Ok(count)
