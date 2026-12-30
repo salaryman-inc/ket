@@ -54,6 +54,7 @@ impl Scope {
 
 pub(crate) fn host(id: &str) -> Option<&'static dyn LanguageAdapter> {
     match id {
+        "blood" => Some(&crate::BloodLanguageAdapter),
         "ts" => Some(&crate::TypeScriptLanguageAdapter),
         "rs" => Some(&crate::RustLanguageAdapter),
         "py" => Some(&crate::PythonLanguageAdapter),
@@ -71,6 +72,7 @@ pub fn matches_package(id: &str, ext: &[String]) -> bool {
 
 pub const LANGUAGES: &[(&str, &str, &[&str])] = &[
     ("ts", "ts", &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]),
+    ("blood", "blood", &[".blood"]),
     ("py", "python", &[".py"]),
     ("rs", "rust", &[".rs"]),
     ("svelte", "svelte", &[".svelte"]),
@@ -84,10 +86,15 @@ static WORKERS: [OnceLock<Arc<ExternalPluginAdapter>>; LANGUAGES.len()] =
     [const { OnceLock::new() }; LANGUAGES.len()];
 /// Identify the installed distribution worker without accepting scoped repository workers.
 pub fn bundled_digest(id: &str) -> Result<String, String> {
+    Ok(bundled_pin(id)?.expected_sha512)
+}
+
+/// Return the verified companion pin, independent of repository assignments.
+pub fn bundled_pin(id: &str) -> Result<ExternalLanguagePluginPin, String> {
     if ACTIVE.with_borrow(|stack| !stack.is_empty()) {
         return Err("Repository worker scope active".into());
     }
-    Ok(worker(id)?.pin().expected_sha512.clone())
+    Ok(worker(id)?.pin().clone())
 }
 
 pub(crate) fn worker(id: &str) -> Result<Arc<ExternalPluginAdapter>, String> {
@@ -287,7 +294,9 @@ pub fn module(id: &str, path: &str) -> Option<String> {
     let stem = extensions(id)
         .iter()
         .find_map(|ext| path.strip_suffix(ext))?;
-    let stem = if id == "rs" {
+    let stem = if id == "blood" {
+        stem.strip_prefix("src/").unwrap_or(stem)
+    } else if id == "rs" {
         stem.strip_prefix("src-tauri/src/")
             .or_else(|| stem.strip_prefix("src/"))
             .unwrap_or(stem)
@@ -298,7 +307,11 @@ pub fn module(id: &str, path: &str) -> Option<String> {
         .replace('/', "__")
         .chars()
         .map(|c| {
-            if id == "py" || c.is_ascii_alphanumeric() || c == '_' || (c == '-' && id != "rs") {
+            if id == "py"
+                || c.is_ascii_alphanumeric()
+                || c == '_'
+                || (c == '-' && !matches!(id, "rs" | "blood"))
+            {
                 c
             } else {
                 '_'

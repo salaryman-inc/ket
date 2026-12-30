@@ -1,6 +1,5 @@
 use ket_crypto::{authorize_cosigner, CapabilityPolicy};
 use ket_daemon::{workspace::init_with_plugins, InitKeyMode, KetWorkspaceServer, McpProfile};
-use ket_lang::ExternalLanguagePluginPin;
 use serde_json::json;
 use std::fs;
 
@@ -10,13 +9,7 @@ fn workspace(source: &str, external: bool) -> (tempfile::TempDir, KetWorkspaceSe
     let keys = dir.path().join("keys");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("main.blood"), source).unwrap();
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/blood/blood.py");
-    let pin = ExternalLanguagePluginPin {
-        id: "blood".into(),
-        extensions: vec![".blood".into()],
-        entry_path: path.into(),
-        expected_sha512: ket_lang::sha512_hex(&fs::read(path).unwrap()),
-    };
+    let pin = ket_lang::official::bundled_pin("blood").unwrap();
     init_with_plugins(
         &root,
         Some("operator"),

@@ -63,9 +63,9 @@ cargo binstall --git https://github.com/salaryman-inc/ket ket-cli
 Requires **Rust 1.101+** (`rust-version = "1.101"`). Build the [standalone language workers](docs/language-plugins.md) before running the workspace tests. The release commands below pin the companion binaries for existing workspaces.
 
 ```sh
-cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
 cargo test --workspace --locked
-cargo build --release --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+cargo build --release --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
 KET_BUNDLED_LANGUAGE_DIGESTS="$(python3 packaging/language-digests.py target/release)" \
   cargo build --release --locked -p ket-cli
 ```
@@ -76,14 +76,14 @@ KET_BUNDLED_LANGUAGE_DIGESTS="$(python3 packaging/language-digests.py target/rel
 - [Connecting Coding Agents](docs/connecting-coding-agents.md) — configure Claude Code, Cursor, and Codex via MCP (`ket daemon start` + `ket agent-proxy`) and attenuated capability delegation
 - [Security & Capability Policy Playbook](docs/security-capability-policy-guide.md) — `.ket/config.json`, separation of duties (`approver != author`), OS witness sandboxing, excision, and release verification
 
-### Explore a repository (TypeScript, Rust, Svelte, or Python)
+### Explore a repository (TypeScript, Rust, Svelte, Python, or Blood)
 
 ```sh
-./target/release/ket ingest sample-app/src
-./target/release/ket daemon start sample-app/src --port 4173
+./target/release/ket ingest /path/to/your/repo
+./target/release/ket daemon start /path/to/your/repo --port 4173
 ```
 
-`ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
+`ket ingest` automatically detects the languages in the directory (TypeScript/TSX via `oxc_parser`, Rust, Svelte SFC, Python, Blood, plus cross-language Tauri `#[tauri::command]` ↔ `invoke()` edges) and lazily loads only the adapters needed.
 
 The example pins port 4173. By default, `ket daemon start` detaches and chooses an available loopback port. Use `--foreground` to stay in the terminal and stop with Ctrl+C. Use `--store <root>` for a separate store.
 
@@ -120,7 +120,7 @@ Clone verifies the signed inventory and history, records `origin`, and projects 
 
 ### Manage the workspace daemon and origin
 
-In an initialized workspace, `ket land`, `ket sync`, `ket watch`, `ket lens spawn`, `ket lsp` and `ket agent-proxy` discover or start one daemon per store. From the workspace or a bound lens, use these commands.
+In an initialized workspace, `ket land`, `ket sync`, `ket watch`, `ket lens spawn` and `ket agent-proxy` discover or start one daemon per store. From the workspace or a bound lens, use these commands.
 
 ```sh
 ket daemon status
@@ -130,7 +130,7 @@ ket daemon stop
 ket daemon start --profile agent --idle-timeout-secs 900
 ```
 
-`ui` starts the daemon if needed and prints a private URL with the bearer token in its fragment. Keep the link out of logs and chat. `logs` prints the latest background session from `.ket/daemon.log`. Background daemons exit after 20 idle minutes. Active requests and SSE streams, including MCP and LSP streams, keep them alive. Set `KET_DAEMON_IDLE_TIMEOUT_SECS` for automatic starts. Use `--idle-timeout-secs 0` or `--foreground` to disable idle shutdown.
+`ui` starts the daemon if needed and prints a private URL with the bearer token in its fragment. Keep the link out of logs and chat. `logs` prints the latest background session from `.ket/daemon.log`. Background daemons exit after 20 idle minutes. Active requests and SSE streams, including MCP streams, keep them alive. Set `KET_DAEMON_IDLE_TIMEOUT_SECS` for automatic starts. Use `--idle-timeout-secs 0` or `--foreground` to disable idle shutdown.
 
 ```sh
 ket remote add origin https://ket.example.com/v1/repos/acme/app
@@ -151,10 +151,10 @@ With a hosted origin, the daemon subscribes to the repository’s `/events` stre
 
 The daemon records `schemaVersion` (currently `1`), `addr`, `pid`, and a random per-session `token` in the store's `.ket/daemon.json`. Keep this directory private. The descriptor is restricted to the owner on Unix and the current user on Windows. Set `KET_DAEMON_TOKEN` before startup to supply your own high-entropy bearer token. Use a different token for each workspace. Keep the service on loopback and use an authenticated TLS reverse proxy or secure tunnel for remote access. Browser requests with an Origin header must match the daemon's exact loopback origin.
 
-From another terminal, connect with `curl` and `jq` while the sample daemon is running.
+From another terminal, connect with `curl` and `jq` while the daemon is running.
 
 ```sh
-descriptor=sample-app/src/.ket/daemon.json
+descriptor=/path/to/your/repo/.ket/daemon.json
 addr=$(jq -r .addr "$descriptor")
 auth="Authorization: Bearer $(jq -r .token "$descriptor")"
 curl -fsS -H "$auth" "$addr/api/snapshot"
@@ -268,8 +268,6 @@ Each successful land refreshes the lens baseline. Config files, stylesheets, and
 Sync updates clean symbols in a locally edited file and leaves overlapping edits on disk. It removes files deleted upstream only when their local copies are clean. A partially merged file counts as both updated and preserved.
 
 `ket watch` reports local saves and incoming Frontiers once per second. Add `--sync` to apply incoming changes automatically, `--interval-ms 2000` to change the polling interval, or `--once` for a single check. Watching never lands your edits.
-
-For live inline IDE awareness in **VS Code, Cursor, or any LSP editor**, run `ket lsp` to start or reuse the local daemon, or use the standalone `ket-lsp` binary with a running daemon. `ket-lsp` auto-discovers `.ket/daemon.json`, subscribes to `/events` over SSE for zero-polling push diagnostics (`textDocument/publishDiagnostics`) on active superpositions and causal/contract conflicts, provides `NodeId` + Frontier + provenance on hover, emits one-click `Open Superposition Diff` / `ket resolve` CodeLenses and CodeActions, and pushes `ket/status` updates (`Ket: F<n> | <k> conflicts`) for the status bar. See [editors/vscode/README.md](editors/vscode/README.md) for the VS Code / Cursor extension.
 
 ### Format projected files
 
@@ -389,14 +387,11 @@ Legacy signatures over just the actor, module and code are rejected. Withdraw an
 | [docs/](docs/README.md) | Plain-English architecture & design docs for the current system plus the [North Star Vision](docs/VISION.md) |
 | [crates/ket-core/](crates/ket-core/) | Semantic graph, Patch Algebra, Superpositions, Frontier Solver, Tracks/Proposals & 600-trace Lean 4 oracle verifier |
 | [crates/ket-crypto/](crates/ket-crypto/) | `ML-DSA-87` (FIPS 204), `SHA-512` hash-chained log with tip attestations, capability gate, taint excision, short-lived cert TTL/CRL & persistent stateful **RFC 8554 / SP 800-208 LMS/HSS** release signing |
-| [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python & Tauri IPC bridge |
+| [crates/ket-lang/](crates/ket-lang/) | Pluggable lazy `LanguageRegistry`, `oxc_parser` TS/TSX + Next.js, Rust (`rustc`), Svelte SFC, Python, Blood & Tauri IPC bridge |
 | [crates/ket-daemon/](crates/ket-daemon/) | Shared HTTP/SSE/MCP daemon, offline Interactive Web Review UI (`GET /`, `/api/ui/*`), 5-verb agent profile, outbound proposal lifecycle webhooks, durable `.ket/` store, IDE workspace loop, Git bridge & local/HTTP(S) sync |
-| [crates/ket-lsp/](crates/ket-lsp/) | Zero-`unsafe` JSON-RPC 2.0 Language Server (`ket lsp` / `ket-lsp`) with zero-polling SSE push diagnostics, hover provenance, CodeLens/CodeActions & `ket/status` |
 | [crates/ket-server/](crates/ket-server/) | Hosted multi-tenant Ket server (`ket-server`), pluggable local/S3 `ObjectStore` & JSON/SQL `MetadataStore`, OIDC/SSO `ML-DSA-87` CA + signed CRLs, org policy inheritance, OpenTelemetry/Prometheus metrics & SLSA v1.0 provenance |
 | [crates/ket-cli/](crates/ket-cli/) | Single static `ket` CLI binary |
-| [editors/vscode/](editors/vscode/) | VS Code & Cursor extension launching `ket lsp`, rendering Frontier status bar & opening Web Review UI superposition diffs |
 | [spec/KetSpec/](spec/KetSpec/) | Machine-checked Lean 4 formal specification (including per-patch finality proofs) & compiled oracle |
-| [sample-app/](sample-app/) | Sample TypeScript app for quick testing |
 
 *(The earlier TypeScript prototype is preserved on the [`prototype-ts`](../../tree/prototype-ts) branch & tag.)*
 

@@ -8,7 +8,7 @@ examples/pure-agent-swarm/run --mock
 
 Use Node.js 24+, npm, the workspace Rust toolchain and a working Ket witness sandbox (bubblewrap with user namespaces on Linux, Seatbelt on macOS). The launcher builds the locked CLI and installs the TypeScript SDK's pinned compiler if missing. Set `KET_BIN` to an absolute path to reuse a matching build. The first build may need network access. The mock makes no model calls and needs no credentials.
 
-The runner copies five [sample-app](../../sample-app/src/) sources into a temporary workspace, creates fresh ML-DSA-87 keys outside it and starts a managed full-profile loopback daemon on a free port. It uses an isolated Ket home, enables the example's project runner and keeps OS sandboxing enabled. It closes proxies, stops the daemon and deletes the temporary directory on success or error. No Git repository, worktrees or existing Ket identity are required inside the demo.
+The runner copies five [TypeScript fixture](../../tests/fixtures/typescript/basic/) sources into a temporary workspace, creates fresh ML-DSA-87 keys outside it and starts a managed full-profile loopback daemon on a free port. It uses an isolated Ket home, enables the example's project runner and keeps OS sandboxing enabled. It closes proxies, stops the daemon and deletes the temporary directory on success or error. No Git repository, worktrees or existing Ket identity are required inside the demo.
 
 ## Follow the run
 

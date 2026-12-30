@@ -341,11 +341,6 @@ enum Commands {
     Serve(Box<ServeArgs>),
     /// Connect a stdio MCP host to a loopback daemon and sign edits locally
     AgentProxy(Box<agent_proxy::Options>),
-    /// Run Language Server Protocol (`ket-lsp`) over stdio for live IDE diagnostics
-    Lsp {
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-    },
     /// Sign a base64-encoded canonical payload locally with an ML-DSA-87 private key
     Sign(Box<SignArgs>),
     /// Manage the shared local workspace daemon
@@ -370,8 +365,7 @@ fn grouped_help() -> &'static str {
                 "clone" | "init" | "status" | "diff" | "check" | "land" | "sync" | "resolve"
                 | "goal" | "proposal" | "promote" | "log" | "show" | "revert" | "checkout"
                 | "track" | "integrate" | "push" | "pull" => 0,
-                "daemon" | "lens" | "watch" | "agent-proxy" | "lsp" | "runner" | "serve"
-                | "open" => 1,
+                "daemon" | "lens" | "watch" | "agent-proxy" | "runner" | "serve" | "open" => 1,
                 _ => 2,
             };
             let about = cmd
@@ -478,18 +472,6 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::PrivateLens(command) => return private_lens::run(*command),
         Commands::Lens(command) => return lens::run(*command),
         Commands::AgentProxy(options) => return options.run(),
-        Commands::Lsp { workspace } => {
-            let ensure_workspace = |path: &Path| -> Result<(), String> {
-                if std::env::var_os("KET_DAEMON_ADDR").is_none() {
-                    if let Some(root) = find_ket_workspace_root(path) {
-                        daemon::ensure(&root, &root)?;
-                    }
-                }
-                Ok(())
-            };
-            ensure_workspace(workspace.as_deref().unwrap_or_else(|| Path::new(".")))?;
-            return ket_lsp::run_stdio_with_workspace(workspace, ensure_workspace);
-        }
         Commands::Sign(args) => {
             use base64::engine::general_purpose::STANDARD as B64;
             use base64::Engine;

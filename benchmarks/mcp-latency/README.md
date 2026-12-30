@@ -6,7 +6,7 @@ Measures end-to-end objective-to-verified-change latency, first useful feedback,
 
 ```sh
 cargo build --locked -p ket-cli -p ket-lang-ts -p ket-lang-python -p ket-lang-svelte
-npm ci --prefix sdk/typescript --ignore-scripts
+npm ci --prefix benchmarks --ignore-scripts
 node --test benchmarks/mcp-latency/suite.test.mjs
 KET_BIN=target/debug/ket node benchmarks/mcp-latency/run.mjs --mock --out target/mcp-latency
 node benchmarks/mcp-latency/verify.mjs target/mcp-latency

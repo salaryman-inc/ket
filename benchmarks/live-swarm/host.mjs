@@ -19,7 +19,7 @@ export async function workspace(files, run) {
     HOME: dir,
     KET_HOME: join(dir, "home"),
     PATH: original.PATH,
-    KET_TSC_CMD: join(root, "sdk/typescript/node_modules/.bin/tsc"),
+    KET_TSC_CMD: join(root, "benchmarks/node_modules/.bin/tsc"),
     KET_TRUST_PROJECT_RUNNERS: "1",
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_EDITOR: "true",

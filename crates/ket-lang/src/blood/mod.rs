@@ -1,131 +1,24 @@
-//! Native Blood adapter. The compiler is only needed for verification.
-pub(crate) mod bind;
-mod syntax;
+//! Host-side verification, resource linking and shared Blood span utilities.
+pub mod bind;
+pub mod syntax;
 mod verify;
 use crate::{
-    BoundSymbol, LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
+    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
     PolyglotResourceLinkResult, SandboxPolicy,
 };
 use ket_core::{
-    Contract, Edge, EdgeKind, GraphOp, NodeKind, ProjectedModule, SemanticGraph, SemanticNode,
-    SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, VerificationResult, Witness,
+    Edge, EdgeKind, ModuleName, NodeKind, ProjectedModule, SemanticGraph, SemanticNode,
+    VerificationResult, Witness,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 pub(crate) use verify::{case_name, probe, run_probe, trace, verdict, Overlay};
 
 #[derive(Debug, Default)]
 pub struct BloodLanguageAdapter;
 
 impl LanguageAdapter for BloodLanguageAdapter {
-    fn id(&self) -> &'static str {
-        "blood"
-    }
-    fn extensions(&self) -> Vec<&str> {
-        vec![".blood"]
-    }
-    fn merge_units(&self, source: &str) -> Result<crate::source_merge::Units, String> {
-        let mut start = 0;
-        Ok(crate::source_merge::Units::Structural(
-            syntax::parse("", "", source)?
-                .iter()
-                .map(|n| {
-                    let end = start + n.body.len();
-                    let range = start..end;
-                    start = end;
-                    range
-                })
-                .collect(),
-        ))
-    }
-    fn ingest(&self, root: &Path) -> Result<LanguageIngestOutput, String> {
-        self.ingest_files(root, &crate::project_files(root)?)
-    }
-    fn ingest_files(&self, root: &Path, files: &[PathBuf]) -> Result<LanguageIngestOutput, String> {
-        let mut nodes = vec![];
-        let mut modules = BTreeSet::new();
-        for file in files.iter().filter(|p| {
-            p.extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("blood"))
-        }) {
-            let path = file
-                .strip_prefix(root)
-                .unwrap_or(file)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let module = crate::plugin::file_to_plugin_module(root, file, &[".blood".into()]);
-            if !modules.insert(module.clone()) {
-                return Err(format!("Ambiguous Blood module {module}"));
-            }
-            nodes.extend(syntax::parse(
-                &module,
-                &path,
-                &std::fs::read_to_string(file).map_err(|e| e.to_string())?,
-            )?);
-        }
-        let index = SemanticGraph::new(nodes.clone());
-        let mut edges_resolved = 0;
-        for n in &mut nodes {
-            bind::resolve(&index, n)?;
-            edges_resolved += n.edges.len();
-        }
-        Ok(LanguageIngestOutput {
-            nodes_extracted: nodes.len(),
-            graph: SemanticGraph::new(nodes).with_project_root(root),
-            files_ingested: modules.len(),
-            assets_ingested: 0,
-            edges_resolved,
-            modules: modules.into_iter().collect(),
-        })
-    }
-    fn bind_edit(
-        &self,
-        g: &SemanticGraph,
-        input: &LanguageBindRequest,
-    ) -> Result<LanguageBindResult, String> {
-        bind::edit(g, input)
-    }
-    fn project(&self, g: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
-        self.project_modules(g, &g.get_modules().into_iter().collect())
-    }
-    fn project_modules(
-        &self,
-        g: &SemanticGraph,
-        modules: &BTreeSet<String>,
-    ) -> Result<Vec<ProjectedModule>, String> {
-        let mut out = vec![];
-        for module in modules {
-            let mut nodes = g
-                .get_nodes_by_module(module)
-                .into_iter()
-                .filter(|n| n.language == "blood")
-                .collect::<Vec<_>>();
-            nodes.sort_by_key(|n| (bind::moved(n), n.order_rank, &n.id));
-            let Some(first) = nodes.first() else { continue };
-            let path = first
-                .file_path
-                .clone()
-                .unwrap_or_else(|| format!("{}.blood", module.replace("__", "/")));
-            let mut code = String::new();
-            for n in nodes {
-                if n.file_path.as_ref().is_some_and(|p| p != &path) {
-                    return Err(format!("Conflicting Blood paths for {module}"));
-                }
-                if bind::moved(n) && !code.ends_with('\n') {
-                    code.push('\n');
-                }
-                code.push_str(&bind::render(g, n)?);
-            }
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: path.clone(),
-                file_path: Some(path),
-                generated_imports: vec![],
-                code,
-            });
-        }
-        Ok(out)
-    }
+    crate::official::proxy!("blood");
     fn export_to_dir(&self, g: &SemanticGraph, dir: &Path) -> Result<Vec<String>, String> {
         self.project(g)?
             .into_iter()
@@ -167,12 +60,6 @@ impl LanguageAdapter for BloodLanguageAdapter {
         policy: &SandboxPolicy,
     ) -> Result<VerificationResult, String> {
         Ok(Overlay::default().verify(g, w, policy))
-    }
-    fn verifier_fingerprint_identity(&self) -> Option<String> {
-        Some(format!(
-            "blood-query-v2:{}",
-            crate::cache::compiler_digest("blood").unwrap_or_else(|| "missing".into())
-        ))
     }
     fn extract_resources(&self, g: &SemanticGraph) -> Result<PolyglotResourceLinkResult, String> {
         let mut exports = BTreeMap::new();

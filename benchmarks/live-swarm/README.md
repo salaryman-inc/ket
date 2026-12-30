@@ -4,7 +4,7 @@ Run from the repository root on Linux or macOS with Git 2.38+, Node 24+, npm, Ru
 
 ```sh
 cargo build --locked -p ket-cli
-npm ci --prefix sdk/typescript --ignore-scripts
+npm ci --prefix benchmarks --ignore-scripts
 node --test benchmarks/live-swarm/suite.test.mjs
 node benchmarks/live-swarm/run.mjs --mock
 node benchmarks/live-swarm/verify.mjs

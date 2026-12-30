@@ -239,7 +239,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo nextest run --profile ci --ignore-default-filter --locked --workspace --no-fail-fast
           cargo test --doc --workspace --locked
 
@@ -261,7 +261,7 @@ jobs:
         env:
           KET_BIN: target/debug/ket
         run: |
-          npm ci --prefix sdk/typescript --ignore-scripts
+          npm ci --prefix benchmarks --ignore-scripts
           examples/pure-agent-swarm/run --mock
 
       - name: Replay offline Suite C across all arms and workloads

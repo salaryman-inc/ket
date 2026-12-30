@@ -169,12 +169,9 @@ fn coverage(registry: &LanguageRegistry, path: &str, worker: Option<&str>) -> Co
         };
     }
     let handler = registry.language_for_path(path);
-    let worker_sha512 = handler
-        .filter(|&id| id != "blood")
-        .and_then(|id| official::bundled_digest(id).ok());
+    let worker_sha512 = handler.and_then(|id| official::bundled_digest(id).ok());
     let scope = match handler {
         None => "asset_only",
-        Some("blood") => "static",
         Some(_) if worker_sha512.is_none() => "worker_unavailable",
         Some(_) => "static",
     };

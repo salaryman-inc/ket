@@ -5,7 +5,7 @@ if [ -z "${KET_BIN:-}" ]; then
   cargo build --locked -p ket-cli
   export KET_BIN="${CARGO_TARGET_DIR:-target}/debug/ket"
 fi
-if [ ! -x sdk/typescript/node_modules/.bin/tsc ]; then
-  npm ci --prefix sdk/typescript --ignore-scripts
+if [ ! -x benchmarks/node_modules/.bin/tsc ]; then
+  npm ci --prefix benchmarks --ignore-scripts
 fi
 exec node examples/pure-agent-swarm/run.mjs "$@"

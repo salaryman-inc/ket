@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import ts from "../../sdk/typescript/node_modules/typescript/lib/typescript.js";
+import ts from "typescript";
 
 export const workloads = ["shared", "refactor", "contract", "collision", "control"];
 

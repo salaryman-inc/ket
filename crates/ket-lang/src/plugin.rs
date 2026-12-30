@@ -473,6 +473,23 @@ impl ExternalPluginAdapter {
                 }
             }
         }
+        if self.id() == "blood" && !nodes.is_empty() {
+            /// Projection needs namespace directives, renamed receiver types and potential
+            /// declaration collisions, including those outside the current module batch.
+            fn context(n: &SemanticNode, names: &BTreeSet<&str>) -> bool {
+                n.language == "blood"
+                    && !n.kind.is_secret()
+                    && !n.is_opaque_scope()
+                    && (crate::blood::bind::namespace(n)
+                        || n.kind == NodeKind::Type
+                        || names.contains(n.name.as_str())
+                        || n.name.contains('.'))
+            }
+            let names = nodes.values().map(|n| n.name.as_str()).collect();
+            for n in graph.nodes.values().filter(|n| context(n, &names)) {
+                nodes.insert(&n.id, n);
+            }
+        }
         if nodes.is_empty() {
             return Ok(vec![]);
         }
@@ -770,6 +787,9 @@ impl LanguageAdapter for ExternalPluginAdapter {
 
     fn discover_tests(&self, graph: &SemanticGraph) -> Result<Vec<TestCase>, String> {
         let caps = self.capabilities()?;
+        if self.id() == "blood" && caps.source_model.as_deref() == Some("ket.source/v1") {
+            return crate::BloodLanguageAdapter.discover_tests(graph);
+        }
         if caps.protocol != V2 || !caps.discover_tests {
             return Ok(vec![]);
         }
@@ -1362,6 +1382,9 @@ impl LanguageAdapter for ExternalPluginAdapter {
         graph: &SemanticGraph,
     ) -> Result<PolyglotResourceLinkResult, String> {
         let caps = self.capabilities()?;
+        if self.id() == "blood" && caps.source_model.as_deref() == Some("ket.source/v1") {
+            return crate::BloodLanguageAdapter.extract_resources(graph);
+        }
         if !caps.supports_resources {
             return Ok(PolyglotResourceLinkResult::default());
         }

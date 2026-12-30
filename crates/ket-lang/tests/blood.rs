@@ -6,10 +6,7 @@ use ket_lang::{
 use std::fs;
 
 fn pin() -> ExternalLanguagePluginPin {
-    let mut pin: ExternalLanguagePluginPin =
-        serde_json::from_str(include_str!("../../../plugins/blood/pin.json")).unwrap();
-    pin.entry_path = format!("{}/../../{}", env!("CARGO_MANIFEST_DIR"), pin.entry_path);
-    pin
+    ket_lang::official::bundled_pin("blood").unwrap()
 }
 
 fn edit(module: &str, code: &str) -> LanguageBindRequest {
@@ -19,6 +16,24 @@ fn edit(module: &str, code: &str) -> LanguageBindRequest {
         target_node_id: None,
         behavior_tags: vec![],
     }
+}
+
+#[test]
+fn worker_preserves_legacy_module_names_and_rejects_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src/cart");
+    fs::create_dir_all(&src).unwrap();
+    let code = "namespace shop\r\nfn price() -> u64 { 42 }";
+    fs::write(src.join("line-item.blood"), code).unwrap();
+    let registry = create_default_language_registry();
+    let adapter = registry.get_adapter("blood").unwrap();
+    let graph = adapter.ingest(dir.path()).unwrap().graph;
+    assert!(graph.find_by_module_and_name("cart__line_item", "price").is_some());
+    let files = adapter.project(&graph).unwrap();
+    assert_eq!(files[0].file_path.as_deref(), Some("src/cart/line-item.blood"));
+    assert_eq!(files[0].code, code);
+    fs::write(src.join("line_item.blood"), code).unwrap();
+    assert!(adapter.ingest(dir.path()).unwrap_err().contains("Ambiguous Blood module"));
 }
 
 #[test]

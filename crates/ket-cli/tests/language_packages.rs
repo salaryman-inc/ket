@@ -104,7 +104,10 @@ fn fixture(root: &Path) {
         "</script>\n\n<p>{count()}</p>\n",
     );
     for (path, code) in [
-        ("price.ts", "export function price(): number { return 42; }\n"),
+        (
+            "price.ts",
+            "export function price(): number { return 42; }\n",
+        ),
         ("lib.rs", "pub fn tax() -> i32 { 2 }\n"),
         ("cost.py", "def cost():\n    return 3\n"),
         ("Page.svelte", component),
@@ -134,6 +137,11 @@ fn signed_language_bundle_round_trip() {
     let base = temp.path();
     let root = base.join("repo");
     fixture(&root);
+    fs::write(
+        root.join("answer.blood"),
+        "namespace demo\nfn answer() -> u64 { 42 }\n",
+    )
+    .unwrap();
     fs::copy(
         env!("CARGO_BIN_EXE_ket"),
         base.join(format!("minimal{}", env::consts::EXE_SUFFIX)),
@@ -146,7 +154,7 @@ fn signed_language_bundle_round_trip() {
     ket(&root, &["init", "--auto-install-plugins"]);
     let bytes = fs::read(root.join("ket.plugins")).unwrap();
     let contract = Contract::decode(&bytes).unwrap();
-    assert_eq!(contract.manifest.len(), 4);
+    assert_eq!(contract.manifest.len(), LANGUAGES.len());
     assert!(!String::from_utf8_lossy(&bytes).contains(base.to_str().unwrap()));
     ket(&root, &["plugin", "verify"]);
     for req in contract.lock.packages.values() {

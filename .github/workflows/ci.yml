@@ -174,9 +174,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
-          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
+          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
       - name: Exercise native signed packages and offline restoration
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -185,7 +185,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip
           mkdir -p native
-          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte; do
+          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte ket-lang-blood; do
             if test -f "target/debug/$exe.exe"; then exe="$exe.exe"; fi
             cp "target/debug/$exe" native/
           done
@@ -245,6 +245,7 @@ jobs:
         env:
           KET_BIN: target/debug/ket
         run: |
+          npm ci --prefix benchmarks --ignore-scripts
           node --test examples/pure-agent-swarm/model.test.mjs
           node --test benchmarks/live-swarm/suite.test.mjs
           node --test benchmarks/mcp-latency/suite.test.mjs
@@ -313,9 +314,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
-          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
+          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
       - name: Exercise native signed packages and offline restoration
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -324,7 +325,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip
           mkdir -p native
-          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte; do
+          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte ket-lang-blood; do
             if test -f "target/debug/$exe.exe"; then exe="$exe.exe"; fi
             cp "target/debug/$exe" native/
           done
@@ -342,7 +343,7 @@ jobs:
         shell: bash
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run macOS OS-specific tests (Seatbelt sandbox, permissions, persistence, LSP, packaging)
+      - name: Run macOS OS-specific tests (Seatbelt sandbox, permissions, persistence, packaging)
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         env:
@@ -352,8 +353,7 @@ jobs:
           cargo nextest run --profile ci --locked --no-fail-fast \
             -p ket-lang --test sandbox --test path_safety \
             -p ket-daemon --test http --test sandbox_policy \
-            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci \
-            -p ket-lsp --test lsp_integration
+            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
 
       - name: Collect test timings and outcomes
         if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
@@ -578,9 +578,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
-          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte)) v' runtime-deps.txt; then exit 1; fi
+          if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
       - name: Exercise native signed packages and offline restoration
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -589,7 +589,7 @@ jobs:
           set -euo pipefail
           cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip
           mkdir -p native
-          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte; do
+          for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte ket-lang-blood; do
             if test -f "target/debug/$exe.exe"; then exe="$exe.exe"; fi
             cp "target/debug/$exe" native/
           done
@@ -607,7 +607,7 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run Windows OS-specific tests (AppContainer sandbox, NTFS paths, DACLs, persistence, LSP, install.ps1)
+      - name: Run Windows OS-specific tests (AppContainer sandbox, NTFS paths, DACLs, persistence, install.ps1)
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: pwsh
         env:
@@ -617,8 +617,7 @@ jobs:
           cargo nextest run --profile ci --locked --no-fail-fast `
             -p ket-lang --test sandbox --test path_safety `
             -p ket-daemon --test http --test sandbox_policy `
-            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci `
-            -p ket-lsp --test lsp_integration
+            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect test timings and outcomes

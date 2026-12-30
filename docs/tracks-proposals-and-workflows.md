@@ -207,7 +207,7 @@ Agents connect to the shared local daemon (`ket daemon`) via `ket agent-proxy` o
 
 ### Setup B: Disk-First Full-Environment Agents & Human IDEs (Local Lenses)
 Developers in VS Code/Cursor and disk-first coding agents (Claude Code, Codex, Cursor, T3 Code) work on real files on disk while backed by Ket's semantic graph:
-- **Interactive Local Web Review UI (`GET /`) & `ket-lsp`:** Self-contained zero-CDN review UI with live SSE updates, superposition collapse, DAG/story explorer, and client-signed approvals; `ket-lsp` + `editors/vscode/` deliver zero-polling SSE inline diagnostics, hover provenance, CodeLens/CodeActions, and status bar updates.
+- **Interactive Local Web Review UI (`GET /`):** Self-contained zero-CDN review UI with live SSE updates, superposition collapse, DAG/story explorer, and client-signed approvals.
 - **Lens CLI commands:** `ket init`, `ket diff` / `ket status`, `ket land`, `ket sync`, `ket resolve <symbol>`, `ket watch`, `ket checkout`, `ket revert`, `ket excise`, and `ket lens` (`spawn`, `list`, `close`, `check-edit`, `record-read`).
 
 ---

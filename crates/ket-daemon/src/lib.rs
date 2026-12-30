@@ -223,7 +223,8 @@ mod tests {
 
     #[test]
     fn full_rust_daemon_human_ide_loop_5verb_agent_persistence_git_export_and_lms_release() {
-        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let sample_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/typescript/basic");
         let store_tmp = tempfile::tempdir().unwrap();
         let key_home = tempfile::tempdir().unwrap();
         let ide_tmp = tempfile::tempdir().unwrap();
@@ -502,7 +503,8 @@ mod tests {
 
     #[test]
     fn http_daemon_and_vendor_neutral_proposal_lifecycle_webhook() {
-        let sample_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sample-app/src");
+        let sample_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/typescript/basic");
         let store_tmp = tempfile::tempdir().unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

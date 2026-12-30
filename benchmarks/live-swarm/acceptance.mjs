@@ -1,6 +1,6 @@
 // Private oracle. Only scalar results cross back from the restricted child.
 import { spawnSync } from "node:child_process";
-import ts from "../../sdk/typescript/node_modules/typescript/lib/typescript.js";
+import ts from "typescript";
 
 export function compile(files) {
   const options = { noEmit: true, strict: true, types: [], skipLibCheck: true, target: ts.ScriptTarget.ES2022 };

@@ -14,7 +14,7 @@ Ket's language layer (`crates/ket-lang/src/registry.rs`) automatically scans a r
 | **Rust** | `.rs` | Native in-process `syn` + `proc-macro2` AST parser, scope-aware span binder & capture-safe projector (`rust_scope.rs`); lossless handling of `macro_rules!`, proc-macro attributes, trait/inherent `impl` blocks, qualified paths, and inline comments; `#[tauri::command]` detection; `Cargo.toml` / `--locked` workspace verification via `cargo check` (and standalone `rustc` for single-file fixtures); inline `#[test]` discovery; static `EffectNet`/`EffectDb` extraction. |
 | **Svelte SFC** | `.svelte` | Lossless preservation of `<template>` markup (with span-indexed mustache expression binding) and `<style>` blocks while using span-indexed `oxc_parser` capture-safe projection for `<script>` TypeScript/JS declarations; detects Tauri `invoke()` calls and cross-file imports; verifies scripts against project TypeScript types. |
 | **Python** | `.py` | Scope-aware lossless span-indexed Python parser & capture-safe projector (`py_scope.rs`) handling decorators, comprehensions, dynamic `global`/`nonlocal`/`lambda` scopes, f-strings, relative package re-exports (`__init__.py`), and inline comments; `.venv`-aware compilation and witness execution; `pytest` discovery with JUnit XML per-case reporting; multiline signature contract extraction; static `EffectNet`/`EffectDb` extraction. |
-| **[Blood](blood.md)** | `.blood` | Native lossless declaration and path indexing, service effects, refinement contracts, warm query-v2 checks, per-case tests, model and property probes, and explicit web exports. |
+| **[Blood](blood.md)** | `.blood` | Lossless declaration and path indexing, service effects, refinement contracts, warm query-v2 checks, per-case tests, model and property probes, and explicit web exports. |
 
 ### Capture-Safe Span-Indexed Projection
 
@@ -74,9 +74,9 @@ Each invocation writes one JSON-RPC 2.0 request line to plugin `stdin` and reads
 | `plugin/verify` | `{ "files": [{ "moduleName", "filePath", "code" }], "witnesses": [ Witness... ] }` | `{ "ok": true, "typeErrors": [...], "witnessResults": [ WitnessResult... ] }`. Ket attaches OS sandbox telemetry to `VerificationResult.sandbox`. |
 | `plugin/extract_resources` | `{ "nodes": [ SemanticNode... ] }` | `{ "addedNodes": [...], "addedEdges": [{ "from", "edge" }], "addedAssumptions": [{ "nodeId", "assumption" }] }` (invoked when `supportsResources: true`). |
 
-### Optional Tier-2 Blood adapter
+### Blood
 
-The [Blood plugin](../plugins/blood/README.md) includes a reviewed SHA-512 pin, a v2 adapter and compiler-backed witness tests. It uses two optional v2 handshake fields. With `packageContext: true`, Ket supplies the language's complete parse input in one batch and same-language nodes during binding so callers can resolve across files. Other adapters keep the 32-file batch size. With `verifierExecutable`, the host fingerprints a compiler basename on PATH without executing the named program outside the sandbox.
+The [Blood worker](blood.md) uses the same package and source protocol as the [other language workers](language-plugins.md). Its verifier fingerprint includes the local Blood compiler.
 
 ### Plugin lifecycle roadmap
 

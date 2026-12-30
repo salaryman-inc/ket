@@ -1,9 +1,10 @@
 # Standalone language workers
 
-Ket keeps the existing language IDs, node IDs, source spans and contract representations. The CLI and server can build without the language crates. Blood stays available in process. The host retains graph solving, resource linking, hashing, history replay, compiler overlays, witness execution and enforcement of test policy. The workers parse, bind, extract effects, project source and identify merge units. Svelte reuses the TypeScript parser library for scripts. Neither worker links the Rust parser.
+Ket keeps the existing language IDs, node IDs, source spans and contract representations. The CLI and server can build without the language crates. The host retains graph solving, resource linking, hashing, history replay, compiler overlays, witness execution and enforcement of test policy. The workers parse, bind, extract effects, project source and identify merge units. Svelte reuses the TypeScript parser library for scripts. Neither worker links the Rust parser.
 
 | Package ID | Binary | Source extensions |
 | --- | --- | --- |
+| [blood](blood.md) | ket-lang-blood | .blood |
 | ts | ket-lang-ts | .ts .tsx .js .jsx .mjs .cjs |
 | rs | ket-lang-rust | .rs |
 | py | ket-lang-python | .py |
@@ -30,7 +31,7 @@ CI builds native executables on Linux, macOS and Windows and runs the offline ch
 
 Keep the original workers available until migration and rollback are verified. A source build can run the debug companions from its Cargo output directory. A release build accepts adjacent companions only when the CLI was built with their SHA-512 digests as shown in the [build instructions](../README.md#build-from-source-rust-1101). A minimal CLI needs a configured registry and signed packages for language operations. Existing opaque assets, including JavaScript files from older versions, need an explicit schema transition before reassignment.
 
-Install each required package, for example `ket plugin install ts@1.0.0`. Review the output of `ket plugin migrate` for file identities, recovery source, byte differences and dependent verification. Reconcile any outstanding edits before proceeding. Apply the exact plan using `ket plugin migrate --apply PLAN`. A historical track keeps its original contract. To undo the change, preview `ket plugin migrate --rollback PATCH` and submit `ket plugin migrate --rollback PATCH --apply ROLLBACK_PLAN`. See [migration safety](plugin-migrations.md). The integration fixture exercises all four existing representations and checks identities and recovered bytes.
+Install each required package, for example `ket plugin install ts@1.0.0`. Review the output of `ket plugin migrate` for file identities, recovery source, byte differences and dependent verification. Reconcile any outstanding edits before proceeding. Apply the exact plan using `ket plugin migrate --apply PLAN`. A historical track keeps its original contract. To undo the change, preview `ket plugin migrate --rollback PATCH` and submit `ket plugin migrate --rollback PATCH --apply ROLLBACK_PLAN`. See [migration safety](plugin-migrations.md). The migration fixture checks the original four representations. The signed bundle test also restores Blood offline.
 
 ## Public source model
 

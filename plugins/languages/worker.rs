@@ -476,6 +476,7 @@ fn dispatch(
             "id": adapter.id(),
             "extensions": adapter.extensions(),
             "spanIndexed": true,
+            "verifierExecutable": if adapter.id()=="blood" {Some("blood")} else {None},
             "packageContext": true,
             "boundedParse": true,
             "sourceModel": "ket.source/v1",
