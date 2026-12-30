@@ -104,7 +104,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
     let index_path = search_dir.join("index.v1.bin");
     let delta_path = search_dir.join("delta.v1.bin");
 
-    // 1. Opening a workspace without searching must not create .ket/search/.
     let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     attach_fast_verifier(&mut ws);
     assert!(
@@ -112,7 +111,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
         "search index must load/build lazily on first ket_search"
     );
 
-    // 2. First ket_search builds and persists index.v1.bin.
     let initial = ws
         .call_tool("ket_search", &json!({ "query": "get", "limit": 1 }))
         .unwrap();
@@ -124,7 +122,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
 
     let f0_cursor = initial["nextCursor"].as_str().unwrap().to_string();
 
-    // 3. Land a semantic edit modifying getTax via ket_land.
     let alice = ActorKeyPair::generate("alice").unwrap();
     ws.register_public_key_agent("alice", &alice.public_key_b64, CapabilityPolicy::default());
     let land = signed_land(
@@ -139,7 +136,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
     );
     assert_eq!(land["ok"], true, "{land}");
 
-    // 4. Post-edit search updates incrementally (delta.v1.bin) and reflects new body immediately.
     let after_new = ws
         .call_tool("ket_search", &json!({ "query": "0.095" }))
         .unwrap();
@@ -155,7 +151,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
         .unwrap();
     assert_eq!(after_old["totalMatching"], 0, "{after_old}");
 
-    // 5. Pinned snapshot cursor from F0 still reads F0 cleanly without poisoning live index.
     let pinned_f0 = ws
         .call_tool(
             "ket_search",
@@ -167,13 +162,11 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
     assert_eq!(pinned_f0["frontier"], "F0", "{pinned_f0}");
     assert_eq!(pinned_f0["count"], 1, "{pinned_f0}");
 
-    // Live search after pinned historical read still sees F1.
     let live_after_pin = ws
         .call_tool("ket_search", &json!({ "query": "0.095" }))
         .unwrap();
     assert_eq!(live_after_pin["totalMatching"], 1, "{live_after_pin}");
 
-    // 6. Reopen workspace from persisted index + delta.
     drop(ws);
     let mut reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     let reopened_hit = reopened
@@ -186,7 +179,6 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
     assert_eq!(reopened_miss["totalMatching"], 0, "{reopened_miss}");
     drop(reopened);
 
-    // 7. Corrupt index.v1.bin on disk -> reopen recovers cleanly without error.
     fs::write(&index_path, b"KETSIDX1corrupt_truncated_payload").unwrap();
     let mut recovered = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     let recovered_hit = recovered
@@ -227,13 +219,11 @@ fn confidentiality_escalation_compacts_persisted_index_without_leaking_plaintext
     ws.register_actor_encryption_key(&alice_enc, Some(&alice_kp))
         .unwrap();
 
-    // First build index while vault.ts is still public.
     let before = ws
         .call_tool("ket_search", &json!({ "query": "777666555" }))
         .unwrap();
     assert_eq!(before["totalMatching"], 1, "{before}");
 
-    // Escalate vault.ts to OpaqueScope and add an encrypted Secret node.
     ws.set_module_confidentiality(
         "code/vault",
         "vault",
@@ -261,8 +251,6 @@ fn confidentiality_escalation_compacts_persisted_index_without_leaking_plaintext
     )
     .unwrap();
 
-    // Post-encryption search must return 0 for both old body constant and secret value,
-    // and must compact index.v1.bin so delta.v1.bin is removed and old plaintext trigrams are gone.
     let after_vault = ws
         .call_tool("ket_search", &json!({ "query": "777666555" }))
         .unwrap();
@@ -286,7 +274,6 @@ fn confidentiality_escalation_compacts_persisted_index_without_leaking_plaintext
         "secret plaintext must never appear in persisted search index"
     );
 
-    // HTTP daemon serves consistent indexed results across concurrent MCP sessions.
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
     let (client, url, auth, session) = http_mcp_session(&daemon);
     let payload = http_call_tool(

@@ -1272,7 +1272,6 @@ where
         Err(stale_reply) => return Ok(stale_reply),
     };
 
-    // Use the persisted/incremental search index for live non-graph queries.
     if incoming_target.is_none() && outgoing_source.is_none() && !resolved.pinned_snapshot {
         if let Some(cache) = search_index {
             let idx = cache.get_or_update(resolved.graph, find_snapshot_by_merkle);

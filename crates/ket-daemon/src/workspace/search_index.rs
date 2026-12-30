@@ -57,7 +57,6 @@ const MAX_BUILD_THREADS: usize = 8;
 /// Minimum nodes to parallelize base segment extraction.
 const PARALLEL_BUILD_THRESHOLD: usize = 1024;
 
-// Kind bit positions (0..22 correspond to `NodeKind` variants; 22..29 are derived predicates).
 const KIND_BIT_FUNCTION: u32 = 1 << 0;
 const KIND_BIT_TYPE: u32 = 1 << 1;
 const KIND_BIT_CONST: u32 = 1 << 2;
@@ -88,7 +87,6 @@ const KIND_BIT_TEST: u32 = 1 << 26;
 const KIND_BIT_POLYGLOT: u32 = 1 << 27;
 const KIND_BIT_RESOURCE: u32 = 1 << 28;
 
-// Per-document flags stored in `BaseDocMeta` and `OverlayDoc`.
 const FLAG_OPAQUE_SCOPE: u8 = 1 << 0;
 const FLAG_BODY_ONLY: u8 = 1 << 1;
 const FLAG_SECRET: u8 = 1 << 2;
@@ -130,11 +128,9 @@ fn extract_node_trigrams(
     scratch: &mut Vec<u32>,
 ) {
     scratch.clear();
-    // `symbol` = `module::name` (contains `name` as a contiguous suffix).
     let mod_bytes = module.as_bytes();
     let name_bytes = name.as_bytes();
     push_trigrams(mod_bytes, scratch);
-    // Bridge across `module` + "::" + `name` without allocating `symbol`.
     let bridge_start = mod_bytes.len().saturating_sub(2);
     let bridge_end = name_bytes.len().min(2);
     let mut bridge = [0u8; 6];
@@ -459,7 +455,6 @@ fn node_matches_query_fast(
     render_matches_body: bool,
 ) -> Result<bool, String> {
     if symbol_matches(&node.module, &node.name, matcher) {
-        // Still propagate any render error if this node isn't known to render cleanly.
         if !render_matches_body {
             let _ = render_safe_node_code_cow(node, graph)?;
         }
@@ -669,7 +664,6 @@ fn extract_regex_seq(
         let ch = chars[i];
         match ch {
             '|' => {
-                // Alternation at this level: no sequence in this group is unconditionally required.
                 out.clear();
                 return false;
             }
@@ -677,8 +671,6 @@ fn extract_regex_seq(
                 let Some(close) = find_matching_paren(chars, i, end) else {
                     return false;
                 };
-                // Inline flags or lookaround `(?...)`: bail out conservatively so flags like
-                // `(?i)` or `(?x)` cannot affect literal semantics.
                 if i + 1 < close && chars[i + 1] == '?' {
                     return false;
                 }
@@ -719,7 +711,6 @@ fn extract_regex_seq(
                     _ => None,
                 };
                 let atom_end = if matches!(esc, 'p' | 'P' | 'x' | 'u' | 'U') {
-                    // Variable-length escape sequence: bail out conservatively to avoid misparsing.
                     return false;
                 } else {
                     i + 2
@@ -734,7 +725,6 @@ fn extract_regex_seq(
                     if !may_be_zero && safe && lit != '\n' && lit != '\r' {
                         current.push(lit);
                         if next_i > atom_end {
-                            // Repeated `+` or `{n,}`: keep `lit` once, then break run.
                             flush(&mut current, out);
                         }
                     } else {
@@ -772,9 +762,6 @@ fn extract_regex_seq(
     true
 }
 
-// ============================================================================
-// Varint Encoding / Decoding
-// ============================================================================
 
 #[inline]
 fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
@@ -804,9 +791,6 @@ fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     None
 }
 
-// ============================================================================
-// Base Segment Data Structures
-// ============================================================================
 
 #[derive(Debug, Clone, Copy)]
 struct BaseDocMeta {
@@ -1216,7 +1200,6 @@ impl BaseSegment {
             })
         };
 
-        // Assemble metadata tables (modules, files, scopes, docs, string arena).
         let mut string_arena: Vec<u8> = Vec::with_capacity(doc_count * 48);
         let intern_str = |arena: &mut Vec<u8>, s: &str| -> (u32, u32) {
             let off = arena.len() as u32;
@@ -1231,7 +1214,6 @@ impl BaseSegment {
             chunk_postings.push(ch.postings);
         }
 
-        // Group modules by `(mod_slash, raw_module)` for fast prefix range queries.
         let mut mod_groups: BTreeMap<(String, String), (Vec<u32>, bool)> = BTreeMap::new();
         let mut file_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut scope_intern: BTreeMap<String, u32> = BTreeMap::new();
@@ -1364,7 +1346,6 @@ impl BaseSegment {
             });
         }
 
-        // Merge chunk trigram maps into flat sorted trigram entries + posting arenas.
         let mut all_trigrams: Vec<u32> = if chunk_postings.len() == 1 {
             chunk_postings[0].keys().copied().collect()
         } else {
@@ -1466,9 +1447,6 @@ impl BaseSegment {
         }
     }
 
-    // ------------------------------------------------------------------------
-    // Binary Serialization & Deserialization (with trailing SHA-256 checksum)
-    // ------------------------------------------------------------------------
 
     fn save_to_file(&self, path: &Path) -> Result<(), String> {
         write_hashed_atomic(path, |w| {
@@ -1723,7 +1701,6 @@ impl BaseSegment {
         if r.remaining() != 0 {
             return None;
         }
-        // Validate all trigram offsets/lengths are within bounds.
         for te in &trigram_entries {
             let off = usize::try_from(te.offset).ok()?;
             if te.is_bitset != 0 {
@@ -1759,9 +1736,6 @@ impl BaseSegment {
     }
 }
 
-// ============================================================================
-// Delta Overlay Data Structures
-// ============================================================================
 
 #[derive(Debug, Clone)]
 struct OverlayDoc {
@@ -2034,9 +2008,6 @@ impl DeltaOverlay {
     }
 }
 
-// ============================================================================
-// Combined SearchIndex & Shared SearchIndexCache
-// ============================================================================
 
 /// Complete in-memory semantic search index for a specific graph Merkle root.
 #[derive(Debug)]
@@ -2070,10 +2041,6 @@ impl SearchIndex {
         let mut affected_ids: BTreeSet<NodeId> = diff_ids.clone();
         let mut force_compact = false;
 
-        // Any added, removed, or renamed node can change `render_safe_node_code` for nodes that
-        // reference it via `symbol_spans`, `@{nodeId}`, or `BodyOnly` `signature_spans`.
-        // Also force full compaction if any node changed confidentiality or secret status so no
-        // prior plaintext trigrams linger in the on-disk base segment.
         for id in &diff_ids {
             let old_node = old_graph.get_node(id);
             let new_node = new_graph.get_node(id);
@@ -2192,7 +2159,6 @@ impl SearchIndexCache {
     {
         let target_merkle = graph.merkle_root_hex();
 
-        // Fast lock-free-friendly read path.
         {
             let guard = self
                 .inner
@@ -2205,7 +2171,6 @@ impl SearchIndexCache {
             }
         }
 
-        // Slow path: acquire write lock, double-check, then load/update/build.
         let mut guard = self
             .inner
             .write()
@@ -2216,7 +2181,6 @@ impl SearchIndexCache {
             }
         }
 
-        // 1. Try incremental update from in-memory index.
         if let Some(ref prev) = guard.current {
             let old_graph_ref = prev
                 .indexed_graph
@@ -2231,7 +2195,6 @@ impl SearchIndexCache {
             }
         }
 
-        // 2. Try loading persisted base + optional delta from `.ket/search/`.
         if let Some(ref dir) = self.persist_dir {
             let index_path = dir.join(INDEX_FILE_NAME);
             let delta_path = dir.join(DELTA_FILE_NAME);
@@ -2284,7 +2247,6 @@ impl SearchIndexCache {
             }
         }
 
-        // 3. Build fresh base segment and persist atomically.
         let built = Arc::new(SearchIndex::build(graph));
         self.persist_index(&built, true);
         guard.current = Some(Arc::clone(&built));
@@ -2318,9 +2280,6 @@ impl SearchIndexCache {
     }
 }
 
-// ============================================================================
-// ACL Masks & Filter Planning
-// ============================================================================
 
 struct PolicyMasks {
     allowed_modules: Vec<bool>,
@@ -2395,7 +2354,6 @@ fn compute_filtered_by_acl(
         return false;
     };
 
-    // 1. Check overlay docs (small, always live).
     if index
         .overlay
         .docs
@@ -2408,7 +2366,6 @@ fn compute_filtered_by_acl(
     let has_tombstones = !index.overlay.tombstoned_ids.is_empty();
     let base = &index.base;
 
-    // 2. Check opaque scopes.
     for &s_idx in &base.opaque_scope_indices {
         if !masks.allowed_scopes[s_idx as usize] {
             if !has_tombstones {
@@ -2424,7 +2381,6 @@ fn compute_filtered_by_acl(
         }
     }
 
-    // 3. Check secret scopes.
     for &s_idx in &base.secret_scope_indices {
         if !masks.allowed_scopes[s_idx as usize] {
             if !has_tombstones {
@@ -2440,7 +2396,6 @@ fn compute_filtered_by_acl(
         }
     }
 
-    // 4. Check modules containing non-opaque, non-secret docs.
     for (m_idx, m) in base.modules.iter().enumerate() {
         if m.has_module_acl_nodes && !masks.allowed_modules[m_idx] {
             if !has_tombstones {
@@ -2493,7 +2448,6 @@ fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter
         if trimmed.is_empty() {
             return BucketFilter::All;
         }
-        // Binary search exact `trimmed` matches.
         let mut idx = base
             .modules
             .partition_point(|m| base.arena_str(m.slash_off, m.slash_len) < trimmed);
@@ -2502,7 +2456,6 @@ fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter
             doc_count += base.modules[idx].doc_ids_len as usize;
             idx += 1;
         }
-        // Binary search prefix `trimmed/` matches.
         let prefix = format!("{trimmed}/");
         let mut p_idx = base
             .modules
@@ -2538,9 +2491,6 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
     let mut doc_count = 0usize;
 
     if pat_raw.contains('*') || pat_raw.contains('?') {
-        // When the pattern contains `/` (with no leading `/` or `//`) and no indexed path has a
-        // leading `/`, narrow the binary search range using any literal prefix before the first
-        // wildcard.
         let can_narrow = pat_raw.contains('/')
             && !pat_raw.starts_with('/')
             && !pat_raw.contains("//")
@@ -2659,9 +2609,6 @@ fn intersect_vec_with_varint(a: &mut Vec<u32>, bytes: &[u8], count: u32) {
     a.truncate(write);
 }
 
-// ============================================================================
-// Indexed Search Execution
-// ============================================================================
 
 /// Parameters for indexed search execution (already validated and snapshot-resolved).
 pub(crate) struct IndexedSearchParams<'a> {
@@ -2701,7 +2648,6 @@ pub(crate) fn execute_indexed_search(
     let file_filter = plan_file_filter(base, params.file_filter);
     let kind_mask = params.kind_filter.map(compile_kind_filter_mask);
 
-    // Check if any doc with a render error passes ACL + module + file + kind when matcher is set.
     if params.matcher.is_some() {
         check_render_errors(
             index,
@@ -2717,7 +2663,6 @@ pub(crate) fn execute_indexed_search(
         )?;
     }
 
-    // Determine required trigrams & whether the trigram match is 100% exact (zero false positives).
     let (required_trigrams, exact_3byte_ci) = match (params.query, params.use_regex) {
         (Some(q), false) if q.len() >= 3 => {
             let mut tgs = Vec::new();
@@ -2738,8 +2683,6 @@ pub(crate) fn execute_indexed_search(
         _ => (None, false),
     };
 
-    // Fast O(1) count shortcut for exact 3-byte case-insensitive substring queries with no
-    // filters, no policy, no opaque docs, and no overlay/tombstones!
     if exact_3byte_ci
         && params.module_filter.is_none()
         && params.file_filter.is_none()
@@ -2772,7 +2715,6 @@ pub(crate) fn execute_indexed_search(
         ));
     }
 
-    // Build base candidate stream choosing the most selective driving source first.
     let (base_candidates, all_trigrams_applied) = plan_base_candidates(
         base,
         &mod_filter,
@@ -2781,7 +2723,6 @@ pub(crate) fn execute_indexed_search(
         required_trigrams.as_deref(),
     );
 
-    // Filter overlay docs (already sorted by `(insert_before_doc_id, module, name, id)`).
     let overlay_candidates: Vec<&OverlayDoc> = if overlay.docs.is_empty() {
         Vec::new()
     } else {
@@ -2817,7 +2758,6 @@ pub(crate) fn execute_indexed_search(
             .collect()
     };
 
-    // Determine whether we need `doc_nodes` for fast O(1) verification.
     let need_verify = params.matcher.is_some() && !(exact_3byte_ci && all_trigrams_applied);
     let estimated_base_verify = if need_verify {
         match &base_candidates {
@@ -2869,7 +2809,6 @@ pub(crate) fn execute_indexed_search(
                             total_matching: &mut usize,
                             page_matches: &mut Vec<PageMatch>|
      -> Result<(), String> {
-        // Flush any overlay docs that sort before `doc_id`.
         while *ov_idx < overlay_candidates.len()
             && overlay_candidates[*ov_idx].insert_before_doc_id <= doc_id
         {
@@ -2973,7 +2912,6 @@ pub(crate) fn execute_indexed_search(
         }
     }
 
-    // Flush any remaining overlay docs sorting after the last base doc.
     while ov_idx < overlay_candidates.len() {
         let slot = ov_idx;
         let ov = overlay_candidates[slot];
@@ -2981,7 +2919,6 @@ pub(crate) fn execute_indexed_search(
         process_overlay(slot, ov, &mut total_matching, &mut page_matches)?;
     }
 
-    // Format ONLY the `limit` returned matches.
     let mut results = Vec::with_capacity(page_matches.len());
     for pm in page_matches {
         let node = match pm {
@@ -3137,7 +3074,6 @@ fn plan_base_candidates<'a>(
         }
     };
 
-    // Look up all required trigrams; any missing trigram means 0 base matches!
     let mut tg_entries: Vec<&'a TrigramEntry> = Vec::new();
     if let Some(tgs) = required_trigrams {
         for &tg in tgs {
@@ -3152,7 +3088,6 @@ fn plan_base_candidates<'a>(
         .first()
         .map_or(base.docs.len(), |e| e.count as usize);
 
-    // Choose the smallest driving set: file bucket, module bucket, or rarest trigram!
     let min_bucket = mod_est.min(file_est);
     if min_bucket < base.docs.len() && min_bucket <= tg_est {
         let mut docs = if file_est <= mod_est {
@@ -3161,7 +3096,6 @@ fn plan_base_candidates<'a>(
             materialize_module_docs(base, mod_filter)
         };
         let mut all_applied = true;
-        // Narrow against trigram posting lists (cheap bitset tests or small varint intersections).
         for entry in tg_entries {
             if docs.is_empty() {
                 return (BaseCandidateSet::Empty, true);
@@ -3198,10 +3132,8 @@ fn plan_base_candidates<'a>(
         };
     }
 
-    // Multiple required trigrams: intersect rarest-first!
     let first = tg_entries[0];
     if first.is_bitset != 0 {
-        // All entries are bitsets (since sorted by ascending `count`).
         let mut acc = base.posting_bitset(first).to_vec();
         for entry in &tg_entries[1..] {
             let other = base.posting_bitset(entry);
@@ -3227,7 +3159,6 @@ fn plan_base_candidates<'a>(
             let words = base.posting_bitset(entry);
             docs.retain(|&d| BaseSegment::bitset_contains(words, d));
         } else {
-            // Stop intersecting extra dense varint lists once candidate set is already tiny.
             if docs.len() <= 32 && (entry.count as usize) > 4096 {
                 all_applied = false;
                 continue;
@@ -3445,9 +3376,6 @@ fn build_search_response(
     out
 }
 
-// ============================================================================
-// Streaming Atomic Hashed I/O Helpers
-// ============================================================================
 
 struct HashingWriter<W: Write> {
     inner: W,
@@ -3632,9 +3560,6 @@ mod tests {
 
     #[test]
     fn unicode_case_fold_safe_ascii_matches_only_ascii_in_regex_automata() {
-        // Prove against regex-automata itself that every ASCII character marked safe by
-        // `is_unicode_case_fold_safe_ascii` never matches any non-ASCII Unicode scalar value
-        // under case-insensitive Unicode regex matching.
         let mut non_ascii_chars = Vec::new();
         for cp in 0x80u32..=0x10_FFFFu32 {
             if let Some(ch) = char::from_u32(cp) {
@@ -3678,16 +3603,10 @@ mod tests {
         assert!(tgs.contains(&pack_trigram(b'0', b'.', b'0')));
         assert!(tgs.contains(&pack_trigram(b'.', b'0', b'8')));
 
-        // Alternation must bail out conservatively (empty required trigrams).
         assert!(extract_regex_required_trigrams("alpha|beta", false).is_empty());
-        // Inline flags must bail out conservatively.
         assert!(extract_regex_required_trigrams("(?i)abcdef", true).is_empty());
-        // Optional groups must not be treated as required.
         assert!(extract_regex_required_trigrams("(abcdef)?", true).is_empty());
-        // Required group extracts trigrams.
         assert!(!extract_regex_required_trigrams("(abcdef)+", true).is_empty());
-        // Case-insensitive excludes 'k' and 's' from runs so Unicode K / ſ never false-negative,
-        // while keeping safe substrings like "elvin".
         let insensitive_kelvin = extract_regex_required_trigrams("kelvin", false);
         assert!(!insensitive_kelvin.contains(&pack_trigram(b'k', b'e', b'l')));
         assert!(insensitive_kelvin.contains(&pack_trigram(b'e', b'l', b'v')));
@@ -3813,8 +3732,6 @@ mod tests {
 
     #[test]
     fn exhaustive_parity_across_bitsets_varints_filters_regex_acl_and_edits() {
-        // Build > 90 nodes so dense trigrams use bitsets (BITSET_MIN_DOCS = 64) and rare
-        // trigrams use delta-varint encoding.
         let mut nodes = Vec::new();
         for i in 0..80usize {
             let module = format!("pkg__{}", i % 8);
@@ -3846,7 +3763,6 @@ mod tests {
             ));
         }
 
-        // Add test node, asset node, secret node, and span-referenced caller/callee pair.
         let mut test_n = make_node(
             "n_test",
             "tests__suite",
@@ -3906,7 +3822,6 @@ mod tests {
         });
         nodes.push(caller_fn);
 
-        // Legacy template caller (`@{n_callee}`).
         let mut legacy_caller = make_node(
             "n_legacy",
             "core__legacy",
@@ -3920,7 +3835,6 @@ mod tests {
         legacy_caller.span_indexed = false;
         nodes.push(legacy_caller);
 
-        // Secret node with scope.
         let mut secret_node = make_node(
             "n_secret",
             "__secrets__",
@@ -3962,39 +3876,30 @@ mod tests {
         let policies = [None, Some(&restricted_policy), Some(&wide_policy)];
 
         let queries = vec![
-            // Exact 3-byte case-insensitive (bitset fast path!)
             json!({ "query": "get", "limit": 5 }),
             json!({ "query": "get", "limit": 17 }),
             json!({ "query": "get", "caseSensitive": true, "limit": 5 }),
-            // Missing term
             json!({ "query": "ketdeliberatelymissing322", "limit": 5 }),
-            // Short 1-byte and 2-byte queries (fallback path)
             json!({ "query": "x", "limit": 5, "file": "src/core/math.ts" }),
             json!({ "query": "::", "limit": 7 }),
             json!({ "query": "0.0825", "limit": 5 }),
-            // Boundary across module::name
             json!({ "query": "0::sym_00", "limit": 5 }),
-            // Common 6-byte word (multi-bitset intersection + verification)
             json!({ "query": "return", "limit": 6 }),
-            // File filters: exact, prefix, trailing slash, glob, star, slash
             json!({ "query": "get", "file": "src/pkg/0/mod_0.rs", "limit": 5 }),
             json!({ "query": "get", "file": "src/pkg/0/", "limit": 5 }),
             json!({ "query": "get", "file": "src/pkg/*/mod_0.rs", "limit": 5 }),
             json!({ "query": "get", "file": "*.ts", "limit": 5 }),
             json!({ "query": "get", "file": "/", "limit": 5 }),
             json!({ "query": "get", "file": "*", "limit": 5 }),
-            // Module filters: exact, ::, __, prefix, glob
             json!({ "query": "get", "module": "pkg::0", "limit": 5 }),
             json!({ "query": "get", "module": "core", "limit": 5 }),
             json!({ "query": "get", "module": "pkg/*", "limit": 5 }),
-            // Kind filters: aliases, struct/enum/test/asset/secret/unknown
             json!({ "query": "get", "kind": "struct,enum", "limit": 5 }),
             json!({ "query": "get", "kind": "test", "limit": 5 }),
             json!({ "query": "get", "kind": "asset", "limit": 5 }),
             json!({ "query": "STRIPE", "kind": "secret", "limit": 5 }),
             json!({ "query": "SUPER_SECRET_PLAINTEXT_999111", "limit": 5 }),
             json!({ "query": "get", "kind": "nonexistent_kind", "limit": 5 }),
-            // Regex: required literal, alternation, Unicode case-folding K/ſ, case-sensitive
             json!({ "query": r"return\s+x\s*\*\s*0\.08\d+", "regex": true, "limit": 5 }),
             json!({ "query": "computeRate|legacyBill", "regex": true, "limit": 5 }),
             json!({ "query": "kelvin", "regex": true, "caseSensitive": false, "limit": 5 }),
@@ -4006,7 +3911,6 @@ mod tests {
         let mut snapshots = BTreeMap::new();
         snapshots.insert("F0".to_string(), graph0.clone());
 
-        // 1. Fresh build + persistence check.
         assert_parity_suite(&graph0, "F0", &cache, &policies, &queries, &snapshots);
         assert!(search_dir.join(INDEX_FILE_NAME).is_file());
         assert!(!search_dir.join(DELTA_FILE_NAME).exists());
@@ -4015,12 +3919,9 @@ mod tests {
             assert!(idx.approx_memory_bytes() > 0);
         }
 
-        // 2. Reopen from persisted index.v1.bin (fresh cache instance).
         let reopened_cache = SearchIndexCache::new(Some(search_dir.clone()));
         assert_parity_suite(&graph0, "F0", &reopened_cache, &policies, &queries, &snapshots);
 
-        // 3. Incremental edits: rename `n_callee` (`computeRate` -> `calcTariff`), add new node at
-        //    start & end of canonical order, modify a node body, delete a node.
         let mut graph1 = graph0;
         let mut renamed_callee = graph1.get_node("n_callee").unwrap().clone();
         renamed_callee.name = "calcTariff".to_string();
@@ -4060,12 +3961,9 @@ mod tests {
         queries_f1.push(json!({ "query": "aaaFirst", "limit": 5 }));
         queries_f1.push(json!({ "query": "zzzLast", "limit": 5 }));
 
-        // Incremental update writes delta.v1.bin!
         assert_parity_suite(&graph1, "F1", &reopened_cache, &policies, &queries_f1, &snapshots);
         assert!(search_dir.join(DELTA_FILE_NAME).is_file());
 
-        // Verify rename propagation: callers (`runBill` and `legacyBill`) match `calcTariff` and
-        // NO LONGER match `computeRate`!
         let renamed_hits = crate::workspace::discovery::execute_search_with_index(
             &graph1,
             "F1",
@@ -4085,7 +3983,6 @@ mod tests {
         assert!(hit_syms.contains(&"core__bill::runBill"), "{renamed_hits}");
         assert!(hit_syms.contains(&"core__legacy::legacyBill"), "{renamed_hits}");
 
-        // 4. Reopen from persisted `index.v1.bin` + `delta.v1.bin`!
         let reopened_delta_cache = SearchIndexCache::new(Some(search_dir.clone()));
         assert_parity_suite(
             &graph1,
@@ -4096,7 +3993,6 @@ mod tests {
             &snapshots,
         );
 
-        // 5. Corrupt delta.v1.bin -> safely recovers from `index.v1.bin` + `F0` snapshot diff!
         fs::write(search_dir.join(DELTA_FILE_NAME), b"corrupted delta bytes").unwrap();
         let recover_delta_cache = SearchIndexCache::new(Some(search_dir.clone()));
         assert_parity_suite(
@@ -4108,7 +4004,6 @@ mod tests {
             &snapshots,
         );
 
-        // 6. Corrupt index.v1.bin (flip a byte) -> safely rebuilds without error!
         let mut raw_idx = fs::read(search_dir.join(INDEX_FILE_NAME)).unwrap();
         let mid = raw_idx.len() / 2;
         raw_idx[mid] ^= 0xff;
@@ -4160,7 +4055,6 @@ mod tests {
         let cache = SearchIndexCache::new(None);
         let empty = BTreeMap::new();
 
-        // Query touching `broken` must fail identically in indexed and exhaustive paths.
         assert_parity_suite(
             &graph,
             "F0",
@@ -4177,9 +4071,6 @@ mod tests {
 
     #[test]
     fn exact_3byte_query_with_small_file_bucket_and_varint_trigram_verifies_accurately() {
-        // 160 total docs: only 10 contain "xyz" (delta-varint, NOT bitset since 10*8 < 160),
-        // while target file has 2 docs (1 matches "xyz", 1 does not). Since 10 >= 2*4, the
-        // planner skips varint intersection and must still verify the 2 file docs!
         let mut nodes = Vec::new();
         for i in 0..158usize {
             let body = if i < 9 {
