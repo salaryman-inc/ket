@@ -609,6 +609,63 @@ impl SemanticNode {
         self.confidentiality_mode() == crate::secrets::ConfidentialityMode::OpaqueScope
     }
 
+    /// Shrink over-allocated collection and string buffers to match their live lengths.
+    pub fn compact(&mut self) {
+        fn shrink_str(s: &mut String) {
+            if s.capacity() > s.len() {
+                s.shrink_to_fit();
+            }
+        }
+        fn shrink_opt_str(opt: &mut Option<String>) {
+            if let Some(s) = opt {
+                shrink_str(s);
+            }
+        }
+        shrink_str(&mut self.id);
+        shrink_str(&mut self.module);
+        shrink_str(&mut self.name);
+        shrink_str(&mut self.language);
+        shrink_opt_str(&mut self.file_path);
+        shrink_opt_str(&mut self.directive);
+        shrink_opt_str(&mut self.leading_trivia);
+        shrink_str(&mut self.contract.signature);
+        shrink_str(&mut self.body);
+        if self.previous_names.capacity() > self.previous_names.len() {
+            self.previous_names.shrink_to_fit();
+        }
+        if self.contract.behavior_tags.capacity() > self.contract.behavior_tags.len() {
+            self.contract.behavior_tags.shrink_to_fit();
+        }
+        if self.contract.signature_spans.capacity() > self.contract.signature_spans.len() {
+            self.contract.signature_spans.shrink_to_fit();
+        }
+        if self.edges.capacity() > self.edges.len() {
+            self.edges.shrink_to_fit();
+        }
+        if self.external_imports.capacity() > self.external_imports.len() {
+            self.external_imports.shrink_to_fit();
+        }
+        if self.symbol_spans.capacity() > self.symbol_spans.len() {
+            self.symbol_spans.shrink_to_fit();
+        }
+        if self.assumptions.capacity() > self.assumptions.len() {
+            self.assumptions.shrink_to_fit();
+        }
+        if let Some(ref mut layout) = self.source_layout {
+            shrink_str(&mut layout.prefix);
+            shrink_str(&mut layout.suffix);
+            shrink_opt_str(&mut layout.file_header);
+            shrink_opt_str(&mut layout.header_sep);
+            shrink_opt_str(&mut layout.file_suffix);
+            if layout.module_node_ids.capacity() > layout.module_node_ids.len() {
+                layout.module_node_ids.shrink_to_fit();
+            }
+            if layout.import_deps.capacity() > layout.import_deps.len() {
+                layout.import_deps.shrink_to_fit();
+            }
+        }
+    }
+
     pub fn projection(&self) -> NodeProjection {
         NodeProjection {
             file_path: self.file_path.clone(),

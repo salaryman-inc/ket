@@ -8,7 +8,17 @@ use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const IDLE: Duration = Duration::from_secs(60);
+const DEFAULT_IDLE_SECS: u64 = 10;
+
+fn idle_timeout() -> Duration {
+    std::env::var("KET_WORKER_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or_else(
+            || Duration::from_secs(DEFAULT_IDLE_SECS),
+            Duration::from_secs,
+        )
+}
 
 /// Hard ceiling for reassembling a single chunked declaration so a misbehaving plugin
 /// cannot exhaust host memory across `plugin/parse_next` pages.
@@ -137,15 +147,29 @@ struct Worker {
 pub(super) struct Session(Arc<Mutex<Option<Worker>>>, OnceLock<()>);
 
 impl Session {
+    pub(super) fn retire_if_idle(&self) -> bool {
+        let Ok(mut guard) = self.0.try_lock() else {
+            return false;
+        };
+        guard.take().is_some()
+    }
+
+    pub(super) fn has_live_worker(&self) -> bool {
+        self.0
+            .try_lock()
+            .map_or(true, |guard| guard.is_some())
+    }
+
     fn take_or_spawn(
         &self,
         guard: &mut Option<Worker>,
         adapter: &ExternalPluginAdapter,
         policy: &SandboxPolicy,
     ) -> Result<Worker, String> {
+        let idle = idle_timeout();
         if let Some(old) = guard
             .take()
-            .filter(|w| &w.policy == policy && w.last.elapsed() < IDLE && w.launcher.alive())
+            .filter(|w| &w.policy == policy && w.last.elapsed() < idle && w.launcher.alive())
         {
             return Ok(old);
         }
@@ -160,19 +184,20 @@ impl Session {
         self.1.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
             std::thread::spawn(move || {
-                let mut wait = IDLE;
+                let mut wait = idle_timeout().max(Duration::from_millis(250));
                 loop {
                     std::thread::sleep(wait);
                     let Some(slot) = weak.upgrade() else { break };
                     let Ok(mut guard) = slot.lock() else { break };
+                    let idle = idle_timeout();
                     let Some(worker) = guard.as_ref() else {
-                        wait = IDLE;
+                        wait = idle.max(Duration::from_millis(250));
                         continue;
                     };
-                    wait = IDLE.saturating_sub(worker.last.elapsed());
+                    wait = idle.saturating_sub(worker.last.elapsed());
                     if wait.is_zero() {
                         guard.take();
-                        wait = IDLE;
+                        wait = idle.max(Duration::from_millis(250));
                     }
                 }
             });
@@ -262,7 +287,8 @@ impl Session {
         }
         worker.last = Instant::now();
         let telemetry = worker.child.telemetry().clone();
-        if !policy.bypass_verification_cache && !policy.has_redactions() {
+        if !idle_timeout().is_zero() && !policy.bypass_verification_cache && !policy.has_redactions()
+        {
             *guard = Some(worker);
         }
         Ok((result, telemetry))
@@ -373,9 +399,7 @@ impl Session {
         worker.last = Instant::now();
 
         let telemetry = worker.child.telemetry().clone();
-        if !policy.bypass_verification_cache && !policy.has_redactions() {
-            *guard = Some(worker);
-        }
+        drop(worker);
         Ok(telemetry)
     }
 }

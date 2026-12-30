@@ -1421,7 +1421,7 @@ impl SemanticGraph {
     fn build_parallel_from_arcs(list: Vec<Arc<SemanticNode>>) -> Self {
         let workers = thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(16)
+            .min(8)
             .min(list.len().max(1));
         let mut shards: [Vec<Vec<PrehashedMerkleEntry<SemanticNode>>>; 16] =
             std::array::from_fn(|_| Vec::new());
@@ -1646,6 +1646,24 @@ impl SemanticGraph {
         let _ = self.reverse_edges_index();
     }
 
+    /// Release lazily materialized secondary indexes (`by_module`, `by_name`, `reverse_edges`)
+    /// so initialization-only traversals do not retain derived index tries across clones.
+    pub fn clear_lazy_indexes(&mut self) {
+        self.by_module = LazyIndex::uninitialized();
+        self.by_name = LazyIndex::uninitialized();
+        self.reverse_edges = LazyIndex::uninitialized();
+    }
+
+    /// Report whether each lazy secondary index (`by_module`, `by_name`, `reverse_edges`) is
+    /// currently materialized.
+    pub fn lazy_index_state(&self) -> (bool, bool, bool) {
+        (
+            self.by_module.get_if_init().is_some(),
+            self.by_name.get_if_init().is_some(),
+            self.reverse_edges.get_if_init().is_some(),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn has_initialized_reverse_edges(&self) -> bool {
         self.reverse_edges.get_if_init().is_some()
@@ -1853,7 +1871,8 @@ impl SemanticGraph {
         let mut edges_added = 0usize;
         let mut dirty = false;
 
-        for node in added_nodes {
+        for mut node in added_nodes {
+            node.compact();
             let kh = MerkleNodeMap::<SemanticNode>::key_hash(&node.id);
             if let Some(old) = self.nodes.get_arc_with_hash(&node.id, &kh) {
                 self.update_indexes_for_replace(&old, &node);
@@ -1925,6 +1944,7 @@ impl SemanticGraph {
                             &node.assumptions,
                         );
                     }
+                    node.compact();
                     self.nodes.insert_dirty_with_hash(&id, kh, node);
                     dirty = true;
                 }

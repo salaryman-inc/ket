@@ -5,8 +5,8 @@ mod session;
 use crate::python::python_interpreter_in;
 use crate::registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
-    LanguageBindRequest, LanguageBindResult, LanguageIngestNodes, LanguageIngestOutput,
-    PolyglotResourceLinkResult,
+    LanguageBindRequest, LanguageBindResult, LanguageIngestArcs, LanguageIngestNodes,
+    LanguageIngestOutput, PolyglotResourceLinkResult,
 };
 use crate::sandbox::{run_sandboxed_stdio_with_policy, SandboxPolicy};
 use ket_core::{
@@ -183,6 +183,16 @@ impl ExternalPluginAdapter {
     /// Return the explicitly configured leading runtime arguments.
     pub fn runtime_args(&self) -> &[String] {
         &self.runtime_args
+    }
+
+    /// Retire this adapter's cached worker process if it is currently idle.
+    pub fn retire_idle_worker(&self) -> bool {
+        self.session.retire_if_idle()
+    }
+
+    /// Report whether this adapter currently has a live worker child process.
+    pub fn has_live_worker(&self) -> bool {
+        self.session.has_live_worker()
     }
 
     /// Return the effective runtime executable and leading arguments used to launch this plugin
@@ -762,106 +772,24 @@ fn build_minimal_bind_subgraph(
     SemanticGraph::new(selected.into_values())
 }
 
-impl LanguageAdapter for ExternalPluginAdapter {
-    fn source_worker(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<Self>> {
-        Some(self)
-    }
-    fn propose_merge(
-        &self,
-        base: &str,
-        writers: &[&str],
-    ) -> Result<Option<crate::source_merge::Proposal>, String> {
-        let caps = self.capabilities()?;
-        if caps.protocol != V2 || caps.structural_merge.as_deref() != Some("ket.merge/v1") {
-            return Ok(None);
-        }
-        let (v, _) = self.invoke_rpc(
-            "plugin/merge",
-            &json!({"protocol":"ket.merge/v1","base":base,"variants":writers}),
-            None,
-        )?;
-        serde_json::from_value(v)
-            .map(Some)
-            .map_err(|e| e.to_string())
-    }
-
-    fn discover_tests(&self, graph: &SemanticGraph) -> Result<Vec<TestCase>, String> {
-        let caps = self.capabilities()?;
-        if self.id() == "blood" && caps.source_model.as_deref() == Some("ket.source/v1") {
-            return crate::BloodLanguageAdapter.discover_tests(graph);
-        }
-        if caps.protocol != V2 || !caps.discover_tests {
-            return Ok(vec![]);
-        }
-        let nodes = graph
-            .nodes
-            .values()
-            .filter(|n| n.language == self.pin.id)
-            .collect::<Vec<_>>();
-        let (v, _) = self.invoke_rpc("plugin/discover_tests", &json!({"nodes":nodes}), None)?;
-        let cases: Vec<TestCase> =
-            serde_json::from_value(v["cases"].clone()).map_err(|e| e.to_string())?;
-        let mut ids = BTreeSet::new();
-        for case in &cases {
-            if graph
-                .get_node(&case.node_id)
-                .is_none_or(|n| n.language != self.pin.id)
-                || !case.witness.id.starts_with(&format!("{}:", self.pin.id))
-                || !ids.insert(&case.witness.id)
-            {
-                return Err("Invalid plugin test identity".into());
-            }
-        }
-        Ok(cases)
-    }
-
-    fn id(&self) -> &str {
-        &self.pin.id
-    }
-
-    fn extensions(&self) -> Vec<&str> {
-        self.pin.extensions.iter().map(String::as_str).collect()
-    }
-
-    fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
-        crate::registry::ingest_adapter(self, source_dir)
-    }
-
-    fn ingest_files(
+impl ExternalPluginAdapter {
+    fn ingest_files_streaming<F>(
         &self,
         source_dir: &Path,
         files: &[PathBuf],
-    ) -> Result<LanguageIngestOutput, String> {
-        let out = self.ingest_files_nodes(source_dir, files)?;
-        let count = out.nodes.len();
-        let graph = SemanticGraph::new(out.nodes).with_project_root(source_dir);
-        if graph.nodes.len() != count {
-            return Err("Ambiguous duplicate declaration identity".into());
-        }
-        Ok(LanguageIngestOutput {
-            nodes_extracted: graph.nodes.len(),
-            graph,
-            files_ingested: out.files_ingested,
-            assets_ingested: out.assets_ingested,
-            edges_resolved: out.edges_resolved,
-            modules: out.modules,
-        })
-    }
-
-    fn ingest_files_nodes(
-        &self,
-        source_dir: &Path,
-        files: &[PathBuf],
-    ) -> Result<LanguageIngestNodes, String> {
+        mut on_node: F,
+    ) -> Result<(usize, Vec<ModuleName>), String>
+    where
+        F: FnMut(SemanticNode),
+    {
         const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 2 * 1024 * 1024;
         const MAX_PARSE_CHUNK_FILES: usize = 256;
 
         let caps = self.capabilities()?;
         let model = caps.source_model.as_deref() == Some("ket.source/v1");
-        let mut nodes = Vec::new();
         let mut total_edges = 0usize;
         let mut modules = BTreeSet::new();
-        let mut seen_ids: std::collections::HashMap<NodeId, String> =
+        let mut seen_ids: std::collections::HashMap<std::sync::Arc<str>, usize> =
             std::collections::HashMap::with_capacity(files.len() * 4);
 
         let module_for = |abs: &Path, rel: &str| {
@@ -874,11 +802,17 @@ impl LanguageAdapter for ExternalPluginAdapter {
         };
 
         let mut accept_typed_results =
-            |entries: &[(String, String)], results: Vec<Vec<SemanticNode>>| -> Result<(), String> {
+            |file_offset: usize,
+             entries: &[(String, String)],
+             results: Vec<Vec<SemanticNode>>|
+             -> Result<(), String> {
                 if entries.len() != results.len() {
                     return Err("Malformed source batch".into());
                 }
-                for ((rel, module), file_nodes) in entries.iter().zip(results) {
+                for (local_idx, ((rel, module), file_nodes)) in
+                    entries.iter().zip(results).enumerate()
+                {
+                    let global_idx = file_offset + local_idx;
                     for mut node in file_nodes {
                         if node.language.is_empty() {
                             node.language.clone_from(&self.pin.id);
@@ -899,15 +833,21 @@ impl LanguageAdapter for ExternalPluginAdapter {
                                 node.id, rel, node.language, node.file_path, node.module, module
                             ));
                         }
-                        if let Some(prev_file) = seen_ids.insert(node.id.clone(), rel.clone()) {
+                        if let Some(prev_idx) =
+                            seen_ids.insert(std::sync::Arc::from(node.id.as_str()), global_idx)
+                        {
+                            let prev_file = rel_posix(source_dir, &files[prev_idx]);
                             return Err(format!(
                                 "Ambiguous duplicate declaration identity '{}' in '{}' (conflicts with '{}')",
                                 node.id, rel, prev_file
                             ));
                         }
-                        modules.insert(node.module.clone());
+                        if !modules.contains(&node.module) {
+                            modules.insert(node.module.clone());
+                        }
                         total_edges += node.edges.len();
-                        nodes.push(node);
+                        node.compact();
+                        on_node(node);
                     }
                 }
                 Ok(())
@@ -1065,7 +1005,13 @@ impl LanguageAdapter for ExternalPluginAdapter {
                     let params_json = session::serialize_staged_chunk_params(meta, &sources)?;
                     Ok((paths, params_json))
                 },
-                |chunk_idx, parsed| accept_typed_results(&chunk_meta_ref[chunk_idx], parsed),
+                |chunk_idx, parsed| {
+                    accept_typed_results(
+                        chunk_ranges_ref[chunk_idx].0,
+                        &chunk_meta_ref[chunk_idx],
+                        parsed,
+                    )
+                },
             )?;
         } else {
             let mut entries = Vec::with_capacity(files.len());
@@ -1106,16 +1052,136 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 })?;
                 typed_results.push(parsed.nodes);
             }
-            accept_typed_results(&entries, typed_results)?;
+            accept_typed_results(0, &entries, typed_results)?;
         }
 
+        Ok((total_edges, modules.into_iter().collect()))
+    }
+}
+
+impl LanguageAdapter for ExternalPluginAdapter {
+    fn source_worker(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<Self>> {
+        Some(self)
+    }
+    fn propose_merge(
+        &self,
+        base: &str,
+        writers: &[&str],
+    ) -> Result<Option<crate::source_merge::Proposal>, String> {
+        let caps = self.capabilities()?;
+        if caps.protocol != V2 || caps.structural_merge.as_deref() != Some("ket.merge/v1") {
+            return Ok(None);
+        }
+        let (v, _) = self.invoke_rpc(
+            "plugin/merge",
+            &json!({"protocol":"ket.merge/v1","base":base,"variants":writers}),
+            None,
+        )?;
+        serde_json::from_value(v)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn discover_tests(&self, graph: &SemanticGraph) -> Result<Vec<TestCase>, String> {
+        let caps = self.capabilities()?;
+        if self.id() == "blood" && caps.source_model.as_deref() == Some("ket.source/v1") {
+            return crate::BloodLanguageAdapter.discover_tests(graph);
+        }
+        if caps.protocol != V2 || !caps.discover_tests {
+            return Ok(vec![]);
+        }
+        let nodes = graph
+            .nodes
+            .values()
+            .filter(|n| n.language == self.pin.id)
+            .collect::<Vec<_>>();
+        let (v, _) = self.invoke_rpc("plugin/discover_tests", &json!({"nodes":nodes}), None)?;
+        let cases: Vec<TestCase> =
+            serde_json::from_value(v["cases"].clone()).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        for case in &cases {
+            if graph
+                .get_node(&case.node_id)
+                .is_none_or(|n| n.language != self.pin.id)
+                || !case.witness.id.starts_with(&format!("{}:", self.pin.id))
+                || !ids.insert(&case.witness.id)
+            {
+                return Err("Invalid plugin test identity".into());
+            }
+        }
+        Ok(cases)
+    }
+
+    fn id(&self) -> &str {
+        &self.pin.id
+    }
+
+    fn extensions(&self) -> Vec<&str> {
+        self.pin.extensions.iter().map(String::as_str).collect()
+    }
+
+    fn ingest(&self, source_dir: &Path) -> Result<LanguageIngestOutput, String> {
+        crate::registry::ingest_adapter(self, source_dir)
+    }
+
+    fn ingest_files(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestOutput, String> {
+        let out = self.ingest_files_arcs(source_dir, files)?;
+        let count = out.nodes.len();
+        let graph = SemanticGraph::from_arcs(out.nodes).with_project_root(source_dir);
+        if graph.nodes.len() != count {
+            return Err("Ambiguous duplicate declaration identity".into());
+        }
+        Ok(LanguageIngestOutput {
+            nodes_extracted: graph.nodes.len(),
+            graph,
+            files_ingested: out.files_ingested,
+            assets_ingested: out.assets_ingested,
+            edges_resolved: out.edges_resolved,
+            modules: out.modules,
+        })
+    }
+
+    fn ingest_files_nodes(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestNodes, String> {
+        let mut nodes = Vec::new();
+        let (edges_resolved, modules) =
+            self.ingest_files_streaming(source_dir, files, |node| nodes.push(node))?;
         Ok(LanguageIngestNodes {
             nodes,
             files_ingested: files.len(),
             assets_ingested: 0,
-            edges_resolved: total_edges,
-            modules: modules.into_iter().collect(),
+            edges_resolved,
+            modules,
         })
+    }
+
+    fn ingest_files_arcs(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestArcs, String> {
+        let mut nodes = Vec::new();
+        let (edges_resolved, modules) = self.ingest_files_streaming(source_dir, files, |node| {
+            nodes.push(std::sync::Arc::new(node));
+        })?;
+        Ok(LanguageIngestArcs {
+            nodes,
+            files_ingested: files.len(),
+            assets_ingested: 0,
+            edges_resolved,
+            modules,
+        })
+    }
+
+    fn retire_idle_worker(&self) -> bool {
+        Self::retire_idle_worker(self)
     }
 
     fn bind_edit(

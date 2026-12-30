@@ -1044,6 +1044,15 @@ impl BaseSegment {
     /// Build a [`BaseSegment`] from `graph`, parallelizing per-node trigram extraction across CPU
     /// cores when the graph exceeds `PARALLEL_BUILD_THRESHOLD`.
     fn build(graph: &SemanticGraph) -> Self {
+        const fn varint_u32_len(mut value: u32) -> usize {
+            let mut len = 1usize;
+            while value >= 0x80 {
+                value >>= 7;
+                len += 1;
+            }
+            len
+        }
+
         struct ChunkPosting {
             count: u32,
             first_doc: u32,
@@ -1226,13 +1235,6 @@ impl BaseSegment {
             })
         };
 
-        let mut string_arena: Vec<u8> = Vec::with_capacity(doc_count * 48);
-        let intern_str = |arena: &mut Vec<u8>, s: &str| -> (u32, u32) {
-            let off = arena.len() as u32;
-            arena.extend_from_slice(s.as_bytes());
-            (off, s.len() as u32)
-        };
-
         let mut raw_docs: Vec<RawDocInfo> = Vec::with_capacity(doc_count);
         let mut chunk_postings: Vec<HashMap<u32, ChunkPosting>> = Vec::with_capacity(chunks.len());
         for ch in chunks {
@@ -1295,6 +1297,30 @@ impl BaseSegment {
             deps.sort_unstable();
             deps.dedup();
         }
+
+        let exact_arena_len: usize = mod_groups
+            .keys()
+            .map(|(mod_slash, raw_mod)| {
+                raw_mod.len()
+                    + if mod_slash == raw_mod {
+                        0
+                    } else {
+                        mod_slash.len()
+                    }
+            })
+            .sum::<usize>()
+            + file_groups.keys().map(String::len).sum::<usize>()
+            + scope_intern.keys().map(String::len).sum::<usize>()
+            + sorted_nodes
+                .iter()
+                .map(|node| node.id.len() + node.name.len())
+                .sum::<usize>();
+        let mut string_arena: Vec<u8> = Vec::with_capacity(exact_arena_len);
+        let intern_str = |arena: &mut Vec<u8>, s: &str| -> (u32, u32) {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(s.as_bytes());
+            (off, s.len() as u32)
+        };
 
         let mut modules: Vec<ModuleBucket> = Vec::with_capacity(mod_groups.len());
         let mut module_doc_ids: Vec<u32> = Vec::with_capacity(doc_count);
@@ -1371,6 +1397,10 @@ impl BaseSegment {
                 flags: info.flags,
             });
         }
+        drop(raw_docs);
+        drop(doc_module_idx);
+        drop(doc_file_idx);
+        drop(doc_scope_idx);
 
         let mut all_trigrams: Vec<u32> = if chunk_postings.len() == 1 {
             chunk_postings[0].keys().copied().collect()
@@ -1385,9 +1415,38 @@ impl BaseSegment {
         };
         all_trigrams.sort_unstable();
 
+        let mut total_bitset_trigrams = 0usize;
+        let mut total_posting_bytes = 0usize;
+        for &tg in &all_trigrams {
+            let mut total_count = 0u32;
+            for map in &chunk_postings {
+                if let Some(cp) = map.get(&tg) {
+                    total_count += cp.count;
+                }
+            }
+            let use_bitset =
+                doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
+            if use_bitset {
+                total_bitset_trigrams += 1;
+            } else {
+                let mut prev_last: Option<u32> = None;
+                for map in &chunk_postings {
+                    if let Some(cp) = map.get(&tg) {
+                        let first_delta = match prev_last {
+                            None => cp.first_doc,
+                            Some(prev) => cp.first_doc - prev,
+                        };
+                        total_posting_bytes += varint_u32_len(first_delta) + cp.tail_bytes.len();
+                        prev_last = Some(cp.last_doc);
+                    }
+                }
+            }
+        }
+
         let mut trigram_entries: Vec<TrigramEntry> = Vec::with_capacity(all_trigrams.len());
-        let mut posting_bytes: Vec<u8> = Vec::new();
-        let mut bitset_words: Vec<u64> = Vec::new();
+        let mut posting_bytes: Vec<u8> = Vec::with_capacity(total_posting_bytes);
+        let mut bitset_words: Vec<u64> =
+            Vec::with_capacity(total_bitset_trigrams.saturating_mul(bitset_word_len));
 
         for tg in all_trigrams {
             let mut total_count = 0u32;
@@ -1449,9 +1508,19 @@ impl BaseSegment {
 
         drop(chunk_postings);
         string_arena.shrink_to_fit();
+        docs.shrink_to_fit();
+        modules.shrink_to_fit();
+        module_doc_ids.shrink_to_fit();
+        files.shrink_to_fit();
+        file_doc_ids.shrink_to_fit();
+        scopes.shrink_to_fit();
+        render_error_docs.shrink_to_fit();
         trigram_entries.shrink_to_fit();
         posting_bytes.shrink_to_fit();
         bitset_words.shrink_to_fit();
+
+        let opaque_scope_indices: Vec<u32> = opaque_scopes_set.into_iter().collect();
+        let secret_scope_indices: Vec<u32> = secret_scopes_set.into_iter().collect();
 
         let doc_nodes_lock = OnceLock::new();
         let _ = doc_nodes_lock.set(sorted_nodes.into_iter().map(Some).collect());
@@ -1465,8 +1534,8 @@ impl BaseSegment {
             files,
             file_doc_ids,
             scopes,
-            opaque_scope_indices: opaque_scopes_set.into_iter().collect(),
-            secret_scope_indices: secret_scopes_set.into_iter().collect(),
+            opaque_scope_indices,
+            secret_scope_indices,
             opaque_doc_count,
             render_error_docs,
             body_only_sig_dependents,
@@ -1558,66 +1627,133 @@ impl BaseSegment {
     }
 
     fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        let estimated = self.string_arena.len()
-            + self.docs.len() * 33
-            + self.module_doc_ids.len() * 4
-            + self.file_doc_ids.len() * 4
-            + self.trigram_entries.len() * 21
-            + self.posting_bytes.len()
-            + self.bitset_words.len() * 8
-            + 1024;
-        let mut raw_payload = Vec::with_capacity(estimated);
-        self.write_payload(&mut raw_payload)
-            .map_err(|e| format!("Encode search index {}: {e}", path.display()))?;
+        const STREAM_BATCH_BLOCKS: usize = 8;
+        type CompressedBlock = (Vec<u8>, u32);
 
-        let slices: Vec<&[u8]> = if raw_payload.is_empty() {
-            Vec::new()
-        } else {
-            raw_payload.chunks(SEARCH_ZSTD_BLOCK_BYTES).collect()
-        };
-        let workers = thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(MAX_BUILD_THREADS)
-            .min(slices.len().max(1));
+        struct StreamingBlockCompressor {
+            workers: usize,
+            pending: Vec<Vec<u8>>,
+            current: Vec<u8>,
+            compressed_blocks: Vec<CompressedBlock>,
+            uncompressed_len: u64,
+            error: Option<String>,
+        }
 
-        let compressed_blocks: Vec<(Vec<u8>, u32)> = if workers <= 1 {
-            slices
-                .iter()
-                .map(|slice| {
-                    let comp = ket_lang::zstd_compress_block(slice, SEARCH_ZSTD_LEVEL)?;
-                    Ok::<_, String>((comp, slice.len() as u32))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let chunk_size = slices.len().div_ceil(workers);
-            thread::scope(|scope| {
-                let handles: Vec<_> = slices
-                    .chunks(chunk_size)
-                    .map(|worker_slices| {
-                        scope.spawn(move || {
-                            worker_slices
-                                .iter()
-                                .map(|slice| {
-                                    let comp =
-                                        ket_lang::zstd_compress_block(slice, SEARCH_ZSTD_LEVEL)?;
-                                    Ok::<_, String>((comp, slice.len() as u32))
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                    })
-                    .collect();
-                let mut all = Vec::with_capacity(slices.len());
-                for handle in handles {
-                    let part = handle
-                        .join()
-                        .map_err(|_| "Search index compression thread panicked".to_string())??;
-                    all.extend(part);
+        impl StreamingBlockCompressor {
+            fn new() -> Self {
+                let workers = thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(MAX_BUILD_THREADS);
+                Self {
+                    workers,
+                    pending: Vec::with_capacity(STREAM_BATCH_BLOCKS),
+                    current: Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES),
+                    compressed_blocks: Vec::new(),
+                    uncompressed_len: 0,
+                    error: None,
                 }
-                Ok::<_, String>(all)
-            })?
-        };
-        let uncompressed_len = raw_payload.len() as u64;
-        drop(raw_payload);
+            }
+
+            fn flush_batch(&mut self) -> io::Result<()> {
+                if self.pending.is_empty() {
+                    return Ok(());
+                }
+                let batch = std::mem::take(&mut self.pending);
+                let workers = self.workers.min(batch.len());
+                let res: Result<Vec<CompressedBlock>, String> = if workers <= 1 {
+                    batch
+                        .iter()
+                        .map(|block| {
+                            let comp = ket_lang::zstd_compress_block(block, SEARCH_ZSTD_LEVEL)?;
+                            Ok((comp, block.len() as u32))
+                        })
+                        .collect()
+                } else {
+                    let chunk_size = batch.len().div_ceil(workers);
+                    thread::scope(|scope| {
+                        let handles: Vec<_> = batch
+                            .chunks(chunk_size)
+                            .map(|worker_blocks| {
+                                scope.spawn(move || {
+                                    worker_blocks
+                                        .iter()
+                                        .map(|block| {
+                                            let comp = ket_lang::zstd_compress_block(
+                                                block,
+                                                SEARCH_ZSTD_LEVEL,
+                                            )?;
+                                            Ok::<_, String>((comp, block.len() as u32))
+                                        })
+                                        .collect::<Result<Vec<_>, _>>()
+                                })
+                            })
+                            .collect();
+                        let mut all = Vec::with_capacity(batch.len());
+                        for handle in handles {
+                            let part = handle.join().map_err(|_| {
+                                "Search index compression thread panicked".to_string()
+                            })??;
+                            all.extend(part);
+                        }
+                        Ok(all)
+                    })
+                };
+                match res {
+                    Ok(blocks) => {
+                        self.compressed_blocks.extend(blocks);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        Err(io::Error::other("search index block compression failed"))
+                    }
+                }
+            }
+
+            fn finish(mut self) -> Result<(Vec<CompressedBlock>, u64), String> {
+                if !self.current.is_empty() {
+                    let last = std::mem::take(&mut self.current);
+                    self.pending.push(last);
+                }
+                if self.flush_batch().is_err() {
+                    return Err(self
+                        .error
+                        .unwrap_or_else(|| "Search index block compression failed".to_string()));
+                }
+                Ok((self.compressed_blocks, self.uncompressed_len))
+            }
+        }
+
+        impl Write for StreamingBlockCompressor {
+            fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+                let total = buf.len();
+                self.uncompressed_len = self.uncompressed_len.saturating_add(total as u64);
+                while !buf.is_empty() {
+                    let space = SEARCH_ZSTD_BLOCK_BYTES - self.current.len();
+                    let take = space.min(buf.len());
+                    self.current.extend_from_slice(&buf[..take]);
+                    buf = &buf[take..];
+                    if self.current.len() == SEARCH_ZSTD_BLOCK_BYTES {
+                        let next_buf = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
+                        let full = std::mem::replace(&mut self.current, next_buf);
+                        self.pending.push(full);
+                        if self.pending.len() >= STREAM_BATCH_BLOCKS {
+                            self.flush_batch()?;
+                        }
+                    }
+                }
+                Ok(total)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut encoder = StreamingBlockCompressor::new();
+        self.write_payload(&mut encoder)
+            .map_err(|e| format!("Encode search index {}: {e}", path.display()))?;
+        let (compressed_blocks, uncompressed_len) = encoder.finish()?;
 
         write_hashed_atomic(path, |w| {
             w.write_all(INDEX_MAGIC)?;
@@ -1654,177 +1790,333 @@ impl BaseSegment {
     }
 
     fn load_from_file_v2(path: &Path) -> Option<Self> {
-        let raw = fs::read(path).ok()?;
-        if raw.len() < 32 + 32 {
+        const STREAM_BATCH_BLOCKS: usize = 8;
+
+        struct V2BlockStream {
+            file: File,
+            hasher: ket_crypto::FastSha256,
+            block_specs: Vec<(usize, usize)>,
+            next_block: usize,
+            use_zstd: bool,
+            workers: usize,
+            remaining_uncompressed: usize,
+            batch_buf: Vec<u8>,
+            batch_pos: usize,
+        }
+
+        impl V2BlockStream {
+            fn refill(&mut self) -> Option<()> {
+                self.batch_buf.clear();
+                self.batch_pos = 0;
+                if self.next_block >= self.block_specs.len() {
+                    return None;
+                }
+                let batch_end = (self.next_block + STREAM_BATCH_BLOCKS).min(self.block_specs.len());
+                let slice = &self.block_specs[self.next_block..batch_end];
+                self.next_block = batch_end;
+
+                let mut comp_total = 0usize;
+                let mut raw_total = 0usize;
+                for &(clen, rlen) in slice {
+                    comp_total = comp_total.checked_add(clen)?;
+                    raw_total = raw_total.checked_add(rlen)?;
+                }
+
+                let mut comp_buf = vec![0u8; comp_total];
+                self.file.read_exact(&mut comp_buf).ok()?;
+                self.hasher.update(&comp_buf);
+
+                if !self.use_zstd {
+                    if comp_total != raw_total {
+                        return None;
+                    }
+                    self.batch_buf = comp_buf;
+                    return Some(());
+                }
+
+                let mut ranges = Vec::with_capacity(slice.len());
+                let mut c_off = 0usize;
+                let mut r_off = 0usize;
+                for &(clen, rlen) in slice {
+                    ranges.push((c_off, c_off + clen, r_off, r_off + rlen));
+                    c_off += clen;
+                    r_off += rlen;
+                }
+
+                self.batch_buf.resize(raw_total, 0);
+                let workers = self.workers.min(ranges.len());
+                let decomp_ok = if workers <= 1 {
+                    let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new() else {
+                        return None;
+                    };
+                    let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
+                    let mut ok = true;
+                    for &(cs, ce, rs, re) in &ranges {
+                        if decompressor
+                            .decompress_into(&comp_buf[cs..ce], &mut scratch, re - rs)
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        self.batch_buf[rs..re].copy_from_slice(&scratch);
+                    }
+                    ok
+                } else {
+                    let chunk_size = ranges.len().div_ceil(workers);
+                    let comp_ref = comp_buf.as_slice();
+                    let mut dst_rest = self.batch_buf.as_mut_slice();
+                    thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers);
+                        for specs in ranges.chunks(chunk_size) {
+                            let base_raw = specs[0].2;
+                            let end_raw = specs[specs.len() - 1].3;
+                            let (dst_chunk, next_rest) = dst_rest.split_at_mut(end_raw - base_raw);
+                            dst_rest = next_rest;
+                            handles.push(scope.spawn(move || -> bool {
+                                let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new()
+                                else {
+                                    return false;
+                                };
+                                let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
+                                for &(cs, ce, rs, re) in specs {
+                                    let ls = rs - base_raw;
+                                    let le = re - base_raw;
+                                    if decompressor
+                                        .decompress_into(&comp_ref[cs..ce], &mut scratch, le - ls)
+                                        .is_err()
+                                    {
+                                        return false;
+                                    }
+                                    dst_chunk[ls..le].copy_from_slice(&scratch);
+                                }
+                                true
+                            }));
+                        }
+                        let mut all_ok = true;
+                        for h in handles {
+                            if !h.join().unwrap_or(false) {
+                                all_ok = false;
+                            }
+                        }
+                        all_ok
+                    })
+                };
+                if !decomp_ok {
+                    return None;
+                }
+                Some(())
+            }
+
+            const fn remaining(&self) -> usize {
+                self.remaining_uncompressed
+            }
+
+            fn read_exact_bytes(&mut self, mut dst: &mut [u8]) -> Option<()> {
+                if dst.len() > self.remaining_uncompressed {
+                    return None;
+                }
+                self.remaining_uncompressed -= dst.len();
+                while !dst.is_empty() {
+                    if self.batch_pos >= self.batch_buf.len() {
+                        self.refill()?;
+                    }
+                    let avail = self.batch_buf.len() - self.batch_pos;
+                    let take = avail.min(dst.len());
+                    dst[..take]
+                        .copy_from_slice(&self.batch_buf[self.batch_pos..self.batch_pos + take]);
+                    self.batch_pos += take;
+                    dst = &mut dst[take..];
+                }
+                Some(())
+            }
+
+            fn read_u32(&mut self) -> Option<u32> {
+                let mut b = [0u8; 4];
+                self.read_exact_bytes(&mut b)?;
+                Some(u32::from_le_bytes(b))
+            }
+
+            fn read_u64(&mut self) -> Option<u64> {
+                let mut b = [0u8; 8];
+                self.read_exact_bytes(&mut b)?;
+                Some(u64::from_le_bytes(b))
+            }
+
+            fn read_vec(&mut self, len: usize) -> Option<Vec<u8>> {
+                if len > self.remaining_uncompressed {
+                    return None;
+                }
+                let mut out = vec![0u8; len];
+                self.read_exact_bytes(&mut out)?;
+                Some(out)
+            }
+
+            fn read_string(&mut self) -> Option<String> {
+                let len = self.read_u32()? as usize;
+                let bytes = self.read_vec(len)?;
+                String::from_utf8(bytes).ok()
+            }
+
+            fn read_u32_vec(&mut self) -> Option<Vec<u32>> {
+                let len = self.read_u32()? as usize;
+                let byte_len = len.checked_mul(4)?;
+                if byte_len > self.remaining_uncompressed {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                let mut buf = [0u8; 4096];
+                let mut left = len;
+                while left > 0 {
+                    let count = left.min(buf.len() / 4);
+                    let bytes = &mut buf[..count * 4];
+                    self.read_exact_bytes(bytes)?;
+                    for chunk in bytes.as_chunks::<4>().0 {
+                        out.push(u32::from_le_bytes(*chunk));
+                    }
+                    left -= count;
+                }
+                Some(out)
+            }
+
+            fn read_u64_vec(&mut self, len: usize) -> Option<Vec<u64>> {
+                let byte_len = len.checked_mul(8)?;
+                if byte_len > self.remaining_uncompressed {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                let mut buf = [0u8; 4096];
+                let mut left = len;
+                while left > 0 {
+                    let count = left.min(buf.len() / 8);
+                    let bytes = &mut buf[..count * 8];
+                    self.read_exact_bytes(bytes)?;
+                    for chunk in bytes.as_chunks::<8>().0 {
+                        out.push(u64::from_le_bytes(*chunk));
+                    }
+                    left -= count;
+                }
+                Some(out)
+            }
+
+            fn verify_trailing_sha256(mut self) -> bool {
+                if self.remaining_uncompressed != 0 || self.next_block != self.block_specs.len() {
+                    return false;
+                }
+                let mut expected = [0u8; 32];
+                if self.file.read_exact(&mut expected).is_err() {
+                    return false;
+                }
+                let mut extra = [0u8; 1];
+                if self.file.read(&mut extra).unwrap_or(1) != 0 {
+                    return false;
+                }
+                self.hasher.finalize() == expected
+            }
+        }
+
+        let mut file = File::open(path).ok()?;
+        let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if file_len < 32 + 32 {
             return None;
         }
-        if &raw[..8] != INDEX_MAGIC {
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header).ok()?;
+        if &header[..8] != INDEX_MAGIC {
             return None;
         }
-        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         if version != BASE_FORMAT_VERSION_V2 {
             return None;
         }
-        let flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let flags = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
         if (flags & !SEARCH_FLAG_ZSTD) != 0 {
             return None;
         }
         let uncompressed_len = usize::try_from(u64::from_le_bytes([
-            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
         ]))
         .ok()?;
         if uncompressed_len > MAX_SEARCH_INDEX_UNCOMPRESSED_BYTES {
             return None;
         }
-        let block_count = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]) as usize;
-        let reserved = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+        let block_count = u32::from_le_bytes([header[24], header[25], header[26], header[27]]) as usize;
+        let reserved = u32::from_le_bytes([header[28], header[29], header[30], header[31]]);
         if reserved != 0 {
             return None;
         }
 
         let table_bytes_len = block_count.checked_mul(8)?;
         let data_start = 32usize.checked_add(table_bytes_len)?;
-        let payload_end = raw.len().checked_sub(32)?;
+        let payload_end = file_len.checked_sub(32)?;
         if data_start > payload_end {
             return None;
         }
 
-        let mut block_specs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(block_count);
+        let mut table_bytes = vec![0u8; table_bytes_len];
+        file.read_exact(&mut table_bytes).ok()?;
+        let mut hasher = ket_crypto::FastSha256::new();
+        hasher.update(&header);
+        hasher.update(&table_bytes);
+
+        let mut block_specs: Vec<(usize, usize)> = Vec::with_capacity(block_count);
         let mut comp_cursor = data_start;
         let mut raw_cursor = 0usize;
-        for chunk in raw[32..data_start].as_chunks::<8>().0 {
+        for chunk in table_bytes.as_chunks::<8>().0 {
             let comp_len = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
             let raw_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
-            let comp_end = comp_cursor.checked_add(comp_len)?;
-            let raw_end = raw_cursor.checked_add(raw_len)?;
-            if comp_end > payload_end || raw_end > uncompressed_len {
+            comp_cursor = comp_cursor.checked_add(comp_len)?;
+            raw_cursor = raw_cursor.checked_add(raw_len)?;
+            if comp_cursor > payload_end || raw_cursor > uncompressed_len {
                 return None;
             }
-            block_specs.push((comp_cursor, comp_end, raw_cursor, raw_end));
-            comp_cursor = comp_end;
-            raw_cursor = raw_end;
+            block_specs.push((comp_len, raw_len));
         }
         if comp_cursor != payload_end || raw_cursor != uncompressed_len {
             return None;
         }
+        drop(table_bytes);
 
-        let expected_sha256 = &raw[payload_end..];
-        let hashed_slice = &raw[..payload_end];
-        let use_zstd = (flags & SEARCH_FLAG_ZSTD) != 0;
-
-        let mut decompressed = vec![0u8; uncompressed_len];
         let workers = thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(MAX_BUILD_THREADS)
-            .min(block_count.max(1));
+            .min(MAX_BUILD_THREADS);
+        let mut r = V2BlockStream {
+            file,
+            hasher,
+            block_specs,
+            next_block: 0,
+            use_zstd: (flags & SEARCH_FLAG_ZSTD) != 0,
+            workers,
+            remaining_uncompressed: uncompressed_len,
+            batch_buf: Vec::new(),
+            batch_pos: 0,
+        };
 
-        let (hash_ok, decomp_ok) = thread::scope(|scope| {
-            let hash_handle =
-                scope.spawn(move || ket_crypto::fast_sha256(hashed_slice).as_slice() == expected_sha256);
-
-            let decomp_ok = if block_specs.is_empty() {
-                true
-            } else if workers <= 1 {
-                let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new() else {
-                    return (false, false);
-                };
-                let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
-                let mut ok = true;
-                for &(cs, ce, rs, re) in &block_specs {
-                    let expected_len = re - rs;
-                    if use_zstd {
-                        if decompressor
-                            .decompress_into(&raw[cs..ce], &mut scratch, expected_len)
-                            .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                        decompressed[rs..re].copy_from_slice(&scratch);
-                    } else if ce - cs == expected_len {
-                        decompressed[rs..re].copy_from_slice(&raw[cs..ce]);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                ok
-            } else {
-                let chunk_size = block_specs.len().div_ceil(workers);
-                let mut dst_rest = decompressed.as_mut_slice();
-                let mut handles = Vec::with_capacity(workers);
-                for specs in block_specs.chunks(chunk_size) {
-                    let base_raw = specs[0].2;
-                    let end_raw = specs[specs.len() - 1].3;
-                    let (dst_chunk, next_rest) = dst_rest.split_at_mut(end_raw - base_raw);
-                    dst_rest = next_rest;
-                    let raw_ref = raw.as_slice();
-                    handles.push(scope.spawn(move || -> bool {
-                        let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new() else {
-                            return false;
-                        };
-                        let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
-                        for &(cs, ce, rs, re) in specs {
-                            let local_s = rs - base_raw;
-                            let local_e = re - base_raw;
-                            let expected_len = local_e - local_s;
-                            if use_zstd {
-                                if decompressor
-                                    .decompress_into(&raw_ref[cs..ce], &mut scratch, expected_len)
-                                    .is_err()
-                                {
-                                    return false;
-                                }
-                                dst_chunk[local_s..local_e].copy_from_slice(&scratch);
-                            } else if ce - cs == expected_len {
-                                dst_chunk[local_s..local_e].copy_from_slice(&raw_ref[cs..ce]);
-                            } else {
-                                return false;
-                            }
-                        }
-                        true
-                    }));
-                }
-                let mut all_ok = true;
-                for h in handles {
-                    if !h.join().unwrap_or(false) {
-                        all_ok = false;
-                    }
-                }
-                all_ok
-            };
-
-            let hash_ok = hash_handle.join().unwrap_or(false);
-            (hash_ok, decomp_ok)
-        });
-        drop(raw);
-        if !hash_ok || !decomp_ok {
-            return None;
-        }
-        Self::parse_from_slice(&decompressed)
-    }
-
-    fn parse_from_slice(data: &[u8]) -> Option<Self> {
-        let mut r = SliceReader::new(data);
         let base_merkle_root = r.read_string()?;
         let doc_count = r.read_u32()? as usize;
         let bitset_word_len = doc_count.div_ceil(64);
         let arena_len = usize::try_from(r.read_u64()?).ok()?;
-        let string_arena = r.read_bytes(arena_len)?.to_vec();
+        let string_arena = r.read_vec(arena_len)?;
         let arena_str = std::str::from_utf8(&string_arena).ok()?;
 
-        let docs_bytes = r.read_bytes(doc_count.checked_mul(33)?)?;
+        let docs_byte_len = doc_count.checked_mul(33)?;
+        if docs_byte_len > r.remaining() {
+            return None;
+        }
         let mut docs = Vec::with_capacity(doc_count);
-        for chunk in docs_bytes.as_chunks::<33>().0 {
-            let node_id_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let node_id_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let name_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            let name_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-            let module_idx = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-            let file_idx = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
-            let kind_bits = u32::from_le_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
-            let scope_idx = u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
-            let flags = chunk[32];
+        let mut doc_chunk = [0u8; 33];
+        for _ in 0..doc_count {
+            r.read_exact_bytes(&mut doc_chunk)?;
+            let node_id_off = u32::from_le_bytes([doc_chunk[0], doc_chunk[1], doc_chunk[2], doc_chunk[3]]);
+            let node_id_len = u32::from_le_bytes([doc_chunk[4], doc_chunk[5], doc_chunk[6], doc_chunk[7]]);
+            let name_off = u32::from_le_bytes([doc_chunk[8], doc_chunk[9], doc_chunk[10], doc_chunk[11]]);
+            let name_len = u32::from_le_bytes([doc_chunk[12], doc_chunk[13], doc_chunk[14], doc_chunk[15]]);
+            let module_idx = u32::from_le_bytes([doc_chunk[16], doc_chunk[17], doc_chunk[18], doc_chunk[19]]);
+            let file_idx = u32::from_le_bytes([doc_chunk[20], doc_chunk[21], doc_chunk[22], doc_chunk[23]]);
+            let kind_bits = u32::from_le_bytes([doc_chunk[24], doc_chunk[25], doc_chunk[26], doc_chunk[27]]);
+            let scope_idx = u32::from_le_bytes([doc_chunk[28], doc_chunk[29], doc_chunk[30], doc_chunk[31]]);
+            let flags_byte = doc_chunk[32];
             check_arena_str_utf8(arena_str, node_id_off, node_id_len)?;
             check_arena_str_utf8(arena_str, name_off, name_len)?;
             docs.push(BaseDocMeta {
@@ -1836,21 +2128,25 @@ impl BaseSegment {
                 file_idx,
                 kind_bits,
                 scope_idx,
-                flags,
+                flags: flags_byte,
             });
         }
 
         let mod_count = r.read_u32()? as usize;
-        let mods_bytes = r.read_bytes(mod_count.checked_mul(25)?)?;
+        if mod_count.checked_mul(25)? > r.remaining() {
+            return None;
+        }
         let mut modules = Vec::with_capacity(mod_count);
-        for chunk in mods_bytes.as_chunks::<25>().0 {
-            let raw_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let raw_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let slash_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            let slash_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-            let doc_ids_off = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
-            let doc_ids_len = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
-            let has_module_acl_nodes = chunk[24] != 0;
+        let mut mod_chunk = [0u8; 25];
+        for _ in 0..mod_count {
+            r.read_exact_bytes(&mut mod_chunk)?;
+            let raw_off = u32::from_le_bytes([mod_chunk[0], mod_chunk[1], mod_chunk[2], mod_chunk[3]]);
+            let raw_len = u32::from_le_bytes([mod_chunk[4], mod_chunk[5], mod_chunk[6], mod_chunk[7]]);
+            let slash_off = u32::from_le_bytes([mod_chunk[8], mod_chunk[9], mod_chunk[10], mod_chunk[11]]);
+            let slash_len = u32::from_le_bytes([mod_chunk[12], mod_chunk[13], mod_chunk[14], mod_chunk[15]]);
+            let doc_ids_off = u32::from_le_bytes([mod_chunk[16], mod_chunk[17], mod_chunk[18], mod_chunk[19]]);
+            let doc_ids_len = u32::from_le_bytes([mod_chunk[20], mod_chunk[21], mod_chunk[22], mod_chunk[23]]);
+            let has_module_acl_nodes = mod_chunk[24] != 0;
             check_arena_str_utf8(arena_str, raw_off, raw_len)?;
             check_arena_str_utf8(arena_str, slash_off, slash_len)?;
             modules.push(ModuleBucket {
@@ -1875,13 +2171,17 @@ impl BaseSegment {
         }
 
         let file_count = r.read_u32()? as usize;
-        let files_bytes = r.read_bytes(file_count.checked_mul(16)?)?;
+        if file_count.checked_mul(16)? > r.remaining() {
+            return None;
+        }
         let mut files = Vec::with_capacity(file_count);
-        for chunk in files_bytes.as_chunks::<16>().0 {
-            let path_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let path_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let doc_ids_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            let doc_ids_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let mut file_chunk = [0u8; 16];
+        for _ in 0..file_count {
+            r.read_exact_bytes(&mut file_chunk)?;
+            let path_off = u32::from_le_bytes([file_chunk[0], file_chunk[1], file_chunk[2], file_chunk[3]]);
+            let path_len = u32::from_le_bytes([file_chunk[4], file_chunk[5], file_chunk[6], file_chunk[7]]);
+            let doc_ids_off = u32::from_le_bytes([file_chunk[8], file_chunk[9], file_chunk[10], file_chunk[11]]);
+            let doc_ids_len = u32::from_le_bytes([file_chunk[12], file_chunk[13], file_chunk[14], file_chunk[15]]);
             check_arena_str_utf8(arena_str, path_off, path_len)?;
             files.push(FileBucket {
                 path_off,
@@ -1902,11 +2202,15 @@ impl BaseSegment {
         }
 
         let scope_count = r.read_u32()? as usize;
-        let scopes_bytes = r.read_bytes(scope_count.checked_mul(8)?)?;
+        if scope_count.checked_mul(8)? > r.remaining() {
+            return None;
+        }
         let mut scopes = Vec::with_capacity(scope_count);
-        for chunk in scopes_bytes.as_chunks::<8>().0 {
-            let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let mut scope_chunk = [0u8; 8];
+        for _ in 0..scope_count {
+            r.read_exact_bytes(&mut scope_chunk)?;
+            let off = u32::from_le_bytes([scope_chunk[0], scope_chunk[1], scope_chunk[2], scope_chunk[3]]);
+            let len = u32::from_le_bytes([scope_chunk[4], scope_chunk[5], scope_chunk[6], scope_chunk[7]]);
             check_arena_str_utf8(arena_str, off, len)?;
             scopes.push(ScopeEntry { off, len });
         }
@@ -1946,17 +2250,21 @@ impl BaseSegment {
         }
 
         let tg_count = r.read_u32()? as usize;
-        let tg_bytes = r.read_bytes(tg_count.checked_mul(21)?)?;
+        if tg_count.checked_mul(21)? > r.remaining() {
+            return None;
+        }
         let mut trigram_entries = Vec::with_capacity(tg_count);
-        for chunk in tg_bytes.as_chunks::<21>().0 {
-            let trigram = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let count = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let is_bitset = chunk[8];
+        let mut tg_chunk = [0u8; 21];
+        for _ in 0..tg_count {
+            r.read_exact_bytes(&mut tg_chunk)?;
+            let trigram = u32::from_le_bytes([tg_chunk[0], tg_chunk[1], tg_chunk[2], tg_chunk[3]]);
+            let count = u32::from_le_bytes([tg_chunk[4], tg_chunk[5], tg_chunk[6], tg_chunk[7]]);
+            let is_bitset = tg_chunk[8];
             let offset = u64::from_le_bytes([
-                chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
-                chunk[16],
+                tg_chunk[9], tg_chunk[10], tg_chunk[11], tg_chunk[12], tg_chunk[13], tg_chunk[14],
+                tg_chunk[15], tg_chunk[16],
             ]);
-            let byte_len = u32::from_le_bytes([chunk[17], chunk[18], chunk[19], chunk[20]]);
+            let byte_len = u32::from_le_bytes([tg_chunk[17], tg_chunk[18], tg_chunk[19], tg_chunk[20]]);
             trigram_entries.push(TrigramEntry {
                 trigram,
                 count,
@@ -1967,12 +2275,12 @@ impl BaseSegment {
         }
 
         let posting_len = usize::try_from(r.read_u64()?).ok()?;
-        let posting_bytes = r.read_bytes(posting_len)?.to_vec();
+        let posting_bytes = r.read_vec(posting_len)?;
 
         let bitset_len = usize::try_from(r.read_u64()?).ok()?;
         let bitset_words = r.read_u64_vec(bitset_len)?;
 
-        if r.remaining() != 0 {
+        if !r.verify_trailing_sha256() {
             return None;
         }
         for te in &trigram_entries {
@@ -4217,13 +4525,6 @@ impl<'a> SliceReader<'a> {
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn read_u64(&mut self) -> Option<u64> {
-        let b = self.read_bytes(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
     fn read_string(&mut self) -> Option<String> {
         let len = self.read_u32()? as usize;
         let bytes = self.read_bytes(len)?;
@@ -4237,16 +4538,6 @@ impl<'a> SliceReader<'a> {
         let mut out = vec![0u32; len];
         for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *dst = u32::from_le_bytes(*chunk);
-        }
-        Some(out)
-    }
-
-    fn read_u64_vec(&mut self, len: usize) -> Option<Vec<u64>> {
-        let byte_len = len.checked_mul(8)?;
-        let bytes = self.read_bytes(byte_len)?;
-        let mut out = vec![0u64; len];
-        for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
-            *dst = u64::from_le_bytes(*chunk);
         }
         Some(out)
     }

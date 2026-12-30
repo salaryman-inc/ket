@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::{fast_sha384, fast_sha512, schema};
+use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Minimum number of newly written public blobs before packing into `.ket/objects/packs/`.
@@ -36,6 +37,7 @@ const TARGET_BLOCK_BYTES: usize = 512 * 1024;
 const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 const ZSTD_LEVEL: i32 = 3;
 const MAX_PACK_WORKERS: usize = 32;
+const MAX_PACK_BUILD_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 struct BlockMeta {
@@ -80,6 +82,14 @@ pub(crate) struct PackCatalog {
 }
 
 impl PackCatalog {
+    pub(crate) fn invalidate(&mut self) {
+        self.packs.clear();
+        self.packs.shrink_to_fit();
+        self.loaded_ids.clear();
+        self.loaded_ids.shrink_to_fit();
+        self.initialized = false;
+    }
+
     pub(crate) fn refresh(&mut self, packs_dir: &Path) -> Result<(), String> {
         self.initialized = true;
         if !packs_dir.try_exists().map_err(|e| e.to_string())? || !packs_dir.is_dir() {
@@ -605,16 +615,19 @@ fn partition_nodes_into_blocks<'a>(nodes: &'a [&'a SemanticNode]) -> Vec<&'a [&'
     slices
 }
 
-fn build_block_slice(slice: &[&SemanticNode]) -> Result<PreparedBlock, String> {
-    let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES.min(slice.len() * 512 + 4096));
+fn build_block_slice_with_buf(
+    slice: &[&SemanticNode],
+    raw_buf: &mut Vec<u8>,
+) -> Result<PreparedBlock, String> {
+    raw_buf.clear();
     let mut entries = Vec::with_capacity(slice.len());
     for &node in slice {
         let offset = raw_buf.len();
         if ket_lang::legacy_binary_asset_digest(node).is_some() {
-            serde_json::to_writer(&mut raw_buf, &ContentObjectStore::stored_node(node))
+            serde_json::to_writer(&mut *raw_buf, &ContentObjectStore::stored_node(node))
                 .map_err(|e| e.to_string())?;
         } else {
-            serde_json::to_writer(&mut raw_buf, node).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut *raw_buf, node).map_err(|e| e.to_string())?;
         }
         let raw_slice = &raw_buf[offset..];
         let raw_len = u32::try_from(raw_slice.len())
@@ -649,7 +662,7 @@ fn build_block_slice(slice: &[&SemanticNode]) -> Result<PreparedBlock, String> {
             raw_buf.len()
         ));
     }
-    let compressed = ket_lang::zstd_compress_block(&raw_buf, ZSTD_LEVEL)
+    let compressed = ket_lang::zstd_compress_block(raw_buf, ZSTD_LEVEL)
         .map_err(|e| format!("zstd pack compress: {e}"))?;
     Ok(PreparedBlock {
         compressed,
@@ -658,32 +671,36 @@ fn build_block_slice(slice: &[&SemanticNode]) -> Result<PreparedBlock, String> {
     })
 }
 
-fn write_pack_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_directory(dir)?;
-    let err = |e: io::Error| format!("Atomic pack write {}: {e}", path.display());
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".ket-pack-tmp-")
-        .tempfile_in(dir)
-        .map_err(err)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(err)?;
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha384,
+    written: usize,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha384::new(),
+            written: 0,
+        }
     }
-    tmp.write_all(bytes).map_err(err)?;
-    tmp.as_file().sync_all().map_err(err)?;
-    let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
-    if let Err(e) = fs::rename(&sibling, path) {
-        let _ = fs::remove_file(&sibling);
-        return Err(err(e));
+
+    fn write_hashed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.hasher.update(bytes);
+        self.inner.write_all(bytes)?;
+        self.written += bytes.len();
+        Ok(())
     }
-    sync_directory(dir)
+
+    fn finish_with_footer(mut self) -> io::Result<([u8; 48], usize, W)> {
+        let sha: [u8; 48] = self.hasher.finalize().into();
+        self.inner.write_all(&sha)?;
+        self.inner.write_all(PACK_FOOTER_MAGIC)?;
+        self.inner.flush()?;
+        self.written += FOOTER_LEN;
+        Ok((sha, self.written, self.inner))
+    }
 }
 
 /// Build and durably publish a content-addressed `.ket/objects/packs/<sha384>.kpack` archive
@@ -708,12 +725,13 @@ pub(crate) fn build_and_write_object_pack(
             ))
     });
     let slices = partition_nodes_into_blocks(&ordered_nodes);
-    let workers = worker_count_for(slices.len());
+    let workers = worker_count_for(slices.len()).min(MAX_PACK_BUILD_WORKERS);
 
-    let prepared_blocks: Vec<PreparedBlock> = if workers == 1 {
+    let mut prepared_blocks: Vec<PreparedBlock> = if workers == 1 {
+        let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
         slices
             .iter()
-            .map(|s| build_block_slice(s))
+            .map(|s| build_block_slice_with_buf(s, &mut raw_buf))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         let chunk_size = slices.len().div_ceil(workers);
@@ -722,9 +740,10 @@ pub(crate) fn build_and_write_object_pack(
                 .chunks(chunk_size)
                 .map(|worker_slices| {
                     scope.spawn(move || {
+                        let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
                         worker_slices
                             .iter()
-                            .map(|s| build_block_slice(s))
+                            .map(|s| build_block_slice_with_buf(s, &mut raw_buf))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -741,7 +760,6 @@ pub(crate) fn build_and_write_object_pack(
     };
 
     let block_count = prepared_blocks.len();
-    let total_compressed: usize = prepared_blocks.iter().map(|b| b.compressed.len()).sum();
     let total_entries: usize = prepared_blocks.iter().map(|b| b.entries.len()).sum();
 
     let mut block_metas = Vec::with_capacity(block_count);
@@ -749,7 +767,7 @@ pub(crate) fn build_and_write_object_pack(
     let mut headers = Vec::with_capacity(total_entries);
 
     let mut cur_offset = HEADER_LEN as u64;
-    for (block_idx, block) in prepared_blocks.iter().enumerate() {
+    for (block_idx, block) in prepared_blocks.iter_mut().enumerate() {
         let compressed_len = u32::try_from(block.compressed.len())
             .map_err(|_| "Compressed block exceeds u32".to_string())?;
         block_metas.push(BlockMeta {
@@ -758,7 +776,7 @@ pub(crate) fn build_and_write_object_pack(
             uncompressed_len: block.uncompressed_len,
         });
         cur_offset += u64::from(compressed_len);
-        for (mut entry, header) in block.entries.iter().cloned() {
+        for (mut entry, header) in std::mem::take(&mut block.entries) {
             entry.block_idx = block_idx as u32;
             index_entries.push(entry);
             headers.push(header);
@@ -768,46 +786,83 @@ pub(crate) fn build_and_write_object_pack(
     index_entries.sort_unstable_by_key(|a| a.sha384);
     index_entries.dedup_by(|a, b| a.sha384 == b.sha384);
     let entry_count = index_entries.len();
-
     let index_offset = cur_offset;
-    let total_size = HEADER_LEN
-        + total_compressed
-        + block_count * BLOCK_META_LEN
-        + entry_count * INDEX_ENTRY_LEN
-        + FOOTER_LEN;
-    let mut buf = Vec::with_capacity(total_size);
-    buf.extend_from_slice(PACK_MAGIC);
-    buf.extend_from_slice(&PACK_SCHEMA_VERSION.to_le_bytes());
-    buf.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
-    buf.extend_from_slice(&(entry_count as u32).to_le_bytes());
-    buf.extend_from_slice(&(block_count as u32).to_le_bytes());
-    buf.extend_from_slice(&index_offset.to_le_bytes());
 
-    for block in &prepared_blocks {
-        buf.extend_from_slice(&block.compressed);
+    ensure_directory(packs_dir)?;
+    let err = |e: io::Error| format!("Atomic pack write in {}: {e}", packs_dir.display());
+    let tmp = tempfile::Builder::new()
+        .prefix(".ket-pack-tmp-")
+        .tempfile_in(packs_dir)
+        .map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
     }
-    for meta in &block_metas {
-        buf.extend_from_slice(&meta.file_offset.to_le_bytes());
-        buf.extend_from_slice(&meta.compressed_len.to_le_bytes());
-        buf.extend_from_slice(&meta.uncompressed_len.to_le_bytes());
-    }
-    for entry in &index_entries {
-        buf.extend_from_slice(&entry.sha384);
-        buf.extend_from_slice(&entry.block_idx.to_le_bytes());
-        buf.extend_from_slice(&entry.offset_in_block.to_le_bytes());
-        buf.extend_from_slice(&entry.raw_len.to_le_bytes());
-    }
-    let pack_sha384: [u8; 48] = fast_sha384(&buf);
-    buf.extend_from_slice(&pack_sha384);
-    buf.extend_from_slice(PACK_FOOTER_MAGIC);
+
+    let (pack_sha384, total_written) = {
+        let mut writer = HashingWriter::new(BufWriter::with_capacity(256 * 1024, tmp.as_file()));
+        writer.write_hashed(PACK_MAGIC).map_err(err)?;
+        writer
+            .write_hashed(&PACK_SCHEMA_VERSION.to_le_bytes())
+            .map_err(err)?;
+        writer.write_hashed(&FLAG_ZSTD.to_le_bytes()).map_err(err)?;
+        writer
+            .write_hashed(&(entry_count as u32).to_le_bytes())
+            .map_err(err)?;
+        writer
+            .write_hashed(&(block_count as u32).to_le_bytes())
+            .map_err(err)?;
+        writer
+            .write_hashed(&index_offset.to_le_bytes())
+            .map_err(err)?;
+
+        for block in prepared_blocks {
+            writer.write_hashed(&block.compressed).map_err(err)?;
+        }
+        for meta in &block_metas {
+            writer
+                .write_hashed(&meta.file_offset.to_le_bytes())
+                .map_err(err)?;
+            writer
+                .write_hashed(&meta.compressed_len.to_le_bytes())
+                .map_err(err)?;
+            writer
+                .write_hashed(&meta.uncompressed_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        for entry in &index_entries {
+            writer.write_hashed(&entry.sha384).map_err(err)?;
+            writer
+                .write_hashed(&entry.block_idx.to_le_bytes())
+                .map_err(err)?;
+            writer
+                .write_hashed(&entry.offset_in_block.to_le_bytes())
+                .map_err(err)?;
+            writer
+                .write_hashed(&entry.raw_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        let (sha, written, _) = writer.finish_with_footer().map_err(err)?;
+        (sha, written)
+    };
 
     let pack_id = hex::encode(pack_sha384);
     let pack_path = packs_dir.join(format!("{pack_id}.kpack"));
     let bytes_written = if pack_path.is_file() {
+        drop(tmp);
         0
     } else {
-        write_pack_atomic(&pack_path, &buf)?;
-        buf.len()
+        tmp.as_file().sync_all().map_err(err)?;
+        let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
+        if let Err(e) = fs::rename(&sibling, &pack_path) {
+            let _ = fs::remove_file(&sibling);
+            return Err(format!("Atomic pack write {}: {e}", pack_path.display()));
+        }
+        sync_directory(packs_dir)?;
+        total_written
     };
 
     Ok(WrittenObjectPack {

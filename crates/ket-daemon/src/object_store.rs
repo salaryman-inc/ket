@@ -279,35 +279,7 @@ pub(crate) enum StoredCheckpointPack {
 }
 
 pub(crate) fn compact_node(node: &mut SemanticNode) {
-    if node.previous_names.capacity() > node.previous_names.len() {
-        node.previous_names.shrink_to_fit();
-    }
-    if node.contract.behavior_tags.capacity() > node.contract.behavior_tags.len() {
-        node.contract.behavior_tags.shrink_to_fit();
-    }
-    if node.contract.signature_spans.capacity() > node.contract.signature_spans.len() {
-        node.contract.signature_spans.shrink_to_fit();
-    }
-    if node.edges.capacity() > node.edges.len() {
-        node.edges.shrink_to_fit();
-    }
-    if node.external_imports.capacity() > node.external_imports.len() {
-        node.external_imports.shrink_to_fit();
-    }
-    if node.symbol_spans.capacity() > node.symbol_spans.len() {
-        node.symbol_spans.shrink_to_fit();
-    }
-    if node.assumptions.capacity() > node.assumptions.len() {
-        node.assumptions.shrink_to_fit();
-    }
-    if let Some(ref mut layout) = node.source_layout {
-        if layout.module_node_ids.capacity() > layout.module_node_ids.len() {
-            layout.module_node_ids.shrink_to_fit();
-        }
-        if layout.import_deps.capacity() > layout.import_deps.len() {
-            layout.import_deps.shrink_to_fit();
-        }
-    }
+    node.compact();
 }
 
 struct CompactNodeArcVec(Vec<Arc<SemanticNode>>);
@@ -1548,7 +1520,7 @@ impl ContentObjectStore {
                     write_atomic_batch(&self.objects_dir, &self.root, &batch)?;
                 }
                 if let Ok(mut catalog) = self.pack_catalog.write() {
-                    let _ = catalog.refresh(&self.packs_dir);
+                    catalog.invalidate();
                 }
                 let pack_ref = merkle_root_hex.map(|root| CheckpointPackRef {
                     merkle_root_hex: root.to_owned(),
@@ -1694,7 +1666,7 @@ impl ContentObjectStore {
                 new_blobs_written += written_pack.entry_count;
                 bytes_written += written_pack.bytes_written;
                 if let Ok(mut catalog) = self.pack_catalog.write() {
-                    let _ = catalog.refresh(&self.packs_dir);
+                    catalog.invalidate();
                 }
             } else {
                 for &node in &new_public_nodes {
@@ -2185,6 +2157,7 @@ impl ContentObjectStore {
             None,
             Some((prev_graph, prev_checkpoint_label, prev_checkpoint)),
             DEFAULT_MAX_DELTA_CHAIN_LEN,
+            true,
         )
     }
 
@@ -2213,6 +2186,7 @@ impl ContentObjectStore {
             None,
             Some((prev_graph, prev_checkpoint_label, prev_checkpoint)),
             max_delta_chain_len,
+            true,
         )
     }
 
@@ -2261,6 +2235,7 @@ impl ContentObjectStore {
             prefix_cache,
             None,
             DEFAULT_MAX_DELTA_CHAIN_LEN,
+            false,
         )?;
         Ok(stats)
     }
@@ -2277,6 +2252,7 @@ impl ContentObjectStore {
         prefix_cache: Option<&CheckpointPrefixCache>,
         prev: Option<(&SemanticGraph, &str, &FrontierCheckpoint)>,
         max_delta_chain_len: usize,
+        retain_full_headers: bool,
     ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
         let merkle_root_hex = graph.merkle_root_hex();
         let prefix_encoded = if name.is_none() {
@@ -2430,10 +2406,16 @@ impl ContentObjectStore {
             }
             schema::encode(&full_cp)?.into_bytes()
         };
-        let mut node_headers = BTreeMap::new();
-        for header in batch.headers {
-            node_headers.insert(header.id.clone(), header);
-        }
+        let node_headers = if retain_full_headers {
+            let mut map = BTreeMap::new();
+            for header in batch.headers {
+                map.insert(header.id.clone(), header);
+            }
+            map
+        } else {
+            drop(batch.headers);
+            BTreeMap::new()
+        };
         let checkpoint = FrontierCheckpoint {
             node_headers,
             ..checkpoint_shell
