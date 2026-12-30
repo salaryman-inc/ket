@@ -1,0 +1,4128 @@
+//! Persistent, incrementally-maintained candidate search index for `ket_search`.
+//!
+//! Architecture:
+//! - [`BaseSegment`]: immutable, sorted canonical `(module, name, id)` segment with flat
+//!   string/posting arenas, per-file and per-module posting buckets, compact `u32` kind bitmasks,
+//!   ACL scope/module metadata, and a hybrid delta-varint / bitset 3-byte ASCII-lowercased
+//!   trigram index. Persisted atomically to `.ket/search/index.v1.bin` with a trailing SHA-256
+//!   integrity digest.
+//! - [`DeltaOverlay`]: LSM-style tombstone bitset plus canonical-position-indexed overlay entries
+//!   for added, modified, or rename-affected nodes. Updated in `O(k log N)` via
+//!   `SemanticGraph::diff_node_ids` + reverse-reference expansion, and persisted as a compact
+//!   `.ket/search/delta.v1.bin` without rewriting the base segment until compaction.
+//! - [`SearchIndexCache`]: `Arc<RwLock<...>>` cache shared between `KetWorkspaceServer` and
+//!   HTTP `Snapshot`s, lazily loaded on first `ket_search` so non-search startups pay zero I/O.
+//!
+//! Security & Semantics Invariants:
+//! - Indexes ONLY caller-safe rendered text (`render_safe_node_code`), `symbol`, and `signature`.
+//!   Encrypted `BodyOnly` bodies, `OpaqueScope` ciphertexts, and `Secret` values never enter the
+//!   index or touch disk.
+//! - Preserves exact `totalMatching`, canonical `(module, name, id)` ordering, cursor pagination,
+//!   `filtered` ACL flag, redaction markers, regex semantics, and `render_safe_node_code` errors.
+
+use super::discovery::{
+    collect_code_context_lines, effective_file_path, is_test_node, matches_file_filter,
+    matches_kind_filter, matches_module_filter, normalize_rel_path, signature_has_keyword,
+    QueryMatcher,
+};
+use super::read::{classify_node_read_access, render_safe_node_code, NodeReadAccess};
+use ket_core::{
+    extract_contract_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolRefTarget,
+};
+use ket_crypto::CapabilityPolicy;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::thread;
+
+const INDEX_MAGIC: &[u8; 8] = b"KETSIDX1";
+const DELTA_MAGIC: &[u8; 8] = b"KETSDEL1";
+const FORMAT_VERSION: u32 = 1;
+const INDEX_FILE_NAME: &str = "index.v1.bin";
+const DELTA_FILE_NAME: &str = "delta.v1.bin";
+
+/// Number of overlay/tombstone mutations before compacting into a fresh base segment.
+const COMPACTION_MAX_MUTATIONS: usize = 2048;
+/// Minimum doc count before dense trigrams switch from delta-varint to bitset encoding.
+const BITSET_MIN_DOCS: usize = 64;
+/// Maximum candidates before we lazily materialize `doc_nodes` for O(1) `Arc<SemanticNode>` access.
+const LAZY_DOC_NODES_THRESHOLD: usize = 64;
+/// Maximum parallel worker threads for building a base segment.
+const MAX_BUILD_THREADS: usize = 8;
+/// Minimum nodes to parallelize base segment extraction.
+const PARALLEL_BUILD_THRESHOLD: usize = 1024;
+
+const KIND_BIT_FUNCTION: u32 = 1 << 0;
+const KIND_BIT_TYPE: u32 = 1 << 1;
+const KIND_BIT_CONST: u32 = 1 << 2;
+const KIND_BIT_CLASS: u32 = 1 << 3;
+const KIND_BIT_STATEMENT: u32 = 1 << 4;
+const KIND_BIT_ASSET: u32 = 1 << 5;
+const KIND_BIT_DB_TABLE: u32 = 1 << 6;
+const KIND_BIT_DB_COLUMN: u32 = 1 << 7;
+const KIND_BIT_DB_MIGRATION: u32 = 1 << 8;
+const KIND_BIT_HTTP_ROUTE: u32 = 1 << 9;
+const KIND_BIT_TAURI_COMMAND: u32 = 1 << 10;
+const KIND_BIT_GRAPHQL_TYPE: u32 = 1 << 11;
+const KIND_BIT_GRAPHQL_OPERATION: u32 = 1 << 12;
+const KIND_BIT_ENV_VAR: u32 = 1 << 13;
+const KIND_BIT_PACKAGE_DEP: u32 = 1 << 14;
+const KIND_BIT_SECRET: u32 = 1 << 15;
+const KIND_BIT_RESOURCE_DOCUMENT: u32 = 1 << 16;
+const KIND_BIT_RESOURCE_ENTRY: u32 = 1 << 17;
+const KIND_BIT_RESOURCE_SCHEMA: u32 = 1 << 18;
+const KIND_BIT_HEADING: u32 = 1 << 19;
+const KIND_BIT_SECTION: u32 = 1 << 20;
+const KIND_BIT_CODE_BLOCK: u32 = 1 << 21;
+const KIND_BIT_STRUCT: u32 = 1 << 22;
+const KIND_BIT_ENUM: u32 = 1 << 23;
+const KIND_BIT_INTERFACE: u32 = 1 << 24;
+const KIND_BIT_TRAIT: u32 = 1 << 25;
+const KIND_BIT_TEST: u32 = 1 << 26;
+const KIND_BIT_POLYGLOT: u32 = 1 << 27;
+const KIND_BIT_RESOURCE: u32 = 1 << 28;
+
+const FLAG_OPAQUE_SCOPE: u8 = 1 << 0;
+const FLAG_BODY_ONLY: u8 = 1 << 1;
+const FLAG_SECRET: u8 = 1 << 2;
+const FLAG_RENDER_MATCHES_BODY: u8 = 1 << 3;
+const FLAG_HAS_RENDER_ERROR: u8 = 1 << 4;
+const FLAG_HAS_SECRET_META_SCOPE: u8 = 1 << 5;
+
+const NONE_IDX: u32 = u32::MAX;
+
+/// Pack a 3-byte ASCII-lowercased trigram into a `u32`.
+#[inline]
+const fn pack_trigram(b0: u8, b1: u8, b2: u8) -> u32 {
+    ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32)
+}
+
+/// Extract all ASCII-lowercased 3-byte windows from `bytes` into `out`.
+#[inline]
+fn push_trigrams(bytes: &[u8], out: &mut Vec<u32>) {
+    if bytes.len() < 3 {
+        return;
+    }
+    let mut b0 = bytes[0].to_ascii_lowercase();
+    let mut b1 = bytes[1].to_ascii_lowercase();
+    for &raw in &bytes[2..] {
+        let b2 = raw.to_ascii_lowercase();
+        out.push(pack_trigram(b0, b1, b2));
+        b0 = b1;
+        b1 = b2;
+    }
+}
+
+/// Extract deduplicated, sorted trigrams for a node's searchable fields (`symbol`, `signature`,
+/// and each line of caller-safe rendered code).
+fn extract_node_trigrams(
+    module: &str,
+    name: &str,
+    signature: &str,
+    rendered_code: &str,
+    scratch: &mut Vec<u32>,
+) {
+    scratch.clear();
+    let mod_bytes = module.as_bytes();
+    let name_bytes = name.as_bytes();
+    push_trigrams(mod_bytes, scratch);
+    let bridge_start = mod_bytes.len().saturating_sub(2);
+    let bridge_end = name_bytes.len().min(2);
+    let mut bridge = [0u8; 6];
+    let mut blen = 0usize;
+    for &b in &mod_bytes[bridge_start..] {
+        bridge[blen] = b;
+        blen += 1;
+    }
+    bridge[blen] = b':';
+    blen += 1;
+    bridge[blen] = b':';
+    blen += 1;
+    for &b in &name_bytes[..bridge_end] {
+        bridge[blen] = b;
+        blen += 1;
+    }
+    push_trigrams(&bridge[..blen], scratch);
+    push_trigrams(name_bytes, scratch);
+
+    push_trigrams(signature.as_bytes(), scratch);
+    for line in rendered_code.lines() {
+        push_trigrams(line.as_bytes(), scratch);
+    }
+    scratch.sort_unstable();
+    scratch.dedup();
+}
+
+/// Zero-copy fast path for `render_safe_node_code` that borrows `&node.body` when the node is
+/// public and span projection leaves the source bytes unchanged.
+pub(crate) fn render_safe_node_code_cow<'a>(
+    node: &'a SemanticNode,
+    graph: &SemanticGraph,
+) -> Result<Cow<'a, str>, String> {
+    if node.is_opaque_scope() || node.is_body_only() || node.kind.is_secret() {
+        return render_safe_node_code(node, graph).map(Cow::Owned);
+    }
+    if node.is_span_indexed() {
+        if node.symbol_spans.is_empty() {
+            return Ok(Cow::Borrowed(node.body.as_str()));
+        }
+        let code = node.body.as_str();
+        let mut sorted = true;
+        for pair in node.symbol_spans.windows(2) {
+            if (pair[0].start, pair[0].end) > (pair[1].start, pair[1].end) {
+                sorted = false;
+                break;
+            }
+        }
+        let ordered_owned;
+        let ordered: Vec<&ket_core::SymbolSpanRef> = if sorted {
+            Vec::new()
+        } else {
+            ordered_owned = {
+                let mut v: Vec<&ket_core::SymbolSpanRef> = node.symbol_spans.iter().collect();
+                v.sort_by_key(|s| (s.start, s.end));
+                v
+            };
+            ordered_owned
+        };
+
+        let mut any_changed = false;
+        let mut prev_end = 0usize;
+        let check_span = |span: &ket_core::SymbolSpanRef,
+                          prev_end: &mut usize,
+                          any_changed: &mut bool|
+         -> Result<(), String> {
+            if span.start > span.end
+                || span.end > code.len()
+                || !code.is_char_boundary(span.start)
+                || !code.is_char_boundary(span.end)
+            {
+                return Err(format!(
+                    "Invalid symbol span {}..{} for body of length {}",
+                    span.start,
+                    span.end,
+                    code.len()
+                ));
+            }
+            if span.start < *prev_end {
+                return Ok(());
+            }
+            *prev_end = span.end;
+            let target_name = match &span.target {
+                SymbolRefTarget::SelfDecl => node.name.as_str(),
+                SymbolRefTarget::Node { node_id } => {
+                    let target = graph.get_node(node_id).ok_or_else(|| {
+                        format!("Dangling symbol reference {node_id} during projection")
+                    })?;
+                    target.name.as_str()
+                }
+            };
+            if &code[span.start..span.end] != target_name {
+                *any_changed = true;
+            }
+            Ok(())
+        };
+
+        if sorted {
+            for span in &node.symbol_spans {
+                check_span(span, &mut prev_end, &mut any_changed)?;
+            }
+        } else {
+            for span in ordered {
+                check_span(span, &mut prev_end, &mut any_changed)?;
+            }
+        }
+        if !any_changed {
+            return Ok(Cow::Borrowed(code));
+        }
+        return ket_core::render_node_body(node, graph).map(Cow::Owned);
+    }
+    if !node.body.contains("@{") {
+        return Ok(Cow::Borrowed(node.body.as_str()));
+    }
+    ket_core::render_node_body(node, graph).map(Cow::Owned)
+}
+
+const fn node_kind_bit(kind: &NodeKind) -> u32 {
+    match kind {
+        NodeKind::Function => KIND_BIT_FUNCTION,
+        NodeKind::Type => KIND_BIT_TYPE,
+        NodeKind::Const => KIND_BIT_CONST,
+        NodeKind::Class => KIND_BIT_CLASS,
+        NodeKind::Statement => KIND_BIT_STATEMENT,
+        NodeKind::Asset => KIND_BIT_ASSET,
+        NodeKind::DbTable => KIND_BIT_DB_TABLE,
+        NodeKind::DbColumn => KIND_BIT_DB_COLUMN,
+        NodeKind::DbMigration => KIND_BIT_DB_MIGRATION,
+        NodeKind::HttpRoute => KIND_BIT_HTTP_ROUTE,
+        NodeKind::TauriCommand => KIND_BIT_TAURI_COMMAND,
+        NodeKind::GraphQlType => KIND_BIT_GRAPHQL_TYPE,
+        NodeKind::GraphQlOperation => KIND_BIT_GRAPHQL_OPERATION,
+        NodeKind::EnvVar => KIND_BIT_ENV_VAR,
+        NodeKind::PackageDep => KIND_BIT_PACKAGE_DEP,
+        NodeKind::Secret => KIND_BIT_SECRET,
+        NodeKind::ResourceDocument => KIND_BIT_RESOURCE_DOCUMENT,
+        NodeKind::ResourceEntry => KIND_BIT_RESOURCE_ENTRY,
+        NodeKind::ResourceSchema => KIND_BIT_RESOURCE_SCHEMA,
+        NodeKind::Heading => KIND_BIT_HEADING,
+        NodeKind::Section => KIND_BIT_SECTION,
+        NodeKind::CodeBlock => KIND_BIT_CODE_BLOCK,
+    }
+}
+
+fn compute_kind_bits(node: &SemanticNode) -> u32 {
+    let mut bits = node_kind_bit(&node.kind);
+    if node.kind == NodeKind::Type {
+        let sig = node.contract.signature.as_str();
+        if signature_has_keyword(sig, "struct") {
+            bits |= KIND_BIT_STRUCT;
+        }
+        if signature_has_keyword(sig, "enum") {
+            bits |= KIND_BIT_ENUM;
+        }
+        if signature_has_keyword(sig, "interface") {
+            bits |= KIND_BIT_INTERFACE;
+        }
+        if signature_has_keyword(sig, "trait") {
+            bits |= KIND_BIT_TRAIT;
+        }
+    }
+    if is_test_node(node) {
+        bits |= KIND_BIT_TEST;
+    }
+    if node.kind.is_polyglot_resource() {
+        bits |= KIND_BIT_POLYGLOT;
+    }
+    if node.kind.is_resource_semantic() || node.kind.is_polyglot_resource() {
+        bits |= KIND_BIT_RESOURCE;
+    }
+    bits
+}
+
+fn compile_kind_filter_mask(filter: &str) -> u32 {
+    let mut mask = 0u32;
+    for raw_part in filter.split(',') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        mask |= match part.as_str() {
+            "function" | "fn" | "func" => KIND_BIT_FUNCTION,
+            "type" => KIND_BIT_TYPE,
+            "const" | "var" | "constant" => KIND_BIT_CONST,
+            "class" => KIND_BIT_CLASS,
+            "statement" => KIND_BIT_STATEMENT,
+            "asset" => KIND_BIT_ASSET,
+            "db_table" => KIND_BIT_DB_TABLE,
+            "db_column" => KIND_BIT_DB_COLUMN,
+            "db_migration" => KIND_BIT_DB_MIGRATION,
+            "http_route" => KIND_BIT_HTTP_ROUTE,
+            "tauri_command" => KIND_BIT_TAURI_COMMAND,
+            "graph_ql_type" | "graphql_type" => KIND_BIT_GRAPHQL_TYPE,
+            "graph_ql_operation" | "graphql_operation" => KIND_BIT_GRAPHQL_OPERATION,
+            "env_var" => KIND_BIT_ENV_VAR,
+            "package_dep" => KIND_BIT_PACKAGE_DEP,
+            "secret" => KIND_BIT_SECRET,
+            "resource_document" => KIND_BIT_RESOURCE_DOCUMENT,
+            "resource_entry" => KIND_BIT_RESOURCE_ENTRY,
+            "resource_schema" => KIND_BIT_RESOURCE_SCHEMA,
+            "heading" => KIND_BIT_HEADING,
+            "section" => KIND_BIT_SECTION,
+            "code_block" => KIND_BIT_CODE_BLOCK,
+            "struct" => KIND_BIT_STRUCT,
+            "enum" => KIND_BIT_ENUM,
+            "interface" => KIND_BIT_INTERFACE,
+            "trait" => KIND_BIT_TRAIT,
+            "test" => KIND_BIT_TEST,
+            "polyglot" => KIND_BIT_POLYGLOT,
+            "resource" => KIND_BIT_RESOURCE,
+            _ => 0,
+        };
+    }
+    mask
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII-lowercased).
+#[inline]
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    if nlen == 1 {
+        return if first == first_upper {
+            haystack.contains(&first)
+        } else {
+            haystack.iter().any(|&b| b == first || b == first_upper)
+        };
+    }
+    let last = needle_lower[nlen - 1];
+    let last_upper = last.to_ascii_uppercase();
+    let max_start = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= max_start {
+        let b0 = haystack[i];
+        if (b0 == first || b0 == first_upper)
+            && (haystack[i + nlen - 1] == last || haystack[i + nlen - 1] == last_upper)
+        {
+            let mut matched = true;
+            let mut j = 1usize;
+            while j + 1 < nlen {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Check if `symbol` (`module::name`) matches `matcher` without allocating a `String` for common
+/// substring queries.
+#[inline]
+fn symbol_matches(module: &str, name: &str, matcher: &QueryMatcher) -> bool {
+    match matcher {
+        QueryMatcher::Substring {
+            needle,
+            case_sensitive,
+        } => {
+            if *case_sensitive {
+                if name.contains(needle.as_str()) || module.contains(needle.as_str()) {
+                    return true;
+                }
+                if needle.len() < 2 {
+                    return false;
+                }
+                let boundary = needle.len() - 1;
+                let mod_tail = &module.as_bytes()[module.len().saturating_sub(boundary)..];
+                let name_head = &name.as_bytes()[..name.len().min(boundary)];
+                let mut buf = Vec::with_capacity(mod_tail.len() + 2 + name_head.len());
+                buf.extend_from_slice(mod_tail);
+                buf.extend_from_slice(b"::");
+                buf.extend_from_slice(name_head);
+                buf.windows(needle.len()).any(|w| w == needle.as_bytes())
+            } else {
+                let nb = needle.as_bytes();
+                if contains_ascii_ci(name.as_bytes(), nb)
+                    || contains_ascii_ci(module.as_bytes(), nb)
+                {
+                    return true;
+                }
+                if nb.len() < 2 {
+                    return false;
+                }
+                let boundary = nb.len() - 1;
+                let mod_tail = &module.as_bytes()[module.len().saturating_sub(boundary)..];
+                let name_head = &name.as_bytes()[..name.len().min(boundary)];
+                let mut buf = Vec::with_capacity(mod_tail.len() + 2 + name_head.len());
+                buf.extend_from_slice(mod_tail);
+                buf.extend_from_slice(b"::");
+                buf.extend_from_slice(name_head);
+                contains_ascii_ci(&buf, nb)
+            }
+        }
+        QueryMatcher::Regex(re) => {
+            if re.is_match(name) {
+                return true;
+            }
+            let symbol = format!("{module}::{name}");
+            re.is_match(&symbol)
+        }
+    }
+}
+
+/// Fast boolean match check for a candidate node without building `contextLines` JSON.
+fn node_matches_query_fast(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+    matcher: &QueryMatcher,
+    render_matches_body: bool,
+) -> Result<bool, String> {
+    if symbol_matches(&node.module, &node.name, matcher) {
+        if !render_matches_body {
+            let _ = render_safe_node_code_cow(node, graph)?;
+        }
+        return Ok(true);
+    }
+    if matcher.is_match_fast(&node.contract.signature) {
+        if !render_matches_body {
+            let _ = render_safe_node_code_cow(node, graph)?;
+        }
+        return Ok(true);
+    }
+    let rendered = if render_matches_body {
+        Cow::Borrowed(node.body.as_str())
+    } else {
+        render_safe_node_code_cow(node, graph)?
+    };
+    match matcher {
+        QueryMatcher::Substring {
+            needle,
+            case_sensitive,
+        } => {
+            let has_newline = needle.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+            if !has_newline {
+                if *case_sensitive {
+                    Ok(rendered.contains(needle.as_str()))
+                } else {
+                    Ok(contains_ascii_ci(rendered.as_bytes(), needle.as_bytes()))
+                }
+            } else if *case_sensitive {
+                Ok(rendered.lines().any(|line| line.contains(needle.as_str())))
+            } else {
+                Ok(rendered
+                    .lines()
+                    .any(|line| contains_ascii_ci(line.as_bytes(), needle.as_bytes())))
+            }
+        }
+        QueryMatcher::Regex(re) => Ok(rendered.lines().any(|line| re.is_match(line))),
+    }
+}
+
+/// Conservative extraction of guaranteed-present literal substrings (length >= 3) from a regex
+/// pattern for trigram candidate pre-filtering.
+///
+/// Guarantees ZERO false negatives:
+/// - Any pattern with top-level alternation `|` or inline flags `(?...)` returns an empty vec
+///   (falls back cleanly to filtered scan).
+/// - For `case_sensitive = false` regexes, excludes `'k'`/`'K'` and `'s'`/`'S'` from required
+///   ASCII runs because Unicode simple case-folding maps `'k'` <-> U+212A (K) and `'s'` <->
+///   U+017F (ſ), whose UTF-8 bytes differ from ASCII.
+/// - Any quantified item that may repeat 0 times (`?`, `*`, `{0,...}`) is excluded.
+pub(crate) fn extract_regex_required_trigrams(pattern: &str, case_sensitive: bool) -> Vec<u32> {
+    let mut literals: Vec<String> = Vec::new();
+    let chars: Vec<char> = pattern.chars().collect();
+    if !extract_regex_seq(&chars, 0, chars.len(), case_sensitive, &mut literals) {
+        return Vec::new();
+    }
+    let mut trigrams = Vec::new();
+    for lit in literals {
+        if lit.len() >= 3 {
+            push_trigrams(lit.as_bytes(), &mut trigrams);
+        }
+    }
+    trigrams.sort_unstable();
+    trigrams.dedup();
+    trigrams
+}
+
+#[inline]
+const fn is_unicode_case_fold_safe_ascii(ch: char) -> bool {
+    ch.is_ascii() && !matches!(ch, 'k' | 'K' | 's' | 'S')
+}
+
+/// Parse a quantifier immediately following an atom at `chars[pos]`.
+/// Returns `(next_pos, may_be_zero)`.
+fn parse_quantifier(chars: &[char], pos: usize) -> (usize, bool) {
+    if pos >= chars.len() {
+        return (pos, false);
+    }
+    match chars[pos] {
+        '?' | '*' => {
+            let mut next = pos + 1;
+            if next < chars.len() && chars[next] == '?' {
+                next += 1;
+            }
+            (next, true)
+        }
+        '+' => {
+            let mut next = pos + 1;
+            if next < chars.len() && chars[next] == '?' {
+                next += 1;
+            }
+            (next, false)
+        }
+        '{' => {
+            let mut j = pos + 1;
+            let mut min_val: Option<usize> = None;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                let d = (chars[j] as u8 - b'0') as usize;
+                min_val = Some(min_val.unwrap_or(0).saturating_mul(10).saturating_add(d));
+                j += 1;
+            }
+            if min_val.is_none() {
+                return (pos, false);
+            }
+            if j < chars.len() && chars[j] == ',' {
+                j += 1;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            if j < chars.len() && chars[j] == '}' {
+                let mut next = j + 1;
+                if next < chars.len() && chars[next] == '?' {
+                    next += 1;
+                }
+                (next, min_val == Some(0))
+            } else {
+                (pos, false)
+            }
+        }
+        _ => (pos, false),
+    }
+}
+
+const fn find_matching_paren(chars: &[char], open_idx: usize, end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut in_class = false;
+    while i < end {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn find_matching_bracket(chars: &[char], open_idx: usize, end: usize) -> Option<usize> {
+    let mut i = open_idx + 1;
+    if i < end && chars[i] == '^' {
+        i += 1;
+    }
+    if i < end && chars[i] == ']' {
+        i += 1;
+    }
+    let mut nested = 0usize;
+    while i < end {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == '[' && i + 1 < end && matches!(chars[i + 1], ':' | '.' | '=') {
+            nested += 1;
+            i += 2;
+            continue;
+        }
+        if ch == ']' {
+            if nested == 0 {
+                return Some(i);
+            }
+            nested -= 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_regex_seq(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    case_sensitive: bool,
+    out: &mut Vec<String>,
+) -> bool {
+    let mut current = String::new();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.len() >= 3 {
+            out.push(std::mem::take(cur));
+        } else {
+            cur.clear();
+        }
+    };
+
+    let mut i = start;
+    while i < end {
+        let ch = chars[i];
+        match ch {
+            '|' => {
+                out.clear();
+                return false;
+            }
+            '(' => {
+                let Some(close) = find_matching_paren(chars, i, end) else {
+                    return false;
+                };
+                if i + 1 < close && chars[i + 1] == '?' {
+                    return false;
+                }
+                let (next_i, may_be_zero) = parse_quantifier(chars, close + 1);
+                flush(&mut current, out);
+                if !may_be_zero {
+                    let mut sub = Vec::new();
+                    if extract_regex_seq(chars, i + 1, close, case_sensitive, &mut sub) {
+                        out.extend(sub);
+                    }
+                }
+                i = next_i;
+            }
+            '[' => {
+                flush(&mut current, out);
+                let Some(close) = find_matching_bracket(chars, i, end) else {
+                    return false;
+                };
+                let (next_i, _) = parse_quantifier(chars, close + 1);
+                i = next_i;
+            }
+            '.' | '^' | '$' => {
+                flush(&mut current, out);
+                let (next_i, _) = parse_quantifier(chars, i + 1);
+                i = next_i;
+            }
+            '\\' => {
+                if i + 1 >= end {
+                    return false;
+                }
+                let esc = chars[i + 1];
+                let literal_ch = match esc {
+                    '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^'
+                    | '$' | '|' | '/' | '-' | ':' | '_' => Some(esc),
+                    't' => Some('\t'),
+                    'n' => Some('\n'),
+                    'r' => Some('\r'),
+                    _ => None,
+                };
+                let atom_end = if matches!(esc, 'p' | 'P' | 'x' | 'u' | 'U') {
+                    return false;
+                } else {
+                    i + 2
+                };
+                let (next_i, may_be_zero) = parse_quantifier(chars, atom_end);
+                if let Some(lit) = literal_ch {
+                    let safe = if case_sensitive {
+                        true
+                    } else {
+                        is_unicode_case_fold_safe_ascii(lit)
+                    };
+                    if !may_be_zero && safe && lit != '\n' && lit != '\r' {
+                        current.push(lit);
+                        if next_i > atom_end {
+                            flush(&mut current, out);
+                        }
+                    } else {
+                        flush(&mut current, out);
+                    }
+                } else {
+                    flush(&mut current, out);
+                }
+                i = next_i;
+            }
+            '?' | '*' | '+' | ')' | '{' | '}' => {
+                flush(&mut current, out);
+                i += 1;
+            }
+            _ => {
+                let (next_i, may_be_zero) = parse_quantifier(chars, i + 1);
+                let safe = if case_sensitive {
+                    true
+                } else {
+                    is_unicode_case_fold_safe_ascii(ch)
+                };
+                if !may_be_zero && safe && ch != '\n' && ch != '\r' {
+                    current.push(ch);
+                    if next_i > i + 1 {
+                        flush(&mut current, out);
+                    }
+                } else {
+                    flush(&mut current, out);
+                }
+                i = next_i;
+            }
+        }
+    }
+    flush(&mut current, out);
+    true
+}
+
+
+#[inline]
+fn write_varint_u32(mut v: u32, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        *pos += 1;
+        result |= u32::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+        if shift >= 35 {
+            return None;
+        }
+    }
+    None
+}
+
+
+#[derive(Debug, Clone, Copy)]
+struct BaseDocMeta {
+    node_id_off: u32,
+    node_id_len: u32,
+    name_off: u32,
+    name_len: u32,
+    module_idx: u32,
+    file_idx: u32,
+    kind_bits: u32,
+    scope_idx: u32,
+    flags: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModuleBucket {
+    raw_off: u32,
+    raw_len: u32,
+    slash_off: u32,
+    slash_len: u32,
+    doc_ids_off: u32,
+    doc_ids_len: u32,
+    has_module_acl_nodes: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileBucket {
+    path_off: u32,
+    path_len: u32,
+    doc_ids_off: u32,
+    doc_ids_len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopeEntry {
+    off: u32,
+    len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrigramEntry {
+    trigram: u32,
+    count: u32,
+    /// `0` = delta-varint bytes in `posting_bytes[offset .. offset + byte_len]`.
+    /// `1` = bitset words in `bitset_words[offset .. offset + bitset_word_len]`.
+    is_bitset: u8,
+    offset: u64,
+    byte_len: u32,
+}
+
+#[derive(Debug)]
+struct BaseSegment {
+    base_merkle_root: String,
+    string_arena: Vec<u8>,
+    docs: Vec<BaseDocMeta>,
+    modules: Vec<ModuleBucket>,
+    module_doc_ids: Vec<u32>,
+    files: Vec<FileBucket>,
+    file_doc_ids: Vec<u32>,
+    scopes: Vec<ScopeEntry>,
+    opaque_scope_indices: Vec<u32>,
+    secret_scope_indices: Vec<u32>,
+    opaque_doc_count: u32,
+    render_error_docs: Vec<u32>,
+    body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>>,
+    trigram_entries: Vec<TrigramEntry>,
+    posting_bytes: Vec<u8>,
+    bitset_words: Vec<u64>,
+    bitset_word_len: usize,
+    /// Lazily populated `node_id -> base_doc_id` lookup for incremental edits and `doc_nodes`.
+    node_id_to_doc: OnceLock<HashMap<Box<str>, u32>>,
+    /// Lazily populated `Arc<SemanticNode>` array indexed by `base_doc_id` for O(1) verification.
+    doc_nodes: OnceLock<Vec<Option<Arc<SemanticNode>>>>,
+}
+
+impl BaseSegment {
+    #[inline]
+    fn arena_str(&self, off: u32, len: u32) -> &str {
+        let start = off as usize;
+        let end = start + len as usize;
+        std::str::from_utf8(&self.string_arena[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    fn doc_node_id(&self, doc_id: u32) -> &str {
+        let d = &self.docs[doc_id as usize];
+        self.arena_str(d.node_id_off, d.node_id_len)
+    }
+
+    #[inline]
+    fn module_raw(&self, module_idx: usize) -> &str {
+        let m = &self.modules[module_idx];
+        self.arena_str(m.raw_off, m.raw_len)
+    }
+
+    #[inline]
+    fn module_slash(&self, module_idx: usize) -> &str {
+        let m = &self.modules[module_idx];
+        self.arena_str(m.slash_off, m.slash_len)
+    }
+
+    #[inline]
+    fn module_docs(&self, module_idx: usize) -> &[u32] {
+        let m = &self.modules[module_idx];
+        let start = m.doc_ids_off as usize;
+        &self.module_doc_ids[start..start + m.doc_ids_len as usize]
+    }
+
+    #[inline]
+    fn file_path(&self, file_idx: usize) -> &str {
+        let f = &self.files[file_idx];
+        self.arena_str(f.path_off, f.path_len)
+    }
+
+    #[inline]
+    fn file_docs(&self, file_idx: usize) -> &[u32] {
+        let f = &self.files[file_idx];
+        let start = f.doc_ids_off as usize;
+        &self.file_doc_ids[start..start + f.doc_ids_len as usize]
+    }
+
+    #[inline]
+    fn scope_str(&self, scope_idx: usize) -> &str {
+        let s = &self.scopes[scope_idx];
+        self.arena_str(s.off, s.len)
+    }
+
+    fn node_id_map(&self) -> &HashMap<Box<str>, u32> {
+        self.node_id_to_doc.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.docs.len());
+            for (idx, d) in self.docs.iter().enumerate() {
+                let id = self.arena_str(d.node_id_off, d.node_id_len);
+                map.insert(Box::from(id), idx as u32);
+            }
+            map
+        })
+    }
+
+    fn lookup_doc_id(&self, node_id: &str) -> Option<u32> {
+        self.node_id_map().get(node_id).copied()
+    }
+
+    fn ensure_doc_nodes(&self, graph: &SemanticGraph) -> &[Option<Arc<SemanticNode>>] {
+        self.doc_nodes.get_or_init(|| {
+            let mut slots: Vec<Option<Arc<SemanticNode>>> = vec![None; self.docs.len()];
+            let id_map = self.node_id_map();
+            for node in graph.nodes.values_arc() {
+                if let Some(&doc_id) = id_map.get(node.id.as_str()) {
+                    slots[doc_id as usize] = Some(node);
+                }
+            }
+            slots
+        })
+    }
+
+    #[inline]
+    fn lookup_trigram(&self, trigram: u32) -> Option<&TrigramEntry> {
+        self.trigram_entries
+            .binary_search_by_key(&trigram, |e| e.trigram)
+            .ok()
+            .map(|idx| &self.trigram_entries[idx])
+    }
+
+    #[inline]
+    fn posting_bitset(&self, entry: &TrigramEntry) -> &[u64] {
+        let start = entry.offset as usize;
+        &self.bitset_words[start..start + self.bitset_word_len]
+    }
+
+    #[inline]
+    fn posting_varint_bytes(&self, entry: &TrigramEntry) -> &[u8] {
+        let start = entry.offset as usize;
+        &self.posting_bytes[start..start + entry.byte_len as usize]
+    }
+
+    #[inline]
+    const fn bitset_contains(words: &[u64], doc_id: u32) -> bool {
+        let w = (doc_id as usize) >> 6;
+        let b = (doc_id as usize) & 63;
+        w < words.len() && ((words[w] >> b) & 1) != 0
+    }
+
+    fn decode_posting_to_vec(&self, entry: &TrigramEntry) -> Vec<u32> {
+        let mut out = Vec::with_capacity(entry.count as usize);
+        if entry.is_bitset != 0 {
+            let words = self.posting_bitset(entry);
+            for (w_idx, &word_raw) in words.iter().enumerate() {
+                let mut word = word_raw;
+                let base = (w_idx as u32) << 6;
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    out.push(base + tz);
+                    word &= word - 1;
+                }
+            }
+        } else {
+            let bytes = self.posting_varint_bytes(entry);
+            let mut pos = 0usize;
+            if let Some(first) = read_varint_u32(bytes, &mut pos) {
+                let mut doc = first;
+                out.push(doc);
+                for _ in 1..entry.count {
+                    let Some(delta) = read_varint_u32(bytes, &mut pos) else {
+                        break;
+                    };
+                    doc = doc.saturating_add(delta);
+                    out.push(doc);
+                }
+            }
+        }
+        out
+    }
+
+    /// Binary-search the canonical `(module, name, id)` insertion position for an overlay doc.
+    fn canonical_insert_position(&self, module: &str, name: &str, node_id: &str) -> u32 {
+        self.docs.partition_point(|d| {
+            let m = &self.modules[d.module_idx as usize];
+            let dm = self.arena_str(m.raw_off, m.raw_len);
+            let dn = self.arena_str(d.name_off, d.name_len);
+            let did = self.arena_str(d.node_id_off, d.node_id_len);
+            (dm, dn, did) < (module, name, node_id)
+        }) as u32
+    }
+
+    /// Build a [`BaseSegment`] from `graph`, parallelizing per-node trigram extraction across CPU
+    /// cores when the graph exceeds `PARALLEL_BUILD_THRESHOLD`.
+    fn build(graph: &SemanticGraph) -> Self {
+        struct ChunkPosting {
+            count: u32,
+            first_doc: u32,
+            last_doc: u32,
+            tail_bytes: Vec<u8>,
+        }
+
+        struct RawDocInfo {
+            file_path: Option<String>,
+            kind_bits: u32,
+            scope_id: Option<String>,
+            flags: u8,
+            body_only_sig_refs: Vec<NodeId>,
+        }
+
+        struct ChunkOutput {
+            doc_infos: Vec<RawDocInfo>,
+            postings: HashMap<u32, ChunkPosting>,
+        }
+
+        fn extract_raw_doc_info(
+            node: &SemanticNode,
+            graph: &SemanticGraph,
+            tg_scratch: &mut Vec<u32>,
+        ) -> (RawDocInfo, bool) {
+            let mut flags = 0u8;
+            let mut scope_id = None;
+            let mut body_only_sig_refs = Vec::new();
+            if node.is_opaque_scope() {
+                flags |= FLAG_OPAQUE_SCOPE;
+                scope_id = node.confidentiality_scope().map(str::to_owned);
+            } else if node.is_body_only() {
+                flags |= FLAG_BODY_ONLY;
+                body_only_sig_refs =
+                    extract_contract_refs(&node.contract, node.is_span_indexed());
+            } else if node.kind.is_secret() {
+                flags |= FLAG_SECRET;
+                if let Some(ref meta) = node.secret_metadata {
+                    flags |= FLAG_HAS_SECRET_META_SCOPE;
+                    scope_id = Some(meta.scope_id.clone());
+                }
+            }
+            let kind_bits = compute_kind_bits(node);
+            let file_path = effective_file_path(node);
+
+            if let Ok(rendered) = render_safe_node_code_cow(node, graph) {
+                if !node.is_opaque_scope()
+                    && !node.is_body_only()
+                    && !node.kind.is_secret()
+                    && rendered.as_ref() == node.body.as_str()
+                {
+                    flags |= FLAG_RENDER_MATCHES_BODY;
+                }
+                extract_node_trigrams(
+                    &node.module,
+                    &node.name,
+                    &node.contract.signature,
+                    rendered.as_ref(),
+                    tg_scratch,
+                );
+                (
+                    RawDocInfo {
+                        file_path,
+                        kind_bits,
+                        scope_id,
+                        flags,
+                        body_only_sig_refs,
+                    },
+                    true,
+                )
+            } else {
+                flags |= FLAG_HAS_RENDER_ERROR;
+                tg_scratch.clear();
+                (
+                    RawDocInfo {
+                        file_path,
+                        kind_bits,
+                        scope_id,
+                        flags,
+                        body_only_sig_refs,
+                    },
+                    false,
+                )
+            }
+        }
+
+        fn append_chunk_posting(map: &mut HashMap<u32, ChunkPosting>, tg: u32, doc_id: u32) {
+            if let Some(entry) = map.get_mut(&tg) {
+                let delta = doc_id - entry.last_doc;
+                write_varint_u32(delta, &mut entry.tail_bytes);
+                entry.last_doc = doc_id;
+                entry.count += 1;
+            } else {
+                map.insert(
+                    tg,
+                    ChunkPosting {
+                        count: 1,
+                        first_doc: doc_id,
+                        last_doc: doc_id,
+                        tail_bytes: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        let base_merkle_root = graph.merkle_root_hex();
+        let mut sorted_nodes = graph.nodes.values_arc();
+        sorted_nodes.sort_unstable_by(|a, b| {
+            a.module
+                .cmp(&b.module)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let doc_count = sorted_nodes.len();
+        let bitset_word_len = doc_count.div_ceil(64);
+
+        let num_threads = if doc_count < PARALLEL_BUILD_THRESHOLD {
+            1
+        } else {
+            thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, MAX_BUILD_THREADS)
+        };
+
+        let chunk_size = doc_count.div_ceil(num_threads).max(1);
+        let chunks: Vec<ChunkOutput> = if num_threads == 1 {
+            let mut doc_infos = Vec::with_capacity(doc_count);
+            let mut postings: HashMap<u32, ChunkPosting> = HashMap::new();
+            let mut tg_scratch = Vec::with_capacity(512);
+            for (idx, node) in sorted_nodes.iter().enumerate() {
+                let doc_id = idx as u32;
+                let (info, rendered_ok) = extract_raw_doc_info(node, graph, &mut tg_scratch);
+                if rendered_ok {
+                    for &tg in &tg_scratch {
+                        append_chunk_posting(&mut postings, tg, doc_id);
+                    }
+                }
+                doc_infos.push(info);
+            }
+            vec![ChunkOutput {
+                doc_infos,
+                postings,
+            }]
+        } else {
+            let slice = sorted_nodes.as_slice();
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(num_threads);
+                for t in 0..num_threads {
+                    let start = t * chunk_size;
+                    if start >= doc_count {
+                        break;
+                    }
+                    let end = (start + chunk_size).min(doc_count);
+                    handles.push(scope.spawn(move || {
+                        let mut doc_infos = Vec::with_capacity(end - start);
+                        let mut postings: HashMap<u32, ChunkPosting> =
+                            HashMap::with_capacity((end - start).min(65_536));
+                        let mut tg_scratch = Vec::with_capacity(512);
+                        for (rel_idx, node) in slice[start..end].iter().enumerate() {
+                            let doc_id = (start + rel_idx) as u32;
+                            let (info, rendered_ok) =
+                                extract_raw_doc_info(node, graph, &mut tg_scratch);
+                            if rendered_ok {
+                                for &tg in &tg_scratch {
+                                    append_chunk_posting(&mut postings, tg, doc_id);
+                                }
+                            }
+                            doc_infos.push(info);
+                        }
+                        ChunkOutput {
+                            doc_infos,
+                            postings,
+                        }
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("search index builder worker panicked"))
+                    .collect()
+            })
+        };
+
+        let mut string_arena: Vec<u8> = Vec::with_capacity(doc_count * 48);
+        let intern_str = |arena: &mut Vec<u8>, s: &str| -> (u32, u32) {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(s.as_bytes());
+            (off, s.len() as u32)
+        };
+
+        let mut raw_docs: Vec<RawDocInfo> = Vec::with_capacity(doc_count);
+        let mut chunk_postings: Vec<HashMap<u32, ChunkPosting>> = Vec::with_capacity(chunks.len());
+        for ch in chunks {
+            raw_docs.extend(ch.doc_infos);
+            chunk_postings.push(ch.postings);
+        }
+
+        let mut mod_groups: BTreeMap<(String, String), (Vec<u32>, bool)> = BTreeMap::new();
+        let mut file_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut scope_intern: BTreeMap<String, u32> = BTreeMap::new();
+        let mut opaque_scopes_set: BTreeSet<u32> = BTreeSet::new();
+        let mut secret_scopes_set: BTreeSet<u32> = BTreeSet::new();
+        let mut render_error_docs: Vec<u32> = Vec::new();
+        let mut body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut opaque_doc_count = 0u32;
+
+        let mut doc_scope_idx: Vec<u32> = Vec::with_capacity(doc_count);
+        for (idx, (node, info)) in sorted_nodes.iter().zip(raw_docs.iter()).enumerate() {
+            let doc_id = idx as u32;
+            let mod_slash = node.module.replace("__", "/");
+            let needs_module_acl =
+                (info.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0;
+            let m_entry = mod_groups
+                .entry((mod_slash, node.module.clone()))
+                .or_insert_with(|| (Vec::new(), false));
+            m_entry.0.push(doc_id);
+            if needs_module_acl {
+                m_entry.1 = true;
+            }
+            if let Some(ref fp) = info.file_path {
+                file_groups.entry(fp.clone()).or_default().push(doc_id);
+            }
+            let s_idx = if let Some(ref sc) = info.scope_id {
+                let next_id = scope_intern.len() as u32;
+                let assigned = *scope_intern.entry(sc.clone()).or_insert(next_id);
+                if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                    opaque_scopes_set.insert(assigned);
+                } else if (info.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
+                    secret_scopes_set.insert(assigned);
+                }
+                assigned
+            } else {
+                NONE_IDX
+            };
+            if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                opaque_doc_count += 1;
+            }
+            if (info.flags & FLAG_HAS_RENDER_ERROR) != 0 {
+                render_error_docs.push(doc_id);
+            }
+            for target_id in &info.body_only_sig_refs {
+                body_only_sig_dependents
+                    .entry(target_id.clone())
+                    .or_default()
+                    .push(node.id.clone());
+            }
+            doc_scope_idx.push(s_idx);
+        }
+        for deps in body_only_sig_dependents.values_mut() {
+            deps.sort_unstable();
+            deps.dedup();
+        }
+
+        let mut modules: Vec<ModuleBucket> = Vec::with_capacity(mod_groups.len());
+        let mut module_doc_ids: Vec<u32> = Vec::with_capacity(doc_count);
+        let mut doc_module_idx: Vec<u32> = vec![0; doc_count];
+        for ((mod_slash, raw_mod), (dids, has_acl)) in mod_groups {
+            let m_idx = modules.len() as u32;
+            let (raw_off, raw_len) = intern_str(&mut string_arena, &raw_mod);
+            let (slash_off, slash_len) = if mod_slash == raw_mod {
+                (raw_off, raw_len)
+            } else {
+                intern_str(&mut string_arena, &mod_slash)
+            };
+            let doc_ids_off = module_doc_ids.len() as u32;
+            let doc_ids_len = dids.len() as u32;
+            for did in dids {
+                doc_module_idx[did as usize] = m_idx;
+                module_doc_ids.push(did);
+            }
+            modules.push(ModuleBucket {
+                raw_off,
+                raw_len,
+                slash_off,
+                slash_len,
+                doc_ids_off,
+                doc_ids_len,
+                has_module_acl_nodes: has_acl,
+            });
+        }
+
+        let mut files: Vec<FileBucket> = Vec::with_capacity(file_groups.len());
+        let mut file_doc_ids: Vec<u32> = Vec::with_capacity(doc_count);
+        let mut doc_file_idx: Vec<u32> = vec![NONE_IDX; doc_count];
+        for (fp, dids) in file_groups {
+            let f_idx = files.len() as u32;
+            let (path_off, path_len) = intern_str(&mut string_arena, &fp);
+            let doc_ids_off = file_doc_ids.len() as u32;
+            let doc_ids_len = dids.len() as u32;
+            for did in dids {
+                doc_file_idx[did as usize] = f_idx;
+                file_doc_ids.push(did);
+            }
+            files.push(FileBucket {
+                path_off,
+                path_len,
+                doc_ids_off,
+                doc_ids_len,
+            });
+        }
+
+        let mut scopes_by_idx: Vec<Option<String>> = vec![None; scope_intern.len()];
+        for (sc, idx) in scope_intern {
+            scopes_by_idx[idx as usize] = Some(sc);
+        }
+        let mut scopes: Vec<ScopeEntry> = Vec::with_capacity(scopes_by_idx.len());
+        for sc_opt in scopes_by_idx {
+            let sc = sc_opt.unwrap_or_default();
+            let (off, len) = intern_str(&mut string_arena, &sc);
+            scopes.push(ScopeEntry { off, len });
+        }
+
+        let mut docs: Vec<BaseDocMeta> = Vec::with_capacity(doc_count);
+        for (idx, (node, info)) in sorted_nodes.iter().zip(raw_docs.iter()).enumerate() {
+            let (node_id_off, node_id_len) = intern_str(&mut string_arena, &node.id);
+            let (name_off, name_len) = intern_str(&mut string_arena, &node.name);
+            docs.push(BaseDocMeta {
+                node_id_off,
+                node_id_len,
+                name_off,
+                name_len,
+                module_idx: doc_module_idx[idx],
+                file_idx: doc_file_idx[idx],
+                kind_bits: info.kind_bits,
+                scope_idx: doc_scope_idx[idx],
+                flags: info.flags,
+            });
+        }
+
+        let mut all_trigrams: Vec<u32> = if chunk_postings.len() == 1 {
+            chunk_postings[0].keys().copied().collect()
+        } else {
+            let mut seen: HashSet<u32> = HashSet::with_capacity(
+                chunk_postings.iter().map(HashMap::len).max().unwrap_or(0) * 2,
+            );
+            for map in &chunk_postings {
+                seen.extend(map.keys().copied());
+            }
+            seen.into_iter().collect()
+        };
+        all_trigrams.sort_unstable();
+
+        let mut trigram_entries: Vec<TrigramEntry> = Vec::with_capacity(all_trigrams.len());
+        let mut posting_bytes: Vec<u8> = Vec::new();
+        let mut bitset_words: Vec<u64> = Vec::new();
+
+        for tg in all_trigrams {
+            let mut total_count = 0u32;
+            for map in &chunk_postings {
+                if let Some(cp) = map.get(&tg) {
+                    total_count += cp.count;
+                }
+            }
+            let use_bitset =
+                doc_count >= BITSET_MIN_DOCS && (total_count as usize) * 8 >= doc_count;
+            if use_bitset {
+                let word_offset = bitset_words.len() as u64;
+                bitset_words.resize(bitset_words.len() + bitset_word_len, 0u64);
+                let target = &mut bitset_words[word_offset as usize..];
+                for map in &chunk_postings {
+                    if let Some(cp) = map.get(&tg) {
+                        let mut doc = cp.first_doc;
+                        target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
+                        let mut pos = 0usize;
+                        for _ in 1..cp.count {
+                            if let Some(delta) = read_varint_u32(&cp.tail_bytes, &mut pos) {
+                                doc += delta;
+                                target[(doc as usize) >> 6] |= 1u64 << ((doc as usize) & 63);
+                            }
+                        }
+                    }
+                }
+                trigram_entries.push(TrigramEntry {
+                    trigram: tg,
+                    count: total_count,
+                    is_bitset: 1,
+                    offset: word_offset,
+                    byte_len: 0,
+                });
+            } else {
+                let byte_offset = posting_bytes.len() as u64;
+                let mut prev_last: Option<u32> = None;
+                for map in &chunk_postings {
+                    if let Some(cp) = map.get(&tg) {
+                        let first_delta = match prev_last {
+                            None => cp.first_doc,
+                            Some(prev) => cp.first_doc - prev,
+                        };
+                        write_varint_u32(first_delta, &mut posting_bytes);
+                        posting_bytes.extend_from_slice(&cp.tail_bytes);
+                        prev_last = Some(cp.last_doc);
+                    }
+                }
+                let byte_len = (posting_bytes.len() as u64 - byte_offset) as u32;
+                trigram_entries.push(TrigramEntry {
+                    trigram: tg,
+                    count: total_count,
+                    is_bitset: 0,
+                    offset: byte_offset,
+                    byte_len,
+                });
+            }
+        }
+
+        let doc_nodes_lock = OnceLock::new();
+        let _ = doc_nodes_lock.set(sorted_nodes.into_iter().map(Some).collect());
+
+        Self {
+            base_merkle_root,
+            string_arena,
+            docs,
+            modules,
+            module_doc_ids,
+            files,
+            file_doc_ids,
+            scopes,
+            opaque_scope_indices: opaque_scopes_set.into_iter().collect(),
+            secret_scope_indices: secret_scopes_set.into_iter().collect(),
+            opaque_doc_count,
+            render_error_docs,
+            body_only_sig_dependents,
+            trigram_entries,
+            posting_bytes,
+            bitset_words,
+            bitset_word_len,
+            node_id_to_doc: OnceLock::new(),
+            doc_nodes: doc_nodes_lock,
+        }
+    }
+
+
+    fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        write_hashed_atomic(path, |w| {
+            w.write_all(INDEX_MAGIC)?;
+            write_u32(w, FORMAT_VERSION)?;
+            write_str(w, &self.base_merkle_root)?;
+            write_u32(w, self.docs.len() as u32)?;
+            write_u64(w, self.string_arena.len() as u64)?;
+            w.write_all(&self.string_arena)?;
+
+            for d in &self.docs {
+                write_u32(w, d.node_id_off)?;
+                write_u32(w, d.node_id_len)?;
+                write_u32(w, d.name_off)?;
+                write_u32(w, d.name_len)?;
+                write_u32(w, d.module_idx)?;
+                write_u32(w, d.file_idx)?;
+                write_u32(w, d.kind_bits)?;
+                write_u32(w, d.scope_idx)?;
+                write_u8(w, d.flags)?;
+            }
+
+            write_u32(w, self.modules.len() as u32)?;
+            for m in &self.modules {
+                write_u32(w, m.raw_off)?;
+                write_u32(w, m.raw_len)?;
+                write_u32(w, m.slash_off)?;
+                write_u32(w, m.slash_len)?;
+                write_u32(w, m.doc_ids_off)?;
+                write_u32(w, m.doc_ids_len)?;
+                write_u8(w, u8::from(m.has_module_acl_nodes))?;
+            }
+            write_u32_vec(w, &self.module_doc_ids)?;
+
+            write_u32(w, self.files.len() as u32)?;
+            for f in &self.files {
+                write_u32(w, f.path_off)?;
+                write_u32(w, f.path_len)?;
+                write_u32(w, f.doc_ids_off)?;
+                write_u32(w, f.doc_ids_len)?;
+            }
+            write_u32_vec(w, &self.file_doc_ids)?;
+
+            write_u32(w, self.scopes.len() as u32)?;
+            for s in &self.scopes {
+                write_u32(w, s.off)?;
+                write_u32(w, s.len)?;
+            }
+            write_u32_vec(w, &self.opaque_scope_indices)?;
+            write_u32_vec(w, &self.secret_scope_indices)?;
+            write_u32(w, self.opaque_doc_count)?;
+            write_u32_vec(w, &self.render_error_docs)?;
+
+            write_u32(w, self.body_only_sig_dependents.len() as u32)?;
+            for (target, deps) in &self.body_only_sig_dependents {
+                write_str(w, target)?;
+                write_u32(w, deps.len() as u32)?;
+                for dep in deps {
+                    write_str(w, dep)?;
+                }
+            }
+
+            write_u32(w, self.trigram_entries.len() as u32)?;
+            for te in &self.trigram_entries {
+                write_u32(w, te.trigram)?;
+                write_u32(w, te.count)?;
+                write_u8(w, te.is_bitset)?;
+                write_u64(w, te.offset)?;
+                write_u32(w, te.byte_len)?;
+            }
+
+            write_u64(w, self.posting_bytes.len() as u64)?;
+            w.write_all(&self.posting_bytes)?;
+
+            write_u64(w, self.bitset_words.len() as u64)?;
+            for &word in &self.bitset_words {
+                write_u64(w, word)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn load_from_file(path: &Path) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        let payload = verify_hashed_payload(&raw, *INDEX_MAGIC)?;
+        let mut r = SliceReader::new(payload);
+
+        let version = r.read_u32()?;
+        if version != FORMAT_VERSION {
+            return None;
+        }
+        let base_merkle_root = r.read_string()?;
+        let doc_count = r.read_u32()? as usize;
+        let bitset_word_len = doc_count.div_ceil(64);
+        let arena_len = usize::try_from(r.read_u64()?).ok()?;
+        let string_arena = r.read_bytes(arena_len)?.to_vec();
+
+        let mut docs = Vec::with_capacity(doc_count);
+        for _ in 0..doc_count {
+            let node_id_off = r.read_u32()?;
+            let node_id_len = r.read_u32()?;
+            let name_off = r.read_u32()?;
+            let name_len = r.read_u32()?;
+            let module_idx = r.read_u32()?;
+            let file_idx = r.read_u32()?;
+            let kind_bits = r.read_u32()?;
+            let scope_idx = r.read_u32()?;
+            let flags = r.read_u8()?;
+            check_arena_str(&string_arena, node_id_off, node_id_len)?;
+            check_arena_str(&string_arena, name_off, name_len)?;
+            docs.push(BaseDocMeta {
+                node_id_off,
+                node_id_len,
+                name_off,
+                name_len,
+                module_idx,
+                file_idx,
+                kind_bits,
+                scope_idx,
+                flags,
+            });
+        }
+
+        let mod_count = r.read_u32()? as usize;
+        let mut modules = Vec::with_capacity(mod_count);
+        for _ in 0..mod_count {
+            let raw_off = r.read_u32()?;
+            let raw_len = r.read_u32()?;
+            let slash_off = r.read_u32()?;
+            let slash_len = r.read_u32()?;
+            let doc_ids_off = r.read_u32()?;
+            let doc_ids_len = r.read_u32()?;
+            let has_module_acl_nodes = r.read_u8()? != 0;
+            check_arena_str(&string_arena, raw_off, raw_len)?;
+            check_arena_str(&string_arena, slash_off, slash_len)?;
+            modules.push(ModuleBucket {
+                raw_off,
+                raw_len,
+                slash_off,
+                slash_len,
+                doc_ids_off,
+                doc_ids_len,
+                has_module_acl_nodes,
+            });
+        }
+        let module_doc_ids = r.read_u32_vec()?;
+        for m in &modules {
+            let end = (m.doc_ids_off as usize).checked_add(m.doc_ids_len as usize)?;
+            if end > module_doc_ids.len() {
+                return None;
+            }
+        }
+        if module_doc_ids.iter().any(|&d| (d as usize) >= doc_count) {
+            return None;
+        }
+
+        let file_count = r.read_u32()? as usize;
+        let mut files = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            let path_off = r.read_u32()?;
+            let path_len = r.read_u32()?;
+            let doc_ids_off = r.read_u32()?;
+            let doc_ids_len = r.read_u32()?;
+            check_arena_str(&string_arena, path_off, path_len)?;
+            files.push(FileBucket {
+                path_off,
+                path_len,
+                doc_ids_off,
+                doc_ids_len,
+            });
+        }
+        let file_doc_ids = r.read_u32_vec()?;
+        for f in &files {
+            let end = (f.doc_ids_off as usize).checked_add(f.doc_ids_len as usize)?;
+            if end > file_doc_ids.len() {
+                return None;
+            }
+        }
+        if file_doc_ids.iter().any(|&d| (d as usize) >= doc_count) {
+            return None;
+        }
+
+        let scope_count = r.read_u32()? as usize;
+        let mut scopes = Vec::with_capacity(scope_count);
+        for _ in 0..scope_count {
+            let off = r.read_u32()?;
+            let len = r.read_u32()?;
+            check_arena_str(&string_arena, off, len)?;
+            scopes.push(ScopeEntry { off, len });
+        }
+        let opaque_scope_indices = r.read_u32_vec()?;
+        let secret_scope_indices = r.read_u32_vec()?;
+        let opaque_doc_count = r.read_u32()?;
+        let render_error_docs = r.read_u32_vec()?;
+        if opaque_scope_indices.iter().any(|&i| (i as usize) >= scope_count)
+            || secret_scope_indices.iter().any(|&i| (i as usize) >= scope_count)
+            || render_error_docs.iter().any(|&d| (d as usize) >= doc_count)
+        {
+            return None;
+        }
+
+        for d in &docs {
+            if (d.module_idx as usize) >= modules.len() {
+                return None;
+            }
+            if d.file_idx != NONE_IDX && (d.file_idx as usize) >= files.len() {
+                return None;
+            }
+            if d.scope_idx != NONE_IDX && (d.scope_idx as usize) >= scopes.len() {
+                return None;
+            }
+        }
+
+        let dep_map_len = r.read_u32()? as usize;
+        let mut body_only_sig_dependents = BTreeMap::new();
+        for _ in 0..dep_map_len {
+            let target = r.read_string()?;
+            let dep_count = r.read_u32()? as usize;
+            let mut deps = Vec::with_capacity(dep_count);
+            for _ in 0..dep_count {
+                deps.push(r.read_string()?);
+            }
+            body_only_sig_dependents.insert(target, deps);
+        }
+
+        let tg_count = r.read_u32()? as usize;
+        let mut trigram_entries = Vec::with_capacity(tg_count);
+        for _ in 0..tg_count {
+            let trigram = r.read_u32()?;
+            let count = r.read_u32()?;
+            let is_bitset = r.read_u8()?;
+            let offset = r.read_u64()?;
+            let byte_len = r.read_u32()?;
+            trigram_entries.push(TrigramEntry {
+                trigram,
+                count,
+                is_bitset,
+                offset,
+                byte_len,
+            });
+        }
+
+        let posting_len = usize::try_from(r.read_u64()?).ok()?;
+        let posting_bytes = r.read_bytes(posting_len)?.to_vec();
+
+        let bitset_len = usize::try_from(r.read_u64()?).ok()?;
+        let mut bitset_words = Vec::with_capacity(bitset_len);
+        for _ in 0..bitset_len {
+            bitset_words.push(r.read_u64()?);
+        }
+
+        if r.remaining() != 0 {
+            return None;
+        }
+        for te in &trigram_entries {
+            let off = usize::try_from(te.offset).ok()?;
+            if te.is_bitset != 0 {
+                if off.checked_add(bitset_word_len)? > bitset_words.len() {
+                    return None;
+                }
+            } else if off.checked_add(te.byte_len as usize)? > posting_bytes.len() {
+                return None;
+            }
+        }
+
+        Some(Self {
+            base_merkle_root,
+            string_arena,
+            docs,
+            modules,
+            module_doc_ids,
+            files,
+            file_doc_ids,
+            scopes,
+            opaque_scope_indices,
+            secret_scope_indices,
+            opaque_doc_count,
+            render_error_docs,
+            body_only_sig_dependents,
+            trigram_entries,
+            posting_bytes,
+            bitset_words,
+            bitset_word_len,
+            node_id_to_doc: OnceLock::new(),
+            doc_nodes: OnceLock::new(),
+        })
+    }
+}
+
+
+#[derive(Debug, Clone)]
+struct OverlayDoc {
+    insert_before_doc_id: u32,
+    node_id: NodeId,
+    module: String,
+    name: String,
+    file_path: Option<String>,
+    kind_bits: u32,
+    flags: u8,
+    scope_id: Option<String>,
+    body_only_sig_refs: Vec<NodeId>,
+    /// Sorted unique trigrams extracted from this overlay doc.
+    trigrams: Vec<u32>,
+}
+
+impl OverlayDoc {
+    fn from_node(node: &SemanticNode, graph: &SemanticGraph, base: &BaseSegment) -> Self {
+        let mut flags = 0u8;
+        let mut scope_id = None;
+        let mut body_only_sig_refs = Vec::new();
+        if node.is_opaque_scope() {
+            flags |= FLAG_OPAQUE_SCOPE;
+            scope_id = node.confidentiality_scope().map(str::to_owned);
+        } else if node.is_body_only() {
+            flags |= FLAG_BODY_ONLY;
+            body_only_sig_refs = extract_contract_refs(&node.contract, node.is_span_indexed());
+        } else if node.kind.is_secret() {
+            flags |= FLAG_SECRET;
+            if let Some(ref meta) = node.secret_metadata {
+                flags |= FLAG_HAS_SECRET_META_SCOPE;
+                scope_id = Some(meta.scope_id.clone());
+            }
+        }
+        let kind_bits = compute_kind_bits(node);
+        let file_path = effective_file_path(node);
+        let mut trigrams = Vec::new();
+        match render_safe_node_code_cow(node, graph) {
+            Ok(rendered) => {
+                if !node.is_opaque_scope()
+                    && !node.is_body_only()
+                    && !node.kind.is_secret()
+                    && rendered.as_ref() == node.body.as_str()
+                {
+                    flags |= FLAG_RENDER_MATCHES_BODY;
+                }
+                extract_node_trigrams(
+                    &node.module,
+                    &node.name,
+                    &node.contract.signature,
+                    rendered.as_ref(),
+                    &mut trigrams,
+                );
+            }
+            Err(_) => {
+                flags |= FLAG_HAS_RENDER_ERROR;
+            }
+        }
+        let insert_before_doc_id = base.canonical_insert_position(&node.module, &node.name, &node.id);
+        Self {
+            insert_before_doc_id,
+            node_id: node.id.clone(),
+            module: node.module.clone(),
+            name: node.name.clone(),
+            file_path,
+            kind_bits,
+            flags,
+            scope_id,
+            body_only_sig_refs,
+            trigrams,
+        }
+    }
+
+    #[inline]
+    fn contains_trigram(&self, tg: u32) -> bool {
+        self.trigrams.binary_search(&tg).is_ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DeltaOverlay {
+    current_merkle_root: String,
+    tombstone_words: Vec<u64>,
+    tombstoned_ids: Vec<u32>,
+    /// Overlay docs kept sorted by `(insert_before_doc_id, module, name, node_id)`.
+    docs: Vec<OverlayDoc>,
+    /// Reverse index from target node ID -> `BodyOnly` overlay node IDs referencing it in signature.
+    body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>>,
+}
+
+impl DeltaOverlay {
+    fn empty(base: &BaseSegment) -> Self {
+        Self {
+            current_merkle_root: base.base_merkle_root.clone(),
+            tombstone_words: vec![0u64; base.bitset_word_len],
+            tombstoned_ids: Vec::new(),
+            docs: Vec::new(),
+            body_only_sig_dependents: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.tombstoned_ids.is_empty() && self.docs.is_empty()
+    }
+
+    #[inline]
+    const fn mutation_count(&self) -> usize {
+        self.tombstoned_ids.len() + self.docs.len()
+    }
+
+    #[inline]
+    fn is_tombstoned(&self, doc_id: u32) -> bool {
+        let w = (doc_id as usize) >> 6;
+        let b = (doc_id as usize) & 63;
+        w < self.tombstone_words.len() && ((self.tombstone_words[w] >> b) & 1) != 0
+    }
+
+    fn set_tombstone(&mut self, doc_id: u32) {
+        let w = (doc_id as usize) >> 6;
+        let b = (doc_id as usize) & 63;
+        if w < self.tombstone_words.len() && ((self.tombstone_words[w] >> b) & 1) == 0 {
+            self.tombstone_words[w] |= 1u64 << b;
+            self.tombstoned_ids.push(doc_id);
+        }
+    }
+
+    fn rebuild_body_only_dependents(&mut self) {
+        self.body_only_sig_dependents.clear();
+        for doc in &self.docs {
+            for target in &doc.body_only_sig_refs {
+                self.body_only_sig_dependents
+                    .entry(target.clone())
+                    .or_default()
+                    .push(doc.node_id.clone());
+            }
+        }
+        for deps in self.body_only_sig_dependents.values_mut() {
+            deps.sort_unstable();
+            deps.dedup();
+        }
+    }
+
+    fn sort_docs(&mut self) {
+        self.docs.sort_unstable_by(|a, b| {
+            a.insert_before_doc_id
+                .cmp(&b.insert_before_doc_id)
+                .then_with(|| a.module.cmp(&b.module))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+    }
+
+    fn save_to_file(&self, base_merkle_root: &str, path: &Path) -> Result<(), String> {
+        write_hashed_atomic(path, |w| {
+            w.write_all(DELTA_MAGIC)?;
+            write_u32(w, FORMAT_VERSION)?;
+            write_str(w, base_merkle_root)?;
+            write_str(w, &self.current_merkle_root)?;
+            write_u32_vec(w, &self.tombstoned_ids)?;
+            write_u32(w, self.docs.len() as u32)?;
+            for doc in &self.docs {
+                write_u32(w, doc.insert_before_doc_id)?;
+                write_str(w, &doc.node_id)?;
+                write_str(w, &doc.module)?;
+                write_str(w, &doc.name)?;
+                match &doc.file_path {
+                    Some(fp) => {
+                        write_u8(w, 1)?;
+                        write_str(w, fp)?;
+                    }
+                    None => write_u8(w, 0)?,
+                }
+                write_u32(w, doc.kind_bits)?;
+                write_u8(w, doc.flags)?;
+                match &doc.scope_id {
+                    Some(sc) => {
+                        write_u8(w, 1)?;
+                        write_str(w, sc)?;
+                    }
+                    None => write_u8(w, 0)?,
+                }
+                write_u32(w, doc.body_only_sig_refs.len() as u32)?;
+                for r in &doc.body_only_sig_refs {
+                    write_str(w, r)?;
+                }
+                write_u32_vec(w, &doc.trigrams)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn load_from_file(base: &BaseSegment, path: &Path) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        let payload = verify_hashed_payload(&raw, *DELTA_MAGIC)?;
+        let mut r = SliceReader::new(payload);
+
+        let version = r.read_u32()?;
+        if version != FORMAT_VERSION {
+            return None;
+        }
+        let base_merkle = r.read_string()?;
+        if base_merkle != base.base_merkle_root {
+            return None;
+        }
+        let current_merkle_root = r.read_string()?;
+        let tombstoned_ids = r.read_u32_vec()?;
+        let mut tombstone_words = vec![0u64; base.bitset_word_len];
+        for &doc_id in &tombstoned_ids {
+            if (doc_id as usize) >= base.docs.len() {
+                return None;
+            }
+            tombstone_words[(doc_id as usize) >> 6] |= 1u64 << ((doc_id as usize) & 63);
+        }
+
+        let doc_count = r.read_u32()? as usize;
+        let mut docs = Vec::with_capacity(doc_count);
+        for _ in 0..doc_count {
+            let insert_before_doc_id = r.read_u32()?;
+            if (insert_before_doc_id as usize) > base.docs.len() {
+                return None;
+            }
+            let node_id = r.read_string()?;
+            let module = r.read_string()?;
+            let name = r.read_string()?;
+            let file_path = if r.read_u8()? != 0 {
+                Some(r.read_string()?)
+            } else {
+                None
+            };
+            let kind_bits = r.read_u32()?;
+            let flags = r.read_u8()?;
+            let scope_id = if r.read_u8()? != 0 {
+                Some(r.read_string()?)
+            } else {
+                None
+            };
+            let ref_count = r.read_u32()? as usize;
+            let mut body_only_sig_refs = Vec::with_capacity(ref_count);
+            for _ in 0..ref_count {
+                body_only_sig_refs.push(r.read_string()?);
+            }
+            let trigrams = r.read_u32_vec()?;
+            docs.push(OverlayDoc {
+                insert_before_doc_id,
+                node_id,
+                module,
+                name,
+                file_path,
+                kind_bits,
+                flags,
+                scope_id,
+                body_only_sig_refs,
+                trigrams,
+            });
+        }
+        if r.remaining() != 0 {
+            return None;
+        }
+        let mut overlay = Self {
+            current_merkle_root,
+            tombstone_words,
+            tombstoned_ids,
+            docs,
+            body_only_sig_dependents: BTreeMap::new(),
+        };
+        overlay.sort_docs();
+        overlay.rebuild_body_only_dependents();
+        Some(overlay)
+    }
+}
+
+
+/// Complete in-memory semantic search index for a specific graph Merkle root.
+#[derive(Debug)]
+pub(crate) struct SearchIndex {
+    base: Arc<BaseSegment>,
+    overlay: DeltaOverlay,
+    /// `O(1)` structurally-shared handle to the indexed `SemanticGraph` for fast incremental diffing.
+    indexed_graph: Option<SemanticGraph>,
+}
+
+impl SearchIndex {
+    pub(crate) fn build(graph: &SemanticGraph) -> Self {
+        let base = Arc::new(BaseSegment::build(graph));
+        let overlay = DeltaOverlay::empty(&base);
+        Self {
+            base,
+            overlay,
+            indexed_graph: Some(graph.clone()),
+        }
+    }
+
+    pub(crate) fn merkle_root(&self) -> &str {
+        &self.overlay.current_merkle_root
+    }
+
+    /// Incrementally update `self` from `old_graph` to `new_graph`, returning a new `SearchIndex`
+    /// and a boolean indicating whether a full base compaction occurred (`true` = write `index.bin`,
+    /// `false` = write only `delta.bin`).
+    fn update_incremental(&self, old_graph: &SemanticGraph, new_graph: &SemanticGraph) -> (Self, bool) {
+        let diff_ids = old_graph.diff_node_ids(new_graph);
+        let mut affected_ids: BTreeSet<NodeId> = diff_ids.clone();
+        let mut force_compact = false;
+
+        for id in &diff_ids {
+            let old_node = old_graph.get_node(id);
+            let new_node = new_graph.get_node(id);
+            let old_conf = old_node.map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
+            let new_conf = new_node.map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
+            if old_conf != new_conf
+                && (old_node.is_some_and(|n| n.is_confidential() || n.kind.is_secret())
+                    || new_node.is_some_and(|n| n.is_confidential() || n.kind.is_secret()))
+            {
+                force_compact = true;
+            }
+            let old_name = old_node.map(|n| n.name.as_str());
+            let new_name = new_node.map(|n| n.name.as_str());
+            if old_name != new_name {
+                for r in old_graph.incoming_referrers(id) {
+                    affected_ids.insert(r);
+                }
+                for r in new_graph.incoming_referrers(id) {
+                    affected_ids.insert(r);
+                }
+                if let Some(deps) = self.base.body_only_sig_dependents.get(id) {
+                    for dep in deps {
+                        affected_ids.insert(dep.clone());
+                    }
+                }
+                if let Some(deps) = self.overlay.body_only_sig_dependents.get(id) {
+                    for dep in deps {
+                        affected_ids.insert(dep.clone());
+                    }
+                }
+            }
+        }
+
+        let projected_mutations = self.overlay.mutation_count() + affected_ids.len();
+        let compact_threshold = COMPACTION_MAX_MUTATIONS.max(self.base.docs.len() / 8);
+        if force_compact || projected_mutations > compact_threshold {
+            return (Self::build(new_graph), true);
+        }
+
+        let mut next_overlay = self.overlay.clone();
+        next_overlay.current_merkle_root = new_graph.merkle_root_hex();
+
+        let affected_set: BTreeSet<&str> = affected_ids.iter().map(String::as_str).collect();
+        next_overlay
+            .docs
+            .retain(|d| !affected_set.contains(d.node_id.as_str()));
+
+        for id in &affected_ids {
+            if let Some(base_doc_id) = self.base.lookup_doc_id(id) {
+                next_overlay.set_tombstone(base_doc_id);
+            }
+            if let Some(new_node) = new_graph.get_node(id) {
+                next_overlay
+                    .docs
+                    .push(OverlayDoc::from_node(new_node, new_graph, &self.base));
+            }
+        }
+        next_overlay.sort_docs();
+        next_overlay.rebuild_body_only_dependents();
+
+        (
+            Self {
+                base: Arc::clone(&self.base),
+                overlay: next_overlay,
+                indexed_graph: Some(new_graph.clone()),
+            },
+            false,
+        )
+    }
+
+    /// Approximate in-memory footprint in bytes (excluding `SemanticGraph` nodes owned by the repo).
+    #[cfg(test)]
+    pub(crate) fn approx_memory_bytes(&self) -> usize {
+        self.base.string_arena.len()
+            + self.base.docs.len() * std::mem::size_of::<BaseDocMeta>()
+            + self.base.modules.len() * std::mem::size_of::<ModuleBucket>()
+            + self.base.module_doc_ids.len() * 4
+            + self.base.files.len() * std::mem::size_of::<FileBucket>()
+            + self.base.file_doc_ids.len() * 4
+            + self.base.trigram_entries.len() * std::mem::size_of::<TrigramEntry>()
+            + self.base.posting_bytes.len()
+            + self.base.bitset_words.len() * 8
+            + self.overlay.tombstone_words.len() * 8
+    }
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    current: Option<Arc<SearchIndex>>,
+}
+
+/// Thread-safe, lazily-initialized and optionally disk-persisted search index cache.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchIndexCache {
+    persist_dir: Option<PathBuf>,
+    inner: Arc<RwLock<CacheInner>>,
+}
+
+impl SearchIndexCache {
+    pub(crate) fn new(persist_dir: Option<PathBuf>) -> Self {
+        Self {
+            persist_dir,
+            inner: Arc::new(RwLock::new(CacheInner::default())),
+        }
+    }
+
+    /// Obtain an [`Arc<SearchIndex>`] matching `graph`'s Merkle root, loading from disk,
+    /// incrementally updating from an earlier in-memory or retained snapshot, or building fresh.
+    pub(crate) fn get_or_update<'a, F>(
+        &self,
+        graph: &'a SemanticGraph,
+        find_snapshot_by_merkle: F,
+    ) -> Arc<SearchIndex>
+    where
+        F: Fn(&str) -> Option<&'a SemanticGraph>,
+    {
+        let target_merkle = graph.merkle_root_hex();
+
+        {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref idx) = guard.current {
+                if idx.merkle_root() == target_merkle {
+                    return Arc::clone(idx);
+                }
+            }
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref idx) = guard.current {
+            if idx.merkle_root() == target_merkle {
+                return Arc::clone(idx);
+            }
+        }
+
+        if let Some(ref prev) = guard.current {
+            let old_graph_ref = prev
+                .indexed_graph
+                .as_ref()
+                .or_else(|| find_snapshot_by_merkle(prev.merkle_root()));
+            if let Some(old_graph) = old_graph_ref {
+                let (updated, compacted) = prev.update_incremental(old_graph, graph);
+                let arc = Arc::new(updated);
+                self.persist_index(&arc, compacted);
+                guard.current = Some(Arc::clone(&arc));
+                return arc;
+            }
+        }
+
+        if let Some(ref dir) = self.persist_dir {
+            let index_path = dir.join(INDEX_FILE_NAME);
+            let delta_path = dir.join(DELTA_FILE_NAME);
+            if let Some(base) = BaseSegment::load_from_file(&index_path) {
+                let base_arc = Arc::new(base);
+                if base_arc.base_merkle_root == target_merkle {
+                    let loaded = Arc::new(SearchIndex {
+                        overlay: DeltaOverlay::empty(&base_arc),
+                        base: base_arc,
+                        indexed_graph: Some(graph.clone()),
+                    });
+                    guard.current = Some(Arc::clone(&loaded));
+                    return loaded;
+                }
+                if let Some(delta) = DeltaOverlay::load_from_file(&base_arc, &delta_path) {
+                    if delta.current_merkle_root == target_merkle {
+                        let loaded = Arc::new(SearchIndex {
+                            base: base_arc,
+                            overlay: delta,
+                            indexed_graph: Some(graph.clone()),
+                        });
+                        guard.current = Some(Arc::clone(&loaded));
+                        return loaded;
+                    }
+                    if let Some(snap_graph) = find_snapshot_by_merkle(&delta.current_merkle_root) {
+                        let base_loaded = SearchIndex {
+                            base: base_arc,
+                            overlay: delta,
+                            indexed_graph: Some(snap_graph.clone()),
+                        };
+                        let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
+                        let arc = Arc::new(updated);
+                        self.persist_index(&arc, compacted);
+                        guard.current = Some(Arc::clone(&arc));
+                        return arc;
+                    }
+                }
+                if let Some(snap_graph) = find_snapshot_by_merkle(&base_arc.base_merkle_root) {
+                    let base_loaded = SearchIndex {
+                        overlay: DeltaOverlay::empty(&base_arc),
+                        base: base_arc,
+                        indexed_graph: Some(snap_graph.clone()),
+                    };
+                    let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
+                    let arc = Arc::new(updated);
+                    self.persist_index(&arc, compacted);
+                    guard.current = Some(Arc::clone(&arc));
+                    return arc;
+                }
+            }
+        }
+
+        let built = Arc::new(SearchIndex::build(graph));
+        self.persist_index(&built, true);
+        guard.current = Some(Arc::clone(&built));
+        built
+    }
+
+    fn persist_index(&self, index: &SearchIndex, write_full_base: bool) {
+        let Some(ref dir) = self.persist_dir else {
+            return;
+        };
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let index_path = dir.join(INDEX_FILE_NAME);
+        let delta_path = dir.join(DELTA_FILE_NAME);
+        if write_full_base {
+            if index.base.save_to_file(&index_path).is_ok() {
+                if index.overlay.is_empty() {
+                    let _ = fs::remove_file(&delta_path);
+                } else {
+                    let _ = index
+                        .overlay
+                        .save_to_file(&index.base.base_merkle_root, &delta_path);
+                }
+            }
+        } else if !index.overlay.is_empty() {
+            let _ = index
+                .overlay
+                .save_to_file(&index.base.base_merkle_root, &delta_path);
+        }
+    }
+}
+
+
+struct PolicyMasks {
+    allowed_modules: Vec<bool>,
+    allowed_scopes: Vec<bool>,
+}
+
+impl PolicyMasks {
+    fn compute(base: &BaseSegment, policy: &CapabilityPolicy) -> Self {
+        let allowed_modules = (0..base.modules.len())
+            .map(|i| policy.allows_read_module(base.module_raw(i)))
+            .collect();
+        let allowed_scopes = (0..base.scopes.len())
+            .map(|i| policy.allows_secret_scope(base.scope_str(i)))
+            .collect();
+        Self {
+            allowed_modules,
+            allowed_scopes,
+        }
+    }
+
+    #[inline]
+    fn base_doc_denied(&self, doc: &BaseDocMeta) -> bool {
+        if (doc.flags & FLAG_OPAQUE_SCOPE) != 0 {
+            return doc.scope_idx == NONE_IDX || !self.allowed_scopes[doc.scope_idx as usize];
+        }
+        if (doc.flags & FLAG_BODY_ONLY) != 0 {
+            return !self.allowed_modules[doc.module_idx as usize];
+        }
+        if (doc.flags & FLAG_SECRET) != 0 {
+            if (doc.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
+                return doc.scope_idx == NONE_IDX || !self.allowed_scopes[doc.scope_idx as usize];
+            }
+            return false;
+        }
+        !self.allowed_modules[doc.module_idx as usize]
+    }
+}
+
+fn overlay_doc_denied(doc: &OverlayDoc, policy: Option<&CapabilityPolicy>) -> bool {
+    if (doc.flags & FLAG_OPAQUE_SCOPE) != 0 {
+        return match (policy, doc.scope_id.as_deref()) {
+            (Some(p), Some(sc)) => !p.allows_secret_scope(sc),
+            _ => true,
+        };
+    }
+    let Some(p) = policy else {
+        return false;
+    };
+    if (doc.flags & FLAG_BODY_ONLY) != 0 {
+        return !p.allows_read_module(&doc.module);
+    }
+    if (doc.flags & FLAG_SECRET) != 0 {
+        if (doc.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
+            return doc
+                .scope_id
+                .as_deref()
+                .is_some_and(|sc| !p.allows_secret_scope(sc));
+        }
+        return false;
+    }
+    !p.allows_read_module(&doc.module)
+}
+
+/// Compute `filtered_by_acl` identically to exhaustive `execute_search` when no `callersOf` /
+/// `calleesOf` graph traversal is active.
+fn compute_filtered_by_acl(
+    index: &SearchIndex,
+    policy: Option<&CapabilityPolicy>,
+    policy_masks: Option<&PolicyMasks>,
+) -> bool {
+    let (Some(pol), Some(masks)) = (policy, policy_masks) else {
+        return false;
+    };
+
+    if index
+        .overlay
+        .docs
+        .iter()
+        .any(|d| overlay_doc_denied(d, Some(pol)))
+    {
+        return true;
+    }
+
+    let has_tombstones = !index.overlay.tombstoned_ids.is_empty();
+    let base = &index.base;
+
+    for &s_idx in &base.opaque_scope_indices {
+        if !masks.allowed_scopes[s_idx as usize] {
+            if !has_tombstones {
+                return true;
+            }
+            if base.docs.iter().enumerate().any(|(did, d)| {
+                d.scope_idx == s_idx
+                    && (d.flags & FLAG_OPAQUE_SCOPE) != 0
+                    && !index.overlay.is_tombstoned(did as u32)
+            }) {
+                return true;
+            }
+        }
+    }
+
+    for &s_idx in &base.secret_scope_indices {
+        if !masks.allowed_scopes[s_idx as usize] {
+            if !has_tombstones {
+                return true;
+            }
+            if base.docs.iter().enumerate().any(|(did, d)| {
+                d.scope_idx == s_idx
+                    && (d.flags & FLAG_HAS_SECRET_META_SCOPE) != 0
+                    && !index.overlay.is_tombstoned(did as u32)
+            }) {
+                return true;
+            }
+        }
+    }
+
+    for (m_idx, m) in base.modules.iter().enumerate() {
+        if m.has_module_acl_nodes && !masks.allowed_modules[m_idx] {
+            if !has_tombstones {
+                return true;
+            }
+            if base.module_docs(m_idx).iter().any(|&did| {
+                !index.overlay.is_tombstoned(did)
+                    && (base.docs[did as usize].flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0
+            }) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+enum BucketFilter {
+    All,
+    /// Only documents whose `file_idx != NONE_IDX` pass (e.g., `file: "/"`).
+    AnyPresent,
+    Indices {
+        indices: Vec<usize>,
+        mask: Vec<bool>,
+        doc_count: usize,
+    },
+}
+
+fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
+    let Some(pat_raw_in) = pattern else {
+        return BucketFilter::All;
+    };
+    let pat_raw = pat_raw_in.trim();
+    if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+        return BucketFilter::All;
+    }
+    let pat_slash = pat_raw.replace("::", "/").replace("__", "/");
+    let mut indices = Vec::new();
+    let mut doc_count = 0usize;
+
+    if pat_raw.contains('*') || pat_raw.contains('?') {
+        for m_idx in 0..base.modules.len() {
+            if matches_module_filter(pat_raw, base.module_raw(m_idx)) {
+                indices.push(m_idx);
+                doc_count += base.modules[m_idx].doc_ids_len as usize;
+            }
+        }
+    } else {
+        let trimmed = pat_slash.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return BucketFilter::All;
+        }
+        let mut idx = base
+            .modules
+            .partition_point(|m| base.arena_str(m.slash_off, m.slash_len) < trimmed);
+        while idx < base.modules.len() && base.module_slash(idx) == trimmed {
+            indices.push(idx);
+            doc_count += base.modules[idx].doc_ids_len as usize;
+            idx += 1;
+        }
+        let prefix = format!("{trimmed}/");
+        let mut p_idx = base
+            .modules
+            .partition_point(|m| base.arena_str(m.slash_off, m.slash_len) < prefix.as_str());
+        while p_idx < base.modules.len() && base.module_slash(p_idx).starts_with(&prefix) {
+            indices.push(p_idx);
+            doc_count += base.modules[p_idx].doc_ids_len as usize;
+            p_idx += 1;
+        }
+    }
+
+    let mut mask = vec![false; base.modules.len()];
+    for &i in &indices {
+        mask[i] = true;
+    }
+    BucketFilter::Indices {
+        indices,
+        mask,
+        doc_count,
+    }
+}
+
+fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
+    let Some(pat_in) = pattern else {
+        return BucketFilter::All;
+    };
+    let pat_raw = normalize_rel_path(pat_in);
+    if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+        return BucketFilter::All;
+    }
+
+    let mut indices = Vec::new();
+    let mut doc_count = 0usize;
+
+    if pat_raw.contains('*') || pat_raw.contains('?') {
+        let can_narrow = pat_raw.contains('/')
+            && !pat_raw.starts_with('/')
+            && !pat_raw.contains("//")
+            && !base.files.first().is_some_and(|_| base.file_path(0).starts_with('/'));
+        let stop_prefix: Option<&str> = if can_narrow {
+            let first_wild = pat_raw.find(['*', '?']).unwrap_or(0);
+            let lit = pat_raw[..first_wild].trim_end_matches('/');
+            (!lit.is_empty()).then_some(lit)
+        } else {
+            None
+        };
+        let scan_start = stop_prefix.map_or(0, |lit| {
+            base.files
+                .partition_point(|f| base.arena_str(f.path_off, f.path_len) < lit)
+        });
+        for f_idx in scan_start..base.files.len() {
+            let p = base.file_path(f_idx);
+            if let Some(pref) = stop_prefix {
+                if !p.starts_with(pref) {
+                    break;
+                }
+            }
+            if matches_file_filter(&pat_raw, Some(p)) {
+                indices.push(f_idx);
+                doc_count += base.files[f_idx].doc_ids_len as usize;
+            }
+        }
+    } else {
+        let trimmed = pat_raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return BucketFilter::AnyPresent;
+        }
+        if !pat_raw.ends_with('/') {
+            if let Ok(exact_idx) = base
+                .files
+                .binary_search_by(|f| base.arena_str(f.path_off, f.path_len).cmp(trimmed))
+            {
+                indices.push(exact_idx);
+                doc_count += base.files[exact_idx].doc_ids_len as usize;
+            }
+        }
+        let prefix = format!("{trimmed}/");
+        let mut p_idx = base
+            .files
+            .partition_point(|f| base.arena_str(f.path_off, f.path_len) < prefix.as_str());
+        while p_idx < base.files.len() && base.file_path(p_idx).starts_with(&prefix) {
+            indices.push(p_idx);
+            doc_count += base.files[p_idx].doc_ids_len as usize;
+            p_idx += 1;
+        }
+    }
+
+    let mut mask = vec![false; base.files.len()];
+    for &i in &indices {
+        mask[i] = true;
+    }
+    BucketFilter::Indices {
+        indices,
+        mask,
+        doc_count,
+    }
+}
+
+/// Candidate base document stream produced by the query planner (strictly ascending `doc_id`s).
+enum BaseCandidateSet<'a> {
+    Empty,
+    All,
+    BitsetRef(&'a [u64]),
+    BitsetOwned(Vec<u64>),
+    SortedVec(Vec<u32>),
+}
+
+/// Intersect a sorted `Vec<u32>` against a delta-varint posting list in-place.
+fn intersect_vec_with_varint(a: &mut Vec<u32>, bytes: &[u8], count: u32) {
+    if a.is_empty() || count == 0 {
+        a.clear();
+        return;
+    }
+    let mut write = 0usize;
+    let mut ia = 0usize;
+    let mut pos = 0usize;
+    let Some(mut doc) = read_varint_u32(bytes, &mut pos) else {
+        a.clear();
+        return;
+    };
+    let mut remaining = count;
+    while ia < a.len() {
+        let va = a[ia];
+        match va.cmp(&doc) {
+            std::cmp::Ordering::Less => ia += 1,
+            std::cmp::Ordering::Greater => {
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                let Some(delta) = read_varint_u32(bytes, &mut pos) else {
+                    break;
+                };
+                doc = doc.saturating_add(delta);
+            }
+            std::cmp::Ordering::Equal => {
+                a[write] = va;
+                write += 1;
+                ia += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                let Some(delta) = read_varint_u32(bytes, &mut pos) else {
+                    break;
+                };
+                doc = doc.saturating_add(delta);
+            }
+        }
+    }
+    a.truncate(write);
+}
+
+
+/// Parameters for indexed search execution (already validated and snapshot-resolved).
+pub(crate) struct IndexedSearchParams<'a> {
+    pub(crate) graph: &'a SemanticGraph,
+    pub(crate) frontier: &'a str,
+    pub(crate) live_frontier: &'a str,
+    pub(crate) merkle_root: &'a str,
+    pub(crate) pinned_snapshot: bool,
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) query_hash: &'a str,
+    pub(crate) query: Option<&'a str>,
+    pub(crate) use_regex: bool,
+    pub(crate) case_sensitive: bool,
+    pub(crate) matcher: Option<&'a QueryMatcher>,
+    pub(crate) module_filter: Option<&'a str>,
+    pub(crate) file_filter: Option<&'a str>,
+    pub(crate) kind_filter: Option<&'a str>,
+    pub(crate) policy: Option<&'a CapabilityPolicy>,
+}
+
+/// Execute a non-graph `ket_search` query using `index`, preserving 100% parity with exhaustive
+/// `execute_search`.
+pub(crate) fn execute_indexed_search(
+    index: &SearchIndex,
+    params: &IndexedSearchParams<'_>,
+) -> Result<Value, String> {
+    let base = &index.base;
+    let overlay = &index.overlay;
+    let graph = params.graph;
+    let policy = params.policy;
+
+    let policy_masks = policy.map(|p| PolicyMasks::compute(base, p));
+    let filtered_by_acl = compute_filtered_by_acl(index, policy, policy_masks.as_ref());
+
+    let mod_filter = plan_module_filter(base, params.module_filter);
+    let file_filter = plan_file_filter(base, params.file_filter);
+    let kind_mask = params.kind_filter.map(compile_kind_filter_mask);
+
+    if params.matcher.is_some() {
+        check_render_errors(
+            index,
+            graph,
+            policy,
+            policy_masks.as_ref(),
+            &mod_filter,
+            &file_filter,
+            kind_mask,
+            params.module_filter,
+            params.file_filter,
+            params.kind_filter,
+        )?;
+    }
+
+    let (required_trigrams, exact_3byte_ci) = match (params.query, params.use_regex) {
+        (Some(q), false) if q.len() >= 3 => {
+            let mut tgs = Vec::new();
+            push_trigrams(q.as_bytes(), &mut tgs);
+            tgs.sort_unstable();
+            tgs.dedup();
+            let is_exact = !params.case_sensitive && q.len() == 3 && tgs.len() == 1;
+            (Some(tgs), is_exact)
+        }
+        (Some(q), true) => {
+            let tgs = extract_regex_required_trigrams(q, params.case_sensitive);
+            if tgs.is_empty() {
+                (None, false)
+            } else {
+                (Some(tgs), false)
+            }
+        }
+        _ => (None, false),
+    };
+
+    if exact_3byte_ci
+        && params.module_filter.is_none()
+        && params.file_filter.is_none()
+        && params.kind_filter.is_none()
+        && policy.is_none()
+        && base.opaque_doc_count == 0
+        && overlay.is_empty()
+    {
+        let tg = required_trigrams.as_ref().unwrap()[0];
+        let (total_matching, page_doc_ids) = match base.lookup_trigram(tg) {
+            None => (0usize, Vec::new()),
+            Some(entry) => {
+                let total = entry.count as usize;
+                let page = collect_page_from_entry(base, entry, params.offset, params.limit);
+                (total, page)
+            }
+        };
+        let results = format_base_page_matches(
+            base,
+            graph,
+            &page_doc_ids,
+            params.matcher,
+            policy,
+        )?;
+        return Ok(build_search_response(
+            params,
+            filtered_by_acl,
+            total_matching,
+            &results,
+        ));
+    }
+
+    let (base_candidates, all_trigrams_applied) = plan_base_candidates(
+        base,
+        &mod_filter,
+        &file_filter,
+        kind_mask,
+        required_trigrams.as_deref(),
+    );
+
+    let overlay_candidates: Vec<&OverlayDoc> = if overlay.docs.is_empty() {
+        Vec::new()
+    } else {
+        overlay
+            .docs
+            .iter()
+            .filter(|doc| {
+                if overlay_doc_denied(doc, policy) {
+                    return false;
+                }
+                if let Some(m) = params.module_filter {
+                    if !matches_module_filter(m, &doc.module) {
+                        return false;
+                    }
+                }
+                if let Some(f) = params.file_filter {
+                    if !matches_file_filter(f, doc.file_path.as_deref()) {
+                        return false;
+                    }
+                }
+                if let Some(mask) = kind_mask {
+                    if (doc.kind_bits & mask) == 0 {
+                        return false;
+                    }
+                }
+                if let Some(ref tgs) = required_trigrams {
+                    if !tgs.iter().all(|&tg| doc.contains_trigram(tg)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    };
+
+    let need_verify = params.matcher.is_some() && !(exact_3byte_ci && all_trigrams_applied);
+    let estimated_base_verify = if need_verify {
+        match &base_candidates {
+            BaseCandidateSet::Empty => 0,
+            BaseCandidateSet::SortedVec(v) => v.len(),
+            BaseCandidateSet::All => base.docs.len(),
+            BaseCandidateSet::BitsetRef(_) | BaseCandidateSet::BitsetOwned(_) => {
+                LAZY_DOC_NODES_THRESHOLD + 1
+            }
+        }
+    } else {
+        0
+    };
+    let doc_nodes_slice = if estimated_base_verify > LAZY_DOC_NODES_THRESHOLD {
+        Some(base.ensure_doc_nodes(graph))
+    } else {
+        base.doc_nodes.get().map(Vec::as_slice)
+    };
+
+    let mut total_matching = 0usize;
+    let mut page_matches: Vec<PageMatch> = Vec::with_capacity(params.limit.min(64));
+    let mut ov_idx = 0usize;
+
+    let process_overlay = |ov_slot: usize,
+                           ov: &OverlayDoc,
+                           total_matching: &mut usize,
+                           page_matches: &mut Vec<PageMatch>|
+     -> Result<(), String> {
+        let Some(node) = graph.get_node(&ov.node_id) else {
+            return Ok(());
+        };
+        if need_verify {
+            let matcher = params.matcher.unwrap();
+            let rmb = (ov.flags & FLAG_RENDER_MATCHES_BODY) != 0;
+            if !node_matches_query_fast(node, graph, matcher, rmb)? {
+                return Ok(());
+            }
+        }
+        let match_idx = *total_matching;
+        *total_matching += 1;
+        if match_idx >= params.offset && page_matches.len() < params.limit {
+            page_matches.push(PageMatch::Overlay(ov_slot));
+        }
+        Ok(())
+    };
+
+    let process_base_doc = |doc_id: u32,
+                            ov_idx: &mut usize,
+                            total_matching: &mut usize,
+                            page_matches: &mut Vec<PageMatch>|
+     -> Result<(), String> {
+        while *ov_idx < overlay_candidates.len()
+            && overlay_candidates[*ov_idx].insert_before_doc_id <= doc_id
+        {
+            let slot = *ov_idx;
+            let ov = overlay_candidates[slot];
+            *ov_idx += 1;
+            process_overlay(slot, ov, total_matching, page_matches)?;
+        }
+
+        if overlay.is_tombstoned(doc_id) {
+            return Ok(());
+        }
+        let meta = &base.docs[doc_id as usize];
+        if let Some(ref masks) = policy_masks {
+            if masks.base_doc_denied(meta) {
+                return Ok(());
+            }
+        } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
+            return Ok(());
+        }
+        if let Some(mask) = kind_mask {
+            if (meta.kind_bits & mask) == 0 {
+                return Ok(());
+            }
+        }
+        if let BucketFilter::Indices { ref mask, .. } = mod_filter {
+            if !mask[meta.module_idx as usize] {
+                return Ok(());
+            }
+        }
+        match file_filter {
+            BucketFilter::All => {}
+            BucketFilter::AnyPresent => {
+                if meta.file_idx == NONE_IDX {
+                    return Ok(());
+                }
+            }
+            BucketFilter::Indices { ref mask, .. } => {
+                if meta.file_idx == NONE_IDX || !mask[meta.file_idx as usize] {
+                    return Ok(());
+                }
+            }
+        }
+
+        if need_verify {
+            let node_opt = doc_nodes_slice
+                .and_then(|s| s[doc_id as usize].as_deref())
+                .or_else(|| graph.get_node(base.doc_node_id(doc_id)));
+            let Some(node) = node_opt else {
+                return Ok(());
+            };
+            let matcher = params.matcher.unwrap();
+            let rmb = (meta.flags & FLAG_RENDER_MATCHES_BODY) != 0;
+            if !node_matches_query_fast(node, graph, matcher, rmb)? {
+                return Ok(());
+            }
+        }
+        let match_idx = *total_matching;
+        *total_matching += 1;
+        if match_idx >= params.offset && page_matches.len() < params.limit {
+            page_matches.push(PageMatch::BaseDoc(doc_id));
+        }
+        Ok(())
+    };
+
+    match &base_candidates {
+        BaseCandidateSet::Empty => {}
+        BaseCandidateSet::All => {
+            for doc_id in 0..base.docs.len() as u32 {
+                process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
+            }
+        }
+        BaseCandidateSet::SortedVec(vec) => {
+            for &doc_id in vec {
+                process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
+            }
+        }
+        BaseCandidateSet::BitsetRef(words) => {
+            for (w_idx, &word_raw) in words.iter().enumerate() {
+                let mut word = word_raw;
+                let base_id = (w_idx as u32) << 6;
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    let doc_id = base_id + tz;
+                    process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
+                    word &= word - 1;
+                }
+            }
+        }
+        BaseCandidateSet::BitsetOwned(words) => {
+            for (w_idx, &word_raw) in words.iter().enumerate() {
+                let mut word = word_raw;
+                let base_id = (w_idx as u32) << 6;
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    let doc_id = base_id + tz;
+                    process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
+                    word &= word - 1;
+                }
+            }
+        }
+    }
+
+    while ov_idx < overlay_candidates.len() {
+        let slot = ov_idx;
+        let ov = overlay_candidates[slot];
+        ov_idx += 1;
+        process_overlay(slot, ov, &mut total_matching, &mut page_matches)?;
+    }
+
+    let mut results = Vec::with_capacity(page_matches.len());
+    for pm in page_matches {
+        let node = match pm {
+            PageMatch::BaseDoc(doc_id) => {
+                let Some(n) = doc_nodes_slice
+                    .and_then(|s| s[doc_id as usize].as_deref())
+                    .or_else(|| graph.get_node(base.doc_node_id(doc_id)))
+                else {
+                    continue;
+                };
+                n
+            }
+            PageMatch::Overlay(slot) => {
+                let Some(n) = graph.get_node(&overlay_candidates[slot].node_id) else {
+                    continue;
+                };
+                n
+            }
+        };
+        results.push(format_single_match(node, graph, params.matcher, policy)?);
+    }
+
+    Ok(build_search_response(
+        params,
+        filtered_by_acl,
+        total_matching,
+        &results,
+    ))
+}
+
+enum PageMatch {
+    BaseDoc(u32),
+    Overlay(usize),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_render_errors(
+    index: &SearchIndex,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    policy_masks: Option<&PolicyMasks>,
+    mod_filter: &BucketFilter,
+    file_filter: &BucketFilter,
+    kind_mask: Option<u32>,
+    module_filter: Option<&str>,
+    file_filter_raw: Option<&str>,
+    kind_filter_raw: Option<&str>,
+) -> Result<(), String> {
+    let base = &index.base;
+    let overlay = &index.overlay;
+    if base.render_error_docs.is_empty()
+        && !overlay
+            .docs
+            .iter()
+            .any(|d| (d.flags & FLAG_HAS_RENDER_ERROR) != 0)
+    {
+        return Ok(());
+    }
+
+    for &doc_id in &base.render_error_docs {
+        if overlay.is_tombstoned(doc_id) {
+            continue;
+        }
+        let meta = &base.docs[doc_id as usize];
+        if let Some(masks) = policy_masks {
+            if masks.base_doc_denied(meta) {
+                continue;
+            }
+        } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
+            continue;
+        }
+        if let Some(mask) = kind_mask {
+            if (meta.kind_bits & mask) == 0 {
+                continue;
+            }
+        }
+        if let BucketFilter::Indices { ref mask, .. } = mod_filter {
+            if !mask[meta.module_idx as usize] {
+                continue;
+            }
+        }
+        match file_filter {
+            BucketFilter::All => {}
+            BucketFilter::AnyPresent => {
+                if meta.file_idx == NONE_IDX {
+                    continue;
+                }
+            }
+            BucketFilter::Indices { ref mask, .. } => {
+                if meta.file_idx == NONE_IDX || !mask[meta.file_idx as usize] {
+                    continue;
+                }
+            }
+        }
+        if let Some(node) = graph.get_node(base.doc_node_id(doc_id)) {
+            let _ = render_safe_node_code(node, graph)?;
+        }
+    }
+
+    for ov in &overlay.docs {
+        if (ov.flags & FLAG_HAS_RENDER_ERROR) == 0 || overlay_doc_denied(ov, policy) {
+            continue;
+        }
+        if let Some(m) = module_filter {
+            if !matches_module_filter(m, &ov.module) {
+                continue;
+            }
+        }
+        if let Some(f) = file_filter_raw {
+            if !matches_file_filter(f, ov.file_path.as_deref()) {
+                continue;
+            }
+        }
+        if let Some(node) = graph.get_node(&ov.node_id) {
+            if let Some(k) = kind_filter_raw {
+                if !matches_kind_filter(k, node) {
+                    continue;
+                }
+            }
+            let _ = render_safe_node_code(node, graph)?;
+        }
+    }
+    Ok(())
+}
+
+fn plan_base_candidates<'a>(
+    base: &'a BaseSegment,
+    mod_filter: &BucketFilter,
+    file_filter: &BucketFilter,
+    kind_mask: Option<u32>,
+    required_trigrams: Option<&[u32]>,
+) -> (BaseCandidateSet<'a>, bool) {
+    if base.docs.is_empty() || kind_mask == Some(0) {
+        return (BaseCandidateSet::Empty, true);
+    }
+
+    let mod_est = match mod_filter {
+        BucketFilter::All | BucketFilter::AnyPresent => base.docs.len(),
+        BucketFilter::Indices { doc_count, .. } => {
+            if *doc_count == 0 {
+                return (BaseCandidateSet::Empty, true);
+            }
+            *doc_count
+        }
+    };
+    let file_est = match file_filter {
+        BucketFilter::All | BucketFilter::AnyPresent => base.docs.len(),
+        BucketFilter::Indices { doc_count, .. } => {
+            if *doc_count == 0 {
+                return (BaseCandidateSet::Empty, true);
+            }
+            *doc_count
+        }
+    };
+
+    let mut tg_entries: Vec<&'a TrigramEntry> = Vec::new();
+    if let Some(tgs) = required_trigrams {
+        for &tg in tgs {
+            let Some(entry) = base.lookup_trigram(tg) else {
+                return (BaseCandidateSet::Empty, true);
+            };
+            tg_entries.push(entry);
+        }
+        tg_entries.sort_unstable_by_key(|e| e.count);
+    }
+    let tg_est = tg_entries
+        .first()
+        .map_or(base.docs.len(), |e| e.count as usize);
+
+    let min_bucket = mod_est.min(file_est);
+    if min_bucket < base.docs.len() && min_bucket <= tg_est {
+        let mut docs = if file_est <= mod_est {
+            materialize_file_docs(base, file_filter)
+        } else {
+            materialize_module_docs(base, mod_filter)
+        };
+        let mut all_applied = true;
+        for entry in tg_entries {
+            if docs.is_empty() {
+                return (BaseCandidateSet::Empty, true);
+            }
+            if entry.is_bitset != 0 {
+                let words = base.posting_bitset(entry);
+                docs.retain(|&d| BaseSegment::bitset_contains(words, d));
+            } else if (entry.count as usize) < docs.len() * 4 {
+                intersect_vec_with_varint(&mut docs, base.posting_varint_bytes(entry), entry.count);
+            } else {
+                all_applied = false;
+            }
+        }
+        return if docs.is_empty() {
+            (BaseCandidateSet::Empty, true)
+        } else {
+            (BaseCandidateSet::SortedVec(docs), all_applied)
+        };
+    }
+
+    if tg_entries.is_empty() {
+        return (BaseCandidateSet::All, true);
+    }
+
+    if tg_entries.len() == 1 {
+        let entry = tg_entries[0];
+        return if entry.is_bitset != 0 {
+            (BaseCandidateSet::BitsetRef(base.posting_bitset(entry)), true)
+        } else {
+            (
+                BaseCandidateSet::SortedVec(base.decode_posting_to_vec(entry)),
+                true,
+            )
+        };
+    }
+
+    let first = tg_entries[0];
+    if first.is_bitset != 0 {
+        let mut acc = base.posting_bitset(first).to_vec();
+        for entry in &tg_entries[1..] {
+            let other = base.posting_bitset(entry);
+            let mut any_set = false;
+            for (dst, &src) in acc.iter_mut().zip(other.iter()) {
+                *dst &= src;
+                any_set |= *dst != 0;
+            }
+            if !any_set {
+                return (BaseCandidateSet::Empty, true);
+            }
+        }
+        return (BaseCandidateSet::BitsetOwned(acc), true);
+    }
+
+    let mut docs = base.decode_posting_to_vec(first);
+    let mut all_applied = true;
+    for entry in &tg_entries[1..] {
+        if docs.is_empty() {
+            return (BaseCandidateSet::Empty, true);
+        }
+        if entry.is_bitset != 0 {
+            let words = base.posting_bitset(entry);
+            docs.retain(|&d| BaseSegment::bitset_contains(words, d));
+        } else {
+            if docs.len() <= 32 && (entry.count as usize) > 4096 {
+                all_applied = false;
+                continue;
+            }
+            intersect_vec_with_varint(&mut docs, base.posting_varint_bytes(entry), entry.count);
+        }
+    }
+    if docs.is_empty() {
+        (BaseCandidateSet::Empty, true)
+    } else {
+        (BaseCandidateSet::SortedVec(docs), all_applied)
+    }
+}
+
+fn materialize_file_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32> {
+    let BucketFilter::Indices {
+        indices, doc_count, ..
+    } = filter
+    else {
+        return Vec::new();
+    };
+    if indices.len() == 1 {
+        return base.file_docs(indices[0]).to_vec();
+    }
+    let mut out = Vec::with_capacity(*doc_count);
+    for &idx in indices {
+        out.extend_from_slice(base.file_docs(idx));
+    }
+    out.sort_unstable();
+    out
+}
+
+fn materialize_module_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32> {
+    let BucketFilter::Indices {
+        indices, doc_count, ..
+    } = filter
+    else {
+        return Vec::new();
+    };
+    if indices.len() == 1 {
+        return base.module_docs(indices[0]).to_vec();
+    }
+    let mut out = Vec::with_capacity(*doc_count);
+    for &idx in indices {
+        out.extend_from_slice(base.module_docs(idx));
+    }
+    out.sort_unstable();
+    out
+}
+
+fn collect_page_from_entry(
+    base: &BaseSegment,
+    entry: &TrigramEntry,
+    offset: usize,
+    limit: usize,
+) -> Vec<u32> {
+    if limit == 0 || offset >= entry.count as usize {
+        return Vec::new();
+    }
+    let mut page = Vec::with_capacity(limit.min(entry.count as usize - offset));
+    let mut seen = 0usize;
+    if entry.is_bitset != 0 {
+        let words = base.posting_bitset(entry);
+        for (w_idx, &word_raw) in words.iter().enumerate() {
+            if word_raw == 0 {
+                continue;
+            }
+            let ones = word_raw.count_ones() as usize;
+            if seen + ones <= offset {
+                seen += ones;
+                continue;
+            }
+            let mut word = word_raw;
+            let base_id = (w_idx as u32) << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros();
+                if seen >= offset {
+                    page.push(base_id + tz);
+                    if page.len() >= limit {
+                        return page;
+                    }
+                }
+                seen += 1;
+                word &= word - 1;
+            }
+        }
+    } else {
+        let bytes = base.posting_varint_bytes(entry);
+        let mut pos = 0usize;
+        if let Some(first) = read_varint_u32(bytes, &mut pos) {
+            let mut doc = first;
+            for i in 0..entry.count as usize {
+                if i > 0 {
+                    let Some(delta) = read_varint_u32(bytes, &mut pos) else {
+                        break;
+                    };
+                    doc = doc.saturating_add(delta);
+                }
+                if i >= offset {
+                    page.push(doc);
+                    if page.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    page
+}
+
+fn format_base_page_matches(
+    base: &BaseSegment,
+    graph: &SemanticGraph,
+    page_doc_ids: &[u32],
+    matcher: Option<&QueryMatcher>,
+    policy: Option<&CapabilityPolicy>,
+) -> Result<Vec<Value>, String> {
+    let mut results = Vec::with_capacity(page_doc_ids.len());
+    for &doc_id in page_doc_ids {
+        let Some(node) = graph.get_node(base.doc_node_id(doc_id)) else {
+            continue;
+        };
+        results.push(format_single_match(node, graph, matcher, policy)?);
+    }
+    Ok(results)
+}
+
+fn format_single_match(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+    matcher: Option<&QueryMatcher>,
+    policy: Option<&CapabilityPolicy>,
+) -> Result<Value, String> {
+    let access = classify_node_read_access(node, policy);
+    let file = effective_file_path(node);
+    let symbol = format!("{}::{}", node.module, node.name);
+    let mut matched_in = Vec::new();
+    let mut matched_lines = Vec::new();
+    let mut context_lines = Vec::new();
+
+    if let Some(re) = matcher {
+        if re.is_match_fast(&node.name) || re.is_match_fast(&symbol) {
+            matched_in.push("symbol");
+        }
+        if re.is_match_fast(&node.contract.signature) {
+            matched_in.push("signature");
+        }
+        let rendered = render_safe_node_code_cow(node, graph)?;
+        let (line_nums, ctx) = collect_code_context_lines(rendered.as_ref(), re);
+        if !line_nums.is_empty() {
+            matched_in.push("code");
+            matched_lines = line_nums;
+            context_lines = ctx;
+        }
+    }
+
+    let mut item = json!({
+        "nodeId": node.id,
+        "symbol": symbol,
+        "module": node.module,
+        "name": node.name,
+        "file": file,
+        "kind": node.kind,
+        "language": node.language,
+        "signature": node.contract.signature,
+    });
+    if !matched_in.is_empty() {
+        item["matchedIn"] = json!(matched_in);
+        item["matchedLines"] = json!(matched_lines);
+        item["contextLines"] = json!(context_lines);
+    }
+    if access == NodeReadAccess::ContractStub {
+        item["redacted"] = json!(true);
+        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+    } else if access == NodeReadAccess::RedactedSecret {
+        item["redacted"] = json!(true);
+    }
+    Ok(item)
+}
+
+fn build_search_response(
+    params: &IndexedSearchParams<'_>,
+    filtered_by_acl: bool,
+    total_matching: usize,
+    results: &[Value],
+) -> Value {
+    let next_offset = params.offset.saturating_add(results.len());
+    let truncated = next_offset < total_matching;
+    let next_cursor = truncated.then(|| {
+        super::discovery::SnapshotCursor::new(
+            params.frontier,
+            params.merkle_root,
+            params.query_hash,
+            next_offset,
+        )
+        .encode()
+    });
+    let mut out = json!({
+        "ok": true,
+        "frontier": params.frontier,
+        "merkleRoot": params.merkle_root,
+        "pinnedSnapshot": params.pinned_snapshot,
+        "offset": params.offset,
+        "limit": params.limit,
+        "count": results.len(),
+        "totalMatching": total_matching,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+        "filtered": filtered_by_acl,
+        "matches": results,
+    });
+    if params.pinned_snapshot {
+        out["currentFrontier"] = json!(params.live_frontier);
+    }
+    out
+}
+
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        let digest = self.hasher.finalize();
+        self.inner.write_all(&digest)?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_hashed_atomic<F>(path: &Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut HashingWriter<BufWriter<&mut tempfile::NamedTempFile>>) -> io::Result<()>,
+{
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("Invalid search index path {}", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("Create {}: {e}", dir.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Create temp file in {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
+    }
+    {
+        let buf = BufWriter::with_capacity(256 * 1024, &mut tmp);
+        let mut hw = HashingWriter::new(buf);
+        write_fn(&mut hw).map_err(|e| format!("Write {}: {e}", path.display()))?;
+        let mut buf = hw
+            .finish()
+            .map_err(|e| format!("Finalize {}: {e}", path.display()))?;
+        buf.flush()
+            .map_err(|e| format!("Flush {}: {e}", path.display()))?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("Sync {}: {e}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| format!("Persist {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+fn verify_hashed_payload(raw: &[u8], magic: [u8; 8]) -> Option<&[u8]> {
+    if raw.len() < magic.len() + 32 {
+        return None;
+    }
+    if raw[..magic.len()] != magic {
+        return None;
+    }
+    let payload_end = raw.len() - 32;
+    let digest = Sha256::digest(&raw[..payload_end]);
+    if digest.as_slice() != &raw[payload_end..] {
+        return None;
+    }
+    Some(&raw[magic.len()..payload_end])
+}
+
+fn write_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
+    w.write_all(&[v])
+}
+
+fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn write_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+    write_u32(w, s.len() as u32)?;
+    w.write_all(s.as_bytes())
+}
+
+fn write_u32_vec(w: &mut impl Write, vals: &[u32]) -> io::Result<()> {
+    write_u32(w, vals.len() as u32)?;
+    for &v in vals {
+        write_u32(w, v)?;
+    }
+    Ok(())
+}
+
+struct SliceReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SliceReader<'a> {
+    const fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        self.read_bytes(1).map(|b| b[0])
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b = self.read_bytes(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b = self.read_bytes(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Option<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    fn read_u32_vec(&mut self) -> Option<Vec<u32>> {
+        let len = self.read_u32()? as usize;
+        if len.checked_mul(4)? > self.remaining() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_u32()?);
+        }
+        Some(out)
+    }
+}
+
+fn check_arena_str(arena: &[u8], off: u32, len: u32) -> Option<()> {
+    let start = off as usize;
+    let end = start.checked_add(len as usize)?;
+    if end > arena.len() {
+        return None;
+    }
+    std::str::from_utf8(&arena[start..end]).ok()?;
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex_automata::meta::Builder as RegexBuilder;
+    use regex_automata::util::syntax::Config as SyntaxConfig;
+
+    #[test]
+    fn unicode_case_fold_safe_ascii_matches_only_ascii_in_regex_automata() {
+        let mut non_ascii_chars = Vec::new();
+        for cp in 0x80u32..=0x10_FFFFu32 {
+            if let Some(ch) = char::from_u32(cp) {
+                non_ascii_chars.push(ch);
+            }
+        }
+        let all_non_ascii: String = non_ascii_chars.into_iter().collect();
+
+        for byte in 0u8..128u8 {
+            let ch = byte as char;
+            if !is_unicode_case_fold_safe_ascii(ch) {
+                continue;
+            }
+            let escaped = regex_escape_char(ch);
+            let re = RegexBuilder::new()
+                .syntax(SyntaxConfig::new().case_insensitive(true))
+                .build(&escaped)
+                .expect("compile single-char regex");
+            assert!(
+                !re.is_match(&all_non_ascii),
+                "ASCII char {ch:?} matched a non-ASCII scalar under (?i)"
+            );
+        }
+    }
+
+    fn regex_escape_char(ch: char) -> String {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '-'
+        ) {
+            format!("\\{ch}")
+        } else {
+            ch.to_string()
+        }
+    }
+
+    #[test]
+    fn regex_literal_extractor_handles_common_patterns_and_bails_conservatively() {
+        let tgs = extract_regex_required_trigrams(r"cents\s*\*\s*0\.08\d+", false);
+        assert!(tgs.contains(&pack_trigram(b'c', b'e', b'n')));
+        assert!(tgs.contains(&pack_trigram(b'0', b'.', b'0')));
+        assert!(tgs.contains(&pack_trigram(b'.', b'0', b'8')));
+
+        assert!(extract_regex_required_trigrams("alpha|beta", false).is_empty());
+        assert!(extract_regex_required_trigrams("(?i)abcdef", true).is_empty());
+        assert!(extract_regex_required_trigrams("(abcdef)?", true).is_empty());
+        assert!(!extract_regex_required_trigrams("(abcdef)+", true).is_empty());
+        let insensitive_kelvin = extract_regex_required_trigrams("kelvin", false);
+        assert!(!insensitive_kelvin.contains(&pack_trigram(b'k', b'e', b'l')));
+        assert!(insensitive_kelvin.contains(&pack_trigram(b'e', b'l', b'v')));
+        assert!(extract_regex_required_trigrams("ksks", false).is_empty());
+        let sensitive_kelvin = extract_regex_required_trigrams("kelvin", true);
+        assert!(sensitive_kelvin.contains(&pack_trigram(b'k', b'e', b'l')));
+    }
+
+    #[test]
+    fn contains_ascii_ci_matches_std_lowercase_contains() {
+        let cases = [
+            ("Hello World", "hello"),
+            ("Hello World", "world"),
+            ("Hello World", "lo wo"),
+            ("Hello World", "xyz"),
+            ("get_value", "get"),
+            ("GET_VALUE", "get"),
+            ("a", "a"),
+            ("A", "a"),
+            ("a", "ab"),
+            ("", ""),
+            ("abc", ""),
+            ("café_GET", "é_get"),
+        ];
+        for (hay, needle) in cases {
+            let expected = hay.to_ascii_lowercase().contains(&needle.to_ascii_lowercase());
+            let actual = contains_ascii_ci(hay.as_bytes(), needle.to_ascii_lowercase().as_bytes());
+            assert_eq!(actual, expected, "hay={hay:?} needle={needle:?}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_node(
+        id: &str,
+        module: &str,
+        name: &str,
+        kind: NodeKind,
+        language: &str,
+        file_path: Option<&str>,
+        signature: &str,
+        body: &str,
+    ) -> SemanticNode {
+        SemanticNode {
+            id: id.to_string(),
+            module: module.to_string(),
+            kind,
+            name: name.to_string(),
+            language: language.to_string(),
+            file_path: file_path.map(str::to_string),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: true,
+            is_default_export: false,
+            contract: ket_core::Contract {
+                signature: signature.to_string(),
+                behavior_tags: Vec::new(),
+                signature_spans: Vec::new(),
+            },
+            body: body.to_string(),
+            edges: Vec::new(),
+            external_imports: Vec::new(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+            source_layout: None,
+        }
+    }
+
+    fn assert_parity_suite(
+        graph: &SemanticGraph,
+        frontier: &str,
+        cache: &SearchIndexCache,
+        policies: &[Option<&CapabilityPolicy>],
+        queries: &[Value],
+        snapshots: &BTreeMap<String, SemanticGraph>,
+    ) {
+        let lookup = |fid: &str| snapshots.get(fid);
+        let find_by_merkle = |merkle: &str| {
+            snapshots
+                .values()
+                .find(|g| g.merkle_root_hex() == merkle)
+        };
+        for &policy in policies {
+            for base_args in queries {
+                let mut args = base_args.clone();
+                loop {
+                    let indexed = crate::workspace::discovery::execute_search_with_index(
+                        graph,
+                        frontier,
+                        policy,
+                        &args,
+                        Some(cache),
+                        lookup,
+                        find_by_merkle,
+                    );
+                    let exhaustive = crate::workspace::discovery::execute_search_exhaustive(
+                        graph,
+                        frontier,
+                        policy,
+                        &args,
+                        lookup,
+                    );
+                    assert_eq!(
+                        indexed, exhaustive,
+                        "parity mismatch for args={args} policy={policy:?}"
+                    );
+                    let Ok(val) = indexed else {
+                        break;
+                    };
+                    let Some(next_cursor) = val["nextCursor"].as_str() else {
+                        break;
+                    };
+                    args["cursor"] = json!(next_cursor);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_parity_across_bitsets_varints_filters_regex_acl_and_edits() {
+        let mut nodes = Vec::new();
+        for i in 0..80usize {
+            let module = format!("pkg__{}", i % 8);
+            let file = format!("src/pkg/{}/mod_{}.rs", i % 8, i % 4);
+            let kind = match i % 5 {
+                1 => NodeKind::Type,
+                2 => NodeKind::Const,
+                3 => NodeKind::Class,
+                _ => NodeKind::Function,
+            };
+            let sig = match i % 5 {
+                1 if i % 10 == 1 => format!("pub struct Item{i}"),
+                1 => format!("pub enum Kind{i}"),
+                2 => format!("pub const LIMIT_{i}: usize"),
+                _ => format!("pub fn get_item_{i}(val: usize) -> usize"),
+            };
+            let body = format!(
+                "// line 1 common get token\nfn helper_{i}() {{\n    let x = get_value({i});\n    let k = \"\u{212A}elvin \u{017F}ymbol\";\n    return x + {i};\n}}\n"
+            );
+            nodes.push(make_node(
+                &format!("n_{i:03}"),
+                &module,
+                &format!("sym_{i:03}"),
+                kind,
+                "rs",
+                Some(&file),
+                &sig,
+                &body,
+            ));
+        }
+
+        let mut test_n = make_node(
+            "n_test",
+            "tests__suite",
+            "test_checkout_flow",
+            NodeKind::Function,
+            "rs",
+            Some("tests/checkout_test.rs"),
+            "fn test_checkout_flow()",
+            "#[test]\nfn test_checkout_flow() { assert_eq!(get(), 42); }",
+        );
+        test_n.contract.behavior_tags.push("test".to_string());
+        nodes.push(test_n);
+
+        nodes.push(make_node(
+            "n_asset",
+            "__assets__",
+            "docs/guide.md",
+            NodeKind::Asset,
+            "md",
+            None,
+            "asset",
+            "# Guide\nUse get to retrieve items.\n",
+        ));
+
+        let target_fn = make_node(
+            "n_callee",
+            "core__math",
+            "computeRate",
+            NodeKind::Function,
+            "ts",
+            Some("src/core/math.ts"),
+            "export function computeRate(x: number): number",
+            "export function computeRate(x: number): number {\n  return x * 0.0825;\n}",
+        );
+        nodes.push(target_fn);
+
+        let caller_body = "export function runBill(x: number): number {\n  return computeRate(x);\n}";
+        let span_start = caller_body.find("computeRate").unwrap();
+        let mut caller_fn = make_node(
+            "n_caller",
+            "core__bill",
+            "runBill",
+            NodeKind::Function,
+            "ts",
+            Some("src/core/bill.ts"),
+            "export function runBill(x: number): number",
+            caller_body,
+        );
+        caller_fn.symbol_spans.push(ket_core::SymbolSpanRef {
+            start: span_start,
+            end: span_start + "computeRate".len(),
+            target: SymbolRefTarget::Node {
+                node_id: "n_callee".to_string(),
+            },
+            kind: ket_core::SymbolSpanKind::default(),
+            binding_mode: ket_core::SpanBindingMode::Direct,
+        });
+        nodes.push(caller_fn);
+
+        let mut legacy_caller = make_node(
+            "n_legacy",
+            "core__legacy",
+            "legacyBill",
+            NodeKind::Function,
+            "ts",
+            Some("src/core/legacy.ts"),
+            "export function legacyBill(x: number): number",
+            "export function legacyBill(x: number): number { return @{n_callee}(x); }",
+        );
+        legacy_caller.span_indexed = false;
+        nodes.push(legacy_caller);
+
+        let mut secret_node = make_node(
+            "n_secret",
+            "__secrets__",
+            "STRIPE_KEY",
+            NodeKind::Secret,
+            "env",
+            None,
+            "STRIPE_KEY: string",
+            "SUPER_SECRET_PLAINTEXT_999111",
+        );
+        secret_node.secret_metadata = Some(ket_core::SecretMetadata {
+            scope_id: "secrets/prod".to_string(),
+            key_name: "STRIPE_KEY".to_string(),
+            value_kind: ket_core::SecretValueKind::Secret,
+            required_envs: vec!["prod".to_string()],
+            rotation_ttl_secs: None,
+            default_value: None,
+            client_exposed: false,
+            description: Some("Stripe key".to_string()),
+            encrypted_values: BTreeMap::new(),
+        });
+        nodes.push(secret_node);
+
+        let graph0 = SemanticGraph::new(nodes);
+        let dir = tempfile::tempdir().unwrap();
+        let search_dir = dir.path().join("search");
+        let cache = SearchIndexCache::new(Some(search_dir.clone()));
+
+        let restricted_policy = CapabilityPolicy {
+            allowed_read_modules: vec!["pkg/0".to_string(), "pkg/1".to_string(), "core/*".to_string()],
+            allowed_secret_scopes: vec![],
+            ..CapabilityPolicy::default()
+        };
+        let wide_policy = CapabilityPolicy {
+            allowed_read_modules: vec!["*".to_string()],
+            allowed_secret_scopes: vec!["secrets/prod".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let policies = [None, Some(&restricted_policy), Some(&wide_policy)];
+
+        let queries = vec![
+            json!({ "query": "get", "limit": 5 }),
+            json!({ "query": "get", "limit": 17 }),
+            json!({ "query": "get", "caseSensitive": true, "limit": 5 }),
+            json!({ "query": "ketdeliberatelymissing322", "limit": 5 }),
+            json!({ "query": "x", "limit": 5, "file": "src/core/math.ts" }),
+            json!({ "query": "::", "limit": 7 }),
+            json!({ "query": "0.0825", "limit": 5 }),
+            json!({ "query": "0::sym_00", "limit": 5 }),
+            json!({ "query": "return", "limit": 6 }),
+            json!({ "query": "get", "file": "src/pkg/0/mod_0.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/pkg/0/", "limit": 5 }),
+            json!({ "query": "get", "file": "src/pkg/*/mod_0.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "*.ts", "limit": 5 }),
+            json!({ "query": "get", "file": "/", "limit": 5 }),
+            json!({ "query": "get", "file": "*", "limit": 5 }),
+            json!({ "query": "get", "module": "pkg::0", "limit": 5 }),
+            json!({ "query": "get", "module": "core", "limit": 5 }),
+            json!({ "query": "get", "module": "pkg/*", "limit": 5 }),
+            json!({ "query": "get", "kind": "struct,enum", "limit": 5 }),
+            json!({ "query": "get", "kind": "test", "limit": 5 }),
+            json!({ "query": "get", "kind": "asset", "limit": 5 }),
+            json!({ "query": "STRIPE", "kind": "secret", "limit": 5 }),
+            json!({ "query": "SUPER_SECRET_PLAINTEXT_999111", "limit": 5 }),
+            json!({ "query": "get", "kind": "nonexistent_kind", "limit": 5 }),
+            json!({ "query": r"return\s+x\s*\*\s*0\.08\d+", "regex": true, "limit": 5 }),
+            json!({ "query": "computeRate|legacyBill", "regex": true, "limit": 5 }),
+            json!({ "query": "kelvin", "regex": true, "caseSensitive": false, "limit": 5 }),
+            json!({ "query": "symbol", "regex": true, "caseSensitive": false, "limit": 5 }),
+            json!({ "query": "kelvin", "regex": true, "caseSensitive": true, "limit": 5 }),
+            json!({ "query": "(?i)helper_1", "regex": true, "limit": 5 }),
+        ];
+
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert("F0".to_string(), graph0.clone());
+
+        assert_parity_suite(&graph0, "F0", &cache, &policies, &queries, &snapshots);
+        assert!(search_dir.join(INDEX_FILE_NAME).is_file());
+        assert!(!search_dir.join(DELTA_FILE_NAME).exists());
+        {
+            let idx = cache.get_or_update(&graph0, |_| None);
+            assert!(idx.approx_memory_bytes() > 0);
+        }
+
+        let reopened_cache = SearchIndexCache::new(Some(search_dir.clone()));
+        assert_parity_suite(&graph0, "F0", &reopened_cache, &policies, &queries, &snapshots);
+
+        let mut graph1 = graph0;
+        let mut renamed_callee = graph1.get_node("n_callee").unwrap().clone();
+        renamed_callee.name = "calcTariff".to_string();
+        graph1.upsert_node(renamed_callee);
+
+        graph1.upsert_node(make_node(
+            "n_aaa_first",
+            "aaa__first",
+            "aaaFirst",
+            NodeKind::Function,
+            "rs",
+            Some("src/aaa.rs"),
+            "pub fn aaaFirst()",
+            "pub fn aaaFirst() { get(); }",
+        ));
+        graph1.upsert_node(make_node(
+            "n_zzz_last",
+            "zzz__last",
+            "zzzLast",
+            NodeKind::Function,
+            "rs",
+            Some("src/zzz.rs"),
+            "pub fn zzzLast()",
+            "pub fn zzzLast() { get(); }",
+        ));
+        let mut edited = graph1.get_node("n_000").unwrap().clone();
+        edited.body = "fn helper_0() { let unique_post_edit_marker = 1; }".to_string();
+        graph1.upsert_node(edited);
+        graph1.remove_node("n_001");
+
+        snapshots.insert("F1".to_string(), graph1.clone());
+
+        let mut queries_f1 = queries;
+        queries_f1.push(json!({ "query": "calcTariff", "limit": 10 }));
+        queries_f1.push(json!({ "query": "computeRate", "limit": 10 }));
+        queries_f1.push(json!({ "query": "unique_post_edit_marker", "limit": 5 }));
+        queries_f1.push(json!({ "query": "aaaFirst", "limit": 5 }));
+        queries_f1.push(json!({ "query": "zzzLast", "limit": 5 }));
+
+        assert_parity_suite(&graph1, "F1", &reopened_cache, &policies, &queries_f1, &snapshots);
+        assert!(search_dir.join(DELTA_FILE_NAME).is_file());
+
+        let renamed_hits = crate::workspace::discovery::execute_search_with_index(
+            &graph1,
+            "F1",
+            None,
+            &json!({ "query": "calcTariff", "limit": 10 }),
+            Some(&reopened_cache),
+            |fid| snapshots.get(fid),
+            |_| None,
+        )
+        .unwrap();
+        let hit_syms: Vec<&str> = renamed_hits["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["symbol"].as_str().unwrap())
+            .collect();
+        assert!(hit_syms.contains(&"core__bill::runBill"), "{renamed_hits}");
+        assert!(hit_syms.contains(&"core__legacy::legacyBill"), "{renamed_hits}");
+
+        let reopened_delta_cache = SearchIndexCache::new(Some(search_dir.clone()));
+        assert_parity_suite(
+            &graph1,
+            "F1",
+            &reopened_delta_cache,
+            &policies,
+            &queries_f1,
+            &snapshots,
+        );
+
+        fs::write(search_dir.join(DELTA_FILE_NAME), b"corrupted delta bytes").unwrap();
+        let recover_delta_cache = SearchIndexCache::new(Some(search_dir.clone()));
+        assert_parity_suite(
+            &graph1,
+            "F1",
+            &recover_delta_cache,
+            &policies,
+            &queries_f1,
+            &snapshots,
+        );
+
+        let mut raw_idx = fs::read(search_dir.join(INDEX_FILE_NAME)).unwrap();
+        let mid = raw_idx.len() / 2;
+        raw_idx[mid] ^= 0xff;
+        fs::write(search_dir.join(INDEX_FILE_NAME), &raw_idx).unwrap();
+        let recover_corrupt_cache = SearchIndexCache::new(Some(search_dir));
+        assert_parity_suite(
+            &graph1,
+            "F1",
+            &recover_corrupt_cache,
+            &policies,
+            &queries_f1,
+            &snapshots,
+        );
+    }
+
+    #[test]
+    fn dangling_render_error_propagates_identically_to_exhaustive_search() {
+        let mut bad = make_node(
+            "n_bad",
+            "broken",
+            "brokenFn",
+            NodeKind::Function,
+            "ts",
+            Some("src/broken.ts"),
+            "function brokenFn()",
+            "function brokenFn() { return missingRef(); }",
+        );
+        let start = bad.body.find("missingRef").unwrap();
+        bad.symbol_spans.push(ket_core::SymbolSpanRef {
+            start,
+            end: start + "missingRef".len(),
+            target: SymbolRefTarget::Node {
+                node_id: "does_not_exist".to_string(),
+            },
+            kind: ket_core::SymbolSpanKind::default(),
+            binding_mode: ket_core::SpanBindingMode::Direct,
+        });
+        let good = make_node(
+            "n_good",
+            "healthy",
+            "healthyFn",
+            NodeKind::Function,
+            "ts",
+            Some("src/healthy.ts"),
+            "function healthyFn()",
+            "function healthyFn() { return get(); }",
+        );
+        let graph = SemanticGraph::new([bad, good]);
+        let cache = SearchIndexCache::new(None);
+        let empty = BTreeMap::new();
+
+        assert_parity_suite(
+            &graph,
+            "F0",
+            &cache,
+            &[None],
+            &[
+                json!({ "query": "get" }),
+                json!({ "query": "get", "file": "src/healthy.ts" }),
+                json!({ "query": "get", "file": "src/broken.ts" }),
+            ],
+            &empty,
+        );
+    }
+
+    #[test]
+    fn exact_3byte_query_with_small_file_bucket_and_varint_trigram_verifies_accurately() {
+        let mut nodes = Vec::new();
+        for i in 0..158usize {
+            let body = if i < 9 {
+                format!("fn other_{i}() {{ let v = xyz_val(); }}")
+            } else {
+                format!("fn other_{i}() {{ let v = plain(); }}")
+            };
+            nodes.push(make_node(
+                &format!("o_{i:03}"),
+                "other",
+                &format!("other_{i:03}"),
+                NodeKind::Function,
+                "rs",
+                Some("src/other.rs"),
+                &format!("fn other_{i}()"),
+                &body,
+            ));
+        }
+        nodes.push(make_node(
+            "t_hit",
+            "target",
+            "alpha",
+            NodeKind::Function,
+            "rs",
+            Some("src/target.rs"),
+            "fn alpha()",
+            "fn alpha() { xyz(); }",
+        ));
+        nodes.push(make_node(
+            "t_miss",
+            "target",
+            "beta",
+            NodeKind::Function,
+            "rs",
+            Some("src/target.rs"),
+            "fn beta()",
+            "fn beta() { nothing(); }",
+        ));
+
+        let graph = SemanticGraph::new(nodes);
+        let cache = SearchIndexCache::new(None);
+        let empty = BTreeMap::new();
+        assert_parity_suite(
+            &graph,
+            "F0",
+            &cache,
+            &[None],
+            &[
+                json!({ "query": "xyz", "file": "src/target.rs", "limit": 5 }),
+                json!({ "query": "xyz", "module": "target", "limit": 5 }),
+            ],
+            &empty,
+        );
+    }
+}
