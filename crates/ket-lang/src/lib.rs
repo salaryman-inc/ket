@@ -84,8 +84,8 @@ pub use probes::{
 pub use python::PythonLanguageAdapter;
 pub use registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
-    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
-    LanguageRegistry, PolyglotIngestSummary, PolyglotResourceLinkResult,
+    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestNodes,
+    LanguageIngestOutput, LanguageRegistry, PolyglotIngestSummary, PolyglotResourceLinkResult,
 };
 pub use replay::{
     collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,

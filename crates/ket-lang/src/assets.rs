@@ -156,32 +156,46 @@ pub fn try_asset_node_from_file(
 ) -> Result<SemanticNode, String> {
     ket_core::validate_relative_path(relative)
         .map_err(|e| format!("Unsafe asset path {relative}: {e}"))?;
-    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len() >= BINARY_INLINE_THRESHOLD as u64 || crate::derived::has_sidecar(path) {
-        if let Some(chunk_store) = store {
+    if let Some(chunk_store) = store {
+        let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() >= BINARY_INLINE_THRESHOLD as u64 || crate::derived::has_sidecar(path) {
             let blob_ref =
                 chunk_store.ingest_file_streaming(path, relative, parent_blob_ref, registry)?;
             return Ok(asset_node_from_blob_ref(None, relative, blob_ref));
         }
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return try_asset_node_with_store(relative, &bytes, chunk_store, parent_blob_ref, registry);
     }
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Some(chunk_store) = store {
-        try_asset_node_with_store(relative, &bytes, chunk_store, parent_blob_ref, registry)
-    } else {
-        Ok(asset_node(relative, &bytes))
-    }
+    Ok(asset_node_from_owned_bytes(relative, bytes, registry))
 }
 
-/// Construct a lossless asset node. Small valid UTF-8 text is stored inline; binary or large
-/// payloads produce a pointer-only [`BlobRef`] with empty `body` (never inline base64).
-pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
-    if !is_binary_or_large_asset(bytes) {
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return text_asset_node(None, relative, text.to_string());
+fn asset_node_from_owned_bytes(
+    relative: &str,
+    bytes: Vec<u8>,
+    registry: &StorageCodecRegistry,
+) -> SemanticNode {
+    if bytes.len() < BINARY_INLINE_THRESHOLD
+        && !bytes.contains(&0)
+        && !bytes.starts_with(LEGACY_BLOB_PREFIX.as_bytes())
+    {
+        match String::from_utf8(bytes) {
+            Ok(text) => return text_asset_node(None, relative, text),
+            Err(err) => {
+                let raw = err.into_bytes();
+                return binary_asset_node_with_registry(relative, &raw, registry);
+            }
         }
     }
+    binary_asset_node_with_registry(relative, &bytes, registry)
+}
+
+fn binary_asset_node_with_registry(
+    relative: &str,
+    bytes: &[u8],
+    registry: &StorageCodecRegistry,
+) -> SemanticNode {
     let media_type = infer_media_type(relative, bytes);
-    let registry = StorageCodecRegistry::default();
     let blob_ref = registry
         .encode_blob(bytes, &media_type, Some(relative), None, None)
         .map_or_else(
@@ -199,6 +213,18 @@ pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
             |(br, _, _)| br,
         );
     asset_node_from_blob_ref(None, relative, blob_ref)
+}
+
+/// Construct a lossless asset node. Small valid UTF-8 text is stored inline; binary or large
+/// payloads produce a pointer-only [`BlobRef`] with empty `body` (never inline base64).
+pub fn asset_node(relative: &str, bytes: &[u8]) -> SemanticNode {
+    if !is_binary_or_large_asset(bytes) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text_asset_node(None, relative, text.to_string());
+        }
+    }
+    let registry = StorageCodecRegistry::default();
+    binary_asset_node_with_registry(relative, bytes, &registry)
 }
 
 /// Return the legacy `SHA-384` hex digest ONLY for pre-#160 `\0ket-blob:sha384:` asset nodes.

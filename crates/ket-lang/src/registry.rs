@@ -4,7 +4,7 @@ use ket_core::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -15,6 +15,16 @@ pub struct LanguageIngestOutput {
     pub files_ingested: usize,
     pub assets_ingested: usize,
     pub nodes_extracted: usize,
+    pub edges_resolved: usize,
+    pub modules: Vec<ModuleName>,
+}
+
+/// Raw extracted nodes returned by an adapter before unified graph construction.
+#[derive(Debug, Clone)]
+pub struct LanguageIngestNodes {
+    pub nodes: Vec<SemanticNode>,
+    pub files_ingested: usize,
+    pub assets_ingested: usize,
     pub edges_resolved: usize,
     pub modules: Vec<ModuleName>,
 }
@@ -98,6 +108,22 @@ pub trait LanguageAdapter: Send + Sync {
         _files: &[PathBuf],
     ) -> Result<LanguageIngestOutput, String> {
         self.ingest(source_dir)
+    }
+
+    /// Return extracted nodes without constructing an intermediate `SemanticGraph`.
+    fn ingest_files_nodes(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestNodes, String> {
+        let out = self.ingest_files(source_dir, files)?;
+        Ok(LanguageIngestNodes {
+            nodes: out.graph.nodes.values().cloned().collect(),
+            files_ingested: out.files_ingested,
+            assets_ingested: out.assets_ingested,
+            edges_resolved: out.edges_resolved,
+            modules: out.modules,
+        })
     }
 
     fn bind_edit(
@@ -611,14 +637,71 @@ impl LanguageRegistry {
         files: &[PathBuf],
     ) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
         let mut by_language: BTreeMap<String, Vec<_>> = BTreeMap::new();
-        for path in files {
+        let has_matchers = !self.matchers.is_empty();
+
+        if !has_matchers {
+            let mut candidates: Vec<(&str, &PathBuf)> = Vec::new();
+            for path in files {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Some(lang) = self.language_for_path(&rel) {
+                    candidates.push((lang, path));
+                }
+            }
+            if candidates.len() >= 64 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(8)
+                    .min(candidates.len());
+                let chunk_size = candidates.len().div_ceil(workers);
+                let chunk_results: Vec<Result<Vec<(&str, PathBuf)>, String>> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in candidates.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut kept = Vec::with_capacity(chunk.len());
+                                for &(lang, path) in chunk {
+                                    if crate::files::is_text(path)? {
+                                        kept.push((lang, path.clone()));
+                                    }
+                                }
+                                Ok::<_, String>(kept)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("sources_by_language worker"))
+                            .collect()
+                    });
+                for chunk in chunk_results {
+                    for (lang, path) in chunk? {
+                        by_language.entry(lang.to_owned()).or_default().push(path);
+                    }
+                }
+            } else {
+                for (lang, path) in candidates {
+                    if crate::files::is_text(path)? {
+                        by_language
+                            .entry(lang.to_owned())
+                            .or_default()
+                            .push(path.clone());
+                    }
+                }
+            }
+            return Ok(by_language);
+        }
+
+        let classify_one = |path: &PathBuf| -> Result<Option<(String, PathBuf)>, String> {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let lang = if self.matchers.is_empty() || self.language_for_path(&rel).is_some() {
-                self.language_for_path(&rel)
+            let lang = if let Some(lang) = self.language_for_path(&rel) {
+                Some(lang)
             } else {
                 use std::io::Read;
                 let mut prefix = Vec::new();
@@ -631,10 +714,46 @@ impl LanguageRegistry {
             };
             if let Some(lang) = lang {
                 if crate::files::is_text(path)? {
-                    by_language
-                        .entry(lang.to_owned())
-                        .or_default()
-                        .push(path.clone());
+                    return Ok(Some((lang.to_owned(), path.clone())));
+                }
+            }
+            Ok(None)
+        };
+
+        if files.len() >= 64 {
+            let workers = std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(8)
+                .min(files.len());
+            let chunk_size = files.len().div_ceil(workers);
+            let chunk_results: Vec<Result<Vec<(String, PathBuf)>, String>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(chunk_size) {
+                        handles.push(scope.spawn(move || {
+                            let mut kept = Vec::new();
+                            for path in chunk {
+                                if let Some(entry) = classify_one(path)? {
+                                    kept.push(entry);
+                                }
+                            }
+                            Ok::<_, String>(kept)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("sources_by_language matcher worker"))
+                        .collect()
+                });
+            for chunk in chunk_results {
+                for (lang, path) in chunk? {
+                    by_language.entry(lang).or_default().push(path);
+                }
+            }
+        } else {
+            for path in files {
+                if let Some((lang, path)) = classify_one(path)? {
+                    by_language.entry(lang).or_default().push(path);
                 }
             }
         }
@@ -663,18 +782,13 @@ impl LanguageRegistry {
             polyglot_resources_linked: &mut usize,
             edges_resolved: &mut usize,
         ) {
-            for n in res.added_nodes {
-                graph.upsert_node(n);
-                *polyglot_resources_linked += 1;
-            }
-            for (from, edge) in res.added_edges {
-                if graph.add_edge(&from, edge) {
-                    *edges_resolved += 1;
-                }
-            }
-            for (node_id, assumption) in res.added_assumptions {
-                graph.add_assumption(&node_id, assumption);
-            }
+            let (nodes_added, edges_added) = graph.apply_link_batch(
+                res.added_nodes,
+                res.added_edges,
+                res.added_assumptions,
+            );
+            *polyglot_resources_linked += nodes_added;
+            *edges_resolved += edges_added;
         }
 
         let files = crate::project_files(root_dir)?;
@@ -689,13 +803,11 @@ impl LanguageRegistry {
         for (lang_id, paths) in by_language {
             let adapter = self.get_adapter(&lang_id)?;
             loaded_adapters.push(adapter.clone());
-            let out = adapter.ingest_files(root_dir, &paths)?;
+            let out = adapter.ingest_files_nodes(root_dir, &paths)?;
             files_ingested += out.files_ingested;
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
-            for node in out.graph.nodes.values() {
-                collected_nodes.push(node.clone());
-            }
+            collected_nodes.extend(out.nodes);
         }
         let assets = unrepresented_files(
             root_dir,
@@ -1435,10 +1547,8 @@ fn unrepresented_files<'a>(
     resource_registry: Option<&crate::resource::ResourceRegistry>,
     opaque: &BTreeSet<String>,
 ) -> Result<Vec<SemanticNode>, String> {
-    let batched_store = chunk_store.map(crate::chunk_store::ChunkStore::with_write_batch);
-    let effective_store = batched_store.as_ref();
-    let represented: BTreeSet<_> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
-    let mut assets = Vec::new();
+    let represented: HashSet<&str> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
+    let mut pending: Vec<(PathBuf, String)> = Vec::new();
     for path in files {
         let rel = path
             .strip_prefix(root)
@@ -1446,22 +1556,53 @@ fn unrepresented_files<'a>(
             .to_string_lossy()
             .replace('\\', "/");
         if !represented.contains(rel.as_str()) {
-            if let Some(res_reg) = resource_registry
-                .filter(|_| !opaque.contains(&rel) && !crate::derived::has_sidecar(&path))
-            {
-                if !res_reg.claims_file(&path, &rel)? {
-                    assets.push(crate::try_asset_node_from_file(
-                        &path,
-                        &rel,
-                        effective_store,
-                        None,
-                        codec_registry,
-                    )?);
-                    continue;
-                }
-                let out = res_reg.ingest_path(&path, &rel, effective_store, codec_registry)?;
-                assets.extend(out.nodes);
-            } else {
+            pending.push((path, rel));
+        }
+    }
+
+    if resource_registry.is_none() && chunk_store.is_none() && pending.len() >= 64 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(pending.len());
+        let chunk_size = pending.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<SemanticNode>, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in pending.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (path, rel) in chunk {
+                        out.push(crate::try_asset_node_from_file(
+                            path,
+                            rel,
+                            None,
+                            None,
+                            codec_registry,
+                        )?);
+                    }
+                    Ok::<_, String>(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("unrepresented_files asset worker"))
+                .collect()
+        });
+        let mut assets = Vec::with_capacity(pending.len());
+        for chunk in chunk_results {
+            assets.extend(chunk?);
+        }
+        return Ok(assets);
+    }
+
+    let batched_store = chunk_store.map(crate::chunk_store::ChunkStore::with_write_batch);
+    let effective_store = batched_store.as_ref();
+    let mut assets = Vec::with_capacity(pending.len());
+    for (path, rel) in pending {
+        if let Some(res_reg) = resource_registry
+            .filter(|_| !opaque.contains(&rel) && !crate::derived::has_sidecar(&path))
+        {
+            if !res_reg.claims_file(&path, &rel)? {
                 assets.push(crate::try_asset_node_from_file(
                     &path,
                     &rel,
@@ -1469,7 +1610,18 @@ fn unrepresented_files<'a>(
                     None,
                     codec_registry,
                 )?);
+                continue;
             }
+            let out = res_reg.ingest_path(&path, &rel, effective_store, codec_registry)?;
+            assets.extend(out.nodes);
+        } else {
+            assets.push(crate::try_asset_node_from_file(
+                &path,
+                &rel,
+                effective_store,
+                None,
+                codec_registry,
+            )?);
         }
     }
     if let Some(ref store) = batched_store {

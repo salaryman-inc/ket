@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Extract all Tauri `invoke("cmd_name", ...)` or `invoke<T>("cmd_name", ...)` command names.
 pub fn extract_tauri_invoke_calls(code: &str) -> Vec<String> {
+    if !code.contains("invoke") {
+        return Vec::new();
+    }
     let mut names = BTreeSet::new();
     let bytes = code.as_bytes();
     for (i, ch) in code.char_indices() {
@@ -146,6 +149,14 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
                 kind: EdgeKind::Implements,
             },
         ));
+    }
+
+    if command_by_name.is_empty() {
+        return PolyglotResourceLinkResult {
+            added_nodes,
+            added_edges,
+            added_assumptions,
+        };
     }
 
     for node in graph.nodes.values() {

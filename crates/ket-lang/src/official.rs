@@ -239,6 +239,13 @@ macro_rules! proxy {
         ) -> Result<LanguageIngestOutput, String> {
             crate::official::worker($id)?.ingest_files(root, files)
         }
+        fn ingest_files_nodes(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+        ) -> Result<crate::registry::LanguageIngestNodes, String> {
+            crate::official::worker($id)?.ingest_files_nodes(root, files)
+        }
         fn bind_edit(
             &self,
             g: &SemanticGraph,

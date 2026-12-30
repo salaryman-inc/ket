@@ -5,7 +5,8 @@ mod session;
 use crate::python::python_interpreter_in;
 use crate::registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, LanguageAdapter,
-    LanguageBindRequest, LanguageBindResult, LanguageIngestOutput, PolyglotResourceLinkResult,
+    LanguageBindRequest, LanguageBindResult, LanguageIngestNodes, LanguageIngestOutput,
+    PolyglotResourceLinkResult,
 };
 use crate::sandbox::{run_sandboxed_stdio_with_policy, SandboxPolicy};
 use ket_core::{
@@ -811,6 +812,27 @@ impl LanguageAdapter for ExternalPluginAdapter {
         source_dir: &Path,
         files: &[PathBuf],
     ) -> Result<LanguageIngestOutput, String> {
+        let out = self.ingest_files_nodes(source_dir, files)?;
+        let count = out.nodes.len();
+        let graph = SemanticGraph::new(out.nodes).with_project_root(source_dir);
+        if graph.nodes.len() != count {
+            return Err("Ambiguous duplicate declaration identity".into());
+        }
+        Ok(LanguageIngestOutput {
+            nodes_extracted: graph.nodes.len(),
+            graph,
+            files_ingested: out.files_ingested,
+            assets_ingested: out.assets_ingested,
+            edges_resolved: out.edges_resolved,
+            modules: out.modules,
+        })
+    }
+
+    fn ingest_files_nodes(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestNodes, String> {
         const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 2 * 1024 * 1024;
         const MAX_PARSE_CHUNK_FILES: usize = 256;
 
@@ -819,7 +841,8 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let mut nodes = Vec::new();
         let mut total_edges = 0usize;
         let mut modules = BTreeSet::new();
-        let mut seen_ids: BTreeMap<NodeId, String> = BTreeMap::new();
+        let mut seen_ids: std::collections::HashMap<NodeId, String> =
+            std::collections::HashMap::with_capacity(files.len() * 4);
 
         let module_for = |abs: &Path, rel: &str| {
             if model {
@@ -830,50 +853,45 @@ impl LanguageAdapter for ExternalPluginAdapter {
             }
         };
 
-        let mut accept_results = |entries: &[(String, String)], results: Vec<Value>| -> Result<(), String> {
-            if entries.len() != results.len() {
-                return Err("Malformed source batch".into());
-            }
-            for ((rel, module), res_val) in entries.iter().zip(results) {
-                let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
-                    format!(
-                        "Invalid plugin/parse_file response from \"{}\" for '{}': {e}",
-                        self.pin.id, rel
-                    )
-                })?;
-                for mut node in parsed.nodes {
-                    if node.language.is_empty() {
-                        node.language.clone_from(&self.pin.id);
-                    }
-                    if node.file_path.is_none() {
-                        node.file_path = Some(rel.clone());
-                    }
-                    if node.module.is_empty() {
-                        node.module.clone_from(module);
-                    }
-                    if caps.protocol == V2
-                        && (node.language != self.pin.id
-                            || node.file_path.as_ref() != Some(rel)
-                            || node.module != *module)
-                    {
-                        return Err(format!(
-                            "Plugin returned a foreign declaration '{}' while parsing '{}' (language='{}', filePath={:?}, module='{}', expected module='{}')",
-                            node.id, rel, node.language, node.file_path, node.module, module
-                        ));
-                    }
-                    if let Some(prev_file) = seen_ids.insert(node.id.clone(), rel.clone()) {
-                        return Err(format!(
-                            "Ambiguous duplicate declaration identity '{}' in '{}' (conflicts with '{}')",
-                            node.id, rel, prev_file
-                        ));
-                    }
-                    modules.insert(node.module.clone());
-                    total_edges += node.edges.len();
-                    nodes.push(node);
+        let mut accept_typed_results =
+            |entries: &[(String, String)], results: Vec<Vec<SemanticNode>>| -> Result<(), String> {
+                if entries.len() != results.len() {
+                    return Err("Malformed source batch".into());
                 }
-            }
-            Ok(())
-        };
+                for ((rel, module), file_nodes) in entries.iter().zip(results) {
+                    for mut node in file_nodes {
+                        if node.language.is_empty() {
+                            node.language.clone_from(&self.pin.id);
+                        }
+                        if node.file_path.is_none() {
+                            node.file_path = Some(rel.clone());
+                        }
+                        if node.module.is_empty() {
+                            node.module.clone_from(module);
+                        }
+                        if caps.protocol == V2
+                            && (node.language != self.pin.id
+                                || node.file_path.as_ref() != Some(rel)
+                                || node.module != *module)
+                        {
+                            return Err(format!(
+                                "Plugin returned a foreign declaration '{}' while parsing '{}' (language='{}', filePath={:?}, module='{}', expected module='{}')",
+                                node.id, rel, node.language, node.file_path, node.module, module
+                            ));
+                        }
+                        if let Some(prev_file) = seen_ids.insert(node.id.clone(), rel.clone()) {
+                            return Err(format!(
+                                "Ambiguous duplicate declaration identity '{}' in '{}' (conflicts with '{}')",
+                                node.id, rel, prev_file
+                            ));
+                        }
+                        modules.insert(node.module.clone());
+                        total_edges += node.edges.len();
+                        nodes.push(node);
+                    }
+                }
+                Ok(())
+            };
 
         let config = if model && self.pin.id == "ts" {
             source_dir.ancestors().take(4).find_map(|d| {
@@ -892,12 +910,50 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let mut total_source_bytes = 0u64;
         let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
         if model && caps.bounded_parse && files.len() > 1 {
+            let sizes: Vec<u64> = if files.len() >= 128 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(8)
+                    .min(files.len());
+                let stride = files.len().div_ceil(workers);
+                let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(stride) {
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|abs| {
+                                    fs::metadata(abs)
+                                        .map(|m| m.len())
+                                        .map_err(|e| format!("{}: {e}", abs.display()))
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("metadata worker"))
+                        .collect()
+                });
+                let mut combined = Vec::with_capacity(files.len());
+                for part in parts {
+                    combined.extend(part?);
+                }
+                combined
+            } else {
+                files
+                    .iter()
+                    .map(|abs| {
+                        fs::metadata(abs)
+                            .map(|m| m.len())
+                            .map_err(|e| format!("{}: {e}", abs.display()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
             let mut chunk_start = 0usize;
             let mut chunk_bytes = 0usize;
-            for (idx, abs) in files.iter().enumerate() {
-                let sz = fs::metadata(abs)
-                    .map_err(|e| format!("{}: {e}", abs.display()))?
-                    .len();
+            for (idx, sz) in sizes.into_iter().enumerate() {
                 total_source_bytes = total_source_bytes.saturating_add(sz);
                 let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
                 if idx > chunk_start
@@ -935,25 +991,61 @@ impl LanguageAdapter for ExternalPluginAdapter {
                 chunk_meta.push(entries);
             }
 
+            let chunk_ranges_ref = &chunk_ranges;
+            let chunk_meta_ref = &chunk_meta;
             let _ = self.session.parse_staged(
                 self,
                 &config_val,
                 &self.sandbox_policy,
                 chunk_ranges.len(),
                 |chunk_idx| {
-                    let (start, end) = chunk_ranges[chunk_idx];
-                    let meta = &chunk_meta[chunk_idx];
-                    let mut paths = Vec::with_capacity(meta.len());
-                    let mut reqs = Vec::with_capacity(meta.len());
-                    for (abs, (rel, module)) in files[start..end].iter().zip(meta.iter()) {
-                        let source = fs::read_to_string(abs)
-                            .map_err(|e| format!("{}: {e}", abs.display()))?;
-                        paths.push(rel.clone());
-                        reqs.push(json!({"filePath": rel, "module": module, "source": source}));
-                    }
-                    Ok((paths, reqs))
+                    let (start, end) = chunk_ranges_ref[chunk_idx];
+                    let slice = &files[start..end];
+                    let meta = &chunk_meta_ref[chunk_idx];
+                    let sources: Vec<String> = if slice.len() >= 16 {
+                        let workers = std::thread::available_parallelism()
+                            .map_or(1, std::num::NonZeroUsize::get)
+                            .min(4)
+                            .min(slice.len());
+                        let stride = slice.len().div_ceil(workers);
+                        let parts: Vec<Result<Vec<String>, String>> =
+                            std::thread::scope(|scope| {
+                                let mut handles = Vec::new();
+                                for sub in slice.chunks(stride) {
+                                    handles.push(scope.spawn(move || {
+                                        sub.iter()
+                                            .map(|abs| {
+                                                fs::read_to_string(abs).map_err(|e| {
+                                                    format!("{}: {e}", abs.display())
+                                                })
+                                            })
+                                            .collect::<Result<Vec<_>, _>>()
+                                    }));
+                                }
+                                handles
+                                    .into_iter()
+                                    .map(|h| h.join().expect("chunk reader worker"))
+                                    .collect()
+                            });
+                        let mut out = Vec::with_capacity(slice.len());
+                        for part in parts {
+                            out.extend(part?);
+                        }
+                        out
+                    } else {
+                        slice
+                            .iter()
+                            .map(|abs| {
+                                fs::read_to_string(abs)
+                                    .map_err(|e| format!("{}: {e}", abs.display()))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    let paths = meta.iter().map(|(rel, _)| rel.clone()).collect();
+                    let params_json = session::serialize_staged_chunk_params(meta, &sources)?;
+                    Ok((paths, params_json))
                 },
-                |chunk_idx, parsed| accept_results(&chunk_meta[chunk_idx], parsed),
+                |chunk_idx, parsed| accept_typed_results(&chunk_meta_ref[chunk_idx], parsed),
             )?;
         } else {
             let mut entries = Vec::with_capacity(files.len());
@@ -984,17 +1076,21 @@ impl LanguageAdapter for ExternalPluginAdapter {
             } else {
                 self.batch("plugin/parse_file", &requests)?
             };
-            accept_results(&entries, results)?;
+            let mut typed_results = Vec::with_capacity(results.len());
+            for ((rel, _), res_val) in entries.iter().zip(results) {
+                let parsed: ParseFileResponse = serde_json::from_value(res_val).map_err(|e| {
+                    format!(
+                        "Invalid plugin/parse_file response from \"{}\" for '{}': {e}",
+                        self.pin.id, rel
+                    )
+                })?;
+                typed_results.push(parsed.nodes);
+            }
+            accept_typed_results(&entries, typed_results)?;
         }
 
-        let count = nodes.len();
-        let graph = SemanticGraph::new(nodes).with_project_root(source_dir);
-        if graph.nodes.len() != count {
-            return Err("Ambiguous duplicate declaration identity".into());
-        }
-        Ok(LanguageIngestOutput {
-            nodes_extracted: graph.nodes.len(),
-            graph,
+        Ok(LanguageIngestNodes {
+            nodes,
             files_ingested: files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,

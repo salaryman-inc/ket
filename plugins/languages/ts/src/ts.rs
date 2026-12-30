@@ -19,12 +19,12 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-const MAX_PARALLEL_WORKERS: usize = 8;
+const MAX_PARALLEL_WORKERS: usize = 16;
 const PARSE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -142,7 +142,7 @@ fn resolve_import_target_module(
     from_file: &Path,
     specifier: &str,
     tsconfig_paths: &[(String, PathBuf)],
-    known_files: &BTreeMap<PathBuf, ModuleName>,
+    known_files: &HashMap<PathBuf, ModuleName>,
 ) -> Option<ModuleName> {
     let mut candidates = Vec::new();
     if specifier.starts_with('.') {
@@ -742,30 +742,212 @@ fn parse_ts_batch<'a>(
     }
 }
 
+fn parse_ts_for_index(file_name: &str, source: &str) -> Vec<(NodeKind, String)> {
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(file_name).unwrap_or_else(|_| SourceType::tsx());
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let program = &ret.program;
+
+    let mut decls: Vec<(NodeKind, String, usize)> = Vec::new();
+    let mut prev_stmt_end = program.directives.last().map_or(0, |d| d.span.end as usize);
+    let mut seq = 0i64;
+
+    for stmt in &program.body {
+        let sp = stmt.span();
+        let s_end = sp.end as usize;
+
+        if let Statement::ImportDeclaration(imp) = stmt {
+            if let Some(ref specs) = imp.specifiers {
+                if !specs.is_empty() {
+                    prev_stmt_end = s_end;
+                    continue;
+                }
+            }
+        }
+
+        let extracted = match stmt {
+            Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref().and_then(decl_info),
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => Some((
+                    NodeKind::Function,
+                    f.id.as_ref()
+                        .map_or_else(|| "default".to_string(), |i| i.name.as_str().to_string()),
+                )),
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => Some((
+                    NodeKind::Class,
+                    c.id.as_ref()
+                        .map_or_else(|| "default".to_string(), |i| i.name.as_str().to_string()),
+                )),
+                _ => None,
+            },
+            Statement::FunctionDeclaration(f) => {
+                f.id.as_ref()
+                    .map(|i| (NodeKind::Function, i.name.as_str().to_string()))
+            }
+            Statement::ClassDeclaration(c) => {
+                c.id.as_ref()
+                    .map(|i| (NodeKind::Class, i.name.as_str().to_string()))
+            }
+            Statement::TSTypeAliasDeclaration(t) => {
+                Some((NodeKind::Type, t.id.name.as_str().to_string()))
+            }
+            Statement::TSInterfaceDeclaration(i) => {
+                Some((NodeKind::Type, i.id.name.as_str().to_string()))
+            }
+            Statement::TSEnumDeclaration(e) => {
+                Some((NodeKind::Type, e.id.name.as_str().to_string()))
+            }
+            Statement::TSModuleDeclaration(ns) => match &ns.id {
+                TSModuleDeclarationName::Identifier(id) => {
+                    Some((NodeKind::Const, id.name.as_str().to_string()))
+                }
+                TSModuleDeclarationName::StringLiteral(_) => None,
+            },
+            Statement::VariableDeclaration(v) => v.declarations.first().and_then(|d| {
+                if let BindingPatternKind::BindingIdentifier(ref id) = d.id.kind {
+                    Some((NodeKind::Const, id.name.as_str().to_string()))
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+
+        seq += 1;
+        let (kind, name) = extracted.unwrap_or_else(|| (NodeKind::Statement, format!("__stmt_{seq}__")));
+
+        let can_merge = kind != NodeKind::Statement && !name.starts_with("__stmt_");
+        if can_merge {
+            if let Some(prev_idx) = decls
+                .iter()
+                .position(|(k, n, _)| *k != NodeKind::Statement && *n == name)
+            {
+                let is_contiguous =
+                    prev_idx + 1 == decls.len() && decls[prev_idx].2 == prev_stmt_end;
+                if is_contiguous {
+                    let prev = &mut decls[prev_idx];
+                    prev.0 = merged_decl_kind(&prev.0, &kind);
+                    prev.2 = s_end;
+                    prev_stmt_end = s_end;
+                    continue;
+                }
+            }
+        }
+
+        decls.push((kind, name, s_end));
+        prev_stmt_end = s_end;
+    }
+
+    decls.into_iter().map(|(k, n, _)| (k, n)).collect()
+}
+
+type IndexedTsEntry = (PathBuf, String, ModuleName, Vec<(NodeKind, String)>);
+
+fn index_ts_batch(
+    source_dir: &Path,
+    ts_files: &[PathBuf],
+    sources: &crate::Sources<'_>,
+) -> Result<Vec<IndexedTsEntry>, String> {
+    let index_one = |abs: &Path| -> Result<IndexedTsEntry, String> {
+        let rel = rel_posix(source_dir, abs);
+        let module = file_to_ts_module(source_dir, abs);
+        let src = *sources.get(abs).ok_or("Missing source")?;
+        let decls = parse_ts_for_index(&rel, src);
+        Ok((abs.to_path_buf(), rel, module, decls))
+    };
+
+    if ts_files.len() >= PARALLEL_FILE_THRESHOLD {
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_PARALLEL_WORKERS)
+            .min(ts_files.len());
+        let chunk_size = ts_files.len().div_ceil(workers);
+        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in ts_files.chunks(chunk_size) {
+                let handle = thread::Builder::new()
+                    .name("ket-ts-index".into())
+                    .stack_size(PARSE_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|p| index_one(p))
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .map_err(|e| format!("Failed to spawn ts index worker: {e}"))?;
+                handles.push(handle);
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .map_err(|_| "ts index worker panicked".to_string())?,
+                );
+            }
+            Ok::<_, String>(out)
+        })?;
+        let mut combined = Vec::with_capacity(ts_files.len());
+        for res in chunk_results {
+            combined.extend(res?);
+        }
+        Ok(combined)
+    } else {
+        ts_files.iter().map(|p| index_one(p)).collect()
+    }
+}
+
 struct TsStagedParse {
     root: PathBuf,
     tsconfig_paths: Vec<(String, PathBuf)>,
-    known_files: BTreeMap<PathBuf, ModuleName>,
-    mod_lookup: BTreeMap<String, BTreeMap<String, TsLookupEntry>>,
-    used_ids: BTreeSet<NodeId>,
-    override_ids: BTreeMap<(String, usize), NodeId>,
+    known_files: HashMap<PathBuf, ModuleName>,
+    mod_lookup: HashMap<String, HashMap<String, TsLookupEntry>>,
+    used_ids: HashSet<NodeId>,
+    override_ids: HashMap<(String, usize), NodeId>,
 }
 
 impl TsStagedParse {
-    const fn new(root: PathBuf, tsconfig_paths: Vec<(String, PathBuf)>) -> Self {
+    fn new(root: PathBuf, tsconfig_paths: Vec<(String, PathBuf)>) -> Self {
         Self {
             root,
             tsconfig_paths,
-            known_files: BTreeMap::new(),
-            mod_lookup: BTreeMap::new(),
-            used_ids: BTreeSet::new(),
-            override_ids: BTreeMap::new(),
+            known_files: HashMap::new(),
+            mod_lookup: HashMap::new(),
+            used_ids: HashSet::new(),
+            override_ids: HashMap::new(),
+        }
+    }
+
+    fn index_decl_summaries(&mut self, entries: Vec<IndexedTsEntry>) {
+        for (abs, rel, module, decls) in entries {
+            self.known_files.insert(abs, module.clone());
+            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            for (idx, (kind, name)) in decls.into_iter().enumerate() {
+                let prefix = ts_decl_prefix(&kind);
+                let base_id = format!("{prefix}_{module}_{name}");
+                let id = if self.used_ids.insert(base_id.clone()) {
+                    base_id
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{base_id}__{suffix}");
+                        if self.used_ids.insert(candidate.clone()) {
+                            self.override_ids
+                                .insert((rel.clone(), idx), candidate.clone());
+                            break candidate;
+                        }
+                        suffix += 1;
+                    }
+                };
+                mod_entry.insert(name.clone(), (id, module.clone(), kind, rel.clone(), name));
+            }
         }
     }
 
     fn index_parsed(&mut self, parsed_files: &[(PathBuf, String, ModuleName, &str, ParsedTsFile)]) {
         for (abs, rel, module, _, parsed) in parsed_files {
             self.known_files.insert(abs.clone(), module.clone());
+            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
             for (idx, d) in parsed.decls.iter().enumerate() {
                 let prefix = ts_decl_prefix(&d.kind);
                 let base_id = format!("{prefix}_{module}_{}", d.name);
@@ -783,7 +965,7 @@ impl TsStagedParse {
                         suffix += 1;
                     }
                 };
-                self.mod_lookup.entry(module.clone()).or_default().insert(
+                mod_entry.insert(
                     d.name.clone(),
                     (id, module.clone(), d.kind.clone(), rel.clone(), d.name.clone()),
                 );
@@ -964,8 +1146,8 @@ impl TsStagedParse {
 
 impl crate::StagedParse for TsStagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
-        let parsed = parse_ts_batch(&self.root, files, sources)?;
-        self.index_parsed(&parsed);
+        let indexed = index_ts_batch(&self.root, files, sources)?;
+        self.index_decl_summaries(indexed);
         Ok(())
     }
 
@@ -974,8 +1156,60 @@ impl crate::StagedParse for TsStagedParse {
         files: &[PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<Vec<Vec<SemanticNode>>, String> {
-        let parsed = parse_ts_batch(&self.root, files, sources)?;
-        self.bind_parsed_batch(parsed)
+        let emit_one = |abs: &Path| -> Result<Vec<SemanticNode>, String> {
+            let rel = rel_posix(&self.root, abs);
+            let module = file_to_ts_module(&self.root, abs);
+            let src = *sources.get(abs).ok_or("Missing source")?;
+            let parsed = parse_ts_with_oxc(&rel, src);
+            Ok(self.bind_parsed_file(abs, &rel, &module, src, parsed))
+        };
+        if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let chunk_size = files.len().div_ceil(workers);
+            let chunk_results: Vec<Result<Vec<Vec<SemanticNode>>, String>> =
+                thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(chunk_size) {
+                        let this = &*self;
+                        let handle = thread::Builder::new()
+                            .name("ket-ts-emit".into())
+                            .stack_size(PARSE_WORKER_STACK_BYTES)
+                            .spawn_scoped(scope, move || {
+                                chunk
+                                    .iter()
+                                    .map(|abs| {
+                                        let rel = rel_posix(&this.root, abs);
+                                        let module = file_to_ts_module(&this.root, abs);
+                                        let src = *sources.get(abs).ok_or("Missing source")?;
+                                        let parsed = parse_ts_with_oxc(&rel, src);
+                                        Ok(this.bind_parsed_file(abs, &rel, &module, src, parsed))
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()
+                            })
+                            .map_err(|e| format!("Failed to spawn ts emit worker: {e}"))?;
+                        handles.push(handle);
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        out.push(
+                            handle
+                                .join()
+                                .map_err(|_| "ts emit worker panicked".to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(out)
+                })?;
+            let mut combined = Vec::with_capacity(files.len());
+            for chunk in chunk_results {
+                combined.extend(chunk?);
+            }
+            Ok(combined)
+        } else {
+            files.iter().map(|p| emit_one(p)).collect()
+        }
     }
 }
 
@@ -1490,7 +1724,7 @@ fn resolves_only_in_memory_package_imports() {
         r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
     )]);
     let aliases = load_tsconfig_paths(&config);
-    let known = BTreeMap::from([(PathBuf::from("src/lib/index.ts"), String::from("lib"))]);
+    let known = HashMap::from([(PathBuf::from("src/lib/index.ts"), String::from("lib"))]);
     let resolve = |specifier| {
         resolve_import_target_module(
             Path::new("src"),

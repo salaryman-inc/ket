@@ -968,6 +968,54 @@ fn set_insert_arc(map: &mut PersistentNodeSetMap, key: &str, value: &Arc<str>) {
     });
 }
 
+fn apply_assumption_in_place(assumptions: &mut Vec<Assumption>, assumption: Assumption) -> bool {
+    if assumptions.contains(&assumption) {
+        return false;
+    }
+    match &assumption {
+        Assumption::Contract {
+            node_id: target, ..
+        } => {
+            assumptions.retain(|existing| {
+                !matches!(
+                    existing,
+                    Assumption::Contract { node_id: cur, .. } if cur == target
+                )
+            });
+        }
+        Assumption::BehaviorTag {
+            node_id: target,
+            tag,
+            ..
+        } => {
+            assumptions.retain(|existing| {
+                !matches!(
+                    existing,
+                    Assumption::BehaviorTag {
+                        node_id: cur,
+                        tag: cur_tag,
+                        ..
+                    } if cur == target && cur_tag == tag
+                )
+            });
+        }
+        Assumption::Query { query, target, .. } => {
+            assumptions.retain(|existing| {
+                !matches!(
+                    existing,
+                    Assumption::Query {
+                        query: cur_q,
+                        target: cur_t,
+                        ..
+                    } if cur_q == query && cur_t == target
+                )
+            });
+        }
+    }
+    assumptions.push(assumption);
+    true
+}
+
 fn set_remove(map: &mut PersistentNodeSetMap, key: &str, value: &str) {
     map.update_entry(key, |slot| match slot {
         Some(set) => {
@@ -1437,54 +1485,111 @@ impl SemanticGraph {
         let Some(old) = self.nodes.get(node_id).cloned() else {
             return false;
         };
-        if old.assumptions.contains(&assumption) {
+        let mut node = old.clone();
+        if !apply_assumption_in_place(&mut node.assumptions, assumption) {
             return false;
         }
-        let mut node = old.clone();
-        match &assumption {
-            Assumption::Contract {
-                node_id: target, ..
-            } => {
-                node.assumptions.retain(|existing| {
-                    !matches!(
-                        existing,
-                        Assumption::Contract { node_id: cur, .. } if cur == target
-                    )
-                });
-            }
-            Assumption::BehaviorTag {
-                node_id: target,
-                tag,
-                ..
-            } => {
-                node.assumptions.retain(|existing| {
-                    !matches!(
-                        existing,
-                        Assumption::BehaviorTag {
-                            node_id: cur,
-                            tag: cur_tag,
-                            ..
-                        } if cur == target && cur_tag == tag
-                    )
-                });
-            }
-            Assumption::Query { query, target, .. } => {
-                node.assumptions.retain(|existing| {
-                    !matches!(
-                        existing,
-                        Assumption::Query {
-                            query: cur_q,
-                            target: cur_t,
-                            ..
-                        } if cur_q == query && cur_t == target
-                    )
-                });
-            }
-        }
-        node.assumptions.push(assumption);
         self.update_assumptions_index_diff(&old.id, &old.assumptions, &node.assumptions);
         self.nodes.insert(node.id.clone(), node);
         true
+    }
+
+    /// Bulk-apply resource link additions (nodes, edges, assumptions) with a single
+    /// bottom-up dirty Merkle rehash pass, preserving exact per-node edge/assumption order.
+    pub fn apply_link_batch(
+        &mut self,
+        added_nodes: Vec<SemanticNode>,
+        added_edges: Vec<(NodeId, Edge)>,
+        added_assumptions: Vec<(NodeId, Assumption)>,
+    ) -> (usize, usize) {
+        if added_nodes.is_empty() && added_edges.is_empty() && added_assumptions.is_empty() {
+            return (0, 0);
+        }
+        let mut nodes_added = 0usize;
+        let mut edges_added = 0usize;
+        let mut dirty = false;
+
+        for node in added_nodes {
+            let kh = MerkleNodeMap::<SemanticNode>::key_hash(&node.id);
+            if let Some(old) = self.nodes.get_arc_with_hash(&node.id, &kh) {
+                self.update_indexes_for_replace(&old, &node);
+            } else {
+                self.index_node(&node);
+            }
+            let id = node.id.clone();
+            self.nodes.insert_dirty_with_hash(&id, kh, node);
+            nodes_added += 1;
+            dirty = true;
+        }
+
+        if !added_edges.is_empty() || !added_assumptions.is_empty() {
+            let mut order: Vec<NodeId> = Vec::new();
+            let mut grouped: HashMap<NodeId, (Vec<Edge>, Vec<Assumption>)> = HashMap::new();
+            for (from, edge) in added_edges {
+                let entry = grouped.entry(from.clone()).or_insert_with(|| {
+                    order.push(from);
+                    (Vec::new(), Vec::new())
+                });
+                entry.0.push(edge);
+            }
+            for (node_id, assumption) in added_assumptions {
+                let entry = grouped.entry(node_id.clone()).or_insert_with(|| {
+                    order.push(node_id);
+                    (Vec::new(), Vec::new())
+                });
+                entry.1.push(assumption);
+            }
+
+            for id in order {
+                let Some((edges, assumptions)) = grouped.remove(&id) else {
+                    continue;
+                };
+                let kh = MerkleNodeMap::<SemanticNode>::key_hash(&id);
+                let Some(existing_arc) = self.nodes.get_arc_with_hash(&id, &kh) else {
+                    continue;
+                };
+                let mut node = (*existing_arc).clone();
+                let mut changed = false;
+                let mut assumptions_changed = false;
+
+                for edge in edges {
+                    if !node
+                        .edges
+                        .iter()
+                        .any(|e| e.to == edge.to && e.kind == edge.kind)
+                    {
+                        set_insert(&mut self.reverse_edges, &edge.to, &node.id);
+                        node.edges.push(edge);
+                        edges_added += 1;
+                        changed = true;
+                    }
+                }
+
+                for assumption in assumptions {
+                    if apply_assumption_in_place(&mut node.assumptions, assumption) {
+                        assumptions_changed = true;
+                        changed = true;
+                    }
+                }
+
+                if changed {
+                    if assumptions_changed {
+                        self.update_assumptions_index_diff(
+                            &existing_arc.id,
+                            &existing_arc.assumptions,
+                            &node.assumptions,
+                        );
+                    }
+                    self.nodes.insert_dirty_with_hash(&id, kh, node);
+                    dirty = true;
+                }
+            }
+        }
+
+        if dirty {
+            self.nodes.rehash_dirty();
+        }
+        (nodes_added, edges_added)
     }
 
     /// Replace all stored resource/contract assumptions on `node_id` and update indexes.

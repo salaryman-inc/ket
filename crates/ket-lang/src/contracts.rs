@@ -11,7 +11,20 @@ use ket_core::{
     SemanticGraph, SemanticNode,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+type LinkChunkOutput = (Vec<(NodeId, Edge)>, Vec<(NodeId, Assumption)>);
+
+struct PreparedSqlTable<'a> {
+    node: &'a SemanticNode,
+    lower_table: String,
+    prisma_pat: String,
+    tx_pat: String,
+    db_pat: String,
+    hash: String,
+    summary: String,
+    cols: Vec<(&'a str, &'a SemanticNode, String, String)>,
+}
 
 const HTTP_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
 
@@ -389,19 +402,45 @@ const HTTP_CLIENT_PREFIXES: &[&[u8]] = &[
 
 const HTTP_ROUTER_PREFIXES: &[&[u8]] = &[b"app", b"router", b"Router", b"server"];
 
+const HTTP_METHOD_ATTR_PATS: &[(&str, &[u8])] = &[
+    ("GET", b"#[get("),
+    ("POST", b"#[post("),
+    ("PUT", b"#[put("),
+    ("PATCH", b"#[patch("),
+    ("DELETE", b"#[delete("),
+    ("HEAD", b"#[head("),
+    ("OPTIONS", b"#[options("),
+];
+
+const HTTP_METHOD_CALL_PATS: &[(&str, &str)] = &[
+    ("GET", "get("),
+    ("POST", "post("),
+    ("PUT", "put("),
+    ("PATCH", "patch("),
+    ("DELETE", "delete("),
+    ("HEAD", "head("),
+    ("OPTIONS", "options("),
+];
+
 /// Extract HTTP client calls `(METHOD, normalized_path)` from source code.
 pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
+    if !code.contains('/') {
+        return Vec::new();
+    }
     let mut found = BTreeSet::new();
     let bytes = code.as_bytes();
-    for (i, ch) in code.char_indices() {
-        if ch == 'f' && bytes[i..].starts_with(b"fetch") {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'f' && bytes[i..].starts_with(b"fetch") {
             let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             if prev_ok {
                 let mut p = i + 5;
-                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                while p < len && bytes[p].is_ascii_whitespace() {
                     p += 1;
                 }
-                if p < bytes.len() && bytes[p] == b'(' {
+                if p < len && bytes[p] == b'(' {
                     if let Some((url, after)) = extract_quoted_string_at(code, p + 1) {
                         if url.contains('/') {
                             let method = detect_fetch_method(&code[after..]);
@@ -410,7 +449,7 @@ pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
                     }
                 }
             }
-        } else if ch == '.' {
+        } else if b == b'.' {
             for &(method_upper, pat) in HTTP_METHOD_DOT_PATS {
                 if bytes[i..].starts_with(pat) {
                     let is_client = HTTP_CLIENT_PREFIXES
@@ -427,8 +466,67 @@ pub fn extract_http_client_calls(code: &str) -> Vec<(String, String)> {
                 }
             }
         }
+        i += 1;
     }
     found.into_iter().collect()
+}
+
+fn scan_http_route_handlers_in_str(text: &str, found: &mut BTreeSet<(String, String)>) {
+    if !text.contains('/') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            for &(method_upper, pat) in HTTP_METHOD_ATTR_PATS {
+                if bytes[i..].starts_with(pat) {
+                    if let Some((url, _)) = extract_quoted_string_at(text, i + pat.len()) {
+                        if url.starts_with('/') {
+                            found.insert((method_upper.to_string(), normalize_route_path(&url)));
+                        }
+                    }
+                    break;
+                }
+            }
+        } else if b == b'.' {
+            if bytes[i..].starts_with(b".route(") {
+                if let Some((url, after)) = extract_quoted_string_at(text, i + 7) {
+                    if url.starts_with('/') {
+                        let tail_end = text.floor_char_boundary(len.min(after + 48));
+                        let tail = &text[after..tail_end];
+                        for &(method_upper, call_pat) in HTTP_METHOD_CALL_PATS {
+                            if tail.contains(call_pat) {
+                                found.insert((method_upper.to_string(), normalize_route_path(&url)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &(method_upper, pat) in HTTP_METHOD_DOT_PATS {
+                    if bytes[i..].starts_with(pat) {
+                        let is_router = HTTP_ROUTER_PREFIXES
+                            .iter()
+                            .any(|prefix| bytes[..i].ends_with(prefix));
+                        if is_router {
+                            if let Some((url, _)) = extract_quoted_string_at(text, i + pat.len()) {
+                                if url.starts_with('/') {
+                                    found.insert((
+                                        method_upper.to_string(),
+                                        normalize_route_path(&url),
+                                    ));
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Extract backend HTTP route handler annotations `(METHOD, normalized_path)` from parts.
@@ -436,48 +534,24 @@ pub fn extract_http_route_handlers_from_parts(
     leading_trivia: Option<&str>,
     body: &str,
 ) -> Vec<(String, String)> {
+    let trivia_has_slash = leading_trivia.is_some_and(|t| t.contains('/'));
+    let body_has_slash = body.contains('/');
+    if !trivia_has_slash && !body_has_slash {
+        return Vec::new();
+    }
     let mut found = BTreeSet::new();
-    let combined = match leading_trivia {
-        Some(t) => format!("{t}\n{body}"),
-        None => body.to_owned(),
-    };
-    let bytes = combined.as_bytes();
-    for method in HTTP_METHODS {
-        let rust_attr = format!("#[{method}(");
-        let py_dec_app = format!(".{method}(");
-        for (idx, _) in combined.match_indices(&rust_attr) {
-            if let Some((url, _)) = extract_quoted_string_at(&combined, idx + rust_attr.len()) {
-                if url.starts_with('/') {
-                    found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
-                }
-            }
+    if let Some(trivia) = leading_trivia {
+        if trivia.contains(".route(") {
+            let combined = format!("{trivia}\n{body}");
+            scan_http_route_handlers_in_str(&combined, &mut found);
+            return found.into_iter().collect();
         }
-        for (idx, _) in combined.match_indices(&py_dec_app) {
-            let is_router = HTTP_ROUTER_PREFIXES
-                .iter()
-                .any(|prefix| bytes[..idx].ends_with(prefix));
-            if is_router {
-                if let Some((url, _)) = extract_quoted_string_at(&combined, idx + py_dec_app.len())
-                {
-                    if url.starts_with('/') {
-                        found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
-                    }
-                }
-            }
+        if trivia_has_slash {
+            scan_http_route_handlers_in_str(trivia, &mut found);
         }
     }
-    for (idx, _) in combined.match_indices(".route(") {
-        if let Some((url, after)) = extract_quoted_string_at(&combined, idx + 7) {
-            if url.starts_with('/') {
-                let tail_end = combined.floor_char_boundary(combined.len().min(after + 48));
-                let tail = &combined[after..tail_end];
-                for method in HTTP_METHODS {
-                    if tail.contains(&format!("{method}(")) {
-                        found.insert((method.to_ascii_uppercase(), normalize_route_path(&url)));
-                    }
-                }
-            }
-        }
+    if body_has_slash {
+        scan_http_route_handlers_in_str(body, &mut found);
     }
     found.into_iter().collect()
 }
@@ -571,75 +645,133 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
         return PolyglotResourceLinkResult::default();
     }
 
-    for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset
-            || node.kind.is_polyglot_resource()
-            || node.kind.is_secret()
-        {
-            continue;
-        }
-        let mut linked_targets = BTreeSet::new();
-        for (method, norm_path) in extract_http_route_handlers(node) {
-            if let Some(target) = routes_by_key.get(&(method, norm_path)) {
-                added_edges.push((
-                    node.id.clone(),
-                    Edge {
-                        to: target.id.clone(),
-                        kind: EdgeKind::Implements,
-                    },
-                ));
-                if linked_targets.insert(target.id.clone()) {
-                    added_assumptions.push((
+    let routes_by_key: HashMap<(String, String), (NodeId, String, String)> = routes_by_key
+        .into_iter()
+        .map(|(k, n)| {
+            let h = hash_contract(&n.contract);
+            let s = format_contract_summary(&n.contract);
+            (k, (n.id, h, s))
+        })
+        .collect();
+    let routes_by_op: HashMap<String, (NodeId, String, String)> = routes_by_op
+        .into_iter()
+        .map(|(k, n)| {
+            let h = hash_contract(&n.contract);
+            let s = format_contract_summary(&n.contract);
+            (k, (n.id, h, s))
+        })
+        .collect();
+
+    let code_nodes: Vec<&SemanticNode> = graph
+        .nodes
+        .values()
+        .filter(|node| {
+            node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+        })
+        .collect();
+
+    let process_chunk = |chunk: &[&SemanticNode]| -> LinkChunkOutput {
+        let mut local_edges = Vec::new();
+        let mut local_assumptions = Vec::new();
+        for &node in chunk {
+            let mut linked_targets = BTreeSet::new();
+            for (method, norm_path) in extract_http_route_handlers(node) {
+                if let Some((target_id, expected_contract_hash, expected_summary)) =
+                    routes_by_key.get(&(method, norm_path))
+                {
+                    local_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: target_id.clone(),
+                            kind: EdgeKind::Implements,
+                        },
+                    ));
+                    if linked_targets.insert(target_id.as_str()) {
+                        local_assumptions.push((
+                            node.id.clone(),
+                            Assumption::Contract {
+                                node_id: target_id.clone(),
+                                expected_contract_hash: expected_contract_hash.clone(),
+                                expected_summary: expected_summary.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            if let Some((target_id, expected_contract_hash, expected_summary)) =
+                routes_by_op.get(&node.name)
+            {
+                if linked_targets.insert(target_id.as_str()) {
+                    local_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: target_id.clone(),
+                            kind: EdgeKind::Implements,
+                        },
+                    ));
+                    local_assumptions.push((
                         node.id.clone(),
                         Assumption::Contract {
-                            node_id: target.id.clone(),
-                            expected_contract_hash: hash_contract(&target.contract),
-                            expected_summary: format_contract_summary(&target.contract),
+                            node_id: target_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
                         },
                     ));
                 }
             }
-        }
-        if let Some(target) = routes_by_op.get(&node.name) {
-            if linked_targets.insert(target.id.clone()) {
-                added_edges.push((
-                    node.id.clone(),
-                    Edge {
-                        to: target.id.clone(),
-                        kind: EdgeKind::Implements,
-                    },
-                ));
-                added_assumptions.push((
-                    node.id.clone(),
-                    Assumption::Contract {
-                        node_id: target.id.clone(),
-                        expected_contract_hash: hash_contract(&target.contract),
-                        expected_summary: format_contract_summary(&target.contract),
-                    },
-                ));
-            }
-        }
-        for (method, norm_path) in extract_http_client_calls(&node.body) {
-            if let Some(target) = routes_by_key.get(&(method, norm_path)) {
-                added_edges.push((
-                    node.id.clone(),
-                    Edge {
-                        to: target.id.clone(),
-                        kind: EdgeKind::UsesResource,
-                    },
-                ));
-                if linked_targets.insert(target.id.clone()) {
-                    added_assumptions.push((
+            for (method, norm_path) in extract_http_client_calls(&node.body) {
+                if let Some((target_id, expected_contract_hash, expected_summary)) =
+                    routes_by_key.get(&(method, norm_path))
+                {
+                    local_edges.push((
                         node.id.clone(),
-                        Assumption::Contract {
-                            node_id: target.id.clone(),
-                            expected_contract_hash: hash_contract(&target.contract),
-                            expected_summary: format_contract_summary(&target.contract),
+                        Edge {
+                            to: target_id.clone(),
+                            kind: EdgeKind::UsesResource,
                         },
                     ));
+                    if linked_targets.insert(target_id.as_str()) {
+                        local_assumptions.push((
+                            node.id.clone(),
+                            Assumption::Contract {
+                                node_id: target_id.clone(),
+                                expected_contract_hash: expected_contract_hash.clone(),
+                                expected_summary: expected_summary.clone(),
+                            },
+                        ));
+                    }
                 }
             }
         }
+        (local_edges, local_assumptions)
+    };
+
+    if code_nodes.len() >= 4_096 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(code_nodes.len());
+        let chunk_size = code_nodes.len().div_ceil(workers);
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in code_nodes.chunks(chunk_size) {
+                handles.push(scope.spawn(|| process_chunk(chunk)));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("openapi linker worker"))
+                .collect()
+        });
+        for (le, la) in parts {
+            added_edges.extend(le);
+            added_assumptions.extend(la);
+        }
+    } else {
+        let (le, la) = process_chunk(&code_nodes);
+        added_edges.extend(le);
+        added_assumptions.extend(la);
     }
 
     PolyglotResourceLinkResult {
@@ -988,6 +1120,39 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
         return PolyglotResourceLinkResult::default();
     }
 
+    let prepared_tables: Vec<PreparedSqlTable<'_>> = tables
+        .iter()
+        .map(|(tbl_node, col_nodes)| {
+            let lower_table = tbl_node.name.to_ascii_lowercase();
+            let prisma_pat = format!("prisma.{lower_table}.");
+            let tx_pat = format!("tx.{lower_table}.");
+            let db_pat = format!("db.{lower_table}.");
+            let hash = hash_contract(&tbl_node.contract);
+            let summary = format_contract_summary(&tbl_node.contract);
+            let cols = col_nodes
+                .iter()
+                .map(|(cname, cnode)| {
+                    (
+                        cname.as_str(),
+                        cnode,
+                        hash_contract(&cnode.contract),
+                        format_contract_summary(&cnode.contract),
+                    )
+                })
+                .collect();
+            PreparedSqlTable {
+                node: tbl_node,
+                lower_table,
+                prisma_pat,
+                tx_pat,
+                db_pat,
+                hash,
+                summary,
+                cols,
+            }
+        })
+        .collect();
+
     for node in graph.nodes.values() {
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
@@ -995,26 +1160,63 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
         {
             continue;
         }
-        for (tbl_node, col_nodes) in &tables {
-            if !code_references_table(&node.body, &tbl_node.name) {
+        let lower_code = node.body.to_ascii_lowercase();
+        let has_sql_kw = lower_code.contains("from ")
+            || lower_code.contains("join ")
+            || lower_code.contains("into ")
+            || lower_code.contains("update ");
+        let has_orm = lower_code.contains("prisma.")
+            || lower_code.contains("tx.")
+            || lower_code.contains("db.");
+        if !has_sql_kw && !has_orm {
+            continue;
+        }
+        let sql_targets: BTreeSet<String> = if has_sql_kw {
+            let mut set = BTreeSet::new();
+            for kw in ["from ", "join ", "into ", "update "] {
+                for (idx, _) in lower_code.match_indices(kw) {
+                    let rest = lower_code[idx + kw.len()..].trim_start();
+                    let candidate = rest
+                        .split(|c: char| {
+                            !(c.is_ascii_alphanumeric() || c == '_' || c == '"' || c == '`')
+                        })
+                        .next()
+                        .map_or_default(strip_sql_ident);
+                    if !candidate.is_empty() {
+                        set.insert(candidate);
+                    }
+                }
+            }
+            set
+        } else {
+            BTreeSet::new()
+        };
+
+        for tbl in &prepared_tables {
+            let matched = (has_orm
+                && (lower_code.contains(tbl.prisma_pat.as_str())
+                    || lower_code.contains(tbl.tx_pat.as_str())
+                    || lower_code.contains(tbl.db_pat.as_str())))
+                || (has_sql_kw && sql_targets.contains(tbl.lower_table.as_str()));
+            if !matched {
                 continue;
             }
             added_edges.push((
                 node.id.clone(),
                 Edge {
-                    to: tbl_node.id.clone(),
+                    to: tbl.node.id.clone(),
                     kind: EdgeKind::UsesResource,
                 },
             ));
             added_assumptions.push((
                 node.id.clone(),
                 Assumption::Contract {
-                    node_id: tbl_node.id.clone(),
-                    expected_contract_hash: hash_contract(&tbl_node.contract),
-                    expected_summary: format_contract_summary(&tbl_node.contract),
+                    node_id: tbl.node.id.clone(),
+                    expected_contract_hash: tbl.hash.clone(),
+                    expected_summary: tbl.summary.clone(),
                 },
             ));
-            for (col_name, col_node) in col_nodes {
+            for (col_name, col_node, col_hash, col_summary) in &tbl.cols {
                 if contains_ident_token(&node.body, col_name) {
                     added_edges.push((
                         node.id.clone(),
@@ -1027,8 +1229,8 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                         node.id.clone(),
                         Assumption::Contract {
                             node_id: col_node.id.clone(),
-                            expected_contract_hash: hash_contract(&col_node.contract),
-                            expected_summary: format_contract_summary(&col_node.contract),
+                            expected_contract_hash: col_hash.clone(),
+                            expected_summary: col_summary.clone(),
                         },
                     ));
                 }
@@ -1221,75 +1423,209 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
         return PolyglotResourceLinkResult::default();
     }
 
-    for node in graph.nodes.values() {
-        if node.kind == NodeKind::Asset
-            || node.kind.is_polyglot_resource()
-            || node.kind.is_secret()
-        {
-            continue;
+    let is_ascii_ident = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+
+    let op_entries: Vec<(&str, &SemanticNode, String, String)> = operations
+        .iter()
+        .map(|(name, node)| {
+            (
+                name.as_str(),
+                node,
+                hash_contract(&node.contract),
+                format_contract_summary(&node.contract),
+            )
+        })
+        .collect();
+    let type_entries: Vec<(&str, &SemanticNode, String, String)> = gql_types
+        .iter()
+        .map(|(name, node)| {
+            (
+                name.as_str(),
+                node,
+                hash_contract(&node.contract),
+                format_contract_summary(&node.contract),
+            )
+        })
+        .collect();
+
+    let mut op_by_ident: HashMap<&str, usize> = HashMap::with_capacity(op_entries.len());
+    let mut op_fallback: Vec<usize> = Vec::new();
+    for (idx, (name, _, _, _)) in op_entries.iter().enumerate() {
+        if is_ascii_ident(name) {
+            op_by_ident.insert(*name, idx);
+        } else {
+            op_fallback.push(idx);
         }
-        let mut linked = BTreeSet::new();
-        if let Some(op_node) = operations.get(&node.name) {
-            if linked.insert(op_node.id.clone()) {
-                added_edges.push((
-                    node.id.clone(),
-                    Edge {
-                        to: op_node.id.clone(),
-                        kind: EdgeKind::Implements,
-                    },
-                ));
-                added_assumptions.push((
-                    node.id.clone(),
-                    Assumption::Contract {
-                        node_id: op_node.id.clone(),
-                        expected_contract_hash: hash_contract(&op_node.contract),
-                        expected_summary: format_contract_summary(&op_node.contract),
-                    },
-                ));
-            }
+    }
+
+    let mut type_by_ident: HashMap<&str, usize> = HashMap::with_capacity(type_entries.len());
+    let mut type_fallback: Vec<usize> = Vec::new();
+    for (idx, (name, _, _, _)) in type_entries.iter().enumerate() {
+        if is_ascii_ident(name) {
+            type_by_ident.insert(*name, idx);
+        } else {
+            type_fallback.push(idx);
         }
-        if code_has_graphql_usage(&node.body) {
-            for (op_name, op_node) in &operations {
-                if contains_ident_token(&node.body, op_name) && linked.insert(op_node.id.clone()) {
-                    added_edges.push((
-                        node.id.clone(),
-                        Edge {
-                            to: op_node.id.clone(),
-                            kind: EdgeKind::UsesResource,
-                        },
-                    ));
-                    added_assumptions.push((
-                        node.id.clone(),
-                        Assumption::Contract {
-                            node_id: op_node.id.clone(),
-                            expected_contract_hash: hash_contract(&op_node.contract),
-                            expected_summary: format_contract_summary(&op_node.contract),
-                        },
-                    ));
+    }
+
+    let code_nodes: Vec<&SemanticNode> = graph
+        .nodes
+        .values()
+        .filter(|node| {
+            node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+        })
+        .collect();
+
+    let process_chunk = |chunk: &[&SemanticNode]| -> LinkChunkOutput {
+        let mut local_edges = Vec::new();
+        let mut local_assumptions = Vec::new();
+        let mut matched_ops: Vec<usize> = Vec::new();
+        let mut matched_types: Vec<usize> = Vec::new();
+        for &node in chunk {
+            let mut linked: BTreeSet<&str> = BTreeSet::new();
+            if let Some(op_node) = operations.get(&node.name) {
+                if let Some(idx) = op_by_ident.get(node.name.as_str()).copied().or_else(|| {
+                    op_entries.iter().position(|(n, _, _, _)| *n == node.name.as_str())
+                }) {
+                    let (_, _, ref expected_contract_hash, ref expected_summary) = op_entries[idx];
+                    if linked.insert(op_node.id.as_str()) {
+                        local_edges.push((
+                            node.id.clone(),
+                            Edge {
+                                to: op_node.id.clone(),
+                                kind: EdgeKind::Implements,
+                            },
+                        ));
+                        local_assumptions.push((
+                            node.id.clone(),
+                            Assumption::Contract {
+                                node_id: op_node.id.clone(),
+                                expected_contract_hash: expected_contract_hash.clone(),
+                                expected_summary: expected_summary.clone(),
+                            },
+                        ));
+                    }
                 }
             }
-            for (type_name, type_node) in &gql_types {
-                if contains_ident_token(&node.body, type_name)
-                    && linked.insert(type_node.id.clone())
-                {
-                    added_edges.push((
-                        node.id.clone(),
-                        Edge {
-                            to: type_node.id.clone(),
-                            kind: EdgeKind::UsesResource,
-                        },
-                    ));
-                    added_assumptions.push((
-                        node.id.clone(),
-                        Assumption::Contract {
-                            node_id: type_node.id.clone(),
-                            expected_contract_hash: hash_contract(&type_node.contract),
-                            expected_summary: format_contract_summary(&type_node.contract),
-                        },
-                    ));
+            if code_has_graphql_usage(&node.body) {
+                matched_ops.clear();
+                matched_types.clear();
+                let bytes = node.body.as_bytes();
+                let len = bytes.len();
+                let mut i = 0usize;
+                while i < len {
+                    if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                        let start = i;
+                        i += 1;
+                        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        let tok = &node.body[start..i];
+                        if let Some(&idx) = op_by_ident.get(tok) {
+                            matched_ops.push(idx);
+                        }
+                        if let Some(&idx) = type_by_ident.get(tok) {
+                            matched_types.push(idx);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                for &idx in &op_fallback {
+                    if contains_ident_token(&node.body, op_entries[idx].0) {
+                        matched_ops.push(idx);
+                    }
+                }
+                for &idx in &type_fallback {
+                    if contains_ident_token(&node.body, type_entries[idx].0) {
+                        matched_types.push(idx);
+                    }
+                }
+                if matched_ops.len() > 1 {
+                    matched_ops.sort_unstable();
+                    matched_ops.dedup();
+                }
+                if matched_types.len() > 1 {
+                    matched_types.sort_unstable();
+                    matched_types.dedup();
+                }
+                for &idx in &matched_ops {
+                    let (_, op_node, ref expected_contract_hash, ref expected_summary) =
+                        op_entries[idx];
+                    if linked.insert(op_node.id.as_str()) {
+                        local_edges.push((
+                            node.id.clone(),
+                            Edge {
+                                to: op_node.id.clone(),
+                                kind: EdgeKind::UsesResource,
+                            },
+                        ));
+                        local_assumptions.push((
+                            node.id.clone(),
+                            Assumption::Contract {
+                                node_id: op_node.id.clone(),
+                                expected_contract_hash: expected_contract_hash.clone(),
+                                expected_summary: expected_summary.clone(),
+                            },
+                        ));
+                    }
+                }
+                for &idx in &matched_types {
+                    let (_, type_node, ref expected_contract_hash, ref expected_summary) =
+                        type_entries[idx];
+                    if linked.insert(type_node.id.as_str()) {
+                        local_edges.push((
+                            node.id.clone(),
+                            Edge {
+                                to: type_node.id.clone(),
+                                kind: EdgeKind::UsesResource,
+                            },
+                        ));
+                        local_assumptions.push((
+                            node.id.clone(),
+                            Assumption::Contract {
+                                node_id: type_node.id.clone(),
+                                expected_contract_hash: expected_contract_hash.clone(),
+                                expected_summary: expected_summary.clone(),
+                            },
+                        ));
+                    }
                 }
             }
         }
+        (local_edges, local_assumptions)
+    };
+
+    if code_nodes.len() >= 4_096 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(code_nodes.len());
+        let chunk_size = code_nodes.len().div_ceil(workers);
+        let parts: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in code_nodes.chunks(chunk_size) {
+                handles.push(scope.spawn(|| process_chunk(chunk)));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("graphql linker worker"))
+                .collect()
+        });
+        for (le, la) in parts {
+            added_edges.extend(le);
+            added_assumptions.extend(la);
+        }
+    } else {
+        let (le, la) = process_chunk(&code_nodes);
+        added_edges.extend(le);
+        added_assumptions.extend(la);
     }
 
     PolyglotResourceLinkResult {
