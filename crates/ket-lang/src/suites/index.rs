@@ -1112,6 +1112,16 @@ impl WitnessIndex {
     /// reading and decompressing ONLY the hot read section while deferring the edit metadata
     /// section until an incremental update actually occurs.
     pub fn decode_binary_file(path: &Path) -> Result<Self, String> {
+        Self::decode_binary_file_with_hasher(path, |data| Sha512::digest(data).into())
+    }
+
+    /// Decode and strictly validate a persisted witness index from disk using a caller-provided
+    /// FIPS 180-4 SHA-512 function, verifying the deferred edit section concurrently with hot
+    /// section validation and decompression.
+    pub fn decode_binary_file_with_hasher(
+        path: &Path,
+        sha512: fn(&[u8]) -> [u8; 64],
+    ) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let file_len = file.metadata().map_err(|e| e.to_string())?.len();
         if file_len < HEADER_LEN as u64 || file_len > MAX_ENCODED_BYTES as u64 {
@@ -1124,21 +1134,9 @@ impl WitnessIndex {
         let mut hot_compressed = vec![0u8; hdr.hot_comp_len];
         file.read_exact(&mut hot_compressed)
             .map_err(|e| e.to_string())?;
-
-        let mut edit_hasher = Sha512::new();
-        let mut remaining_edit = hdr.edit_comp_len;
-        let mut scratch = vec![0u8; 64 * 1024];
-        while remaining_edit > 0 {
-            let chunk_len = remaining_edit.min(scratch.len());
-            file.read_exact(&mut scratch[..chunk_len])
-                .map_err(|e| e.to_string())?;
-            edit_hasher.update(&scratch[..chunk_len]);
-            remaining_edit -= chunk_len;
-        }
-        let actual_edit_sha: [u8; 64] = edit_hasher.finalize().into();
-        if actual_edit_sha != hdr.edit_sha512 {
-            return Err("Witness index edit section SHA-512 checksum mismatch".into());
-        }
+        let mut edit_compressed = vec![0u8; hdr.edit_comp_len];
+        file.read_exact(&mut edit_compressed)
+            .map_err(|e| e.to_string())?;
 
         let edit_source = DeferredEditSource::File {
             path: path.to_path_buf(),
@@ -1147,7 +1145,23 @@ impl WitnessIndex {
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
         };
-        Self::decode_hot_section_from_compressed(&hdr, &hot_compressed, edit_source)
+
+        let expected_edit_sha = hdr.edit_sha512;
+        let (edit_ok, hot_res) = std::thread::scope(|scope| {
+            let edit_handle = scope.spawn(move || sha512(&edit_compressed) == expected_edit_sha);
+            let hot_res = Self::decode_hot_section_from_compressed_with_hasher(
+                &hdr,
+                &hot_compressed,
+                edit_source,
+                sha512,
+            );
+            let edit_ok = edit_handle.join().unwrap_or(false);
+            (edit_ok, hot_res)
+        });
+        if !edit_ok {
+            return Err("Witness index edit section SHA-512 checksum mismatch".into());
+        }
+        hot_res
     }
 
     /// Decode and strictly validate an in-memory persisted witness index byte buffer (verifying
@@ -1172,15 +1186,21 @@ impl WitnessIndex {
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
         };
-        Self::decode_hot_section_from_compressed(&hdr, hot_compressed, edit_source)
+        Self::decode_hot_section_from_compressed_with_hasher(
+            &hdr,
+            hot_compressed,
+            edit_source,
+            |data| Sha512::digest(data).into(),
+        )
     }
 
-    fn decode_hot_section_from_compressed(
+    fn decode_hot_section_from_compressed_with_hasher(
         hdr: &ParsedHeader,
         hot_compressed: &[u8],
         edit_source: DeferredEditSource,
+        sha512: fn(&[u8]) -> [u8; 64],
     ) -> Result<Self, String> {
-        let actual_hot_sha: [u8; 64] = Sha512::digest(hot_compressed).into();
+        let actual_hot_sha = sha512(hot_compressed);
         if actual_hot_sha != hdr.hot_sha512 {
             return Err("Witness index hot section SHA-512 checksum mismatch".into());
         }

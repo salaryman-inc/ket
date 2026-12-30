@@ -420,11 +420,10 @@ fn concurrent_ket_sync_races_converge_via_cas_retries_without_lost_patches() {
     land_fn_edit(&mut ws_c, &key_c, "shipping", 303);
 
     let barrier = Arc::new(Barrier::new(3));
-    let mut handles = Vec::new();
-    for (mut ws, tok) in [(ws_a, tokens[0].clone()), (ws_b, tokens[1].clone()), (ws_c, tokens[2].clone())] {
+    let spawn_sync = |mut ws: KetWorkspaceServer, tok: String| {
         let b = barrier.clone();
         let url = repo_url.clone();
-        handles.push(thread::spawn(move || {
+        thread::spawn(move || {
             b.wait();
             let auth = RemoteAuth::bearer(&tok);
             let res = remote::sync_url_with_options(
@@ -437,8 +436,13 @@ fn concurrent_ket_sync_races_converge_via_cas_retries_without_lost_patches() {
             )
             .unwrap();
             (ws, res)
-        }));
-    }
+        })
+    };
+    let handles = [
+        spawn_sync(ws_a, tokens[0].clone()),
+        spawn_sync(ws_b, tokens[1].clone()),
+        spawn_sync(ws_c, tokens[2].clone()),
+    ];
 
     let mut workspaces = Vec::new();
     for h in handles {

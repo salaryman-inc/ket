@@ -26,6 +26,50 @@ pub fn zstd_compress_block(bytes: &[u8], level: i32) -> Result<Vec<u8>, String> 
 pub fn zstd_decompress_block(bytes: &[u8], capacity: usize) -> Result<Vec<u8>, String> {
     zstd::bulk::decompress(bytes, capacity).map_err(|e| format!("zstd decompress: {e}"))
 }
+
+/// Reusable `zstd` block decompressor avoiding per-block context allocation on hot loops.
+pub struct ZstdBlockDecompressor {
+    inner: zstd::bulk::Decompressor<'static>,
+}
+
+impl std::fmt::Debug for ZstdBlockDecompressor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZstdBlockDecompressor").finish_non_exhaustive()
+    }
+}
+
+impl ZstdBlockDecompressor {
+    /// Allocate a reusable `zstd` decompression context.
+    pub fn new() -> Result<Self, String> {
+        let inner =
+            zstd::bulk::Decompressor::new().map_err(|e| format!("zstd decompressor init: {e}"))?;
+        Ok(Self { inner })
+    }
+
+    /// Decompress `bytes` into `dst` (reusing `dst`'s allocation), verifying exact output length
+    /// `expected_len`.
+    pub fn decompress_into(
+        &mut self,
+        bytes: &[u8],
+        dst: &mut Vec<u8>,
+        expected_len: usize,
+    ) -> Result<(), String> {
+        dst.clear();
+        if dst.capacity() < expected_len {
+            dst.reserve(expected_len - dst.len());
+        }
+        let written = self
+            .inner
+            .decompress_to_buffer(bytes, dst)
+            .map_err(|e| format!("zstd decompress: {e}"))?;
+        if written != expected_len {
+            return Err(format!(
+                "zstd block size mismatch: expected {expected_len}, got {written}"
+            ));
+        }
+        Ok(())
+    }
+}
 pub use storage_codec::{
     build_chunk_tree, fastcdc_boundaries, fastcdc_boundaries_with_params, fastcdc_next_cut,
     infer_media_type, sha512_hex, validate_sha512_hex, verify_chunk_tree, zstd_compress_delta,

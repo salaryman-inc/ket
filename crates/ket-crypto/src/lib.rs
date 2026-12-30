@@ -62,6 +62,69 @@ use persistence::{parse_json_lines_slice, read_json_lines, write_atomic, Workspa
 
 const KET_ML_DSA_CTX: &[u8] = b"ket-cnsa-2.0";
 
+/// Compute a FIPS 180-4 SHA-256 digest using `ring`'s hardware-accelerated implementation.
+pub fn fast_sha256(data: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Incremental hardware-accelerated FIPS 180-4 SHA-256 hasher backed by `ring`.
+pub struct FastSha256 {
+    ctx: ring::digest::Context,
+}
+
+impl std::fmt::Debug for FastSha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastSha256").finish_non_exhaustive()
+    }
+}
+
+impl Default for FastSha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FastSha256 {
+    /// Start a new incremental SHA-256 digest.
+    pub fn new() -> Self {
+        Self {
+            ctx: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    /// Feed a slice of bytes into the running digest.
+    pub fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data);
+    }
+
+    /// Finalize and return the 32-byte SHA-256 digest.
+    pub fn finalize(self) -> [u8; 32] {
+        let digest = self.ctx.finish();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+}
+
+/// Compute a FIPS 180-4 SHA-384 digest using `ring`'s hardware-accelerated implementation.
+pub fn fast_sha384(data: &[u8]) -> [u8; 48] {
+    let digest = ring::digest::digest(&ring::digest::SHA384, data);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
+/// Compute a FIPS 180-4 SHA-512 digest using `ring`'s hardware-accelerated implementation.
+pub fn fast_sha512(data: &[u8]) -> [u8; 64] {
+    let digest = ring::digest::digest(&ring::digest::SHA512, data);
+    let mut out = [0u8; 64];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActorKeyPair {
