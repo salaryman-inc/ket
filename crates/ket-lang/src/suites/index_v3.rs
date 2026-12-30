@@ -932,6 +932,7 @@ pub(super) fn encode_v3_binary(
     ident_postings: &[IdentPostingSlice<'_>],
     hot_v2_payload: &[u8],
     edit_v2_payload: &[u8],
+    sha512: fn(&[u8]) -> [u8; 64],
 ) -> Result<Vec<u8>, String> {
     if hot_v2_payload.len() > MAX_UNCOMPRESSED_BYTES
         || edit_v2_payload.len() > MAX_UNCOMPRESSED_BYTES
@@ -1100,7 +1101,7 @@ pub(super) fn encode_v3_binary(
     let compress_block = |raw: &[u8]| -> Result<(Vec<u8>, u32, [u8; 64]), String> {
         let comp = zstd::stream::encode_all(raw, ZSTD_LEVEL)
             .map_err(|e| format!("Failed to compress witness v3 block: {e}"))?;
-        let sha: [u8; 64] = Sha512::digest(&comp).into();
+        let sha = sha512(&comp);
         let uncomp_len = u32::try_from(raw.len())
             .map_err(|_| "Witness v3 block exceeds u32 uncompressed length".to_string())?;
         Ok((comp, uncomp_len, sha))
@@ -1110,41 +1111,51 @@ pub(super) fn encode_v3_binary(
         .map_or(1, std::num::NonZeroUsize::get)
         .min(8)
         .min(raw_blocks.len().max(1));
-    let mut comp_blocks: Vec<(Vec<u8>, u32, [u8; 64])> = if workers <= 1 || raw_blocks.len() < 4 {
-        raw_blocks
-            .iter()
-            .map(|b| compress_block(b))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        let chunk_size = raw_blocks.len().div_ceil(workers);
-        std::thread::scope(|scope| {
+    let (mut comp_blocks, hot_v2_comp, edit_v2_comp) = std::thread::scope(|scope| {
+        let compress_ref = &compress_block;
+        let hot_handle = scope.spawn(move || compress_ref(hot_v2_payload));
+        let edit_handle = scope.spawn(move || compress_ref(edit_v2_payload));
+        let blocks: Vec<(Vec<u8>, u32, [u8; 64])> = if workers <= 1 || raw_blocks.len() < 4 {
+            raw_blocks
+                .iter()
+                .map(|b| compress_ref(b))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let chunk_size = raw_blocks.len().div_ceil(workers);
             let handles: Vec<_> = raw_blocks
                 .chunks(chunk_size)
                 .map(|chunk| {
                     scope.spawn(move || {
                         chunk
                             .iter()
-                            .map(|b| compress_block(b))
+                            .map(|b| compress_ref(b))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
                 .collect();
-            let mut all = Vec::with_capacity(raw_blocks.len());
+            let mut all = Vec::with_capacity(raw_blocks.len() + 2);
             for h in handles {
                 let part = h
                     .join()
                     .map_err(|_| "Witness v3 compression thread panicked".to_string())??;
                 all.extend(part);
             }
-            Ok::<_, String>(all)
-        })?
-    };
+            all
+        };
+        let hot = hot_handle
+            .join()
+            .map_err(|_| "Witness v3 hot compression thread panicked".to_string())??;
+        let edit = edit_handle
+            .join()
+            .map_err(|_| "Witness v3 edit compression thread panicked".to_string())??;
+        Ok::<_, String>((blocks, hot, edit))
+    })?;
     drop(raw_blocks);
 
     let hot_v2_idx = comp_blocks.len();
-    comp_blocks.push(compress_block(hot_v2_payload)?);
+    comp_blocks.push(hot_v2_comp);
     let edit_v2_idx = comp_blocks.len();
-    comp_blocks.push(compress_block(edit_v2_payload)?);
+    comp_blocks.push(edit_v2_comp);
 
     let mut rel_offsets = Vec::with_capacity(comp_blocks.len());
     let mut rel_cur = 0u64;
@@ -1233,7 +1244,7 @@ pub(super) fn encode_v3_binary(
     for (comp, _, _) in &comp_blocks {
         out.extend_from_slice(comp);
     }
-    let file_sha512: [u8; 64] = Sha512::digest(&out).into();
+    let file_sha512 = sha512(&out);
     out.extend_from_slice(&file_sha512);
     Ok(out)
 }

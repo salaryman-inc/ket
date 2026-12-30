@@ -427,6 +427,7 @@ impl WitnessIndex {
         let mut intern = InternTable::default();
         let mut combined_sources: Vec<(HotSourceRecord, EditSourceRecord)> = Vec::new();
 
+        let t_scan = std::time::Instant::now();
         let mut pending_ts: Vec<(&SemanticNode, &str, String)> = Vec::new();
         let mut pending_py: Vec<(&SemanticNode, &str, String)> = Vec::new();
         let mut active_plugin_langs: BTreeSet<String> = BTreeSet::new();
@@ -456,7 +457,13 @@ impl WitnessIndex {
                 }
             }
         }
+        ket_core::startup_profile_span(
+            "witness.scan_nodes",
+            t_scan,
+            &format!("ts={} py={} rs={}", pending_ts.len(), pending_py.len(), combined_sources.len()),
+        );
 
+        let t_imports = std::time::Instant::now();
         let parsed_ts = if pending_ts.is_empty() {
             Vec::new()
         } else {
@@ -464,7 +471,7 @@ impl WitnessIndex {
                 .iter()
                 .map(|(_, path, src)| (*path, src.as_str()))
                 .collect();
-            crate::ts::imports_batch(&batch_inputs)?
+            crate::ts::relative_imports_batch(&batch_inputs)?
         };
         let parsed_py = if pending_py.is_empty() {
             Vec::new()
@@ -475,7 +482,9 @@ impl WitnessIndex {
                 .collect();
             crate::python::imports_batch(&batch_inputs)?
         };
+        ket_core::startup_profile_span("witness.imports_batch", t_imports, "");
 
+        let t_records = std::time::Instant::now();
         if !pending_ts.is_empty() || !pending_py.is_empty() {
             let mut needed_modules: HashSet<String> = HashSet::new();
             let mut need_assets = false;
@@ -506,15 +515,76 @@ impl WitnessIndex {
             let scoped = ScopedModuleIndex::build(graph, &needed_modules, need_assets);
             let lookup = ModuleLookup::Scoped(&scoped);
 
-            for ((node, path, source), imports) in pending_ts.into_iter().zip(parsed_ts) {
-                combined_sources.push(build_ts_source_record(
-                    lookup,
-                    node,
-                    path,
-                    &source,
-                    &imports,
-                    &mut intern,
-                ));
+            if pending_ts.len() >= 128 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(12)
+                    .min(pending_ts.len());
+                let paired_ts: Vec<(&SemanticNode, &str, String, Vec<crate::ts::ParsedTsImport>)> =
+                    pending_ts
+                        .into_iter()
+                        .zip(parsed_ts)
+                        .map(|((n, p, s), imp)| (n, p, s, imp))
+                        .collect();
+                let chunk_size = paired_ts.len().div_ceil(workers);
+                let parts: Vec<(InternTable, Vec<(HotSourceRecord, EditSourceRecord)>)> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in paired_ts.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut local_intern = InternTable::default();
+                                let mut local_out = Vec::with_capacity(chunk.len());
+                                for (node, path, source, imports) in chunk {
+                                    local_out.push(build_ts_source_record(
+                                        lookup,
+                                        node,
+                                        path,
+                                        source,
+                                        imports,
+                                        &mut local_intern,
+                                    ));
+                                }
+                                (local_intern, local_out)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("witness ts record builder panicked"))
+                            .collect()
+                    });
+                for (local_intern, mut local_records) in parts {
+                    let remap: Vec<u32> = (0..local_intern.len())
+                        .map(|idx| intern.intern(local_intern.resolve(idx as u32)))
+                        .collect();
+                    for (hot, edit) in &mut local_records {
+                        for hc in &mut hot.cases {
+                            for id in &mut hc.unbound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            hc.unbound_idents.sort_unstable();
+                            hc.unbound_idents.dedup();
+                        }
+                        for ec in &mut edit.cases {
+                            for id in &mut ec.bound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            ec.bound_idents.sort_unstable();
+                            ec.bound_idents.dedup();
+                        }
+                    }
+                    combined_sources.extend(local_records);
+                }
+            } else {
+                for ((node, path, source), imports) in pending_ts.into_iter().zip(parsed_ts) {
+                    combined_sources.push(build_ts_source_record(
+                        lookup,
+                        node,
+                        path,
+                        &source,
+                        &imports,
+                        &mut intern,
+                    ));
+                }
             }
             for ((node, path, source), imports) in pending_py.into_iter().zip(parsed_py) {
                 combined_sources.push(build_py_source_record(
@@ -527,6 +597,7 @@ impl WitnessIndex {
                 ));
             }
         }
+        ket_core::startup_profile_span("witness.build_records", t_records, "");
 
         combined_sources.sort_by(|a, b| a.0.source_node_id.cmp(&b.0.source_node_id));
         let (builtin_sources, edit_sources): (Vec<_>, Vec<_>) =
@@ -734,7 +805,7 @@ impl WitnessIndex {
                         .iter()
                         .map(|(_, path, src)| (*path, src.as_str()))
                         .collect();
-                    let parsed_batches = crate::ts::imports_batch(&batch_inputs)?;
+                    let parsed_batches = crate::ts::relative_imports_batch(&batch_inputs)?;
                     for ((node, path, source), imports) in pending_ts.into_iter().zip(parsed_batches)
                     {
                         let rec = build_ts_source_record(
@@ -1406,7 +1477,18 @@ impl WitnessIndex {
     /// Release in-memory witness tables after successfully persisting a v3 file to `path`,
     /// switching this index to file-backed positional block reads.
     pub fn defer_edit_metadata_to_file(&mut self, path: &Path, encoded_bytes: &[u8]) {
-        if let Ok(backed) = v3::open_v3_file(path, |data| Sha512::digest(data).into()) {
+        self.defer_edit_metadata_to_file_with_hasher(path, encoded_bytes, |data| {
+            Sha512::digest(data).into()
+        });
+    }
+
+    pub fn defer_edit_metadata_to_file_with_hasher(
+        &mut self,
+        path: &Path,
+        encoded_bytes: &[u8],
+        sha512: fn(&[u8]) -> [u8; 64],
+    ) {
+        if let Ok(backed) = v3::open_v3_file(path, sha512) {
             if backed.graph_merkle_root == self.graph_merkle_root {
                 let edit_source = DeferredEditSource::File {
                     path: path.to_path_buf(),
@@ -1453,6 +1535,15 @@ impl WitnessIndex {
     /// Encode this index into a v3 file-backed sectioned `zstd`-compressed binary envelope where
     /// the header, every block, and the full file are protected by `SHA-512`.
     pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {
+        self.encode_binary_with_hasher(|data| Sha512::digest(data).into())
+    }
+
+    /// Encode this index into a v3 file-backed sectioned binary envelope using a caller-provided
+    /// FIPS 180-4 SHA-512 function.
+    pub fn encode_binary_with_hasher(
+        &mut self,
+        sha512: fn(&[u8]) -> [u8; 64],
+    ) -> Result<Vec<u8>, String> {
         self.ensure_hot_loaded()?;
         self.ensure_edit_metadata_loaded()?;
         if self.compact_intern_if_needed() {
@@ -1532,6 +1623,7 @@ impl WitnessIndex {
             &ident_postings,
             &hot_payload,
             &edit_payload,
+            sha512,
         )
     }
 

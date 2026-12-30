@@ -75,10 +75,10 @@ pub(crate) fn imports(path: &str, source: &str) -> Result<Vec<ParsedTsImport>, S
     crate::official::analyze("ts", "imports", path, source)
 }
 
-const IMPORTS_BATCH_MAX_FILES: usize = 128;
-const IMPORTS_BATCH_MAX_BYTES: usize = 1024 * 1024;
+const IMPORTS_BATCH_MAX_FILES: usize = 1024;
+const IMPORTS_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) fn imports_batch(
+pub(crate) fn relative_imports_batch(
     files: &[(&str, &str)],
 ) -> Result<Vec<Vec<ParsedTsImport>>, String> {
     if files.is_empty() {
@@ -87,9 +87,13 @@ pub(crate) fn imports_batch(
     let mut out = vec![Vec::new(); files.len()];
     let mut pending: Vec<(usize, &str, &str)> = Vec::new();
     for (idx, &(path, source)) in files.iter().enumerate() {
-        if source.contains("import") {
-            pending.push((idx, path, source));
+        if !source.contains("import") {
+            continue;
         }
+        if !(source.contains("'.") || source.contains("\".")) {
+            continue;
+        }
+        pending.push((idx, path, source));
     }
     if pending.is_empty() {
         return Ok(out);
@@ -100,6 +104,7 @@ pub(crate) fn imports_batch(
         return Ok(out);
     }
     let mut pos = 0usize;
+    let mut fast_batch_supported = true;
     let mut batch_supported = true;
     while pos < pending.len() {
         let start = pos;
@@ -113,12 +118,51 @@ pub(crate) fn imports_batch(
             pos += 1;
         }
         let chunk = &pending[start..pos];
-        if batch_supported && chunk.len() > 1 {
+        if fast_batch_supported && chunk.len() > 1 {
+            #[derive(serde::Serialize)]
+            struct FastImportsBatchRequest<'a> {
+                files: Vec<(&'a str, &'a str)>,
+            }
             let payload: Vec<(&str, &str)> = chunk.iter().map(|&(_, p, s)| (p, s)).collect();
-            match crate::official::request::<Vec<Vec<ParsedTsImport>>>(
+            match crate::official::request_typed::<_, Vec<Vec<ParsedTsImport>>>(
+                "ts",
+                "plugin/analyze_ts_imports",
+                &FastImportsBatchRequest { files: payload },
+            ) {
+                Ok(parsed) if parsed.len() == chunk.len() => {
+                    for ((idx, _, _), imps) in chunk.iter().zip(parsed) {
+                        out[*idx] = imps;
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    fast_batch_supported = false;
+                }
+                Err(err)
+                    if err.contains("Unknown method")
+                        || err.contains("Oversized plugin response") =>
+                {
+                    if err.contains("Unknown method") {
+                        fast_batch_supported = false;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if batch_supported && chunk.len() > 1 {
+            #[derive(serde::Serialize)]
+            struct ImportsBatchRequest<'a> {
+                kind: &'static str,
+                files: Vec<(&'a str, &'a str)>,
+            }
+            let payload: Vec<(&str, &str)> = chunk.iter().map(|&(_, p, s)| (p, s)).collect();
+            match crate::official::request_typed::<_, Vec<Vec<ParsedTsImport>>>(
                 "ts",
                 "plugin/analyze",
-                &serde_json::json!({ "kind": "imports_batch", "files": payload }),
+                &ImportsBatchRequest {
+                    kind: "imports_batch",
+                    files: payload,
+                },
             ) {
                 Ok(parsed) if parsed.len() == chunk.len() => {
                     for ((idx, _, _), imps) in chunk.iter().zip(parsed) {

@@ -1744,7 +1744,7 @@ impl SemanticGraph {
     fn build_parallel_from_arcs(list: Vec<Arc<SemanticNode>>) -> Self {
         let workers = thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(8)
+            .min(16)
             .min(list.len().max(1));
         let mut shards: [Vec<Vec<PrehashedMerkleEntry<SemanticNode>>>; 16] =
             std::array::from_fn(|_| Vec::new());

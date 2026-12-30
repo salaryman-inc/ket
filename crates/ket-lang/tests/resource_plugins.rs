@@ -80,7 +80,9 @@ fn partitions_commute_and_replay_with_no_worker() {
             .unwrap()
             .merkle_root_hex()
     );
-    assert!(reg.verify_resources(&base).iter().all(|r| r.passed));
+    let witnesses = reg.verify_resources(&base);
+    assert!(witnesses.iter().any(|r| r.witness_id == "plugin/records/1:resource"));
+    assert!(witnesses.iter().all(|r| r.passed));
     let patch = |id: &str, text: String| {
         let bound = reg
             .bind_edit(&base, FILE, text.as_bytes(), None, &codecs)

@@ -107,8 +107,8 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
     let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     attach_fast_verifier(&mut ws);
     assert!(
-        !index_path.exists(),
-        "search index must load/build lazily on first ket_search"
+        index_path.is_file(),
+        "fresh startup must persist the search index before the first query"
     );
 
     let initial = ws
@@ -186,6 +186,25 @@ fn search_index_persists_updates_incrementally_and_recovers_from_corruption() {
         .unwrap();
     assert_eq!(recovered_hit["totalMatching"], 1, "{recovered_hit}");
     assert_eq!(recovered_hit["matches"][0]["name"], "getTax");
+}
+
+#[test]
+fn missing_search_index_is_rebuilt_lazily_on_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("tax.ts"), "export function getTax() { return 1; }\n").unwrap();
+    let index = root.path().join(".ket/search/index.v1.bin");
+    let mut fresh = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
+    let query = json!({ "query": "getTax" });
+    let expected = fresh.call_tool("ket_search", &query).unwrap();
+    assert_eq!(expected["totalMatching"], 1);
+    drop(fresh);
+    fs::remove_file(&index).unwrap();
+
+    let mut reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
+    assert!(!index.exists(), "reopen must defer rebuilding a missing index");
+    let actual = reopened.call_tool("ket_search", &query).unwrap();
+    assert_eq!(actual["matches"], expected["matches"]);
+    assert!(index.is_file(), "first search must restore the missing index");
 }
 
 #[test]

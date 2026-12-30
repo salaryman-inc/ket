@@ -13,6 +13,7 @@ type Sources<'a> = BTreeMap<PathBuf, &'a str>;
 
 const DEFAULT_PAGE_BUDGET: usize = 2 * 1024 * 1024;
 const SERVE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_SOURCE_BYTES: usize = 384 * 1024 * 1024;
 
 trait StagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &Sources<'_>) -> Result<(), String>;
@@ -21,6 +22,20 @@ trait StagedParse {
         files: &[PathBuf],
         sources: &Sources<'_>,
     ) -> Result<Vec<Vec<SemanticNode>>, String>;
+
+    fn index_files_owned(&mut self, files: &[(PathBuf, String)]) -> Result<(), String> {
+        let (paths, sources) = borrow_owned_batch(files);
+        self.index_files(&paths, &sources)
+    }
+
+    fn emit_files_serialized(
+        &mut self,
+        files: &[(PathBuf, String)],
+    ) -> Result<Vec<Vec<String>>, String> {
+        let (paths, sources) = borrow_owned_batch(files);
+        let per_file = self.emit_files(&paths, &sources)?;
+        serialize_file_nodes_parallel(per_file)
+    }
 }
 
 trait Adapter: Sync {
@@ -48,6 +63,12 @@ trait Adapter: Sync {
         modules: &BTreeSet<String>,
     ) -> Result<Vec<ProjectedModule>, String>;
     fn merge_units(&self, source: &str) -> Result<Units, String>;
+    fn analyze_ts_imports_batch(
+        &self,
+        _files: &[(String, String)],
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
@@ -101,8 +122,7 @@ struct ActiveNodeChunk {
 
 struct PendingParse {
     page_budget: usize,
-    files: VecDeque<(usize, VecDeque<SemanticNode>)>,
-    peeked_node: Option<String>,
+    files: VecDeque<(usize, VecDeque<String>)>,
     active_chunk: Option<ActiveNodeChunk>,
 }
 
@@ -111,21 +131,92 @@ impl Default for PendingParse {
         Self {
             page_budget: DEFAULT_PAGE_BUDGET,
             files: VecDeque::new(),
-            peeked_node: None,
             active_chunk: None,
         }
     }
 }
 
+type EncodedNodePart = Vec<(usize, Vec<String>)>;
+
+fn serialize_file_nodes_parallel(
+    file_nodes: Vec<Vec<SemanticNode>>,
+) -> Result<Vec<Vec<String>>, String> {
+    let total_nodes: usize = file_nodes.iter().map(Vec::len).sum();
+    if total_nodes >= 64 && file_nodes.len() >= 8 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(16)
+            .min(file_nodes.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let slice = file_nodes.as_slice();
+        let parts: Vec<Result<EncodedNodePart, String>> = std::thread::scope(|scope| {
+            let next_ref = &next_idx;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let start =
+                            next_ref.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                        if start >= slice.len() {
+                            break;
+                        }
+                        let end = (start + 8).min(slice.len());
+                        for (rel_idx, nodes) in slice[start..end].iter().enumerate() {
+                            let mut encoded = Vec::with_capacity(nodes.len());
+                            for node in nodes {
+                                encoded
+                                    .push(serde_json::to_string(node).map_err(|e| e.to_string())?);
+                            }
+                            out.push((start + rel_idx, encoded));
+                        }
+                    }
+                    Ok::<_, String>(out)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("worker json serializer panicked"))
+                .collect()
+        });
+        let mut ordered: Vec<Vec<String>> = vec![Vec::new(); file_nodes.len()];
+        for part in parts {
+            for (idx, encoded) in part? {
+                ordered[idx] = encoded;
+            }
+        }
+        Ok(ordered)
+    } else {
+        let mut ordered = Vec::with_capacity(file_nodes.len());
+        for nodes in file_nodes {
+            let mut encoded = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                encoded.push(serde_json::to_string(node).map_err(|e| e.to_string())?);
+            }
+            ordered.push(encoded);
+        }
+        Ok(ordered)
+    }
+}
+
 impl PendingParse {
-    fn reset(&mut self, page_budget: usize, file_nodes: Vec<Vec<SemanticNode>>) {
+    fn reset(
+        &mut self,
+        page_budget: usize,
+        file_nodes: Vec<Vec<SemanticNode>>,
+    ) -> Result<(), String> {
+        let serialized_files = serialize_file_nodes_parallel(file_nodes)?;
+        self.reset_serialized(page_budget, serialized_files);
+        Ok(())
+    }
+
+    fn reset_serialized(&mut self, page_budget: usize, serialized_files: Vec<Vec<String>>) {
         self.page_budget = page_budget;
-        self.files = file_nodes
+        self.files = serialized_files
             .into_iter()
             .enumerate()
             .map(|(idx, nodes)| (idx, VecDeque::from(nodes)))
             .collect();
-        self.peeked_node = None;
         self.active_chunk = None;
     }
 
@@ -161,15 +252,15 @@ impl PendingParse {
         )
     }
 
-    fn next_page_raw(&mut self) -> Result<String, String> {
+    fn next_page_raw(&mut self) -> String {
         if self.active_chunk.is_some() {
-            return Ok(self.next_chunk_page_raw());
+            return self.next_chunk_page_raw();
         }
         if self.files.is_empty() {
-            return Ok("{\"files\":[],\"more\":false}".to_string());
+            return "{\"files\":[],\"more\":false}".to_string();
         }
 
-        let mut out = String::with_capacity(self.page_budget.min(65536));
+        let mut out = String::with_capacity(self.page_budget);
         out.push_str("{\"files\":[");
         let mut page_file_count = 0usize;
         let tail_reserve = 32usize;
@@ -204,16 +295,13 @@ impl PendingParse {
                 .front()
                 .is_some_and(|(_, nodes)| !nodes.is_empty())
             {
-                if self.peeked_node.is_none() {
-                    let node = self
-                        .files
-                        .front()
-                        .and_then(|(_, nodes)| nodes.front())
-                        .expect("front node exists");
-                    let raw = serde_json::to_string(node).map_err(|e| e.to_string())?;
-                    self.peeked_node = Some(raw);
-                }
-                let node_len = self.peeked_node.as_ref().expect("peeked").len() + 1;
+                let node_len = self
+                    .files
+                    .front()
+                    .and_then(|(_, nodes)| nodes.front())
+                    .expect("front node exists")
+                    .len()
+                    + 1;
                 let needed = if file_node_count == 0 {
                     entry_overhead + node_len + tail_reserve
                 } else {
@@ -221,13 +309,13 @@ impl PendingParse {
                 };
 
                 if out.len().saturating_add(needed) <= self.page_budget {
-                    let raw = self.peeked_node.take().expect("peeked");
-                    let _ = self
+                    let raw = self
                         .files
                         .front_mut()
                         .expect("front file exists")
                         .1
-                        .pop_front();
+                        .pop_front()
+                        .expect("front node exists");
                     if file_node_count == 0 {
                         if page_file_count > 0 {
                             out.push(',');
@@ -246,19 +334,19 @@ impl PendingParse {
                     break;
                 }
 
-                let raw = self.peeked_node.take().expect("peeked");
-                let _ = self
+                let raw = self
                     .files
                     .front_mut()
                     .expect("front file exists")
                     .1
-                    .pop_front();
+                    .pop_front()
+                    .expect("front node exists");
                 self.active_chunk = Some(ActiveNodeChunk {
                     file_index: file_idx,
                     raw_json: raw.into_bytes(),
                     offset: 0,
                 });
-                return Ok(self.next_chunk_page_raw());
+                return self.next_chunk_page_raw();
             }
 
             let file_done = self.files.front().is_some_and(|(_, nodes)| nodes.is_empty());
@@ -285,7 +373,7 @@ impl PendingParse {
 
         let more = !self.is_empty();
         let _ = write!(out, "],\"more\":{more}}}");
-        Ok(out)
+        out
     }
 }
 
@@ -293,6 +381,8 @@ struct ActiveStaged {
     root: PathBuf,
     page_budget: usize,
     session: Box<dyn StagedParse>,
+    cached_chunks: Vec<Option<Vec<(PathBuf, String)>>>,
+    cached_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -307,8 +397,24 @@ struct TypedBatchParams {
     files: Vec<TypedBatchFile>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TypedEmitParams {
+    #[serde(default)]
+    files: Option<Vec<TypedBatchFile>>,
+    #[serde(default)]
+    cached_chunk: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct TypedImportsBatchParams {
+    files: Vec<(String, String)>,
+}
+
 enum IncomingParams {
     Batch(TypedBatchParams),
+    Emit(TypedEmitParams),
+    TsImportsBatch(TypedImportsBatchParams),
     Value(Value),
 }
 
@@ -348,16 +454,24 @@ impl<'de> Deserialize<'de> for IncomingRpc {
                         "method" => {
                             method = map.next_value()?;
                         }
-                        "params" => {
-                            if matches!(method.as_str(), "plugin/parse_index" | "plugin/parse_emit")
-                            {
+                        "params" => match method.as_str() {
+                            "plugin/parse_index" => {
                                 let batch: TypedBatchParams = map.next_value()?;
                                 params = Some(IncomingParams::Batch(batch));
-                            } else {
+                            }
+                            "plugin/parse_emit" => {
+                                let emit: TypedEmitParams = map.next_value()?;
+                                params = Some(IncomingParams::Emit(emit));
+                            }
+                            "plugin/analyze_ts_imports" => {
+                                let batch: TypedImportsBatchParams = map.next_value()?;
+                                params = Some(IncomingParams::TsImportsBatch(batch));
+                            }
+                            _ => {
                                 let val: Value = map.next_value()?;
                                 params = Some(IncomingParams::Value(val));
                             }
-                        }
+                        },
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;
                         }
@@ -376,21 +490,31 @@ impl<'de> Deserialize<'de> for IncomingRpc {
     }
 }
 
-fn decode_typed_batch<'a>(
-    files: &'a [TypedBatchFile],
-    root: &Path,
-) -> Result<(Vec<PathBuf>, Sources<'a>), String> {
+fn borrow_owned_batch(files: &[(PathBuf, String)]) -> (Vec<PathBuf>, Sources<'_>) {
     let mut sources = Sources::new();
     let mut paths = Vec::with_capacity(files.len());
+    for (path, src) in files {
+        sources.insert(path.clone(), src.as_str());
+        paths.push(path.clone());
+    }
+    (paths, sources)
+}
+
+fn decode_owned_batch(
+    files: Vec<TypedBatchFile>,
+    root: &Path,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut seen = std::collections::HashSet::with_capacity(files.len());
+    let mut out = Vec::with_capacity(files.len());
     for f in files {
         ket_core::validate_relative_path(&f.file_path)?;
         let path = root.join(&f.file_path);
-        if sources.insert(path.clone(), f.source.as_str()).is_some() {
+        if !seen.insert(path.clone()) {
             return Err(format!("Duplicate source path: {}", f.file_path));
         }
-        paths.push(path);
+        out.push((path, f.source));
     }
-    Ok((paths, sources))
+    Ok(out)
 }
 
 fn decode_file_batch<'a>(
@@ -434,40 +558,82 @@ enum DispatchResult {
 fn dispatch(
     adapter: &dyn Adapter,
     method: &str,
-    params: &IncomingParams,
+    params: IncomingParams,
     context: &mut Option<SemanticGraph>,
     pending: &mut PendingParse,
     staged: &mut Option<ActiveStaged>,
 ) -> Result<DispatchResult, String> {
     match (method, params) {
         ("plugin/parse_next", _) if !pending.is_empty() => {
-            return pending.next_page_raw().map(DispatchResult::RawJson);
+            Ok(DispatchResult::RawJson(pending.next_page_raw()))
         }
         ("plugin/parse_index", IncomingParams::Batch(batch)) => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
-            let (paths, sources) = decode_typed_batch(&batch.files, &active.root)?;
-            active.session.index_files(&paths, &sources)?;
-            return Ok(DispatchResult::RawJson(format!(
-                "{{\"indexed\":{}}}",
-                batch.files.len()
-            )));
+            let file_count = batch.files.len();
+            let owned = decode_owned_batch(batch.files, &active.root)?;
+            active.session.index_files_owned(&owned)?;
+            let chunk_bytes: usize = owned.iter().map(|(_, s)| s.len()).sum();
+            let cached_id =
+                if active.cached_bytes.saturating_add(chunk_bytes) <= MAX_CACHED_SOURCE_BYTES {
+                    let cid = active.cached_chunks.len();
+                    active.cached_chunks.push(Some(owned));
+                    active.cached_bytes = active.cached_bytes.saturating_add(chunk_bytes);
+                    Some(cid)
+                } else {
+                    active.cached_chunks.push(None);
+                    None
+                };
+            Ok(DispatchResult::RawJson(match cached_id {
+                Some(cid) => format!("{{\"indexed\":{file_count},\"cachedChunk\":{cid}}}"),
+                None => format!("{{\"indexed\":{file_count}}}"),
+            }))
         }
-        ("plugin/parse_emit", IncomingParams::Batch(batch)) => {
+        ("plugin/parse_emit", IncomingParams::Emit(emit)) => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
-            let (paths, sources) = decode_typed_batch(&batch.files, &active.root)?;
-            let per_file = active.session.emit_files(&paths, &sources)?;
-            if per_file.len() != batch.files.len() {
+            let owned = if let Some(cid) = emit.cached_chunk {
+                let slot = active
+                    .cached_chunks
+                    .get_mut(cid)
+                    .ok_or("Invalid cachedChunk index")?;
+                let chunk = slot.take().ok_or("Cached parse chunk already consumed")?;
+                let bytes: usize = chunk.iter().map(|(_, s)| s.len()).sum();
+                active.cached_bytes = active.cached_bytes.saturating_sub(bytes);
+                chunk
+            } else if let Some(files) = emit.files {
+                decode_owned_batch(files, &active.root)?
+            } else {
+                return Err("Missing files or cachedChunk in plugin/parse_emit".into());
+            };
+            let expected_len = owned.len();
+            let per_file = active.session.emit_files_serialized(&owned)?;
+            drop(owned);
+            if per_file.len() != expected_len {
                 return Err("Internal worker mismatch in emitted file count".into());
             }
-            pending.reset(active.page_budget, per_file);
-            return pending.next_page_raw().map(DispatchResult::RawJson);
+            pending.reset_serialized(active.page_budget, per_file);
+            Ok(DispatchResult::RawJson(pending.next_page_raw()))
         }
-        _ => {}
+        ("plugin/analyze_ts_imports", IncomingParams::TsImportsBatch(batch)) => {
+            match adapter.analyze_ts_imports_batch(&batch.files)? {
+                Some(raw) => Ok(DispatchResult::RawJson(raw)),
+                None => Err("Unknown method plugin/analyze_ts_imports".into()),
+            }
+        }
+        (_, IncomingParams::Value(p)) => {
+            dispatch_value(adapter, method, &p, context, pending, staged)
+        }
+        _ => Err(format!("Unexpected typed payload for {method}")),
     }
+}
 
-    let IncomingParams::Value(p) = params else {
-        return Err(format!("Unexpected typed payload for {method}"));
-    };
+fn dispatch_value(
+    adapter: &dyn Adapter,
+    method: &str,
+    p: &Value,
+    context: &mut Option<SemanticGraph>,
+    pending: &mut PendingParse,
+    staged: &mut Option<ActiveStaged>,
+) -> Result<DispatchResult, String> {
 
     match method {
         "plugin/capabilities" => Ok(DispatchResult::Value(json!({
@@ -505,6 +671,8 @@ fn dispatch(
                 root,
                 page_budget,
                 session,
+                cached_chunks: Vec::new(),
+                cached_bytes: 0,
             });
             Ok(DispatchResult::Value(json!({"ok": true})))
         }
@@ -526,8 +694,8 @@ fn dispatch(
             if per_file.len() != files.len() {
                 return Err("Internal worker mismatch in emitted file count".into());
             }
-            pending.reset(active.page_budget, per_file);
-            pending.next_page_raw().map(DispatchResult::RawJson)
+            pending.reset(active.page_budget, per_file)?;
+            Ok(DispatchResult::RawJson(pending.next_page_raw()))
         }
         "plugin/parse_finish" => {
             *staged = None;
@@ -559,8 +727,8 @@ fn dispatch(
                     by_file.remove(path).unwrap_or_default()
                 })
                 .collect();
-            pending.reset(page_budget, per_file);
-            pending.next_page_raw().map(DispatchResult::RawJson)
+            pending.reset(page_budget, per_file)?;
+            Ok(DispatchResult::RawJson(pending.next_page_raw()))
         }
         "plugin/bind_edit" => {
             if p["nodes"].is_array() {
@@ -613,7 +781,7 @@ fn serve_loop(adapter: &dyn Adapter) {
         let write_res = match dispatch(
             adapter,
             &req.method,
-            &req.params,
+            req.params,
             &mut context,
             &mut pending,
             &mut staged,

@@ -2517,6 +2517,27 @@ struct StructuredDocSnapshot {
     parse_error: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct SchemaRefProbe {
+    #[serde(rename = "$schema", default)]
+    schema: Option<String>,
+}
+
+enum ProbeOutcome {
+    SchemaOnly(Option<String>),
+    FullValue(Option<Value>, Option<String>),
+}
+
+type WantedCandidate<'a> = (
+    &'a str,
+    &'a SemanticNode,
+    StructuredFormat,
+    bool,
+    bool,
+    bool,
+    Option<(Option<Value>, Option<String>)>,
+);
+
 fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {
     let mut entry_groups: HashMap<&str, Vec<&SemanticNode>> = HashMap::new();
     let mut candidates: BTreeMap<&str, (&SemanticNode, StructuredFormat, bool)> = BTreeMap::new();
@@ -2571,10 +2592,19 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
     }
 
     let mut need_entries: HashSet<&str> = HashSet::new();
+    let mut need_locale_stub: HashSet<&str> = HashSet::new();
     for paths in locale_dirs.values() {
         if paths.len() >= 2 {
-            for &p in paths {
-                need_entries.insert(p);
+            let mut sorted_paths = paths.clone();
+            sorted_paths.sort_unstable();
+            let canonical = sorted_paths
+                .iter()
+                .copied()
+                .find(|p| is_preferred_base_locale(p))
+                .unwrap_or(sorted_paths[0]);
+            need_entries.insert(canonical);
+            for &p in &sorted_paths {
+                need_locale_stub.insert(p);
             }
         }
     }
@@ -2582,6 +2612,7 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
     let mut need_json: HashSet<&str> = HashSet::new();
     let mut parsed_json_cache: HashMap<&str, (Option<Value>, Option<String>)> = HashMap::new();
 
+    let mut json_probes: Vec<(&str, &SemanticNode, bool, bool)> = Vec::new();
     for (&fp, &(node, format, is_doc)) in &candidates {
         if format != StructuredFormat::Json || fp.ends_with(".schema.json") {
             continue;
@@ -2610,11 +2641,31 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
             node.body.contains("$schema") || node.body.contains("\\u0024schema")
         };
 
-        if !may_have_schema_ref && !has_sibling_schema {
-            continue;
+        if may_have_schema_ref || has_sibling_schema {
+            json_probes.push((fp, node, is_doc, has_sibling_schema));
         }
+    }
 
-        let parsed_val = if is_doc {
+    let probe_text = |text: &str, has_sibling_schema: bool| -> ProbeOutcome {
+        if has_sibling_schema {
+            match serde_json::from_str::<Value>(text) {
+                Ok(val) => ProbeOutcome::FullValue(Some(val), None),
+                Err(e) => ProbeOutcome::FullValue(None, Some(e.to_string())),
+            }
+        } else {
+            let schema = serde_json::from_str::<SchemaRefProbe>(text)
+                .ok()
+                .and_then(|p| p.schema);
+            ProbeOutcome::SchemaOnly(schema)
+        }
+    };
+
+    let probe_one = |fp: &str,
+                     node: &SemanticNode,
+                     is_doc: bool,
+                     has_sibling_schema: bool|
+     -> Option<ProbeOutcome> {
+        if is_doc {
             if let Some(entry_nodes) = entry_groups.get(fp) {
                 if node.blob_ref.is_none() {
                     let mut current_raw = BTreeMap::new();
@@ -2622,69 +2673,129 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
                         current_raw.insert(en.name.clone(), en.body.clone());
                     }
                     match project_json_lossless(&node.body, &current_raw) {
-                        Ok(rendered) => match serde_json::from_str::<Value>(&rendered) {
-                            Ok(val) => (Some(val), None),
-                            Err(e) => (None, Some(e.to_string())),
-                        },
-                        Err(e) => (None, Some(e)),
+                        Ok(rendered) => Some(probe_text(&rendered, has_sibling_schema)),
+                        Err(e) => Some(ProbeOutcome::FullValue(None, Some(e))),
                     }
                 } else {
-                    (None, None)
+                    Some(ProbeOutcome::FullValue(None, None))
                 }
             } else if node.blob_ref.is_none() {
-                match serde_json::from_str::<Value>(&node.body) {
-                    Ok(val) => (Some(val), None),
-                    Err(e) => (None, Some(e.to_string())),
-                }
+                Some(probe_text(&node.body, has_sibling_schema))
             } else {
-                (None, None)
+                Some(ProbeOutcome::FullValue(None, None))
             }
         } else if node.blob_ref.is_none() {
-            match serde_json::from_str::<Value>(&node.body) {
-                Ok(val) => (Some(val), None),
-                Err(e) => (None, Some(e.to_string())),
-            }
+            Some(probe_text(&node.body, has_sibling_schema))
         } else if let Ok(bytes) = asset_bytes_with_store(node, store.as_ref(), &codecs) {
             if let Ok(text) = std::str::from_utf8(&bytes) {
-                if text.contains("$schema") || text.contains("\\u0024schema") || has_sibling_schema {
-                    match serde_json::from_str::<Value>(text) {
-                        Ok(val) => (Some(val), None),
-                        Err(e) => (None, Some(e.to_string())),
-                    }
+                if text.contains("$schema") || text.contains("\\u0024schema") || has_sibling_schema
+                {
+                    Some(probe_text(text, has_sibling_schema))
                 } else {
-                    continue;
+                    None
                 }
             } else {
-                continue;
+                None
             }
         } else {
+            None
+        }
+    };
+
+    let probe_results: Vec<(&str, Option<ProbeOutcome>)> = if json_probes.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(12)
+            .min(json_probes.len());
+        let chunk_size = json_probes.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let probe_ref = &probe_one;
+            let handles: Vec<_> = json_probes
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&(fp, node, is_doc, has_sib)| {
+                                (fp, probe_ref(fp, node, is_doc, has_sib))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(json_probes.len());
+            for h in handles {
+                all.extend(h.join().expect("structured schema probe worker panicked"));
+            }
+            all
+        })
+    } else {
+        json_probes
+            .iter()
+            .map(|&(fp, node, is_doc, has_sib)| (fp, probe_one(fp, node, is_doc, has_sib)))
+            .collect()
+    };
+
+    for (fp, parsed_opt) in probe_results {
+        let Some(outcome) = parsed_opt else {
             continue;
         };
-
-        if let Some(schema_ref) = parsed_val
-            .0
-            .as_ref()
-            .and_then(|v| v.get("$schema"))
-            .and_then(Value::as_str)
-        {
-            if let Some(resolved) = resolve_relative_resource_path(fp, schema_ref) {
-                if let Some(&target_fp) = json_paths.get(resolved.as_str()) {
-                    need_json.insert(fp);
-                    need_json.insert(target_fp);
+        match outcome {
+            ProbeOutcome::SchemaOnly(schema_opt) => {
+                if let Some(schema_ref) = schema_opt.as_deref() {
+                    if let Some(resolved) = resolve_relative_resource_path(fp, schema_ref) {
+                        if let Some(&target_fp) = json_paths.get(resolved.as_str()) {
+                            need_json.insert(fp);
+                            need_json.insert(target_fp);
+                        }
+                    }
                 }
             }
-        }
-        if need_json.contains(fp) {
-            parsed_json_cache.insert(fp, parsed_val);
+            ProbeOutcome::FullValue(val, err) => {
+                if let Some(schema_ref) = val
+                    .as_ref()
+                    .and_then(|v| v.get("$schema"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(resolved) = resolve_relative_resource_path(fp, schema_ref) {
+                        if let Some(&target_fp) = json_paths.get(resolved.as_str()) {
+                            need_json.insert(fp);
+                            need_json.insert(target_fp);
+                        }
+                    }
+                }
+                if need_json.contains(fp) {
+                    parsed_json_cache.insert(fp, (val, err));
+                }
+            }
         }
     }
 
-    let mut out = Vec::new();
-    for (&fp, &(node, format, is_doc)) in &candidates {
-        let want_entries = need_entries.contains(fp);
-        let want_json = need_json.contains(fp);
+    let wanted_candidates: Vec<WantedCandidate<'_>> = candidates
+        .iter()
+        .filter_map(|(&fp, &(node, format, is_doc))| {
+            let want_entries = need_entries.contains(fp);
+            let want_json = need_json.contains(fp);
+            let want_stub = need_locale_stub.contains(fp);
+            if !want_entries && !want_json && !want_stub {
+                return None;
+            }
+            let cached = parsed_json_cache.remove(fp);
+            Some((fp, node, format, is_doc, want_entries, want_json, cached))
+        })
+        .collect();
+
+    let build_one = |item: &WantedCandidate<'_>| -> Option<StructuredDocSnapshot> {
+        let &(fp, node, format, is_doc, want_entries, want_json, ref cached) = item;
         if !want_entries && !want_json {
-            continue;
+            return Some(StructuredDocSnapshot {
+                file_path: fp.to_string(),
+                doc_node_id: node.id.clone(),
+                format,
+                entries: BTreeMap::new(),
+                raw_json_value: None,
+                parse_error: None,
+            });
         }
         let mut entries_map = BTreeMap::new();
         let mut raw_json_value = None;
@@ -2704,9 +2815,9 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
                     }
                 }
                 if want_json && format == StructuredFormat::Json && node.blob_ref.is_none() {
-                    if let Some((val, err)) = parsed_json_cache.remove(fp) {
-                        raw_json_value = val;
-                        parse_error = err;
+                    if let Some((val, err)) = cached {
+                        raw_json_value.clone_from(val);
+                        parse_error.clone_from(err);
                     } else {
                         let mut current_raw = BTreeMap::new();
                         for en in entry_nodes {
@@ -2733,10 +2844,10 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
                     }
                 }
                 if want_json && format == StructuredFormat::Json {
-                    if let Some((val, err)) = parsed_json_cache.remove(fp) {
-                        raw_json_value = val;
+                    if let Some((val, err)) = cached {
+                        raw_json_value.clone_from(val);
                         if parse_error.is_none() {
-                            parse_error = err;
+                            parse_error.clone_from(err);
                         }
                     } else {
                         match serde_json::from_str::<Value>(&node.body) {
@@ -2748,18 +2859,18 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
             }
         } else {
             if node.blob_ref.is_some() && store.is_none() {
-                continue;
+                return None;
             }
             let owned_bytes;
             let text: &str = if node.blob_ref.is_none() && node.is_span_indexed() {
                 &node.body
             } else {
                 let Ok(bytes) = asset_bytes_with_store(node, store.as_ref(), &codecs) else {
-                    continue;
+                    return None;
                 };
                 owned_bytes = bytes;
                 let Ok(s) = std::str::from_utf8(&owned_bytes) else {
-                    continue;
+                    return None;
                 };
                 s
             };
@@ -2774,10 +2885,10 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
                 }
             }
             if want_json && format == StructuredFormat::Json {
-                if let Some((val, err)) = parsed_json_cache.remove(fp) {
-                    raw_json_value = val;
+                if let Some((val, err)) = cached {
+                    raw_json_value.clone_from(val);
                     if parse_error.is_none() {
-                        parse_error = err;
+                        parse_error.clone_from(err);
                     }
                 } else {
                     match serde_json::from_str::<Value>(text) {
@@ -2788,17 +2899,44 @@ fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<Structure
             }
         }
 
-        out.push(StructuredDocSnapshot {
+        Some(StructuredDocSnapshot {
             file_path: fp.to_string(),
             doc_node_id: node.id.clone(),
             format,
             entries: entries_map,
             raw_json_value,
             parse_error,
-        });
-    }
+        })
+    };
 
-    out
+    if wanted_candidates.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(12)
+            .min(wanted_candidates.len());
+        let chunk_size = wanted_candidates.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let build_ref = &build_one;
+            let handles: Vec<_> = wanted_candidates
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(build_ref)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(wanted_candidates.len());
+            for h in handles {
+                out.extend(h.join().expect("structured doc builder worker panicked"));
+            }
+            out
+        })
+    } else {
+        wanted_candidates.iter().filter_map(build_one).collect()
+    }
 }
 
 fn collect_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {

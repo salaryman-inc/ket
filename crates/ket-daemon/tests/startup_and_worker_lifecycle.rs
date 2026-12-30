@@ -288,6 +288,9 @@ fn fresh_startup_releases_lazy_indexes_and_retires_idle_workers_with_full_parity
 
 #[test]
 fn external_plugin_worker_retirement_preserves_pins_isolation_and_concurrent_requests() {
+    let _serial = WORKER_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = tempfile::tempdir().unwrap();
     let plugin_path = tmp.path().join("instance_tracking_v2.py");
     let script = r#"import json, os, sys
@@ -392,17 +395,15 @@ for line in sys.stdin:
         "explicit retirement must stop idle external plugin worker"
     );
 
-    let first_bind = adapter
-        .bind_edit(
-            &graph,
-            &LanguageBindRequest {
-                module: "m0".into(),
-                code: "fn val() { 10 }".into(),
-                target_node_id: Some("toy_m0".into()),
-                behavior_tags: vec![],
-            },
-        )
-        .unwrap();
+    let request = LanguageBindRequest {
+        module: "m0".into(),
+        code: "fn val() { 10 }".into(),
+        target_node_id: Some("toy_m0".into()),
+        behavior_tags: vec![],
+    };
+    let first_bind = thread::scope(|scope| {
+        scope.spawn(|| adapter.bind_edit(&graph, &request)).join().unwrap().unwrap()
+    });
     let first_body = match &first_bind.ops[0] {
         ket_core::GraphOp::MutateBody { new_body, .. } => new_body.clone(),
         other => panic!("unexpected op: {other:?}"),
@@ -410,20 +411,15 @@ for line in sys.stdin:
     assert!(first_body.contains("ctx=4"), "unexpected bind body: {first_body}");
     assert!(worker_adapter.has_live_worker());
 
+    let handoff = adapter.bind_edit(&graph, &request).unwrap();
+    assert_eq!(
+        handoff.ops, first_bind.ops,
+        "request thread exit must preserve the worker instance and bind context"
+    );
     assert!(registry.retire_idle_workers() >= 1);
     assert!(!worker_adapter.has_live_worker());
 
-    let second_bind = adapter
-        .bind_edit(
-            &graph,
-            &LanguageBindRequest {
-                module: "m0".into(),
-                code: "fn val() { 10 }".into(),
-                target_node_id: Some("toy_m0".into()),
-                behavior_tags: vec![],
-            },
-        )
-        .unwrap();
+    let second_bind = adapter.bind_edit(&graph, &request).unwrap();
     let second_body = match &second_bind.ops[0] {
         ket_core::GraphOp::MutateBody { new_body, .. } => new_body.clone(),
         other => panic!("unexpected op: {other:?}"),
@@ -675,6 +671,9 @@ fn managed_daemon_concurrent_reads_edits_worker_retirement_and_recovery_parity()
 
 #[test]
 fn streaming_search_index_v2_round_trip_and_corruption_fallback() {
+    let _serial = WORKER_TEST_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     let home = tmp.path().join("home");

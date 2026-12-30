@@ -161,6 +161,32 @@ pub trait LanguageAdapter: Send + Sync {
         })
     }
 
+    /// Ingest candidate source files that matched this language by extension without a prior
+    /// full-file `is_text` pass; non-text (binary or invalid UTF-8) files are skipped so the
+    /// caller can fall back to asset ingestion.
+    fn ingest_candidate_files_arcs(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+    ) -> Result<LanguageIngestArcs, String> {
+        let mut text_files = Vec::with_capacity(files.len());
+        for path in files {
+            if crate::files::is_text(path)? {
+                text_files.push(path.clone());
+            }
+        }
+        if text_files.is_empty() {
+            return Ok(LanguageIngestArcs {
+                nodes: Vec::new(),
+                files_ingested: 0,
+                assets_ingested: 0,
+                edges_resolved: 0,
+                modules: Vec::new(),
+            });
+        }
+        self.ingest_files_arcs(source_dir, &text_files)
+    }
+
     /// Retire any idle worker process owned by this adapter without disturbing active requests.
     fn retire_idle_worker(&self) -> bool {
         false
@@ -694,7 +720,7 @@ impl LanguageRegistry {
             if candidates.len() >= 64 {
                 let workers = std::thread::available_parallelism()
                     .map_or(1, std::num::NonZeroUsize::get)
-                    .min(8)
+                    .min(16)
                     .min(candidates.len());
                 let chunk_size = candidates.len().div_ceil(workers);
                 let chunk_results: Vec<Result<Vec<(&str, PathBuf)>, String>> =
@@ -850,47 +876,189 @@ impl LanguageRegistry {
             *edges_resolved += edges_added;
         }
 
+        let t_discover = std::time::Instant::now();
         let files = crate::project_files(root_dir)?;
-        let by_language = self.sources_by_language(root_dir, &files)?;
-        let languages_detected = by_language.keys().cloned().collect();
+        ket_core::startup_profile_span(
+            "ingest.discover_files",
+            t_discover,
+            &format!("files={}", files.len()),
+        );
+        let t_classify = std::time::Instant::now();
+        let skip_prefilter = !self.has_format_matchers();
+        let by_language: BTreeMap<String, Vec<PathBuf>> = if skip_prefilter {
+            let mut map: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            for path in &files {
+                let rel = path
+                    .strip_prefix(root_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Some(lang) = self.language_for_path(&rel) {
+                    map.entry(lang.to_owned()).or_default().push(path.clone());
+                }
+            }
+            map
+        } else {
+            self.sources_by_language(root_dir, &files)?
+        };
+        ket_core::startup_profile_span(
+            "ingest.classify_languages",
+            t_classify,
+            &format!(
+                "langs={} matched={}",
+                by_language.len(),
+                by_language.values().map(Vec::len).sum::<usize>()
+            ),
+        );
+        let has_any_derived_sidecars = files.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ket-derived"))
+        });
+
+        let mut language_path_set: HashSet<&Path> = HashSet::with_capacity(
+            by_language.values().map(Vec::len).sum(),
+        );
+        for paths in by_language.values() {
+            for p in paths {
+                language_path_set.insert(p.as_path());
+            }
+        }
+        let mut non_lang_files: Vec<PathBuf> = Vec::with_capacity(
+            files.len().saturating_sub(language_path_set.len()),
+        );
+        let mut lang_files_all: Vec<PathBuf> = Vec::with_capacity(language_path_set.len());
+        for path in files {
+            if language_path_set.contains(path.as_path()) {
+                lang_files_all.push(path);
+            } else {
+                non_lang_files.push(path);
+            }
+        }
+        drop(language_path_set);
+
+        let mut loaded_adapters: Vec<(String, Arc<dyn LanguageAdapter>, Vec<PathBuf>)> =
+            Vec::with_capacity(by_language.len());
+        for (lang_id, paths) in by_language {
+            let adapter = self.get_adapter(&lang_id)?;
+            loaded_adapters.push((lang_id, adapter, paths));
+        }
+
+        let res_reg_ref = self.resource_registry.as_deref();
+        let opaque_ref = &self.opaque;
+
+        let (lang_outputs, non_lang_assets) = std::thread::scope(|scope| {
+            let mut lang_handles = Vec::with_capacity(loaded_adapters.len());
+            for (lang_id, adapter, paths) in &loaded_adapters {
+                let lang_id_ref = lang_id.as_str();
+                let adapter_ref = adapter.as_ref();
+                let paths_slice = paths.as_slice();
+                lang_handles.push(scope.spawn(move || {
+                    let t_lang = std::time::Instant::now();
+                    let out = if skip_prefilter {
+                        adapter_ref.ingest_candidate_files_arcs(root_dir, paths_slice)?
+                    } else {
+                        adapter_ref.ingest_files_arcs(root_dir, paths_slice)?
+                    };
+                    ket_core::startup_profile_span(
+                        &format!("ingest.worker.{lang_id_ref}"),
+                        t_lang,
+                        &format!("files={} nodes={}", out.files_ingested, out.nodes.len()),
+                    );
+                    Ok::<_, String>((lang_id_ref.to_owned(), out))
+                }));
+            }
+            let non_lang_handle = scope.spawn(move || {
+                let t_assets = std::time::Instant::now();
+                let assets = unrepresented_files_with_options(
+                    root_dir,
+                    non_lang_files,
+                    std::iter::empty(),
+                    chunk_store,
+                    codec_registry,
+                    res_reg_ref,
+                    opaque_ref,
+                    has_any_derived_sidecars,
+                )?;
+                ket_core::startup_profile_span(
+                    "ingest.unrepresented_files",
+                    t_assets,
+                    &format!("assets={}", assets.len()),
+                );
+                Ok::<_, String>(assets)
+            });
+
+            let mut lang_results = Vec::with_capacity(lang_handles.len());
+            for handle in lang_handles {
+                let res = handle
+                    .join()
+                    .map_err(|_| "Language ingest worker panicked".to_string())??;
+                lang_results.push(res);
+            }
+            let assets = non_lang_handle
+                .join()
+                .map_err(|_| "Asset ingest worker panicked".to_string())??;
+            Ok::<_, String>((lang_results, assets))
+        })?;
+
+        let mut languages_detected = Vec::with_capacity(lang_outputs.len());
         let mut collected_nodes: Vec<Arc<SemanticNode>> = Vec::new();
         let mut files_ingested = 0;
         let mut assets_ingested = 0;
         let mut edges_resolved = 0;
-        let mut loaded_adapters = Vec::new();
 
-        for (lang_id, paths) in by_language {
-            let adapter = self.get_adapter(&lang_id)?;
-            loaded_adapters.push(adapter.clone());
-            let out = adapter.ingest_files_arcs(root_dir, &paths)?;
+        for (lang_id, out) in lang_outputs {
+            if out.files_ingested > 0 || !skip_prefilter {
+                languages_detected.push(lang_id);
+            }
             files_ingested += out.files_ingested;
             assets_ingested += out.assets_ingested;
             edges_resolved += out.edges_resolved;
             collected_nodes.extend(out.nodes);
         }
-        let assets = unrepresented_files(
-            root_dir,
-            files,
-            collected_nodes.iter().map(Arc::as_ref),
-            chunk_store,
-            codec_registry,
-            self.resource_registry.as_deref(),
-            &self.opaque,
-        )?;
-        assets_ingested += assets.len();
-        collected_nodes.reserve(assets.len());
-        for mut asset in assets {
+
+        let fallback_assets = if lang_files_all.is_empty() {
+            Vec::new()
+        } else {
+            unrepresented_files_with_options(
+                root_dir,
+                lang_files_all,
+                collected_nodes.iter().map(Arc::as_ref),
+                chunk_store,
+                codec_registry,
+                res_reg_ref,
+                opaque_ref,
+                has_any_derived_sidecars,
+            )?
+        };
+        assets_ingested += non_lang_assets.len() + fallback_assets.len();
+        collected_nodes.reserve(non_lang_assets.len() + fallback_assets.len());
+        for mut asset in non_lang_assets {
             asset.compact();
             collected_nodes.push(Arc::new(asset));
         }
+        for mut asset in fallback_assets {
+            asset.compact();
+            collected_nodes.push(Arc::new(asset));
+        }
+        let t_graph = std::time::Instant::now();
+        let total_nodes_before_link = collected_nodes.len();
         let mut graph = SemanticGraph::from_arcs(collected_nodes).with_project_root(root_dir);
+        ket_core::startup_profile_span(
+            "ingest.graph_from_arcs",
+            t_graph,
+            &format!("nodes={total_nodes_before_link}"),
+        );
         if self.resource_registry.is_some() {
+            let t_md = std::time::Instant::now();
             crate::resource_markdown::bind_markdown_links_in_graph(&mut graph);
+            ket_core::startup_profile_span("ingest.markdown_links", t_md, "");
         }
 
         let mut polyglot_resources_linked = 0;
 
-        for adapter in &loaded_adapters {
+        let t_res = std::time::Instant::now();
+        for (_, adapter, _) in &loaded_adapters {
             let res = adapter.extract_resources(&graph)?;
             apply_link(
                 &mut graph,
@@ -899,6 +1067,8 @@ impl LanguageRegistry {
                 &mut edges_resolved,
             );
         }
+        ket_core::startup_profile_span("ingest.adapter_extract_resources", t_res, "");
+        let t_contracts = std::time::Instant::now();
         let resources = self.resources().extract_contracts(&graph)?;
         apply_link(
             &mut graph,
@@ -906,8 +1076,24 @@ impl LanguageRegistry {
             &mut polyglot_resources_linked,
             &mut edges_resolved,
         );
-        for linker in &self.resource_linkers {
-            let res = linker(&graph);
+        ket_core::startup_profile_span("ingest.resource_extract_contracts", t_contracts, "");
+        let t_linkers = std::time::Instant::now();
+        let linker_results: Vec<PolyglotResourceLinkResult> = if self.resource_linkers.len() <= 1 {
+            self.resource_linkers.iter().map(|l| l(&graph)).collect()
+        } else {
+            let graph_ref = &graph;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(self.resource_linkers.len());
+                for linker in &self.resource_linkers {
+                    handles.push(scope.spawn(move || linker(graph_ref)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("resource linker worker panicked"))
+                    .collect()
+            })
+        };
+        for res in linker_results {
             apply_link(
                 &mut graph,
                 res,
@@ -915,8 +1101,15 @@ impl LanguageRegistry {
                 &mut edges_resolved,
             );
         }
+        ket_core::startup_profile_span(
+            "ingest.resource_linkers",
+            t_linkers,
+            &format!("linked={polyglot_resources_linked}"),
+        );
 
+        let t_derived = std::time::Instant::now();
         crate::derived::relink(&mut graph)?;
+        ket_core::startup_profile_span("ingest.derived_relink", t_derived, "");
         Ok(PolyglotIngestSummary {
             nodes_extracted: graph.nodes.len(),
             graph,
@@ -1610,6 +1803,29 @@ fn unrepresented_files<'a>(
     resource_registry: Option<&crate::resource::ResourceRegistry>,
     opaque: &BTreeSet<String>,
 ) -> Result<Vec<SemanticNode>, String> {
+    unrepresented_files_with_options(
+        root,
+        files,
+        nodes,
+        chunk_store,
+        codec_registry,
+        resource_registry,
+        opaque,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unrepresented_files_with_options<'a>(
+    root: &Path,
+    files: Vec<PathBuf>,
+    nodes: impl Iterator<Item = &'a SemanticNode>,
+    chunk_store: Option<&crate::chunk_store::ChunkStore>,
+    codec_registry: &crate::storage_codec::StorageCodecRegistry,
+    resource_registry: Option<&crate::resource::ResourceRegistry>,
+    opaque: &BTreeSet<String>,
+    check_derived_sidecars: bool,
+) -> Result<Vec<SemanticNode>, String> {
     let represented: HashSet<&str> = nodes.filter_map(|n| n.file_path.as_deref()).collect();
     let mut pending: Vec<(PathBuf, String)> = Vec::new();
     for path in files {
@@ -1622,28 +1838,69 @@ fn unrepresented_files<'a>(
             pending.push((path, rel));
         }
     }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    if resource_registry.is_none() && chunk_store.is_none() && pending.len() >= 64 {
+    let batched_store = chunk_store.map(crate::chunk_store::ChunkStore::with_write_batch);
+    let effective_store = batched_store.as_ref();
+
+    let ingest_one = |path: &Path, rel: &str| -> Result<Vec<SemanticNode>, String> {
+        if let Some(res_reg) = resource_registry.filter(|_| {
+            !opaque.contains(rel) && (!check_derived_sidecars || !crate::derived::has_sidecar(path))
+        }) {
+            if !res_reg.claims_file(path, rel)? {
+                return Ok(vec![crate::assets::try_asset_node_from_file_checked(
+                    path,
+                    rel,
+                    effective_store,
+                    None,
+                    codec_registry,
+                    check_derived_sidecars,
+                )?]);
+            }
+            let out = res_reg.ingest_path(path, rel, effective_store, codec_registry)?;
+            Ok(out.nodes)
+        } else {
+            Ok(vec![crate::assets::try_asset_node_from_file_checked(
+                path,
+                rel,
+                effective_store,
+                None,
+                codec_registry,
+                check_derived_sidecars,
+            )?])
+        }
+    };
+
+    let assets = if pending.len() >= 64 {
+        type IndexedNodes = Vec<(usize, Vec<SemanticNode>)>;
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(8)
+            .min(6)
             .min(pending.len());
-        let chunk_size = pending.len().div_ceil(workers);
-        let chunk_results: Vec<Result<Vec<SemanticNode>, String>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in pending.chunks(chunk_size) {
+        let batch_size = 32usize;
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let pending_slice = pending.as_slice();
+        let worker_outputs: Vec<Result<IndexedNodes, String>> = std::thread::scope(|scope| {
+            let next_ref = &next_idx;
+            let ingest_ref = &ingest_one;
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for (path, rel) in chunk {
-                        out.push(crate::try_asset_node_from_file(
-                            path,
-                            rel,
-                            None,
-                            None,
-                            codec_registry,
-                        )?);
+                    let mut part = Vec::new();
+                    loop {
+                        let start =
+                            next_ref.fetch_add(batch_size, std::sync::atomic::Ordering::Relaxed);
+                        if start >= pending_slice.len() {
+                            break;
+                        }
+                        let end = (start + batch_size).min(pending_slice.len());
+                        for (idx, (path, rel)) in pending_slice[start..end].iter().enumerate() {
+                            part.push((start + idx, ingest_ref(path, rel)?));
+                        }
                     }
-                    Ok::<_, String>(out)
+                    Ok::<_, String>(part)
                 }));
             }
             handles
@@ -1651,42 +1908,26 @@ fn unrepresented_files<'a>(
                 .map(|h| h.join().expect("unrepresented_files asset worker"))
                 .collect()
         });
-        let mut assets = Vec::with_capacity(pending.len());
-        for chunk in chunk_results {
-            assets.extend(chunk?);
-        }
-        return Ok(assets);
-    }
-
-    let batched_store = chunk_store.map(crate::chunk_store::ChunkStore::with_write_batch);
-    let effective_store = batched_store.as_ref();
-    let mut assets = Vec::with_capacity(pending.len());
-    for (path, rel) in pending {
-        if let Some(res_reg) = resource_registry
-            .filter(|_| !opaque.contains(&rel) && !crate::derived::has_sidecar(&path))
-        {
-            if !res_reg.claims_file(&path, &rel)? {
-                assets.push(crate::try_asset_node_from_file(
-                    &path,
-                    &rel,
-                    effective_store,
-                    None,
-                    codec_registry,
-                )?);
-                continue;
+        let mut ordered: Vec<Vec<SemanticNode>> = vec![Vec::new(); pending.len()];
+        let mut total_nodes = 0usize;
+        for part in worker_outputs {
+            for (idx, nodes_for_file) in part? {
+                total_nodes += nodes_for_file.len();
+                ordered[idx] = nodes_for_file;
             }
-            let out = res_reg.ingest_path(&path, &rel, effective_store, codec_registry)?;
-            assets.extend(out.nodes);
-        } else {
-            assets.push(crate::try_asset_node_from_file(
-                &path,
-                &rel,
-                effective_store,
-                None,
-                codec_registry,
-            )?);
         }
-    }
+        let mut out = Vec::with_capacity(total_nodes);
+        for nodes_for_file in ordered {
+            out.extend(nodes_for_file);
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(pending.len());
+        for (path, rel) in &pending {
+            out.extend(ingest_one(path, rel)?);
+        }
+        out
+    };
     if let Some(ref store) = batched_store {
         store.flush_batch()?;
     }

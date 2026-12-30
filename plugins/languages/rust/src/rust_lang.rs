@@ -507,37 +507,50 @@ fn index_rust_batch(
             .map_or(1, std::num::NonZeroUsize::get)
             .min(MAX_PARALLEL_WORKERS)
             .min(files.len());
-        let chunk_size = files.len().div_ceil(workers);
-        let chunk_results: Vec<Result<Vec<_>, String>> = thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in files.chunks(chunk_size) {
-                let handle = thread::Builder::new()
-                    .name("ket-rs-index".into())
-                    .stack_size(PARSE_WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        chunk
-                            .iter()
-                            .map(|p| index_one(p))
-                            .collect::<Result<Vec<_>, String>>()
-                    })
-                    .map_err(|e| format!("Failed to spawn rust index worker: {e}"))?;
-                handles.push(handle);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<(usize, IndexedRustEntry)>, String>> =
+            thread::scope(|scope| {
+                let next_ref = &next_idx;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let handle = thread::Builder::new()
+                        .name("ket-rs-index".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut part = Vec::new();
+                            loop {
+                                let start = next_ref
+                                    .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                if start >= files.len() {
+                                    break;
+                                }
+                                let end = (start + 4).min(files.len());
+                                for (offset, abs) in files[start..end].iter().enumerate() {
+                                    part.push((start + offset, index_one(abs)?));
+                                }
+                            }
+                            Ok::<_, String>(part)
+                        })
+                        .map_err(|e| format!("Failed to spawn rust index worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "rust index worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+        let mut ordered: Vec<Option<IndexedRustEntry>> = vec![None; files.len()];
+        for res in worker_results {
+            for (idx, item) in res? {
+                ordered[idx] = Some(item);
             }
-            let mut out = Vec::with_capacity(handles.len());
-            for handle in handles {
-                out.push(
-                    handle
-                        .join()
-                        .map_err(|_| "rust index worker panicked".to_string())?,
-                );
-            }
-            Ok::<_, String>(out)
-        })?;
-        let mut combined = Vec::with_capacity(files.len());
-        for res in chunk_results {
-            combined.extend(res?);
         }
-        Ok(combined)
+        Ok(ordered.into_iter().flatten().collect())
     } else {
         files.iter().map(|p| index_one(p)).collect()
     }
@@ -817,9 +830,78 @@ impl RustStagedParse {
     }
 }
 
+type EmitNodePart = Vec<(usize, Vec<SemanticNode>)>;
+type EmitJsonPart = Vec<(usize, Vec<String>)>;
+
 impl crate::StagedParse for RustStagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
         let indexed = index_rust_batch(&self.root, files, sources)?;
+        self.index_item_summaries(indexed);
+        Ok(())
+    }
+
+    fn index_files_owned(&mut self, files: &[(PathBuf, String)]) -> Result<(), String> {
+        let index_one = |root: &Path, abs: &Path, src: &str| -> IndexedRustEntry {
+            let rel = rel_posix(root, abs);
+            let module = file_to_rust_mod(root, abs);
+            let items = parse_rust_source_index_only(src);
+            (rel, module, items)
+        };
+        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let root = self.root.as_path();
+            let worker_results: Vec<Vec<(usize, IndexedRustEntry)>> = thread::scope(|scope| {
+                let next_ref = &next_idx;
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let handle = thread::Builder::new()
+                        .name("ket-rs-index".into())
+                        .stack_size(PARSE_WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let mut part = Vec::new();
+                            loop {
+                                let start = next_ref
+                                    .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                if start >= files.len() {
+                                    break;
+                                }
+                                let end = (start + 4).min(files.len());
+                                for (offset, (abs, src)) in files[start..end].iter().enumerate() {
+                                    part.push((start + offset, index_one(root, abs, src)));
+                                }
+                            }
+                            part
+                        })
+                        .map_err(|e| format!("Failed to spawn rust index worker: {e}"))?;
+                    handles.push(handle);
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "rust index worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?;
+            let mut ordered: Vec<Option<IndexedRustEntry>> = vec![None; files.len()];
+            for res in worker_results {
+                for (idx, item) in res {
+                    ordered[idx] = Some(item);
+                }
+            }
+            ordered.into_iter().flatten().collect()
+        } else {
+            files
+                .iter()
+                .map(|(abs, src)| index_one(&self.root, abs, src))
+                .collect()
+        };
         self.index_item_summaries(indexed);
         Ok(())
     }
@@ -841,26 +923,37 @@ impl crate::StagedParse for RustStagedParse {
                 .map_or(1, std::num::NonZeroUsize::get)
                 .min(MAX_PARALLEL_WORKERS)
                 .min(files.len());
-            let chunk_size = files.len().div_ceil(workers);
-            let chunk_results: Vec<Result<Vec<Vec<SemanticNode>>, String>> =
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_results: Vec<Result<EmitNodePart, String>> =
                 thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in files.chunks(chunk_size) {
-                        let this = &*self;
+                    let next_ref = &next_idx;
+                    let this = &*self;
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
                         let handle = thread::Builder::new()
                             .name("ket-rs-emit".into())
                             .stack_size(PARSE_WORKER_STACK_BYTES)
                             .spawn_scoped(scope, move || {
-                                chunk
-                                    .iter()
-                                    .map(|abs| {
+                                let mut part = Vec::new();
+                                loop {
+                                    let start = next_ref
+                                        .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                    if start >= files.len() {
+                                        break;
+                                    }
+                                    let end = (start + 4).min(files.len());
+                                    for (offset, abs) in files[start..end].iter().enumerate() {
                                         let rel = rel_posix(&this.root, abs);
                                         let module = file_to_rust_mod(&this.root, abs);
                                         let src = *sources.get(abs).ok_or("Missing source")?;
                                         let parsed = parse_rust_source(src);
-                                        Ok(this.bind_parsed_file(&rel, &module, src, parsed))
-                                    })
-                                    .collect::<Result<Vec<_>, String>>()
+                                        part.push((
+                                            start + offset,
+                                            this.bind_parsed_file(&rel, &module, src, parsed),
+                                        ));
+                                    }
+                                }
+                                Ok::<_, String>(part)
                             })
                             .map_err(|e| format!("Failed to spawn rust emit worker: {e}"))?;
                         handles.push(handle);
@@ -875,13 +968,90 @@ impl crate::StagedParse for RustStagedParse {
                     }
                     Ok::<_, String>(out)
                 })?;
-            let mut combined = Vec::with_capacity(files.len());
-            for chunk in chunk_results {
-                combined.extend(chunk?);
+            let mut ordered: Vec<Vec<SemanticNode>> = vec![Vec::new(); files.len()];
+            for res in worker_results {
+                for (idx, nodes) in res? {
+                    ordered[idx] = nodes;
+                }
             }
-            Ok(combined)
+            Ok(ordered)
         } else {
             files.iter().map(|p| emit_one(p)).collect()
+        }
+    }
+
+    fn emit_files_serialized(
+        &mut self,
+        files: &[(PathBuf, String)],
+    ) -> Result<Vec<Vec<String>>, String> {
+        let emit_one = |this: &Self, abs: &Path, src: &str| -> Result<Vec<String>, String> {
+            let rel = rel_posix(&this.root, abs);
+            let module = file_to_rust_mod(&this.root, abs);
+            let parsed = parse_rust_source(src);
+            let nodes = this.bind_parsed_file(&rel, &module, src, parsed);
+            let mut encoded = Vec::with_capacity(nodes.len());
+            for node in &nodes {
+                encoded.push(serde_json::to_string(node).map_err(|e| e.to_string())?);
+            }
+            Ok(encoded)
+        };
+        if files.len() >= PARALLEL_FILE_THRESHOLD {
+            let workers = thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(MAX_PARALLEL_WORKERS)
+                .min(files.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_results: Vec<Result<EmitJsonPart, String>> =
+                thread::scope(|scope| {
+                    let next_ref = &next_idx;
+                    let this = &*self;
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let handle = thread::Builder::new()
+                            .name("ket-rs-emit".into())
+                            .stack_size(PARSE_WORKER_STACK_BYTES)
+                            .spawn_scoped(scope, move || {
+                                let mut part = Vec::new();
+                                loop {
+                                    let start = next_ref
+                                        .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+                                    if start >= files.len() {
+                                        break;
+                                    }
+                                    let end = (start + 4).min(files.len());
+                                    for (offset, (abs, src)) in
+                                        files[start..end].iter().enumerate()
+                                    {
+                                        part.push((start + offset, emit_one(this, abs, src)?));
+                                    }
+                                }
+                                Ok::<_, String>(part)
+                            })
+                            .map_err(|e| format!("Failed to spawn rust emit worker: {e}"))?;
+                        handles.push(handle);
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for handle in handles {
+                        out.push(
+                            handle
+                                .join()
+                                .map_err(|_| "rust emit worker panicked".to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(out)
+                })?;
+            let mut ordered: Vec<Vec<String>> = vec![Vec::new(); files.len()];
+            for res in worker_results {
+                for (idx, nodes) in res? {
+                    ordered[idx] = nodes;
+                }
+            }
+            Ok(ordered)
+        } else {
+            files
+                .iter()
+                .map(|(abs, src)| emit_one(self, abs, src))
+                .collect()
         }
     }
 }
