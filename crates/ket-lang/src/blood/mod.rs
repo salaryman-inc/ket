@@ -43,7 +43,7 @@ impl LanguageAdapter for BloodLanguageAdapter {
                         description: n.name.clone(),
                         code: bind::render(g, n)?,
                         target_nodes: std::iter::once(n.id.clone())
-                            .chain(n.edges.iter().map(|e| e.to.clone()))
+                            .chain(n.edges.iter().map(|e| e.to.as_str().to_owned()))
                             .collect(),
                     },
                 })
@@ -96,7 +96,7 @@ impl LanguageAdapter for BloodLanguageAdapter {
                         links.added_edges.push((
                             n.id.clone(),
                             Edge {
-                                to: target.id.clone(),
+                                to: target.id.as_str().into(),
                                 kind: EdgeKind::UsesResource,
                             },
                         ));

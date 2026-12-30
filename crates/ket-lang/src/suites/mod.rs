@@ -318,7 +318,7 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
                 targets.insert(node.id.clone());
             }
             if language == "rs" && node.kind == NodeKind::Function {
-                targets.extend(node.edges.iter().map(|e| e.to.clone()));
+                targets.extend(node.edges.iter().map(|e| e.to.as_str().to_owned()));
             }
             let id = if language == "rs" {
                 format!("suite:{path}:{selector}")

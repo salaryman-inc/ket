@@ -1169,7 +1169,7 @@ fn live_revocation_and_current_permissions_filter_live_and_replayed_histories_ac
         },
         body: "export function hiddenFn(): number { return 12345; }".into(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],

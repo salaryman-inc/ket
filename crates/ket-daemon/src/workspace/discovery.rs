@@ -860,7 +860,7 @@ pub(crate) fn build_explore_direct(
         for sup in &active_superpositions {
             if let Some(nid) = sup["nodeId"].as_str() {
                 if let Some(node) = input.graph.get_node_meta(nid) {
-                    *sup_by_module.entry(node.module.clone()).or_default() += 1;
+                    *sup_by_module.entry(node.module.to_string()).or_default() += 1;
                 }
             }
         }
@@ -869,7 +869,7 @@ pub(crate) fn build_explore_direct(
         for (node, _) in &matching {
             let k = node_kind_str(&node.kind);
             *by_kind_total.entry(k).or_default() += 1;
-            let entry = modules_map.entry(node.module.clone()).or_default();
+            let entry = modules_map.entry(node.module.to_string()).or_default();
             if let Some(fp) = effective_file_path_meta(node) {
                 entry.files.insert(fp);
             }
@@ -1142,7 +1142,7 @@ pub(crate) fn build_explore_response(
         for sup in &active_superpositions {
             if let Some(nid) = sup["nodeId"].as_str() {
                 if let Some(node) = graph.get_node_meta(nid) {
-                    *sup_by_module.entry(node.module.clone()).or_default() += 1;
+                    *sup_by_module.entry(node.module.to_string()).or_default() += 1;
                 }
             }
         }
@@ -1151,7 +1151,7 @@ pub(crate) fn build_explore_response(
         for (node, _) in &matching {
             let k = node_kind_str(&node.kind);
             *by_kind_total.entry(k).or_default() += 1;
-            let entry = modules_map.entry(node.module.clone()).or_default();
+            let entry = modules_map.entry(node.module.to_string()).or_default();
             if let Some(fp) = effective_file_path_meta(node) {
                 entry.files.insert(fp);
             }
@@ -1457,7 +1457,8 @@ pub(crate) fn collect_direct_callees_meta(
     for ref_id in source
         .body_refs
         .iter()
-        .cloned()
+        .map(ket_core::SharedStr::as_str)
+        .map(str::to_owned)
         .chain(extract_contract_refs(
             &source.contract,
             source.is_span_indexed(),
@@ -1495,7 +1496,7 @@ fn sort_reference_links(
         .map(|link| {
             let key = graph.get_node_meta(&link.node_id).map_or_else(
                 || (String::new(), String::new(), link.node_id.clone()),
-                |n| (n.module.clone(), n.name.clone(), n.id.clone()),
+                |n| (n.module.to_string(), n.name.clone(), n.id.clone()),
             );
             (key, link)
         })

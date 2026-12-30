@@ -121,7 +121,7 @@ impl Filter {
                 .is_some_and(|p| protected(p) || (access.opaque)(p))
         {
             self.ids.insert(n.id.clone());
-            self.paths.extend(n.file_path.clone());
+            self.paths.extend(n.file_path.as_deref().map(str::to_owned));
         }
     }
 
@@ -141,7 +141,11 @@ impl Filter {
         if self.restricted() && n.kind.is_polyglot_resource() {
             return false;
         }
-        !self.ids.contains(&n.id) && !n.file_path.as_ref().is_some_and(|p| self.paths.contains(p))
+        !self.ids.contains(&n.id)
+            && !n
+                .file_path
+                .as_deref()
+                .is_some_and(|p| self.paths.contains(p))
     }
 }
 

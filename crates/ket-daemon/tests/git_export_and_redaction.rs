@@ -125,11 +125,11 @@ fn stealth_semantic_node(id: &str, module: &str, name: &str, file_path: &str, bo
     SemanticNode {
         id: id.to_string(),
         kind: NodeKind::Function,
-        module: module.to_string(),
+        module: module.into(),
         name: name.to_string(),
         previous_names: vec![],
-        language: "ts".to_string(),
-        file_path: Some(file_path.to_string()),
+        language: "ts".into(),
+        file_path: Some(file_path.into()),
         directive: None,
         order_rank: None,
         leading_trivia: None,
@@ -142,7 +142,7 @@ fn stealth_semantic_node(id: &str, module: &str, name: &str, file_path: &str, bo
         },
         body: format!("export function {name}(seed: number): number {{ return seed + {body_secret}; }}"),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
@@ -616,7 +616,7 @@ fn ket_check_ket_land_and_land_ops_reject_no_write_down_violations() {
                 node_id: "fn_public_api_greet".to_string(),
                 new_body: "export function greet(x: number): number { return x + 4; }".to_string(),
                 new_edges: vec![Edge {
-                    to: opaque_id.clone(),
+                    to: opaque_id.as_str().into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: Some(vec![]),
@@ -641,7 +641,7 @@ fn ket_check_ket_land_and_land_ops_reject_no_write_down_violations() {
                     start: 16,
                     end: 21,
                     target: SymbolRefTarget::Node {
-                        node_id: opaque_id.clone(),
+                        node_id: opaque_id.as_str().into(),
                     },
                     kind: SymbolSpanKind::Reference,
                     binding_mode: SpanBindingMode::Direct,
@@ -689,7 +689,7 @@ fn ket_check_ket_land_and_land_ops_reject_no_write_down_violations() {
                 new_body: "export function greet(x: number): number { return computeMargin(x); }"
                     .to_string(),
                 new_edges: vec![Edge {
-                    to: "fn_secret_pricing_computeMargin".to_string(),
+                    to: "fn_secret_pricing_computeMargin".into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: Some(vec![]),
@@ -711,7 +711,7 @@ fn ket_check_ket_land_and_land_ops_reject_no_write_down_violations() {
                 node_id: opaque_id,
                 new_body: opaque_node.body,
                 new_edges: vec![Edge {
-                    to: "fn_public_api_greet".to_string(),
+                    to: "fn_public_api_greet".into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: Some(vec![]),

@@ -437,7 +437,7 @@ impl WitnessIndex {
                 && !node.is_opaque_scope()
                 && registry.may_discover_plugin_tests(&node.language)
             {
-                active_plugin_langs.insert(node.language.clone());
+                active_plugin_langs.insert(node.language.as_str().to_owned());
             }
             let Some(path) = node.file_path.as_deref() else {
                 continue;
@@ -720,7 +720,7 @@ impl WitnessIndex {
                     let Some(node) = node_opt else {
                         continue;
                     };
-                    if let Some(ts_srcs) = watch.ts_sources_by_watch_module.get(&node.module) {
+                    if let Some(ts_srcs) = watch.ts_sources_by_watch_module.get(node.module.as_str()) {
                         for src_id in ts_srcs {
                             sources_to_reresolve.insert(src_id.clone());
                         }
@@ -734,14 +734,14 @@ impl WitnessIndex {
                     }
                     if let Some(py_srcs) = watch
                         .py_sources_by_watch_symbol
-                        .get(&(node.module.clone(), node.name.clone()))
+                        .get(&(node.module.as_str().to_owned(), node.name.clone()))
                     {
                         for src_id in py_srcs {
                             sources_to_reresolve.insert(src_id.clone());
                         }
                     }
                     if registry.may_discover_plugin_tests(&node.language) {
-                        affected_plugin_langs.insert(node.language.clone());
+                        affected_plugin_langs.insert(node.language.as_str().to_owned());
                     }
                 }
 
@@ -2667,7 +2667,7 @@ fn collect_body_ref_deps(node: &SemanticNode) -> Vec<NodeId> {
     if node.is_span_indexed() {
         for span in &node.symbol_spans {
             if let SymbolRefTarget::Node { node_id } = &span.target {
-                deps.insert(node_id.clone());
+                deps.insert(node_id.as_str().to_owned());
             }
         }
     }
@@ -2709,7 +2709,7 @@ fn extract_rust_source_record(
         static_targets_set.insert(node.id.clone());
     }
     if node.kind == NodeKind::Function {
-        static_targets_set.extend(node.edges.iter().map(|e| e.to.clone()));
+        static_targets_set.extend(node.edges.iter().map(|e| e.to.as_str().to_owned()));
     }
     let static_direct_targets: Vec<NodeId> = static_targets_set.into_iter().collect();
 
@@ -3092,7 +3092,7 @@ fn discover_plugin_bucket(
         for case in &cases {
             if let Some(node) = graph.get_node(&case.node_id) {
                 for edge in &node.edges {
-                    ref_deps.insert(edge.to.clone());
+                    ref_deps.insert(edge.to.as_str().to_owned());
                 }
                 for dep in collect_body_ref_deps(node) {
                     ref_deps.insert(dep);
@@ -3327,11 +3327,11 @@ mod tests {
     ) -> SemanticNode {
         SemanticNode {
             id: id.to_string(),
-            module: module.to_string(),
+            module: module.into(),
             kind,
             name: name.to_string(),
-            language: language.to_string(),
-            file_path: Some(file_path.to_string()),
+            language: language.into(),
+            file_path: Some(file_path.into()),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -3345,7 +3345,7 @@ mod tests {
             },
             body: body.to_string(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: Vec::new(),
             span_indexed: false,
             assumptions: Vec::new(),
@@ -3439,13 +3439,13 @@ mod tests {
             start: 31,
             end: 38,
             target: SymbolRefTarget::Node {
-                node_id: "rs_fn_compute".to_string(),
+                node_id: "rs_fn_compute".into(),
             },
             kind: SymbolSpanKind::Reference,
             binding_mode: SpanBindingMode::Direct,
         }];
         rs_test.edges.push(Edge {
-            to: "rs_fn_helper".to_string(),
+            to: "rs_fn_helper".into(),
             kind: EdgeKind::Calls,
         });
         graph.upsert_node(rs_test);
@@ -3628,7 +3628,7 @@ mod tests {
             .id
             .clone();
         let mut renamed_test = graph.get_node(&ts_test_id).unwrap().clone();
-        renamed_test.file_path = Some("src/app.txt".to_string());
+        renamed_test.file_path = Some("src/app.txt".into());
         graph.upsert_node(renamed_test);
         graph.remove_node(&blood_test_id);
         decoded.update_from_diff(&prev, &graph, &registry).unwrap();

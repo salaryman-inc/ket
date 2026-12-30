@@ -325,7 +325,7 @@ pub(super) fn inspect(
                                     (n.language == *id
                                         || n.language
                                             .starts_with(ket_lang::plugin::resource::PREFIX))
-                                        && n.file_path.as_ref() == Some(&rel)
+                                        && n.file_path.as_deref() == Some(rel.as_str())
                                 })
                             })
                         }) =>

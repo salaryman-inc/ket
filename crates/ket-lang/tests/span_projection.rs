@@ -2025,7 +2025,7 @@ fn ts_and_rust_incremental_legacy_fallback_and_repeated_projection_invariants() 
             }
             layout.header_sep = None;
             if let Some(suf) = layout.file_suffix.take() {
-                layout.suffix = suf;
+                layout.suffix = suf.to_string();
             }
             layout.node_projection_digest = None;
             for dep in &mut layout.import_deps {

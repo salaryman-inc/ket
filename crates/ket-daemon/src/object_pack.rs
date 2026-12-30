@@ -9,8 +9,8 @@
 
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{
-    hash_contract, prehash_semantic_node, GraphAuxMeta, PrehashedMerkleEntry, SemanticGraph,
-    SemanticNode,
+    hash_contract_bytes, prehash_semantic_node, GraphAuxMeta, PrehashedMerkleEntry,
+    ScopedNodeInterner, SemanticGraph, SemanticNode, SharedStr,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -121,11 +121,31 @@ pub(crate) struct KpackDirectLayout {
     pub(crate) node_locs: Vec<crate::graph_store::NodeLocEntry>,
 }
 
+/// Controls which per-node header metadata [`build_and_write_object_pack`] produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackHeaderMode {
+    /// Do not compute contract hashes or headers (e.g., GC repackaging).
+    None,
+    /// Return raw `SHA-384` contract and blob digests indexed into the input slice.
+    CompactHashes,
+    /// Materialize full hex-encoded [`NodeHeader`] entries.
+    FullHeaders,
+}
+
+/// Raw `SHA-384` digests for a single node packed by [`build_and_write_object_pack`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedNodeHashes {
+    pub(crate) node_idx: usize,
+    pub(crate) contract_sha384: [u8; 48],
+    pub(crate) blob_sha384: [u8; 48],
+}
+
 /// Result returned when building and durably publishing an object packfile.
 #[derive(Debug)]
 pub(crate) struct WrittenObjectPack {
     pub(crate) pack_id: String,
     pub(crate) headers: Vec<NodeHeader>,
+    pub(crate) compact_hashes: Vec<PackedNodeHashes>,
     pub(crate) entry_count: usize,
     pub(crate) bytes_written: usize,
     pub(crate) direct_layout: KpackDirectLayout,
@@ -635,8 +655,8 @@ fn estimated_node_bytes(node: &SemanticNode) -> usize {
         160 + l.prefix.len()
             + l.suffix.len()
             + l.file_header.as_ref().map_or(0, String::len)
-            + l.header_sep.as_ref().map_or(0, String::len)
-            + l.file_suffix.as_ref().map_or(0, String::len)
+            + l.header_sep.as_ref().map_or(0, SharedStr::len)
+            + l.file_suffix.as_ref().map_or(0, SharedStr::len)
             + l.module_node_ids.len() * 48
             + l.import_deps.len() * 140
     });
@@ -648,17 +668,26 @@ fn estimated_node_bytes(node: &SemanticNode) -> usize {
         + layout_est
 }
 
+struct PreparedEntry {
+    index: IndexEntry,
+    node_idx: usize,
+    header: Option<NodeHeader>,
+    compact_hash: Option<PackedNodeHashes>,
+}
+
 struct PreparedBlock {
     compressed: Vec<u8>,
     uncompressed_len: u32,
-    entries: Vec<(IndexEntry, NodeHeader)>,
+    entries: Vec<PreparedEntry>,
 }
 
-fn partition_nodes_into_blocks<'a>(nodes: &'a [&'a SemanticNode]) -> Vec<&'a [&'a SemanticNode]> {
+fn partition_nodes_into_blocks<'a>(
+    nodes: &'a [(usize, &'a SemanticNode)],
+) -> Vec<&'a [(usize, &'a SemanticNode)]> {
     let mut slices = Vec::new();
     let mut start = 0usize;
     let mut acc = 0usize;
-    for (idx, node) in nodes.iter().enumerate() {
+    for (idx, (_, node)) in nodes.iter().enumerate() {
         let est = estimated_node_bytes(node);
         if idx > start && acc + est > TARGET_BLOCK_BYTES {
             slices.push(&nodes[start..idx]);
@@ -674,12 +703,13 @@ fn partition_nodes_into_blocks<'a>(nodes: &'a [&'a SemanticNode]) -> Vec<&'a [&'
 }
 
 fn build_block_slice_with_buf(
-    slice: &[&SemanticNode],
+    slice: &[(usize, &SemanticNode)],
+    header_mode: PackHeaderMode,
     raw_buf: &mut Vec<u8>,
 ) -> Result<PreparedBlock, String> {
     raw_buf.clear();
     let mut entries = Vec::with_capacity(slice.len());
-    for &node in slice {
+    for &(node_idx, node) in slice {
         let offset = raw_buf.len();
         if ket_lang::legacy_binary_asset_digest(node).is_some() {
             serde_json::to_writer(&mut *raw_buf, &ContentObjectStore::stored_node(node))
@@ -693,24 +723,40 @@ fn build_block_slice_with_buf(
         let offset_u32 = u32::try_from(offset)
             .map_err(|_| format!("Block overflow serializing node {}", node.id))?;
         let sha384: [u8; 48] = fast_sha384(raw_slice);
-        let header = NodeHeader {
-            id: node.id.clone(),
-            module: node.module.clone(),
-            name: node.name.clone(),
-            kind: node.kind.clone(),
-            language: node.language.clone(),
-            contract_hash: hash_contract(&node.contract),
-            blob_hash: hex::encode(sha384),
+        let (header, compact_hash) = match header_mode {
+            PackHeaderMode::None => (None, None),
+            PackHeaderMode::CompactHashes => (
+                None,
+                Some(PackedNodeHashes {
+                    node_idx,
+                    contract_sha384: hash_contract_bytes(&node.contract),
+                    blob_sha384: sha384,
+                }),
+            ),
+            PackHeaderMode::FullHeaders => (
+                Some(NodeHeader {
+                    id: node.id.clone(),
+                    module: node.module.to_string(),
+                    name: node.name.clone(),
+                    kind: node.kind.clone(),
+                    language: node.language.to_string(),
+                    contract_hash: hex::encode(hash_contract_bytes(&node.contract)),
+                    blob_hash: hex::encode(sha384),
+                }),
+                None,
+            ),
         };
-        entries.push((
-            IndexEntry {
+        entries.push(PreparedEntry {
+            index: IndexEntry {
                 sha384,
                 block_idx: 0,
                 offset_in_block: offset_u32,
                 raw_len,
             },
+            node_idx,
             header,
-        ));
+            compact_hash,
+        });
     }
     let uncompressed_len = u32::try_from(raw_buf.len())
         .map_err(|_| "Uncompressed object pack block exceeds u32".to_string())?;
@@ -766,10 +812,11 @@ impl<W: Write> HashingWriter<W> {
 pub(crate) fn build_and_write_object_pack(
     packs_dir: &Path,
     nodes: &[&SemanticNode],
+    header_mode: PackHeaderMode,
 ) -> Result<WrittenObjectPack, String> {
     let t_sort = std::time::Instant::now();
-    let mut ordered_nodes: Vec<&SemanticNode> = nodes.to_vec();
-    ordered_nodes.sort_unstable_by(|a, b| {
+    let mut ordered_nodes: Vec<(usize, &SemanticNode)> = nodes.iter().copied().enumerate().collect();
+    ordered_nodes.sort_unstable_by(|(_, a), (_, b)| {
         (
             a.module.as_str(),
             a.file_path.as_deref().unwrap_or(""),
@@ -796,7 +843,7 @@ pub(crate) fn build_and_write_object_pack(
         let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
         slices
             .iter()
-            .map(|s| build_block_slice_with_buf(s, &mut raw_buf))
+            .map(|s| build_block_slice_with_buf(s, header_mode, &mut raw_buf))
             .collect::<Result<Vec<_>, _>>()?
     } else {
         let chunk_size = slices.len().div_ceil(workers);
@@ -808,7 +855,7 @@ pub(crate) fn build_and_write_object_pack(
                         let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
                         worker_slices
                             .iter()
-                            .map(|s| build_block_slice_with_buf(s, &mut raw_buf))
+                            .map(|s| build_block_slice_with_buf(s, header_mode, &mut raw_buf))
                             .collect::<Result<Vec<_>, _>>()
                     })
                 })
@@ -835,7 +882,16 @@ pub(crate) fn build_and_write_object_pack(
 
     let mut block_metas = Vec::with_capacity(block_count);
     let mut index_entries = Vec::with_capacity(total_entries);
-    let mut headers = Vec::with_capacity(total_entries);
+    let mut headers = if header_mode == PackHeaderMode::FullHeaders {
+        Vec::with_capacity(total_entries)
+    } else {
+        Vec::new()
+    };
+    let mut compact_hashes = if header_mode == PackHeaderMode::CompactHashes {
+        Vec::with_capacity(total_entries)
+    } else {
+        Vec::new()
+    };
     let mut node_locs = Vec::with_capacity(total_entries);
 
     let mut cur_offset = HEADER_LEN as u64;
@@ -848,17 +904,22 @@ pub(crate) fn build_and_write_object_pack(
             uncompressed_len: block.uncompressed_len,
         });
         cur_offset += u64::from(compressed_len);
-        for (mut entry, header) in std::mem::take(&mut block.entries) {
-            entry.block_idx = block_idx as u32;
+        for mut prepared in std::mem::take(&mut block.entries) {
+            prepared.index.block_idx = block_idx as u32;
             node_locs.push(crate::graph_store::NodeLocEntry {
-                node_id: header.id.clone(),
-                block_idx: entry.block_idx,
-                offset_in_block: entry.offset_in_block,
-                raw_len: entry.raw_len,
-                sha384: entry.sha384,
+                node_id: nodes[prepared.node_idx].id.clone(),
+                block_idx: prepared.index.block_idx,
+                offset_in_block: prepared.index.offset_in_block,
+                raw_len: prepared.index.raw_len,
+                sha384: prepared.index.sha384,
             });
-            index_entries.push(entry);
-            headers.push(header);
+            index_entries.push(prepared.index);
+            if let Some(header) = prepared.header {
+                headers.push(header);
+            }
+            if let Some(ch) = prepared.compact_hash {
+                compact_hashes.push(ch);
+            }
         }
     }
 
@@ -969,6 +1030,7 @@ pub(crate) fn build_and_write_object_pack(
     Ok(WrittenObjectPack {
         pack_id,
         headers,
+        compact_hashes,
         entry_count,
         bytes_written,
         direct_layout: KpackDirectLayout {
@@ -1012,7 +1074,7 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
     let blocks_ref = blocks.as_slice();
     let per_block_ref = per_block.as_slice();
 
-    let decode_block_idx = |block_idx: usize| -> Result<Vec<Arc<SemanticNode>>, String> {
+    let decode_block_idx = |block_idx: usize, interner: &mut ScopedNodeInterner| -> Result<Vec<Arc<SemanticNode>>, String> {
         let meta = blocks_ref[block_idx];
         let start = meta.file_offset as usize;
         let end = start + meta.compressed_len as usize;
@@ -1025,6 +1087,7 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
             let mut node: SemanticNode = serde_json::from_slice(&raw_block[s..e])
                 .map_err(|err| format!("Corrupt packed node in {}: {err}", path.display()))?;
             crate::object_store::compact_node(&mut node);
+            interner.intern_node(&mut node);
             out.push(Arc::new(node));
         }
         Ok(out)
@@ -1035,9 +1098,10 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
     let (hash_ok, decoded) = std::thread::scope(|scope| {
         let hash_handle = scope.spawn(move || fast_sha384(hashed_prefix) == footer_sha384);
         let decoded = if workers == 1 {
+            let mut interner = ScopedNodeInterner::new();
             let mut all = Vec::with_capacity(entry_count);
             for idx in 0..block_count {
-                all.extend(decode_block_idx(idx)?);
+                all.extend(decode_block_idx(idx, &mut interner)?);
             }
             Ok::<_, String>(all)
         } else {
@@ -1045,6 +1109,7 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(move || {
+                        let mut interner = ScopedNodeInterner::new();
                         let mut part = Vec::new();
                         loop {
                             let start = next_ref.fetch_add(4, Ordering::Relaxed);
@@ -1053,7 +1118,7 @@ pub(crate) fn read_all_nodes_from_pack_parallel(
                             }
                             let end = (start + 4).min(block_count);
                             for idx in start..end {
-                                part.extend(decode_block_idx(idx)?);
+                                part.extend(decode_block_idx(idx, &mut interner)?);
                             }
                         }
                         Ok::<_, String>(part)
@@ -1253,6 +1318,7 @@ where
             let mut local_buckets: Vec<Vec<PrehashedMerkleEntry<SemanticNode>>> =
                 (0..256).map(|_| Vec::new()).collect();
             let mut local_aux = GraphAuxMeta::default();
+            let mut interner = ScopedNodeInterner::new();
             let mut scratch = Vec::with_capacity(8192);
             let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
             let mut raw_block = Vec::with_capacity(TARGET_BLOCK_BYTES + 64 * 1024);
@@ -1283,6 +1349,7 @@ where
                                 format!("Corrupt packed node in {}: {err}", path.display())
                             })?;
                         crate::object_store::compact_node(&mut node);
+                        interner.intern_node(&mut node);
                         let node = hydrate_ref(node)?;
                         let (_, entry) =
                             prehash_semantic_node(Arc::new(node), &mut scratch, fast_sha512);

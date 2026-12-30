@@ -130,7 +130,7 @@ pub(crate) fn attach_rust_source_layouts(
     let mut used_ids = BTreeSet::new();
     for n in nodes.iter() {
         for e in &n.edges {
-            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(&e.to) {
+            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(e.to.as_str()) {
                 if target_mod != module {
                     used_ids.insert(id.clone());
                 }
@@ -156,15 +156,18 @@ pub(crate) fn attach_rust_source_layouts(
         imported_node_ids.insert(id.clone());
         let alias = (local_name != sym_name).then(|| local_name.clone());
         dep_set.insert(SourceImportDep {
-            node_id: id.clone(),
-            module: target_mod.clone(),
-            file_path: Some(fp.clone()),
+            node_id: ket_core::SharedStr::new(id),
+            module: ket_core::SharedStr::new(target_mod),
+            file_path: Some(ket_core::SharedStr::new(fp)),
             name: sym_name.clone(),
             kind: kind.clone(),
             used: used_ids.contains(id),
             target_is_body_only: false,
             local_name: alias,
-            specifier: Some(format!("crate::{}", mod_path.replace("__", "::"))),
+            specifier: Some(ket_core::SharedStr::from(format!(
+                "crate::{}",
+                mod_path.replace("__", "::")
+            ))),
             is_type_only: false,
             is_default: false,
         });
@@ -176,9 +179,9 @@ pub(crate) fn attach_rust_source_layouts(
         if let Some((id, target_mod, kind, fp, sym_name)) = resolved_targets.get(used_id) {
             if target_mod != module {
                 dep_set.insert(SourceImportDep {
-                    node_id: id.clone(),
-                    module: target_mod.clone(),
-                    file_path: Some(fp.clone()),
+                    node_id: ket_core::SharedStr::new(id),
+                    module: ket_core::SharedStr::new(target_mod),
+                    file_path: Some(ket_core::SharedStr::new(fp)),
                     name: sym_name.clone(),
                     kind: kind.clone(),
                     used: true,
@@ -229,10 +232,11 @@ pub(crate) fn attach_rust_source_layouts(
     };
 
     let file_header = source[..header_end].to_string();
-    let header_sep = source[header_end..attached_starts[0]].to_string();
-    let file_suffix = source[offsets[total - 1].2..].to_string();
+    let header_sep = ket_core::SharedStr::new(&source[header_end..attached_starts[0]]);
+    let file_suffix = ket_core::SharedStr::new(&source[offsets[total - 1].2..]);
 
-    let module_node_ids: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+    let module_node_ids: Vec<ket_core::SharedStr> =
+        nodes.iter().map(|n| ket_core::SharedStr::new(&n.id)).collect();
     let node_refs: Vec<&SemanticNode> = nodes.iter().collect();
     let projection_digest = compute_module_projection_digest(&node_refs);
 
@@ -253,8 +257,8 @@ pub(crate) fn attach_rust_source_layouts(
                 file_header: Some(file_header.clone()),
                 header_sep: Some(header_sep.clone()),
                 file_suffix: Some(file_suffix.clone()),
-                module: Some(module.to_owned()),
-                file_path: Some(rel.to_owned()),
+                module: Some(node.module.clone()),
+                file_path: node.file_path.clone().or_else(|| Some(ket_core::SharedStr::new(rel))),
                 module_node_ids: module_node_ids.clone(),
                 import_deps: import_deps.clone(),
                 projection_digest: Some(projection_digest.clone()),
@@ -1153,7 +1157,7 @@ fn try_project_legacy_pr321_rust(
                 && target.module != module
             {
                 current_used_deps.insert(SourceImportDep {
-                    node_id: target.id.clone(),
+                    node_id: ket_core::SharedStr::new(&target.id),
                     module: target.module.clone(),
                     file_path: target.file_path.clone(),
                     name: target.name.clone(),
@@ -1182,7 +1186,7 @@ fn try_project_legacy_pr321_rust(
                     && target.module != module
                 {
                     current_used_deps.insert(SourceImportDep {
-                        node_id: target.id.clone(),
+                        node_id: ket_core::SharedStr::new(&target.id),
                         module: target.module.clone(),
                         file_path: target.file_path.clone(),
                         name: target.name.clone(),
@@ -1234,8 +1238,10 @@ fn try_project_legacy_pr321_rust(
                         && n.body.is_char_boundary(span.end)
                         && &n.body[span.start..span.end] != target.name.as_str()
                     {
-                        preserved_aliases
-                            .insert(node_id.clone(), n.body[span.start..span.end].to_string());
+                        preserved_aliases.insert(
+                            node_id.to_string(),
+                            n.body[span.start..span.end].to_string(),
+                        );
                     }
                 }
             }
@@ -1423,7 +1429,7 @@ pub(crate) fn try_project_incremental_rust_module(
             any_import_change = true;
             break;
         };
-        let now_used = current_targets.contains_key(&dep.node_id);
+        let now_used = current_targets.contains_key(dep.node_id.as_str());
         if target.language != "rs"
             || target.module != dep.module
             || target.file_path != dep.file_path
@@ -1465,7 +1471,7 @@ pub(crate) fn try_project_incremental_rust_module(
                 continue;
             }
             if let Some(target) = graph.get_node(&dep.node_id) {
-                let now_used = current_targets.contains_key(&dep.node_id);
+                let now_used = current_targets.contains_key(dep.node_id.as_str());
                 let removed = target.module == module
                     || (dep.used && !now_used)
                     || (!dep.used
@@ -1482,13 +1488,13 @@ pub(crate) fn try_project_incremental_rust_module(
 
         for dep in &head_layout.import_deps {
             let target = graph.get_node(&dep.node_id);
-            let now_used = current_targets.contains_key(&dep.node_id);
+            let now_used = current_targets.contains_key(dep.node_id.as_str());
             let Some(ref spec) = dep.specifier else {
                 if now_used {
                     if let Some(t) = target {
                         if t.module != dep.module {
                             qualified_mod_moves.insert(
-                                dep.node_id.clone(),
+                                dep.node_id.to_string(),
                                 (rust_mod_path(&dep.module), rust_mod_path(&t.module)),
                             );
                         }
@@ -1499,7 +1505,7 @@ pub(crate) fn try_project_incremental_rust_module(
 
             let orig_local = dep.local_name.clone().unwrap_or_else(|| dep.name.clone());
             let key = RustUseKey {
-                specifier: spec.clone(),
+                specifier: spec.to_string(),
                 orig_name: dep.name.clone(),
                 local_name: orig_local.clone(),
             };
@@ -1520,8 +1526,8 @@ pub(crate) fn try_project_incremental_rust_module(
                 continue;
             }
 
-            if !covered_target_ids.insert(dep.node_id.clone()) {
-                multi_binding_ids.insert(dep.node_id.clone());
+            if !covered_target_ids.insert(dep.node_id.to_string()) {
+                multi_binding_ids.insert(dep.node_id.to_string());
             }
 
             if t.module != dep.module || t.file_path != dep.file_path {
@@ -1535,7 +1541,7 @@ pub(crate) fn try_project_incremental_rust_module(
                     None
                 };
                 if let Some(ref alias) = new_alias {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(
                     key,
@@ -1555,7 +1561,7 @@ pub(crate) fn try_project_incremental_rust_module(
                     None
                 };
                 if let Some(ref alias) = keep_alias {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(
                     key,
@@ -1566,7 +1572,7 @@ pub(crate) fn try_project_incremental_rust_module(
                 );
             } else {
                 if let Some(ref alias) = dep.local_name {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(key, LeafAction::Keep);
             }
@@ -1606,7 +1612,7 @@ pub(crate) fn try_project_incremental_rust_module(
         for dep in &head_layout.import_deps {
             if let Some(ref alias) = dep.local_name {
                 if deps_by_node.get(dep.node_id.as_str()).map_or(0, Vec::len) == 1 {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
             }
         }

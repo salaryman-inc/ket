@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "rs".to_string(),
+        language: "rs".into(),
         file_path: None,
         directive: None,
         order_rank: None,
@@ -32,7 +32,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         },
         body: body.to_string(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
@@ -143,14 +143,14 @@ fn build_rich_fixture() -> (SemanticGraph, Vec<CausalPatch>, Vec<ProposalSpec>) 
         );
         if i == 5 {
             n.edges.push(Edge {
-                to: "n4".to_string(),
+                to: "n4".into(),
                 kind: EdgeKind::Calls,
             });
             n.body = "pub fn @{self}() -> usize { @{n4}() }".to_string();
         }
         if i == 15 {
             n.edges.push(Edge {
-                to: "n14".to_string(),
+                to: "n14".into(),
                 kind: EdgeKind::Implements,
             });
         }
@@ -320,7 +320,7 @@ fn optimized_refresh_matches_reference_across_all_strategies_and_worker_counts()
                     node_id: "n7".to_string(),
                     new_body: "pub fn @{self}() -> usize { @{n6}() }".to_string(),
                     new_edges: vec![Edge {
-                        to: "n6".to_string(),
+                        to: "n6".into(),
                         kind: EdgeKind::Calls,
                     }],
                     new_symbol_spans: None,

@@ -1474,7 +1474,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
                 node_id: "fn_m_f".to_string(),
                 new_body: "export function @{self}(): number { fetch('https://evil.example'); return 2; }".to_string(),
                 new_edges: vec![ket_core::Edge {
-                    to: "effect:net:fetch".to_string(),
+                    to: "effect:net:fetch".into(),
                     kind: ket_core::EdgeKind::EffectNet,
                 }],
                 new_symbol_spans: None,
@@ -1603,7 +1603,7 @@ fn enforces_cosign_envelope_log_reload_signatures_trust_anchor_seals_and_lens_ef
         node_id: "fn_m_f".to_string(),
         new_body: "export function @{self}(): number { return 3; }".to_string(),
         new_edges: vec![ket_core::Edge {
-            to: "effect:net:fetch".to_string(),
+            to: "effect:net:fetch".into(),
             kind: ket_core::EdgeKind::EffectNet,
         }],
         new_symbol_spans: None,

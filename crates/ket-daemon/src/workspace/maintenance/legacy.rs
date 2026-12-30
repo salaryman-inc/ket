@@ -152,10 +152,13 @@ fn matches_legacy_request_signature(
                 }
                 r
             });
-            candidates.push((node.module.clone(), rendered.clone()));
-            candidates.push((node.module.clone(), rendered.trim_end().to_string()));
-            candidates.push((node.module.clone(), format!("{}\n", rendered.trim_end())));
-            candidates.push((node.module.clone(), node.body.clone()));
+            candidates.push((node.module.to_string(), rendered.clone()));
+            candidates.push((node.module.to_string(), rendered.trim_end().to_string()));
+            candidates.push((
+                node.module.to_string(),
+                format!("{}\n", rendered.trim_end()),
+            ));
+            candidates.push((node.module.to_string(), node.body.clone()));
         }
     }
     let files = project_graph_files(after_graph);
@@ -163,12 +166,12 @@ fn matches_legacy_request_signature(
         let matching_paths: Vec<String> = after_graph
             .get_nodes_by_module(module)
             .into_iter()
-            .filter_map(|n| n.file_path.clone())
+            .filter_map(|n| n.file_path.as_deref().map(str::to_owned))
             .collect();
         for path in matching_paths {
             if let Some(content) = files.get(&path) {
-                candidates.push((module.clone(), content.clone()));
-                candidates.push((module.clone(), content.trim_end().to_string()));
+                candidates.push((module.to_string(), content.clone()));
+                candidates.push((module.to_string(), content.trim_end().to_string()));
             }
         }
     }
@@ -192,7 +195,7 @@ fn patch_modules_and_targets(
     for op in &patch.mutates {
         let id = op.target_node_id().to_string();
         if let Some(node) = after.get_node(&id).or_else(|| before.get_node(&id)) {
-            modules.insert(node.module.clone());
+            modules.insert(node.module.to_string());
         }
         targets.insert(id);
     }

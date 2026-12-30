@@ -383,7 +383,7 @@ fn legacy_sha384_inline_blob_checkpoints_and_logs_remain_backward_compatible() {
         },
         body: legacy_body,
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],

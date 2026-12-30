@@ -393,7 +393,7 @@ impl KetWorkspaceServer {
                     Some("remote_sync")
                 } else if rules
                     .independent_resolver_modules
-                    .contains(&sup.base.module)
+                    .contains(sup.base.module.as_str())
                     || rules
                         .independent_resolver_tracks
                         .contains(&state.target_track)

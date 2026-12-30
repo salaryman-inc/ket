@@ -7,7 +7,7 @@ use super::search_index::{
     NONE_IDX, SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD, SEARCH_ZSTD_LEVEL,
 };
 use crate::graph_store::{ByteLruCache, PositionalFile};
-use ket_core::NodeId;
+use ket_core::{ArenaSpan, CompactStrArena, CompactStrArenaBuilder, NodeId};
 use ket_crypto::fast_sha256;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use std::collections::BTreeMap;
@@ -188,13 +188,13 @@ struct SectionDesc {
     sha256: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct DocBlockDesc {
     first_doc_id: u32,
     doc_count: u32,
-    first_module_raw: String,
-    first_name: String,
-    first_node_id: String,
+    first_module_raw: ArenaSpan,
+    first_name: ArenaSpan,
+    first_node_id: ArenaSpan,
     desc: SectionDesc,
 }
 
@@ -232,6 +232,7 @@ pub(super) struct BackedBaseSegment {
     file_count: usize,
     modules_section: Option<SectionDesc>,
     files_section: Option<SectionDesc>,
+    doc_dir_arena: CompactStrArena,
     doc_blocks: Vec<DocBlockDesc>,
     trigram_blocks: Vec<TrigramBlockDesc>,
     modules_cache: OnceLock<Arc<LoadedModules>>,
@@ -243,7 +244,9 @@ pub(super) struct BackedBaseSegment {
 impl BackedBaseSegment {
     #[cfg(test)]
     pub(super) fn approx_memory_bytes(&self) -> usize {
-        let dir_bytes = self.doc_blocks.len() * 128 + self.trigram_blocks.len() * 64;
+        let dir_bytes = self.doc_dir_arena.byte_len()
+            + self.doc_blocks.len() * std::mem::size_of::<DocBlockDesc>()
+            + self.trigram_blocks.len() * 64;
         let mod_bytes = self.modules_cache.get().map_or(0, |m| {
             m.string_arena.len()
                 + m.modules.len() * std::mem::size_of::<ModuleBucket>()
@@ -407,9 +410,9 @@ impl BackedBaseSegment {
         }
         let pos = self.doc_blocks.partition_point(|b| {
             (
-                b.first_module_raw.as_str(),
-                b.first_name.as_str(),
-                b.first_node_id.as_str(),
+                self.doc_dir_arena.get(b.first_module_raw),
+                self.doc_dir_arena.get(b.first_name),
+                self.doc_dir_arena.get(b.first_node_id),
             ) <= (module, name, node_id)
         });
         if pos == 0 {
@@ -440,9 +443,9 @@ impl BackedBaseSegment {
         }
         let pos = self.doc_blocks.partition_point(|b| {
             (
-                b.first_module_raw.as_str(),
-                b.first_name.as_str(),
-                b.first_node_id.as_str(),
+                self.doc_dir_arena.get(b.first_module_raw),
+                self.doc_dir_arena.get(b.first_name),
+                self.doc_dir_arena.get(b.first_node_id),
             ) < (module, name, node_id)
         });
         if pos == 0 {
@@ -594,6 +597,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
 
     let doc_block_count = r.read_u32().ok()? as usize;
     let mut doc_blocks = Vec::with_capacity(doc_block_count.min(65_536));
+    let mut doc_dir_builder = CompactStrArenaBuilder::with_capacity(doc_block_count.min(65_536) * 96);
     let mut expected_doc_id = 0u32;
     for _ in 0..doc_block_count {
         let first_doc_id = r.read_u32().ok()?;
@@ -602,9 +606,9 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
             return None;
         }
         expected_doc_id = expected_doc_id.checked_add(block_doc_count)?;
-        let first_module_raw = r.read_string().ok()?;
-        let first_name = r.read_string().ok()?;
-        let first_node_id = r.read_string().ok()?;
+        let first_module_raw = doc_dir_builder.push(&r.read_string().ok()?).ok()?;
+        let first_name = doc_dir_builder.push(&r.read_string().ok()?).ok()?;
+        let first_node_id = doc_dir_builder.push(&r.read_string().ok()?).ok()?;
         let desc = read_section_desc(&mut r, data_start, file_len).ok()?;
         doc_blocks.push(DocBlockDesc {
             first_doc_id,
@@ -615,6 +619,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
             desc,
         });
     }
+    let doc_dir_arena = doc_dir_builder.finish();
     if expected_doc_id as usize != doc_count {
         return None;
     }
@@ -656,6 +661,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
         file_count,
         modules_section,
         files_section,
+        doc_dir_arena,
         doc_blocks,
         trigram_blocks,
         modules_cache: OnceLock::new(),

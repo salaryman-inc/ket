@@ -717,7 +717,11 @@ fn dispatch_value(
             let result = adapter.ingest_files(&root, &paths, &sources)?;
             let mut by_file: BTreeMap<String, Vec<SemanticNode>> = BTreeMap::new();
             for n in result.graph.nodes.values() {
-                let fp = n.file_path.clone().ok_or("Missing source path")?;
+                let fp = n
+                    .file_path
+                    .as_deref()
+                    .map(str::to_owned)
+                    .ok_or("Missing source path")?;
                 by_file.entry(fp).or_default().push(n.clone());
             }
             let per_file: Vec<Vec<SemanticNode>> = files

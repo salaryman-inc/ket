@@ -104,11 +104,11 @@ fn make_confidential_node(
 ) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "rs".to_string(),
-        file_path: Some(file_path.to_string()),
+        language: "rs".into(),
+        file_path: Some(file_path.into()),
         directive: None,
         order_rank: None,
         leading_trivia: None,
@@ -122,7 +122,7 @@ fn make_confidential_node(
         },
         body: body.to_string(),
         edges: Vec::new(),
-        external_imports: Vec::new(),
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: Vec::new(),
         span_indexed: false,
         assumptions: Vec::new(),

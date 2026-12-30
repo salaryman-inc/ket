@@ -139,7 +139,7 @@ pub(super) fn verify(
                     p.kind.blood()
                         && p.run_as_background_probe
                         && p.id == name
-                        && p.spec_files.first() == n.file_path.as_ref()
+                        && p.spec_files.first().map(String::as_str) == n.file_path.as_deref()
                 }) {
                     continue;
                 }

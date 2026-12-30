@@ -180,7 +180,7 @@ fn native_model_probe_spec_is_protected() {
         &CapabilityPolicy::default(),
         &patch,
         &tests.configured_spec_files(),
-        std::slice::from_ref(node.file_path.as_ref().unwrap()),
+        &[node.file_path.as_deref().unwrap().to_owned()],
     );
     assert!(matches!(
         decision,

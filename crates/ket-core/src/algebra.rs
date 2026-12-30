@@ -753,8 +753,8 @@ fn apply_operations(
                         if is_effect_edge(&e.kind) {
                             continue;
                         }
-                        if !graph.nodes.contains_key(&e.to) {
-                            dangling_targets.insert(e.to.clone());
+                        if !graph.nodes.contains_key(e.to.as_str()) {
+                            dangling_targets.insert(e.to.as_str().to_owned());
                         }
                     }
                     for target in dangling_targets {
@@ -775,14 +775,14 @@ fn apply_operations(
         for &(_, op) in &indexed_ops {
             match op {
                 GraphOp::AddNode { node } => {
-                    namespace_modules.insert(node.module.clone());
+                    namespace_modules.insert(node.module.as_str().to_owned());
                 }
                 GraphOp::MoveNode { target_module, .. } => {
                     namespace_modules.insert(target_module.clone());
                 }
                 GraphOp::RenameSymbol { node_id, .. } => {
                     if let Some(n) = graph.get_node(node_id) {
-                        namespace_modules.insert(n.module.clone());
+                        namespace_modules.insert(n.module.as_str().to_owned());
                     }
                 }
                 _ => {}

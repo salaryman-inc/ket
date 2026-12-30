@@ -737,14 +737,14 @@ pub fn validate_patch_info_flow(
         });
 
         for edge in op.edges() {
-            if let Some(&target_level) = restricted_nodes.get(&edge.to) {
+            if let Some(&target_level) = restricted_nodes.get(edge.to.as_str()) {
                 if !source_level.may_depend_on(target_level) {
                     violations.push(InfoFlowViolation {
                         kind: InfoFlowViolationKind::EdgeToRestrictedScope,
                         source_level,
                         target_level,
                         source_node_id: Some(op_target_id.to_string()),
-                        target_ref: edge.to.clone(),
+                        target_ref: edge.to.as_str().to_owned(),
                         message: format!(
                             "Information-flow violation (edge): node '{}' ({}) cannot add {:?} edge to {} node '{}'",
                             op_target_id,

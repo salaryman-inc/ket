@@ -183,7 +183,7 @@ fn signed_language_bundle_round_trip() {
         .graph
         .nodes
         .values()
-        .filter(|n| contract.manifest.contains_key(&n.language))
+        .filter(|n| contract.manifest.contains_key(n.language.as_str()))
     {
         assert_eq!(after.graph.get_node(&n.id).unwrap().body, n.body);
     }

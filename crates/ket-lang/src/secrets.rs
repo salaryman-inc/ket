@@ -551,10 +551,10 @@ fn collect_declared_env_contracts(
             let contract = meta.public_contract();
             let env_node = SemanticNode {
                 id: env_node_id.clone(),
-                module: "__env__".to_string(),
+                module: "__env__".into(),
                 kind: NodeKind::EnvVar,
                 name: meta.key_name.clone(),
-                language: "env".to_string(),
+                language: "env".into(),
                 file_path: None,
                 directive: None,
                 order_rank: None,
@@ -565,7 +565,7 @@ fn collect_declared_env_contracts(
                 contract: contract.clone(),
                 body: meta.redacted_schema_view(),
                 edges: vec![],
-                external_imports: vec![],
+                external_imports: ket_core::SharedExternalImports::empty(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
@@ -614,7 +614,7 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
         added_edges.push((
             source_asset_id,
             Edge {
-                to: env_id,
+                to: env_id.into(),
                 kind: EdgeKind::Implements,
             },
         ));
@@ -662,7 +662,7 @@ pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
                     added_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: decl.node_id.clone(),
+                            to: decl.node_id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
@@ -1168,12 +1168,12 @@ mod tests {
     fn code_node(id: &str, lang: &str, directive: Option<&str>, body: &str) -> SemanticNode {
         SemanticNode {
             id: id.to_string(),
-            module: "app".to_string(),
+            module: "app".into(),
             kind: NodeKind::Function,
             name: id.to_string(),
-            language: lang.to_string(),
-            file_path: Some(format!("src/{id}.{lang}")),
-            directive: directive.map(String::from),
+            language: lang.into(),
+            file_path: Some(format!("src/{id}.{lang}").into()),
+            directive: directive.map(ket_core::SharedStr::new),
             order_rank: None,
             leading_trivia: None,
             previous_names: vec![],
@@ -1186,7 +1186,7 @@ mod tests {
             },
             body: body.to_string(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],

@@ -209,7 +209,10 @@ where
         if let Some((kind, target)) = effect {
             self.edges_map.insert(
                 (target.clone(), format!("{kind:?}")),
-                Edge { to: target, kind },
+                Edge {
+                    to: ket_core::SharedStr::from(target),
+                    kind,
+                },
             );
         }
     }
@@ -278,11 +281,12 @@ where
             } else {
                 EdgeKind::Reads
             };
+            let shared_tid = ket_core::SharedStr::new(&tid);
             self.spans.push(SymbolSpanRef {
                 start,
                 end,
                 target: SymbolRefTarget::Node {
-                    node_id: tid.clone(),
+                    node_id: shared_tid.clone(),
                 },
                 kind: span_kind,
                 binding_mode,
@@ -290,7 +294,7 @@ where
             self.edges_map.insert(
                 (tid.clone(), format!("{edge_kind:?}")),
                 Edge {
-                    to: tid.clone(),
+                    to: shared_tid,
                     kind: edge_kind.clone(),
                 },
             );

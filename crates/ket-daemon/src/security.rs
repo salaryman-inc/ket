@@ -220,7 +220,8 @@ fn node_effect_signature(
 ) -> Option<NodeEffectSignature> {
     let node = node?;
     let has_env = !ket_lang::secrets::extract_env_var_refs(node).is_empty();
-    let is_sensitive = sensitive.contains(node.id.as_str()) || sensitive.contains(&node.module);
+    let is_sensitive =
+        sensitive.contains(node.id.as_str()) || sensitive.contains(node.module.as_str());
     let mut relevant: Vec<(String, EdgeKind)> = node
         .edges
         .iter()
@@ -238,7 +239,7 @@ fn node_effect_signature(
                     | EdgeKind::References
             )
         })
-        .map(|e| (e.to.clone(), e.kind.clone()))
+        .map(|e| (e.to.to_string(), e.kind.clone()))
         .collect();
     relevant.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -263,7 +264,7 @@ pub fn effects(graph: &SemanticGraph, sensitive: &BTreeSet<String>) -> EffectSna
             sources.insert(id);
             edges.insert((node.id.clone(), "EffectEnv".into(), String::new()));
         }
-        if sensitive.contains(id) || sensitive.contains(&node.module) {
+        if sensitive.contains(id) || sensitive.contains(node.module.as_str()) {
             sources.insert(id);
         }
         for e in &node.edges {
@@ -271,7 +272,7 @@ pub fn effects(graph: &SemanticGraph, sensitive: &BTreeSet<String>) -> EffectSna
                 e.kind,
                 EdgeKind::EffectNet | EdgeKind::EffectEnv | EdgeKind::EffectFs | EdgeKind::EffectDb
             ) {
-                edges.insert((node.id.clone(), format!("{:?}", e.kind), e.to.clone()));
+                edges.insert((node.id.clone(), format!("{:?}", e.kind), e.to.to_string()));
             }
             match e.kind {
                 EdgeKind::EffectNet => {

@@ -422,7 +422,7 @@ fn node(i: usize, module: &str) -> SemanticNode {
         },
         body: body(i),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],

@@ -1436,7 +1436,6 @@ impl BaseSegment {
         }
 
         struct RawDocInfo {
-            file_path: Option<String>,
             kind_bits: u32,
             scope_id: Option<String>,
             flags: u8,
@@ -1471,7 +1470,6 @@ impl BaseSegment {
                 }
             }
             let kind_bits = compute_kind_bits(node);
-            let file_path = effective_file_path(node);
 
             if let Ok(rendered) = render_safe_node_code_cow(node, graph) {
                 if !node.is_opaque_scope()
@@ -1490,7 +1488,6 @@ impl BaseSegment {
                 );
                 (
                     RawDocInfo {
-                        file_path,
                         kind_bits,
                         scope_id,
                         flags,
@@ -1503,7 +1500,6 @@ impl BaseSegment {
                 tg_scratch.clear();
                 (
                     RawDocInfo {
-                        file_path,
                         kind_bits,
                         scope_id,
                         flags,
@@ -1643,7 +1639,8 @@ impl BaseSegment {
         );
         let t_merge = std::time::Instant::now();
 
-        let mut mod_groups: BTreeMap<(String, String), (Vec<u32>, bool)> = BTreeMap::new();
+        let mut mod_groups: BTreeMap<(String, ket_core::SharedStr), (Vec<u32>, bool)> =
+            BTreeMap::new();
         let mut file_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut scope_intern: BTreeMap<String, u32> = BTreeMap::new();
         let mut opaque_scopes_set: BTreeSet<u32> = BTreeSet::new();
@@ -1653,46 +1650,70 @@ impl BaseSegment {
         let mut opaque_doc_count = 0u32;
 
         let mut doc_scope_idx: Vec<u32> = Vec::with_capacity(doc_count);
-        for (idx, (node, info)) in sorted_nodes.iter().zip(raw_docs.iter()).enumerate() {
-            let doc_id = idx as u32;
-            let mod_slash = node.module.replace("__", "/");
-            let needs_module_acl =
-                (info.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0;
-            let m_entry = mod_groups
-                .entry((mod_slash, node.module.clone()))
-                .or_insert_with(|| (Vec::new(), false));
-            m_entry.0.push(doc_id);
-            if needs_module_acl {
-                m_entry.1 = true;
-            }
-            if let Some(ref fp) = info.file_path {
-                file_groups.entry(fp.clone()).or_default().push(doc_id);
-            }
-            let s_idx = if let Some(ref sc) = info.scope_id {
-                let next_id = scope_intern.len() as u32;
-                let assigned = *scope_intern.entry(sc.clone()).or_insert(next_id);
-                if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
-                    opaque_scopes_set.insert(assigned);
-                } else if (info.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
-                    secret_scopes_set.insert(assigned);
+        let mut idx = 0usize;
+        while idx < doc_count {
+            let run_mod = &sorted_nodes[idx].module;
+            let run_start = idx;
+            let mut run_has_acl = false;
+            while idx < doc_count && sorted_nodes[idx].module == *run_mod {
+                let doc_id = idx as u32;
+                let node = &sorted_nodes[idx];
+                let info = &raw_docs[idx];
+                if (info.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0 {
+                    run_has_acl = true;
                 }
-                assigned
+                if let Some(fp) = ket_core::effective_file_path_for_node_cow(node) {
+                    if let Some(list) = file_groups.get_mut(fp.as_ref()) {
+                        list.push(doc_id);
+                    } else {
+                        file_groups.insert(fp.into_owned(), vec![doc_id]);
+                    }
+                }
+                let s_idx = if let Some(ref sc) = info.scope_id {
+                    let assigned = if let Some(&existing) = scope_intern.get(sc.as_str()) {
+                        existing
+                    } else {
+                        let next_id = scope_intern.len() as u32;
+                        scope_intern.insert(sc.clone(), next_id);
+                        next_id
+                    };
+                    if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                        opaque_scopes_set.insert(assigned);
+                    } else if (info.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
+                        secret_scopes_set.insert(assigned);
+                    }
+                    assigned
+                } else {
+                    NONE_IDX
+                };
+                if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                    opaque_doc_count += 1;
+                }
+                if (info.flags & FLAG_HAS_RENDER_ERROR) != 0 {
+                    render_error_docs.push(doc_id);
+                }
+                for target_id in &info.body_only_sig_refs {
+                    body_only_sig_dependents
+                        .entry(target_id.clone())
+                        .or_default()
+                        .push(node.id.clone());
+                }
+                doc_scope_idx.push(s_idx);
+                idx += 1;
+            }
+            let mod_slash = run_mod.replace("__", "/");
+            let dids: Vec<u32> = (run_start as u32..idx as u32).collect();
+            let entry = mod_groups
+                .entry((mod_slash, run_mod.clone()))
+                .or_insert_with(|| (Vec::new(), false));
+            if entry.0.is_empty() {
+                entry.0 = dids;
             } else {
-                NONE_IDX
-            };
-            if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
-                opaque_doc_count += 1;
+                entry.0.extend(dids);
             }
-            if (info.flags & FLAG_HAS_RENDER_ERROR) != 0 {
-                render_error_docs.push(doc_id);
+            if run_has_acl {
+                entry.1 = true;
             }
-            for target_id in &info.body_only_sig_refs {
-                body_only_sig_dependents
-                    .entry(target_id.clone())
-                    .or_default()
-                    .push(node.id.clone());
-            }
-            doc_scope_idx.push(s_idx);
         }
         for deps in body_only_sig_dependents.values_mut() {
             deps.sort_unstable();
@@ -1703,7 +1724,7 @@ impl BaseSegment {
             .keys()
             .map(|(mod_slash, raw_mod)| {
                 raw_mod.len()
-                    + if mod_slash == raw_mod {
+                    + if mod_slash.as_str() == raw_mod.as_str() {
                         0
                     } else {
                         mod_slash.len()
@@ -1729,7 +1750,7 @@ impl BaseSegment {
         for ((mod_slash, raw_mod), (dids, has_acl)) in mod_groups {
             let m_idx = modules.len() as u32;
             let (raw_off, raw_len) = intern_str(&mut string_arena, &raw_mod);
-            let (slash_off, slash_len) = if mod_slash == raw_mod {
+            let (slash_off, slash_len) = if mod_slash.as_str() == raw_mod.as_str() {
                 (raw_off, raw_len)
             } else {
                 intern_str(&mut string_arena, &mod_slash)
@@ -3133,7 +3154,7 @@ impl OverlayDoc {
         Ok(Self {
             insert_before_doc_id,
             node_id: node.id.clone(),
-            module: node.module.clone(),
+            module: node.module.as_str().to_owned(),
             name: node.name.clone(),
             file_path,
             kind_bits,
@@ -5421,11 +5442,11 @@ mod tests {
     ) -> SemanticNode {
         SemanticNode {
             id: id.to_string(),
-            module: module.to_string(),
+            module: module.into(),
             kind,
             name: name.to_string(),
-            language: language.to_string(),
-            file_path: file_path.map(str::to_string),
+            language: language.into(),
+            file_path: file_path.map(ket_core::SharedStr::new),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -5439,7 +5460,7 @@ mod tests {
             },
             body: body.to_string(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -5585,7 +5606,7 @@ mod tests {
             start: span_start,
             end: span_start + "computeRate".len(),
             target: SymbolRefTarget::Node {
-                node_id: "n_callee".to_string(),
+                node_id: "n_callee".into(),
             },
             kind: ket_core::SymbolSpanKind::default(),
             binding_mode: ket_core::SpanBindingMode::Direct,
@@ -5807,7 +5828,7 @@ mod tests {
             start,
             end: start + "missingRef".len(),
             target: SymbolRefTarget::Node {
-                node_id: "does_not_exist".to_string(),
+                node_id: "does_not_exist".into(),
             },
             kind: ket_core::SymbolSpanKind::default(),
             binding_mode: ket_core::SpanBindingMode::Direct,

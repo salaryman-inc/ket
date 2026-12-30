@@ -66,9 +66,9 @@ impl From<&SemanticNode> for Surface {
         let asset = n.kind == NodeKind::Asset;
         Self {
             name: n.name.clone(),
-            module: n.module.clone(),
-            file: n.file_path.clone(),
-            language: n.language.clone(),
+            module: n.module.as_str().to_owned(),
+            file: n.file_path.as_deref().map(str::to_owned),
+            language: n.language.as_str().to_owned(),
             kind: n.kind.clone(),
             sha512: asset.then(|| {
                 n.blob_ref.as_ref().map_or_else(
@@ -97,7 +97,7 @@ pub struct EdgeDelta {
 fn edges(n: Option<&SemanticNode>) -> BTreeSet<(EdgeKind, String)> {
     n.into_iter()
         .flat_map(|n| &n.edges)
-        .map(|e| (e.kind.clone(), e.to.clone()))
+        .map(|e| (e.kind.clone(), e.to.as_str().to_owned()))
         .collect()
 }
 
@@ -115,7 +115,7 @@ fn edge_delta(
                 kind: kind.clone(),
                 to: to.clone(),
                 target_kind: target.map(|t| t.kind.clone()),
-                target_language: target.map(|t| t.language.clone()),
+                target_language: target.map(|t| t.language.as_str().to_owned()),
             }
         })
         .collect()
@@ -256,7 +256,7 @@ pub fn diff_filtered<'a>(
         }
         if !a.into_iter().chain(b).any(|n| {
             query.module.as_ref().is_none_or(|m| m == &n.module)
-                && (query.file.is_none() || query.file == n.file_path)
+                && (query.file.is_none() || query.file.as_deref() == n.file_path.as_deref())
         }) {
             continue;
         }

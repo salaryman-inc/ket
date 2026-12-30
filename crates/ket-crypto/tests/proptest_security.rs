@@ -277,7 +277,7 @@ fn build_patch_log(specs: &[PatchSpec]) -> Vec<CausalPatch> {
             .map_or_default(|p_idx| vec![format!("p{p_idx}")]);
         let edges = s.edge_target.map_or_default(|t| {
             vec![Edge {
-                to: format!("n{t}"),
+                to: format!("n{t}").into(),
                 kind: EdgeKind::Calls,
             }]
         });
@@ -433,7 +433,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
             start: 0,
             end: 1,
             target: SymbolRefTarget::Node {
-                node_id: ref_id.clone(),
+                node_id: ref_id.as_str().into(),
             },
             kind: SymbolSpanKind::TypeReference,
             binding_mode: SpanBindingMode::Direct,
@@ -442,7 +442,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
         let (edges, body, spans, contract) = match s.ref_mode {
             0 => (
                 vec![Edge {
-                    to: ref_id,
+                    to: ref_id.into(),
                     kind: EdgeKind::Calls,
                 }],
                 "fn body() {}".to_string(),
@@ -451,7 +451,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
             ),
             1 => (
                 vec![Edge {
-                    to: ref_id,
+                    to: ref_id.into(),
                     kind: EdgeKind::Implements,
                 }],
                 "fn body() {}".to_string(),
@@ -486,10 +486,10 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
             0 => GraphOp::AddNode {
                 node: SemanticNode {
                     id: node_id,
-                    module,
+                    module: module.into(),
                     kind: NodeKind::Function,
                     name: format!("f{idx}"),
-                    language: "ts".to_string(),
+                    language: "ts".into(),
                     file_path: None,
                     directive: None,
                     order_rank: None,
@@ -500,7 +500,7 @@ fn build_rich_patch_log(specs: &[RichPatchSpec]) -> Vec<CausalPatch> {
                     contract,
                     body,
                     edges,
-                    external_imports: vec![],
+                    external_imports: ket_core::SharedExternalImports::default(),
                     span_indexed: spans.is_some(),
                     symbol_spans: spans.unwrap_or_default(),
                     assumptions: vec![],
@@ -834,13 +834,13 @@ proptest! {
         let mut edges = Vec::new();
         if adds_net {
             edges.push(Edge {
-                to: "effect::net".to_string(),
+                to: "effect::net".into(),
                 kind: EdgeKind::EffectNet,
             });
         }
         if adds_db {
             edges.push(Edge {
-                to: "effect::db".to_string(),
+                to: "effect::db".into(),
                 kind: EdgeKind::EffectDb,
             });
         }
