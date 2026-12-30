@@ -4,10 +4,12 @@
 use super::backend::{
     default_clone_backend, force_copy_env_enabled, CloneBackend, CloneFailureKind,
 };
+#[cfg(unix)]
+use super::containment::sync_directory;
 use super::containment::{
     apply_staged_file_permissions, apply_staged_path_permissions, canonicalize_safe_root,
     is_meta_link_or_reparse, is_same_file, open_source_nofollow,
-    reverify_destination_before_publish, sync_directory, sync_file,
+    reverify_destination_before_publish, sync_file,
     validate_and_prepare_destination, validate_source_file, verify_source_protected_immutable,
     OsVolumeDetector, VolumeDetector,
 };
@@ -171,6 +173,8 @@ fn publish_staged_file(
     overwrite: bool,
     sync_parent: bool,
 ) -> Result<(), MaterializationError> {
+    #[cfg(not(unix))]
+    let _ = sync_parent;
     reverify_destination_before_publish(canon_root, dest)?;
 
     if !overwrite {
@@ -186,6 +190,7 @@ fn publish_staged_file(
             Ok(()) => {
                 let _ = fs::remove_file(staged.path());
                 staged.disarm();
+                #[cfg(unix)]
                 if sync_parent {
                     if let Some(parent) = dest.parent() {
                         sync_directory(parent)?;
@@ -232,7 +237,7 @@ fn publish_staged_file(
                     && meta.permissions().readonly()
                 {
                     let mut perms = meta.permissions();
-                    perms.set_readonly(false);
+                    super::containment::clear_readonly_attribute(&mut perms);
                     let _ = fs::set_permissions(dest, perms);
                 }
             }
@@ -243,6 +248,7 @@ fn publish_staged_file(
     rename_res
         .map_err(|e| MaterializationError::from_io("publish_staged_file", Some(dest), &e))?;
     staged.disarm();
+    #[cfg(unix)]
     if sync_parent {
         if let Some(parent) = dest.parent() {
             sync_directory(parent)?;
@@ -749,6 +755,7 @@ impl FilesystemMaterializer {
         reverify_destination_before_publish(&dest.canon_root, &dest.target_path)?;
         match fs::remove_file(&dest.target_path) {
             Ok(()) => {
+                #[cfg(unix)]
                 if self.config.sync_on_publish {
                     sync_directory(&dest.parent_dir)?;
                 }

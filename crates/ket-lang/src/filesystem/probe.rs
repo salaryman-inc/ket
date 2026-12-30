@@ -285,7 +285,7 @@ fn verify_cloned_probe_isolation(
     if let Ok(meta) = fs::metadata(cloned_path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            super::containment::clear_readonly_attribute(&mut perms);
             let _ = fs::set_permissions(cloned_path, perms);
         }
     }

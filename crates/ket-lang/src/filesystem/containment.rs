@@ -712,7 +712,7 @@ pub fn apply_staged_file_permissions(
             .map_err(|e| MaterializationError::from_io("stat_staged_file", Some(path), &e))?
             .permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            clear_readonly_attribute(&mut perms);
             file.set_permissions(perms).map_err(|e| {
                 MaterializationError::from_io("clear_staged_readonly", Some(path), &e)
             })?;
@@ -755,7 +755,7 @@ pub fn apply_staged_path_permissions(
         }
         let mut perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            clear_readonly_attribute(&mut perms);
             fs::set_permissions(path, perms).map_err(|e| {
                 MaterializationError::from_io("clear_staged_readonly", Some(path), &e)
             })?;
@@ -947,7 +947,16 @@ pub fn verify_source_protected_immutable(
     }
 }
 
-/// Sync a directory to durable storage on Unix platforms (no-op on Windows).
+#[cfg(windows)]
+#[expect(
+    clippy::permissions_set_readonly_false,
+    reason = "Windows clears FILE_ATTRIBUTE_READONLY without changing ACLs. Unix uses explicit mode bits."
+)]
+pub(super) fn clear_readonly_attribute(perms: &mut fs::Permissions) {
+    perms.set_readonly(false);
+}
+
+/// Sync a directory to durable storage on Unix platforms.
 #[cfg(unix)]
 pub(crate) fn sync_directory(dir: &Path) -> Result<(), MaterializationError> {
     let file = File::open(dir)
@@ -963,11 +972,6 @@ pub(crate) fn sync_directory(dir: &Path) -> Result<(), MaterializationError> {
         file.sync_all()
             .map_err(|e| MaterializationError::from_io("sync_directory", Some(dir), &e))
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) const fn sync_directory(_dir: &Path) -> Result<(), MaterializationError> {
-    Ok(())
 }
 
 /// Sync a file handle to durable storage.
