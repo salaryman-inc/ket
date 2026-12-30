@@ -20,6 +20,7 @@ mod read;
 mod readonly;
 mod response;
 pub(crate) mod schema_change;
+mod search_index;
 mod secrets;
 mod superposition;
 mod media;
@@ -31,8 +32,9 @@ mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub(crate) use access::{policy_fingerprint, ReadAuthoritySnapshot};
 pub(crate) use discovery::{
-    build_explore_response, effective_file_path, execute_search, node_kind_str,
+    build_explore_response, effective_file_path, execute_search_with_index, node_kind_str,
 };
+pub(crate) use search_index::SearchIndexCache;
 pub(crate) use read::{
     classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
     reject_read, render_safe_node_code, resolve_symbol_alias, NodeReadAccess, ReadContextData,
@@ -2029,6 +2031,7 @@ pub struct KetWorkspaceServer {
     key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub last_phase_timings: ket_core::PhaseTimings,
+    pub(crate) search_index: SearchIndexCache,
 }
 
 impl KetWorkspaceServer {
@@ -2045,7 +2048,9 @@ impl KetWorkspaceServer {
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
-        Self::load_locked(source_dir, store, McpProfile::Full, None, &lock)
+        let mut ws = Self::load_locked(source_dir, store, McpProfile::Full, None, &lock)?;
+        ws.search_index = SearchIndexCache::new(None);
+        Ok(ws)
     }
 
     pub fn new_with_key_home(
@@ -2411,6 +2416,7 @@ impl KetWorkspaceServer {
             key_id: None,
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
             last_phase_timings: ket_core::PhaseTimings::default(),
+            search_index: SearchIndexCache::new(Some(ket_dir.join("search"))),
         };
 
         if let Some(st) = parsed_state {
@@ -7426,12 +7432,22 @@ impl KetWorkspaceServer {
                 self.last_phase_timings.access_check_us +=
                     ket_core::PhaseTimings::elapsed_us(access_start);
                 let frontier = self.repo.frontier_id();
-                let res = discovery::execute_search(
+                let res = discovery::execute_search_with_index(
                     &self.repo.graph,
                     &frontier,
                     actor_policy.as_ref(),
                     args,
+                    Some(&self.search_index),
                     |fid| self.repo.graph_at_frontier(fid),
+                    |merkle| {
+                        if self.genesis_graph.merkle_root_hex() == merkle {
+                            return Some(&self.genesis_graph);
+                        }
+                        self.repo
+                            .frontier_snapshots
+                            .values()
+                            .find(|g| g.merkle_root_hex() == merkle)
+                    },
                 )?;
                 if res["status"] == "security_rejected" {
                     let actor = args["actorId"].as_str().unwrap_or("");
