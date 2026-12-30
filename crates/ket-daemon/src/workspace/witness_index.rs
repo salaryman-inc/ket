@@ -166,7 +166,6 @@ pub(crate) fn resolve_live_index(
     let current_root = current_graph.merkle_root_hex();
     let current_fps = registry.witness_registry_fingerprints()?;
 
-    // 1. Warm in-memory hit.
     if let Some(cached) = slot.as_ref() {
         if cached.merkle_root == current_root
             && cached.registry_fingerprints == current_fps
@@ -176,7 +175,6 @@ pub(crate) fn resolve_live_index(
         }
     }
 
-    // 2. Post-edit incremental update from previous in-memory state.
     if let Some(cached) = slot.take() {
         let mut next_index = cached.index.inner().clone();
         let stats = next_index.update_from_diff(&cached.base_graph, current_graph, registry)?;
@@ -192,7 +190,6 @@ pub(crate) fn resolve_live_index(
         return Ok((arc, Some(stats)));
     }
 
-    // 3. Cold load from `.ket/witness-index.bin` (exact hit or incremental catch-up).
     if let Some(mut disk_index) = load_persisted(store_root) {
         if disk_index.matches_exact(&current_root, &current_fps) {
             let arc = Arc::new(DiscoveredWitnessIndex::from_index(disk_index));
@@ -228,7 +225,6 @@ pub(crate) fn resolve_live_index(
         }
     }
 
-    // 4. Missing, unrecognized stale, or corrupted cache: rebuild cleanly and persist.
     let mut built = WitnessIndex::build(registry, current_graph)?;
     let persisted = persist_best_effort(store_root, &mut built);
     let arc = Arc::new(DiscoveredWitnessIndex::from_index(built));

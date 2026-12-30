@@ -337,7 +337,6 @@ pub struct WitnessIndex {
     builtin_sources: Vec<HotSourceRecord>,
     plugin_buckets: Vec<PluginLangBucket>,
     edit_meta: EditMetaState,
-    // Derived in-memory query structures:
     suites: Vec<SuiteRef>,
     /// Flat sorted `(target_node_id, suite_idx)` pairs (avoids per-key `Vec` & `HashMap` overhead).
     direct_target_pairs: Vec<(NodeId, u32)>,
@@ -530,7 +529,6 @@ impl WitnessIndex {
             return Ok(WitnessIndexUpdateStats::default());
         }
 
-        // Load deferred edit metadata lazily; if the backing file was removed/corrupted, rebuild.
         if self.ensure_edit_metadata_loaded().is_err() {
             *self = Self::build(registry, new_graph)?;
             return Ok(WitnessIndexUpdateStats {
@@ -936,8 +934,6 @@ impl WitnessIndex {
         file.read_exact(&mut hot_compressed)
             .map_err(|e| e.to_string())?;
 
-        // Verify the compressed edit section's SHA-512 without decompressing or decoding it so
-        // any corruption anywhere in the file is detected immediately on load.
         let mut edit_hasher = Sha512::new();
         let mut remaining_edit = hdr.edit_comp_len;
         let mut scratch = vec![0u8; 64 * 1024];
@@ -2574,7 +2570,6 @@ mod tests {
         let mut index = WitnessIndex::build(&registry, &graph).expect("build witness index");
         assert_exact_equivalence(&registry, &graph, &index, "initial");
 
-        // File round-trip check (exercises deferred edit section loading on first edit!).
         let tmp_idx_dir = tempfile::tempdir().unwrap();
         let tmp_idx_path = tmp_idx_dir.path().join("witness-index.bin");
         let encoded = index.encode_binary().expect("encode witness index");
@@ -2583,10 +2578,8 @@ mod tests {
             WitnessIndex::decode_binary_file(&tmp_idx_path).expect("decode witness index file");
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
         assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_hot_only");
-        // Hot queries must NOT have loaded edit metadata!
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
 
-        // Step 1: Non-test Rust edit loads edit metadata lazily and skips rebuilding postings.
         let prev = graph.clone();
         let mut edited_helper = graph.get_node("rs_fn_helper").unwrap().clone();
         edited_helper.body = "pub fn helper(x: i32) -> i32 { x * 3 }".to_string();
@@ -2596,7 +2589,6 @@ mod tests {
         assert!(!stats.rebuilt_postings);
         assert_exact_equivalence(&registry, &graph, &decoded, "non_test_rust_edit");
 
-        // Step 2: Rename Rust symbol referenced by span-indexed Rust test.
         let prev = graph.clone();
         let mut renamed_compute = graph.get_node("rs_fn_compute").unwrap().clone();
         renamed_compute.name = "compute_v2".to_string();
@@ -2605,7 +2597,6 @@ mod tests {
         assert!(stats.reextracted_sources >= 1);
         assert_exact_equivalence(&registry, &graph, &decoded, "rust_symbol_rename");
 
-        // Step 3: Add Rust symbol matching orphan statement test -> flips self-target off, then remove.
         let prev = graph.clone();
         graph.upsert_node(make_node(
             "rs_fn_ghost",
@@ -2624,7 +2615,6 @@ mod tests {
         decoded.update_from_diff(&prev, &graph, &registry).unwrap();
         assert_exact_equivalence(&registry, &graph, &decoded, "rust_stmt_loses_target");
 
-        // Step 4: Shadow TS `__index` module by adding a direct `src__util` node.
         let prev = graph.clone();
         graph.upsert_node(make_node(
             "ts_util_direct_other",
@@ -2640,14 +2630,12 @@ mod tests {
         assert_eq!(stats.reresolved_sources, 1);
         assert_exact_equivalence(&registry, &graph, &decoded, "ts_shadow_index_module");
 
-        // Step 5: Delete `src__util` node & `sharedName` -> unbound fallback activates.
         let prev = graph.clone();
         graph.remove_node("ts_util_direct_other");
         graph.remove_node("ts_util_index_foo");
         decoded.update_from_diff(&prev, &graph, &registry).unwrap();
         assert_exact_equivalence(&registry, &graph, &decoded, "ts_import_deleted_unbound_fallback");
 
-        // Step 6: Remove TS asset literal target.
         let prev = graph.clone();
         let fixture_id = graph
             .find_by_module_and_name("__assets__", "src/fixture.js")
@@ -2658,13 +2646,11 @@ mod tests {
         decoded.update_from_diff(&prev, &graph, &registry).unwrap();
         assert_exact_equivalence(&registry, &graph, &decoded, "ts_asset_removed");
 
-        // Step 7: Delete imported Python symbol so unbound fallback targets `py_other_calc`.
         let prev = graph.clone();
         graph.remove_node("py_mod_calc");
         decoded.update_from_diff(&prev, &graph, &registry).unwrap();
         assert_exact_equivalence(&registry, &graph, &decoded, "py_import_deleted");
 
-        // Step 8: Rename TS test file into a non-test asset and remove Blood test.
         let prev = graph.clone();
         let ts_test_id = graph
             .find_by_module_and_name("__assets__", "src/app.test.ts")

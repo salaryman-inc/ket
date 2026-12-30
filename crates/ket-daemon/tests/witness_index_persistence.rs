@@ -119,7 +119,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
     )
     .unwrap();
 
-    // Fresh workspace creates `.ket/witness-index.bin` at genesis.
     {
         let _initial = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     }
@@ -128,7 +127,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
     let genesis_index_bytes = fs::read(&idx_file).unwrap();
     assert!(genesis_index_bytes.starts_with(b"KETWIDX\0"));
 
-    // Exact reopen loads persisted cache on first contextual read.
     {
         let mut reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
         let read = reopened
@@ -140,7 +138,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
         );
     }
 
-    // Missing cache (legacy workspace) falls back cleanly and recreates `.ket/witness-index.bin`.
     fs::remove_file(&idx_file).unwrap();
     assert!(!idx_file.exists());
     {
@@ -155,7 +152,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
     }
     assert!(idx_file.is_file(), "missing cache must be healed on contextual read");
 
-    // Corrupted / truncated / tampered cache falls back cleanly and heals `.ket/witness-index.bin`.
     for corrupt in [
         b"not a valid witness index".to_vec(),
         genesis_index_bytes[..16].to_vec(),
@@ -179,7 +175,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
         assert!(ket_lang::suites::WitnessIndex::decode_binary(&healed).is_ok());
     }
 
-    // Stale cache (F0 bytes on disk while workspace has landed F1) catches up incrementally!
     {
         let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
         attach_fast_verifier(&mut ws);
@@ -200,7 +195,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
         assert_eq!(land["ok"], true, "{land}");
         ws.persist_all().unwrap();
     }
-    // Overwrite index on disk with the stale F0 bytes, then reopen.
     fs::write(&idx_file, &genesis_index_bytes).unwrap();
     {
         let mut reopened = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
@@ -214,7 +208,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
         );
     }
 
-    // Unrecognized stale cache from a completely different workspace safely rebuilds.
     let other_root = tempfile::tempdir().unwrap();
     fs::create_dir_all(other_root.path().join("src")).unwrap();
     fs::write(
@@ -238,7 +231,6 @@ fn persisted_witness_index_survives_reopen_missing_corrupt_stale_and_symlink_cac
         );
     }
 
-    // Symlink safety on Unix: symlinked `.ket/witness-index.bin` is ignored and never overwritten.
     #[cfg(unix)]
     {
         let decoy_dir = tempfile::tempdir().unwrap();
@@ -299,8 +291,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
         },
     );
 
-    // Pin a grouped read at F0 with limit=1 to obtain a cursor bound to F0.
-    // Seeds sort alphabetically: offset 0 = math::aaa_other, offset 1 = math::compute.
     let page1 = ws
         .call_tool(
             "ket_read",
@@ -316,7 +306,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
     assert_eq!(page1["frontier"], "F0");
     let cursor = page1["nextCursor"].as_str().unwrap().to_string();
 
-    // Mutate workspace to F1: stop `test_v0` from referencing `compute`, point it at `aaa_other`.
     let f0 = ws.repo.frontier_id();
     let land = signed_land(
         &mut ws,
@@ -331,7 +320,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
     );
     assert_eq!(land["ok"], true, "{land}");
 
-    // Follow F0 pinned cursor on direct workspace: page 2 has `math::compute` and MUST see F0's `test_v0`!
     let page2 = ws
         .call_tool(
             "ket_read",
@@ -353,7 +341,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
         "pinned F0 snapshot must still see F0 witness test_v0: {page2}"
     );
 
-    // Live F1 read of `math::compute` must NOT see `test_v0` anymore.
     let live_read = ws
         .call_tool("ket_read", &json!({ "symbol": "math::compute" }))
         .unwrap();
@@ -364,7 +351,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
     );
     assert!(live_ids.contains("suite:src/secret_mod.rs:test_secret_compute"));
 
-    // Dynamic permission change for Bob: restricted -> granted -> restricted.
     let bob_denied = ws
         .call_tool(
             "ket_read",
@@ -415,7 +401,6 @@ fn witness_index_preserves_pinned_snapshots_grouped_reads_and_acl_changes() {
         "revoking secret_mod must immediately hide witness from bob: {bob_revoked}"
     );
 
-    // HTTP Snapshot must also preserve pinned F0 snapshot witnesses.
     let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
     let (client, url, auth, session) = http_mcp_session(&daemon);
     let http_page2 = http_call_tool(
@@ -535,7 +520,6 @@ for line in sys.stdin:
     )
     .unwrap();
 
-    // First open ingests `.toy` files with the enrolled plugin and persists `.ket/witness-index.bin`.
     let mut ws = KetWorkspaceServer::new_with_key_home(
         ws_dir.path(),
         None,
@@ -555,7 +539,6 @@ for line in sys.stdin:
     ws.persist_all().unwrap();
     drop(ws);
 
-    // Reopen workspace: plugin witness v1 is persisted and served from `.ket/witness-index.bin`.
     let mut reopened = KetWorkspaceServer::new_with_key_home(
         ws_dir.path(),
         None,
@@ -572,7 +555,6 @@ for line in sys.stdin:
         "reopened workspace must serve persisted plugin witness v1: {reopened_v1}"
     );
 
-    // Incremental mutation on plugin node adds a second plugin test without full rebuild.
     let mut second_test = reopened
         .repo
         .graph
@@ -595,7 +577,6 @@ for line in sys.stdin:
         "plugin witness index must update on plugin node addition: {after_add}"
     );
 
-    // Upgrade plugin script + SHA-512 pin: fingerprint change must invalidate old plugin witnesses!
     let script_v2 = make_script("v2:");
     fs::write(&plugin_path, &script_v2).unwrap();
     let pin_v2 = ExternalLanguagePluginPin {
@@ -643,11 +624,9 @@ fn witness_index_is_compatible_with_fsck_and_readonly_snapshot() {
     let idx = index_path(root.path());
     assert!(idx.is_file());
 
-    // `fsck` must accept `.ket/witness-index.bin` without complaint.
     let fsck_report = ket_daemon::workspace::maintenance::fsck(root.path(), false, None).unwrap();
     assert!(fsck_report.starts_with("OK."), "unexpected fsck: {fsck_report}");
 
-    // `ReadOnlyWorkspaceSnapshot` must never create `.ket/witness-index.bin`.
     fs::remove_file(&idx).unwrap();
     let snap = ReadOnlyWorkspaceSnapshot::load(root.path()).unwrap();
     assert!(!snap.merkle_root.is_empty());
@@ -680,7 +659,6 @@ fn witness_index_handles_ts_import_resolution_edits_and_reopen_equivalence() {
     let mut ws = KetWorkspaceServer::new(root.path(), None, McpProfile::Agent).unwrap();
     attach_fast_verifier(&mut ws);
 
-    // Initially `util.test.ts` binds `helper` from `./util`, so `other::helper` is NOT targeted.
     let util_read = ws
         .call_tool("ket_read", &json!({ "symbol": "src__util::helper" }))
         .unwrap();
@@ -697,8 +675,6 @@ fn witness_index_handles_ts_import_resolution_edits_and_reopen_equivalence() {
         "bound TS import must suppress unbound collision on other::helper: {other_read}"
     );
 
-    // Remove `src__util::helper` -> `helper` becomes unbound, so `src__other::helper` now matches
-    // `suite:src/util.test.ts`, matching exhaustive `all_witnesses`.
     let util_node_id = ws
         .repo
         .graph
