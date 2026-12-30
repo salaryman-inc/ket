@@ -878,10 +878,10 @@ impl Snapshot {
         scope: &mut EventScopeMetadata,
     ) {
         for nid in node_ids {
-            let curr = self.graph.get_node(&nid);
-            let prev = previous.graph.get_node(&nid);
-            if let Some(node) = curr {
-                scope.changed_node_ids.insert(nid.clone());
+            let curr = self.graph.get_node_arc(&nid);
+            let prev = previous.graph.get_node_arc(&nid);
+            if let Some(node) = curr.as_deref() {
+                scope.changed_node_ids.insert(nid);
                 scope.touched_modules.insert(node.module.clone());
                 scope
                     .touched_symbols
@@ -894,7 +894,7 @@ impl Snapshot {
                     scope.touched_symbols.insert(old_name.clone());
                 }
             } else if prev.is_some() {
-                scope.removed_node_ids.insert(nid.clone());
+                scope.removed_node_ids.insert(nid);
             }
             if let Some(old) = prev {
                 scope.touched_modules.insert(old.module.clone());
@@ -1363,14 +1363,18 @@ impl Snapshot {
             );
         }
         let confidentiality_changed = diff_node_ids.iter().any(|nid| {
-            let prev_conf = previous
-                .graph
-                .get_node(nid)
-                .map(|n| (n.confidentiality_mode(), n.confidentiality_scope()));
-            let curr_conf = self
-                .graph
-                .get_node(nid)
-                .map(|n| (n.confidentiality_mode(), n.confidentiality_scope()));
+            let prev_conf = previous.graph.get_node_arc(nid).map(|n| {
+                (
+                    n.confidentiality_mode(),
+                    n.confidentiality_scope().map(str::to_owned),
+                )
+            });
+            let curr_conf = self.graph.get_node_arc(nid).map(|n| {
+                (
+                    n.confidentiality_mode(),
+                    n.confidentiality_scope().map(str::to_owned),
+                )
+            });
             prev_conf != curr_conf
         });
         if self.authority_fingerprint != previous.authority_fingerprint
@@ -2277,22 +2281,22 @@ impl Dispatcher {
                         let read_is_sensitive = tool == "ket_read"
                             && (value["nodeId"]
                                 .as_str()
-                                .and_then(|id| view.graph.get_node(id))
-                                .is_some_and(crate::security::sensitive_read)
+                                .and_then(|id| view.graph.get_node_arc(id))
+                                .is_some_and(|n| crate::security::sensitive_read(&n))
                                 || value["items"].as_array().is_some_and(|items| {
                                     items.iter().any(|item| {
                                         item["nodeId"]
                                             .as_str()
-                                            .and_then(|id| view.graph.get_node(id))
-                                            .is_some_and(crate::security::sensitive_read)
+                                            .and_then(|id| view.graph.get_node_arc(id))
+                                            .is_some_and(|n| crate::security::sensitive_read(&n))
                                     })
                                 })
                                 || value["symbols"].as_array().is_some_and(|symbols| {
                                     symbols.iter().any(|sym| {
                                         sym["nodeId"]
                                             .as_str()
-                                            .and_then(|id| view.graph.get_node(id))
-                                            .is_some_and(crate::security::sensitive_read)
+                                            .and_then(|id| view.graph.get_node_arc(id))
+                                            .is_some_and(|n| crate::security::sensitive_read(&n))
                                     })
                                 }));
                         if read_is_sensitive {

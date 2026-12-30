@@ -10,7 +10,7 @@
 use ket_core::{FrontierId, SemanticGraph, SemanticNode};
 use ket_crypto::persistence::write_atomic;
 use ket_lang::suites::{
-    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryRef,
+    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryOwned,
 };
 use ket_lang::LanguageRegistry;
 use serde_json::{json, Value};
@@ -40,12 +40,12 @@ impl DiscoveredWitnessIndex {
         &self.inner
     }
 
-    pub(crate) fn witnesses_for_node<'a>(
-        &'a self,
+    pub(crate) fn witnesses_for_node_owned(
+        &self,
         graph: &SemanticGraph,
         node: &SemanticNode,
-    ) -> Vec<WitnessSummaryRef<'a>> {
-        self.inner.witnesses_for_node(graph, node)
+    ) -> Result<Vec<WitnessSummaryOwned>, String> {
+        self.inner.witnesses_for_node_owned(graph, node)
     }
 
     pub(crate) fn expanded_witnesses_for_nodes(
@@ -210,6 +210,9 @@ pub(crate) fn resolve_live_index(
 
     if let Some(mut disk_index) = load_persisted(store_root) {
         if disk_index.matches_exact(&current_root, &current_fps) {
+            if !disk_index.is_file_backed() {
+                let _ = persist_best_effort(store_root, &mut disk_index);
+            }
             let arc = Arc::new(DiscoveredWitnessIndex::from_index(disk_index));
             *slot = Some(CachedWitnessState {
                 merkle_root: current_root.clone(),

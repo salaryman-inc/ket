@@ -21,6 +21,7 @@ mod readonly;
 mod response;
 pub(crate) mod schema_change;
 mod search_index;
+mod search_index_v3;
 mod secrets;
 mod superposition;
 mod media;

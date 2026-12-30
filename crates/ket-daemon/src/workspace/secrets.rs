@@ -1463,13 +1463,14 @@ impl KetWorkspaceServer {
         let mut secret_nodes: Vec<_> = self
             .repo
             .graph
-            .nodes
-            .values()
+            .secret_node_ids()
+            .into_iter()
+            .filter_map(|id| self.repo.graph.get_node_arc(&id))
             .filter(|n| n.kind.is_secret())
             .collect();
         secret_nodes.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for node in secret_nodes {
+        for node in &secret_nodes {
             if let Err(err) = verify_secret_node_envelopes(node, Some(&workspace_id), &self.keys) {
                 errors.push(err);
             }

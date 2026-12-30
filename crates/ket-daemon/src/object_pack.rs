@@ -54,6 +54,54 @@ struct IndexEntry {
     raw_len: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackIndexEntry {
+    pub(crate) sha384: [u8; 48],
+    pub(crate) block_idx: u32,
+    pub(crate) offset_in_block: u32,
+    pub(crate) raw_len: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct KpackLayoutForGraph {
+    pub(crate) flags: u32,
+    pub(crate) blocks: Vec<crate::graph_store::KpackBlockInfo>,
+    pub(crate) entries: Vec<PackIndexEntry>,
+}
+
+/// Read and validate the header, block table, and sorted blob index of a `.kpack` file for
+/// streaming `.kgraph` construction without loading compressed pack payloads into memory.
+pub(crate) fn read_kpack_layout_for_graph(
+    path: &Path,
+    expected_pack_id: &str,
+) -> Result<KpackLayoutForGraph, String> {
+    let idx = ObjectPackIndex::open(path, expected_pack_id)?;
+    let blocks = idx
+        .blocks
+        .into_iter()
+        .map(|b| crate::graph_store::KpackBlockInfo {
+            file_offset: b.file_offset,
+            compressed_len: b.compressed_len,
+            uncompressed_len: b.uncompressed_len,
+        })
+        .collect();
+    let entries = idx
+        .entries
+        .into_iter()
+        .map(|e| PackIndexEntry {
+            sha384: e.sha384,
+            block_idx: e.block_idx,
+            offset_in_block: e.offset_in_block,
+            raw_len: e.raw_len,
+        })
+        .collect();
+    Ok(KpackLayoutForGraph {
+        flags: idx.flags,
+        blocks,
+        entries,
+    })
+}
+
 /// Parsed in-memory index of a `.ket/objects/packs/<sha384>.kpack` file.
 #[derive(Debug, Clone)]
 pub(crate) struct ObjectPackIndex {

@@ -17,11 +17,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[path = "index_v3.rs"]
+mod v3;
+pub use v3::WitnessSummaryOwned;
 
 /// Binary container magic bytes (`KETWIDX\0`).
 const MAGIC: &[u8; 8] = b"KETWIDX\0";
-/// On-disk binary wire format version (v2: split hot read section + deferred edit metadata section).
-pub const WITNESS_INDEX_FORMAT_VERSION: u32 = 2;
+/// On-disk binary wire format version (v3: file-backed sectioned blocks + deferred hot/edit sections).
+pub const WITNESS_INDEX_FORMAT_VERSION: u32 = v3::WITNESS_INDEX_FORMAT_VERSION_V3;
+const WITNESS_INDEX_FORMAT_VERSION_V2: u32 = 2;
 /// Witness discovery semantics version; bump whenever discovery/association rules change.
 pub const WITNESS_INDEX_SEMANTICS_VERSION: u32 = 1;
 const FLAG_ZSTD: u32 = 1;
@@ -345,6 +351,7 @@ pub struct WitnessIndex {
     py_postings: CsrPostings,
     rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
     watch_maps: Option<WatchMaps>,
+    backed: Option<Arc<v3::BackedWitnessIndex>>,
 }
 
 impl WitnessIndex {
@@ -359,8 +366,17 @@ impl WitnessIndex {
     }
 
     /// Total number of discovered witnesses (built-in + plugin).
-    pub const fn suite_count(&self) -> usize {
-        self.suites.len()
+    pub fn suite_count(&self) -> usize {
+        if let Some(ref backed) = self.backed {
+            backed.suite_count
+        } else {
+            self.suites.len()
+        }
+    }
+
+    /// Returns `true` if this witness index is currently serving contextual reads from disk blocks.
+    pub const fn is_file_backed(&self) -> bool {
+        self.backed.is_some()
     }
 
     /// Returns `true` if any adapter fingerprint prevents reusing a persisted disk image.
@@ -531,6 +547,7 @@ impl WitnessIndex {
             py_postings: CsrPostings::default(),
             rust_stmt_self_fallback: HashMap::new(),
             watch_maps: None,
+            backed: None,
         };
         index.compact_intern_if_needed();
         index.rebuild_derived();
@@ -564,7 +581,7 @@ impl WitnessIndex {
             return Ok(WitnessIndexUpdateStats::default());
         }
 
-        if self.ensure_edit_metadata_loaded().is_err() {
+        if self.ensure_hot_loaded().is_err() || self.ensure_edit_metadata_loaded().is_err() {
             *self = Self::build(registry, new_graph)?;
             return Ok(WitnessIndexUpdateStats {
                 changed_nodes: changed_ids.len(),
@@ -602,11 +619,11 @@ impl WitnessIndex {
         {
             let watch = self.watch_maps.as_ref().unwrap();
             for cid in &changed_ids {
-                let old_node = prev_graph.get_node(cid);
-                let new_node = new_graph.get_node(cid);
+                let old_node = prev_graph.get_node_arc(cid);
+                let new_node = new_graph.get_node_arc(cid);
 
                 if self.has_builtin_source(cid)
-                    || new_node.is_some_and(is_potential_builtin_source)
+                    || new_node.as_deref().is_some_and(is_potential_builtin_source)
                 {
                     sources_to_reextract.insert(cid.clone());
                 }
@@ -617,7 +634,7 @@ impl WitnessIndex {
                     }
                 }
 
-                for node_opt in [old_node, new_node] {
+                for node_opt in [old_node.as_deref(), new_node.as_deref()] {
                     let Some(node) = node_opt else {
                         continue;
                     };
@@ -867,12 +884,85 @@ impl WitnessIndex {
         Ok(stats)
     }
 
+    /// Return the exact ordered discovered witness summaries targeting `node` in `graph` using
+    /// bounded file-backed block reads when backed on disk.
+    pub fn witnesses_for_node_owned(
+        &self,
+        graph: &SemanticGraph,
+        node: &SemanticNode,
+    ) -> Result<Vec<WitnessSummaryOwned>, String> {
+        if let Some(ref backed) = self.backed {
+            return backed.witnesses_for_node_owned(graph, node);
+        }
+        let mut matched: Vec<u32> = Vec::new();
+        self.collect_matching_suite_indices(graph, node, &mut matched);
+        Ok(matched
+            .into_iter()
+            .map(|idx| {
+                let s = self.summary_ref(idx);
+                WitnessSummaryOwned {
+                    id: s.id.to_owned(),
+                    description: s.description.to_owned(),
+                    kind: s.kind,
+                    status: s.status,
+                }
+            })
+            .collect())
+    }
+
+    fn materialize_from_backed(backed: &v3::BackedWitnessIndex) -> Result<Self, String> {
+        let hot_comp = backed.read_hot_v2_compressed()?;
+        let hdr = ParsedHeader {
+            hot_comp_len: backed.hot_v2.comp_len as usize,
+            hot_uncomp_len: backed.hot_v2.uncomp_len as usize,
+            hot_sha512: backed.hot_v2.sha512,
+            edit_comp_len: backed.edit_v2.comp_len as usize,
+            edit_uncomp_len: backed.edit_v2.uncomp_len as usize,
+            edit_sha512: backed.edit_v2.sha512,
+        };
+        let edit_source = DeferredEditSource::File {
+            path: backed.path().to_path_buf(),
+            offset: backed.edit_v2.file_offset,
+            compressed_len: backed.edit_v2.comp_len as usize,
+            uncompressed_len: backed.edit_v2.uncomp_len as usize,
+            sha512: backed.edit_v2.sha512,
+        };
+        Self::decode_hot_section_from_compressed_with_hasher(
+            &hdr,
+            &hot_comp,
+            edit_source,
+            |data| Sha512::digest(data).into(),
+        )
+    }
+
+    fn ensure_hot_loaded(&mut self) -> Result<(), String> {
+        let Some(backed) = self.backed.take() else {
+            return Ok(());
+        };
+        match Self::materialize_from_backed(&backed) {
+            Ok(loaded) => {
+                *self = loaded;
+                Ok(())
+            }
+            Err(e) => {
+                self.backed = Some(backed);
+                Err(e)
+            }
+        }
+    }
+
     /// Return the exact ordered discovered witness summaries targeting `node` in `graph`.
     pub fn witnesses_for_node<'a>(
         &'a self,
         graph: &SemanticGraph,
         node: &SemanticNode,
     ) -> Vec<WitnessSummaryRef<'a>> {
+        if let Some(ref backed) = self.backed {
+            let hot = backed.legacy_hot_fallback.get_or_init(|| {
+                Box::new(Self::materialize_from_backed(backed).unwrap_or_default())
+            });
+            return hot.witnesses_for_node(graph, node);
+        }
         let mut matched: Vec<u32> = Vec::new();
         self.collect_matching_suite_indices(graph, node, &mut matched);
         matched
@@ -888,6 +978,10 @@ impl WitnessIndex {
         graph: &SemanticGraph,
         nodes: &[&SemanticNode],
     ) -> Vec<ExpandedWitnessSummary> {
+        if let Some(ref backed) = self.backed {
+            return Self::materialize_from_backed(backed)
+                .map_or_default(|m| m.expanded_witnesses_for_nodes(graph, nodes));
+        }
         let mut matched_set: BTreeSet<u32> = BTreeSet::new();
         let mut tmp: Vec<u32> = Vec::new();
         for &node in nodes {
@@ -903,6 +997,10 @@ impl WitnessIndex {
 
     /// Return all discovered witnesses with expanded `target_nodes` in canonical order.
     pub fn expand_all(&self, graph: &SemanticGraph) -> Vec<ExpandedWitnessSummary> {
+        if let Some(ref backed) = self.backed {
+            return Self::materialize_from_backed(backed)
+                .map_or_default(|m| m.expand_all(graph));
+        }
         (0..self.suites.len() as u32)
             .map(|idx| self.expand_suite(graph, idx))
             .collect()
@@ -919,6 +1017,10 @@ impl WitnessIndex {
     where
         P: Fn(&SemanticNode) -> bool,
     {
+        if let Some(ref backed) = self.backed {
+            return Self::materialize_from_backed(backed)
+                .map_or((0, false), |m| m.count_visible_suites(graph, matching_nodes, is_denied));
+        }
         match (matching_nodes, is_denied) {
             (None, None) => {
                 let mut count = 0usize;
@@ -990,7 +1092,7 @@ impl WitnessIndex {
                 let src = &self.builtin_sources[source_idx as usize];
                 let case = &src.cases[case_idx as usize];
                 let lang_str = src.language.as_str();
-                if case.resolved_direct_targets.iter().any(|tid| graph.get_node(tid).is_some()) {
+                if case.resolved_direct_targets.iter().any(|tid| graph.get_node_arc(tid).is_some()) {
                     return true;
                 }
                 let mut any_unbound_live = false;
@@ -1006,7 +1108,8 @@ impl WitnessIndex {
                     }
                 }
                 if case.resolved_direct_targets.is_empty() {
-                    return !case.self_if_targets_empty || graph.get_node(&src.source_node_id).is_some();
+                    return !case.self_if_targets_empty
+                        || graph.get_node_arc(&src.source_node_id).is_some();
                 }
                 false
             }
@@ -1016,7 +1119,7 @@ impl WitnessIndex {
             } => {
                 let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
                 w.target_nodes.is_empty()
-                    || w.target_nodes.iter().any(|tid| graph.get_node(tid).is_some())
+                    || w.target_nodes.iter().any(|tid| graph.get_node_arc(tid).is_some())
             }
         }
     }
@@ -1040,8 +1143,8 @@ impl WitnessIndex {
                 let lang_str = src.language.as_str();
                 let mut any_target = !case.resolved_direct_targets.is_empty();
                 for tid in &case.resolved_direct_targets {
-                    if let Some(node) = graph.get_node(tid) {
-                        if check_denied(node) {
+                    if let Some(node) = graph.get_node_arc(tid) {
+                        if check_denied(&node) {
                             return true;
                         }
                     }
@@ -1062,8 +1165,8 @@ impl WitnessIndex {
                     }
                 }
                 if case.self_if_targets_empty && !any_target {
-                    if let Some(node) = graph.get_node(&src.source_node_id) {
-                        return check_denied(node);
+                    if let Some(node) = graph.get_node_arc(&src.source_node_id) {
+                        return check_denied(&node);
                     }
                 }
                 false
@@ -1075,14 +1178,42 @@ impl WitnessIndex {
                 let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
                 w.target_nodes
                     .iter()
-                    .any(|tid| graph.get_node(tid).is_some_and(check_denied))
+                    .any(|tid| graph.get_node_arc(tid).is_some_and(|n| check_denied(&n)))
             }
         }
     }
 
-    /// Release in-memory edit metadata after successfully persisting `encoded_bytes` to `path`,
-    /// keeping the hot read index resident while deferring edit metadata until an edit occurs.
+    /// Release in-memory witness tables after successfully persisting a v3 file to `path`,
+    /// switching this index to file-backed positional block reads.
     pub fn defer_edit_metadata_to_file(&mut self, path: &Path, encoded_bytes: &[u8]) {
+        if let Ok(backed) = v3::open_v3_file(path, |data| Sha512::digest(data).into()) {
+            if backed.graph_merkle_root == self.graph_merkle_root {
+                let edit_source = DeferredEditSource::File {
+                    path: path.to_path_buf(),
+                    offset: backed.edit_v2.file_offset,
+                    compressed_len: backed.edit_v2.comp_len as usize,
+                    uncompressed_len: backed.edit_v2.uncomp_len as usize,
+                    sha512: backed.edit_v2.sha512,
+                };
+                *self = Self {
+                    graph_merkle_root: backed.graph_merkle_root.clone(),
+                    registry_fingerprints: backed.registry_fingerprints.clone(),
+                    intern: InternTable::default(),
+                    builtin_sources: Vec::new(),
+                    plugin_buckets: Vec::new(),
+                    edit_meta: EditMetaState::Deferred(edit_source),
+                    suites: Vec::new(),
+                    direct_target_pairs: Vec::new(),
+                    rs_postings: CsrPostings::default(),
+                    ts_postings: CsrPostings::default(),
+                    py_postings: CsrPostings::default(),
+                    rust_stmt_self_fallback: HashMap::new(),
+                    watch_maps: None,
+                    backed: Some(backed),
+                };
+                return;
+            }
+        }
         if encoded_bytes.len() < HEADER_LEN {
             return;
         }
@@ -1099,9 +1230,75 @@ impl WitnessIndex {
         self.watch_maps = None;
     }
 
-    /// Encode this index into a v2 split-section `zstd`-compressed binary envelope where each
-    /// section is independently protected by `SHA-512`.
+    /// Encode this index into a v3 file-backed sectioned `zstd`-compressed binary envelope where
+    /// the header, every block, and the full file are protected by `SHA-512`.
     pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {
+        self.ensure_hot_loaded()?;
+        self.ensure_edit_metadata_loaded()?;
+        if self.compact_intern_if_needed() {
+            self.rebuild_derived();
+        }
+        let hot_payload = self.encode_hot_section()?;
+        let edit_payload = self.encode_edit_section()?;
+
+        let mut suites_data: Vec<(String, String, Vec<String>)> =
+            Vec::with_capacity(self.suites.len());
+        for &sref in &self.suites {
+            match sref {
+                SuiteRef::Builtin {
+                    source_idx,
+                    case_idx,
+                } => {
+                    let case =
+                        &self.builtin_sources[source_idx as usize].cases[case_idx as usize];
+                    let fallback_idents =
+                        if case.self_if_targets_empty && case.resolved_direct_targets.is_empty() {
+                            case.unbound_idents
+                                .iter()
+                                .map(|&id| self.intern.resolve(id).to_owned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    suites_data.push((case.id.clone(), case.description.clone(), fallback_idents));
+                }
+                SuiteRef::Plugin {
+                    bucket_idx,
+                    case_idx,
+                } => {
+                    let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                    suites_data.push((w.id.clone(), w.description.clone(), Vec::new()));
+                }
+            }
+        }
+
+        let intern_len = self.intern.sorted_len();
+        let mut ident_postings: Vec<v3::IdentPostingSlice<'_>> = Vec::new();
+        for idx in 0..intern_len {
+            let id_u32 = idx as u32;
+            let rs = self.rs_postings.slice(id_u32);
+            let ts = self.ts_postings.slice(id_u32);
+            let py = self.py_postings.slice(id_u32);
+            if !rs.is_empty() || !ts.is_empty() || !py.is_empty() {
+                ident_postings.push((self.intern.sorted_str(idx), rs, ts, py));
+            }
+        }
+
+        v3::encode_v3_binary(
+            &self.graph_merkle_root,
+            &self.registry_fingerprints,
+            &self.rust_stmt_self_fallback,
+            &suites_data,
+            &self.direct_target_pairs,
+            &ident_postings,
+            &hot_payload,
+            &edit_payload,
+        )
+    }
+
+    #[cfg(test)]
+    fn encode_binary_v2(&mut self) -> Result<Vec<u8>, String> {
+        self.ensure_hot_loaded()?;
         self.ensure_edit_metadata_loaded()?;
         if self.compact_intern_if_needed() {
             self.rebuild_derived();
@@ -1130,7 +1327,7 @@ impl WitnessIndex {
 
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&WITNESS_INDEX_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&WITNESS_INDEX_FORMAT_VERSION_V2.to_le_bytes());
         out.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
         out.extend_from_slice(&(hot_compressed.len() as u64).to_le_bytes());
         out.extend_from_slice(&(hot_payload.len() as u64).to_le_bytes());
@@ -1143,27 +1340,65 @@ impl WitnessIndex {
         Ok(out)
     }
 
-    /// Decode and strictly validate a persisted witness index directly from a file on disk,
-    /// reading and decompressing ONLY the hot read section while deferring the edit metadata
-    /// section until an incremental update actually occurs.
+    /// Decode and strictly validate a persisted witness index directly from a file on disk.
+    /// For v3 files, opens a verified file-backed index without decompressing hot or edit tables;
+    /// for legacy v2 files, reads and decompresses the hot section while deferring edit metadata.
     pub fn decode_binary_file(path: &Path) -> Result<Self, String> {
         Self::decode_binary_file_with_hasher(path, |data| Sha512::digest(data).into())
     }
 
     /// Decode and strictly validate a persisted witness index from disk using a caller-provided
-    /// FIPS 180-4 SHA-512 function, verifying the deferred edit section concurrently with hot
-    /// section validation and decompression.
+    /// FIPS 180-4 SHA-512 function.
     pub fn decode_binary_file_with_hasher(
         path: &Path,
         sha512: fn(&[u8]) -> [u8; 64],
     ) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let file_len = file.metadata().map_err(|e| e.to_string())?.len();
-        if file_len < HEADER_LEN as u64 || file_len > MAX_ENCODED_BYTES as u64 {
+        if file_len < 16 || file_len > MAX_ENCODED_BYTES as u64 {
+            return Err("Invalid witness index file size".into());
+        }
+        let mut probe = [0u8; 12];
+        file.read_exact(&mut probe).map_err(|e| e.to_string())?;
+        if &probe[..8] != MAGIC {
+            return Err("Invalid witness index magic".into());
+        }
+        let format_version = u32::from_le_bytes(probe[8..12].try_into().unwrap());
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
+            drop(file);
+            let backed = v3::open_v3_file(path, sha512)?;
+            let edit_source = DeferredEditSource::File {
+                path: path.to_path_buf(),
+                offset: backed.edit_v2.file_offset,
+                compressed_len: backed.edit_v2.comp_len as usize,
+                uncompressed_len: backed.edit_v2.uncomp_len as usize,
+                sha512: backed.edit_v2.sha512,
+            };
+            return Ok(Self {
+                graph_merkle_root: backed.graph_merkle_root.clone(),
+                registry_fingerprints: backed.registry_fingerprints.clone(),
+                intern: InternTable::default(),
+                builtin_sources: Vec::new(),
+                plugin_buckets: Vec::new(),
+                edit_meta: EditMetaState::Deferred(edit_source),
+                suites: Vec::new(),
+                direct_target_pairs: Vec::new(),
+                rs_postings: CsrPostings::default(),
+                ts_postings: CsrPostings::default(),
+                py_postings: CsrPostings::default(),
+                rust_stmt_self_fallback: HashMap::new(),
+                watch_maps: None,
+                backed: Some(backed),
+            });
+        }
+
+        if file_len < HEADER_LEN as u64 {
             return Err("Invalid witness index file size".into());
         }
         let mut hdr_bytes = [0u8; HEADER_LEN];
-        file.read_exact(&mut hdr_bytes).map_err(|e| e.to_string())?;
+        hdr_bytes[..12].copy_from_slice(&probe);
+        file.read_exact(&mut hdr_bytes[12..])
+            .map_err(|e| e.to_string())?;
         let hdr = parse_header(&hdr_bytes, file_len)?;
 
         let mut hot_compressed = vec![0u8; hdr.hot_comp_len];
@@ -1199,10 +1434,40 @@ impl WitnessIndex {
         hot_res
     }
 
-    /// Decode and strictly validate an in-memory persisted witness index byte buffer (verifying
-    /// BOTH hot and edit section SHA-512 checksums).
+    /// Decode and strictly validate an in-memory persisted witness index byte buffer (supports
+    /// both v2 and v3 envelopes and verifies all SHA-512 checksums).
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < HEADER_LEN || bytes.len() > MAX_ENCODED_BYTES {
+        if bytes.len() < 16 || bytes.len() > MAX_ENCODED_BYTES {
+            return Err("Invalid witness index file size".into());
+        }
+        if &bytes[..8] != MAGIC {
+            return Err("Invalid witness index magic".into());
+        }
+        let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
+            let sec = v3::parse_v3_in_memory(bytes)?;
+            let hdr = ParsedHeader {
+                hot_comp_len: sec.hot_comp.len(),
+                hot_uncomp_len: sec.hot_uncomp_len,
+                hot_sha512: sec.hot_sha512,
+                edit_comp_len: sec.edit_comp.len(),
+                edit_uncomp_len: sec.edit_uncomp_len,
+                edit_sha512: sec.edit_sha512,
+            };
+            let edit_source = DeferredEditSource::Inline {
+                compressed: sec.edit_comp.to_vec(),
+                uncompressed_len: sec.edit_uncomp_len,
+                sha512: sec.edit_sha512,
+            };
+            return Self::decode_hot_section_from_compressed_with_hasher(
+                &hdr,
+                sec.hot_comp,
+                edit_source,
+                |data| Sha512::digest(data).into(),
+            );
+        }
+
+        if bytes.len() < HEADER_LEN {
             return Err("Invalid witness index file size".into());
         }
         let hdr = parse_header(&bytes[..HEADER_LEN], bytes.len() as u64)?;
@@ -1353,6 +1618,7 @@ impl WitnessIndex {
             py_postings: CsrPostings::default(),
             rust_stmt_self_fallback: HashMap::new(),
             watch_maps: None,
+            backed: None,
         };
         index.rebuild_derived();
         Ok(index)
@@ -1909,7 +2175,7 @@ fn parse_header(bytes: &[u8], file_len: u64) -> Result<ParsedHeader, String> {
         return Err("Invalid witness index magic".into());
     }
     let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if format_version != WITNESS_INDEX_FORMAT_VERSION {
+    if format_version != WITNESS_INDEX_FORMAT_VERSION_V2 {
         return Err(format!(
             "Unsupported witness index format version {format_version}"
         ));
@@ -2584,6 +2850,10 @@ fn write_sorted_u32_deltas(out: &mut Vec<u8>, items: &[u32]) -> Result<(), Strin
     Ok(())
 }
 
+fn read_varint_u32_slice(r: &mut Reader<'_>) -> Result<u32, String> {
+    r.read_varint_u32()
+}
+
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -2760,13 +3030,14 @@ mod tests {
         );
 
         for node in graph.nodes.values() {
-            let mut expected_for_node: Vec<(&str, &str)> = exhaustive
+            let mut expected_for_node: Vec<(String, String)> = exhaustive
                 .iter()
                 .filter(|w| w.target_nodes.iter().any(|t| t == &node.id))
-                .map(|w| (w.id.as_str(), w.description.as_str()))
+                .map(|w| (w.id.clone(), w.description.clone()))
                 .collect();
-            let mut actual_for_node: Vec<(&str, &str)> = index
-                .witnesses_for_node(graph, node)
+            let mut actual_for_node: Vec<(String, String)> = index
+                .witnesses_for_node_owned(graph, node)
+                .expect("witnesses_for_node_owned")
                 .into_iter()
                 .map(|w| (w.id, w.description))
                 .collect();
@@ -2774,7 +3045,7 @@ mod tests {
             actual_for_node.sort_unstable();
             assert_eq!(
                 actual_for_node, expected_for_node,
-                "witnesses_for_node diverged for node '{}' at step '{label}'",
+                "witnesses_for_node_owned diverged for node '{}' at step '{label}'",
                 node.id
             );
         }
@@ -2915,9 +3186,19 @@ mod tests {
         std::fs::write(&tmp_idx_path, &encoded).unwrap();
         let mut decoded =
             WitnessIndex::decode_binary_file(&tmp_idx_path).expect("decode witness index file");
+        assert!(decoded.is_file_backed());
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
-        assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_hot_only");
+        assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_v3_backed");
+        assert!(decoded.is_file_backed());
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
+
+        let v2_path = tmp_idx_dir.path().join("witness-index.v2.bin");
+        let encoded_v2 = index.encode_binary_v2().expect("encode legacy v2");
+        std::fs::write(&v2_path, &encoded_v2).unwrap();
+        let decoded_v2 =
+            WitnessIndex::decode_binary_file(&v2_path).expect("decode legacy v2 witness index");
+        assert!(!decoded_v2.is_file_backed());
+        assert_exact_equivalence(&registry, &graph, &decoded_v2, "decoded_legacy_v2");
 
         let prev = graph.clone();
         let mut edited_helper = graph.get_node("rs_fn_helper").unwrap().clone();
@@ -3026,9 +3307,10 @@ mod tests {
 
         let mut idx = WitnessIndex::build(&registry, &graph).unwrap();
         let valid = idx.encode_binary().unwrap();
+        let valid_v2 = idx.encode_binary_v2().unwrap();
 
         assert!(WitnessIndex::decode_binary(&[]).is_err());
-        assert!(WitnessIndex::decode_binary(&valid[..HEADER_LEN - 1]).is_err());
+        assert!(WitnessIndex::decode_binary(&valid[..40]).is_err());
         assert!(WitnessIndex::decode_binary(&valid[..valid.len() - 2]).is_err());
 
         let mut bad_magic = valid.clone();
@@ -3043,17 +3325,21 @@ mod tests {
         bad_flags[12..16].copy_from_slice(&7u32.to_le_bytes());
         assert!(WitnessIndex::decode_binary(&bad_flags).is_err());
 
-        let mut bad_hot_checksum = valid.clone();
-        bad_hot_checksum[40] ^= 0x01;
-        assert!(WitnessIndex::decode_binary(&bad_hot_checksum).is_err());
-
-        let mut bad_edit_checksum = valid.clone();
-        bad_edit_checksum[120] ^= 0x01;
-        assert!(WitnessIndex::decode_binary(&bad_edit_checksum).is_err());
+        let mut bad_hdr_checksum = valid.clone();
+        bad_hdr_checksum[44] ^= 0x01;
+        assert!(WitnessIndex::decode_binary(&bad_hdr_checksum).is_err());
 
         let mut bad_payload = valid;
         let last = bad_payload.len() - 1;
         bad_payload[last] ^= 0x55;
         assert!(WitnessIndex::decode_binary(&bad_payload).is_err());
+
+        assert!(WitnessIndex::decode_binary(&valid_v2[..HEADER_LEN - 1]).is_err());
+        let mut bad_v2_hot = valid_v2.clone();
+        bad_v2_hot[40] ^= 0x01;
+        assert!(WitnessIndex::decode_binary(&bad_v2_hot).is_err());
+        let mut bad_v2_edit = valid_v2;
+        bad_v2_edit[120] ^= 0x01;
+        assert!(WitnessIndex::decode_binary(&bad_v2_edit).is_err());
     }
 }

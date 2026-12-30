@@ -8,7 +8,7 @@
 
 use sha2::{Digest, Sha512};
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,6 +42,527 @@ pub struct PrehashedMerkleEntry<V> {
     pub key: Arc<str>,
     pub value: Arc<V>,
     pub leaf_hash: [u8; 64],
+}
+
+/// Summary of one of the 256 top-byte (`key_hash[0]`) Merkle subtrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MerkleShardSummary {
+    pub count: u32,
+    pub is_single_leaf: bool,
+    pub content_hash: [u8; 64],
+}
+
+impl Default for MerkleShardSummary {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            is_single_leaf: false,
+            content_hash: [0u8; 64],
+        }
+    }
+}
+
+/// Leaf digest record inside one of the 256 top-byte Merkle shards (without full value payloads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MerkleShardLeaf {
+    pub key_hash: [u8; 64],
+    pub key: Arc<str>,
+    pub value_digest: [u8; 64],
+    pub leaf_hash: [u8; 64],
+}
+
+/// Verified read-only backing provider for a file-backed [`MerkleNodeMap`].
+pub trait MerkleBacking<V>: fmt::Debug + Send + Sync {
+    /// Content-addressed identifier of the immutable backing store (e.g., `.kpack` SHA-384).
+    fn backing_id(&self) -> [u8; 48];
+    /// Total number of entries in the immutable base graph.
+    fn len(&self) -> usize;
+    /// Returns `true` if the immutable base graph has no entries.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Verified 64-byte SHA-512 Merkle root of the immutable base graph.
+    fn merkle_root_bytes(&self) -> [u8; 64];
+    /// Verified summaries for all 256 top-byte (`key_hash[0]`) Merkle subtrees.
+    fn shard_summaries(&self) -> &[MerkleShardSummary; 256];
+    /// Lookup a single entry by key via bounded block reads and integrity verification.
+    fn get_arc(&self, key: &str) -> Result<Option<Arc<V>>, String>;
+    /// Check membership of `key` without decoding the full value payload.
+    fn contains_key(&self, key: &str) -> Result<bool, String>;
+    /// Load hash-only leaf entries for one top-byte (`key_hash[0]`) Merkle shard.
+    fn load_merkle_shard(&self, byte_idx: u8) -> Result<Vec<MerkleShardLeaf>, String>;
+    /// Load all pre-hashed entries from the verified backing store for full materialization.
+    fn load_all_prehashed(&self) -> Result<Vec<PrehashedMerkleEntry<V>>, String>;
+}
+
+fn compute_branch_hash_from_child_hashes(
+    children: &[Option<[u8; 64]>; 16],
+    sha512: Sha512Fn,
+) -> [u8; 64] {
+    let mut buf = [0u8; 21 + 16 * 65];
+    buf[..21].copy_from_slice(b"ket-merkle-branch-v2:");
+    let mut pos = 21usize;
+    for (idx, child) in children.iter().enumerate() {
+        if let Some(hash) = child {
+            buf[pos] = idx as u8;
+            pos += 1;
+            buf[pos..pos + 64].copy_from_slice(hash);
+            pos += 64;
+        }
+    }
+    sha512(&buf[..pos])
+}
+
+/// Roll up 256 top-byte (`key_hash[0]`) Merkle shard summaries into the exact root hash,
+/// reproducing the single-leaf collapse rules of [`MerkleNodeMap::from_prehashed_byte_shards`].
+pub fn compute_root_from_shard_summaries(
+    shards: &[MerkleShardSummary; 256],
+    sha512: Sha512Fn,
+) -> [u8; 64] {
+    let mut top_hashes: [Option<[u8; 64]>; 16] = [None; 16];
+    let mut top_is_leaf = [false; 16];
+    for hi in 0..16 {
+        let mut sub_hashes: [Option<[u8; 64]>; 16] = [None; 16];
+        let mut non_empty = 0usize;
+        let mut only_lo = 0usize;
+        for lo in 0..16 {
+            let s = shards[hi * 16 + lo];
+            if s.count > 0 {
+                sub_hashes[lo] = Some(s.content_hash);
+                non_empty += 1;
+                only_lo = lo;
+            }
+        }
+        if non_empty == 0 {
+            continue;
+        }
+        let only = shards[hi * 16 + only_lo];
+        if non_empty == 1 && only.is_single_leaf {
+            top_hashes[hi] = Some(only.content_hash);
+            top_is_leaf[hi] = true;
+        } else {
+            top_hashes[hi] = Some(compute_branch_hash_from_child_hashes(&sub_hashes, sha512));
+        }
+    }
+    let mut non_empty = 0usize;
+    let mut only_hi = 0usize;
+    for (hi, h) in top_hashes.iter().enumerate() {
+        if h.is_some() {
+            non_empty += 1;
+            only_hi = hi;
+        }
+    }
+    if non_empty == 0 {
+        return [0u8; 64];
+    }
+    if non_empty == 1 && top_is_leaf[only_hi] {
+        return top_hashes[only_hi].unwrap_or([0u8; 64]);
+    }
+    compute_branch_hash_from_child_hashes(&top_hashes, sha512)
+}
+
+type HashOnlyOverflow = Vec<(Arc<str>, [u8; 64])>;
+
+#[derive(Debug, Clone)]
+struct HashOnlyLeaf {
+    key_hash: [u8; 64],
+    key: Arc<str>,
+    value_digest: [u8; 64],
+    overflow: Option<Box<HashOnlyOverflow>>,
+    content_hash: [u8; 64],
+    dirty: bool,
+}
+
+impl HashOnlyLeaf {
+    fn len(&self) -> usize {
+        1 + self.overflow.as_ref().map_or(0, |ov| ov.len())
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        if &*self.key == key {
+            return true;
+        }
+        self.overflow
+            .as_ref()
+            .is_some_and(|ov| ov.iter().any(|(k, _)| &**k == key))
+    }
+
+    fn compute_hash(&self, sha512: Sha512Fn) -> [u8; 64] {
+        if self.overflow.is_none() {
+            return compute_single_leaf_hash_with(
+                &self.key_hash,
+                &self.key,
+                &self.value_digest,
+                sha512,
+            );
+        }
+        let mut h = Sha512::new();
+        h.update(b"ket-merkle-leaf-v2:");
+        h.update(self.key_hash);
+        h.update((self.key.len() as u64).to_be_bytes());
+        h.update(self.key.as_bytes());
+        h.update(self.value_digest);
+        if let Some(ov) = &self.overflow {
+            for (k, vd) in ov.iter() {
+                h.update((k.len() as u64).to_be_bytes());
+                h.update(k.as_bytes());
+                h.update(vd);
+            }
+        }
+        h.finalize().into()
+    }
+
+    fn upsert(&mut self, key: &str, value_digest: [u8; 64]) -> bool {
+        if &*self.key == key {
+            self.value_digest = value_digest;
+            return false;
+        }
+        if key < &*self.key {
+            let old_key = std::mem::replace(&mut self.key, Arc::from(key));
+            let old_vd = std::mem::replace(&mut self.value_digest, value_digest);
+            let ov = self.overflow.get_or_insert_with(|| Box::new(Vec::new()));
+            ov.insert(0, (old_key, old_vd));
+            return true;
+        }
+        let ov = self.overflow.get_or_insert_with(|| Box::new(Vec::new()));
+        if let Some(entry) = ov.iter_mut().find(|(k, _)| &**k == key) {
+            entry.1 = value_digest;
+            false
+        } else {
+            let pos = ov.partition_point(|(k, _)| &**k < key);
+            ov.insert(pos, (Arc::from(key), value_digest));
+            true
+        }
+    }
+
+    fn without_key(&self, key: &str, sha512: Sha512Fn) -> Option<Arc<Self>> {
+        if &*self.key == key {
+            let ov = self.overflow.as_ref()?;
+            let (first, rest) = ov.split_first()?;
+            let next_overflow = if rest.is_empty() {
+                None
+            } else {
+                Some(Box::new(
+                    rest.iter().map(|(k, vd)| (Arc::clone(k), *vd)).collect(),
+                ))
+            };
+            let mut next = Self {
+                key_hash: self.key_hash,
+                key: Arc::clone(&first.0),
+                value_digest: first.1,
+                overflow: next_overflow,
+                content_hash: [0u8; 64],
+                dirty: false,
+            };
+            next.content_hash = next.compute_hash(sha512);
+            return Some(Arc::new(next));
+        }
+        let ov = self.overflow.as_ref()?;
+        let pos = ov.iter().position(|(k, _)| &**k == key)?;
+        let mut next_vec = Vec::with_capacity(ov.len() - 1);
+        for (i, (k, vd)) in ov.iter().enumerate() {
+            if i != pos {
+                next_vec.push((Arc::clone(k), *vd));
+            }
+        }
+        let mut next = Self {
+            key_hash: self.key_hash,
+            key: Arc::clone(&self.key),
+            value_digest: self.value_digest,
+            overflow: if next_vec.is_empty() {
+                None
+            } else {
+                Some(Box::new(next_vec))
+            },
+            content_hash: [0u8; 64],
+            dirty: false,
+        };
+        next.content_hash = next.compute_hash(sha512);
+        Some(Arc::new(next))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HashOnlyBranch {
+    children: [Option<HashOnlyNode>; 16],
+    len: usize,
+    content_hash: [u8; 64],
+    dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+enum HashOnlyNode {
+    Leaf(Arc<HashOnlyLeaf>),
+    Branch(Arc<HashOnlyBranch>),
+}
+
+impl HashOnlyNode {
+    fn len(&self) -> usize {
+        match self {
+            Self::Leaf(l) => l.len(),
+            Self::Branch(b) => b.len,
+        }
+    }
+
+    fn content_hash(&self) -> &[u8; 64] {
+        match self {
+            Self::Leaf(l) => &l.content_hash,
+            Self::Branch(b) => &b.content_hash,
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        match self {
+            Self::Leaf(l) => l.dirty,
+            Self::Branch(b) => b.dirty,
+        }
+    }
+
+    fn summary(&self) -> MerkleShardSummary {
+        MerkleShardSummary {
+            count: self.len() as u32,
+            is_single_leaf: matches!(self, Self::Leaf(_)),
+            content_hash: *self.content_hash(),
+        }
+    }
+
+    fn compute_branch_hash(children: &[Option<Self>; 16], sha512: Sha512Fn) -> [u8; 64] {
+        let mut hashes: [Option<[u8; 64]>; 16] = [None; 16];
+        for (i, c) in children.iter().enumerate() {
+            if let Some(child) = c {
+                hashes[i] = Some(*child.content_hash());
+            }
+        }
+        compute_branch_hash_from_child_hashes(&hashes, sha512)
+    }
+
+    fn from_shard_leaves(leaves: &[MerkleShardLeaf], sha512: Sha512Fn) -> Option<Self> {
+        let mut slot = None;
+        for entry in leaves {
+            Self::insert_prehashed(&mut slot, entry, 2);
+        }
+        if let Some(ref mut node) = slot {
+            node.finalize_dirty(sha512);
+        }
+        slot
+    }
+
+    fn insert_prehashed(slot: &mut Option<Self>, entry: &MerkleShardLeaf, depth: usize) {
+        let Some(existing) = slot else {
+            *slot = Some(Self::Leaf(Arc::new(HashOnlyLeaf {
+                key_hash: entry.key_hash,
+                key: Arc::clone(&entry.key),
+                value_digest: entry.value_digest,
+                overflow: None,
+                content_hash: entry.leaf_hash,
+                dirty: false,
+            })));
+            return;
+        };
+        match existing {
+            Self::Leaf(leaf_arc) => {
+                if leaf_arc.key_hash == entry.key_hash || depth >= 128 {
+                    let leaf = Arc::make_mut(leaf_arc);
+                    if leaf.overflow.is_none() && *leaf.key == *entry.key {
+                        leaf.value_digest = entry.value_digest;
+                        leaf.content_hash = entry.leaf_hash;
+                        leaf.dirty = false;
+                    } else {
+                        leaf.upsert(&entry.key, entry.value_digest);
+                        leaf.dirty = true;
+                    }
+                    return;
+                }
+                let old_kh = leaf_arc.key_hash;
+                let old_leaf = Self::Leaf(Arc::clone(leaf_arc));
+                let mut children: [Option<Self>; 16] = std::array::from_fn(|_| None);
+                children[nibble_at_bytes(&old_kh, depth)] = Some(old_leaf);
+                Self::insert_prehashed(
+                    &mut children[nibble_at_bytes(&entry.key_hash, depth)],
+                    entry,
+                    depth + 1,
+                );
+                let len = children.iter().flatten().map(Self::len).sum();
+                *existing = Self::Branch(Arc::new(HashOnlyBranch {
+                    children,
+                    len,
+                    content_hash: [0u8; 64],
+                    dirty: true,
+                }));
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let idx = nibble_at_bytes(&entry.key_hash, depth);
+                let prev = branch.children[idx].as_ref().map_or(0, Self::len);
+                Self::insert_prehashed(&mut branch.children[idx], entry, depth + 1);
+                let next = branch.children[idx].as_ref().map_or(0, Self::len);
+                branch.len = branch.len - prev + next;
+                branch.dirty = true;
+            }
+        }
+    }
+
+    fn insert_in_place(
+        slot: &mut Option<Self>,
+        key: &str,
+        kh: [u8; 64],
+        value_digest: [u8; 64],
+        depth: usize,
+        eager: bool,
+        sha512: Sha512Fn,
+    ) {
+        let Some(existing) = slot else {
+            let content_hash = if eager {
+                compute_single_leaf_hash_with(&kh, key, &value_digest, sha512)
+            } else {
+                [0u8; 64]
+            };
+            *slot = Some(Self::Leaf(Arc::new(HashOnlyLeaf {
+                key_hash: kh,
+                key: Arc::from(key),
+                value_digest,
+                overflow: None,
+                content_hash,
+                dirty: !eager,
+            })));
+            return;
+        };
+        match existing {
+            Self::Leaf(leaf_arc) => {
+                if leaf_arc.key_hash == kh || depth >= 128 {
+                    let leaf = Arc::make_mut(leaf_arc);
+                    leaf.upsert(key, value_digest);
+                    if eager {
+                        leaf.content_hash = leaf.compute_hash(sha512);
+                        leaf.dirty = false;
+                    } else {
+                        leaf.dirty = true;
+                    }
+                    return;
+                }
+                let old_kh = leaf_arc.key_hash;
+                let old_leaf = Self::Leaf(Arc::clone(leaf_arc));
+                let mut children: [Option<Self>; 16] = std::array::from_fn(|_| None);
+                children[nibble_at_bytes(&old_kh, depth)] = Some(old_leaf);
+                Self::insert_in_place(
+                    &mut children[nibble_at_bytes(&kh, depth)],
+                    key,
+                    kh,
+                    value_digest,
+                    depth + 1,
+                    eager,
+                    sha512,
+                );
+                let len = children.iter().flatten().map(Self::len).sum();
+                let (content_hash, dirty) = if eager {
+                    (Self::compute_branch_hash(&children, sha512), false)
+                } else {
+                    ([0u8; 64], true)
+                };
+                *existing = Self::Branch(Arc::new(HashOnlyBranch {
+                    children,
+                    len,
+                    content_hash,
+                    dirty,
+                }));
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let idx = nibble_at_bytes(&kh, depth);
+                let prev = branch.children[idx].as_ref().map_or(0, Self::len);
+                Self::insert_in_place(
+                    &mut branch.children[idx],
+                    key,
+                    kh,
+                    value_digest,
+                    depth + 1,
+                    eager,
+                    sha512,
+                );
+                let next = branch.children[idx].as_ref().map_or(0, Self::len);
+                branch.len = branch.len - prev + next;
+                if eager {
+                    branch.content_hash = Self::compute_branch_hash(&branch.children, sha512);
+                    branch.dirty = false;
+                } else {
+                    branch.dirty = true;
+                }
+            }
+        }
+    }
+
+    fn finalize_dirty(&mut self, sha512: Sha512Fn) {
+        if !self.is_dirty() {
+            return;
+        }
+        match self {
+            Self::Leaf(leaf_arc) => {
+                let leaf = Arc::make_mut(leaf_arc);
+                leaf.content_hash = leaf.compute_hash(sha512);
+                leaf.dirty = false;
+            }
+            Self::Branch(branch_arc) => {
+                let branch = Arc::make_mut(branch_arc);
+                let mut total = 0usize;
+                for child in branch.children.iter_mut().flatten() {
+                    if child.is_dirty() {
+                        child.finalize_dirty(sha512);
+                    }
+                    total += child.len();
+                }
+                branch.len = total;
+                branch.content_hash = Self::compute_branch_hash(&branch.children, sha512);
+                branch.dirty = false;
+            }
+        }
+    }
+
+    fn remove(&self, key: &str, kh: &[u8; 64], depth: usize, sha512: Sha512Fn) -> Option<Self> {
+        match self {
+            Self::Leaf(leaf) => {
+                if &leaf.key_hash != kh || !leaf.contains(key) {
+                    return Some(Self::Leaf(Arc::clone(leaf)));
+                }
+                leaf.without_key(key, sha512).map(Self::Leaf)
+            }
+            Self::Branch(branch) => {
+                let idx = nibble_at_bytes(kh, depth);
+                let child = branch.children[idx].as_ref()?;
+                let updated_child = child.remove(key, kh, depth + 1, sha512);
+                let mut next_children = branch.children.clone();
+                next_children[idx] = updated_child;
+                let mut non_empty = 0usize;
+                let mut only_child = None;
+                for c in next_children.iter().flatten() {
+                    non_empty += 1;
+                    only_child = Some(c.clone());
+                }
+                if non_empty == 0 {
+                    None
+                } else if non_empty == 1 && matches!(only_child, Some(Self::Leaf(_))) {
+                    only_child
+                } else {
+                    let len = next_children.iter().flatten().map(Self::len).sum();
+                    let content_hash = Self::compute_branch_hash(&next_children, sha512);
+                    Some(Self::Branch(Arc::new(HashOnlyBranch {
+                        children: next_children,
+                        len,
+                        content_hash,
+                        dirty: false,
+                    })))
+                }
+            }
+        }
+    }
+}
+
+/// Compute the exact [`MerkleShardSummary`] for one top-byte (`key_hash[0]`) shard from its leaf records.
+pub fn compute_shard_summary_from_leaves(
+    leaves: &[MerkleShardLeaf],
+    sha512: Sha512Fn,
+) -> MerkleShardSummary {
+    HashOnlyNode::from_shard_leaves(leaves, sha512)
+        .map_or_else(MerkleShardSummary::default, |node| node.summary())
 }
 
 /// Compute the versioned Merkle trie key hash for `key` using `sha512`.
@@ -862,18 +1383,164 @@ impl<V: MerkleValue> TrieNode<V> {
     }
 }
 
+#[derive(Debug)]
+enum OverlayEntry<V> {
+    Upsert {
+        value: Arc<V>,
+        value_digest: [u8; 64],
+    },
+    Removed,
+}
+
+impl<V> Clone for OverlayEntry<V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Upsert {
+                value,
+                value_digest,
+            } => Self::Upsert {
+                value: Arc::clone(value),
+                value_digest: *value_digest,
+            },
+            Self::Removed => Self::Removed,
+        }
+    }
+}
+
+struct BackedMerkleState<V> {
+    backing: Arc<dyn MerkleBacking<V>>,
+    sha512: Sha512Fn,
+    overlay: PersistentMap<OverlayEntry<V>>,
+    len: usize,
+    root_hash: [u8; 64],
+    shard_summaries: Arc<[MerkleShardSummary; 256]>,
+    dirty_shards: BTreeMap<u8, Option<HashOnlyNode>>,
+    needs_rehash: bool,
+    base_materialized: Arc<OnceLock<Option<TrieNode<V>>>>,
+    materialized: Arc<OnceLock<Option<TrieNode<V>>>>,
+    materialize_fn: fn(&Self) -> Option<TrieNode<V>>,
+}
+
+impl<V> Clone for BackedMerkleState<V> {
+    fn clone(&self) -> Self {
+        Self {
+            backing: Arc::clone(&self.backing),
+            sha512: self.sha512,
+            overlay: self.overlay.clone(),
+            len: self.len,
+            root_hash: self.root_hash,
+            shard_summaries: Arc::clone(&self.shard_summaries),
+            dirty_shards: self.dirty_shards.clone(),
+            needs_rehash: self.needs_rehash,
+            base_materialized: Arc::clone(&self.base_materialized),
+            materialized: Arc::clone(&self.materialized),
+            materialize_fn: self.materialize_fn,
+        }
+    }
+}
+
+impl<V> BackedMerkleState<V> {
+    fn ensure_materialized(&self) -> Option<&TrieNode<V>> {
+        if self.overlay.is_empty() {
+            return self
+                .base_materialized
+                .get_or_init(|| (self.materialize_fn)(self))
+                .as_ref();
+        }
+        self.materialized
+            .get_or_init(|| (self.materialize_fn)(self))
+            .as_ref()
+    }
+
+    fn detach_materialized(&mut self) {
+        if self.materialized.get().is_some() || Arc::strong_count(&self.materialized) > 1 {
+            self.materialized = Arc::new(OnceLock::new());
+        }
+    }
+
+    fn ensure_shard_loaded(&mut self, byte_idx: u8) -> Result<&mut Option<HashOnlyNode>, String> {
+        if !self.dirty_shards.contains_key(&byte_idx) {
+            let leaves = self.backing.load_merkle_shard(byte_idx)?;
+            let tree = HashOnlyNode::from_shard_leaves(&leaves, self.sha512);
+            self.dirty_shards.insert(byte_idx, tree);
+        }
+        Ok(self.dirty_shards.get_mut(&byte_idx).expect("shard present"))
+    }
+}
+
+fn build_base_trie<V: MerkleValue + Send + Sync>(
+    state: &BackedMerkleState<V>,
+) -> Option<TrieNode<V>> {
+    let Ok(entries) = state.backing.load_all_prehashed() else {
+        return None;
+    };
+    if entries.is_empty() {
+        return None;
+    }
+    let mut by_byte: Vec<Vec<PrehashedMerkleEntry<V>>> = (0..256).map(|_| Vec::new()).collect();
+    for entry in entries {
+        let b = entry.key_hash[0] as usize;
+        by_byte[b].push(entry);
+    }
+    let map = MerkleNodeMap::from_prehashed_byte_shards(vec![by_byte], state.sha512);
+    map.root
+}
+
+fn materialize_backed_state<V: MerkleValue + Send + Sync>(
+    state: &BackedMerkleState<V>,
+) -> Option<TrieNode<V>> {
+    if state.overlay.is_empty() {
+        return build_base_trie(state);
+    }
+
+    let base_root = state
+        .base_materialized
+        .get_or_init(|| build_base_trie(state));
+
+    let mut root = base_root.clone();
+    for key in state.overlay.keys_sorted() {
+        let Some(entry) = state.overlay.get(&key) else {
+            continue;
+        };
+        let kh = hash_key_merkle_with(&key, state.sha512);
+        match entry {
+            OverlayEntry::Upsert { value, .. } => {
+                TrieNode::insert_in_place(
+                    &mut root,
+                    KeyArg::Borrowed(&key),
+                    kh,
+                    Arc::clone(value),
+                    0,
+                    InsertMode::DeferredDirty,
+                );
+            }
+            OverlayEntry::Removed => {
+                if let Some(ref cur) = root {
+                    root = cur.remove(&key, &kh, 0);
+                }
+            }
+        }
+    }
+    if let Some(ref mut r) = root {
+        r.rehash_dirty();
+    }
+    root
+}
+
 /// Persistent structural-sharing Merkle map keyed by `String`.
 ///
 /// Cloning is `O(1)` (a single `Arc` refcount bump), insertions/removals are `O(log_16 N)`,
 /// `merkle_root_hex()` is `O(1)`, and `diff_keys()` skips all identical subtrees in `O(1)`.
 pub struct MerkleNodeMap<V> {
     root: Option<TrieNode<V>>,
+    backed: Option<BackedMerkleState<V>>,
 }
 
 impl<V> Clone for MerkleNodeMap<V> {
     fn clone(&self) -> Self {
         Self {
             root: self.root.clone(),
+            backed: self.backed.clone(),
         }
     }
 }
@@ -889,20 +1556,32 @@ impl<V: fmt::Debug> fmt::Debug for MerkleNodeMap<V> {
         f.debug_struct("MerkleNodeMap")
             .field("len", &self.len())
             .field("root_hex", &self.merkle_root_hex())
-            .finish()
+            .field("backed", &self.backed.is_some())
+            .finish_non_exhaustive()
     }
 }
 
 impl<V: PartialEq> PartialEq for MerkleNodeMap<V> {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.root, &other.root) {
+        if self.len() != other.len() || self.merkle_root_bytes() != other.merkle_root_bytes() {
+            return false;
+        }
+        if self.is_empty() {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (&self.backed, &other.backed) {
+            if a.backing.backing_id() == b.backing.backing_id()
+                && a.overlay.is_empty()
+                && b.overlay.is_empty()
+            {
+                return true;
+            }
+        }
+        match (self.root_ref(), other.root_ref()) {
             (None, None) => true,
             (Some(a), Some(b)) => {
                 if a.ptr_eq(b) {
                     return true;
-                }
-                if a.len() != b.len() || a.content_hash() != b.content_hash() {
-                    return false;
                 }
                 let mut va = self.entries();
                 let mut vb = other.entries();
@@ -929,7 +1608,63 @@ impl<'a, V> IntoIterator for &'a MerkleNodeMap<V> {
 impl<V> MerkleNodeMap<V> {
     /// Create an empty `MerkleNodeMap`.
     pub const fn new() -> Self {
-        Self { root: None }
+        Self {
+            root: None,
+            backed: None,
+        }
+    }
+
+    /// Construct a file-backed `MerkleNodeMap` over a verified [`MerkleBacking`].
+    pub fn from_backing(backing: Arc<dyn MerkleBacking<V>>, sha512: Sha512Fn) -> Self
+    where
+        V: MerkleValue + Send + Sync + 'static,
+    {
+        let len = backing.len();
+        let root_hash = backing.merkle_root_bytes();
+        let shard_summaries = Arc::new(*backing.shard_summaries());
+        Self {
+            root: None,
+            backed: Some(BackedMerkleState {
+                backing,
+                sha512,
+                overlay: PersistentMap::new(),
+                len,
+                root_hash,
+                shard_summaries,
+                dirty_shards: BTreeMap::new(),
+                needs_rehash: false,
+                base_materialized: Arc::new(OnceLock::new()),
+                materialized: Arc::new(OnceLock::new()),
+                materialize_fn: materialize_backed_state::<V>,
+            }),
+        }
+    }
+
+    /// Returns `true` if this map is backed by an immutable file store.
+    pub const fn is_backed(&self) -> bool {
+        self.backed.is_some()
+    }
+
+    /// Returns `true` if all entries are currently materialized in memory.
+    pub fn is_materialized(&self) -> bool {
+        match &self.backed {
+            None => true,
+            Some(state) => {
+                if state.overlay.is_empty() {
+                    state.base_materialized.get().is_some()
+                } else {
+                    state.materialized.get().is_some()
+                }
+            }
+        }
+    }
+
+    fn root_ref(&self) -> Option<&TrieNode<V>> {
+        if let Some(ref state) = self.backed {
+            state.ensure_materialized()
+        } else {
+            self.root.as_ref()
+        }
     }
 
     pub(crate) fn key_hash(key: &str) -> [u8; 64] {
@@ -938,19 +1673,27 @@ impl<V> MerkleNodeMap<V> {
 
     /// Number of stored entries in `O(1)`.
     pub fn len(&self) -> usize {
-        self.root.as_ref().map_or(0, TrieNode::len)
+        if let Some(ref state) = self.backed {
+            state.len
+        } else {
+            self.root.as_ref().map_or(0, TrieNode::len)
+        }
     }
 
     /// Returns `true` if the map contains no entries.
-    pub const fn is_empty(&self) -> bool {
-        self.root.is_none()
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Returns the 64-byte SHA-512 Merkle root hash in `O(1)`.
     pub fn merkle_root_bytes(&self) -> [u8; 64] {
-        self.root
-            .as_ref()
-            .map_or([0u8; 64], |r| *r.content_hash())
+        if let Some(ref state) = self.backed {
+            state.root_hash
+        } else {
+            self.root
+                .as_ref()
+                .map_or([0u8; 64], |r| *r.content_hash())
+        }
     }
 
     /// Returns the hex-encoded SHA-512 Merkle root hash in `O(1)`.
@@ -965,34 +1708,77 @@ impl<V> MerkleNodeMap<V> {
     }
 
     pub(crate) fn get_with_hash(&self, key: &str, kh: &[u8; 64]) -> Option<&V> {
-        self.root
-            .as_ref()
+        self.root_ref()
             .and_then(|r| r.get(key, kh, 0))
             .map(Arc::as_ref)
     }
 
-    /// Lookup an `Arc<V>` handle by key in `O(log_16 N)`.
+    /// Fallible lookup returning an `Arc<V>` handle without materializing a file-backed map.
+    pub fn try_get_arc(&self, key: &str) -> Result<Option<Arc<V>>, String> {
+        if let Some(ref state) = self.backed {
+            if let Some(entry) = state.overlay.get(key) {
+                return Ok(match entry {
+                    OverlayEntry::Upsert { value, .. } => Some(Arc::clone(value)),
+                    OverlayEntry::Removed => None,
+                });
+            }
+            if let Some(Some(base)) = state.base_materialized.get() {
+                let kh = hash_key_merkle_with(key, state.sha512);
+                return Ok(base.get(key, &kh, 0).cloned());
+            }
+            return state.backing.get_arc(key);
+        }
+        let kh = hash_key_merkle(key);
+        Ok(self.root.as_ref().and_then(|r| r.get(key, &kh, 0)).cloned())
+    }
+
+    /// Lookup an `Arc<V>` handle by key in `O(log_16 N)` without materializing a file-backed map.
     pub fn get_arc(&self, key: &str) -> Option<Arc<V>> {
+        if self.backed.is_some() {
+            return self.try_get_arc(key).ok().flatten();
+        }
         let kh = hash_key_merkle(key);
         self.get_arc_with_hash(key, &kh)
     }
 
     pub(crate) fn get_arc_with_hash(&self, key: &str, kh: &[u8; 64]) -> Option<Arc<V>> {
+        if let Some(ref state) = self.backed {
+            if let Some(entry) = state.overlay.get(key) {
+                return match entry {
+                    OverlayEntry::Upsert { value, .. } => Some(Arc::clone(value)),
+                    OverlayEntry::Removed => None,
+                };
+            }
+            if let Some(Some(base)) = state.base_materialized.get() {
+                return base.get(key, kh, 0).cloned();
+            }
+            return state.backing.get_arc(key).ok().flatten();
+        }
         self.root
             .as_ref()
             .and_then(|r| r.get(key, kh, 0))
             .cloned()
     }
 
-    /// Check whether `key` exists in `O(log_16 N)`.
+    /// Check whether `key` exists without materializing a file-backed map.
     pub fn contains_key(&self, key: &str) -> bool {
+        if let Some(ref state) = self.backed {
+            if let Some(entry) = state.overlay.get(key) {
+                return matches!(entry, OverlayEntry::Upsert { .. });
+            }
+            if let Some(Some(base)) = state.base_materialized.get() {
+                let kh = hash_key_merkle_with(key, state.sha512);
+                return base.get(key, &kh, 0).is_some();
+            }
+            return state.backing.contains_key(key).unwrap_or(false);
+        }
         self.get(key).is_some()
     }
 
     /// Collect all `(key, &value)` pairs.
     pub fn entries(&self) -> Vec<(&str, &V)> {
         let mut out = Vec::with_capacity(self.len());
-        if let Some(ref r) = self.root {
+        if let Some(r) = self.root_ref() {
             r.collect_all(&mut out);
         }
         out
@@ -1006,7 +1792,7 @@ impl<V> MerkleNodeMap<V> {
     /// Iterate over all `&value` references.
     pub fn values(&self) -> std::vec::IntoIter<&V> {
         let mut out = Vec::with_capacity(self.len());
-        if let Some(ref r) = self.root {
+        if let Some(r) = self.root_ref() {
             r.collect_values(&mut out);
         }
         out.into_iter()
@@ -1015,7 +1801,7 @@ impl<V> MerkleNodeMap<V> {
     /// Collect shared `Arc<V>` handles to all values in a single traversal without hashing keys.
     pub fn values_arc(&self) -> Vec<Arc<V>> {
         let mut out = Vec::with_capacity(self.len());
-        if let Some(ref r) = self.root {
+        if let Some(r) = self.root_ref() {
             r.collect_all_arcs(&mut out);
         }
         out
@@ -1024,16 +1810,16 @@ impl<V> MerkleNodeMap<V> {
     /// Collect all keys in deterministic sorted order.
     pub fn keys_sorted(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        if let Some(ref r) = self.root {
+        if let Some(r) = self.root_ref() {
             r.collect_keys(&mut out, &mut || {});
         }
         out
     }
 
     pub(crate) fn partitions(&self) -> Vec<SubtreeView<'_, V>> {
-        match &self.root {
+        match self.root_ref() {
             None => Vec::new(),
-            Some(TrieNode::Leaf(_)) => vec![SubtreeView(self.root.as_ref().expect("root"))],
+            Some(node @ TrieNode::Leaf(_)) => vec![SubtreeView(node)],
             Some(TrieNode::Branch(branch)) => branch
                 .children
                 .iter()
@@ -1053,6 +1839,12 @@ impl<'a, V> SubtreeView<'a, V> {
 }
 
 impl<V: MerkleValue> MerkleNodeMap<V> {
+    fn ensure_owned_root_if_backed_failed(&mut self) {
+        if let Some(state) = self.backed.take() {
+            self.root = state.ensure_materialized().cloned();
+        }
+    }
+
     /// Insert or replace `key` in `O(log_16 N)` with `Arc::make_mut` structural sharing.
     #[allow(clippy::needless_pass_by_value)]
     pub fn insert(&mut self, key: String, value: V) {
@@ -1061,6 +1853,10 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     }
 
     pub(crate) fn insert_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
+        if self.backed.is_some() {
+            self.insert_backed(key, kh, value, true);
+            return;
+        }
         TrieNode::insert_in_place(
             &mut self.root,
             KeyArg::Borrowed(key),
@@ -1072,6 +1868,10 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     }
 
     pub(crate) fn insert_dirty_with_hash(&mut self, key: &str, kh: [u8; 64], value: V) {
+        if self.backed.is_some() {
+            self.insert_backed(key, kh, value, false);
+            return;
+        }
         TrieNode::insert_in_place(
             &mut self.root,
             KeyArg::Borrowed(key),
@@ -1082,7 +1882,87 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         );
     }
 
+    fn insert_backed(&mut self, key: &str, kh: [u8; 64], value: V, eager: bool) {
+        let existed = self.contains_key(key);
+        let value_digest = value.merkle_digest();
+        let byte_idx = kh[0];
+        let arc_val = Arc::new(value);
+        let shard_ok = {
+            let state = self.backed.as_mut().expect("backed state");
+            let sha512 = state.sha512;
+            state.detach_materialized();
+            if let Ok(shard_slot) = state.ensure_shard_loaded(byte_idx) {
+                HashOnlyNode::insert_in_place(
+                    shard_slot,
+                    key,
+                    kh,
+                    value_digest,
+                    2,
+                    eager,
+                    sha512,
+                );
+                if eager {
+                    let summary = shard_slot
+                        .as_ref()
+                        .map_or_else(MerkleShardSummary::default, HashOnlyNode::summary);
+                    let summaries = Arc::make_mut(&mut state.shard_summaries);
+                    summaries[byte_idx as usize] = summary;
+                    state.root_hash = compute_root_from_shard_summaries(summaries, sha512);
+                } else {
+                    state.needs_rehash = true;
+                }
+                state.overlay.mutate_entry(key, |slot| {
+                    *slot = Some(Arc::new(OverlayEntry::Upsert {
+                        value: Arc::clone(&arc_val),
+                        value_digest,
+                    }));
+                });
+                if !existed {
+                    state.len = state.len.saturating_add(1);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !shard_ok {
+            self.ensure_owned_root_if_backed_failed();
+            TrieNode::insert_in_place(
+                &mut self.root,
+                KeyArg::Borrowed(key),
+                kh,
+                arc_val,
+                0,
+                if eager {
+                    InsertMode::EagerHash
+                } else {
+                    InsertMode::DeferredDirty
+                },
+            );
+        }
+    }
+
     pub(crate) fn rehash_dirty(&mut self) {
+        if let Some(ref mut state) = self.backed {
+            if !state.needs_rehash {
+                return;
+            }
+            let sha512 = state.sha512;
+            let summaries = Arc::make_mut(&mut state.shard_summaries);
+            for (&byte_idx, shard_slot) in &mut state.dirty_shards {
+                if let Some(ref mut node) = shard_slot {
+                    if node.is_dirty() {
+                        node.finalize_dirty(sha512);
+                    }
+                    summaries[byte_idx as usize] = node.summary();
+                } else {
+                    summaries[byte_idx as usize] = MerkleShardSummary::default();
+                }
+            }
+            state.root_hash = compute_root_from_shard_summaries(summaries, sha512);
+            state.needs_rehash = false;
+            return;
+        }
         if let Some(ref mut root) = self.root {
             root.rehash_dirty();
         }
@@ -1299,6 +2179,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         if non_empty == 1 && matches!(top_children[only_hi], Some(TrieNode::Leaf(_))) {
             return Self {
                 root: top_children[only_hi].take(),
+                backed: None,
             };
         }
         let len = top_children.iter().flatten().map(TrieNode::len).sum();
@@ -1310,6 +2191,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
                 content_hash,
                 dirty: false,
             }))),
+            backed: None,
         }
     }
 
@@ -1399,6 +2281,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
         if non_empty == 1 && matches!(children[only_idx], Some(TrieNode::Leaf(_))) {
             return Self {
                 root: children[only_idx].take(),
+                backed: None,
             };
         }
         let len = children.iter().flatten().map(TrieNode::len).sum();
@@ -1410,6 +2293,7 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
                 content_hash,
                 dirty: false,
             }))),
+            backed: None,
         }
     }
 
@@ -1446,6 +2330,39 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     }
 
     pub(crate) fn remove_with_hash(&mut self, key: &str, kh: &[u8; 64]) -> bool {
+        if self.backed.is_some() {
+            if !self.contains_key(key) {
+                return false;
+            }
+            let byte_idx = kh[0];
+            let shard_ok = {
+                let state = self.backed.as_mut().expect("backed state");
+                let sha512 = state.sha512;
+                state.detach_materialized();
+                if let Ok(shard_slot) = state.ensure_shard_loaded(byte_idx) {
+                    if let Some(ref cur) = shard_slot {
+                        *shard_slot = cur.remove(key, kh, 2, sha512);
+                    }
+                    let summary = shard_slot
+                        .as_ref()
+                        .map_or_else(MerkleShardSummary::default, HashOnlyNode::summary);
+                    let summaries = Arc::make_mut(&mut state.shard_summaries);
+                    summaries[byte_idx as usize] = summary;
+                    state.root_hash = compute_root_from_shard_summaries(summaries, sha512);
+                    state.overlay.mutate_entry(key, |slot| {
+                        *slot = Some(Arc::new(OverlayEntry::Removed));
+                    });
+                    state.len = state.len.saturating_sub(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if shard_ok {
+                return true;
+            }
+            self.ensure_owned_root_if_backed_failed();
+        }
         let Some(ref root) = self.root else {
             return false;
         };
@@ -1466,7 +2383,44 @@ impl<V: MerkleValue> MerkleNodeMap<V> {
     /// including shared roots pruned before descending into their children.
     pub fn diff_keys_with_visitor(&self, other: &Self, mut visit: impl FnMut()) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
-        TrieNode::diff_nodes(self.root.as_ref(), other.root.as_ref(), 0, &mut out, &mut visit);
+        if let (Some(a), Some(b)) = (&self.backed, &other.backed) {
+            visit();
+            if a.root_hash == b.root_hash && a.len == b.len {
+                return out;
+            }
+            if a.backing.backing_id() == b.backing.backing_id() {
+                let mut candidates = a.overlay.keys_sorted();
+                candidates.extend(b.overlay.keys_sorted());
+                for key in candidates {
+                    let va = self.get_arc(&key);
+                    let vb = other.get_arc(&key);
+                    let same = match (va, vb) {
+                        (None, None) => true,
+                        (Some(xa), Some(xb)) => {
+                            Arc::ptr_eq(&xa, &xb) || xa.merkle_digest() == xb.merkle_digest()
+                        }
+                        _ => false,
+                    };
+                    if !same {
+                        out.insert(key);
+                    }
+                }
+                return out;
+            }
+        }
+        if self.merkle_root_bytes() == other.merkle_root_bytes() && self.len() == other.len() {
+            if !self.is_empty() {
+                visit();
+            }
+            return out;
+        }
+        TrieNode::diff_nodes(
+            self.root_ref(),
+            other.root_ref(),
+            0,
+            &mut out,
+            &mut visit,
+        );
         out
     }
 }

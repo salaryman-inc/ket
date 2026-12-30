@@ -26,6 +26,10 @@ use super::discovery::{
     QueryMatcher,
 };
 use super::read::{classify_node_read_access, render_safe_node_code, NodeReadAccess};
+use super::search_index_v3::{
+    open_v3_from_manifest, save_v3_segment, BackedBaseSegment, BackedTrigramPosting,
+    DecodedDocBlock, LoadedFiles, LoadedModules,
+};
 use ket_core::{
     extract_contract_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolRefTarget,
 };
@@ -39,13 +43,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, OnceLock, RwLock};
 use std::thread;
 
-const INDEX_MAGIC: &[u8; 8] = b"KETSIDX1";
+pub(super) const INDEX_MAGIC: &[u8; 8] = b"KETSIDX1";
 const DELTA_MAGIC: &[u8; 8] = b"KETSDEL1";
 const FORMAT_VERSION: u32 = 1;
 const BASE_FORMAT_VERSION_V2: u32 = 2;
-const SEARCH_FLAG_ZSTD: u32 = 1;
+pub(super) const BASE_FORMAT_VERSION_V3: u32 = 3;
+pub(super) const SEARCH_FLAG_ZSTD: u32 = 1;
+pub(super) const SEARCH_FLAG_EXTERNAL_SEG: u32 = 2;
 const SEARCH_ZSTD_BLOCK_BYTES: usize = 1024 * 1024;
-const SEARCH_ZSTD_LEVEL: i32 = 1;
+pub(super) const SEARCH_ZSTD_LEVEL: i32 = 1;
 const MAX_SEARCH_INDEX_UNCOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
 const INDEX_FILE_NAME: &str = "index.v1.bin";
 const DELTA_FILE_NAME: &str = "delta.v1.bin";
@@ -98,7 +104,7 @@ const FLAG_RENDER_MATCHES_BODY: u8 = 1 << 3;
 const FLAG_HAS_RENDER_ERROR: u8 = 1 << 4;
 const FLAG_HAS_SECRET_META_SCOPE: u8 = 1 << 5;
 
-const NONE_IDX: u32 = u32::MAX;
+pub(super) const NONE_IDX: u32 = u32::MAX;
 
 /// Pack a 3-byte ASCII-lowercased trigram into a `u32`.
 #[inline]
@@ -217,13 +223,14 @@ pub(crate) fn render_safe_node_code_cow<'a>(
                 return Ok(());
             }
             *prev_end = span.end;
+            let target_arc;
             let target_name = match &span.target {
                 SymbolRefTarget::SelfDecl => node.name.as_str(),
                 SymbolRefTarget::Node { node_id } => {
-                    let target = graph.get_node(node_id).ok_or_else(|| {
+                    target_arc = graph.get_node_arc(node_id).ok_or_else(|| {
                         format!("Dangling symbol reference {node_id} during projection")
                     })?;
-                    target.name.as_str()
+                    target_arc.name.as_str()
                 }
             };
             if &code[span.start..span.end] != target_name {
@@ -797,35 +804,35 @@ fn read_varint_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 
 
 #[derive(Debug, Clone, Copy)]
-struct BaseDocMeta {
-    node_id_off: u32,
-    node_id_len: u32,
-    name_off: u32,
-    name_len: u32,
-    module_idx: u32,
-    file_idx: u32,
-    kind_bits: u32,
-    scope_idx: u32,
-    flags: u8,
+pub(super) struct BaseDocMeta {
+    pub(super) node_id_off: u32,
+    pub(super) node_id_len: u32,
+    pub(super) name_off: u32,
+    pub(super) name_len: u32,
+    pub(super) module_idx: u32,
+    pub(super) file_idx: u32,
+    pub(super) kind_bits: u32,
+    pub(super) scope_idx: u32,
+    pub(super) flags: u8,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ModuleBucket {
-    raw_off: u32,
-    raw_len: u32,
-    slash_off: u32,
-    slash_len: u32,
-    doc_ids_off: u32,
-    doc_ids_len: u32,
-    has_module_acl_nodes: bool,
+pub(super) struct ModuleBucket {
+    pub(super) raw_off: u32,
+    pub(super) raw_len: u32,
+    pub(super) slash_off: u32,
+    pub(super) slash_len: u32,
+    pub(super) doc_ids_off: u32,
+    pub(super) doc_ids_len: u32,
+    pub(super) has_module_acl_nodes: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct FileBucket {
-    path_off: u32,
-    path_len: u32,
-    doc_ids_off: u32,
-    doc_ids_len: u32,
+pub(super) struct FileBucket {
+    pub(super) path_off: u32,
+    pub(super) path_len: u32,
+    pub(super) doc_ids_off: u32,
+    pub(super) doc_ids_len: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -835,42 +842,33 @@ struct ScopeEntry {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TrigramEntry {
-    trigram: u32,
-    count: u32,
+pub(super) struct TrigramEntry {
+    pub(super) trigram: u32,
+    pub(super) count: u32,
     /// `0` = delta-varint bytes in `posting_bytes[offset .. offset + byte_len]`.
     /// `1` = bitset words in `bitset_words[offset .. offset + bitset_word_len]`.
-    is_bitset: u8,
-    offset: u64,
-    byte_len: u32,
+    pub(super) is_bitset: u8,
+    pub(super) offset: u64,
+    pub(super) byte_len: u32,
 }
 
 #[derive(Debug)]
-struct BaseSegment {
-    base_merkle_root: String,
+struct InMemoryBaseSegment {
     string_arena: Vec<u8>,
     docs: Vec<BaseDocMeta>,
     modules: Vec<ModuleBucket>,
     module_doc_ids: Vec<u32>,
     files: Vec<FileBucket>,
     file_doc_ids: Vec<u32>,
-    scopes: Vec<ScopeEntry>,
-    opaque_scope_indices: Vec<u32>,
-    secret_scope_indices: Vec<u32>,
-    opaque_doc_count: u32,
-    render_error_docs: Vec<u32>,
-    body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>>,
     trigram_entries: Vec<TrigramEntry>,
     posting_bytes: Vec<u8>,
     bitset_words: Vec<u64>,
     bitset_word_len: usize,
-    /// Lazily populated `node_id -> base_doc_id` lookup for incremental edits and `doc_nodes`.
     node_id_to_doc: OnceLock<HashMap<Box<str>, u32>>,
-    /// Lazily populated `Arc<SemanticNode>` array indexed by `base_doc_id` for O(1) verification.
     doc_nodes: OnceLock<Vec<Option<Arc<SemanticNode>>>>,
 }
 
-impl BaseSegment {
+impl InMemoryBaseSegment {
     #[inline]
     fn arena_str(&self, off: u32, len: u32) -> &str {
         let start = off as usize;
@@ -916,12 +914,6 @@ impl BaseSegment {
         &self.file_doc_ids[start..start + f.doc_ids_len as usize]
     }
 
-    #[inline]
-    fn scope_str(&self, scope_idx: usize) -> &str {
-        let s = &self.scopes[scope_idx];
-        self.arena_str(s.off, s.len)
-    }
-
     fn node_id_map(&self) -> &HashMap<Box<str>, u32> {
         self.node_id_to_doc.get_or_init(|| {
             let mut map = HashMap::with_capacity(self.docs.len());
@@ -950,6 +942,16 @@ impl BaseSegment {
             .map(|idx| idx as u32)
     }
 
+    fn canonical_insert_position(&self, module: &str, name: &str, node_id: &str) -> u32 {
+        self.docs.partition_point(|d| {
+            let m = &self.modules[d.module_idx as usize];
+            let dm = self.arena_str(m.raw_off, m.raw_len);
+            let dn = self.arena_str(d.name_off, d.name_len);
+            let did = self.arena_str(d.node_id_off, d.node_id_len);
+            (dm, dn, did) < (module, name, node_id)
+        }) as u32
+    }
+
     fn ensure_doc_nodes(&self, graph: &SemanticGraph) -> &[Option<Arc<SemanticNode>>] {
         self.doc_nodes.get_or_init(|| {
             let mut slots: Vec<Option<Arc<SemanticNode>>> = vec![None; self.docs.len()];
@@ -973,11 +975,11 @@ impl BaseSegment {
     }
 
     #[inline]
-    fn lookup_trigram(&self, trigram: u32) -> Option<&TrigramEntry> {
+    fn lookup_trigram(&self, trigram: u32) -> Option<TrigramEntry> {
         self.trigram_entries
             .binary_search_by_key(&trigram, |e| e.trigram)
             .ok()
-            .map(|idx| &self.trigram_entries[idx])
+            .map(|idx| self.trigram_entries[idx])
     }
 
     #[inline]
@@ -991,18 +993,146 @@ impl BaseSegment {
         let start = entry.offset as usize;
         &self.posting_bytes[start..start + entry.byte_len as usize]
     }
+}
 
+#[derive(Debug)]
+enum BaseSegmentStorage {
+    InMemory(Box<InMemoryBaseSegment>),
+    FileBacked(Arc<BackedBaseSegment>),
+}
+
+enum ModulesView<'a> {
+    InMemory(&'a InMemoryBaseSegment),
+    Backed(Arc<LoadedModules>),
+}
+
+impl ModulesView<'_> {
     #[inline]
-    const fn bitset_contains(words: &[u64], doc_id: u32) -> bool {
-        let w = (doc_id as usize) >> 6;
-        let b = (doc_id as usize) & 63;
-        w < words.len() && ((words[w] >> b) & 1) != 0
+    fn len(&self) -> usize {
+        match self {
+            Self::InMemory(m) => m.modules.len(),
+            Self::Backed(m) => m.modules.len(),
+        }
     }
 
-    fn decode_posting_to_vec(&self, entry: &TrigramEntry) -> Vec<u32> {
+    #[inline]
+    fn buckets(&self) -> &[ModuleBucket] {
+        match self {
+            Self::InMemory(m) => &m.modules,
+            Self::Backed(m) => &m.modules,
+        }
+    }
+
+    #[inline]
+    fn arena_str(&self, off: u32, len: u32) -> &str {
+        match self {
+            Self::InMemory(m) => m.arena_str(off, len),
+            Self::Backed(m) => m.arena_str(off, len),
+        }
+    }
+
+    #[inline]
+    fn module_raw(&self, idx: usize) -> &str {
+        match self {
+            Self::InMemory(m) => m.module_raw(idx),
+            Self::Backed(m) => m.module_raw(idx),
+        }
+    }
+
+    #[inline]
+    fn module_slash(&self, idx: usize) -> &str {
+        match self {
+            Self::InMemory(m) => m.module_slash(idx),
+            Self::Backed(m) => m.module_slash(idx),
+        }
+    }
+
+    #[inline]
+    fn module_docs(&self, idx: usize) -> &[u32] {
+        match self {
+            Self::InMemory(m) => m.module_docs(idx),
+            Self::Backed(m) => m.module_docs(idx),
+        }
+    }
+}
+
+enum FilesView<'a> {
+    InMemory(&'a InMemoryBaseSegment),
+    Backed(Arc<LoadedFiles>),
+}
+
+impl FilesView<'_> {
+    #[inline]
+    fn buckets(&self) -> &[FileBucket] {
+        match self {
+            Self::InMemory(m) => &m.files,
+            Self::Backed(f) => &f.files,
+        }
+    }
+
+    #[inline]
+    fn arena_str(&self, off: u32, len: u32) -> &str {
+        match self {
+            Self::InMemory(m) => m.arena_str(off, len),
+            Self::Backed(f) => f.arena_str(off, len),
+        }
+    }
+
+    #[inline]
+    fn file_path(&self, idx: usize) -> &str {
+        match self {
+            Self::InMemory(m) => m.file_path(idx),
+            Self::Backed(f) => f.file_path(idx),
+        }
+    }
+
+    #[inline]
+    fn file_docs(&self, idx: usize) -> &[u32] {
+        match self {
+            Self::InMemory(m) => m.file_docs(idx),
+            Self::Backed(f) => f.file_docs(idx),
+        }
+    }
+}
+
+enum TrigramPosting<'a> {
+    InMemory {
+        mem: &'a InMemoryBaseSegment,
+        entry: TrigramEntry,
+    },
+    Backed(BackedTrigramPosting),
+}
+
+impl TrigramPosting<'_> {
+    #[inline]
+    const fn entry(&self) -> TrigramEntry {
+        match self {
+            Self::InMemory { entry, .. } => *entry,
+            Self::Backed(b) => b.entry,
+        }
+    }
+
+    #[inline]
+    fn bitset_words(&self) -> &[u64] {
+        match self {
+            Self::InMemory { mem, entry } => mem.posting_bitset(entry),
+            Self::Backed(b) => b.bitset_words(),
+        }
+    }
+
+    #[inline]
+    fn varint_bytes(&self) -> &[u8] {
+        match self {
+            Self::InMemory { mem, entry } => mem.posting_varint_bytes(entry),
+            Self::Backed(b) => b.varint_bytes(),
+        }
+    }
+
+    fn decode_to_vec(&self) -> Vec<u32> {
+        let entry = self.entry();
         let mut out = Vec::with_capacity(entry.count as usize);
         if entry.is_bitset != 0 {
-            let words = self.posting_bitset(entry);
+            let words = self.bitset_words();
             for (w_idx, &word_raw) in words.iter().enumerate() {
                 let mut word = word_raw;
                 let base = (w_idx as u32) << 6;
@@ -1013,7 +1143,7 @@ impl BaseSegment {
                 }
             }
         } else {
-            let bytes = self.posting_varint_bytes(entry);
+            let bytes = self.varint_bytes();
             let mut pos = 0usize;
             if let Some(first) = read_varint_u32(bytes, &mut pos) {
                 let mut doc = first;
@@ -1029,16 +1159,201 @@ impl BaseSegment {
         }
         out
     }
+}
 
-    /// Binary-search the canonical `(module, name, id)` insertion position for an overlay doc.
-    fn canonical_insert_position(&self, module: &str, name: &str, node_id: &str) -> u32 {
-        self.docs.partition_point(|d| {
-            let m = &self.modules[d.module_idx as usize];
-            let dm = self.arena_str(m.raw_off, m.raw_len);
-            let dn = self.arena_str(d.name_off, d.name_len);
-            let did = self.arena_str(d.node_id_off, d.node_id_len);
-            (dm, dn, did) < (module, name, node_id)
-        }) as u32
+enum DocMetaCursor<'a> {
+    InMemory(&'a InMemoryBaseSegment),
+    FileBacked {
+        backed: &'a BackedBaseSegment,
+        cached_block_idx: usize,
+        cached_block: Option<Arc<DecodedDocBlock>>,
+    },
+}
+
+impl<'a> DocMetaCursor<'a> {
+    fn new(base: &'a BaseSegment) -> Self {
+        match &base.storage {
+            BaseSegmentStorage::InMemory(m) => Self::InMemory(m),
+            BaseSegmentStorage::FileBacked(b) => Self::FileBacked {
+                backed: b,
+                cached_block_idx: usize::MAX,
+                cached_block: None,
+            },
+        }
+    }
+
+    fn get(&mut self, doc_id: u32) -> Result<(BaseDocMeta, &str), String> {
+        match self {
+            Self::InMemory(m) => {
+                let meta = m.docs[doc_id as usize];
+                let nid = m.doc_node_id(doc_id);
+                Ok((meta, nid))
+            }
+            Self::FileBacked {
+                backed,
+                cached_block_idx,
+                cached_block,
+            } => {
+                let block_idx = (doc_id as usize) / 2048;
+                if *cached_block_idx != block_idx || cached_block.is_none() {
+                    let loaded = backed.load_doc_block(block_idx)?;
+                    *cached_block_idx = block_idx;
+                    *cached_block = Some(loaded);
+                }
+                let block = cached_block.as_ref().unwrap();
+                let local_idx = block
+                    .local_idx(doc_id)
+                    .ok_or_else(|| format!("Doc {doc_id} missing from search doc block {block_idx}"))?;
+                Ok((*block.doc_meta(local_idx), block.doc_node_id(local_idx)))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BaseSegment {
+    base_merkle_root: String,
+    doc_count: usize,
+    bitset_word_len: usize,
+    scopes: Vec<String>,
+    opaque_scope_indices: Vec<u32>,
+    secret_scope_indices: Vec<u32>,
+    opaque_doc_count: u32,
+    render_error_docs: Vec<u32>,
+    body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>>,
+    storage: BaseSegmentStorage,
+}
+
+impl BaseSegment {
+    #[inline]
+    const fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    #[inline]
+    const fn is_file_backed(&self) -> bool {
+        matches!(self.storage, BaseSegmentStorage::FileBacked(_))
+    }
+
+    #[inline]
+    fn scope_str(&self, scope_idx: usize) -> &str {
+        self.scopes[scope_idx].as_str()
+    }
+
+    fn load_modules(&self) -> Result<ModulesView<'_>, String> {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(ModulesView::InMemory(m)),
+            BaseSegmentStorage::FileBacked(b) => b.load_modules().map(ModulesView::Backed),
+        }
+    }
+
+    fn load_files(&self) -> Result<FilesView<'_>, String> {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(FilesView::InMemory(m)),
+            BaseSegmentStorage::FileBacked(b) => b.load_files().map(FilesView::Backed),
+        }
+    }
+
+    fn lookup_trigram(&self, trigram: u32) -> Result<Option<TrigramPosting<'_>>, String> {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(m.lookup_trigram(trigram).map(|entry| {
+                TrigramPosting::InMemory { mem: m, entry }
+            })),
+            BaseSegmentStorage::FileBacked(b) => {
+                b.lookup_trigram(trigram).map(|opt| opt.map(TrigramPosting::Backed))
+            }
+        }
+    }
+
+    fn find_doc_by_canonical(
+        &self,
+        module: &str,
+        name: &str,
+        node_id: &str,
+    ) -> Result<Option<u32>, String> {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(m.find_doc_by_canonical(module, name, node_id)),
+            BaseSegmentStorage::FileBacked(b) => b.find_doc_by_canonical(module, name, node_id),
+        }
+    }
+
+    fn lookup_doc_id_for_edit(
+        &self,
+        node_id: &str,
+        old_node: Option<&SemanticNode>,
+    ) -> Result<Option<u32>, String> {
+        if let Some(n) = old_node {
+            if let Some(found) = self.find_doc_by_canonical(&n.module, &n.name, &n.id)? {
+                return Ok(Some(found));
+            }
+        }
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(m.lookup_doc_id(node_id)),
+            BaseSegmentStorage::FileBacked(_) => Ok(None),
+        }
+    }
+
+    fn canonical_insert_position(
+        &self,
+        module: &str,
+        name: &str,
+        node_id: &str,
+    ) -> Result<u32, String> {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => Ok(m.canonical_insert_position(module, name, node_id)),
+            BaseSegmentStorage::FileBacked(b) => b.canonical_insert_position(module, name, node_id),
+        }
+    }
+
+    fn doc_nodes_if_in_memory(&self, graph: &SemanticGraph, should_init: bool) -> Option<&[Option<Arc<SemanticNode>>]> {
+        if graph.is_file_backed() {
+            return None;
+        }
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => {
+                if should_init {
+                    Some(m.ensure_doc_nodes(graph))
+                } else {
+                    m.doc_nodes.get().map(Vec::as_slice)
+                }
+            }
+            BaseSegmentStorage::FileBacked(_) => None,
+        }
+    }
+
+    #[inline]
+    const fn bitset_contains(words: &[u64], doc_id: u32) -> bool {
+        let w = (doc_id as usize) >> 6;
+        let b = (doc_id as usize) & 63;
+        w < words.len() && ((words[w] >> b) & 1) != 0
+    }
+
+    fn any_live_doc_matching<F>(&self, overlay: &DeltaOverlay, mut pred: F) -> Result<bool, String>
+    where
+        F: FnMut(u32, &BaseDocMeta) -> bool,
+    {
+        match &self.storage {
+            BaseSegmentStorage::InMemory(m) => {
+                for (did, d) in m.docs.iter().enumerate() {
+                    let doc_id = did as u32;
+                    if !overlay.is_tombstoned(doc_id) && pred(doc_id, d) {
+                        return Ok(true);
+                    }
+                }
+            }
+            BaseSegmentStorage::FileBacked(b) => {
+                for block_idx in 0..b.doc_block_count() {
+                    let block = b.load_doc_block(block_idx)?;
+                    for (local_idx, d) in block.docs.iter().enumerate() {
+                        let doc_id = block.first_doc_id + local_idx as u32;
+                        if !overlay.is_tombstoned(doc_id) && pred(doc_id, d) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Build a [`BaseSegment`] from `graph`, parallelizing per-node trigram extraction across CPU
@@ -1370,15 +1685,9 @@ impl BaseSegment {
             });
         }
 
-        let mut scopes_by_idx: Vec<Option<String>> = vec![None; scope_intern.len()];
+        let mut scopes: Vec<String> = vec![String::new(); scope_intern.len()];
         for (sc, idx) in scope_intern {
-            scopes_by_idx[idx as usize] = Some(sc);
-        }
-        let mut scopes: Vec<ScopeEntry> = Vec::with_capacity(scopes_by_idx.len());
-        for sc_opt in scopes_by_idx {
-            let sc = sc_opt.unwrap_or_default();
-            let (off, len) = intern_str(&mut string_arena, &sc);
-            scopes.push(ScopeEntry { off, len });
+            scopes[idx as usize] = sc;
         }
 
         let mut docs: Vec<BaseDocMeta> = Vec::with_capacity(doc_count);
@@ -1523,39 +1832,60 @@ impl BaseSegment {
         let secret_scope_indices: Vec<u32> = secret_scopes_set.into_iter().collect();
 
         let doc_nodes_lock = OnceLock::new();
-        let _ = doc_nodes_lock.set(sorted_nodes.into_iter().map(Some).collect());
+        if graph.is_file_backed() {
+            drop(sorted_nodes);
+        } else {
+            let _ = doc_nodes_lock.set(sorted_nodes.into_iter().map(Some).collect());
+        }
 
         Self {
             base_merkle_root,
-            string_arena,
-            docs,
-            modules,
-            module_doc_ids,
-            files,
-            file_doc_ids,
+            doc_count,
+            bitset_word_len,
             scopes,
             opaque_scope_indices,
             secret_scope_indices,
             opaque_doc_count,
             render_error_docs,
             body_only_sig_dependents,
-            trigram_entries,
-            posting_bytes,
-            bitset_words,
-            bitset_word_len,
-            node_id_to_doc: OnceLock::new(),
-            doc_nodes: doc_nodes_lock,
+            storage: BaseSegmentStorage::InMemory(Box::new(InMemoryBaseSegment {
+                string_arena,
+                docs,
+                modules,
+                module_doc_ids,
+                files,
+                file_doc_ids,
+                trigram_entries,
+                posting_bytes,
+                bitset_words,
+                bitset_word_len,
+                node_id_to_doc: OnceLock::new(),
+                doc_nodes: doc_nodes_lock,
+            })),
         }
     }
 
-
+    #[cfg(test)]
     fn write_payload(&self, w: &mut impl Write) -> io::Result<()> {
+        let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
+            return Err(io::Error::other("write_payload requires in-memory BaseSegment"));
+        };
+        let mut arena_ext = mem.string_arena.clone();
+        let mut scope_entries = Vec::with_capacity(self.scopes.len());
+        for sc in &self.scopes {
+            let off = arena_ext.len() as u32;
+            arena_ext.extend_from_slice(sc.as_bytes());
+            scope_entries.push(ScopeEntry {
+                off,
+                len: sc.len() as u32,
+            });
+        }
         write_str(w, &self.base_merkle_root)?;
-        write_u32(w, self.docs.len() as u32)?;
-        write_u64(w, self.string_arena.len() as u64)?;
-        w.write_all(&self.string_arena)?;
+        write_u32(w, mem.docs.len() as u32)?;
+        write_u64(w, arena_ext.len() as u64)?;
+        w.write_all(&arena_ext)?;
 
-        for d in &self.docs {
+        for d in &mem.docs {
             write_u32(w, d.node_id_off)?;
             write_u32(w, d.node_id_len)?;
             write_u32(w, d.name_off)?;
@@ -1567,8 +1897,8 @@ impl BaseSegment {
             write_u8(w, d.flags)?;
         }
 
-        write_u32(w, self.modules.len() as u32)?;
-        for m in &self.modules {
+        write_u32(w, mem.modules.len() as u32)?;
+        for m in &mem.modules {
             write_u32(w, m.raw_off)?;
             write_u32(w, m.raw_len)?;
             write_u32(w, m.slash_off)?;
@@ -1577,19 +1907,19 @@ impl BaseSegment {
             write_u32(w, m.doc_ids_len)?;
             write_u8(w, u8::from(m.has_module_acl_nodes))?;
         }
-        write_u32_vec(w, &self.module_doc_ids)?;
+        write_u32_vec(w, &mem.module_doc_ids)?;
 
-        write_u32(w, self.files.len() as u32)?;
-        for f in &self.files {
+        write_u32(w, mem.files.len() as u32)?;
+        for f in &mem.files {
             write_u32(w, f.path_off)?;
             write_u32(w, f.path_len)?;
             write_u32(w, f.doc_ids_off)?;
             write_u32(w, f.doc_ids_len)?;
         }
-        write_u32_vec(w, &self.file_doc_ids)?;
+        write_u32_vec(w, &mem.file_doc_ids)?;
 
-        write_u32(w, self.scopes.len() as u32)?;
-        for s in &self.scopes {
+        write_u32(w, scope_entries.len() as u32)?;
+        for s in &scope_entries {
             write_u32(w, s.off)?;
             write_u32(w, s.len)?;
         }
@@ -1607,8 +1937,8 @@ impl BaseSegment {
             }
         }
 
-        write_u32(w, self.trigram_entries.len() as u32)?;
-        for te in &self.trigram_entries {
+        write_u32(w, mem.trigram_entries.len() as u32)?;
+        for te in &mem.trigram_entries {
             write_u32(w, te.trigram)?;
             write_u32(w, te.count)?;
             write_u8(w, te.is_bitset)?;
@@ -1616,17 +1946,45 @@ impl BaseSegment {
             write_u32(w, te.byte_len)?;
         }
 
-        write_u64(w, self.posting_bytes.len() as u64)?;
-        w.write_all(&self.posting_bytes)?;
+        write_u64(w, mem.posting_bytes.len() as u64)?;
+        w.write_all(&mem.posting_bytes)?;
 
-        write_u64(w, self.bitset_words.len() as u64)?;
-        for &word in &self.bitset_words {
+        write_u64(w, mem.bitset_words.len() as u64)?;
+        for &word in &mem.bitset_words {
             write_u64(w, word)?;
         }
         Ok(())
     }
 
     fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
+            return Ok(());
+        };
+        save_v3_segment(
+            path,
+            &self.base_merkle_root,
+            &mem.string_arena,
+            &mem.docs,
+            &mem.modules,
+            &mem.module_doc_ids,
+            &mem.files,
+            &mem.file_doc_ids,
+            &self.scopes,
+            &self.opaque_scope_indices,
+            &self.secret_scope_indices,
+            self.opaque_doc_count,
+            &self.render_error_docs,
+            &self.body_only_sig_dependents,
+            &mem.trigram_entries,
+            &mem.posting_bytes,
+            &mem.bitset_words,
+            self.bitset_word_len,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn save_to_file_v2(&self, path: &Path) -> Result<(), String> {
         const STREAM_BATCH_BLOCKS: usize = 8;
         type CompressedBlock = (Vec<u8>, u32);
 
@@ -1785,8 +2143,25 @@ impl BaseSegment {
         match version {
             FORMAT_VERSION => Self::load_from_file_v1(path),
             BASE_FORMAT_VERSION_V2 => Self::load_from_file_v2(path),
+            BASE_FORMAT_VERSION_V3 => Self::load_from_file_v3(path),
             _ => None,
         }
+    }
+
+    fn load_from_file_v3(path: &Path) -> Option<Self> {
+        let opened = open_v3_from_manifest(path)?;
+        Some(Self {
+            base_merkle_root: opened.base_merkle_root,
+            doc_count: opened.doc_count,
+            bitset_word_len: opened.bitset_word_len,
+            scopes: opened.scopes,
+            opaque_scope_indices: opened.opaque_scope_indices,
+            secret_scope_indices: opened.secret_scope_indices,
+            opaque_doc_count: opened.opaque_doc_count,
+            render_error_docs: opened.render_error_docs,
+            body_only_sig_dependents: opened.body_only_sig_dependents,
+            storage: BaseSegmentStorage::FileBacked(opened.backed),
+        })
     }
 
     fn load_from_file_v2(path: &Path) -> Option<Self> {
@@ -2294,26 +2669,39 @@ impl BaseSegment {
             }
         }
 
+        let scope_strings: Vec<String> = scopes
+            .iter()
+            .map(|s| {
+                let st = s.off as usize;
+                let en = st + s.len as usize;
+                arena_str[st..en].to_owned()
+            })
+            .collect();
+
         Some(Self {
             base_merkle_root,
-            string_arena,
-            docs,
-            modules,
-            module_doc_ids,
-            files,
-            file_doc_ids,
-            scopes,
+            doc_count,
+            bitset_word_len,
+            scopes: scope_strings,
             opaque_scope_indices,
             secret_scope_indices,
             opaque_doc_count,
             render_error_docs,
             body_only_sig_dependents,
-            trigram_entries,
-            posting_bytes,
-            bitset_words,
-            bitset_word_len,
-            node_id_to_doc: OnceLock::new(),
-            doc_nodes: OnceLock::new(),
+            storage: BaseSegmentStorage::InMemory(Box::new(InMemoryBaseSegment {
+                string_arena,
+                docs,
+                modules,
+                module_doc_ids,
+                files,
+                file_doc_ids,
+                trigram_entries,
+                posting_bytes,
+                bitset_words,
+                bitset_word_len,
+                node_id_to_doc: OnceLock::new(),
+                doc_nodes: OnceLock::new(),
+            })),
         })
     }
 
@@ -2510,26 +2898,39 @@ impl BaseSegment {
             }
         }
 
+        let scope_strings: Vec<String> = scopes
+            .iter()
+            .map(|s| {
+                let st = s.off as usize;
+                let en = st + s.len as usize;
+                arena_str[st..en].to_owned()
+            })
+            .collect();
+
         Some(Self {
             base_merkle_root,
-            string_arena,
-            docs,
-            modules,
-            module_doc_ids,
-            files,
-            file_doc_ids,
-            scopes,
+            doc_count,
+            bitset_word_len,
+            scopes: scope_strings,
             opaque_scope_indices,
             secret_scope_indices,
             opaque_doc_count,
             render_error_docs,
             body_only_sig_dependents,
-            trigram_entries,
-            posting_bytes,
-            bitset_words,
-            bitset_word_len,
-            node_id_to_doc: OnceLock::new(),
-            doc_nodes: OnceLock::new(),
+            storage: BaseSegmentStorage::InMemory(Box::new(InMemoryBaseSegment {
+                string_arena,
+                docs,
+                modules,
+                module_doc_ids,
+                files,
+                file_doc_ids,
+                trigram_entries,
+                posting_bytes,
+                bitset_words,
+                bitset_word_len,
+                node_id_to_doc: OnceLock::new(),
+                doc_nodes: OnceLock::new(),
+            })),
         })
     }
 }
@@ -2551,7 +2952,11 @@ struct OverlayDoc {
 }
 
 impl OverlayDoc {
-    fn from_node(node: &SemanticNode, graph: &SemanticGraph, base: &BaseSegment) -> Self {
+    fn from_node(
+        node: &SemanticNode,
+        graph: &SemanticGraph,
+        base: &BaseSegment,
+    ) -> Result<Self, String> {
         let mut flags = 0u8;
         let mut scope_id = None;
         let mut body_only_sig_refs = Vec::new();
@@ -2592,8 +2997,9 @@ impl OverlayDoc {
                 flags |= FLAG_HAS_RENDER_ERROR;
             }
         }
-        let insert_before_doc_id = base.canonical_insert_position(&node.module, &node.name, &node.id);
-        Self {
+        let insert_before_doc_id =
+            base.canonical_insert_position(&node.module, &node.name, &node.id)?;
+        Ok(Self {
             insert_before_doc_id,
             node_id: node.id.clone(),
             module: node.module.clone(),
@@ -2604,7 +3010,7 @@ impl OverlayDoc {
             scope_id,
             body_only_sig_refs,
             trigrams,
-        }
+        })
     }
 
     #[inline]
@@ -2743,7 +3149,7 @@ impl DeltaOverlay {
         let tombstoned_ids = r.read_u32_vec()?;
         let mut tombstone_words = vec![0u64; base.bitset_word_len];
         for &doc_id in &tombstoned_ids {
-            if (doc_id as usize) >= base.docs.len() {
+            if (doc_id as usize) >= base.doc_count() {
                 return None;
             }
             tombstone_words[(doc_id as usize) >> 6] |= 1u64 << ((doc_id as usize) & 63);
@@ -2753,7 +3159,7 @@ impl DeltaOverlay {
         let mut docs = Vec::with_capacity(doc_count);
         for _ in 0..doc_count {
             let insert_before_doc_id = r.read_u32()?;
-            if (insert_before_doc_id as usize) > base.docs.len() {
+            if (insert_before_doc_id as usize) > base.doc_count() {
                 return None;
             }
             let node_id = r.read_string()?;
@@ -2840,18 +3246,26 @@ impl SearchIndex {
         let mut force_compact = false;
 
         for id in &diff_ids {
-            let old_node = old_graph.get_node(id);
-            let new_node = new_graph.get_node(id);
-            let old_conf = old_node.map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
-            let new_conf = new_node.map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
+            let old_node = old_graph.get_node_arc(id);
+            let new_node = new_graph.get_node_arc(id);
+            let old_conf = old_node
+                .as_deref()
+                .map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
+            let new_conf = new_node
+                .as_deref()
+                .map(|n| (n.confidentiality_mode(), n.kind.is_secret()));
             if old_conf != new_conf
-                && (old_node.is_some_and(|n| n.is_confidential() || n.kind.is_secret())
-                    || new_node.is_some_and(|n| n.is_confidential() || n.kind.is_secret()))
+                && (old_node
+                    .as_deref()
+                    .is_some_and(|n| n.is_confidential() || n.kind.is_secret())
+                    || new_node
+                        .as_deref()
+                        .is_some_and(|n| n.is_confidential() || n.kind.is_secret()))
             {
                 force_compact = true;
             }
-            let old_name = old_node.map(|n| n.name.as_str());
-            let new_name = new_node.map(|n| n.name.as_str());
+            let old_name = old_node.as_deref().map(|n| n.name.as_str());
+            let new_name = new_node.as_deref().map(|n| n.name.as_str());
             if old_name != new_name {
                 for r in old_graph.incoming_referrers(id) {
                     affected_ids.insert(r);
@@ -2873,7 +3287,7 @@ impl SearchIndex {
         }
 
         let projected_mutations = self.overlay.mutation_count() + affected_ids.len();
-        let compact_threshold = COMPACTION_MAX_MUTATIONS.max(self.base.docs.len() / 8);
+        let compact_threshold = COMPACTION_MAX_MUTATIONS.max(self.base.doc_count() / 8);
         if force_compact || projected_mutations > compact_threshold {
             return (Self::build(new_graph), true);
         }
@@ -2887,13 +3301,17 @@ impl SearchIndex {
             .retain(|d| !affected_set.contains(d.node_id.as_str()));
 
         for id in &affected_ids {
-            if let Some(base_doc_id) = self.base.lookup_doc_id(id) {
-                next_overlay.set_tombstone(base_doc_id);
+            let old_node = old_graph.get_node_arc(id);
+            match self.base.lookup_doc_id_for_edit(id, old_node.as_deref()) {
+                Ok(Some(base_doc_id)) => next_overlay.set_tombstone(base_doc_id),
+                Ok(None) => {}
+                Err(_) => return (Self::build(new_graph), true),
             }
-            if let Some(new_node) = new_graph.get_node(id) {
-                next_overlay
-                    .docs
-                    .push(OverlayDoc::from_node(new_node, new_graph, &self.base));
+            if let Some(new_node) = new_graph.get_node_arc(id) {
+                match OverlayDoc::from_node(&new_node, new_graph, &self.base) {
+                    Ok(ov) => next_overlay.docs.push(ov),
+                    Err(_) => return (Self::build(new_graph), true),
+                }
             }
         }
         next_overlay.sort_docs();
@@ -2912,16 +3330,26 @@ impl SearchIndex {
     /// Approximate in-memory footprint in bytes (excluding `SemanticGraph` nodes owned by the repo).
     #[cfg(test)]
     pub(crate) fn approx_memory_bytes(&self) -> usize {
-        self.base.string_arena.len()
-            + self.base.docs.len() * std::mem::size_of::<BaseDocMeta>()
-            + self.base.modules.len() * std::mem::size_of::<ModuleBucket>()
-            + self.base.module_doc_ids.len() * 4
-            + self.base.files.len() * std::mem::size_of::<FileBucket>()
-            + self.base.file_doc_ids.len() * 4
-            + self.base.trigram_entries.len() * std::mem::size_of::<TrigramEntry>()
-            + self.base.posting_bytes.len()
-            + self.base.bitset_words.len() * 8
-            + self.overlay.tombstone_words.len() * 8
+        let base_bytes = match &self.base.storage {
+            BaseSegmentStorage::InMemory(m) => {
+                m.string_arena.len()
+                    + m.docs.len() * std::mem::size_of::<BaseDocMeta>()
+                    + m.modules.len() * std::mem::size_of::<ModuleBucket>()
+                    + m.module_doc_ids.len() * 4
+                    + m.files.len() * std::mem::size_of::<FileBucket>()
+                    + m.file_doc_ids.len() * 4
+                    + m.trigram_entries.len() * std::mem::size_of::<TrigramEntry>()
+                    + m.posting_bytes.len()
+                    + m.bitset_words.len() * 8
+            }
+            BaseSegmentStorage::FileBacked(b) => b.approx_memory_bytes(),
+        };
+        base_bytes + self.overlay.tombstone_words.len() * 8
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_file_backed(&self) -> bool {
+        self.base.is_file_backed()
     }
 }
 
@@ -2986,8 +3414,7 @@ impl SearchIndexCache {
                 .or_else(|| find_snapshot_by_merkle(prev.merkle_root()));
             if let Some(old_graph) = old_graph_ref {
                 let (updated, compacted) = prev.update_incremental(old_graph, graph);
-                let arc = Arc::new(updated);
-                self.persist_index(&arc, compacted);
+                let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
                 guard.current = Some(Arc::clone(&arc));
                 return arc;
             }
@@ -2996,8 +3423,15 @@ impl SearchIndexCache {
         if let Some(ref dir) = self.persist_dir {
             let index_path = dir.join(INDEX_FILE_NAME);
             let delta_path = dir.join(DELTA_FILE_NAME);
-            if let Some(base) = BaseSegment::load_from_file(&index_path) {
-                let base_arc = Arc::new(base);
+            if let Some(loaded_base) = BaseSegment::load_from_file(&index_path) {
+                let base_arc = if loaded_base.is_file_backed() {
+                    Arc::new(loaded_base)
+                } else if loaded_base.save_to_file(&index_path).is_ok() {
+                    BaseSegment::load_from_file(&index_path)
+                        .map_or_else(|| Arc::new(loaded_base), Arc::new)
+                } else {
+                    Arc::new(loaded_base)
+                };
                 if base_arc.base_merkle_root == target_merkle {
                     let loaded = Arc::new(SearchIndex {
                         overlay: DeltaOverlay::empty(&base_arc),
@@ -3024,8 +3458,7 @@ impl SearchIndexCache {
                             indexed_graph: Some(snap_graph.clone()),
                         };
                         let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                        let arc = Arc::new(updated);
-                        self.persist_index(&arc, compacted);
+                        let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
                         guard.current = Some(Arc::clone(&arc));
                         return arc;
                     }
@@ -3037,26 +3470,40 @@ impl SearchIndexCache {
                         indexed_graph: Some(snap_graph.clone()),
                     };
                     let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                    let arc = Arc::new(updated);
-                    self.persist_index(&arc, compacted);
+                    let arc = self.persist_and_maybe_reopen_backed(updated, compacted);
                     guard.current = Some(Arc::clone(&arc));
                     return arc;
                 }
             }
         }
 
-        let built = Arc::new(SearchIndex::build(graph));
-        self.persist_index(&built, true);
-        guard.current = Some(Arc::clone(&built));
-        built
+        let built = SearchIndex::build(graph);
+        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        guard.current = Some(Arc::clone(&arc));
+        arc
     }
 
-    fn persist_index(&self, index: &SearchIndex, write_full_base: bool) {
+    pub(crate) fn rebuild_fresh(&self, graph: &SemanticGraph) -> Arc<SearchIndex> {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let built = SearchIndex::build(graph);
+        let arc = self.persist_and_maybe_reopen_backed(built, true);
+        guard.current = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn persist_and_maybe_reopen_backed(
+        &self,
+        mut index: SearchIndex,
+        write_full_base: bool,
+    ) -> Arc<SearchIndex> {
         let Some(ref dir) = self.persist_dir else {
-            return;
+            return Arc::new(index);
         };
         if fs::create_dir_all(dir).is_err() {
-            return;
+            return Arc::new(index);
         }
         let index_path = dir.join(INDEX_FILE_NAME);
         let delta_path = dir.join(DELTA_FILE_NAME);
@@ -3069,15 +3516,28 @@ impl SearchIndexCache {
                         .overlay
                         .save_to_file(&index.base.base_merkle_root, &delta_path);
                 }
+                if let Some(reopened) = BaseSegment::load_from_file(&index_path) {
+                    if reopened.is_file_backed()
+                        && reopened.base_merkle_root == index.base.base_merkle_root
+                    {
+                        index.base = Arc::new(reopened);
+                    }
+                }
             }
         } else if !index.overlay.is_empty() {
             let _ = index
                 .overlay
                 .save_to_file(&index.base.base_merkle_root, &delta_path);
         }
+        Arc::new(index)
     }
 }
 
+
+pub(crate) enum SearchExecError {
+    Query(String),
+    IndexCorrupt(String),
+}
 
 struct PolicyMasks {
     allowed_modules: Vec<bool>,
@@ -3085,9 +3545,13 @@ struct PolicyMasks {
 }
 
 impl PolicyMasks {
-    fn compute(base: &BaseSegment, policy: &CapabilityPolicy) -> Self {
-        let allowed_modules = (0..base.modules.len())
-            .map(|i| policy.allows_read_module(base.module_raw(i)))
+    fn compute(
+        base: &BaseSegment,
+        modules: &ModulesView<'_>,
+        policy: &CapabilityPolicy,
+    ) -> Self {
+        let allowed_modules = (0..modules.len())
+            .map(|i| policy.allows_read_module(modules.module_raw(i)))
             .collect();
         let allowed_scopes = (0..base.scopes.len())
             .map(|i| policy.allows_secret_scope(base.scope_str(i)))
@@ -3145,11 +3609,12 @@ fn overlay_doc_denied(doc: &OverlayDoc, policy: Option<&CapabilityPolicy>) -> bo
 /// `calleesOf` graph traversal is active.
 fn compute_filtered_by_acl(
     index: &SearchIndex,
+    modules: Option<&ModulesView<'_>>,
     policy: Option<&CapabilityPolicy>,
     policy_masks: Option<&PolicyMasks>,
-) -> bool {
-    let (Some(pol), Some(masks)) = (policy, policy_masks) else {
-        return false;
+) -> Result<bool, String> {
+    let (Some(pol), Some(masks), Some(mods)) = (policy, policy_masks, modules) else {
+        return Ok(false);
     };
 
     if index
@@ -3158,7 +3623,7 @@ fn compute_filtered_by_acl(
         .iter()
         .any(|d| overlay_doc_denied(d, Some(pol)))
     {
-        return true;
+        return Ok(true);
     }
 
     let has_tombstones = !index.overlay.tombstoned_ids.is_empty();
@@ -3167,14 +3632,12 @@ fn compute_filtered_by_acl(
     for &s_idx in &base.opaque_scope_indices {
         if !masks.allowed_scopes[s_idx as usize] {
             if !has_tombstones {
-                return true;
+                return Ok(true);
             }
-            if base.docs.iter().enumerate().any(|(did, d)| {
-                d.scope_idx == s_idx
-                    && (d.flags & FLAG_OPAQUE_SCOPE) != 0
-                    && !index.overlay.is_tombstoned(did as u32)
-            }) {
-                return true;
+            if base.any_live_doc_matching(&index.overlay, |_, d| {
+                d.scope_idx == s_idx && (d.flags & FLAG_OPAQUE_SCOPE) != 0
+            })? {
+                return Ok(true);
             }
         }
     }
@@ -3182,33 +3645,34 @@ fn compute_filtered_by_acl(
     for &s_idx in &base.secret_scope_indices {
         if !masks.allowed_scopes[s_idx as usize] {
             if !has_tombstones {
-                return true;
+                return Ok(true);
             }
-            if base.docs.iter().enumerate().any(|(did, d)| {
-                d.scope_idx == s_idx
-                    && (d.flags & FLAG_HAS_SECRET_META_SCOPE) != 0
-                    && !index.overlay.is_tombstoned(did as u32)
-            }) {
-                return true;
+            if base.any_live_doc_matching(&index.overlay, |_, d| {
+                d.scope_idx == s_idx && (d.flags & FLAG_HAS_SECRET_META_SCOPE) != 0
+            })? {
+                return Ok(true);
             }
         }
     }
 
-    for (m_idx, m) in base.modules.iter().enumerate() {
+    let mut cursor = DocMetaCursor::new(base);
+    for (m_idx, m) in mods.buckets().iter().enumerate() {
         if m.has_module_acl_nodes && !masks.allowed_modules[m_idx] {
             if !has_tombstones {
-                return true;
+                return Ok(true);
             }
-            if base.module_docs(m_idx).iter().any(|&did| {
-                !index.overlay.is_tombstoned(did)
-                    && (base.docs[did as usize].flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0
-            }) {
-                return true;
+            for &did in mods.module_docs(m_idx) {
+                if !index.overlay.is_tombstoned(did) {
+                    let (meta, _) = cursor.get(did)?;
+                    if (meta.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0 {
+                        return Ok(true);
+                    }
+                }
             }
         }
     }
 
-    false
+    Ok(false)
 }
 
 enum BucketFilter {
@@ -3222,7 +3686,7 @@ enum BucketFilter {
     },
 }
 
-fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
+fn plan_module_filter(modules: Option<&ModulesView<'_>>, pattern: Option<&str>) -> BucketFilter {
     let Some(pat_raw_in) = pattern else {
         return BucketFilter::All;
     };
@@ -3230,15 +3694,19 @@ fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter
     if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
         return BucketFilter::All;
     }
+    let Some(mods) = modules else {
+        return BucketFilter::All;
+    };
     let pat_slash = pat_raw.replace("::", "/").replace("__", "/");
     let mut indices = Vec::new();
     let mut doc_count = 0usize;
+    let buckets = mods.buckets();
 
     if pat_raw.contains('*') || pat_raw.contains('?') {
-        for m_idx in 0..base.modules.len() {
-            if matches_module_filter(pat_raw, base.module_raw(m_idx)) {
+        for (m_idx, bucket) in buckets.iter().enumerate() {
+            if matches_module_filter(pat_raw, mods.module_raw(m_idx)) {
                 indices.push(m_idx);
-                doc_count += base.modules[m_idx].doc_ids_len as usize;
+                doc_count += bucket.doc_ids_len as usize;
             }
         }
     } else {
@@ -3246,26 +3714,23 @@ fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter
         if trimmed.is_empty() {
             return BucketFilter::All;
         }
-        let mut idx = base
-            .modules
-            .partition_point(|m| base.arena_str(m.slash_off, m.slash_len) < trimmed);
-        while idx < base.modules.len() && base.module_slash(idx) == trimmed {
+        let mut idx = buckets.partition_point(|m| mods.arena_str(m.slash_off, m.slash_len) < trimmed);
+        while idx < buckets.len() && mods.module_slash(idx) == trimmed {
             indices.push(idx);
-            doc_count += base.modules[idx].doc_ids_len as usize;
+            doc_count += buckets[idx].doc_ids_len as usize;
             idx += 1;
         }
         let prefix = format!("{trimmed}/");
-        let mut p_idx = base
-            .modules
-            .partition_point(|m| base.arena_str(m.slash_off, m.slash_len) < prefix.as_str());
-        while p_idx < base.modules.len() && base.module_slash(p_idx).starts_with(&prefix) {
+        let mut p_idx =
+            buckets.partition_point(|m| mods.arena_str(m.slash_off, m.slash_len) < prefix.as_str());
+        while p_idx < buckets.len() && mods.module_slash(p_idx).starts_with(&prefix) {
             indices.push(p_idx);
-            doc_count += base.modules[p_idx].doc_ids_len as usize;
+            doc_count += buckets[p_idx].doc_ids_len as usize;
             p_idx += 1;
         }
     }
 
-    let mut mask = vec![false; base.modules.len()];
+    let mut mask = vec![false; buckets.len()];
     for &i in &indices {
         mask[i] = true;
     }
@@ -3276,7 +3741,7 @@ fn plan_module_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter
     }
 }
 
-fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
+fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> BucketFilter {
     let Some(pat_in) = pattern else {
         return BucketFilter::All;
     };
@@ -3284,6 +3749,10 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
     if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
         return BucketFilter::All;
     }
+    let Some(fview) = files else {
+        return BucketFilter::All;
+    };
+    let buckets = fview.buckets();
 
     let mut indices = Vec::new();
     let mut doc_count = 0usize;
@@ -3292,7 +3761,7 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
         let can_narrow = pat_raw.contains('/')
             && !pat_raw.starts_with('/')
             && !pat_raw.contains("//")
-            && !base.files.first().is_some_and(|_| base.file_path(0).starts_with('/'));
+            && !buckets.first().is_some_and(|_| fview.file_path(0).starts_with('/'));
         let stop_prefix: Option<&str> = if can_narrow {
             let first_wild = pat_raw.find(['*', '?']).unwrap_or(0);
             let lit = pat_raw[..first_wild].trim_end_matches('/');
@@ -3301,11 +3770,10 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
             None
         };
         let scan_start = stop_prefix.map_or(0, |lit| {
-            base.files
-                .partition_point(|f| base.arena_str(f.path_off, f.path_len) < lit)
+            buckets.partition_point(|f| fview.arena_str(f.path_off, f.path_len) < lit)
         });
-        for f_idx in scan_start..base.files.len() {
-            let p = base.file_path(f_idx);
+        for (f_idx, bucket) in buckets.iter().enumerate().skip(scan_start) {
+            let p = fview.file_path(f_idx);
             if let Some(pref) = stop_prefix {
                 if !p.starts_with(pref) {
                     break;
@@ -3313,7 +3781,7 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
             }
             if matches_file_filter(&pat_raw, Some(p)) {
                 indices.push(f_idx);
-                doc_count += base.files[f_idx].doc_ids_len as usize;
+                doc_count += bucket.doc_ids_len as usize;
             }
         }
     } else {
@@ -3322,26 +3790,24 @@ fn plan_file_filter(base: &BaseSegment, pattern: Option<&str>) -> BucketFilter {
             return BucketFilter::AnyPresent;
         }
         if !pat_raw.ends_with('/') {
-            if let Ok(exact_idx) = base
-                .files
-                .binary_search_by(|f| base.arena_str(f.path_off, f.path_len).cmp(trimmed))
+            if let Ok(exact_idx) = buckets
+                .binary_search_by(|f| fview.arena_str(f.path_off, f.path_len).cmp(trimmed))
             {
                 indices.push(exact_idx);
-                doc_count += base.files[exact_idx].doc_ids_len as usize;
+                doc_count += buckets[exact_idx].doc_ids_len as usize;
             }
         }
         let prefix = format!("{trimmed}/");
-        let mut p_idx = base
-            .files
-            .partition_point(|f| base.arena_str(f.path_off, f.path_len) < prefix.as_str());
-        while p_idx < base.files.len() && base.file_path(p_idx).starts_with(&prefix) {
+        let mut p_idx =
+            buckets.partition_point(|f| fview.arena_str(f.path_off, f.path_len) < prefix.as_str());
+        while p_idx < buckets.len() && fview.file_path(p_idx).starts_with(&prefix) {
             indices.push(p_idx);
-            doc_count += base.files[p_idx].doc_ids_len as usize;
+            doc_count += buckets[p_idx].doc_ids_len as usize;
             p_idx += 1;
         }
     }
 
-    let mut mask = vec![false; base.files.len()];
+    let mut mask = vec![false; buckets.len()];
     for &i in &indices {
         mask[i] = true;
     }
@@ -3357,6 +3823,7 @@ enum BaseCandidateSet<'a> {
     Empty,
     All,
     BitsetRef(&'a [u64]),
+    BitsetBacked(BackedTrigramPosting),
     BitsetOwned(Vec<u64>),
     SortedVec(Vec<u32>),
 }
@@ -3428,22 +3895,67 @@ pub(crate) struct IndexedSearchParams<'a> {
     pub(crate) policy: Option<&'a CapabilityPolicy>,
 }
 
+/// Execute a non-graph `ket_search` query using `cache`, automatically recovering from
+/// corrupted or truncated file-backed search segments by rebuilding once from `params.graph`.
+pub(crate) fn execute_indexed_search_with_cache<'a, F>(
+    cache: &SearchIndexCache,
+    graph: &'a SemanticGraph,
+    params: &IndexedSearchParams<'_>,
+    find_snapshot_by_merkle: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str) -> Option<&'a SemanticGraph>,
+{
+    let idx = cache.get_or_update(graph, find_snapshot_by_merkle);
+    match execute_indexed_search(&idx, params) {
+        Ok(val) => Ok(val),
+        Err(SearchExecError::Query(err)) => Err(err),
+        Err(SearchExecError::IndexCorrupt(_)) => {
+            let rebuilt = cache.rebuild_fresh(graph);
+            match execute_indexed_search(&rebuilt, params) {
+                Ok(val) => Ok(val),
+                Err(SearchExecError::Query(e) | SearchExecError::IndexCorrupt(e)) => Err(e),
+            }
+        }
+    }
+}
+
 /// Execute a non-graph `ket_search` query using `index`, preserving 100% parity with exhaustive
 /// `execute_search`.
 pub(crate) fn execute_indexed_search(
     index: &SearchIndex,
     params: &IndexedSearchParams<'_>,
-) -> Result<Value, String> {
+) -> Result<Value, SearchExecError> {
     let base = &index.base;
     let overlay = &index.overlay;
     let graph = params.graph;
     let policy = params.policy;
 
-    let policy_masks = policy.map(|p| PolicyMasks::compute(base, p));
-    let filtered_by_acl = compute_filtered_by_acl(index, policy, policy_masks.as_ref());
+    let need_modules = policy.is_some()
+        || params
+            .module_filter
+            .is_some_and(|p| !matches!(p.trim(), "" | "*" | "**"));
+    let modules = if need_modules {
+        Some(base.load_modules().map_err(SearchExecError::IndexCorrupt)?)
+    } else {
+        None
+    };
 
-    let mod_filter = plan_module_filter(base, params.module_filter);
-    let file_filter = plan_file_filter(base, params.file_filter);
+    let need_files = params
+        .file_filter
+        .is_some_and(|p| !matches!(normalize_rel_path(p).as_str(), "" | "*" | "**"));
+    let files = if need_files {
+        Some(base.load_files().map_err(SearchExecError::IndexCorrupt)?)
+    } else {
+        None
+    };
+
+    let policy_masks = policy.map(|p| PolicyMasks::compute(base, modules.as_ref().unwrap(), p));
+    let filtered_by_acl = compute_filtered_by_acl(index, modules.as_ref(), policy, policy_masks.as_ref())
+        .map_err(SearchExecError::IndexCorrupt)?;
+
+    let mod_filter = plan_module_filter(modules.as_ref(), params.module_filter);
+    let file_filter = plan_file_filter(files.as_ref(), params.file_filter);
     let kind_mask = params.kind_filter.map(compile_kind_filter_mask);
 
     if params.matcher.is_some() {
@@ -3490,11 +4002,14 @@ pub(crate) fn execute_indexed_search(
         && overlay.is_empty()
     {
         let tg = required_trigrams.as_ref().unwrap()[0];
-        let (total_matching, page_doc_ids) = match base.lookup_trigram(tg) {
+        let (total_matching, page_doc_ids) = match base
+            .lookup_trigram(tg)
+            .map_err(SearchExecError::IndexCorrupt)?
+        {
             None => (0usize, Vec::new()),
-            Some(entry) => {
-                let total = entry.count as usize;
-                let page = collect_page_from_entry(base, entry, params.offset, params.limit);
+            Some(posting) => {
+                let total = posting.entry().count as usize;
+                let page = collect_page_from_entry(&posting, params.offset, params.limit);
                 (total, page)
             }
         };
@@ -3515,11 +4030,14 @@ pub(crate) fn execute_indexed_search(
 
     let (base_candidates, all_trigrams_applied) = plan_base_candidates(
         base,
+        modules.as_ref(),
+        files.as_ref(),
         &mod_filter,
         &file_filter,
         kind_mask,
         required_trigrams.as_deref(),
-    );
+    )
+    .map_err(SearchExecError::IndexCorrupt)?;
 
     let overlay_candidates: Vec<&OverlayDoc> = if overlay.docs.is_empty() {
         Vec::new()
@@ -3561,36 +4079,36 @@ pub(crate) fn execute_indexed_search(
         match &base_candidates {
             BaseCandidateSet::Empty => 0,
             BaseCandidateSet::SortedVec(v) => v.len(),
-            BaseCandidateSet::All => base.docs.len(),
-            BaseCandidateSet::BitsetRef(_) | BaseCandidateSet::BitsetOwned(_) => {
-                LAZY_DOC_NODES_THRESHOLD + 1
-            }
+            BaseCandidateSet::All => base.doc_count(),
+            BaseCandidateSet::BitsetRef(_)
+            | BaseCandidateSet::BitsetBacked(_)
+            | BaseCandidateSet::BitsetOwned(_) => LAZY_DOC_NODES_THRESHOLD + 1,
         }
     } else {
         0
     };
-    let doc_nodes_slice = if estimated_base_verify > LAZY_DOC_NODES_THRESHOLD {
-        Some(base.ensure_doc_nodes(graph))
-    } else {
-        base.doc_nodes.get().map(Vec::as_slice)
-    };
+    let doc_nodes_slice =
+        base.doc_nodes_if_in_memory(graph, estimated_base_verify > LAZY_DOC_NODES_THRESHOLD);
 
     let mut total_matching = 0usize;
     let mut page_matches: Vec<PageMatch> = Vec::with_capacity(params.limit.min(64));
     let mut ov_idx = 0usize;
+    let mut doc_cursor = DocMetaCursor::new(base);
 
     let process_overlay = |ov_slot: usize,
                            ov: &OverlayDoc,
                            total_matching: &mut usize,
                            page_matches: &mut Vec<PageMatch>|
-     -> Result<(), String> {
-        let Some(node) = graph.get_node(&ov.node_id) else {
+     -> Result<(), SearchExecError> {
+        let Some(node) = graph.get_node_arc(&ov.node_id) else {
             return Ok(());
         };
         if need_verify {
             let matcher = params.matcher.unwrap();
             let rmb = (ov.flags & FLAG_RENDER_MATCHES_BODY) != 0;
-            if !node_matches_query_fast(node, graph, matcher, rmb)? {
+            if !node_matches_query_fast(&node, graph, matcher, rmb)
+                .map_err(SearchExecError::Query)?
+            {
                 return Ok(());
             }
         }
@@ -3602,11 +4120,11 @@ pub(crate) fn execute_indexed_search(
         Ok(())
     };
 
-    let process_base_doc = |doc_id: u32,
-                            ov_idx: &mut usize,
-                            total_matching: &mut usize,
-                            page_matches: &mut Vec<PageMatch>|
-     -> Result<(), String> {
+    let mut process_base_doc = |doc_id: u32,
+                                ov_idx: &mut usize,
+                                total_matching: &mut usize,
+                                page_matches: &mut Vec<PageMatch>|
+     -> Result<(), SearchExecError> {
         while *ov_idx < overlay_candidates.len()
             && overlay_candidates[*ov_idx].insert_before_doc_id <= doc_id
         {
@@ -3619,9 +4137,11 @@ pub(crate) fn execute_indexed_search(
         if overlay.is_tombstoned(doc_id) {
             return Ok(());
         }
-        let meta = &base.docs[doc_id as usize];
+        let (meta, doc_node_id) = doc_cursor
+            .get(doc_id)
+            .map_err(SearchExecError::IndexCorrupt)?;
         if let Some(ref masks) = policy_masks {
-            if masks.base_doc_denied(meta) {
+            if masks.base_doc_denied(&meta) {
                 return Ok(());
             }
         } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
@@ -3652,15 +4172,21 @@ pub(crate) fn execute_indexed_search(
         }
 
         if need_verify {
-            let node_opt = doc_nodes_slice
-                .and_then(|s| s[doc_id as usize].as_deref())
-                .or_else(|| graph.get_node(base.doc_node_id(doc_id)));
-            let Some(node) = node_opt else {
-                return Ok(());
+            let node_arc: Arc<SemanticNode> = if let Some(n) =
+                doc_nodes_slice.and_then(|s| s[doc_id as usize].as_ref())
+            {
+                Arc::clone(n)
+            } else {
+                let Some(n) = graph.get_node_arc(doc_node_id) else {
+                    return Ok(());
+                };
+                n
             };
             let matcher = params.matcher.unwrap();
             let rmb = (meta.flags & FLAG_RENDER_MATCHES_BODY) != 0;
-            if !node_matches_query_fast(node, graph, matcher, rmb)? {
+            if !node_matches_query_fast(&node_arc, graph, matcher, rmb)
+                .map_err(SearchExecError::Query)?
+            {
                 return Ok(());
             }
         }
@@ -3675,7 +4201,7 @@ pub(crate) fn execute_indexed_search(
     match &base_candidates {
         BaseCandidateSet::Empty => {}
         BaseCandidateSet::All => {
-            for doc_id in 0..base.docs.len() as u32 {
+            for doc_id in 0..base.doc_count() as u32 {
                 process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
             }
         }
@@ -3686,6 +4212,18 @@ pub(crate) fn execute_indexed_search(
         }
         BaseCandidateSet::BitsetRef(words) => {
             for (w_idx, &word_raw) in words.iter().enumerate() {
+                let mut word = word_raw;
+                let base_id = (w_idx as u32) << 6;
+                while word != 0 {
+                    let tz = word.trailing_zeros();
+                    let doc_id = base_id + tz;
+                    process_base_doc(doc_id, &mut ov_idx, &mut total_matching, &mut page_matches)?;
+                    word &= word - 1;
+                }
+            }
+        }
+        BaseCandidateSet::BitsetBacked(posting) => {
+            for (w_idx, &word_raw) in posting.bitset_words().iter().enumerate() {
                 let mut word = word_raw;
                 let base_id = (w_idx as u32) << 6;
                 while word != 0 {
@@ -3721,22 +4259,29 @@ pub(crate) fn execute_indexed_search(
     for pm in page_matches {
         let node = match pm {
             PageMatch::BaseDoc(doc_id) => {
-                let Some(n) = doc_nodes_slice
-                    .and_then(|s| s[doc_id as usize].as_deref())
-                    .or_else(|| graph.get_node(base.doc_node_id(doc_id)))
-                else {
-                    continue;
-                };
-                n
+                if let Some(n) = doc_nodes_slice.and_then(|s| s[doc_id as usize].as_ref()) {
+                    Arc::clone(n)
+                } else {
+                    let (_, nid) = doc_cursor
+                        .get(doc_id)
+                        .map_err(SearchExecError::IndexCorrupt)?;
+                    let Some(n) = graph.get_node_arc(nid) else {
+                        continue;
+                    };
+                    n
+                }
             }
             PageMatch::Overlay(slot) => {
-                let Some(n) = graph.get_node(&overlay_candidates[slot].node_id) else {
+                let Some(n) = graph.get_node_arc(&overlay_candidates[slot].node_id) else {
                     continue;
                 };
                 n
             }
         };
-        results.push(format_single_match(node, graph, params.matcher, policy)?);
+        results.push(
+            format_single_match(&node, graph, params.matcher, policy)
+                .map_err(SearchExecError::Query)?,
+        );
     }
 
     Ok(build_search_response(
@@ -3764,7 +4309,7 @@ fn check_render_errors(
     module_filter: Option<&str>,
     file_filter_raw: Option<&str>,
     kind_filter_raw: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), SearchExecError> {
     let base = &index.base;
     let overlay = &index.overlay;
     if base.render_error_docs.is_empty()
@@ -3776,13 +4321,16 @@ fn check_render_errors(
         return Ok(());
     }
 
+    let mut cursor = DocMetaCursor::new(base);
     for &doc_id in &base.render_error_docs {
         if overlay.is_tombstoned(doc_id) {
             continue;
         }
-        let meta = &base.docs[doc_id as usize];
+        let (meta, doc_node_id) = cursor
+            .get(doc_id)
+            .map_err(SearchExecError::IndexCorrupt)?;
         if let Some(masks) = policy_masks {
-            if masks.base_doc_denied(meta) {
+            if masks.base_doc_denied(&meta) {
                 continue;
             }
         } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
@@ -3811,8 +4359,8 @@ fn check_render_errors(
                 }
             }
         }
-        if let Some(node) = graph.get_node(base.doc_node_id(doc_id)) {
-            let _ = render_safe_node_code(node, graph)?;
+        if let Some(node) = graph.get_node_arc(doc_node_id) {
+            let _ = render_safe_node_code(&node, graph).map_err(SearchExecError::Query)?;
         }
     }
 
@@ -3830,13 +4378,13 @@ fn check_render_errors(
                 continue;
             }
         }
-        if let Some(node) = graph.get_node(&ov.node_id) {
+        if let Some(node) = graph.get_node_arc(&ov.node_id) {
             if let Some(k) = kind_filter_raw {
-                if !matches_kind_filter(k, node) {
+                if !matches_kind_filter(k, &node) {
                     continue;
                 }
             }
-            let _ = render_safe_node_code(node, graph)?;
+            let _ = render_safe_node_code(&node, graph).map_err(SearchExecError::Query)?;
         }
     }
     Ok(())
@@ -3844,134 +4392,141 @@ fn check_render_errors(
 
 fn plan_base_candidates<'a>(
     base: &'a BaseSegment,
+    modules: Option<&ModulesView<'_>>,
+    files: Option<&FilesView<'_>>,
     mod_filter: &BucketFilter,
     file_filter: &BucketFilter,
     kind_mask: Option<u32>,
     required_trigrams: Option<&[u32]>,
-) -> (BaseCandidateSet<'a>, bool) {
-    if base.docs.is_empty() || kind_mask == Some(0) {
-        return (BaseCandidateSet::Empty, true);
+) -> Result<(BaseCandidateSet<'a>, bool), String> {
+    if base.doc_count() == 0 || kind_mask == Some(0) {
+        return Ok((BaseCandidateSet::Empty, true));
     }
 
     let mod_est = match mod_filter {
-        BucketFilter::All | BucketFilter::AnyPresent => base.docs.len(),
+        BucketFilter::All | BucketFilter::AnyPresent => base.doc_count(),
         BucketFilter::Indices { doc_count, .. } => {
             if *doc_count == 0 {
-                return (BaseCandidateSet::Empty, true);
+                return Ok((BaseCandidateSet::Empty, true));
             }
             *doc_count
         }
     };
     let file_est = match file_filter {
-        BucketFilter::All | BucketFilter::AnyPresent => base.docs.len(),
+        BucketFilter::All | BucketFilter::AnyPresent => base.doc_count(),
         BucketFilter::Indices { doc_count, .. } => {
             if *doc_count == 0 {
-                return (BaseCandidateSet::Empty, true);
+                return Ok((BaseCandidateSet::Empty, true));
             }
             *doc_count
         }
     };
 
-    let mut tg_entries: Vec<&'a TrigramEntry> = Vec::new();
+    let mut tg_entries: Vec<TrigramPosting<'a>> = Vec::new();
     if let Some(tgs) = required_trigrams {
         for &tg in tgs {
-            let Some(entry) = base.lookup_trigram(tg) else {
-                return (BaseCandidateSet::Empty, true);
+            let Some(posting) = base.lookup_trigram(tg)? else {
+                return Ok((BaseCandidateSet::Empty, true));
             };
-            tg_entries.push(entry);
+            tg_entries.push(posting);
         }
-        tg_entries.sort_unstable_by_key(|e| e.count);
+        tg_entries.sort_unstable_by_key(|p| p.entry().count);
     }
     let tg_est = tg_entries
         .first()
-        .map_or(base.docs.len(), |e| e.count as usize);
+        .map_or_else(|| base.doc_count(), |p| p.entry().count as usize);
 
     let min_bucket = mod_est.min(file_est);
-    if min_bucket < base.docs.len() && min_bucket <= tg_est {
+    if min_bucket < base.doc_count() && min_bucket <= tg_est {
         let mut docs = if file_est <= mod_est {
-            materialize_file_docs(base, file_filter)
+            materialize_file_docs(files.unwrap(), file_filter)
         } else {
-            materialize_module_docs(base, mod_filter)
+            materialize_module_docs(modules.unwrap(), mod_filter)
         };
         let mut all_applied = true;
-        for entry in tg_entries {
+        for posting in tg_entries {
             if docs.is_empty() {
-                return (BaseCandidateSet::Empty, true);
+                return Ok((BaseCandidateSet::Empty, true));
             }
+            let entry = posting.entry();
             if entry.is_bitset != 0 {
-                let words = base.posting_bitset(entry);
+                let words = posting.bitset_words();
                 docs.retain(|&d| BaseSegment::bitset_contains(words, d));
             } else if (entry.count as usize) < docs.len() * 4 {
-                intersect_vec_with_varint(&mut docs, base.posting_varint_bytes(entry), entry.count);
+                intersect_vec_with_varint(&mut docs, posting.varint_bytes(), entry.count);
             } else {
                 all_applied = false;
             }
         }
-        return if docs.is_empty() {
+        return Ok(if docs.is_empty() {
             (BaseCandidateSet::Empty, true)
         } else {
             (BaseCandidateSet::SortedVec(docs), all_applied)
-        };
+        });
     }
 
     if tg_entries.is_empty() {
-        return (BaseCandidateSet::All, true);
+        return Ok((BaseCandidateSet::All, true));
     }
 
     if tg_entries.len() == 1 {
-        let entry = tg_entries[0];
-        return if entry.is_bitset != 0 {
-            (BaseCandidateSet::BitsetRef(base.posting_bitset(entry)), true)
+        let posting = tg_entries.pop().unwrap();
+        let entry = posting.entry();
+        return Ok(if entry.is_bitset != 0 {
+            match posting {
+                TrigramPosting::InMemory { mem, entry } => {
+                    (BaseCandidateSet::BitsetRef(mem.posting_bitset(&entry)), true)
+                }
+                TrigramPosting::Backed(b) => (BaseCandidateSet::BitsetBacked(b), true),
+            }
         } else {
-            (
-                BaseCandidateSet::SortedVec(base.decode_posting_to_vec(entry)),
-                true,
-            )
-        };
+            (BaseCandidateSet::SortedVec(posting.decode_to_vec()), true)
+        });
     }
 
-    let first = tg_entries[0];
-    if first.is_bitset != 0 {
-        let mut acc = base.posting_bitset(first).to_vec();
-        for entry in &tg_entries[1..] {
-            let other = base.posting_bitset(entry);
+    let first = &tg_entries[0];
+    if first.entry().is_bitset != 0 {
+        let mut acc = first.bitset_words().to_vec();
+        for posting in &tg_entries[1..] {
+            let other = posting.bitset_words();
             let mut any_set = false;
             for (dst, &src) in acc.iter_mut().zip(other.iter()) {
                 *dst &= src;
                 any_set |= *dst != 0;
             }
             if !any_set {
-                return (BaseCandidateSet::Empty, true);
+                return Ok((BaseCandidateSet::Empty, true));
             }
         }
-        return (BaseCandidateSet::BitsetOwned(acc), true);
+        return Ok((BaseCandidateSet::BitsetOwned(acc), true));
     }
 
-    let mut docs = base.decode_posting_to_vec(first);
+    let mut docs = first.decode_to_vec();
     let mut all_applied = true;
-    for entry in &tg_entries[1..] {
+    for posting in &tg_entries[1..] {
         if docs.is_empty() {
-            return (BaseCandidateSet::Empty, true);
+            return Ok((BaseCandidateSet::Empty, true));
         }
+        let entry = posting.entry();
         if entry.is_bitset != 0 {
-            let words = base.posting_bitset(entry);
+            let words = posting.bitset_words();
             docs.retain(|&d| BaseSegment::bitset_contains(words, d));
         } else {
             if docs.len() <= 32 && (entry.count as usize) > 4096 {
                 all_applied = false;
                 continue;
             }
-            intersect_vec_with_varint(&mut docs, base.posting_varint_bytes(entry), entry.count);
+            intersect_vec_with_varint(&mut docs, posting.varint_bytes(), entry.count);
         }
     }
-    if docs.is_empty() {
+    Ok(if docs.is_empty() {
         (BaseCandidateSet::Empty, true)
     } else {
         (BaseCandidateSet::SortedVec(docs), all_applied)
-    }
+    })
 }
 
-fn materialize_file_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32> {
+fn materialize_file_docs(files: &FilesView<'_>, filter: &BucketFilter) -> Vec<u32> {
     let BucketFilter::Indices {
         indices, doc_count, ..
     } = filter
@@ -3979,17 +4534,17 @@ fn materialize_file_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32> 
         return Vec::new();
     };
     if indices.len() == 1 {
-        return base.file_docs(indices[0]).to_vec();
+        return files.file_docs(indices[0]).to_vec();
     }
     let mut out = Vec::with_capacity(*doc_count);
     for &idx in indices {
-        out.extend_from_slice(base.file_docs(idx));
+        out.extend_from_slice(files.file_docs(idx));
     }
     out.sort_unstable();
     out
 }
 
-fn materialize_module_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32> {
+fn materialize_module_docs(modules: &ModulesView<'_>, filter: &BucketFilter) -> Vec<u32> {
     let BucketFilter::Indices {
         indices, doc_count, ..
     } = filter
@@ -3997,29 +4552,29 @@ fn materialize_module_docs(base: &BaseSegment, filter: &BucketFilter) -> Vec<u32
         return Vec::new();
     };
     if indices.len() == 1 {
-        return base.module_docs(indices[0]).to_vec();
+        return modules.module_docs(indices[0]).to_vec();
     }
     let mut out = Vec::with_capacity(*doc_count);
     for &idx in indices {
-        out.extend_from_slice(base.module_docs(idx));
+        out.extend_from_slice(modules.module_docs(idx));
     }
     out.sort_unstable();
     out
 }
 
 fn collect_page_from_entry(
-    base: &BaseSegment,
-    entry: &TrigramEntry,
+    posting: &TrigramPosting<'_>,
     offset: usize,
     limit: usize,
 ) -> Vec<u32> {
+    let entry = posting.entry();
     if limit == 0 || offset >= entry.count as usize {
         return Vec::new();
     }
     let mut page = Vec::with_capacity(limit.min(entry.count as usize - offset));
     let mut seen = 0usize;
     if entry.is_bitset != 0 {
-        let words = base.posting_bitset(entry);
+        let words = posting.bitset_words();
         for (w_idx, &word_raw) in words.iter().enumerate() {
             if word_raw == 0 {
                 continue;
@@ -4044,7 +4599,7 @@ fn collect_page_from_entry(
             }
         }
     } else {
-        let bytes = base.posting_varint_bytes(entry);
+        let bytes = posting.varint_bytes();
         let mut pos = 0usize;
         if let Some(first) = read_varint_u32(bytes, &mut pos) {
             let mut doc = first;
@@ -4073,13 +4628,20 @@ fn format_base_page_matches(
     page_doc_ids: &[u32],
     matcher: Option<&QueryMatcher>,
     policy: Option<&CapabilityPolicy>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, SearchExecError> {
+    let mut cursor = DocMetaCursor::new(base);
     let mut results = Vec::with_capacity(page_doc_ids.len());
     for &doc_id in page_doc_ids {
-        let Some(node) = graph.get_node(base.doc_node_id(doc_id)) else {
+        let (_, nid) = cursor
+            .get(doc_id)
+            .map_err(SearchExecError::IndexCorrupt)?;
+        let Some(node) = graph.get_node_arc(nid) else {
             continue;
         };
-        results.push(format_single_match(node, graph, matcher, policy)?);
+        results.push(
+            format_single_match(&node, graph, matcher, policy)
+                .map_err(SearchExecError::Query)?,
+        );
     }
     Ok(results)
 }
@@ -4264,6 +4826,7 @@ fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
 
+#[cfg(test)]
 fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
     w.write_all(&v.to_le_bytes())
 }
@@ -4917,6 +5480,7 @@ mod tests {
         {
             let idx = cache.get_or_update(&graph0, |_| None);
             assert!(idx.approx_memory_bytes() > 0);
+            assert!(idx.is_file_backed());
         }
 
         let reopened_cache = SearchIndexCache::new(Some(search_dir.clone()));
@@ -5146,13 +5710,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
 
         let v2_path = tmp.path().join("index.v2.bin");
-        seg.save_to_file(&v2_path).unwrap();
+        seg.save_to_file_v2(&v2_path).unwrap();
         let loaded_v2 = BaseSegment::load_from_file(&v2_path).expect("load v2");
         assert_eq!(loaded_v2.base_merkle_root, seg.base_merkle_root);
-        assert_eq!(loaded_v2.docs.len(), seg.docs.len());
-        assert_eq!(loaded_v2.trigram_entries.len(), seg.trigram_entries.len());
-        assert_eq!(loaded_v2.posting_bytes, seg.posting_bytes);
-        assert_eq!(loaded_v2.bitset_words, seg.bitset_words);
+        assert_eq!(loaded_v2.doc_count(), seg.doc_count());
+        assert!(!loaded_v2.is_file_backed());
+
+        let v3_path = tmp.path().join("index.v3.bin");
+        seg.save_to_file(&v3_path).unwrap();
+        let loaded_v3 = BaseSegment::load_from_file(&v3_path).expect("load v3");
+        assert_eq!(loaded_v3.base_merkle_root, seg.base_merkle_root);
+        assert_eq!(loaded_v3.doc_count(), seg.doc_count());
+        assert!(loaded_v3.is_file_backed());
 
         let v1_path = tmp.path().join("index.v1.bin");
         write_hashed_atomic(&v1_path, |w| {
@@ -5163,8 +5732,7 @@ mod tests {
         .unwrap();
         let loaded_v1 = BaseSegment::load_from_file(&v1_path).expect("load legacy v1");
         assert_eq!(loaded_v1.base_merkle_root, seg.base_merkle_root);
-        assert_eq!(loaded_v1.docs.len(), seg.docs.len());
-        assert_eq!(loaded_v1.posting_bytes, seg.posting_bytes);
+        assert_eq!(loaded_v1.doc_count(), seg.doc_count());
 
         let v1_len = fs::metadata(&v1_path).unwrap().len();
         let v2_len = fs::metadata(&v2_path).unwrap().len();

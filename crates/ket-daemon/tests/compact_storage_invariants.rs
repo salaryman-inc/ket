@@ -402,7 +402,7 @@ fn compact_checkpoint_and_compressed_search_index_fail_closed_and_stay_backward_
         index_bytes[10],
         index_bytes[11],
     ]);
-    assert_eq!(index_ver, 2, "persisted search index should use compressed v2 format");
+    assert_eq!(index_ver, 3, "persisted search index should use file-backed compressed v3 format");
     let uncompressed_len = u64::from_le_bytes([
         index_bytes[16],
         index_bytes[17],
@@ -413,10 +413,19 @@ fn compact_checkpoint_and_compressed_search_index_fail_closed_and_stay_backward_
         index_bytes[22],
         index_bytes[23],
     ]);
+    let seg_name_len = u32::from_le_bytes([
+        index_bytes[24],
+        index_bytes[25],
+        index_bytes[26],
+        index_bytes[27],
+    ]) as usize;
+    let seg_name = std::str::from_utf8(&index_bytes[28..28 + seg_name_len]).unwrap();
+    let seg_len = fs::metadata(root.join(".ket/search").join(seg_name))
+        .unwrap()
+        .len();
     assert!(
-        (index_bytes.len() as u64) * 2 < uncompressed_len,
-        "compressed v2 search index ({} B) should be >2x smaller than uncompressed payload ({uncompressed_len} B)",
-        index_bytes.len()
+        seg_len * 2 < uncompressed_len,
+        "compressed v3 search segment ({seg_len} B) should be >2x smaller than uncompressed payload ({uncompressed_len} B)"
     );
 
     let mut future_index = index_bytes;

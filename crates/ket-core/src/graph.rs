@@ -1,7 +1,7 @@
 use crate::merkle::{
     compute_single_leaf_hash_with, default_sha512, hash_key_fast, hash_key_merkle_with,
-    nibble_at_bytes, nibble_at_u64, EntryAction, FastMap, MerkleNodeMap, MerkleValue,
-    PersistentMap, PersistentSet, PrehashedMerkleEntry, Sha512Fn,
+    nibble_at_bytes, nibble_at_u64, EntryAction, FastMap, MerkleBacking, MerkleNodeMap,
+    MerkleValue, PersistentMap, PersistentSet, PrehashedMerkleEntry, Sha512Fn,
 };
 use crate::types::{
     Assumption, CausalConflict, Contract, Edge, EdgeKind, GraphOp, ModuleName, NodeId, NodeKind,
@@ -122,13 +122,13 @@ fn feed_semantic_node_merkle_preimage<S: DigestSink>(node: &SemanticNode, h: &mu
     }
 }
 
-/// Precompute the Merkle trie key hash and leaf content hash for `node` into a reusable `scratch`
-/// buffer using `sha512`, returning an entry ready for [`SemanticGraph::from_prehashed_buckets`].
-pub fn prehash_semantic_node(
+/// Precompute the Merkle trie key hash, value digest, and leaf content hash for `node` into
+/// a reusable `scratch` buffer using `sha512`.
+pub fn prehash_semantic_node_with_digest(
     node: Arc<SemanticNode>,
     scratch: &mut Vec<u8>,
     sha512: Sha512Fn,
-) -> (usize, PrehashedMerkleEntry<SemanticNode>) {
+) -> (usize, [u8; 64], PrehashedMerkleEntry<SemanticNode>) {
     let key_hash = hash_key_merkle_with(&node.id, sha512);
     scratch.clear();
     feed_semantic_node_merkle_preimage(&node, scratch);
@@ -138,6 +138,7 @@ pub fn prehash_semantic_node(
     let key = Arc::from(node.id.as_str());
     (
         nibble,
+        value_digest,
         PrehashedMerkleEntry {
             key_hash,
             key,
@@ -145,6 +146,17 @@ pub fn prehash_semantic_node(
             leaf_hash,
         },
     )
+}
+
+/// Precompute the Merkle trie key hash and leaf content hash for `node` into a reusable `scratch`
+/// buffer using `sha512`, returning an entry ready for [`SemanticGraph::from_prehashed_buckets`].
+pub fn prehash_semantic_node(
+    node: Arc<SemanticNode>,
+    scratch: &mut Vec<u8>,
+    sha512: Sha512Fn,
+) -> (usize, PrehashedMerkleEntry<SemanticNode>) {
+    let (nibble, _, entry) = prehash_semantic_node_with_digest(node, scratch, sha512);
+    (nibble, entry)
 }
 
 impl MerkleValue for SemanticNode {
@@ -797,7 +809,8 @@ pub fn render_span_indexed(
     let mut ordered: Vec<&SymbolSpanRef> = spans.iter().collect();
     ordered.sort_by_key(|s| (s.start, s.end));
 
-    let mut resolved_targets: Vec<(&SymbolSpanRef, &str)> = Vec::with_capacity(ordered.len());
+    let mut resolved_targets: Vec<(&SymbolSpanRef, std::borrow::Cow<'_, str>)> =
+        Vec::with_capacity(ordered.len());
     let mut any_changed = false;
     let mut prev_end = 0usize;
 
@@ -819,19 +832,19 @@ pub fn render_span_indexed(
         }
         prev_end = span.end;
 
-        let target_name = match &span.target {
-            SymbolRefTarget::SelfDecl => {
-                self_name.ok_or_else(|| "SelfDecl span used outside a node body".to_string())?
-            }
+        let target_name: std::borrow::Cow<'_, str> = match &span.target {
+            SymbolRefTarget::SelfDecl => std::borrow::Cow::Borrowed(
+                self_name.ok_or_else(|| "SelfDecl span used outside a node body".to_string())?,
+            ),
             SymbolRefTarget::Node { node_id } => {
-                let target = graph.get_node(node_id).ok_or_else(|| {
+                let target = graph.get_node_arc(node_id).ok_or_else(|| {
                     format!("Dangling symbol reference {node_id} during projection")
                 })?;
-                target.name.as_str()
+                std::borrow::Cow::Owned(target.name.clone())
             }
         };
 
-        if &code[span.start..span.end] != target_name {
+        if &code[span.start..span.end] != target_name.as_ref() {
             any_changed = true;
         }
         resolved_targets.push((span, target_name));
@@ -847,15 +860,15 @@ pub fn render_span_indexed(
         out.push_str(&code[cursor..span.start]);
         let orig = &code[span.start..span.end];
         match span.binding_mode {
-            SpanBindingMode::ShorthandExpand if orig != target_name => {
+            SpanBindingMode::ShorthandExpand if orig != target_name.as_ref() => {
                 out.push_str(orig);
                 out.push_str(": ");
-                out.push_str(target_name);
+                out.push_str(&target_name);
             }
             SpanBindingMode::Direct
             | SpanBindingMode::ShorthandExpand
             | SpanBindingMode::QualifiedSegment => {
-                out.push_str(target_name);
+                out.push_str(&target_name);
             }
         }
         cursor = span.end;
@@ -983,7 +996,7 @@ pub fn resolve_template(
                             .ok_or_else(|| "Used @{self} outside a node body".to_string())?;
                         out.push_str(&node.name);
                     } else {
-                        let target = graph.get_node(token).ok_or_else(|| {
+                        let target = graph.get_node_arc(token).ok_or_else(|| {
                             format!("Dangling symbol reference @{{{token}}} during projection")
                         })?;
                         out.push_str(&target.name);
@@ -1151,6 +1164,150 @@ impl LazyIndex {
     }
 }
 
+/// Verified read-only secondary index backing for a file-backed [`SemanticGraph`].
+pub trait GraphIndexBacking: std::fmt::Debug + Send + Sync {
+    /// Return all base node IDs belonging to `module`.
+    fn module_node_ids(&self, module: &str) -> Result<Vec<NodeId>, String>;
+    /// Return all base node IDs with symbol `name`.
+    fn name_node_ids(&self, name: &str) -> Result<Vec<NodeId>, String>;
+    /// Return all base node IDs referencing `target_id` via edges or body refs.
+    fn reverse_edge_referrers(&self, target_id: &str) -> Result<Vec<NodeId>, String>;
+    /// Return all module names in the immutable base graph.
+    fn all_modules(&self) -> Result<Vec<ModuleName>, String>;
+}
+
+#[derive(Debug, Clone)]
+struct BackedGraphIndexes {
+    backing: Arc<dyn GraphIndexBacking>,
+    module_added: PersistentNodeSetMap,
+    module_removed: PersistentNodeSetMap,
+    name_added: PersistentNodeSetMap,
+    name_removed: PersistentNodeSetMap,
+    rev_added: PersistentNodeSetMap,
+    rev_removed: PersistentNodeSetMap,
+    touched_modules: PersistentNodeSet,
+}
+
+impl BackedGraphIndexes {
+    fn new(backing: Arc<dyn GraphIndexBacking>) -> Self {
+        Self {
+            backing,
+            module_added: FastMap::new(),
+            module_removed: FastMap::new(),
+            name_added: FastMap::new(),
+            name_removed: FastMap::new(),
+            rev_added: FastMap::new(),
+            rev_removed: FastMap::new(),
+            touched_modules: PersistentSet::new(),
+        }
+    }
+
+    fn record_add(
+        added: &mut PersistentNodeSetMap,
+        removed: &mut PersistentNodeSetMap,
+        key: &str,
+        id: &str,
+    ) {
+        set_remove(removed, key, id);
+        set_insert(added, key, id);
+    }
+
+    fn record_remove(
+        added: &mut PersistentNodeSetMap,
+        removed: &mut PersistentNodeSetMap,
+        key: &str,
+        id: &str,
+    ) {
+        set_remove(added, key, id);
+        set_insert(removed, key, id);
+    }
+
+    fn add_module(&mut self, module: &str, id: &str) {
+        Self::record_add(&mut self.module_added, &mut self.module_removed, module, id);
+        self.touched_modules.insert(module);
+    }
+
+    fn remove_module(&mut self, module: &str, id: &str) {
+        Self::record_remove(&mut self.module_added, &mut self.module_removed, module, id);
+        self.touched_modules.insert(module);
+    }
+
+    fn add_name(&mut self, name: &str, id: &str) {
+        Self::record_add(&mut self.name_added, &mut self.name_removed, name, id);
+    }
+
+    fn remove_name(&mut self, name: &str, id: &str) {
+        Self::record_remove(&mut self.name_added, &mut self.name_removed, name, id);
+    }
+
+    fn add_rev(&mut self, target: &str, referrer: &str) {
+        Self::record_add(&mut self.rev_added, &mut self.rev_removed, target, referrer);
+    }
+
+    fn remove_rev(&mut self, target: &str, referrer: &str) {
+        Self::record_remove(&mut self.rev_added, &mut self.rev_removed, target, referrer);
+    }
+
+    fn merged_ids(
+        base: Result<Vec<NodeId>, String>,
+        added: &PersistentNodeSetMap,
+        removed: &PersistentNodeSetMap,
+        key: &str,
+    ) -> Result<BTreeSet<NodeId>, String> {
+        let mut set: BTreeSet<NodeId> = base?.into_iter().collect();
+        if let Some(rem) = removed.get(key) {
+            rem.visit_keys(|id| {
+                set.remove(id);
+            });
+        }
+        if let Some(add) = added.get(key) {
+            add.visit_keys(|id| {
+                set.insert(id.to_owned());
+            });
+        }
+        Ok(set)
+    }
+
+    fn module_ids(&self, module: &str) -> Result<BTreeSet<NodeId>, String> {
+        Self::merged_ids(
+            self.backing.module_node_ids(module),
+            &self.module_added,
+            &self.module_removed,
+            module,
+        )
+    }
+
+    fn name_ids(&self, name: &str) -> Result<BTreeSet<NodeId>, String> {
+        Self::merged_ids(
+            self.backing.name_node_ids(name),
+            &self.name_added,
+            &self.name_removed,
+            name,
+        )
+    }
+
+    fn reverse_referrers(&self, target_id: &str) -> Result<BTreeSet<NodeId>, String> {
+        Self::merged_ids(
+            self.backing.reverse_edge_referrers(target_id),
+            &self.rev_added,
+            &self.rev_removed,
+            target_id,
+        )
+    }
+
+    fn all_modules(&self) -> Result<Vec<ModuleName>, String> {
+        let mut mods: BTreeSet<ModuleName> = self.backing.all_modules()?.into_iter().collect();
+        for module in self.touched_modules.keys_sorted() {
+            if self.module_ids(&module)?.is_empty() {
+                mods.remove(&module);
+            } else {
+                mods.insert(module);
+            }
+        }
+        Ok(mods.into_iter().collect())
+    }
+}
+
 /// Sparse auxiliary metadata collected inline during parallel checkpoint decoding.
 #[derive(Debug, Default)]
 pub struct GraphAuxMeta {
@@ -1158,10 +1315,13 @@ pub struct GraphAuxMeta {
     pub nodes_with_assumptions: Vec<Arc<str>>,
     pub polyglot_resources: Vec<Arc<str>>,
     pub restricted_nodes: Vec<Arc<str>>,
+    pub secret_nodes: Vec<Arc<str>>,
+    pub plugin_contract_nodes: Vec<Arc<str>>,
 }
 
 impl GraphAuxMeta {
-    /// Record sparse assumption, polyglot-resource, and confidentiality metadata for `node`.
+    /// Record sparse assumption, polyglot-resource, secret, plugin-contract, and confidentiality
+    /// metadata for `node`.
     pub fn record_node(&mut self, id_arc: &Arc<str>, node: &SemanticNode) {
         if !node.assumptions.is_empty() {
             self.nodes_with_assumptions.push(Arc::clone(id_arc));
@@ -1180,6 +1340,12 @@ impl GraphAuxMeta {
         if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
             self.restricted_nodes.push(Arc::clone(id_arc));
         }
+        if node.kind.is_secret() {
+            self.secret_nodes.push(Arc::clone(id_arc));
+        }
+        if node.file_path.as_deref() == Some("ket.plugins") {
+            self.plugin_contract_nodes.push(Arc::clone(id_arc));
+        }
     }
 
     /// Merge another worker's sparse metadata into `self`.
@@ -1194,6 +1360,9 @@ impl GraphAuxMeta {
             .extend(other.nodes_with_assumptions);
         self.polyglot_resources.extend(other.polyglot_resources);
         self.restricted_nodes.extend(other.restricted_nodes);
+        self.secret_nodes.extend(other.secret_nodes);
+        self.plugin_contract_nodes
+            .extend(other.plugin_contract_nodes);
     }
 
     fn into_indexes(
@@ -1203,12 +1372,17 @@ impl GraphAuxMeta {
         PersistentNodeSet,
         PersistentNodeSet,
         PersistentNodeSet,
+        PersistentNodeSet,
+        PersistentNodeSet,
     ) {
         let mut by_res = FastMap::new();
         for (target, mut ids) in self.by_assumed_resource {
             ids.sort_unstable();
             ids.dedup();
-            by_res.insert_arc(Arc::from(target.as_str()), PersistentSet::from_sorted_unique(ids));
+            by_res.insert_arc(
+                Arc::from(target.as_str()),
+                PersistentSet::from_sorted_unique(ids),
+            );
         }
         self.nodes_with_assumptions.sort_unstable();
         self.nodes_with_assumptions.dedup();
@@ -1216,11 +1390,17 @@ impl GraphAuxMeta {
         self.polyglot_resources.dedup();
         self.restricted_nodes.sort_unstable();
         self.restricted_nodes.dedup();
+        self.secret_nodes.sort_unstable();
+        self.secret_nodes.dedup();
+        self.plugin_contract_nodes.sort_unstable();
+        self.plugin_contract_nodes.dedup();
         (
             by_res,
             PersistentSet::from_sorted_unique(self.nodes_with_assumptions),
             PersistentSet::from_sorted_unique(self.polyglot_resources),
             PersistentSet::from_sorted_unique(self.restricted_nodes),
+            PersistentSet::from_sorted_unique(self.secret_nodes),
+            PersistentSet::from_sorted_unique(self.plugin_contract_nodes),
         )
     }
 }
@@ -1234,6 +1414,7 @@ impl GraphAuxMeta {
 #[derive(Debug, Clone, Default)]
 pub struct SemanticGraph {
     pub nodes: MerkleNodeMap<SemanticNode>,
+    index_backing: Option<BackedGraphIndexes>,
     by_module: LazyIndex,
     by_name: LazyIndex,
     reverse_edges: LazyIndex,
@@ -1241,6 +1422,8 @@ pub struct SemanticGraph {
     nodes_with_assumptions: PersistentNodeSet,
     polyglot_resources: PersistentNodeSet,
     restricted_nodes: PersistentNodeSet,
+    secret_nodes: PersistentNodeSet,
+    plugin_contract_nodes: PersistentNodeSet,
     tombstones: PersistentMap<Option<String>>,
     dependency_roots: BTreeMap<String, Arc<std::path::Path>>,
     project_root: Option<Arc<std::path::Path>>,
@@ -1353,6 +1536,52 @@ impl SemanticGraph {
         Self::build_parallel_from_arcs(arcs)
     }
 
+    /// Construct a file-backed [`SemanticGraph`] over a verified [`MerkleBacking`] and
+    /// [`GraphIndexBacking`] without eagerly decoding all nodes or building RAM secondary tries.
+    pub fn from_file_backed(
+        merkle_backing: Arc<dyn MerkleBacking<SemanticNode>>,
+        index_backing: Arc<dyn GraphIndexBacking>,
+        aux_meta: GraphAuxMeta,
+        sha512: Sha512Fn,
+    ) -> Self {
+        let nodes = MerkleNodeMap::from_backing(merkle_backing, sha512);
+        let (
+            by_assumed_resource,
+            nodes_with_assumptions,
+            polyglot_resources,
+            restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
+        ) = aux_meta.into_indexes();
+        Self {
+            nodes,
+            index_backing: Some(BackedGraphIndexes::new(index_backing)),
+            by_module: LazyIndex::uninitialized(),
+            by_name: LazyIndex::uninitialized(),
+            reverse_edges: LazyIndex::uninitialized(),
+            by_assumed_resource,
+            nodes_with_assumptions,
+            polyglot_resources,
+            restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
+            tombstones: PersistentMap::new(),
+            dependency_roots: BTreeMap::new(),
+            project_root: None,
+            store_root: None,
+        }
+    }
+
+    /// Returns `true` if this graph is backed by a verified file store.
+    pub const fn is_file_backed(&self) -> bool {
+        self.nodes.is_backed()
+    }
+
+    /// Returns `true` if all nodes are currently materialized in memory.
+    pub fn is_materialized(&self) -> bool {
+        self.nodes.is_materialized()
+    }
+
     /// Bulk-construct a `SemanticGraph` from 256 top-byte (`key_hash[0]`) pre-hashed Merkle
     /// shards and sparse auxiliary metadata, eliminating heterogeneous-core tail latency while
     /// deferring heavy derived indexes (`by_module`, `by_name`, `reverse_edges`).
@@ -1362,10 +1591,17 @@ impl SemanticGraph {
         sha512: Sha512Fn,
     ) -> Self {
         let nodes = MerkleNodeMap::from_prehashed_byte_shards(worker_shards, sha512);
-        let (by_assumed_resource, nodes_with_assumptions, polyglot_resources, restricted_nodes) =
-            aux_meta.into_indexes();
+        let (
+            by_assumed_resource,
+            nodes_with_assumptions,
+            polyglot_resources,
+            restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
+        ) = aux_meta.into_indexes();
         Self {
             nodes,
+            index_backing: None,
             by_module: LazyIndex::uninitialized(),
             by_name: LazyIndex::uninitialized(),
             reverse_edges: LazyIndex::uninitialized(),
@@ -1373,6 +1609,8 @@ impl SemanticGraph {
             nodes_with_assumptions,
             polyglot_resources,
             restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
             tombstones: PersistentMap::new(),
             dependency_roots: BTreeMap::new(),
             project_root: None,
@@ -1389,10 +1627,17 @@ impl SemanticGraph {
         sha512: Sha512Fn,
     ) -> Self {
         let nodes = MerkleNodeMap::from_prehashed_bucket_shards(shards, sha512);
-        let (by_assumed_resource, nodes_with_assumptions, polyglot_resources, restricted_nodes) =
-            aux_meta.into_indexes();
+        let (
+            by_assumed_resource,
+            nodes_with_assumptions,
+            polyglot_resources,
+            restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
+        ) = aux_meta.into_indexes();
         Self {
             nodes,
+            index_backing: None,
             by_module: LazyIndex::uninitialized(),
             by_name: LazyIndex::uninitialized(),
             reverse_edges: LazyIndex::uninitialized(),
@@ -1400,6 +1645,8 @@ impl SemanticGraph {
             nodes_with_assumptions,
             polyglot_resources,
             restricted_nodes,
+            secret_nodes,
+            plugin_contract_nodes,
             tombstones: PersistentMap::new(),
             dependency_roots: BTreeMap::new(),
             project_root: None,
@@ -1711,7 +1958,7 @@ impl SemanticGraph {
         }
         let target_id = dep_layout.module_node_ids.iter().find(|cand_id| {
             cand_id.as_str() != departing.id.as_str()
-                && self.nodes.get(cand_id.as_str()).is_some_and(|cand| {
+                && self.nodes.get_arc(cand_id.as_str()).is_some_and(|cand| {
                     cand.module == departing.module
                         && cand.file_path == departing.file_path
                         && !cand.is_confidential()
@@ -1825,15 +2072,19 @@ impl SemanticGraph {
 
     /// Append a typed edge to `from` and update the reverse-edge index incrementally.
     pub fn add_edge(&mut self, from: &str, edge: Edge) -> bool {
-        let Some(mut node) = self.nodes.get(from).cloned() else {
+        let Some(existing) = self.nodes.get_arc(from) else {
             return false;
         };
+        let mut node = (*existing).clone();
         if node
             .edges
             .iter()
             .any(|e| e.to == edge.to && e.kind == edge.kind)
         {
             return false;
+        }
+        if let Some(ref mut backed) = self.index_backing {
+            backed.add_rev(&edge.to, &node.id);
         }
         self.reverse_edges
             .mutate_if_init(|map| set_insert(map, &edge.to, &node.id));
@@ -1844,10 +2095,10 @@ impl SemanticGraph {
 
     /// Append or update a typed assumption on `node_id` and update the assumption index.
     pub fn add_assumption(&mut self, node_id: &str, assumption: Assumption) -> bool {
-        let Some(old) = self.nodes.get(node_id).cloned() else {
+        let Some(old) = self.nodes.get_arc(node_id) else {
             return false;
         };
-        let mut node = old.clone();
+        let mut node = (*old).clone();
         if !apply_assumption_in_place(&mut node.assumptions, assumption) {
             return false;
         }
@@ -1921,6 +2172,9 @@ impl SemanticGraph {
                         .iter()
                         .any(|e| e.to == edge.to && e.kind == edge.kind)
                     {
+                        if let Some(ref mut backed) = self.index_backing {
+                            backed.add_rev(&edge.to, &node.id);
+                        }
                         self.reverse_edges
                             .mutate_if_init(|map| set_insert(map, &edge.to, &node.id));
                         node.edges.push(edge);
@@ -2067,6 +2321,16 @@ impl SemanticGraph {
 
     fn index_node(&mut self, node: &SemanticNode) {
         let id_arc: Arc<str> = Arc::from(node.id.as_str());
+        if let Some(ref mut backed) = self.index_backing {
+            backed.add_module(&node.module, &node.id);
+            backed.add_name(&node.name, &node.id);
+            for e in &node.edges {
+                backed.add_rev(&e.to, &node.id);
+            }
+            visit_node_refs(node, |r| {
+                backed.add_rev(r, &node.id);
+            });
+        }
         self.by_module
             .mutate_if_init(|map| set_insert_arc(map, &node.module, &id_arc));
         self.by_name
@@ -2091,11 +2355,27 @@ impl SemanticGraph {
             self.polyglot_resources.insert_arc(Arc::clone(&id_arc));
         }
         if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
-            self.restricted_nodes.insert_arc(id_arc);
+            self.restricted_nodes.insert_arc(Arc::clone(&id_arc));
+        }
+        if node.kind.is_secret() {
+            self.secret_nodes.insert_arc(Arc::clone(&id_arc));
+        }
+        if node.file_path.as_deref() == Some("ket.plugins") {
+            self.plugin_contract_nodes.insert_arc(id_arc);
         }
     }
 
     fn unindex_node(&mut self, node: &SemanticNode) {
+        if let Some(ref mut backed) = self.index_backing {
+            backed.remove_module(&node.module, &node.id);
+            backed.remove_name(&node.name, &node.id);
+            for e in &node.edges {
+                backed.remove_rev(&e.to, &node.id);
+            }
+            visit_node_refs(node, |r| {
+                backed.remove_rev(r, &node.id);
+            });
+        }
         self.by_module
             .mutate_if_init(|map| set_remove(map, &node.module, &node.id));
         self.by_name
@@ -2121,6 +2401,12 @@ impl SemanticGraph {
         }
         if crate::info_flow::node_confidentiality_level(node).is_restricted_target() {
             self.restricted_nodes.remove(&node.id);
+        }
+        if node.kind.is_secret() {
+            self.secret_nodes.remove(&node.id);
+        }
+        if node.file_path.as_deref() == Some("ket.plugins") {
+            self.plugin_contract_nodes.remove(&node.id);
         }
     }
 
@@ -2155,7 +2441,9 @@ impl SemanticGraph {
     }
 
     fn update_reverse_edges_diff(&mut self, node_id: &str, old: &SemanticNode, new: &SemanticNode) {
-        if self.reverse_edges.is_uninit_and_detach() {
+        let need_backed = self.index_backing.is_some();
+        let need_mem = !self.reverse_edges.is_uninit_and_detach();
+        if !need_backed && !need_mem {
             return;
         }
         if old.edges == new.edges
@@ -2186,24 +2474,42 @@ impl SemanticGraph {
         visit_node_refs(new, |r| {
             new_refs.insert(r);
         });
-        self.reverse_edges.mutate_if_init(|map| {
+        if let Some(ref mut backed) = self.index_backing {
             for removed in old_refs.difference(&new_refs) {
-                set_remove(map, removed, node_id);
+                backed.remove_rev(removed, node_id);
             }
             for added in new_refs.difference(&old_refs) {
-                set_insert(map, added, node_id);
+                backed.add_rev(added, node_id);
             }
-        });
+        }
+        if need_mem {
+            self.reverse_edges.mutate_if_init(|map| {
+                for removed in old_refs.difference(&new_refs) {
+                    set_remove(map, removed, node_id);
+                }
+                for added in new_refs.difference(&old_refs) {
+                    set_insert(map, added, node_id);
+                }
+            });
+        }
     }
 
     fn update_indexes_for_replace(&mut self, old: &SemanticNode, new: &SemanticNode) {
         if old.module != new.module {
+            if let Some(ref mut backed) = self.index_backing {
+                backed.remove_module(&old.module, &old.id);
+                backed.add_module(&new.module, &new.id);
+            }
             self.by_module.mutate_if_init(|map| {
                 set_remove(map, &old.module, &old.id);
                 set_insert(map, &new.module, &new.id);
             });
         }
         if old.name != new.name {
+            if let Some(ref mut backed) = self.index_backing {
+                backed.remove_name(&old.name, &old.id);
+                backed.add_name(&new.name, &new.id);
+            }
             self.by_name.mutate_if_init(|map| {
                 set_remove(map, &old.name, &old.id);
                 set_insert(map, &new.name, &new.id);
@@ -2231,6 +2537,39 @@ impl SemanticGraph {
                 self.restricted_nodes.remove(&old.id);
             }
         }
+        let old_secret = old.kind.is_secret();
+        let new_secret = new.kind.is_secret();
+        if old_secret != new_secret {
+            if new_secret {
+                self.secret_nodes.insert(&new.id);
+            } else {
+                self.secret_nodes.remove(&old.id);
+            }
+        }
+        let old_plugin = old.file_path.as_deref() == Some("ket.plugins");
+        let new_plugin = new.file_path.as_deref() == Some("ket.plugins");
+        if old_plugin != new_plugin {
+            if new_plugin {
+                self.plugin_contract_nodes.insert(&new.id);
+            } else {
+                self.plugin_contract_nodes.remove(&old.id);
+            }
+        }
+    }
+
+    /// Return all `NodeKind::Secret` node IDs in `O(|secrets| log N)`.
+    pub fn secret_node_ids(&self) -> BTreeSet<NodeId> {
+        self.secret_nodes.keys_sorted()
+    }
+
+    /// Returns `true` if the graph contains any `NodeKind::Secret` nodes.
+    pub const fn has_secret_nodes(&self) -> bool {
+        !self.secret_nodes.is_empty()
+    }
+
+    /// Return all node IDs whose `file_path` is `"ket.plugins"` in `O(|matches| log N)`.
+    pub fn plugin_contract_node_ids(&self) -> BTreeSet<NodeId> {
+        self.plugin_contract_nodes.keys_sorted()
     }
 
     /// Return all polyglot resource nodes (`HttpRoute`, `DbTable`, `DbColumn`, `GraphQlType`,
@@ -2263,9 +2602,51 @@ impl SemanticGraph {
         self.nodes.get(id)
     }
 
+    /// Lookup a node as an `Arc<SemanticNode>` without forcing full materialization of a
+    /// file-backed graph.
+    pub fn get_node_arc(&self, id: &str) -> Option<Arc<SemanticNode>> {
+        self.nodes.get_arc(id)
+    }
+
+    /// Fallible `Arc<SemanticNode>` lookup surfacing backing I/O or integrity errors.
+    pub fn try_get_node_arc(&self, id: &str) -> Result<Option<Arc<SemanticNode>>, String> {
+        self.nodes.try_get_arc(id)
+    }
+
     /// Return all module names in deterministic sorted order via the module index.
     pub fn get_modules(&self) -> Vec<ModuleName> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(mods) = backed.all_modules() {
+                return mods;
+            }
+        }
         self.by_module_index().keys_sorted().into_iter().collect()
+    }
+
+    /// Return all nodes belonging to `module` in deterministic sorted order as `Arc<SemanticNode>`,
+    /// avoiding full graph or secondary-trie materialization when file-backed.
+    pub fn get_nodes_by_module_arc(&self, module: &str) -> Vec<Arc<SemanticNode>> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(n) = self.nodes.get_arc(&id) {
+                        out.push(n);
+                    }
+                }
+                return out;
+            }
+        }
+        let Some(ids) = self.by_module_index().get(module) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        ids.visit_keys_sorted(|id| {
+            if let Some(n) = self.nodes.get_arc(id) {
+                out.push(n);
+            }
+        });
+        out
     }
 
     /// Return all nodes belonging to `module` in deterministic sorted order.
@@ -2276,6 +2657,32 @@ impl SemanticGraph {
         let mut out = Vec::with_capacity(ids.len());
         ids.visit_keys_sorted(|id| {
             if let Some(n) = self.nodes.get(id) {
+                out.push(n);
+            }
+        });
+        out
+    }
+
+    /// Lookup all nodes with symbol `name` in deterministic sorted order as `Arc<SemanticNode>`
+    /// without forcing full graph or secondary-trie materialization when file-backed.
+    pub fn find_by_name_arc(&self, name: &str) -> Vec<Arc<SemanticNode>> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.name_ids(name) {
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(n) = self.nodes.get_arc(&id) {
+                        out.push(n);
+                    }
+                }
+                return out;
+            }
+        }
+        let Some(ids) = self.by_name_index().get(name) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        ids.visit_keys_sorted(|id| {
+            if let Some(n) = self.nodes.get_arc(id) {
                 out.push(n);
             }
         });
@@ -2298,6 +2705,16 @@ impl SemanticGraph {
 
     /// Visit all nodes with symbol `name` via the symbol index without allocating intermediate collections.
     pub fn visit_nodes_by_name(&self, name: &str, mut f: impl FnMut(&SemanticNode)) {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.name_ids(name) {
+                for id in ids {
+                    if let Some(node) = self.nodes.get_arc(&id) {
+                        f(&node);
+                    }
+                }
+                return;
+            }
+        }
         if let Some(ids) = self.by_name_index().get(name) {
             ids.visit_keys(|id| {
                 if let Some(node) = self.nodes.get(id) {
@@ -2305,6 +2722,77 @@ impl SemanticGraph {
                 }
             });
         }
+    }
+
+    /// Lookup a node by `(module, name)` as an `Arc<SemanticNode>` without materializing a
+    /// file-backed graph or in-memory secondary tries.
+    pub fn find_by_module_and_name_arc(&self, module: &str, name: &str) -> Option<Arc<SemanticNode>> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(mod_ids) = backed.module_ids(module) {
+                if mod_ids.len() <= 64 {
+                    for id in mod_ids {
+                        if let Some(n) = self.nodes.get_arc(&id) {
+                            if n.name == name {
+                                return Some(n);
+                            }
+                        }
+                    }
+                    return None;
+                }
+                if let Ok(name_ids) = backed.name_ids(name) {
+                    for id in name_ids {
+                        if mod_ids.contains(&id) {
+                            if let Some(n) = self.nodes.get_arc(&id) {
+                                if n.module == module && n.name == name {
+                                    return Some(n);
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        if let Some(by_name) = self.by_name.get_if_init() {
+            let ids = by_name.get(name)?;
+            let mut found = None;
+            ids.visit_keys_sorted(|id| {
+                if found.is_none() {
+                    if let Some(n) = self.nodes.get_arc(id) {
+                        if n.module == module {
+                            found = Some(n);
+                        }
+                    }
+                }
+            });
+            return found;
+        }
+        let ids = self.by_module_index().get(module)?;
+        if ids.len() <= 64 {
+            let mut found = None;
+            ids.visit_keys_sorted(|id| {
+                if found.is_none() {
+                    if let Some(n) = self.nodes.get_arc(id) {
+                        if n.name == name {
+                            found = Some(n);
+                        }
+                    }
+                }
+            });
+            return found;
+        }
+        let name_ids = self.by_name_index().get(name)?;
+        let mut found = None;
+        name_ids.visit_keys_sorted(|id| {
+            if found.is_none() {
+                if let Some(n) = self.nodes.get_arc(id) {
+                    if n.module == module {
+                        found = Some(n);
+                    }
+                }
+            }
+        });
+        found
     }
 
     /// Lookup a node by `(module, name)` via the symbol or module index.
@@ -2368,6 +2856,11 @@ impl SemanticGraph {
 
     /// Return all node IDs referencing `target_id` via edges or `@{target_id}` templates.
     pub fn incoming_referrers(&self, target_id: &str) -> BTreeSet<NodeId> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(referrers) = backed.reverse_referrers(target_id) {
+                return referrers;
+            }
+        }
         if let Some(referrers) = self.reverse_edges_index().get(target_id) {
             referrers.keys_sorted()
         } else {
@@ -2385,10 +2878,10 @@ impl SemanticGraph {
     pub fn dirty_modules(&self, other: &Self) -> BTreeSet<ModuleName> {
         let mut mods = BTreeSet::new();
         for id in self.diff_node_ids(other) {
-            if let Some(n) = self.get_node(&id) {
+            if let Some(n) = self.get_node_arc(&id) {
                 mods.insert(n.module.clone());
             }
-            if let Some(n) = other.get_node(&id) {
+            if let Some(n) = other.get_node_arc(&id) {
                 mods.insert(n.module.clone());
             }
         }
@@ -2403,6 +2896,16 @@ impl SemanticGraph {
             if cone.insert(id.clone()) {
                 queue.push_back(id.clone());
             }
+        }
+        if self.index_backing.is_some() {
+            while let Some(cur) = queue.pop_front() {
+                for r in self.incoming_referrers(&cur) {
+                    if cone.insert(r.clone()) {
+                        queue.push_back(r);
+                    }
+                }
+            }
+            return cone;
         }
         let rev = self.reverse_edges_index();
         while let Some(cur) = queue.pop_front() {
@@ -2433,7 +2936,7 @@ impl SemanticGraph {
             }
         }
         while let Some(cur) = queue.pop_front() {
-            let Some(node) = self.get_node(&cur) else {
+            let Some(node) = self.get_node_arc(&cur) else {
                 continue;
             };
             if node.kind != NodeKind::Asset
@@ -2441,19 +2944,19 @@ impl SemanticGraph {
                 && !node.kind.is_secret()
                 && expanded_modules.insert(node.module.clone())
             {
-                for sibling in self.get_nodes_by_module(&node.module) {
+                for sibling in self.get_nodes_by_module_arc(&node.module) {
                     if closure.insert(sibling.id.clone()) {
                         queue.push_back(sibling.id.clone());
                     }
                 }
             }
             for edge in &node.edges {
-                if self.get_node(&edge.to).is_some() && closure.insert(edge.to.clone()) {
+                if self.nodes.contains_key(&edge.to) && closure.insert(edge.to.clone()) {
                     queue.push_back(edge.to.clone());
                 }
             }
-            visit_node_refs(node, |target| {
-                if self.get_node(target).is_some() && closure.insert(target.to_string()) {
+            visit_node_refs(&node, |target| {
+                if self.nodes.contains_key(target) && closure.insert(target.to_string()) {
                     queue.push_back(target.to_string());
                 }
             });
@@ -2590,7 +3093,15 @@ impl SemanticGraph {
     pub fn query_node_ids(&self, query: &QueryKind, target: &str) -> Vec<NodeId> {
         let mut ids: Vec<NodeId> = match query {
             QueryKind::ModuleNodes => {
-                if let Some(s) = self.by_module_index().get(target) {
+                if let Some(ref backed) = self.index_backing {
+                    if let Ok(set) = backed.module_ids(target) {
+                        set.into_iter().collect()
+                    } else if let Some(s) = self.by_module_index().get(target) {
+                        s.keys_sorted().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else if let Some(s) = self.by_module_index().get(target) {
                     s.keys_sorted().into_iter().collect()
                 } else {
                     Vec::new()
@@ -2600,7 +3111,7 @@ impl SemanticGraph {
                 .incoming_referrers(target)
                 .into_iter()
                 .filter(|id| {
-                    self.get_node(id).is_some_and(|n| {
+                    self.get_node_arc(id).is_some_and(|n| {
                         n.edges
                             .iter()
                             .any(|e| e.to == target && e.kind == EdgeKind::Implements)
@@ -2611,7 +3122,7 @@ impl SemanticGraph {
                 .incoming_referrers(target)
                 .into_iter()
                 .filter(|id| {
-                    self.get_node(id).is_some_and(|n| {
+                    self.get_node_arc(id).is_some_and(|n| {
                         n.edges
                             .iter()
                             .any(|e| e.to == target && e.kind == EdgeKind::Calls)
@@ -2895,7 +3406,7 @@ impl SemanticGraph {
             }
             GraphOp::AddNode { node } => {
                 let kh = MerkleNodeMap::<SemanticNode>::key_hash(&node.id);
-                if self.nodes.get_with_hash(&node.id, &kh).is_some() {
+                if self.nodes.contains_key(&node.id) {
                     return Err(format!(
                         "AddNode collision: node {} already exists",
                         node.id
@@ -2944,6 +3455,10 @@ impl SemanticGraph {
                 }
                 node.name.clone_from(new_name);
                 if old.name != node.name {
+                    if let Some(ref mut backed) = self.index_backing {
+                        backed.remove_name(&old.name, node_id);
+                        backed.add_name(&node.name, node_id);
+                    }
                     self.by_name.mutate_if_init(|map| {
                         set_remove(map, &old.name, node_id);
                         set_insert(map, &node.name, node_id);
@@ -2972,10 +3487,23 @@ impl SemanticGraph {
                     node.source_layout = None;
                 }
                 if old.module != node.module {
+                    if let Some(ref mut backed) = self.index_backing {
+                        backed.remove_module(&old.module, node_id);
+                        backed.add_module(&node.module, node_id);
+                    }
                     self.by_module.mutate_if_init(|map| {
                         set_remove(map, &old.module, node_id);
                         set_insert(map, &node.module, node_id);
                     });
+                }
+                let old_plugin = old.file_path.as_deref() == Some("ket.plugins");
+                let new_plugin = node.file_path.as_deref() == Some("ket.plugins");
+                if old_plugin != new_plugin {
+                    if new_plugin {
+                        self.plugin_contract_nodes.insert(node_id);
+                    } else {
+                        self.plugin_contract_nodes.remove(node_id);
+                    }
                 }
                 self.insert_node_with_mode(node_id, kh, node, defer_merkle_hash);
             }

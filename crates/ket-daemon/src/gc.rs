@@ -1288,6 +1288,19 @@ pub(crate) fn run_local_gc_locked(
                 &mut report,
             )?;
         }
+
+        let mut live_pack_ids = BTreeSet::new();
+        if let Ok(rd) = fs::read_dir(store.packs_dir()) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("kpack") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        live_pack_ids.insert(stem.to_owned());
+                    }
+                }
+            }
+        }
+        crate::graph_store::prune_orphan_graph_indexes(store_root, &live_pack_ids);
     }
 
     report.marked_objects = mark_state.marks.len();

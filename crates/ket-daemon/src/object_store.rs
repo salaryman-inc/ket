@@ -1194,6 +1194,7 @@ pub struct ContentObjectStore {
     checkpoints_dir: PathBuf,
     chunks: ChunkStore,
     pack_catalog: Arc<RwLock<PackCatalog>>,
+    read_only: bool,
 }
 
 type ComputedNodeBlob = (usize, [u8; 48], NodeHeader, Option<Vec<u8>>);
@@ -1232,6 +1233,7 @@ impl ContentObjectStore {
             checkpoints_dir,
             chunks,
             pack_catalog: Arc::new(RwLock::new(PackCatalog::default())),
+            read_only: false,
         })
     }
 
@@ -1256,6 +1258,7 @@ impl ContentObjectStore {
             checkpoints_dir,
             chunks,
             pack_catalog: Arc::new(RwLock::new(PackCatalog::default())),
+            read_only: true,
         })
     }
 
@@ -2485,6 +2488,21 @@ impl ContentObjectStore {
             prefix_encoded.as_deref(),
         )?;
 
+        if !self.read_only {
+            if let Some(ref pack_ref) = batch.pack_ref {
+                if pack_ref.object_packs.len() == 1 && pack_ref.extra_nodes.is_empty() {
+                    let pack_id = &pack_ref.object_packs[0];
+                    let kpack_path = self.packs_dir.join(format!("{pack_id}.kpack"));
+                    let _ = crate::graph_store::open_or_build_file_backed_graph(
+                        &self.store_root,
+                        &kpack_path,
+                        pack_id,
+                        &merkle_root_hex,
+                    );
+                }
+            }
+        }
+
         Ok((
             CheckpointWriteStats {
                 total_nodes: graph.nodes.len(),
@@ -2916,6 +2934,37 @@ impl ContentObjectStore {
         let pack_path = self.pack_path(pack_id);
         if !pack_path.is_file() {
             return Ok(None);
+        }
+        if self.read_only {
+            if let Ok((backing, aux_meta)) = crate::graph_store::FileBackedGraphStore::open(
+                &self.store_root,
+                &pack_path,
+                pack_id,
+                expected_merkle_root,
+            ) {
+                let merkle_backing: Arc<dyn ket_core::MerkleBacking<SemanticNode>> =
+                    Arc::clone(&backing) as _;
+                let index_backing: Arc<dyn ket_core::GraphIndexBacking> = backing as _;
+                let graph = SemanticGraph::from_file_backed(
+                    merkle_backing,
+                    index_backing,
+                    aux_meta,
+                    fast_sha512,
+                )
+                .with_store_root(&self.store_root);
+                if graph.merkle_root_hex() == expected_merkle_root {
+                    return Ok(Some(graph));
+                }
+            }
+        } else if let Ok(graph) = crate::graph_store::open_or_build_file_backed_graph(
+            &self.store_root,
+            &pack_path,
+            pack_id,
+            expected_merkle_root,
+        ) {
+            if graph.merkle_root_hex() == expected_merkle_root {
+                return Ok(Some(graph));
+            }
         }
         let Ok(graph) = read_and_build_graph_from_pack_parallel(
             &pack_path,

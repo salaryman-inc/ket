@@ -5,8 +5,8 @@ mod cases;
 pub mod index;
 mod plugins;
 pub use index::{
-    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryRef,
-    WITNESS_INDEX_FORMAT_VERSION, WITNESS_INDEX_SEMANTICS_VERSION,
+    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryOwned,
+    WitnessSummaryRef, WITNESS_INDEX_FORMAT_VERSION, WITNESS_INDEX_SEMANTICS_VERSION,
 };
 pub use plugins::all_witnesses;
 mod reports;
