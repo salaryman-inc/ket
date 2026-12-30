@@ -9,11 +9,12 @@
 
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{
-    hash_contract, prehash_semantic_node, GraphAuxMeta, PrehashedMerkleEntry, SemanticGraph,
-    SemanticNode,
+    hash_contract, prehash_semantic_node, BoundedArcLru, CacheMetricsSnapshot, GraphAuxMeta,
+    PrehashedMerkleEntry, SemanticGraph, SemanticNode, WorkspaceCacheBudgets,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::{fast_sha384, fast_sha512, schema, FastSha384};
 use std::collections::HashMap;
@@ -131,26 +132,67 @@ pub(crate) struct WrittenObjectPack {
     pub(crate) direct_layout: KpackDirectLayout,
 }
 
-/// Cached catalog of `.ket/objects/packs/*.kpack` files for `O(log N)` random blob lookups.
-#[derive(Debug, Default)]
+impl ObjectPackIndex {
+    pub(crate) fn approx_heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.pack_id.capacity()
+            + self.path.as_os_str().len()
+            + self.blocks.capacity() * std::mem::size_of::<BlockMeta>()
+            + self.entries.capacity() * std::mem::size_of::<IndexEntry>()
+    }
+}
+
+/// Bounded, evictable catalog of `.ket/objects/packs/*.kpack` files for `O(log N)` random blob lookups.
+#[derive(Debug)]
 pub(crate) struct PackCatalog {
-    packs: Vec<ObjectPackIndex>,
-    loaded_ids: HashMap<String, usize>,
+    known_packs: Vec<(String, PathBuf)>,
+    cache: Mutex<BoundedArcLru<String, ObjectPackIndex>>,
     initialized: bool,
 }
 
+impl Default for PackCatalog {
+    fn default() -> Self {
+        Self::new(WorkspaceCacheBudgets::from_env().pack_catalog_bytes)
+    }
+}
+
 impl PackCatalog {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            known_packs: Vec::new(),
+            cache: Mutex::new(BoundedArcLru::new(max_bytes)),
+            initialized: false,
+        }
+    }
+
+    pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(max_bytes);
+    }
+
+    pub(crate) fn cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot("pack_catalog", shared_holders)
+    }
+
     pub(crate) fn invalidate(&mut self) {
-        self.packs.clear();
-        self.packs.shrink_to_fit();
-        self.loaded_ids.clear();
-        self.loaded_ids.shrink_to_fit();
+        self.known_packs.clear();
+        self.known_packs.shrink_to_fit();
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
         self.initialized = false;
     }
 
     pub(crate) fn refresh(&mut self, packs_dir: &Path) -> Result<(), String> {
         self.initialized = true;
         if !packs_dir.try_exists().map_err(|e| e.to_string())? || !packs_dir.is_dir() {
+            self.known_packs.clear();
             return Ok(());
         }
         let mut names = Vec::new();
@@ -163,33 +205,60 @@ impl PackCatalog {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if is_valid_sha384_hex(stem) && !self.loaded_ids.contains_key(stem) {
+            if is_valid_sha384_hex(stem) {
                 names.push((stem.to_owned(), path));
             }
         }
         names.sort_by(|a, b| a.0.cmp(&b.0));
-        for (pack_id, path) in names {
-            let index = ObjectPackIndex::open(&path, &pack_id)?;
-            let slot = self.packs.len();
-            self.packs.push(index);
-            self.loaded_ids.insert(pack_id, slot);
-        }
+        self.known_packs = names;
         Ok(())
+    }
+
+    fn load_pack(&self, pack_id: &str, path: &Path) -> Result<Arc<ObjectPackIndex>, String> {
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&pack_id.to_owned()) {
+                return Ok(hit);
+            }
+        }
+        let t0 = Instant::now();
+        let index = ObjectPackIndex::open(path, pack_id)?;
+        let approx_bytes = index.approx_heap_bytes();
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(index);
+        let key = pack_id.to_owned();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&key, approx_bytes as u64, elapsed_us);
+        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        Ok(arc)
     }
 
     pub(crate) fn has_any_packs(&mut self, packs_dir: &Path) -> Result<bool, String> {
         if !self.initialized {
             self.refresh(packs_dir)?;
         }
-        Ok(!self.packs.is_empty())
+        Ok(!self.known_packs.is_empty())
     }
 
     pub(crate) fn contains_hash(&self, hash: &[u8; 48]) -> bool {
-        self.packs.iter().any(|p| p.find_entry(hash).is_some())
+        self.find_pack_for_hash(hash).is_some()
     }
 
-    pub(crate) fn find_pack_for_hash(&self, hash: &[u8; 48]) -> Option<&ObjectPackIndex> {
-        self.packs.iter().find(|p| p.find_entry(hash).is_some())
+    pub(crate) fn find_pack_for_hash(&self, hash: &[u8; 48]) -> Option<Arc<ObjectPackIndex>> {
+        for (pack_id, path) in &self.known_packs {
+            if let Ok(pack) = self.load_pack(pack_id, path) {
+                if pack.find_entry(hash).is_some() {
+                    return Some(pack);
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn lookup_blob_bytes(
@@ -221,16 +290,15 @@ impl PackCatalog {
         if !self.initialized {
             self.refresh(packs_dir)?;
         }
-        let mut by_pack: HashMap<usize, Vec<[u8; 48]>> = HashMap::new();
+        let mut by_pack: HashMap<String, (Arc<ObjectPackIndex>, Vec<[u8; 48]>)> = HashMap::new();
         let mut missing = Vec::new();
         for &h in hashes {
-            if let Some((idx, _)) = self
-                .packs
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.find_entry(&h).is_some())
-            {
-                by_pack.entry(idx).or_default().push(h);
+            if let Some(pack) = self.find_pack_for_hash(&h) {
+                by_pack
+                    .entry(pack.pack_id.clone())
+                    .or_insert_with(|| (Arc::clone(&pack), Vec::new()))
+                    .1
+                    .push(h);
             } else {
                 missing.push(h);
             }
@@ -238,19 +306,18 @@ impl PackCatalog {
         if !missing.is_empty() {
             self.refresh(packs_dir)?;
             for h in missing {
-                if let Some((idx, _)) = self
-                    .packs
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.find_entry(&h).is_some())
-                {
-                    by_pack.entry(idx).or_default().push(h);
+                if let Some(pack) = self.find_pack_for_hash(&h) {
+                    by_pack
+                        .entry(pack.pack_id.clone())
+                        .or_insert_with(|| (Arc::clone(&pack), Vec::new()))
+                        .1
+                        .push(h);
                 }
             }
         }
         let mut out = HashMap::with_capacity(hashes.len());
-        for (pack_idx, pack_hashes) in by_pack {
-            let loaded = self.packs[pack_idx].read_blobs_batched(&pack_hashes)?;
+        for (_, (pack, pack_hashes)) in by_pack {
+            let loaded = pack.read_blobs_batched(&pack_hashes)?;
             out.extend(loaded);
         }
         Ok(out)

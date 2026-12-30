@@ -1213,6 +1213,14 @@ pub trait GraphIndexBacking: std::fmt::Debug + Send + Sync {
     fn telemetry_snapshot(&self) -> GraphReadTelemetry {
         GraphReadTelemetry::default()
     }
+    /// Stream every base [`SemanticNodeMeta`] in deterministic ID order without decoding full node bodies.
+    /// Returns `Ok(true)` when supported, or `Ok(false)` to fall back to node iteration.
+    fn visit_all_node_metas(
+        &self,
+        _visitor: &mut dyn FnMut(&SemanticNodeMeta),
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2717,6 +2725,68 @@ impl SemanticGraph {
             backed.backing.telemetry_snapshot()
         } else {
             self.nodes.backing_telemetry()
+        }
+    }
+
+    /// Return evictable cache metrics for this graph's backing store, if file-backed.
+    pub fn backing_cache_metrics(&self) -> Vec<crate::cache::CacheMetricsSnapshot> {
+        self.nodes.backing_cache_metrics()
+    }
+
+    /// Return `(backing_directory_bytes, live_overlay_bytes)` for baseline memory attribution.
+    pub fn baseline_memory_bytes(&self) -> (u64, u64) {
+        let dir_bytes = self.nodes.backing_directory_bytes();
+        let overlay_bytes = if self.nodes.is_backed() && !self.nodes.is_materialized() {
+            let mut sum = (self.nodes.overlay_len() as u64).saturating_mul(96);
+            self.nodes.visit_overlay_upserts(|_, node| {
+                sum = sum.saturating_add(node.approx_heap_bytes() as u64);
+            });
+            sum
+        } else {
+            let mut sum = 0u64;
+            for node in self.nodes.values() {
+                sum = sum.saturating_add(node.approx_heap_bytes() as u64);
+            }
+            sum
+        };
+        (dir_bytes, overlay_bytes)
+    }
+
+    /// Return `(identity, strong_count)` of the shared file backing store, if file-backed.
+    pub fn backing_identity(&self) -> Option<(usize, usize)> {
+        self.nodes.backing_identity()
+    }
+
+    /// Propagate updated cache byte budgets to this graph's file backing store.
+    pub fn apply_cache_budgets(&self, budgets: &crate::cache::WorkspaceCacheBudgets) {
+        self.nodes.apply_cache_budgets(budgets);
+    }
+
+    /// Invalidate evictable caches on this graph's file backing store.
+    pub fn invalidate_backing_caches(&self) {
+        self.nodes.invalidate_backing_caches();
+    }
+
+    /// Visit lightweight [`SemanticNodeMeta`] for every live node in this graph without
+    /// hydrating full node bodies or materializing a file-backed graph.
+    pub fn visit_all_node_metas(&self, mut visitor: impl FnMut(&SemanticNodeMeta)) {
+        if let Some(ref backed) = self.index_backing {
+            let mut inner = |meta: &SemanticNodeMeta| {
+                if self.nodes.get_overlay_entry(&meta.id).is_none() {
+                    visitor(meta);
+                }
+            };
+            if matches!(backed.backing.visit_all_node_metas(&mut inner), Ok(true)) {
+                self.nodes.visit_overlay_upserts(|_, node| {
+                    let meta = SemanticNodeMeta::from_node(node);
+                    visitor(&meta);
+                });
+                return;
+            }
+        }
+        for node in self.nodes.values() {
+            let meta = SemanticNodeMeta::from_node(node);
+            visitor(&meta);
         }
     }
 

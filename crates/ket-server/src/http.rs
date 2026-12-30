@@ -720,6 +720,13 @@ async fn metrics_handler(
             .redaction_snapshot()
             .redact_text(&state.manager.event_outbox_metrics().render_prometheus());
         body.push_str(&outbox_prom);
+        let tip_cache = state.manager.tip_cache_metrics();
+        let cache_report = ket_core::WorkspaceMemoryReport::build(
+            ket_core::WorkspaceCacheBudgets::default(),
+            ket_core::BaselineMemoryBreakdown::default(),
+            vec![tip_cache],
+        );
+        body.push_str(&cache_report.render_prometheus());
         (
             StatusCode::OK,
             [(
@@ -733,12 +740,14 @@ async fn metrics_handler(
         let snap = state.manager.telemetry.snapshot();
         let otlp = state.manager.telemetry.to_otlp_trace_json();
         let outbox = state.manager.event_outbox_metrics();
+        let caches = vec![state.manager.tip_cache_metrics()];
         (
             StatusCode::OK,
             Json(json!({
                 "metrics": snap,
                 "otlpTraces": otlp,
                 "eventOutbox": outbox,
+                "caches": caches,
             })),
         )
             .into_response()

@@ -12,12 +12,12 @@ use crate::object_pack::{
 };
 use ket_core::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves,
-    effective_file_path_for_node, prehash_semantic_node_with_digest, BlobRef,
-    ConfidentialityMode, Contract, Edge, EdgeKind, ExternalImport, GraphAuxMeta,
-    GraphIndexBacking, GraphReadTelemetry, MerkleBacking, MerkleShardLeaf, MerkleShardSummary,
-    ModuleName, NodeId, NodeKind, PrehashedMerkleEntry, SecretMetaSummary, SecretValueKind,
-    SemanticGraph, SemanticNode, SemanticNodeMeta, SpanBindingMode, SymbolRefTarget,
-    SymbolSpanKind, SymbolSpanRef,
+    effective_file_path_for_node, prehash_semantic_node_with_digest, BlobRef, BoundedArcLru,
+    CacheMetricsSnapshot, ConfidentialityMode, Contract, Edge, EdgeKind, ExternalImport,
+    GraphAuxMeta, GraphIndexBacking, GraphReadTelemetry, MerkleBacking, MerkleShardLeaf,
+    MerkleShardSummary, ModuleName, NodeId, NodeKind, PrehashedMerkleEntry, SecretMetaSummary,
+    SecretValueKind, SemanticGraph, SemanticNode, SemanticNodeMeta, SpanBindingMode,
+    SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WorkspaceCacheBudgets,
 };
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::{fast_sha384, fast_sha512, FastSha384};
@@ -28,6 +28,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const KGRAPH_MAGIC: &[u8; 8] = b"KETGRPH1";
 const KGRAPH_SCHEMA_VERSION: u32 = 3;
@@ -41,11 +42,6 @@ const NODE_META_TARGET_BLOCK_BYTES: usize = 64 * 1024;
 const INDEX_TARGET_BLOCK_BYTES: usize = 64 * 1024;
 const STREAM_HASH_BUF_BYTES: usize = 256 * 1024;
 const STREAM_BUILD_BATCH_BLOCKS: usize = 8;
-
-const DEFAULT_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_KPACK_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_INDEX_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_META_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Cross-platform, `unsafe`-free positional read-only file handle that rejects symlinks and
 /// validates bounds before reading.
@@ -202,69 +198,21 @@ fn open_shared_readonly(path: &Path) -> io::Result<File> {
     }
 }
 
-/// Bounded byte-budget LRU cache with `O(log C)` eviction and zero `unsafe` code.
-#[derive(Debug)]
-pub(crate) struct ByteLruCache<K, V> {
-    max_bytes: usize,
-    cur_bytes: usize,
-    clock: u64,
-    entries: HashMap<K, (V, usize, u64)>,
-    order: BTreeSet<(u64, K)>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum GraphIndexCacheKey {
+    ModuleBlock(usize),
+    FileBlock(usize),
+    NameBlock(usize),
+    RevEdgeBlock(usize),
+    AllModules,
+    AllFiles,
 }
 
-impl<K, V> ByteLruCache<K, V>
-where
-    K: Eq + std::hash::Hash + Ord + Clone,
-    V: Clone,
-{
-    pub(crate) fn new(max_bytes: usize) -> Self {
-        Self {
-            max_bytes: max_bytes.max(1024),
-            cur_bytes: 0,
-            clock: 0,
-            entries: HashMap::new(),
-            order: BTreeSet::new(),
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
-        let (val, old_tick) = {
-            let entry = self.entries.get_mut(key)?;
-            let old = entry.2;
-            self.clock = self.clock.wrapping_add(1);
-            entry.2 = self.clock;
-            (entry.0.clone(), old)
-        };
-        self.order.remove(&(old_tick, key.clone()));
-        self.order.insert((self.clock, key.clone()));
-        Some(val)
-    }
-
-    pub(crate) fn insert(&mut self, key: K, value: V, byte_cost: usize) {
-        let cost = byte_cost.max(64);
-        if cost > self.max_bytes {
-            return;
-        }
-        if let Some((_, old_cost, old_tick)) = self.entries.remove(&key) {
-            self.cur_bytes = self.cur_bytes.saturating_sub(old_cost);
-            self.order.remove(&(old_tick, key.clone()));
-        }
-        while self.cur_bytes.saturating_add(cost) > self.max_bytes {
-            let Some((evict_tick, evict_key)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, evict_cost, tick)) = self.entries.get(&evict_key) {
-                if *tick == evict_tick {
-                    self.cur_bytes = self.cur_bytes.saturating_sub(*evict_cost);
-                    self.entries.remove(&evict_key);
-                }
-            }
-        }
-        self.clock = self.clock.wrapping_add(1);
-        self.cur_bytes = self.cur_bytes.saturating_add(cost);
-        self.order.insert((self.clock, key.clone()));
-        self.entries.insert(key, (value, cost, self.clock));
-    }
+#[derive(Debug)]
+enum GraphIndexCacheEntry {
+    KeyList(KeyListBlock),
+    NameLang(NameLangBlock),
+    StringList(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,15 +379,10 @@ pub(crate) struct FileBackedGraphStore {
     name_blocks: Vec<KeyedBlockDesc>,
     rev_edge_blocks: Vec<KeyedBlockDesc>,
     merkle_shard_blocks: Box<[Option<FixedBlockDesc>; 256]>,
-    node_cache: Mutex<ByteLruCache<String, Arc<SemanticNode>>>,
-    kpack_block_cache: Mutex<ByteLruCache<u32, Arc<Vec<u8>>>>,
-    meta_block_cache: Mutex<ByteLruCache<usize, Arc<Vec<NodeMetaRecord>>>>,
-    module_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
-    file_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
-    name_block_cache: Mutex<ByteLruCache<usize, Arc<NameLangBlock>>>,
-    rev_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
-    all_modules_cache: Mutex<Option<Arc<Vec<ModuleName>>>>,
-    all_files_cache: Mutex<Option<Arc<Vec<String>>>>,
+    node_cache: Mutex<BoundedArcLru<String, SemanticNode>>,
+    kpack_block_cache: Mutex<BoundedArcLru<u32, Vec<u8>>>,
+    meta_block_cache: Mutex<BoundedArcLru<usize, Vec<NodeMetaRecord>>>,
+    index_cache: Mutex<BoundedArcLru<GraphIndexCacheKey, GraphIndexCacheEntry>>,
     telemetry: GraphStoreTelemetry,
 }
 
@@ -651,6 +594,7 @@ impl FileBackedGraphStore {
             return Err("Trailing bytes in graph index header".into());
         }
 
+        let budgets = WorkspaceCacheBudgets::from_env();
         let store = Arc::new(Self {
             pack_id,
             store_root: store_root.to_path_buf(),
@@ -670,15 +614,10 @@ impl FileBackedGraphStore {
             name_blocks,
             rev_edge_blocks,
             merkle_shard_blocks,
-            node_cache: Mutex::new(ByteLruCache::new(DEFAULT_NODE_CACHE_BYTES)),
-            kpack_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_KPACK_BLOCK_CACHE_BYTES)),
-            meta_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_META_BLOCK_CACHE_BYTES)),
-            module_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
-            file_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
-            name_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
-            rev_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
-            all_modules_cache: Mutex::new(None),
-            all_files_cache: Mutex::new(None),
+            node_cache: Mutex::new(BoundedArcLru::new(budgets.graph_node_bytes)),
+            kpack_block_cache: Mutex::new(BoundedArcLru::new(budgets.graph_kpack_block_bytes)),
+            meta_block_cache: Mutex::new(BoundedArcLru::new(budgets.graph_meta_block_bytes)),
+            index_cache: Mutex::new(BoundedArcLru::new(budgets.graph_index_bytes)),
             telemetry: GraphStoreTelemetry::default(),
         });
         Ok((store, aux_meta))
@@ -711,6 +650,7 @@ impl FileBackedGraphStore {
                 return Ok(hit);
             }
         }
+        let t0 = Instant::now();
         let info = *self
             .kpack_blocks
             .get(block_idx as usize)
@@ -720,18 +660,21 @@ impl FileBackedGraphStore {
             .read_vec_at(info.file_offset, info.compressed_len as usize)?;
         let raw = decompress_section(self.kpack_flags, &comp, info.uncompressed_len as usize)?;
         let byte_len = raw.len();
+        let elapsed_us = t0.elapsed().as_micros() as u64;
         self.telemetry
             .kpack_block_reads
             .fetch_add(1, Ordering::Relaxed);
         self.telemetry
             .kpack_block_decompressed_bytes
             .fetch_add(byte_len as u64, Ordering::Relaxed);
+        let approx_cost = raw.capacity().max(byte_len).saturating_add(64);
         let arc = Arc::new(raw);
         let mut cache = self
             .kpack_block_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(block_idx, Arc::clone(&arc), byte_len);
+        cache.record_miss(&block_idx, byte_len as u64, elapsed_us);
+        cache.insert(block_idx, Arc::clone(&arc), approx_cost);
         Ok(arc)
     }
 
@@ -771,6 +714,7 @@ impl FileBackedGraphStore {
                 return Ok((hit, true));
             }
         }
+        let t0 = Instant::now();
         let desc = &self.node_meta_blocks[block_idx];
         let raw = self.read_verified_block(
             desc.file_offset,
@@ -778,12 +722,13 @@ impl FileBackedGraphStore {
             desc.uncomp_len,
             &desc.sha512,
         )?;
+        let raw_len = raw.len() as u64;
         self.telemetry
             .meta_disk_loads
             .fetch_add(1, Ordering::Relaxed);
         self.telemetry
             .meta_decoded_bytes
-            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+            .fetch_add(raw_len, Ordering::Relaxed);
         let mut r = ByteReader::new(&raw);
         let count = r.read_u32()? as usize;
         let mut locs = Vec::with_capacity(count.min(4096));
@@ -812,11 +757,13 @@ impl FileBackedGraphStore {
         if r.remaining() != 0 {
             return Err("Trailing bytes in node_meta block".into());
         }
+        let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(entries);
         let mut cache = self
             .meta_block_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&block_idx, raw_len, elapsed_us);
         cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
         Ok((arc, false))
     }
@@ -850,7 +797,7 @@ impl FileBackedGraphStore {
     fn lookup_key_list(
         &self,
         dir: &[KeyedBlockDesc],
-        cache_mutex: &Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
+        make_key: impl FnOnce(usize) -> GraphIndexCacheKey,
         key: &str,
     ) -> Result<Vec<String>, String> {
         if dir.is_empty() {
@@ -861,16 +808,19 @@ impl FileBackedGraphStore {
             return Ok(Vec::new());
         }
         let block_idx = pos - 1;
-        let block = {
+        let cache_key = make_key(block_idx);
+        let entry = {
             let hit = {
-                let mut cache = cache_mutex
+                let mut cache = self
+                    .index_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.get(&block_idx)
+                cache.get(&cache_key)
             };
             if let Some(b) = hit {
                 b
             } else {
+                let t0 = Instant::now();
                 let desc = &dir[block_idx];
                 let raw = self.read_verified_block(
                     desc.file_offset,
@@ -878,6 +828,7 @@ impl FileBackedGraphStore {
                     desc.uncomp_len,
                     &desc.sha512,
                 )?;
+                let raw_len = raw.len() as u64;
                 let mut r = ByteReader::new(&raw);
                 let count = r.read_u32()? as usize;
                 let mut entries = Vec::with_capacity(count.min(4096));
@@ -897,13 +848,19 @@ impl FileBackedGraphStore {
                 if r.remaining() != 0 {
                     return Err("Trailing bytes in graph key-list block".into());
                 }
-                let arc = Arc::new(KeyListBlock { entries });
-                let mut cache = cache_mutex
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let arc = Arc::new(GraphIndexCacheEntry::KeyList(KeyListBlock { entries }));
+                let mut cache = self
+                    .index_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
+                cache.record_miss(&cache_key, raw_len, elapsed_us);
+                cache.insert(cache_key, Arc::clone(&arc), approx_bytes);
                 arc
             }
+        };
+        let GraphIndexCacheEntry::KeyList(ref block) = *entry else {
+            return Err("Mismatched graph index key-list cache entry".into());
         };
         Ok(block
             .entries
@@ -912,16 +869,18 @@ impl FileBackedGraphStore {
             .map_or_else(Vec::new, |i| block.entries[i].1.clone()))
     }
 
-    fn load_name_lang_block(&self, block_idx: usize) -> Result<Arc<NameLangBlock>, String> {
+    fn load_name_lang_block(&self, block_idx: usize) -> Result<Arc<GraphIndexCacheEntry>, String> {
+        let cache_key = GraphIndexCacheKey::NameBlock(block_idx);
         {
             let mut cache = self
-                .name_block_cache
+                .index_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&block_idx) {
+            if let Some(hit) = cache.get(&cache_key) {
                 return Ok(hit);
             }
         }
+        let t0 = Instant::now();
         let desc = &self.name_blocks[block_idx];
         let raw = self.read_verified_block(
             desc.file_offset,
@@ -929,6 +888,7 @@ impl FileBackedGraphStore {
             desc.uncomp_len,
             &desc.sha512,
         )?;
+        let raw_len = raw.len() as u64;
         let mut r = ByteReader::new(&raw);
         let lang_count = r.read_u32()? as usize;
         if lang_count > 256 {
@@ -962,12 +922,14 @@ impl FileBackedGraphStore {
         if r.remaining() != 0 {
             return Err("Trailing bytes in graph name-lang block".into());
         }
-        let arc = Arc::new(NameLangBlock { langs, entries });
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(GraphIndexCacheEntry::NameLang(NameLangBlock { langs, entries }));
         let mut cache = self
-            .name_block_cache
+            .index_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
+        cache.record_miss(&cache_key, raw_len, elapsed_us);
+        cache.insert(cache_key, Arc::clone(&arc), approx_bytes);
         Ok(arc)
     }
 
@@ -981,7 +943,10 @@ impl FileBackedGraphStore {
         if pos == 0 {
             return Ok(Vec::new());
         }
-        let block = self.load_name_lang_block(pos - 1)?;
+        let entry = self.load_name_lang_block(pos - 1)?;
+        let GraphIndexCacheEntry::NameLang(ref block) = *entry else {
+            return Err("Mismatched graph index name-lang cache entry".into());
+        };
         let Ok(idx) = block.entries.binary_search_by(|(k, _)| k.as_str().cmp(name)) else {
             return Ok(Vec::new());
         };
@@ -1006,6 +971,7 @@ impl FileBackedGraphStore {
         node_id: &str,
         loc: NodeLocInfo,
     ) -> Result<Arc<SemanticNode>, String> {
+        let t0 = Instant::now();
         let raw_block = self.read_kpack_block(loc.block_idx)?;
         let start = loc.offset_in_block as usize;
         let end = start
@@ -1024,6 +990,7 @@ impl FileBackedGraphStore {
             .map_err(|e| format!("Corrupt packed node {node_id}: {e}"))?;
         node.compact();
         let node = hydrate_legacy_binary_asset(&self.store_root, node)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
         self.telemetry
             .body_disk_loads
             .fetch_add(1, Ordering::Relaxed);
@@ -1033,14 +1000,15 @@ impl FileBackedGraphStore {
         self.telemetry
             .body_payload_bytes
             .fetch_add(node.body.len() as u64, Ordering::Relaxed);
-        let approx_cost =
-            256 + node.body.len() + node.contract.signature.len() + node.edges.len() * 48;
+        let approx_cost = node.approx_heap_bytes();
+        let key = node_id.to_owned();
         let arc = Arc::new(node);
         let mut cache = self
             .node_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(node_id.to_owned(), Arc::clone(&arc), approx_cost);
+        cache.record_miss(&key, u64::from(loc.raw_len), elapsed_us);
+        cache.insert(key, Arc::clone(&arc), approx_cost);
         Ok(arc)
     }
 }
@@ -1219,11 +1187,87 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
     fn telemetry_snapshot(&self) -> GraphReadTelemetry {
         self.telemetry.snapshot()
     }
+
+    fn cache_metrics(&self, shared_holders: usize) -> Vec<CacheMetricsSnapshot> {
+        vec![
+            self.node_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("graph_nodes", shared_holders),
+            self.kpack_block_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("graph_kpack_blocks", shared_holders),
+            self.meta_block_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("graph_meta_blocks", shared_holders),
+            self.index_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("graph_index_blocks", shared_holders),
+        ]
+    }
+
+    fn baseline_directory_bytes(&self) -> u64 {
+        let keyed_dir_bytes = |dir: &[KeyedBlockDesc]| -> u64 {
+            dir.iter()
+                .map(|d| (std::mem::size_of::<KeyedBlockDesc>() + d.first_key.capacity()) as u64)
+                .sum()
+        };
+        (std::mem::size_of::<Self>()
+            + std::mem::size_of::<[MerkleShardSummary; 256]>()
+            + std::mem::size_of::<[Option<FixedBlockDesc>; 256]>()
+            + self.kpack_blocks.capacity() * std::mem::size_of::<KpackBlockInfo>()) as u64
+            + keyed_dir_bytes(&self.node_meta_blocks)
+            + keyed_dir_bytes(&self.module_blocks)
+            + keyed_dir_bytes(&self.file_blocks)
+            + keyed_dir_bytes(&self.name_blocks)
+            + keyed_dir_bytes(&self.rev_edge_blocks)
+    }
+
+    fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
+        self.node_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.graph_node_bytes);
+        self.kpack_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.graph_kpack_block_bytes);
+        self.meta_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.graph_meta_block_bytes);
+        self.index_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.graph_index_bytes);
+    }
+
+    fn invalidate_caches(&self) {
+        self.node_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+        self.kpack_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+        self.meta_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+        self.index_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+    }
 }
 
 impl GraphIndexBacking for FileBackedGraphStore {
     fn module_node_ids(&self, module: &str) -> Result<Vec<NodeId>, String> {
-        self.lookup_key_list(&self.module_blocks, &self.module_block_cache, module)
+        self.lookup_key_list(&self.module_blocks, GraphIndexCacheKey::ModuleBlock, module)
     }
 
     fn name_node_ids(&self, name: &str) -> Result<Vec<NodeId>, String> {
@@ -1235,44 +1279,57 @@ impl GraphIndexBacking for FileBackedGraphStore {
     }
 
     fn reverse_edge_referrers(&self, target_id: &str) -> Result<Vec<NodeId>, String> {
-        self.lookup_key_list(&self.rev_edge_blocks, &self.rev_block_cache, target_id)
+        self.lookup_key_list(&self.rev_edge_blocks, GraphIndexCacheKey::RevEdgeBlock, target_id)
     }
 
     fn all_modules(&self) -> Result<Vec<ModuleName>, String> {
+        let cache_key = GraphIndexCacheKey::AllModules;
         {
-            let guard = self
-                .all_modules_cache
+            let mut cache = self
+                .index_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ref cached) = *guard {
-                return Ok((**cached).clone());
+            if let Some(hit) = cache.get(&cache_key) {
+                if let GraphIndexCacheEntry::StringList(ref mods) = *hit {
+                    return Ok(mods.clone());
+                }
             }
         }
         let Some(desc) = self.all_modules_block else {
             return Ok(Vec::new());
         };
+        let t0 = Instant::now();
         let raw = self.read_verified_block(
             desc.file_offset,
             desc.comp_len,
             desc.uncomp_len,
             &desc.sha512,
         )?;
+        let raw_len = raw.len() as u64;
         let mut r = ByteReader::new(&raw);
         let count = r.read_u32()? as usize;
         let mut mods = Vec::with_capacity(count.min(131_072));
+        let mut approx_bytes = 64usize;
         for _ in 0..count {
-            mods.push(r.read_string()?);
+            let m = r.read_string()?;
+            approx_bytes += m.capacity() + std::mem::size_of::<String>();
+            mods.push(m);
         }
         if r.remaining() != 0 {
             return Err("Trailing bytes in all_modules block".into());
         }
-        let arc = Arc::new(mods);
-        let mut guard = self
-            .all_modules_cache
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(GraphIndexCacheEntry::StringList(mods));
+        let mut cache = self
+            .index_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(Arc::clone(&arc));
-        Ok((*arc).clone())
+        cache.record_miss(&cache_key, raw_len, elapsed_us);
+        cache.insert(cache_key, Arc::clone(&arc), approx_bytes);
+        let GraphIndexCacheEntry::StringList(ref list) = *arc else {
+            return Err("Mismatched all_modules cache entry".into());
+        };
+        Ok(list.clone())
     }
 
     fn get_node_meta(&self, node_id: &str) -> Result<Option<Arc<SemanticNodeMeta>>, String> {
@@ -1281,48 +1338,74 @@ impl GraphIndexBacking for FileBackedGraphStore {
     }
 
     fn file_node_ids(&self, file_path: &str) -> Result<Vec<NodeId>, String> {
-        self.lookup_key_list(&self.file_blocks, &self.file_block_cache, file_path)
+        self.lookup_key_list(&self.file_blocks, GraphIndexCacheKey::FileBlock, file_path)
     }
 
     fn all_files(&self) -> Result<Vec<String>, String> {
+        let cache_key = GraphIndexCacheKey::AllFiles;
         {
-            let guard = self
-                .all_files_cache
+            let mut cache = self
+                .index_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ref cached) = *guard {
-                return Ok((**cached).clone());
+            if let Some(hit) = cache.get(&cache_key) {
+                if let GraphIndexCacheEntry::StringList(ref files) = *hit {
+                    return Ok(files.clone());
+                }
             }
         }
         let Some(desc) = self.all_files_block else {
             return Ok(Vec::new());
         };
+        let t0 = Instant::now();
         let raw = self.read_verified_block(
             desc.file_offset,
             desc.comp_len,
             desc.uncomp_len,
             &desc.sha512,
         )?;
+        let raw_len = raw.len() as u64;
         let mut r = ByteReader::new(&raw);
         let count = r.read_u32()? as usize;
         let mut files = Vec::with_capacity(count.min(131_072));
+        let mut approx_bytes = 64usize;
         for _ in 0..count {
-            files.push(r.read_string()?);
+            let f = r.read_string()?;
+            approx_bytes += f.capacity() + std::mem::size_of::<String>();
+            files.push(f);
         }
         if r.remaining() != 0 {
             return Err("Trailing bytes in all_files block".into());
         }
-        let arc = Arc::new(files);
-        let mut guard = self
-            .all_files_cache
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let arc = Arc::new(GraphIndexCacheEntry::StringList(files));
+        let mut cache = self
+            .index_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(Arc::clone(&arc));
-        Ok((*arc).clone())
+        cache.record_miss(&cache_key, raw_len, elapsed_us);
+        cache.insert(cache_key, Arc::clone(&arc), approx_bytes);
+        let GraphIndexCacheEntry::StringList(ref list) = *arc else {
+            return Err("Mismatched all_files cache entry".into());
+        };
+        Ok(list.clone())
     }
 
     fn telemetry_snapshot(&self) -> GraphReadTelemetry {
         self.telemetry.snapshot()
+    }
+
+    fn visit_all_node_metas(
+        &self,
+        visitor: &mut dyn FnMut(&SemanticNodeMeta),
+    ) -> Result<bool, String> {
+        for block_idx in 0..self.node_meta_blocks.len() {
+            let (block, _) = self.load_meta_block(block_idx)?;
+            for rec in block.iter() {
+                visitor(&rec.meta);
+            }
+        }
+        Ok(true)
     }
 }
 

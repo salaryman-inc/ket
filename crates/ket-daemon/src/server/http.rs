@@ -214,9 +214,55 @@ async fn range_diff(
 
 async fn snapshot(State(state): State<Shared>) -> Json<Value> {
     let view = state.snapshot();
-    Json(
-        json!({"status":view.status_json(),"tracks":view.tracks,"upstream":state.events.upstream()}),
-    )
+    let status = view.status_json();
+    Json(json!({"status": &*status, "tracks": view.tracks, "upstream": state.events.upstream()}))
+}
+
+#[derive(serde::Deserialize)]
+struct MetricsQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn metrics(
+    State(state): State<Shared>,
+    Query(query): Query<MetricsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let wants_prom = query
+        .format
+        .as_deref()
+        .is_some_and(|f| f.eq_ignore_ascii_case("prometheus"))
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/plain"));
+    match state.memory_attribution().await {
+        Ok(report) => {
+            if wants_prom {
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    report.render_prometheus(),
+                )
+                    .into_response()
+            } else {
+                Json(json!({
+                    "ok": true,
+                    "memoryAttribution": report,
+                }))
+                .into_response()
+            }
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> impl IntoResponse {
@@ -286,6 +332,7 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
         .route("/api/lens/sync", post(sync))
         .route("/api/diff", get(range_diff))
         .route("/api/snapshot", get(snapshot))
+        .route("/api/metrics", get(metrics))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(access, authorize))

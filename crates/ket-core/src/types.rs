@@ -875,6 +875,103 @@ impl SemanticNodeMeta {
     }
 }
 
+impl SemanticNode {
+    /// Approximate heap byte cost of this full [`SemanticNode`] for bounded cache accounting.
+    pub fn approx_heap_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.id.capacity()
+            + self.module.capacity()
+            + self.name.capacity()
+            + self.language.capacity()
+            + self.body.capacity()
+            + self.file_path.as_ref().map_or(0, String::capacity)
+            + self.directive.as_ref().map_or(0, String::capacity)
+            + self.leading_trivia.as_ref().map_or(0, String::capacity)
+            + self.contract.signature.capacity();
+        for pn in &self.previous_names {
+            bytes = bytes.saturating_add(std::mem::size_of::<String>() + pn.capacity());
+        }
+        for tag in &self.contract.behavior_tags {
+            bytes = bytes.saturating_add(std::mem::size_of::<String>() + tag.capacity());
+        }
+        bytes = bytes.saturating_add(
+            self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+        );
+        for span in &self.contract.signature_spans {
+            if let SymbolRefTarget::Node { ref node_id } = span.target {
+                bytes = bytes.saturating_add(node_id.capacity());
+            }
+        }
+        for edge in &self.edges {
+            bytes = bytes.saturating_add(std::mem::size_of::<Edge>() + edge.to.capacity());
+        }
+        for imp in &self.external_imports {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<ExternalImport>()
+                    + imp.specifier.capacity()
+                    + imp.clause.capacity(),
+            );
+        }
+        bytes = bytes.saturating_add(
+            self.symbol_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+        );
+        for span in &self.symbol_spans {
+            if let SymbolRefTarget::Node { ref node_id } = span.target {
+                bytes = bytes.saturating_add(node_id.capacity());
+            }
+        }
+        bytes = bytes.saturating_add(
+            self.assumptions.capacity() * (std::mem::size_of::<Assumption>() + 64),
+        );
+        if let Some(ref b) = self.blob_ref {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<BlobRef>()
+                    + b.sha512.capacity()
+                    + b.media_type.capacity()
+                    + b.tree_root.capacity()
+                    + b.codec_id.capacity()
+                    + b.chunk_manifest.as_ref().map_or(0, String::capacity),
+            );
+        }
+        if let Some(ref sm) = self.secret_metadata {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<crate::secrets::SecretMetadata>()
+                    + sm.scope_id.capacity()
+                    + sm.key_name.capacity()
+                    + sm.description.as_ref().map_or(0, String::capacity)
+                    + sm.required_envs.len() * 32
+                    + sm.encrypted_values.len() * 256,
+            );
+        }
+        if let Some(ref conf) = self.confidentiality {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<crate::secrets::ConfidentialityEnvelope>()
+                    + conf.scope_id.capacity()
+                    + conf.envelope.ciphertext_b64.capacity()
+                    + conf.envelope.envelope_sha512.capacity()
+                    + conf.envelope.nonce_b64.capacity()
+                    + conf.envelope.signature.as_ref().map_or(0, String::capacity),
+            );
+        }
+        if let Some(ref layout) = self.source_layout {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<SourceLayout>()
+                    + layout.prefix.capacity()
+                    + layout.suffix.capacity()
+                    + layout.file_header.as_ref().map_or(0, String::capacity)
+                    + layout.header_sep.as_ref().map_or(0, String::capacity)
+                    + layout.file_suffix.as_ref().map_or(0, String::capacity)
+                    + layout.module.as_ref().map_or(0, String::capacity)
+                    + layout.file_path.as_ref().map_or(0, String::capacity),
+            );
+            for mid in &layout.module_node_ids {
+                bytes = bytes.saturating_add(std::mem::size_of::<String>() + mid.capacity());
+            }
+        }
+        bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 #[allow(clippy::large_enum_variant)]

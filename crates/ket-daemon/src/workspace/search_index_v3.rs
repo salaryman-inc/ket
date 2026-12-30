@@ -6,15 +6,16 @@ use super::search_index::{
     BaseDocMeta, FileBucket, ModuleBucket, TrigramEntry, BASE_FORMAT_VERSION_V3, INDEX_MAGIC,
     NONE_IDX, SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD, SEARCH_ZSTD_LEVEL,
 };
-use crate::graph_store::{ByteLruCache, PositionalFile};
-use ket_core::NodeId;
+use crate::graph_store::PositionalFile;
+use ket_core::{BoundedArcLru, CacheMetricsSnapshot, NodeId, WorkspaceCacheBudgets};
 use ket_crypto::fast_sha256;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 const SEG_MAGIC: &[u8; 8] = b"KETSSEG3";
 const SEG_PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 32;
@@ -25,8 +26,47 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const DOC_BLOCK_SIZE: usize = 2048;
 const TRIGRAM_BLOCK_TARGET_BYTES: usize = 96 * 1024;
 
-const TRIGRAM_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const DOC_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SearchBucketKey {
+    Modules,
+    Files,
+}
+
+#[derive(Debug)]
+enum SearchBucketEntry {
+    Modules(LoadedModules),
+    Files(LoadedFiles),
+}
+
+/// Pinned handle to cached module buckets keeping `BoundedArcLru` reader accounting exact.
+#[derive(Debug, Clone)]
+pub(super) struct LoadedModulesHandle(Arc<SearchBucketEntry>);
+
+impl std::ops::Deref for LoadedModulesHandle {
+    type Target = LoadedModules;
+
+    fn deref(&self) -> &Self::Target {
+        match *self.0 {
+            SearchBucketEntry::Modules(ref m) => m,
+            SearchBucketEntry::Files(_) => unreachable!("LoadedModulesHandle holds Modules"),
+        }
+    }
+}
+
+/// Pinned handle to cached file buckets keeping `BoundedArcLru` reader accounting exact.
+#[derive(Debug, Clone)]
+pub(super) struct LoadedFilesHandle(Arc<SearchBucketEntry>);
+
+impl std::ops::Deref for LoadedFilesHandle {
+    type Target = LoadedFiles;
+
+    fn deref(&self) -> &Self::Target {
+        match *self.0 {
+            SearchBucketEntry::Files(ref f) => f,
+            SearchBucketEntry::Modules(_) => unreachable!("LoadedFilesHandle holds Files"),
+        }
+    }
+}
 
 /// Decoded module bucket section loaded lazily on first module filter or ACL check.
 #[derive(Debug)]
@@ -234,27 +274,83 @@ pub(super) struct BackedBaseSegment {
     files_section: Option<SectionDesc>,
     doc_blocks: Vec<DocBlockDesc>,
     trigram_blocks: Vec<TrigramBlockDesc>,
-    modules_cache: OnceLock<Arc<LoadedModules>>,
-    files_cache: OnceLock<Arc<LoadedFiles>>,
-    doc_cache: Mutex<ByteLruCache<usize, Arc<DecodedDocBlock>>>,
-    trigram_cache: Mutex<ByteLruCache<usize, Arc<DecodedTrigramBlock>>>,
+    bucket_cache: Mutex<BoundedArcLru<SearchBucketKey, SearchBucketEntry>>,
+    doc_cache: Mutex<BoundedArcLru<usize, DecodedDocBlock>>,
+    trigram_cache: Mutex<BoundedArcLru<usize, DecodedTrigramBlock>>,
 }
 
 impl BackedBaseSegment {
+    pub(super) fn directory_bytes(&self) -> u64 {
+        let doc_dir: usize = self
+            .doc_blocks
+            .iter()
+            .map(|d| {
+                std::mem::size_of::<DocBlockDesc>()
+                    + d.first_module_raw.capacity()
+                    + d.first_name.capacity()
+                    + d.first_node_id.capacity()
+            })
+            .sum();
+        let tg_dir = self.trigram_blocks.capacity() * std::mem::size_of::<TrigramBlockDesc>();
+        (std::mem::size_of::<Self>() + doc_dir + tg_dir) as u64
+    }
+
+    pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
+        self.doc_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.search_doc_block_bytes);
+        self.trigram_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.search_trigram_block_bytes);
+        self.bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.search_bucket_bytes);
+    }
+
+    pub(super) fn invalidate_caches(&self) {
+        self.doc_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+        self.trigram_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+        self.bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+    }
+
+    pub(super) fn cache_metrics(&self, shared_holders: usize) -> Vec<CacheMetricsSnapshot> {
+        vec![
+            self.doc_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("search_doc_blocks", shared_holders),
+            self.trigram_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("search_trigram_blocks", shared_holders),
+            self.bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("search_buckets", shared_holders),
+        ]
+    }
+
     #[cfg(test)]
     pub(super) fn approx_memory_bytes(&self) -> usize {
-        let dir_bytes = self.doc_blocks.len() * 128 + self.trigram_blocks.len() * 64;
-        let mod_bytes = self.modules_cache.get().map_or(0, |m| {
-            m.string_arena.len()
-                + m.modules.len() * std::mem::size_of::<ModuleBucket>()
-                + m.module_doc_ids.len() * 4
-        });
-        let file_bytes = self.files_cache.get().map_or(0, |f| {
-            f.string_arena.len()
-                + f.files.len() * std::mem::size_of::<FileBucket>()
-                + f.file_doc_ids.len() * 4
-        });
-        dir_bytes + mod_bytes + file_bytes + 4096
+        let dir_bytes = self.directory_bytes() as usize;
+        let bucket_bytes = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resident_bytes();
+        dir_bytes + bucket_bytes + 4096
     }
 
     pub(super) const fn doc_block_count(&self) -> usize {
@@ -275,42 +371,84 @@ impl BackedBaseSegment {
         decompress_search_block(self.flags, &comp, desc.uncomp_len as usize)
     }
 
-    pub(super) fn load_modules(&self) -> Result<Arc<LoadedModules>, String> {
-        if let Some(cached) = self.modules_cache.get() {
-            return Ok(Arc::clone(cached));
-        }
-        let loaded = if let Some(desc) = self.modules_section {
-            let raw = self.read_verified_section(desc)?;
-            parse_modules_section(&raw, self.doc_count)?
-        } else {
-            LoadedModules {
-                string_arena: Vec::new(),
-                modules: Vec::new(),
-                module_doc_ids: Vec::new(),
+    pub(super) fn load_modules(&self) -> Result<LoadedModulesHandle, String> {
+        {
+            let mut cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&SearchBucketKey::Modules) {
+                return Ok(LoadedModulesHandle(hit));
             }
+        }
+        let t0 = Instant::now();
+        let (loaded, raw_len) = if let Some(desc) = self.modules_section {
+            let raw = self.read_verified_section(desc)?;
+            let raw_len = raw.len() as u64;
+            (parse_modules_section(&raw, self.doc_count)?, raw_len)
+        } else {
+            (
+                LoadedModules {
+                    string_arena: Vec::new(),
+                    modules: Vec::new(),
+                    module_doc_ids: Vec::new(),
+                },
+                0,
+            )
         };
-        let arc = Arc::new(loaded);
-        let _ = self.modules_cache.set(Arc::clone(&arc));
-        Ok(self.modules_cache.get().map_or(arc, Arc::clone))
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = loaded.string_arena.capacity()
+            + loaded.modules.capacity() * std::mem::size_of::<ModuleBucket>()
+            + loaded.module_doc_ids.capacity() * 4
+            + 128;
+        let entry_arc = Arc::new(SearchBucketEntry::Modules(loaded));
+        let mut cache = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&SearchBucketKey::Modules, raw_len, elapsed_us);
+        cache.insert(SearchBucketKey::Modules, Arc::clone(&entry_arc), approx_bytes);
+        Ok(LoadedModulesHandle(entry_arc))
     }
 
-    pub(super) fn load_files(&self) -> Result<Arc<LoadedFiles>, String> {
-        if let Some(cached) = self.files_cache.get() {
-            return Ok(Arc::clone(cached));
-        }
-        let loaded = if let Some(desc) = self.files_section {
-            let raw = self.read_verified_section(desc)?;
-            parse_files_section(&raw, self.doc_count)?
-        } else {
-            LoadedFiles {
-                string_arena: Vec::new(),
-                files: Vec::new(),
-                file_doc_ids: Vec::new(),
+    pub(super) fn load_files(&self) -> Result<LoadedFilesHandle, String> {
+        {
+            let mut cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&SearchBucketKey::Files) {
+                return Ok(LoadedFilesHandle(hit));
             }
+        }
+        let t0 = Instant::now();
+        let (loaded, raw_len) = if let Some(desc) = self.files_section {
+            let raw = self.read_verified_section(desc)?;
+            let raw_len = raw.len() as u64;
+            (parse_files_section(&raw, self.doc_count)?, raw_len)
+        } else {
+            (
+                LoadedFiles {
+                    string_arena: Vec::new(),
+                    files: Vec::new(),
+                    file_doc_ids: Vec::new(),
+                },
+                0,
+            )
         };
-        let arc = Arc::new(loaded);
-        let _ = self.files_cache.set(Arc::clone(&arc));
-        Ok(self.files_cache.get().map_or(arc, Arc::clone))
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = loaded.string_arena.capacity()
+            + loaded.files.capacity() * std::mem::size_of::<FileBucket>()
+            + loaded.file_doc_ids.capacity() * 4
+            + 128;
+        let entry_arc = Arc::new(SearchBucketEntry::Files(loaded));
+        let mut cache = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&SearchBucketKey::Files, raw_len, elapsed_us);
+        cache.insert(SearchBucketKey::Files, Arc::clone(&entry_arc), approx_bytes);
+        Ok(LoadedFilesHandle(entry_arc))
     }
 
     pub(super) fn load_doc_block(&self, block_idx: usize) -> Result<Arc<DecodedDocBlock>, String> {
@@ -323,11 +461,13 @@ impl BackedBaseSegment {
                 return Ok(hit);
             }
         }
+        let t0 = Instant::now();
         let block_desc = self
             .doc_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Doc block {block_idx} out of range"))?;
         let raw = self.read_verified_section(block_desc.desc)?;
+        let raw_len = raw.len() as u64;
         let decoded = parse_doc_block(
             &raw,
             block_desc.first_doc_id,
@@ -336,15 +476,17 @@ impl BackedBaseSegment {
             self.file_count,
             self.scope_count,
         )?;
-        let approx_bytes = decoded.string_arena.len()
-            + decoded.docs.len() * std::mem::size_of::<BaseDocMeta>()
-            + decoded.module_spans.len() * 8
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = decoded.string_arena.capacity()
+            + decoded.docs.capacity() * std::mem::size_of::<BaseDocMeta>()
+            + decoded.module_spans.capacity() * 8
             + 128;
         let arc = Arc::new(decoded);
         let mut cache = self
             .doc_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&block_idx, raw_len, elapsed_us);
         cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
         Ok(arc)
     }
@@ -375,17 +517,21 @@ impl BackedBaseSegment {
             if let Some(b) = hit {
                 b
             } else {
+                let t0 = Instant::now();
                 let raw = self.read_verified_section(bdesc.desc)?;
+                let raw_len = raw.len() as u64;
                 let parsed = parse_trigram_block(&raw, self.bitset_word_len)?;
-                let approx_bytes = parsed.entries.len() * std::mem::size_of::<TrigramEntry>()
-                    + parsed.posting_bytes.len()
-                    + parsed.bitset_words.len() * 8
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let approx_bytes = parsed.entries.capacity() * std::mem::size_of::<TrigramEntry>()
+                    + parsed.posting_bytes.capacity()
+                    + parsed.bitset_words.capacity() * 8
                     + 128;
                 let arc = Arc::new(parsed);
                 let mut cache = self
                     .trigram_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.record_miss(&block_idx, raw_len, elapsed_us);
                 cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
                 arc
             }
@@ -645,6 +791,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
         return None;
     }
 
+    let budgets = WorkspaceCacheBudgets::from_env();
     let bitset_word_len = doc_count.div_ceil(64);
     let backed = Arc::new(BackedBaseSegment {
         file,
@@ -658,10 +805,9 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
         files_section,
         doc_blocks,
         trigram_blocks,
-        modules_cache: OnceLock::new(),
-        files_cache: OnceLock::new(),
-        doc_cache: Mutex::new(ByteLruCache::new(DOC_BLOCK_CACHE_BYTES)),
-        trigram_cache: Mutex::new(ByteLruCache::new(TRIGRAM_CACHE_BYTES)),
+        bucket_cache: Mutex::new(BoundedArcLru::new(budgets.search_bucket_bytes)),
+        doc_cache: Mutex::new(BoundedArcLru::new(budgets.search_doc_block_bytes)),
+        trigram_cache: Mutex::new(BoundedArcLru::new(budgets.search_trigram_block_bytes)),
     });
 
     Some(OpenedV3Segment {

@@ -7,7 +7,10 @@
 //! and a `SHA-512` checksum. Missing, stale, symlinked, or corrupted files safely fall back
 //! to incremental catch-up from a known frontier snapshot or full rebuild.
 
-use ket_core::{FrontierId, SemanticGraph, SemanticNodeMeta};
+use ket_core::{
+    BoundedArcLru, CacheMetricsSnapshot, FrontierId, SemanticGraph, SemanticNodeMeta,
+    WorkspaceCacheBudgets,
+};
 use ket_crypto::persistence::write_atomic;
 use ket_lang::suites::{
     ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryOwned,
@@ -17,11 +20,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Derived persisted witness index file stored directly under `.ket/`.
 pub(crate) const WITNESS_INDEX_FILE: &str = "witness-index.bin";
-const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 4;
 const MAX_PERSISTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Compact, factored witness index used when assembling `ket_read`, `ket_status`, and
@@ -79,15 +82,65 @@ impl DiscoveredWitnessIndex {
 }
 
 /// In-memory cached witness index paired with its structurally-shared `SemanticGraph` snapshot
-/// and a small LRU cache for pinned historical snapshot reads.
-#[derive(Debug, Clone)]
+/// Key identifying a cached historical witness snapshot by merkle root and registry fingerprints.
+pub(crate) type WitnessSnapshotCacheKey = (String, BTreeMap<String, String>);
+
+/// Byte-budgeted cache of derived historical witness snapshots.
+pub(crate) type WitnessSnapshotCache =
+    Arc<Mutex<BoundedArcLru<WitnessSnapshotCacheKey, DiscoveredWitnessIndex>>>;
+
+/// and a byte-budgeted LRU cache for pinned historical snapshot reads.
+#[derive(Debug)]
 pub(crate) struct CachedWitnessState {
     pub(crate) merkle_root: String,
     pub(crate) registry_fingerprints: BTreeMap<String, String>,
     pub(crate) base_graph: SemanticGraph,
     pub(crate) index: Arc<DiscoveredWitnessIndex>,
     pub(crate) persisted_merkle_root: Option<String>,
-    pub(crate) snapshot_cache: Vec<(String, BTreeMap<String, String>, Arc<DiscoveredWitnessIndex>)>,
+    pub(crate) snapshot_cache: WitnessSnapshotCache,
+}
+
+impl CachedWitnessState {
+    pub(crate) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
+        self.index.inner().apply_cache_budgets(budgets);
+        self.snapshot_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(budgets.witness_snapshot_bytes);
+    }
+
+    pub(crate) fn invalidate_caches(&self) {
+        self.index.inner().invalidate_caches();
+        self.snapshot_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate_all();
+    }
+
+    pub(crate) fn cache_metrics(&self, budgets: &WorkspaceCacheBudgets) -> Vec<CacheMetricsSnapshot> {
+        let mut out = Vec::new();
+        if let Some(m) = self.index.inner().cache_metrics() {
+            out.push(m);
+        } else {
+            out.push(CacheMetricsSnapshot {
+                name: "witness_blocks".into(),
+                budget_bytes: budgets.witness_block_bytes as u64,
+                shared_holders: Arc::strong_count(&self.index),
+                ..CacheMetricsSnapshot::default()
+            });
+        }
+        out.push(
+            self.snapshot_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot("witness_snapshots", Arc::strong_count(&self.snapshot_cache)),
+        );
+        out
+    }
+
+    pub(crate) fn directory_bytes(&self) -> u64 {
+        self.index.inner().directory_bytes()
+    }
 }
 
 /// Return the path to `.ket/witness-index.bin` for `store_root`.
@@ -220,7 +273,9 @@ pub(crate) fn resolve_live_index(
         return Ok((arc, Some(stats)));
     }
 
+    let budgets = WorkspaceCacheBudgets::from_env();
     if let Some(mut disk_index) = load_persisted(store_root) {
+        disk_index.apply_cache_budgets(&budgets);
         if disk_index.matches_exact(&current_root, &current_fps) {
             if !disk_index.is_file_backed() || !disk_index.has_suite_targets() {
                 let _ = persist_best_effort(store_root, &mut disk_index);
@@ -232,7 +287,9 @@ pub(crate) fn resolve_live_index(
                 base_graph: current_graph.clone(),
                 index: Arc::clone(&arc),
                 persisted_merkle_root: Some(current_root),
-                snapshot_cache: Vec::new(),
+                snapshot_cache: Arc::new(Mutex::new(BoundedArcLru::new(
+                    budgets.witness_snapshot_bytes,
+                ))),
             });
             return Ok((arc, None));
         }
@@ -251,7 +308,9 @@ pub(crate) fn resolve_live_index(
                     base_graph: current_graph.clone(),
                     index: Arc::clone(&arc),
                     persisted_merkle_root: persisted.then_some(current_root),
-                    snapshot_cache: Vec::new(),
+                    snapshot_cache: Arc::new(Mutex::new(BoundedArcLru::new(
+                        budgets.witness_snapshot_bytes,
+                    ))),
                 });
                 return Ok((arc, Some(stats)));
             }
@@ -267,7 +326,9 @@ pub(crate) fn resolve_live_index(
         base_graph: current_graph.clone(),
         index: Arc::clone(&arc),
         persisted_merkle_root: persisted.then_some(current_root),
-        snapshot_cache: Vec::new(),
+        snapshot_cache: Arc::new(Mutex::new(BoundedArcLru::new(
+            budgets.witness_snapshot_bytes,
+        ))),
     });
     Ok((arc, None))
 }
@@ -299,39 +360,44 @@ pub(crate) fn resolve_for_graph(
 
     let current_fps = registry.witness_registry_fingerprints()?;
     let cacheable = !live_index.inner().has_uncacheable_plugin();
+    let cache_key = (target_root, current_fps);
     if cacheable {
         if let Some(cached) = slot.as_ref() {
-            if let Some((_, _, idx)) = cached
+            let hit = cached
                 .snapshot_cache
-                .iter()
-                .find(|(root, fps, _)| root == &target_root && fps == &current_fps)
-            {
-                return Ok(Arc::clone(idx));
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key);
+            if let Some(hit) = hit {
+                return Ok(hit);
             }
         }
     }
 
+    let t0 = Instant::now();
     let mut derived = live_index.inner().clone();
     derived.update_from_diff(live_graph, target_graph, registry)?;
+    let approx_bytes = derived.approx_in_memory_bytes() as usize;
+    let elapsed_us = t0.elapsed().as_micros() as u64;
     let arc = Arc::new(DiscoveredWitnessIndex::from_index(derived));
 
     if cacheable {
-        if let Some(cached) = slot.as_mut() {
-            if cached.snapshot_cache.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
-                cached.snapshot_cache.remove(0);
-            }
-            cached
+        if let Some(cached) = slot.as_ref() {
+            let mut sc = cached
                 .snapshot_cache
-                .push((target_root, current_fps, Arc::clone(&arc)));
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sc.record_miss(&cache_key, approx_bytes as u64, elapsed_us);
+            sc.insert(cache_key, Arc::clone(&arc), approx_bytes);
         }
     }
     Ok(arc)
 }
 
 /// Derive a historical snapshot witness index incrementally from a captured HTTP `Snapshot`
-/// live index, caching up to `MAX_SNAPSHOT_CACHE_ENTRIES` historical roots.
+/// live index, caching derived snapshots under a byte-budgeted LRU.
 pub(crate) fn derive_snapshot_index(
-    snapshot_cache: &mut Vec<(String, Arc<DiscoveredWitnessIndex>)>,
+    snapshot_cache: &mut BoundedArcLru<String, DiscoveredWitnessIndex>,
     live_graph: &SemanticGraph,
     live_index: &Arc<DiscoveredWitnessIndex>,
     target_graph: &SemanticGraph,
@@ -342,18 +408,19 @@ pub(crate) fn derive_snapshot_index(
         return Ok(Arc::clone(live_index));
     }
     if !live_index.inner().has_uncacheable_plugin() {
-        if let Some((_, idx)) = snapshot_cache.iter().find(|(r, _)| r == &target_root) {
-            return Ok(Arc::clone(idx));
+        if let Some(idx) = snapshot_cache.get(&target_root) {
+            return Ok(idx);
         }
     }
+    let t0 = Instant::now();
     let mut derived = live_index.inner().clone();
     derived.update_from_diff(live_graph, target_graph, registry)?;
+    let approx_bytes = derived.approx_in_memory_bytes() as usize;
+    let elapsed_us = t0.elapsed().as_micros() as u64;
     let arc = Arc::new(DiscoveredWitnessIndex::from_index(derived));
     if !live_index.inner().has_uncacheable_plugin() {
-        if snapshot_cache.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
-            snapshot_cache.remove(0);
-        }
-        snapshot_cache.push((target_root, Arc::clone(&arc)));
+        snapshot_cache.record_miss(&target_root, approx_bytes as u64, elapsed_us);
+        snapshot_cache.insert(target_root, Arc::clone(&arc), approx_bytes);
     }
     Ok(arc)
 }

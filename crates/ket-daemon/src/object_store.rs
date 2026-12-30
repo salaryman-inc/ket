@@ -1276,6 +1276,30 @@ impl ContentObjectStore {
         &self.store_root
     }
 
+    /// Update the byte budget for the loaded `.kpack` index catalog.
+    pub fn set_pack_catalog_budget_bytes(&self, max_bytes: usize) {
+        self.pack_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_max_bytes(max_bytes);
+    }
+
+    /// Return evictable cache metrics for the `.kpack` index catalog.
+    pub fn pack_catalog_cache_metrics(&self) -> ket_core::CacheMetricsSnapshot {
+        self.pack_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cache_metrics(Arc::strong_count(&self.pack_catalog))
+    }
+
+    /// Invalidate the in-memory `.kpack` index catalog.
+    pub fn invalidate_pack_catalog(&self) {
+        self.pack_catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .invalidate();
+    }
+
     /// Content-addressed `SHA-512` chunk and manifest store under `.ket/objects/chunks/`.
     pub const fn chunk_store(&self) -> &ChunkStore {
         &self.chunks

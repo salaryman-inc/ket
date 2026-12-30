@@ -103,6 +103,29 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 target/release/ket bench --suite history --edits 20,100,1000 --out target/history-bench --check-regressions
 ```
 
+## Suite Cache Memory (Bounded Workspace Caches & Concurrent Churn, `#349`)
+
+[Workspace cache bounds and concurrent memory benchmark study](docs/cache-bounds-and-memory-benchmark.md) and [cache-memory runner docs](benchmarks/cache-memory/README.md) measure baseline-vs-evictable cache attribution, separate main-process vs language-worker RSS, peak/idle RSS vs live attributed allocations, warm search latency (`< 1 ms` median goal), and multi-workspace concurrent hot/cold churn plateaus across configurable byte budgets (`KET_WORKSPACE_CACHE_BUDGET_BYTES` / `--cache-budget-bytes`) on pinned release workers (`rust-lang/rust`, `elastic/kibana`, `rs0`, `ts0`):
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test workspace_cache_bounds
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-server --test cache_bounds_and_isolation
+
+# Manual / nightly budget sweep on disposable APFS clones
+python3 benchmarks/cache-memory/run.py \
+  --ket-bin target/release/ket \
+  --rust-ws target/bench-349/rust-ws \
+  --kibana-ws target/bench-349/kibana-ws \
+  --rs0-ws target/bench-349/rs0-ws \
+  --ts0-ws target/bench-349/ts0-ws \
+  --budgets 4MiB,16MiB,64MiB,default \
+  --rounds 6 --idle-secs 15 \
+  --out target/bench-349/after-sweep.json
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.
