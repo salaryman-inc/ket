@@ -289,9 +289,10 @@ fn fresh_startup_releases_lazy_indexes_and_retires_idle_workers_with_full_parity
 #[test]
 fn external_plugin_worker_retirement_preserves_pins_isolation_and_concurrent_requests() {
     let tmp = tempfile::tempdir().unwrap();
-    let plugin_path = tmp.path().join("pid_tracking_v2.py");
+    let plugin_path = tmp.path().join("instance_tracking_v2.py");
     let script = r#"import json, os, sys
 
+instance = os.urandom(16).hex()
 ctx = {}
 for line in sys.stdin:
     req = json.loads(line)
@@ -348,7 +349,7 @@ for line in sys.stdin:
             for n in p.get("upsert", []):
                 ctx[n["id"]] = n
         target = p.get("targetNodeId") or next(iter(ctx.keys()))
-        code = f"{p['code']} # pid={os.getpid()} ctx={len(ctx)}"
+        code = f"{p['code']} # instance={instance} ctx={len(ctx)}"
         res = {
             "ops": [{"kind": "MutateBody", "nodeId": target, "newBody": code, "newEdges": [], "newSymbolSpans": []}],
             "assumes": [],
@@ -430,7 +431,7 @@ for line in sys.stdin:
     assert!(second_body.contains("ctx=4"), "restarted worker must receive full context");
     assert_ne!(
         first_body, second_body,
-        "restarted worker must be a fresh OS process with a new PID"
+        "restarted worker must have a fresh instance token even when sandbox PIDs repeat"
     );
 
     let registry = Arc::new(registry);
