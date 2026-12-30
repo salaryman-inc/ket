@@ -205,7 +205,7 @@ pub(super) fn resolve_on_demand_scope(
             return Ok(Err(reason));
         }
         scope.target_node_ids.insert(node.id.clone());
-        scope.target_modules.insert(node.module.clone());
+        scope.target_modules.insert(node.module.to_string());
         if let Some(fp) = effective_file_path(node) {
             scope.target_files.insert(fp);
         }
@@ -233,7 +233,7 @@ pub(super) fn resolve_on_demand_scope(
                 return Ok(Err(reason));
             }
             scope.target_node_ids.insert(node.id.clone());
-            scope.target_modules.insert(node.module.clone());
+            scope.target_modules.insert(node.module.to_string());
             if let Some(fp) = effective_file_path(node) {
                 scope.target_files.insert(fp);
             }
@@ -552,13 +552,13 @@ pub(super) fn sanitize_and_filter_on_demand_result(
             }
         }
         if !node.module.is_empty() && node.module != "__assets__" {
-            all_known_modules.insert(node.module.clone());
+            all_known_modules.insert(node.module.to_string());
         }
         if classify_node_read_access(node, actor_policy) == NodeReadAccess::Denied {
             denied_node_ids.insert(node.id.clone());
             effective_redaction.register_opaque_identifier(&node.id);
             if !node.module.is_empty() && node.module != "__assets__" {
-                denied_modules.insert(node.module.clone());
+                denied_modules.insert(node.module.to_string());
                 effective_redaction
                     .register_opaque_identifier(format!("{}::{}", node.module, node.name));
             }

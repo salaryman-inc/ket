@@ -441,8 +441,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
         if let Some((s, e)) = token_stream_bounds(attr.to_token_stream()) {
             if e <= source.len() && s <= e {
                 out.external_imports.push(ExternalImport {
-                    specifier: "inner_attr".to_string(),
-                    clause: source[s..e].trim().to_string(),
+                    specifier: ket_core::SharedStr::new("inner_attr"),
+                    clause: ket_core::SharedStr::new(source[s..e].trim()),
                     is_type_only: false,
                 });
                 cursor = cursor.max(e);
@@ -522,8 +522,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                     _ => "use".to_string(),
                 };
                 out.external_imports.push(ExternalImport {
-                    specifier: root_crate,
-                    clause: raw_with_trivia,
+                    specifier: ket_core::SharedStr::from(root_crate),
+                    clause: ket_core::SharedStr::from(raw_with_trivia),
                     is_type_only: false,
                 });
             }
@@ -533,8 +533,8 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                         crate::incremental::advance_past_line_ending(source, full_end);
                 }
                 out.external_imports.push(ExternalImport {
-                    specifier: "mod".to_string(),
-                    clause: raw_with_trivia,
+                    specifier: ket_core::SharedStr::new("mod"),
+                    clause: ket_core::SharedStr::from(raw_with_trivia),
                     is_type_only: false,
                 });
             }
@@ -956,7 +956,7 @@ where
             self.edges_map.insert(
                 (target.clone(), "EffectNet".to_string()),
                 Edge {
-                    to: target,
+                    to: ket_core::SharedStr::from(target),
                     kind: EdgeKind::EffectNet,
                 },
             );
@@ -965,7 +965,7 @@ where
             self.edges_map.insert(
                 (target.clone(), "EffectDb".to_string()),
                 Edge {
-                    to: target,
+                    to: ket_core::SharedStr::from(target),
                     kind: EdgeKind::EffectDb,
                 },
             );
@@ -1020,11 +1020,12 @@ where
             } else {
                 EdgeKind::Reads
             };
+            let shared_tid = ket_core::SharedStr::new(&tid);
             self.spans.push(SymbolSpanRef {
                 start: range.start,
                 end: range.end,
                 target: SymbolRefTarget::Node {
-                    node_id: tid.clone(),
+                    node_id: shared_tid.clone(),
                 },
                 kind,
                 binding_mode,
@@ -1032,7 +1033,7 @@ where
             self.edges_map.insert(
                 (tid.clone(), format!("{edge_kind:?}")),
                 Edge {
-                    to: tid.clone(),
+                    to: shared_tid,
                     kind: edge_kind.clone(),
                 },
             );

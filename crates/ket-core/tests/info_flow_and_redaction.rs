@@ -18,11 +18,11 @@ use std::collections::BTreeMap;
 fn make_public_node(id: &str, module: &str, name: &str) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "ts".to_string(),
-        file_path: Some(format!("{module}.ts")),
+        language: "ts".into(),
+        file_path: Some(format!("{module}.ts").into()),
         directive: None,
         order_rank: None,
         leading_trivia: None,
@@ -36,7 +36,7 @@ fn make_public_node(id: &str, module: &str, name: &str) -> SemanticNode {
         },
         body: format!("export function {name}(): number {{ return 1; }}"),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
@@ -82,10 +82,10 @@ fn make_opaque_node(id: &str, scope_id: &str) -> SemanticNode {
     let env = make_envelope(id, scope_id, ConfidentialityMode::OpaqueScope);
     SemanticNode {
         id: id.to_string(),
-        module: OPAQUE_SCOPE_MODULE.to_string(),
+        module: OPAQUE_SCOPE_MODULE.into(),
         kind: NodeKind::Statement,
         name: id.to_string(),
-        language: OPAQUE_SCOPE_LANGUAGE.to_string(),
+        language: OPAQUE_SCOPE_LANGUAGE.into(),
         file_path: None,
         directive: None,
         order_rank: None,
@@ -96,7 +96,7 @@ fn make_opaque_node(id: &str, scope_id: &str) -> SemanticNode {
         contract: Contract::default(),
         body: env.canonical_body_json().unwrap(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],
@@ -166,14 +166,14 @@ fn information_flow_lattice_enforces_no_write_down_and_allows_body_only_contract
             node_id: "fn_public_api".to_string(),
             new_body: "export function greet(): number { return computeMargin(); }".to_string(),
             new_edges: vec![Edge {
-                to: "fn_prop_margin".to_string(),
+                to: "fn_prop_margin".into(),
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: Some(vec![SymbolSpanRef {
                 start: 43,
                 end: 56,
                 target: SymbolRefTarget::Node {
-                    node_id: "fn_prop_margin".to_string(),
+                    node_id: "fn_prop_margin".into(),
                 },
                 kind: SymbolSpanKind::Reference,
                 binding_mode: SpanBindingMode::Direct,
@@ -196,7 +196,7 @@ fn information_flow_lattice_enforces_no_write_down_and_allows_body_only_contract
             .canonical_body_json()
             .unwrap(),
             new_edges: vec![Edge {
-                to: "fn_public_api".to_string(),
+                to: "fn_public_api".into(),
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: None,
@@ -212,7 +212,7 @@ fn information_flow_lattice_enforces_no_write_down_and_allows_body_only_contract
             node_id: "fn_public_api".to_string(),
             new_body: "export function greet(): number { return 2; }".to_string(),
             new_edges: vec![Edge {
-                to: "opaque_99887766".to_string(),
+                to: "opaque_99887766".into(),
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: None,
@@ -236,7 +236,7 @@ fn information_flow_lattice_enforces_no_write_down_and_allows_body_only_contract
                     start: 16,
                     end: 21,
                     target: SymbolRefTarget::Node {
-                        node_id: "private_lens_cve_42".to_string(),
+                        node_id: "private_lens_cve_42".into(),
                     },
                     kind: SymbolSpanKind::TypeReference,
                     binding_mode: SpanBindingMode::Direct,
@@ -302,7 +302,7 @@ fn information_flow_lattice_enforces_no_write_down_and_allows_body_only_contract
             .canonical_body_json()
             .unwrap(),
             new_edges: vec![Edge {
-                to: "private_lens_cve_42".to_string(),
+                to: "private_lens_cve_42".into(),
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: None,

@@ -120,7 +120,7 @@ impl Worker {
         }
         if let Some(fmt) = self.formatters.as_ref().filter(|_| checks.success()) {
             for lang in fmt.commands.keys() {
-                if j.graph.nodes.values().any(|n| &n.language == lang) {
+                if j.graph.nodes.values().any(|n| n.language == *lang) {
                     for module in registry.get_adapter(lang)?.project(&j.graph)? {
                         let path = module.file_path.as_deref().unwrap_or(&module.file_name);
                         if fmt.format(None, lang, path, module.code.as_bytes(), |_| None)?

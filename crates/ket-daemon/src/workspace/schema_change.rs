@@ -27,7 +27,7 @@ pub(crate) fn files(graph: &SemanticGraph) -> Files {
     for n in graph.nodes.values() {
         if let Some(path) = &n.file_path {
             if !n.kind.is_polyglot_resource() {
-                out.entry(path.clone()).or_default().push(n.clone());
+                out.entry(path.to_string()).or_default().push(n.clone());
             }
         }
     }
@@ -72,7 +72,7 @@ pub(crate) fn recover(
             },
         ));
     }
-    let modules = nodes.iter().map(|n| n.module.clone()).collect();
+    let modules = nodes.iter().map(|n| n.module.to_string()).collect();
     let projected = reg.get_adapter(&n.language)?.project_modules(g, &modules)?;
     let [file] = projected.as_slice() else {
         return Err("Ambiguous projection".into());
@@ -216,7 +216,11 @@ impl KetWorkspaceServer {
         for n in current
             .values()
             .flatten()
-            .filter(|n| receipt.content.contains_key(n.file_path.as_ref().unwrap()))
+            .filter(|n| {
+                receipt
+                    .content
+                    .contains_key(n.file_path.as_deref().unwrap())
+            })
         {
             explicit.insert(
                 n.id.clone(),

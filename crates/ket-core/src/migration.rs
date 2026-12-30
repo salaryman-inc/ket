@@ -477,14 +477,14 @@ impl BilingualMigrationTracker {
                 "Live source node {node_id} not found in semantic graph"
             ));
         };
-        let mut deps = BTreeSet::new();
+        let mut deps: BTreeSet<String> = BTreeSet::new();
         for edge in &node.edges {
             if matches!(
                 edge.kind,
                 EdgeKind::Calls | EdgeKind::UsesType | EdgeKind::Reads
             ) && edge.to != node_id
             {
-                deps.insert(edge.to.clone());
+                deps.insert(edge.to.as_str().to_owned());
             }
         }
         for ref_id in extract_node_refs(node) {
@@ -624,10 +624,10 @@ mod tests {
     fn make_node(id: &str, lang: &str, module: &str, name: &str, sig: &str, body: &str) -> SemanticNode {
         SemanticNode {
             id: id.to_string(),
-            module: module.to_string(),
+            module: module.into(),
             kind: NodeKind::Function,
             name: name.to_string(),
-            language: lang.to_string(),
+            language: lang.into(),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -642,7 +642,7 @@ mod tests {
             },
             body: body.to_string(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: crate::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],

@@ -82,7 +82,7 @@ fn collect_symbol_and_edge_stubs(
     }
     for edge in edges {
         if !edge.to.starts_with("effect:") && graph.get_node(&edge.to).is_some() {
-            stub_ids.insert(edge.to.clone());
+            stub_ids.insert(edge.to.to_string());
         }
     }
 }
@@ -327,7 +327,7 @@ pub(super) fn build_binding_context_with_extra_stubs(
             }
             for edge in &node.edges {
                 if !edge.to.starts_with("effect:") && graph.get_node(&edge.to).is_some() {
-                    stub_ids.insert(edge.to.clone());
+                    stub_ids.insert(edge.to.to_string());
                 }
             }
         }

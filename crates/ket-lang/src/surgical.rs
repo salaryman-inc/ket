@@ -1055,8 +1055,8 @@ fn generate_projected_file_imports(
             }
             for node in ordered {
                 for ei in &node.external_imports {
-                    if seen.insert(ei.clause.clone()) {
-                        lines.push(ei.clause.clone());
+                    if seen.insert(ei.clause.as_str().to_owned()) {
+                        lines.push(ei.clause.as_str().to_owned());
                     }
                 }
             }
@@ -1081,7 +1081,7 @@ pub fn render_projected_file_text(
         return crate::LanguageAdapter::project_modules(
             &crate::BloodLanguageAdapter,
             graph,
-            &BTreeSet::from([ordered[0].module.clone()]),
+            &BTreeSet::from([ordered[0].module.as_str().to_owned()]),
         )?
         .pop()
         .map(|m| m.code)
@@ -1235,7 +1235,7 @@ fn collect_refs_from_ops(ops: &[GraphOp]) -> BTreeSet<NodeId> {
                 );
                 for e in new_edges {
                     if !e.to.starts_with("effect:") {
-                        refs.insert(e.to.clone());
+                        refs.insert(e.to.as_str().to_owned());
                     }
                 }
             }
@@ -1258,7 +1258,7 @@ fn collect_refs_from_ops(ops: &[GraphOp]) -> BTreeSet<NodeId> {
                 );
                 for e in new_edges {
                     if !e.to.starts_with("effect:") {
-                        refs.insert(e.to.clone());
+                        refs.insert(e.to.as_str().to_owned());
                     }
                 }
             }
@@ -1275,7 +1275,7 @@ fn collect_refs_from_ops(ops: &[GraphOp]) -> BTreeSet<NodeId> {
                 );
                 for e in &node.edges {
                     if !e.to.starts_with("effect:") {
-                        refs.insert(e.to.clone());
+                        refs.insert(e.to.as_str().to_owned());
                     }
                 }
             }
@@ -1298,7 +1298,7 @@ fn collect_refs_from_ops(ops: &[GraphOp]) -> BTreeSet<NodeId> {
                 );
                 for e in unified_edges {
                     if !e.to.starts_with("effect:") {
-                        refs.insert(e.to.clone());
+                        refs.insert(e.to.as_str().to_owned());
                     }
                 }
             }
@@ -1567,7 +1567,7 @@ fn compile_single_change(
 
             let effective_module = module
                 .clone()
-                .or_else(|| target_node.map(|n| n.module.clone()))
+                .or_else(|| target_node.map(|n| n.module.as_str().to_owned()))
                 .ok_or_else(|| {
                     "Edit requires module, file, or existing symbol/nodeId".to_string()
                 })?;
@@ -1583,7 +1583,7 @@ fn compile_single_change(
 
             let lang = target_node.map_or_else(
                 || language.as_deref().unwrap_or("ts").to_string(),
-                |n| n.language.clone(),
+                |n| n.language.as_str().to_owned(),
             );
             if let (Some(explicit_lang), Some(existing)) = (language.as_deref(), target_node) {
                 if explicit_lang != existing.language {
@@ -1772,7 +1772,7 @@ fn compile_single_change(
                         )?;
                         for op in &mut bound.ops {
                             if let GraphOp::AddNode { node } = op {
-                                node.file_path = Some(resolved_path.clone());
+                                node.file_path = Some(resolved_path.as_str().into());
                             }
                         }
                         if bound.ops.is_empty() {
@@ -1881,7 +1881,7 @@ fn compile_single_change(
                     ));
                 }
             }
-            let target_module = primary.module.clone();
+            let target_module = primary.module.as_str().to_owned();
             if let Some(explicit_mod) = module.as_deref() {
                 if explicit_mod != target_module {
                     return Err(format!(
@@ -1956,7 +1956,7 @@ fn compile_single_change(
                         }
                     }
                     GraphOp::AddNode { node } => {
-                        node.file_path = Some(resolved_path.clone());
+                        node.file_path = Some(resolved_path.as_str().into());
                     }
                     _ => {}
                 }

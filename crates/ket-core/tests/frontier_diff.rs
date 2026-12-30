@@ -30,7 +30,7 @@ fn stable_identity_contract_callers_effects_and_attribution() {
     let mut caller = node("caller");
     caller.edges.push(Edge {
         kind: EdgeKind::Calls,
-        to: route.id.clone(),
+        to: route.id.as_str().into(),
     });
     caller
         .assumptions

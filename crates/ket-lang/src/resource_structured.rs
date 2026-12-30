@@ -167,12 +167,12 @@ impl StructuredDataResourceAdapter {
         };
         Ok(SemanticNode {
             id: structured_doc_id(relative_path),
-            module: structured_module_name(relative_path),
+            module: structured_module_name(relative_path).into(),
             kind: NodeKind::ResourceDocument,
             name: relative_path.to_string(),
-            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED),
-            file_path: Some(relative_path.to_string()),
-            directive: Some(format.as_str().to_string()),
+            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED).into(),
+            file_path: Some(relative_path.into()),
+            directive: Some(format.as_str().into()),
             order_rank: Some(0),
             leading_trivia: None,
             previous_names: Vec::new(),
@@ -188,7 +188,7 @@ impl StructuredDataResourceAdapter {
             },
             body: String::new(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -215,12 +215,12 @@ impl StructuredDataResourceAdapter {
     ) -> SemanticNode {
         SemanticNode {
             id: structured_entry_id(file_path, &entry.key_path),
-            module: structured_module_name(file_path),
+            module: structured_module_name(file_path).into(),
             kind: NodeKind::ResourceEntry,
             name: entry.key_path.clone(),
-            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED),
-            file_path: Some(file_path.to_string()),
-            directive: Some(format.as_str().to_string()),
+            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED).into(),
+            file_path: Some(file_path.into()),
+            directive: Some(format.as_str().into()),
             order_rank: Some(entry.order),
             leading_trivia: None,
             previous_names: Vec::new(),
@@ -241,7 +241,7 @@ impl StructuredDataResourceAdapter {
             },
             body: entry.value_raw.clone(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -260,12 +260,12 @@ impl StructuredDataResourceAdapter {
     ) -> SemanticNode {
         SemanticNode {
             id: structured_doc_id(file_path),
-            module: structured_module_name(file_path),
+            module: structured_module_name(file_path).into(),
             kind: NodeKind::ResourceDocument,
             name: file_path.to_string(),
-            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED),
-            file_path: Some(file_path.to_string()),
-            directive: Some(format.as_str().to_string()),
+            language: resource_language_for_adapter(RESOURCE_ADAPTER_STRUCTURED).into(),
+            file_path: Some(file_path.into()),
+            directive: Some(format.as_str().into()),
             order_rank: Some(0),
             leading_trivia: None,
             previous_names: Vec::new(),
@@ -278,7 +278,7 @@ impl StructuredDataResourceAdapter {
             },
             body: text.to_string(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -2946,7 +2946,10 @@ fn collect_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnaps
     for node in graph.nodes.values() {
         if node.kind == NodeKind::ResourceEntry {
             if let Some(ref fp) = node.file_path {
-                entry_groups.entry(fp.clone()).or_default().push(node);
+                entry_groups
+                    .entry(fp.as_str().to_owned())
+                    .or_default()
+                    .push(node);
             }
         }
     }
@@ -2966,7 +2969,7 @@ fn collect_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnaps
             let mut raw_json_value = None;
             let mut parse_error = None;
 
-            if let Some(entry_nodes) = entry_groups.get(fp) {
+            if let Some(entry_nodes) = entry_groups.get(fp.as_str()) {
                 let mut current_raw = BTreeMap::new();
                 for en in entry_nodes {
                     let vtype = en
@@ -3005,9 +3008,9 @@ fn collect_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnaps
             }
 
             by_path.insert(
-                fp.clone(),
+                fp.as_str().to_owned(),
                 StructuredDocSnapshot {
-                    file_path: fp.clone(),
+                    file_path: fp.as_str().to_owned(),
                     doc_node_id: node.id.clone(),
                     format,
                     entries: entries_map,
@@ -3169,10 +3172,10 @@ fn extract_locale_parity_contracts(
         let summary = format_contract_summary(&contract);
         let schema_node = SemanticNode {
             id: schema_id.clone(),
-            module: "__resource_contracts__".to_string(),
+            module: "__resource_contracts__".into(),
             kind: NodeKind::ResourceSchema,
             name: format!("locale_parity:{dir}"),
-            language: "resource_contract".to_string(),
+            language: "resource_contract".into(),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -3183,7 +3186,7 @@ fn extract_locale_parity_contracts(
             contract,
             body: format!("canonical={}", canonical.file_path),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -3196,7 +3199,7 @@ fn extract_locale_parity_contracts(
         out.added_edges.push((
             canonical.doc_node_id.clone(),
             Edge {
-                to: schema_id.clone(),
+                to: schema_id.as_str().into(),
                 kind: EdgeKind::Implements,
             },
         ));
@@ -3207,7 +3210,7 @@ fn extract_locale_parity_contracts(
             out.added_edges.push((
                 sibling.doc_node_id.clone(),
                 Edge {
-                    to: schema_id.clone(),
+                    to: schema_id.as_str().into(),
                     kind: EdgeKind::UsesResource,
                 },
             ));
@@ -3367,10 +3370,10 @@ fn extract_json_schema_contracts(
         if emitted_schemas.insert(schema_id.clone()) {
             out.added_nodes.push(SemanticNode {
                 id: schema_id.clone(),
-                module: "__resource_contracts__".to_string(),
+                module: "__resource_contracts__".into(),
                 kind: NodeKind::ResourceSchema,
                 name: format!("json_schema:{schema_path}"),
-                language: "resource_contract".to_string(),
+                language: "resource_contract".into(),
                 file_path: None,
                 directive: None,
                 order_rank: None,
@@ -3381,7 +3384,7 @@ fn extract_json_schema_contracts(
                 contract,
                 body: schema_path,
                 edges: Vec::new(),
-                external_imports: Vec::new(),
+                external_imports: ket_core::SharedExternalImports::empty(),
                 symbol_spans: Vec::new(),
                 span_indexed: true,
                 assumptions: Vec::new(),
@@ -3393,7 +3396,7 @@ fn extract_json_schema_contracts(
             out.added_edges.push((
                 schema_doc.doc_node_id.clone(),
                 Edge {
-                    to: schema_id.clone(),
+                    to: schema_id.as_str().into(),
                     kind: EdgeKind::Implements,
                 },
             ));
@@ -3401,7 +3404,7 @@ fn extract_json_schema_contracts(
         out.added_edges.push((
             doc.doc_node_id.clone(),
             Edge {
-                to: schema_id.clone(),
+                to: schema_id.as_str().into(),
                 kind: EdgeKind::UsesResource,
             },
         ));

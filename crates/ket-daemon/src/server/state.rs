@@ -761,8 +761,8 @@ impl Snapshot {
                 .map(|n| {
                     let file_path = n
                         .file_path
-                        .clone()
-                        .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+                        .as_deref()
+                        .map_or_else(|| format!("{}.{}", n.module, n.language), str::to_owned);
                     let mut item = json!({
                         "id": n.id,
                         "symbol": format!("{}::{}", n.module, n.name),
@@ -828,8 +828,8 @@ impl Snapshot {
             .map(|n| {
                 let file_path = n
                     .file_path
-                    .clone()
-                    .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
+                    .as_deref()
+                    .map_or_else(|| format!("{}.{}", n.module, n.language), str::to_owned);
                 let mut item = json!({
                     "id": n.id,
                     "symbol": format!("{}::{}", n.module, n.name),
@@ -882,7 +882,7 @@ impl Snapshot {
             let prev = previous.graph.get_node_arc(&nid);
             if let Some(node) = curr.as_deref() {
                 scope.changed_node_ids.insert(nid);
-                scope.touched_modules.insert(node.module.clone());
+                scope.touched_modules.insert(node.module.to_string());
                 scope
                     .touched_symbols
                     .insert(format!("{}::{}", node.module, node.name));
@@ -897,7 +897,7 @@ impl Snapshot {
                 scope.removed_node_ids.insert(nid);
             }
             if let Some(old) = prev {
-                scope.touched_modules.insert(old.module.clone());
+                scope.touched_modules.insert(old.module.to_string());
                 scope
                     .touched_symbols
                     .insert(format!("{}::{}", old.module, old.name));

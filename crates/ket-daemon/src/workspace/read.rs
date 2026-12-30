@@ -1175,7 +1175,7 @@ impl ReadTracking {
         ordered.sort_by_cached_key(|c| {
             snap_graph.get_node_meta(&c.node_id).map_or_else(
                 || (c.distance, String::new(), String::new(), c.node_id.clone()),
-                |n| (c.distance, n.module.clone(), n.name.clone(), n.id.clone()),
+                |n| (c.distance, n.module.to_string(), n.name.clone(), n.id.clone()),
             )
         });
 
@@ -1737,8 +1737,8 @@ fn build_symbol_context(
         if sib_access == NodeReadAccess::Full {
             for ei in &sibling.external_imports {
                 external_imports_seen.insert((
-                    ei.specifier.clone(),
-                    ei.clause.clone(),
+                    ei.specifier.to_string(),
+                    ei.clause.to_string(),
                     ei.is_type_only,
                 ));
             }
@@ -1916,7 +1916,7 @@ fn generate_safe_file_imports_meta(
                     .copied()
                     .unwrap_or(NodeReadAccess::Full);
                 let target_ids: Vec<String> = if access == NodeReadAccess::Full {
-                    node.edges.iter().map(|e| e.to.clone()).collect()
+                    node.edges.iter().map(|e| e.to.to_string()).collect()
                 } else {
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
@@ -1993,7 +1993,7 @@ fn generate_safe_file_imports_meta(
                     .copied()
                     .unwrap_or(NodeReadAccess::Full);
                 let target_ids: Vec<String> = if access == NodeReadAccess::Full {
-                    node.edges.iter().map(|e| e.to.clone()).collect()
+                    node.edges.iter().map(|e| e.to.to_string()).collect()
                 } else {
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
@@ -2027,7 +2027,7 @@ fn generate_safe_file_imports_meta(
                     .copied()
                     .unwrap_or(NodeReadAccess::Full);
                 let target_ids: Vec<String> = if access == NodeReadAccess::Full {
-                    node.edges.iter().map(|e| e.to.clone()).collect()
+                    node.edges.iter().map(|e| e.to.to_string()).collect()
                 } else {
                     extract_contract_refs(&node.contract, node.is_span_indexed())
                 };
@@ -2056,8 +2056,8 @@ fn generate_safe_file_imports_meta(
                     continue;
                 }
                 for ei in &node.external_imports {
-                    if seen.insert(ei.clause.clone()) {
-                        lines.push(ei.clause.clone());
+                    if seen.insert(ei.clause.to_string()) {
+                        lines.push(ei.clause.to_string());
                     }
                 }
             }
@@ -2435,7 +2435,7 @@ fn sort_node_ids_deterministically(graph: &SemanticGraph, ids: &mut [NodeId]) {
     ids.sort_by_cached_key(|id| {
         graph.get_node_meta(id).map_or_else(
             || (String::new(), String::new(), id.clone()),
-            |n| (n.module.clone(), n.name.clone(), n.id.clone()),
+            |n| (n.module.to_string(), n.name.clone(), n.id.clone()),
         )
     });
 }

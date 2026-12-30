@@ -201,7 +201,7 @@ pub fn bind(
     let declaration = adapter.bind_edit(
         &SemanticGraph::default(),
         &LanguageBindRequest {
-            module: node.module.clone(),
+            module: node.module.as_str().to_owned(),
             code: code.to_owned(),
             target_node_id: None,
             behavior_tags: vec![],
@@ -217,7 +217,7 @@ pub fn bind(
     let bound = adapter.bind_edit(
         graph,
         &LanguageBindRequest {
-            module: node.module.clone(),
+            module: node.module.as_str().to_owned(),
             code: code.to_owned(),
             target_node_id: Some(node.id.clone()),
             behavior_tags: vec![],

@@ -1033,14 +1033,18 @@ impl LanguageRegistry {
         };
         assets_ingested += non_lang_assets.len() + fallback_assets.len();
         collected_nodes.reserve(non_lang_assets.len() + fallback_assets.len());
+        let mut asset_interner = ket_core::ScopedNodeInterner::new();
         for mut asset in non_lang_assets {
+            asset_interner.intern_node(&mut asset);
             asset.compact();
             collected_nodes.push(Arc::new(asset));
         }
         for mut asset in fallback_assets {
+            asset_interner.intern_node(&mut asset);
             asset.compact();
             collected_nodes.push(Arc::new(asset));
         }
+        drop(asset_interner);
         let t_graph = std::time::Instant::now();
         let total_nodes_before_link = collected_nodes.len();
         let mut graph = SemanticGraph::from_arcs(collected_nodes).with_project_root(root_dir);
@@ -1157,12 +1161,12 @@ impl LanguageRegistry {
             {
                 continue;
             }
-            if !self.packages.contains(&node.language)
-                && self.factories.contains_key(&node.language)
-                && !adapters_by_id.contains_key(&node.language)
+            if !self.packages.contains(node.language.as_str())
+                && self.factories.contains_key(node.language.as_str())
+                && !adapters_by_id.contains_key(node.language.as_str())
             {
                 let adapter = self.get_adapter(&node.language)?;
-                adapters_by_id.insert(node.language.clone(), adapter);
+                adapters_by_id.insert(node.language.as_str().to_owned(), adapter);
             }
         }
         let mut results = Vec::new();
@@ -1269,7 +1273,7 @@ impl LanguageRegistry {
                     continue;
                 }
                 for edge in edges {
-                    if newly_added_resources.contains(&edge.to) {
+                    if newly_added_resources.contains(edge.to.as_str()) {
                         graph.add_edge(consumer_id, edge.clone());
                     }
                 }
@@ -1326,7 +1330,7 @@ impl LanguageRegistry {
                 modules
                     .entry(&node.language)
                     .or_default()
-                    .insert(node.module.clone());
+                    .insert(node.module.as_str().to_owned());
             }
         }
         if resources {
@@ -1416,7 +1420,7 @@ impl LanguageRegistry {
             }
         }
         for lang in present_langs {
-            if !self.factories.contains_key(&lang) {
+            if !self.factories.contains_key(lang.as_str()) {
                 continue;
             }
             let adapter = self.get_adapter(&lang)?;
@@ -1501,7 +1505,7 @@ impl LanguageRegistry {
             }
         }
         for lang in touched_langs {
-            if !self.factories.contains_key(&lang) {
+            if !self.factories.contains_key(lang.as_str()) {
                 continue;
             }
             let adapter = self.get_adapter(&lang)?;
@@ -1562,7 +1566,7 @@ impl LanguageRegistry {
         let mut total_ms = 0.0;
 
         for lang in present_langs {
-            if !self.factories.contains_key(&lang) {
+            if !self.factories.contains_key(lang.as_str()) {
                 all_ok = false;
                 type_errors.push(format!(
                     "Incomplete verification (fail-closed): no language adapter available for \"{lang}\""

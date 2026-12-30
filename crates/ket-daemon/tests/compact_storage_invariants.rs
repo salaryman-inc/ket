@@ -510,8 +510,8 @@ fn module_localized_kpack_reduces_size_and_preserves_confidential_isolation() {
     for m in 0..55usize {
         let shared_imports: Vec<ket_core::ExternalImport> = (0..12)
             .map(|imp| ket_core::ExternalImport {
-                specifier: format!("@elastic/kbn-shared-pkg-{m}/module-{imp}"),
-                clause: format!("import {{ helper{imp}, Context{imp} }} from '@elastic/kbn-shared-pkg-{m}/module-{imp}';"),
+                specifier: format!("@elastic/kbn-shared-pkg-{m}/module-{imp}").into(),
+                clause: format!("import {{ helper{imp}, Context{imp} }} from '@elastic/kbn-shared-pkg-{m}/module-{imp}';").into(),
                 is_type_only: imp % 3 == 0,
             })
             .collect();
@@ -519,11 +519,11 @@ fn module_localized_kpack_reduces_size_and_preserves_confidential_isolation() {
             let idx = m * 40 + f;
             nodes.push(SemanticNode {
                 id: format!("fn_mod_{m:03}_{f:03}"),
-                module: format!("packages__kbn_mod_{m:03}"),
+                module: format!("packages__kbn_mod_{m:03}").into(),
                 kind: NodeKind::Function,
                 name: format!("execute_{f:03}"),
-                language: "ts".to_string(),
-                file_path: Some(format!("packages/kbn_mod_{m:03}/index.ts")),
+                language: "ts".into(),
+                file_path: Some(format!("packages/kbn_mod_{m:03}/index.ts").into()),
                 directive: None,
                 order_rank: Some((f as i64 + 1) * 10),
                 leading_trivia: None,
@@ -539,7 +539,7 @@ fn module_localized_kpack_reduces_size_and_preserves_confidential_isolation() {
                     "export function execute_{f:03}(ctx: Context0): number {{ return {idx}; }}"
                 ),
                 edges: vec![],
-                external_imports: shared_imports.clone(),
+                external_imports: shared_imports.clone().into(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],

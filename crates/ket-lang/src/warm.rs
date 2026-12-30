@@ -399,12 +399,12 @@ pub(crate) fn blood_delta(prev: &SemanticGraph, next: &SemanticGraph) -> BTreeSe
         for graph in [prev, next] {
             if let Some(n) = graph
                 .get_node(&id)
-                .filter(|n| n.language == "blood" && n.directive.as_ref() == Some(&n.id))
+                .filter(|n| n.language == "blood" && n.directive.as_deref() == Some(n.id.as_str()))
             {
                 for member in graph.get_nodes_by_module(&n.module) {
                     for caller in graph.incoming_referrers(&member.id) {
                         if let Some(v) = graph.get_node(&caller) {
-                            modules.insert(v.module.clone());
+                            modules.insert(v.module.as_str().to_owned());
                         }
                     }
                 }
@@ -442,9 +442,9 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
                 && !node.kind.is_resource_semantic()
             {
                 dirty_lang_modules
-                    .entry(node.language.clone())
+                    .entry(node.language.as_str().to_owned())
                     .or_default()
-                    .insert(node.module.clone());
+                    .insert(node.module.as_str().to_owned());
             }
         }
         let callers_need_reproject = match (old, new) {
@@ -468,9 +468,9 @@ fn compute_graph_delta(prev: &SemanticGraph, next: &SemanticGraph) -> GraphDelta
                         && !ref_node.kind.is_resource_semantic()
                     {
                         dirty_lang_modules
-                            .entry(ref_node.language.clone())
+                            .entry(ref_node.language.as_str().to_owned())
                             .or_default()
-                            .insert(ref_node.module.clone());
+                            .insert(ref_node.module.as_str().to_owned());
                     }
                 }
             }
@@ -1911,7 +1911,7 @@ impl PyWarmState {
                     .chain(graph.dirty_cone(&delta.changed_ids))
                 {
                     if let Some(node) = graph.get_node(&id).filter(|n| n.language == "py") {
-                        affected.insert(node.module.clone());
+                        affected.insert(node.module.as_str().to_owned());
                     }
                 }
             }
@@ -2365,10 +2365,10 @@ impl WarmVerifier {
                         && !old.is_opaque_scope()
                         && !old.kind.is_resource_semantic()
                     {
-                        if let Some(count) = self.lang_counts.get_mut(&old.language) {
+                        if let Some(count) = self.lang_counts.get_mut(old.language.as_str()) {
                             *count = count.saturating_sub(1);
                             if *count == 0 {
-                                self.lang_counts.remove(&old.language);
+                                self.lang_counts.remove(old.language.as_str());
                             }
                         }
                     }
@@ -2380,7 +2380,10 @@ impl WarmVerifier {
                         && !new.is_opaque_scope()
                         && !new.kind.is_resource_semantic()
                     {
-                        *self.lang_counts.entry(new.language.clone()).or_insert(0) += 1;
+                        *self
+                            .lang_counts
+                            .entry(new.language.as_str().to_owned())
+                            .or_insert(0) += 1;
                     }
                 }
             }
@@ -2394,7 +2397,10 @@ impl WarmVerifier {
                     && !node.is_opaque_scope()
                     && !node.kind.is_resource_semantic()
                 {
-                    *self.lang_counts.entry(node.language.clone()).or_insert(0) += 1;
+                    *self
+                        .lang_counts
+                        .entry(node.language.as_str().to_owned())
+                        .or_insert(0) += 1;
                 }
             }
         }

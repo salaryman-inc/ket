@@ -419,7 +419,7 @@ pub fn project_contract_stub_module(
     };
     let original_path = nodes
         .iter()
-        .find_map(|n| n.file_path.clone())
+        .find_map(|n| n.file_path.as_deref().map(str::to_owned))
         .unwrap_or(default_path);
     let stub_path = contract_stub_file_path(lang, &original_path);
 
@@ -437,8 +437,8 @@ pub fn project_contract_stub_module(
                     {
                         let target_fp = target
                             .file_path
-                            .clone()
-                            .unwrap_or_else(|| format!("{}.ts", target.module));
+                            .as_deref()
+                            .map_or_else(|| format!("{}.ts", target.module), str::to_owned);
                         let rel = relative_path_between(&stub_path, &target_fp);
                         let spec = stub_ts_import_specifier(&rel);
                         by_spec.entry(spec).or_default().insert(target.name.clone());
@@ -483,8 +483,8 @@ pub fn project_contract_stub_module(
                 }
             }
             for ei in &n.external_imports {
-                if seen_imports.insert(ei.clause.clone()) {
-                    generated_imports.push(ei.clause.clone());
+                if seen_imports.insert(ei.clause.as_str().to_owned()) {
+                    generated_imports.push(ei.clause.as_str().to_owned());
                 }
             }
         }

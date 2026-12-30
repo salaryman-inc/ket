@@ -747,7 +747,7 @@ fn build_minimal_bind_subgraph(
                 continue;
             }
             let rust_mod_hint = lang_id == "rs"
-                && (idents.contains(&cand.module)
+                && (idents.contains(cand.module.as_str())
                     || cand
                         .module
                         .rsplit_once("__src__")
@@ -823,7 +823,8 @@ impl ExternalPluginAdapter {
         let model = caps.source_model.as_deref() == Some("ket.source/v1");
         let mut total_edges = 0usize;
         let mut modules = BTreeSet::new();
-        let mut seen_ids: std::collections::HashMap<std::sync::Arc<str>, usize> =
+        let mut interner = ket_core::ScopedNodeInterner::new();
+        let mut seen_ids: std::collections::HashMap<ket_core::SharedStr, usize> =
             std::collections::HashMap::with_capacity(files.len() * 4);
 
         let module_for = |abs: &Path, rel: &str| {
@@ -843,19 +844,25 @@ impl ExternalPluginAdapter {
                     return Err("Malformed source batch".into());
                 }
                 for ((global_idx, rel, module), file_nodes) in entries.iter().zip(results) {
+                    let shared_lang = interner.intern_language(&self.pin.id);
+                    let shared_rel = interner.intern_file_path(rel);
+                    let shared_mod = interner.intern_module(module);
+                    let mut file_imports: Option<ket_core::SharedExternalImports> = None;
                     for mut node in file_nodes {
-                        if node.language.is_empty() {
-                            node.language.clone_from(&self.pin.id);
+                        if node.language.is_empty() || node.language == shared_lang {
+                            node.language = shared_lang.clone();
                         }
-                        if node.file_path.is_none() {
-                            node.file_path = Some(rel.clone());
+                        if node.file_path.is_none()
+                            || node.file_path.as_deref() == Some(shared_rel.as_str())
+                        {
+                            node.file_path = Some(shared_rel.clone());
                         }
-                        if node.module.is_empty() {
-                            node.module.clone_from(module);
+                        if node.module.is_empty() || node.module == shared_mod {
+                            node.module = shared_mod.clone();
                         }
                         if caps.protocol == V2
                             && (node.language != self.pin.id
-                                || node.file_path.as_ref() != Some(rel)
+                                || node.file_path.as_deref() != Some(rel.as_str())
                                 || node.module != *module)
                         {
                             return Err(format!(
@@ -863,9 +870,26 @@ impl ExternalPluginAdapter {
                                 node.id, rel, node.language, node.file_path, node.module, module
                             ));
                         }
-                        if let Some(prev_idx) =
-                            seen_ids.insert(std::sync::Arc::from(node.id.as_str()), *global_idx)
-                        {
+                        if !node.external_imports.is_empty() {
+                            if let Some(ref prev) = file_imports {
+                                if prev.as_slice() == node.external_imports.as_slice() {
+                                    node.external_imports = prev.clone();
+                                } else {
+                                    let shared_list =
+                                        interner.intern_external_imports(&node.external_imports);
+                                    node.external_imports = shared_list.clone();
+                                    file_imports = Some(shared_list);
+                                }
+                            } else {
+                                let shared_list =
+                                    interner.intern_external_imports(&node.external_imports);
+                                node.external_imports = shared_list.clone();
+                                file_imports = Some(shared_list);
+                            }
+                        }
+                        interner.intern_node(&mut node);
+                        let shared_id = interner.intern_node_id(&node.id);
+                        if let Some(prev_idx) = seen_ids.insert(shared_id, *global_idx) {
                             let prev_file = rel_posix(source_dir, &files[prev_idx]);
                             return Err(format!(
                                 "Ambiguous duplicate declaration identity '{}' in '{}' (conflicts with '{}')",
@@ -1167,7 +1191,11 @@ impl ExternalPluginAdapter {
             accept_typed_results(&entries, typed_results)?;
         }
 
-        Ok((total_edges, modules.into_iter().collect(), ingested_file_count))
+        Ok((
+            total_edges,
+            modules.into_iter().map(|m| m.as_str().to_owned()).collect(),
+            ingested_file_count,
+        ))
     }
 }
 
@@ -1392,8 +1420,8 @@ impl LanguageAdapter for ExternalPluginAdapter {
                                 l.prefix.len()
                                     + l.suffix.len()
                                     + l.file_header.as_ref().map_or(0, String::len)
-                                    + l.header_sep.as_ref().map_or(0, String::len)
-                                    + l.file_suffix.as_ref().map_or(0, String::len)
+                                    + l.header_sep.as_deref().map_or(0, str::len)
+                                    + l.file_suffix.as_deref().map_or(0, str::len)
                             })
                     })
                     .sum();
@@ -1427,7 +1455,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
             let default_ext = self.pin.extensions.first().map_or(".txt", String::as_str);
             let file_path = mod_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| format!("{module}{default_ext}"));
             let mut rendered_bodies = BTreeMap::new();
             for n in &mod_nodes {
@@ -1724,7 +1752,7 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
         return Err("Lossless projection failed".into());
     }
     let request = LanguageBindRequest {
-        module: node.module.clone(),
+        module: node.module.as_str().to_owned(),
         code: source,
         target_node_id: None,
         behavior_tags: vec![],

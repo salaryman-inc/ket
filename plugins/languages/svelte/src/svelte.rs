@@ -200,18 +200,19 @@ fn bind_svelte_markup(
                     let shadowed = scopes.iter().rev().any(|s| s.contains(ident));
                     if !is_prop && !shadowed {
                         if let Some((sym_id, _, _)) = local_ids.get(ident) {
+                            let shared_id = ket_core::SharedStr::new(sym_id);
                             spans.push(SymbolSpanRef {
                                 start: id_start,
                                 end: j,
                                 target: SymbolRefTarget::Node {
-                                    node_id: sym_id.clone(),
+                                    node_id: shared_id.clone(),
                                 },
                                 kind: SymbolSpanKind::MarkupExpression,
                                 binding_mode: SpanBindingMode::Direct,
                             });
                             if edge_seen.insert(sym_id.clone()) {
                                 edges.push(Edge {
-                                    to: sym_id.clone(),
+                                    to: shared_id,
                                     kind: EdgeKind::Reads,
                                 });
                             }
@@ -288,21 +289,26 @@ fn parse_svelte_file(
         .imports
         .iter()
         .map(|imp| ExternalImport {
-            specifier: imp.specifier.clone(),
-            clause: imp.clause.clone(),
+            specifier: ket_core::SharedStr::new(&imp.specifier),
+            clause: ket_core::SharedStr::new(&imp.clause),
             is_type_only: imp.is_type_only,
         })
         .collect();
 
+    let shared_module = ket_core::SharedStr::new(&module);
+    let shared_lang = ket_core::SharedStr::new("svelte");
+    let shared_file_path = Some(ket_core::SharedStr::new(&rel));
+    let shared_directive = Some(ket_core::SharedStr::new(&sfc.script_open_tag));
+
     if !external_imports.is_empty() {
         nodes.push(SemanticNode {
             id: alloc_id(format!("sv_imports_{module}")),
-            module: module.clone(),
+            module: shared_module.clone(),
             kind: NodeKind::Statement,
             name: "__svelte_imports__".to_string(),
-            language: "svelte".to_string(),
-            file_path: Some(rel.clone()),
-            directive: Some(sfc.script_open_tag.clone()),
+            language: shared_lang.clone(),
+            file_path: shared_file_path.clone(),
+            directive: shared_directive.clone(),
             order_rank: Some(0),
             leading_trivia: None,
             previous_names: vec![],
@@ -315,7 +321,7 @@ fn parse_svelte_file(
             },
             body: String::new(),
             edges: vec![],
-            external_imports,
+            external_imports: ket_core::SharedExternalImports::from(external_imports),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
@@ -347,12 +353,12 @@ fn parse_svelte_file(
         let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
         nodes.push(SemanticNode {
             id: self_id,
-            module: module.clone(),
+            module: shared_module.clone(),
             kind: d.kind,
             name: d.name,
-            language: "svelte".to_string(),
-            file_path: Some(rel.clone()),
-            directive: Some(sfc.script_open_tag.clone()),
+            language: shared_lang.clone(),
+            file_path: shared_file_path.clone(),
+            directive: shared_directive.clone(),
             order_rank: Some(d.order_rank),
             leading_trivia: d.leading_trivia,
             previous_names: vec![],
@@ -361,7 +367,7 @@ fn parse_svelte_file(
             contract,
             body: d.text,
             edges,
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans,
             span_indexed: true,
             assumptions: vec![],
@@ -376,12 +382,12 @@ fn parse_svelte_file(
         let (markup_spans, markup_edges) = bind_svelte_markup(&sfc.markup, &local_ids);
         nodes.push(SemanticNode {
             id: alloc_id(format!("sv_markup_{module}")),
-            module: module.clone(),
+            module: shared_module.clone(),
             kind: NodeKind::Statement,
             name: "__svelte_markup__".to_string(),
-            language: "svelte".to_string(),
-            file_path: Some(rel.clone()),
-            directive: Some(sfc.script_open_tag.clone()),
+            language: shared_lang.clone(),
+            file_path: shared_file_path.clone(),
+            directive: shared_directive.clone(),
             order_rank: Some(100_000),
             leading_trivia: None,
             previous_names: vec![],
@@ -394,7 +400,7 @@ fn parse_svelte_file(
             },
             body: sfc.markup,
             edges: markup_edges,
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: markup_spans,
             span_indexed: true,
             assumptions: vec![],
@@ -408,12 +414,12 @@ fn parse_svelte_file(
     if let Some(style) = sfc.style_tag {
         nodes.push(SemanticNode {
             id: alloc_id(format!("sv_style_{module}")),
-            module,
+            module: shared_module,
             kind: NodeKind::Statement,
             name: "__svelte_style__".to_string(),
-            language: "svelte".to_string(),
-            file_path: Some(rel),
-            directive: Some(sfc.script_open_tag),
+            language: shared_lang,
+            file_path: shared_file_path,
+            directive: shared_directive,
             order_rank: Some(200_000),
             leading_trivia: None,
             previous_names: vec![],
@@ -426,7 +432,7 @@ fn parse_svelte_file(
             },
             body: style,
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
@@ -519,7 +525,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
             files_ingested: files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,
-            modules: modules.into_iter().collect(),
+            modules: modules.into_iter().map(|m| m.to_string()).collect(),
         })
     }
 
@@ -580,7 +586,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                                     && n.kind != NodeKind::Statement
                             })
                         });
-                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 });
 
             for b in bound {
@@ -601,7 +607,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                         .any(|e| e.to == tauri_node.id && e.kind == EdgeKind::UsesResource)
                     {
                         edges.push(Edge {
-                            to: tauri_node.id.clone(),
+                            to: ket_core::SharedStr::new(&tauri_node.id),
                             kind: EdgeKind::UsesResource,
                         });
                     }
@@ -613,7 +619,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                     bound_symbols.push(BoundSymbol {
                         identifier: format!("invoke(\"{cmd}\")"),
                         resolved_node_id: tauri_node.id.clone(),
-                        resolved_module: tauri_node.module.clone(),
+                        resolved_module: tauri_node.module.to_string(),
                         edge_kind: EdgeKind::UsesResource,
                     });
                 }
@@ -718,14 +724,14 @@ impl crate::Adapter for SvelteLanguageAdapter {
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
-                        module: input.module.clone(),
+                        module: ket_core::SharedStr::new(&input.module),
                         kind: d.kind,
                         name: d.name,
-                        language: "svelte".to_string(),
+                        language: ket_core::SharedStr::new("svelte"),
                         file_path: sibling.and_then(|s| s.file_path.clone()),
                         directive: sibling
                             .and_then(|s| s.directive.clone())
-                            .or_else(|| Some("<script lang=\"ts\">".to_string())),
+                            .or_else(|| Some(ket_core::SharedStr::new("<script lang=\"ts\">"))),
                         order_rank: None,
                         leading_trivia: d.leading_trivia,
                         previous_names: vec![],
@@ -734,7 +740,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                         contract: new_contract,
                         body: d.text,
                         edges,
-                        external_imports: vec![],
+                        external_imports: ket_core::SharedExternalImports::default(),
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
@@ -799,11 +805,11 @@ impl crate::Adapter for SvelteLanguageAdapter {
                 .find(|n| n.name == "__svelte_style__" && !n.is_body_only());
             let open_tag = sv_nodes
                 .iter()
-                .find_map(|n| n.directive.clone())
-                .unwrap_or_else(|| "<script lang=\"ts\">".to_string());
+                .find_map(|n| n.directive.as_deref())
+                .unwrap_or("<script lang=\"ts\">");
             let exact_path = sv_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| format!("{module}.svelte"));
 
             let mut generated_imports = Vec::new();

@@ -1241,7 +1241,7 @@ impl KetWorkspaceServer {
         Ok(DecryptedGraphView {
             graph,
             decrypted_confidential,
-            stubbed_modules,
+            stubbed_modules: stubbed_modules.into_iter().map(|m| m.to_string()).collect(),
             hidden_opaque_count,
         })
     }

@@ -425,7 +425,7 @@ fn extract_symbol_from_source(
     let bound = adapter.bind_edit(
         &ws.repo.graph,
         &LanguageBindRequest {
-            module: sup.base.module.clone(),
+            module: sup.base.module.to_string(),
             code: code_to_bind.to_owned(),
             target_node_id: None,
             behavior_tags: vec![],
@@ -514,7 +514,7 @@ fn resolve_lens_source_file(
     sup: &SuperpositionNode,
 ) -> Result<(PathBuf, String), String> {
     let rel = if let Some(ref fp) = sup.base.file_path {
-        fp.clone()
+        fp.to_string()
     } else {
         let manifest = LocalLensManifest::load(lens_root)?;
         manifest
@@ -674,7 +674,7 @@ pub(super) fn run(
                         |blob| blob.sha512 == ket_lang::sha512_hex(&local),
                     )
                 })
-                .then(|| (lens.lens_root.clone(), rel.clone()))
+                .then(|| (lens.lens_root.clone(), rel.to_string()))
         });
         (plan.resolve(&choices)?, context)
     } else {

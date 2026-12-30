@@ -28,7 +28,7 @@ impl Visibility {
         }
         if !public_node(n) || !allowed(n) || n.is_opaque_scope() {
             self.hidden.insert(n.id.clone());
-            self.denied.extend(n.file_path.clone());
+            self.denied.extend(n.file_path.as_deref().map(str::to_owned));
         }
     }
 
@@ -203,7 +203,7 @@ fn link_context(
                     node["links"] = json!(n
                         .edges
                         .iter()
-                        .filter(|e| !hidden.contains(&e.to)
+                        .filter(|e| !hidden.contains(e.to.as_str())
                             && linked.get_node(&e.to).is_some_and(public_node))
                         .collect::<Vec<_>>());
                 }

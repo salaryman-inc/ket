@@ -379,7 +379,7 @@ struct CanonicalContractNoSpans<'a> {
     signature: &'a str,
 }
 
-pub fn hash_contract(contract: &Contract) -> String {
+pub fn hash_contract_bytes(contract: &Contract) -> [u8; 48] {
     let mut tags: Vec<&str> = contract.behavior_tags.iter().map(String::as_str).collect();
     if tags.len() > 1 {
         tags.sort_unstable();
@@ -400,7 +400,11 @@ pub fn hash_contract(contract: &Contract) -> String {
         });
         let _ = serde_json::to_writer(&mut writer, &payload);
     }
-    hex::encode(writer.0.finalize())
+    writer.0.finalize().into()
+}
+
+pub fn hash_contract(contract: &Contract) -> String {
+    hex::encode(hash_contract_bytes(contract))
 }
 
 pub fn hash_body(body: &str) -> String {
@@ -505,7 +509,7 @@ pub(crate) fn visit_body_refs<'a>(
 }
 
 /// Visit every external `NodeId` referenced by a `SemanticNode`'s body (span-indexed or legacy template).
-pub(crate) fn visit_node_refs<'a>(node: &'a SemanticNode, f: impl FnMut(&'a str)) {
+pub fn visit_node_refs<'a>(node: &'a SemanticNode, f: impl FnMut(&'a str)) {
     visit_body_refs(&node.body, Some(&node.symbol_spans), node.span_indexed, f);
 }
 
@@ -542,6 +546,24 @@ pub fn extract_node_refs(node: &SemanticNode) -> Vec<NodeId> {
     } else {
         extract_template_refs(&node.body)
     }
+}
+
+/// Extract all unique referenced `NodeId`s from a `SemanticNode` body as [`crate::SharedStr`]s,
+/// reusing existing `Arc<str>` allocations from `symbol_spans` when span-indexed.
+pub fn extract_node_refs_shared(node: &SemanticNode) -> Vec<crate::SharedStr> {
+    let mut refs: BTreeSet<crate::SharedStr> = BTreeSet::new();
+    if node.is_span_indexed() {
+        for s in &node.symbol_spans {
+            if let SymbolRefTarget::Node { ref node_id } = s.target {
+                refs.insert(node_id.clone());
+            }
+        }
+    } else {
+        visit_template_refs(&node.body, |token| {
+            refs.insert(crate::SharedStr::new(token));
+        });
+    }
+    refs.into_iter().collect()
 }
 
 /// Visit every external `NodeId` referenced by a `Contract` signature
@@ -660,7 +682,7 @@ pub fn remap_symbol_spans(spans: &mut [SymbolSpanRef], id_map: &BTreeMap<NodeId,
     for span in spans {
         if let SymbolRefTarget::Node { node_id } = &mut span.target {
             if let Some(stable) = id_map.get(node_id.as_str()) {
-                node_id.clone_from(stable);
+                *node_id = crate::SharedStr::from(stable);
             }
         }
     }
@@ -676,12 +698,12 @@ pub fn remap_source_layout(
     };
     for id in &mut layout.module_node_ids {
         if let Some(stable) = id_map.get(id.as_str()) {
-            id.clone_from(stable);
+            *id = crate::SharedStr::from(stable);
         }
     }
     for dep in &mut layout.import_deps {
         if let Some(stable) = id_map.get(dep.node_id.as_str()) {
-            dep.node_id.clone_from(stable);
+            dep.node_id = crate::SharedStr::from(stable);
         }
     }
     layout.import_deps.sort();
@@ -941,10 +963,10 @@ pub fn render_contract_signature_normalized(
     } else {
         let mut dummy = SemanticNode {
             id: String::new(),
-            module: String::new(),
+            module: crate::SharedStr::default(),
             kind: NodeKind::Function,
             name: self_placeholder.to_string(),
-            language: String::new(),
+            language: crate::SharedStr::default(),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -955,7 +977,7 @@ pub fn render_contract_signature_normalized(
             contract: Contract::default(),
             body: String::new(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: crate::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: false,
             assumptions: Vec::new(),
@@ -3215,10 +3237,10 @@ impl SemanticGraph {
         let mut mods = BTreeSet::new();
         for id in self.diff_node_ids(other) {
             if let Some(n) = self.get_node_arc(&id) {
-                mods.insert(n.module.clone());
+                mods.insert(n.module.as_str().to_owned());
             }
             if let Some(n) = other.get_node_arc(&id) {
-                mods.insert(n.module.clone());
+                mods.insert(n.module.as_str().to_owned());
             }
         }
         mods
@@ -3287,8 +3309,10 @@ impl SemanticGraph {
                 }
             }
             for edge in &node.edges {
-                if self.nodes.contains_key(&edge.to) && closure.insert(edge.to.clone()) {
-                    queue.push_back(edge.to.clone());
+                if self.nodes.contains_key(edge.to.as_str())
+                    && closure.insert(edge.to.as_str().to_owned())
+                {
+                    queue.push_back(edge.to.as_str().to_owned());
                 }
             }
             visit_node_refs(&node, |target| {
@@ -3817,12 +3841,13 @@ impl SemanticGraph {
                     .get_arc_with_hash(node_id, &kh)
                     .ok_or_else(|| format!("MoveNode on missing node {node_id}"))?;
                 let mut node = (*old).clone();
-                let moved = old.module != *target_module || old.file_path != *target_file_path;
+                let moved = old.module != *target_module
+                    || old.file_path.as_deref() != target_file_path.as_deref();
                 if moved {
                     self.transfer_module_source_layout(&old, defer_merkle_hash);
                 }
-                node.module.clone_from(target_module);
-                node.file_path.clone_from(target_file_path);
+                node.module = crate::SharedStr::from(target_module);
+                node.file_path = target_file_path.as_deref().map(crate::SharedStr::new);
                 if moved {
                     node.source_layout = None;
                 }
@@ -3931,8 +3956,10 @@ impl SemanticGraph {
         while let Some(id) = queue.pop_front() {
             if let Some(node) = self.nodes.get(&id) {
                 for edge in &node.edges {
-                    if self.nodes.contains_key(&edge.to) && visited.insert(edge.to.clone()) {
-                        queue.push_back(edge.to.clone());
+                    if self.nodes.contains_key(edge.to.as_str())
+                        && visited.insert(edge.to.as_str().to_owned())
+                    {
+                        queue.push_back(edge.to.as_str().to_owned());
                     }
                 }
             }
@@ -4138,7 +4165,7 @@ mod verification_cone_tests {
             kind: NodeKind::Function,
             name: name.into(),
             language: "ts".into(),
-            file_path: Some(format!("{module}.ts")),
+            file_path: Some(format!("{module}.ts").into()),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -4152,7 +4179,7 @@ mod verification_cone_tests {
             },
             body: format!("export function {name}() {{ return 1; }}"),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: crate::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
@@ -4184,7 +4211,7 @@ mod verification_cone_tests {
             },
             body: body.into(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: crate::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],

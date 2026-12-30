@@ -91,10 +91,10 @@ impl SuperpositionDetail {
                 .as_ref()
                 .map(|r| crate::workspace::unix_now_secs().saturating_sub(r.created_at)),
             node_id: node.node_id.clone(),
-            module: node.base.module.clone(),
+            module: node.base.module.to_string(),
             name: node.base.name.clone(),
             symbol,
-            file_path: node.base.file_path.clone(),
+            file_path: node.base.file_path.as_deref().map(str::to_owned),
             variants,
         }
     }
@@ -954,7 +954,7 @@ pub(super) fn plan_file_with_store(
     };
     let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
     let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
-    let module = first.map_or_else(|| module_name(rel, lang), |n| n.module.clone());
+    let module = first.map_or_else(|| module_name(rel, lang), |n| n.module.to_string());
     let bound = registry.get_adapter(lang)?.bind_edit(
         graph,
         &LanguageBindRequest {
@@ -1050,7 +1050,7 @@ pub(super) fn plan_file_with_store(
                     continue;
                 }
             }
-            GraphOp::AddNode { node } => node.file_path = Some(rel.to_owned()),
+            GraphOp::AddNode { node } => node.file_path = Some(ket_core::SharedStr::new(rel)),
             _ => {}
         }
         ops.push(op);
@@ -1275,8 +1275,8 @@ fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
                     let is_span = node.is_span_indexed();
                     batch.ops.push(GraphOp::MoveNode {
                         node_id: old.id.clone(),
-                        target_module: node.module.clone(),
-                        target_file_path: node.file_path.clone(),
+                        target_module: node.module.to_string(),
+                        target_file_path: node.file_path.as_deref().map(str::to_owned),
                     });
                     if old.kind == NodeKind::Asset {
                         if old.name != node.name {
@@ -1405,12 +1405,12 @@ fn contains_ident_token(haystack: &str, ident: &str) -> bool {
 }
 
 fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
-    let mut refs = BTreeSet::new();
+    let mut refs: BTreeSet<NodeId> = BTreeSet::new();
     match op {
         GraphOp::AddNode { node } => {
             for edge in &node.edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             for id in extract_span_refs(&node.symbol_spans) {
@@ -1427,7 +1427,7 @@ fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
         } => {
             for edge in new_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = new_symbol_spans {
@@ -1444,7 +1444,7 @@ fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
         } => {
             for edge in new_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = new_symbol_spans {
@@ -1464,7 +1464,7 @@ fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
         } => {
             for edge in unified_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = unified_symbol_spans {
@@ -1539,7 +1539,7 @@ fn synthesize_pinned_assumptions(
                             .get_node(&edge.to)
                             .is_none_or(|live_c| live_c.name != old_callee.name);
                         if vanished_or_renamed && contains_ident_token(body, &old_callee.name) {
-                            referenced.insert(edge.to.clone());
+                            referenced.insert(edge.to.to_string());
                         }
                     }
                 }
@@ -2095,7 +2095,7 @@ pub fn land_human_lens_with_options(
                         let merged_path = request["nodeId"]
                             .as_str()
                             .and_then(|id| server.repo.graph.get_node(id))
-                            .and_then(|n| n.file_path.clone());
+                            .and_then(|n| n.file_path.as_deref().map(str::to_owned));
                         drop(lock);
                         let resolved = server.submit_clean_resolution(daemon, &key, request, &code);
                         lock = server.lock_current()?;

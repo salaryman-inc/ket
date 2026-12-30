@@ -1227,7 +1227,7 @@ pub fn first_protected_witness_violation(
         if let GraphOp::AddNode { node } = op {
             if let Some(ref fp) = node.file_path {
                 if matches_protected_witness(patterns, fp) {
-                    return Some(fp.clone());
+                    return Some(fp.as_str().to_owned());
                 }
             }
             if matches_protected_witness(patterns, &node.name) {
@@ -3560,13 +3560,13 @@ mod tests {
             let mut edges = Vec::new();
             if h_net {
                 edges.push(Edge {
-                    to: "ext_net".to_string(),
+                    to: "ext_net".into(),
                     kind: EdgeKind::EffectNet,
                 });
             }
             if h_db {
                 edges.push(Edge {
-                    to: "ext_db".to_string(),
+                    to: "ext_db".into(),
                     kind: EdgeKind::EffectDb,
                 });
             }
@@ -3738,13 +3738,13 @@ mod tests {
             let mut edges = Vec::new();
             if h_net {
                 edges.push(Edge {
-                    to: "ext_net".to_string(),
+                    to: "ext_net".into(),
                     kind: EdgeKind::EffectNet,
                 });
             }
             if h_db {
                 edges.push(Edge {
-                    to: "ext_db".to_string(),
+                    to: "ext_db".into(),
                     kind: EdgeKind::EffectDb,
                 });
             }
@@ -3781,7 +3781,7 @@ mod tests {
             node_id: "fn_edge".to_string(),
             new_body: "body".to_string(),
             new_edges: vec![Edge {
-                to: "fn_a".to_string(),
+                to: "fn_a".into(),
                 kind: EdgeKind::Calls,
             }],
             new_symbol_spans: None,
@@ -3910,11 +3910,11 @@ mod tests {
     fn make_node(id: &str, module: &str, name: &str) -> ket_core::SemanticNode {
         ket_core::SemanticNode {
             id: id.to_string(),
-            module: module.to_string(),
+            module: module.into(),
             kind: ket_core::NodeKind::Function,
             name: name.to_string(),
-            language: "ts".to_string(),
-            file_path: Some(format!("{module}.ts")),
+            language: "ts".into(),
+            file_path: Some(format!("{module}.ts").into()),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -3928,7 +3928,7 @@ mod tests {
             },
             body: format!("export function {name}() {{}}"),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
@@ -3944,7 +3944,7 @@ mod tests {
             start: 0,
             end: 1,
             target: ket_core::SymbolRefTarget::Node {
-                node_id: node_id.to_string(),
+                node_id: node_id.into(),
             },
             kind: ket_core::SymbolSpanKind::TypeReference,
             binding_mode: ket_core::SpanBindingMode::Direct,
@@ -4013,11 +4013,11 @@ mod tests {
         let mut genesis_removed = make_node("fn_gen_del", "vault", "genDel");
         genesis_removed.edges = vec![
             Edge {
-                to: "fn_callee".to_string(),
+                to: "fn_callee".into(),
                 kind: EdgeKind::Calls,
             },
             Edge {
-                to: "iface_store".to_string(),
+                to: "iface_store".into(),
                 kind: EdgeKind::Implements,
             },
         ];

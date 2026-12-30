@@ -1040,12 +1040,17 @@ impl TsStagedParse {
                 }
             }
             external_imports.push(ExternalImport {
-                specifier: imp.specifier.clone(),
-                clause: imp.clause.clone(),
+                specifier: ket_core::SharedStr::new(&imp.specifier),
+                clause: ket_core::SharedStr::new(&imp.clause),
                 is_type_only: imp.is_type_only,
             });
         }
 
+        let shared_module = ket_core::SharedStr::new(module);
+        let shared_lang = ket_core::SharedStr::new("ts");
+        let shared_file_path = Some(ket_core::SharedStr::new(rel));
+        let shared_directive = parsed.directive.as_deref().map(ket_core::SharedStr::new);
+        let shared_ext_imports = ket_core::SharedExternalImports::from(external_imports);
         let header_end_floor = parsed.header_end_floor;
         let local_map = self.mod_lookup.get(module);
         let mut nodes = Vec::with_capacity(parsed.decls.len());
@@ -1073,12 +1078,12 @@ impl TsStagedParse {
             offsets.push((d.start_offset, d.end_offset));
             nodes.push(SemanticNode {
                 id: self_id,
-                module: module.to_owned(),
+                module: shared_module.clone(),
                 kind: d.kind,
                 name: d.name,
-                language: "ts".to_string(),
-                file_path: Some(rel.to_owned()),
-                directive: parsed.directive.clone(),
+                language: shared_lang.clone(),
+                file_path: shared_file_path.clone(),
+                directive: shared_directive.clone(),
                 order_rank: Some(d.order_rank),
                 leading_trivia: d.leading_trivia,
                 previous_names: vec![],
@@ -1087,7 +1092,7 @@ impl TsStagedParse {
                 contract,
                 body: d.text,
                 edges,
-                external_imports: external_imports.clone(),
+                external_imports: shared_ext_imports.clone(),
                 symbol_spans,
                 span_indexed: true,
                 assumptions: vec![],
@@ -1472,7 +1477,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
             files_ingested: ts_files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,
-            modules: modules.into_iter().collect(),
+            modules: modules.into_iter().map(|m| m.to_string()).collect(),
         })
     }
 
@@ -1536,7 +1541,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                                 .into_iter()
                                 .find(|n| n.language == "ts" && n.kind != NodeKind::Asset)
                         });
-                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 });
 
             for b in bound {
@@ -1557,7 +1562,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         .any(|e| e.to == tauri_node.id && e.kind == EdgeKind::UsesResource)
                     {
                         edges.push(Edge {
-                            to: tauri_node.id.clone(),
+                            to: ket_core::SharedStr::new(&tauri_node.id),
                             kind: EdgeKind::UsesResource,
                         });
                     }
@@ -1569,7 +1574,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                     bound_symbols.push(BoundSymbol {
                         identifier: format!("invoke(\"{cmd}\")"),
                         resolved_node_id: tauri_node.id.clone(),
-                        resolved_module: tauri_node.module.clone(),
+                        resolved_module: tauri_node.module.to_string(),
                         edge_kind: EdgeKind::UsesResource,
                     });
                 }
@@ -1677,13 +1682,13 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
-                        module: input.module.clone(),
+                        module: ket_core::SharedStr::new(&input.module),
                         kind: d.kind,
                         name: d.name,
-                        language: "ts".to_string(),
+                        language: ket_core::SharedStr::new("ts"),
                         file_path: sibling
                             .and_then(|s| s.file_path.clone())
-                            .or_else(|| Some(format!("{}.ts", input.module))),
+                            .or_else(|| Some(ket_core::SharedStr::from(format!("{}.ts", input.module)))),
                         directive: sibling.and_then(|s| s.directive.clone()),
                         order_rank: None,
                         leading_trivia: d.leading_trivia,
@@ -1693,7 +1698,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         contract: new_contract,
                         body: d.text,
                         edges,
-                        external_imports: vec![],
+                        external_imports: ket_core::SharedExternalImports::default(),
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
@@ -1739,7 +1744,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
             let canonical_path = format!("{}.ts", module.replace("__", "/"));
             let exact_path = raw_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| canonical_path.clone());
             if let Some(preserved_code) =
                 try_project_incremental_ts_module(graph, module, &exact_path, &raw_nodes)?
@@ -1756,7 +1761,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
             let ordered = graph.order_module_nodes(&raw_nodes);
             let exact_path = ordered
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| canonical_path.clone());
             let directive = ordered.iter().find_map(|n| n.directive.clone());
 
@@ -1771,8 +1776,8 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         {
                             let target_fp = target
                                 .file_path
-                                .clone()
-                                .unwrap_or_else(|| format!("{}.ts", target.module));
+                                .as_deref()
+                                .map_or_else(|| format!("{}.ts", target.module), str::to_owned);
                             let target_mod_all_body_only = graph
                                 .get_nodes_by_module(&target.module)
                                 .into_iter()

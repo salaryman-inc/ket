@@ -5,7 +5,7 @@ use crate::checkpoint_codec::{
     decode_compact_checkpoint, encode_compact_checkpoint, is_compact_checkpoint_bytes,
 };
 use crate::object_pack::{
-    build_and_write_object_pack, is_valid_sha384_hex, ObjectPackIndex,
+    build_and_write_object_pack, is_valid_sha384_hex, ObjectPackIndex, PackHeaderMode,
 };
 use crate::object_store::{validate_checkpoint_label, CheckpointPrefixCache, FrontierCheckpoint};
 use crate::workspace::{LocalLensManifest, PersistedKetConfig, WorkspaceState};
@@ -1425,7 +1425,7 @@ fn pack_live_loose_public_objects(
     }
 
     let node_refs: Vec<&SemanticNode> = loose_public.iter().map(|(_, _, n)| n).collect();
-    let written = build_and_write_object_pack(&packs_dir, &node_refs)?;
+    let written = build_and_write_object_pack(&packs_dir, &node_refs, PackHeaderMode::None)?;
     let pack_path = packs_dir.join(format!("{}.kpack", written.pack_id));
     let verified = ObjectPackIndex::open(&pack_path, &written.pack_id)?;
     let packed_set: BTreeSet<String> = verified.blob_hashes_hex().into_iter().collect();

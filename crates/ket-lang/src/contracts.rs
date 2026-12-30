@@ -596,10 +596,10 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
             }
             let route_node = SemanticNode {
                 id: route_id.clone(),
-                module: "__openapi__".to_string(),
+                module: "__openapi__".into(),
                 kind: NodeKind::HttpRoute,
                 name: format!("{} {}", route.method, route.path),
-                language: "openapi".to_string(),
+                language: "openapi".into(),
                 file_path: None,
                 directive: None,
                 order_rank: None,
@@ -617,7 +617,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                     route.source_path, route.signature
                 ),
                 edges: vec![],
-                external_imports: vec![],
+                external_imports: ket_core::SharedExternalImports::empty(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
@@ -630,7 +630,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
             added_edges.push((
                 route.source_asset_id.clone(),
                 Edge {
-                    to: route_id,
+                    to: route_id.into(),
                     kind: EdgeKind::Implements,
                 },
             ));
@@ -684,7 +684,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                     local_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: target_id.clone(),
+                            to: target_id.as_str().into(),
                             kind: EdgeKind::Implements,
                         },
                     ));
@@ -707,7 +707,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                     local_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: target_id.clone(),
+                            to: target_id.as_str().into(),
                             kind: EdgeKind::Implements,
                         },
                     ));
@@ -728,7 +728,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                     local_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: target_id.clone(),
+                            to: target_id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
@@ -1020,10 +1020,10 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             );
             let table_node = SemanticNode {
                 id: tbl_id.clone(),
-                module: "__schema__".to_string(),
+                module: "__schema__".into(),
                 kind: NodeKind::DbTable,
                 name: tbl.table_name.clone(),
-                language: tbl.dialect.to_string(),
+                language: tbl.dialect.into(),
                 file_path: None,
                 directive: None,
                 order_rank: None,
@@ -1041,7 +1041,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 },
                 body: format!("DB Table Contract ({})\n{tbl_sig}", tbl.source_path),
                 edges: vec![],
-                external_imports: vec![],
+                external_imports: ket_core::SharedExternalImports::empty(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
@@ -1054,7 +1054,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             added_edges.push((
                 tbl.source_asset_id.clone(),
                 Edge {
-                    to: tbl_id.clone(),
+                    to: tbl_id.as_str().into(),
                     kind: EdgeKind::Implements,
                 },
             ));
@@ -1068,10 +1068,10 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 );
                 let col_node = SemanticNode {
                     id: col_id.clone(),
-                    module: "__schema__".to_string(),
+                    module: "__schema__".into(),
                     kind: NodeKind::DbColumn,
                     name: format!("{}.{col_name}", tbl.table_name),
-                    language: tbl.dialect.to_string(),
+                    language: tbl.dialect.into(),
                     file_path: None,
                     directive: None,
                     order_rank: None,
@@ -1090,10 +1090,10 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     },
                     body: format!("DB Column Contract ({})\n{col_sig}", tbl.source_path),
                     edges: vec![Edge {
-                        to: tbl_id.clone(),
+                        to: tbl_id.as_str().into(),
                         kind: EdgeKind::Reads,
                     }],
-                    external_imports: vec![],
+                    external_imports: ket_core::SharedExternalImports::empty(),
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
@@ -1106,7 +1106,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                 added_edges.push((
                     tbl.source_asset_id.clone(),
                     Edge {
-                        to: col_id,
+                        to: col_id.into(),
                         kind: EdgeKind::Implements,
                     },
                 ));
@@ -1204,7 +1204,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             added_edges.push((
                 node.id.clone(),
                 Edge {
-                    to: tbl.node.id.clone(),
+                    to: tbl.node.id.as_str().into(),
                     kind: EdgeKind::UsesResource,
                 },
             ));
@@ -1221,7 +1221,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     added_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: col_node.id.clone(),
+                            to: col_node.id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
@@ -1373,10 +1373,10 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
             };
             let res_node = SemanticNode {
                 id: id.clone(),
-                module: "__graphql__".to_string(),
+                module: "__graphql__".into(),
                 kind,
                 name: display_name,
-                language: "graphql".to_string(),
+                language: "graphql".into(),
                 file_path: None,
                 directive: None,
                 order_rank: None,
@@ -1394,7 +1394,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 },
                 body: format!("GraphQL Contract ({})\n{}", item.source_path, item.signature),
                 edges: vec![],
-                external_imports: vec![],
+                external_imports: ket_core::SharedExternalImports::empty(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],
@@ -1407,7 +1407,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
             added_edges.push((
                 item.source_asset_id.clone(),
                 Edge {
-                    to: id,
+                    to: id.into(),
                     kind: EdgeKind::Implements,
                 },
             ));
@@ -1498,7 +1498,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                         local_edges.push((
                             node.id.clone(),
                             Edge {
-                                to: op_node.id.clone(),
+                                to: op_node.id.as_str().into(),
                                 kind: EdgeKind::Implements,
                             },
                         ));
@@ -1562,7 +1562,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                         local_edges.push((
                             node.id.clone(),
                             Edge {
-                                to: op_node.id.clone(),
+                                to: op_node.id.as_str().into(),
                                 kind: EdgeKind::UsesResource,
                             },
                         ));
@@ -1583,7 +1583,7 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                         local_edges.push((
                             node.id.clone(),
                             Edge {
-                                to: type_node.id.clone(),
+                                to: type_node.id.as_str().into(),
                                 kind: EdgeKind::UsesResource,
                             },
                         ));
@@ -1717,13 +1717,13 @@ pub fn bind_polyglot_resource_refs(
     let mut push_ref = |identifier: String, target: &SemanticNode, kind: EdgeKind| {
         if !edges.iter().any(|e| e.to == target.id && e.kind == kind) {
             edges.push(Edge {
-                to: target.id.clone(),
+                to: target.id.as_str().into(),
                 kind: kind.clone(),
             });
             bound.push(BoundSymbol {
                 identifier,
                 resolved_node_id: target.id.clone(),
-                resolved_module: target.module.clone(),
+                resolved_module: target.module.as_str().to_owned(),
                 edge_kind: kind,
             });
         }

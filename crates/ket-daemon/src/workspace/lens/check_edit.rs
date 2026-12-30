@@ -592,7 +592,7 @@ pub fn refresh_lens_conflicts_sidecar(
     }
     for sup in &server.repo.active_superpositions {
         if let Some(ref fp) = sup.base.file_path {
-            candidates.insert(fp.clone());
+            candidates.insert(fp.to_string());
         } else {
             for (rel, nodes) in &manifest.base_file_nodes {
                 if nodes.contains_key(&sup.node_id) {
@@ -687,7 +687,10 @@ fn op_matches_live_node(op: &GraphOp, live: &SemanticNode, live_graph: &Semantic
             target_module,
             target_file_path,
             ..
-        } => live.module == *target_module && live.file_path == *target_file_path,
+        } => {
+            live.module == *target_module
+                && live.file_path.as_deref() == target_file_path.as_deref()
+        }
         GraphOp::AddNode { node } => {
             live.name == node.name
                 && live.contract == node.contract
@@ -738,7 +741,7 @@ fn build_concurrent_warning(
             live_signature: None,
             base_name: Some(base.name.clone()),
             live_name: None,
-            base_module: Some(base.module.clone()),
+            base_module: Some(base.module.to_string()),
             live_module: None,
             competing_patch,
             detail: format!("symbol was deleted on live Frontier {live_frontier}"),
@@ -776,20 +779,20 @@ fn build_concurrent_warning(
         live_signature: sig_changed.then(|| live.contract.signature.clone()),
         base_name: (base.name != live.name).then(|| base.name.clone()),
         live_name: (base.name != live.name).then(|| live.name.clone()),
-        base_module: (base.module != live.module).then(|| base.module.clone()),
-        live_module: (base.module != live.module).then(|| live.module.clone()),
+        base_module: (base.module != live.module).then(|| base.module.to_string()),
+        live_module: (base.module != live.module).then(|| live.module.to_string()),
         competing_patch,
         detail,
     })
 }
 
 fn collect_referenced_node_ids(op: &GraphOp, assumes: &[Assumption]) -> BTreeSet<NodeId> {
-    let mut refs = BTreeSet::new();
+    let mut refs: BTreeSet<NodeId> = BTreeSet::new();
     match op {
         GraphOp::AddNode { node } => {
             for edge in &node.edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             for id in extract_span_refs(&node.symbol_spans) {
@@ -806,7 +809,7 @@ fn collect_referenced_node_ids(op: &GraphOp, assumes: &[Assumption]) -> BTreeSet
         } => {
             for edge in new_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = new_symbol_spans {
@@ -823,7 +826,7 @@ fn collect_referenced_node_ids(op: &GraphOp, assumes: &[Assumption]) -> BTreeSet
         } => {
             for edge in new_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = new_symbol_spans {
@@ -843,7 +846,7 @@ fn collect_referenced_node_ids(op: &GraphOp, assumes: &[Assumption]) -> BTreeSet
         } => {
             for edge in unified_edges {
                 if !edge.to.starts_with("effect:") {
-                    refs.insert(edge.to.clone());
+                    refs.insert(edge.to.to_string());
                 }
             }
             if let Some(spans) = unified_symbol_spans {
@@ -1069,7 +1072,7 @@ where
                                             base_name: None,
                                             live_name: Some(live.name.clone()),
                                             base_module: None,
-                                            live_module: Some(live.module.clone()),
+                                            live_module: Some(live.module.to_string()),
                                             competing_patch: node_provenance
                                                 .get(&live.id)
                                                 .cloned(),
@@ -1127,7 +1130,10 @@ where
                                         callee_node_id: callee_id.clone(),
                                         callee_symbol: format_symbol(base_callee),
                                         callee_name: base_callee.name.clone(),
-                                        callee_file_path: base_callee.file_path.clone(),
+                                        callee_file_path: base_callee
+                                            .file_path
+                                            .as_deref()
+                                            .map(str::to_owned),
                                         referenced_by: Vec::new(),
                                         base_frontier: eff_base.clone(),
                                         live_frontier: live_frontier.to_owned(),
@@ -1171,8 +1177,9 @@ where
                                             callee_name: live_c.name.clone(),
                                             callee_file_path: live_c
                                                 .file_path
-                                                .clone()
-                                                .or_else(|| base_callee.file_path.clone()),
+                                                .as_deref()
+                                                .or(base_callee.file_path.as_deref())
+                                                .map(str::to_owned),
                                             referenced_by: Vec::new(),
                                             base_frontier: eff_base.clone(),
                                             live_frontier: live_frontier.to_owned(),

@@ -466,11 +466,11 @@ fn opaque_scope_hides_names_paths_contracts_and_passes_zero_key_fsck() {
     let stealth_node = SemanticNode {
         id: "fn_stealth_secretKernel".to_string(),
         kind: NodeKind::Function,
-        module: "stealth_project".to_string(),
+        module: "stealth_project".into(),
         name: "secretKernel".to_string(),
         previous_names: vec![],
-        language: "ts".to_string(),
-        file_path: Some("stealth/kernel.ts".to_string()),
+        language: "ts".into(),
+        file_path: Some("stealth/kernel.ts".into()),
         directive: None,
         order_rank: None,
         leading_trivia: None,
@@ -484,7 +484,7 @@ fn opaque_scope_hides_names_paths_contracts_and_passes_zero_key_fsck() {
         body: "export function secretKernel(seed: number): number { return seed * 31337; }"
             .to_string(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],

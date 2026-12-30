@@ -2317,7 +2317,7 @@ pub fn expand_local_closure_with_completeness(
                 }
             }
 
-            if needs_full_lang && expanded_full_langs.insert(node.language.clone()) {
+            if needs_full_lang && expanded_full_langs.insert(node.language.as_str().to_owned()) {
                 let mut full_nodes = BTreeSet::new();
                 collect_all_nodes_for_language_group(graph, &node.language, &mut full_nodes);
                 for fid in full_nodes {
@@ -2823,7 +2823,7 @@ mod tests {
             },
             body: "def leaf() -> int:\n    return 1".into(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![SymbolSpanRef {
                 start: 4,
                 end: 8,
@@ -2861,7 +2861,7 @@ mod tests {
                 to: "leaf".into(),
                 kind: EdgeKind::Calls,
             }],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![
                 SymbolSpanRef {
                     start: 4,
@@ -3048,7 +3048,7 @@ mod tests {
                 kind: NodeKind::Function,
                 name: name.into(),
                 language: "ts".into(),
-                file_path: Some(format!("src/{module}.ts")),
+                file_path: Some(format!("src/{module}.ts").into()),
                 directive: None,
                 order_rank: None,
                 leading_trivia: None,
@@ -3062,7 +3062,7 @@ mod tests {
                 },
                 body: body.into(),
                 edges: vec![],
-                external_imports: imports,
+                external_imports: imports.into(),
                 symbol_spans: vec![],
                 span_indexed: true,
                 assumptions: vec![],

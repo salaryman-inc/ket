@@ -130,7 +130,7 @@ pub(crate) fn attach_ts_source_layouts(
     let mut used_ids = BTreeSet::new();
     for n in nodes.iter() {
         for e in &n.edges {
-            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(&e.to) {
+            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(e.to.as_str()) {
                 if target_mod != module {
                     used_ids.insert(id.clone());
                 }
@@ -159,15 +159,15 @@ pub(crate) fn attach_ts_source_layouts(
             (imp.local_name != imp.imported_name).then(|| imp.local_name.clone())
         };
         dep_set.insert(SourceImportDep {
-            node_id: id.clone(),
-            module: target_mod.clone(),
-            file_path: Some(fp.clone()),
+            node_id: ket_core::SharedStr::new(id),
+            module: ket_core::SharedStr::new(target_mod),
+            file_path: Some(ket_core::SharedStr::new(fp)),
             name: sym_name.clone(),
             kind: kind.clone(),
             used: used_ids.contains(id),
             target_is_body_only: false,
             local_name: alias,
-            specifier: Some(imp.specifier.clone()),
+            specifier: Some(ket_core::SharedStr::new(&imp.specifier)),
             is_type_only: imp.is_type_only,
             is_default: imp.is_default,
         });
@@ -210,10 +210,11 @@ pub(crate) fn attach_ts_source_layouts(
     };
 
     let file_header = source[..header_end].to_string();
-    let header_sep = source[header_end..attached_starts[0]].to_string();
-    let file_suffix = source[offsets[total - 1].1..].to_string();
+    let header_sep = ket_core::SharedStr::new(&source[header_end..attached_starts[0]]);
+    let file_suffix = ket_core::SharedStr::new(&source[offsets[total - 1].1..]);
 
-    let module_node_ids: Vec<NodeId> = nodes.iter().map(|n| n.id.clone()).collect();
+    let module_node_ids: Vec<ket_core::SharedStr> =
+        nodes.iter().map(|n| ket_core::SharedStr::new(&n.id)).collect();
     let node_refs: Vec<&SemanticNode> = nodes.iter().collect();
     let projection_digest = compute_module_projection_digest(&node_refs);
 
@@ -234,8 +235,8 @@ pub(crate) fn attach_ts_source_layouts(
                 file_header: Some(file_header.clone()),
                 header_sep: Some(header_sep.clone()),
                 file_suffix: Some(file_suffix.clone()),
-                module: Some(module.to_owned()),
-                file_path: Some(rel.to_owned()),
+                module: Some(node.module.clone()),
+                file_path: node.file_path.clone().or_else(|| Some(ket_core::SharedStr::new(rel))),
                 module_node_ids: module_node_ids.clone(),
                 import_deps: import_deps.clone(),
                 projection_digest: Some(projection_digest.clone()),
@@ -1296,7 +1297,7 @@ fn try_project_legacy_pr321_ts(
                 && target.module != module
             {
                 current_used_deps.insert(SourceImportDep {
-                    node_id: target.id.clone(),
+                    node_id: ket_core::SharedStr::new(&target.id),
                     module: target.module.clone(),
                     file_path: target.file_path.clone(),
                     name: target.name.clone(),
@@ -1325,7 +1326,7 @@ fn try_project_legacy_pr321_ts(
                     && target.module != module
                 {
                     current_used_deps.insert(SourceImportDep {
-                        node_id: target.id.clone(),
+                        node_id: ket_core::SharedStr::new(&target.id),
                         module: target.module.clone(),
                         file_path: target.file_path.clone(),
                         name: target.name.clone(),
@@ -1377,8 +1378,10 @@ fn try_project_legacy_pr321_ts(
                         && n.body.is_char_boundary(span.end)
                         && &n.body[span.start..span.end] != target.name.as_str()
                     {
-                        preserved_aliases
-                            .insert(node_id.clone(), n.body[span.start..span.end].to_string());
+                        preserved_aliases.insert(
+                            node_id.to_string(),
+                            n.body[span.start..span.end].to_string(),
+                        );
                     }
                 }
             }
@@ -1583,7 +1586,7 @@ pub(crate) fn try_project_incremental_ts_module(
             any_import_change = true;
             break;
         };
-        let now_used = current_targets.contains_key(&dep.node_id);
+        let now_used = current_targets.contains_key(dep.node_id.as_str());
         let name_changed = if dep.is_default {
             !target.is_default_export
         } else {
@@ -1629,7 +1632,7 @@ pub(crate) fn try_project_incremental_ts_module(
                 continue;
             }
             if let Some(target) = graph.get_node(&dep.node_id) {
-                let now_used = current_targets.contains_key(&dep.node_id);
+                let now_used = current_targets.contains_key(dep.node_id.as_str());
                 let removed = target.module == module
                     || (dep.used && !now_used)
                     || (!dep.used
@@ -1655,7 +1658,7 @@ pub(crate) fn try_project_incremental_ts_module(
                 dep.name.clone()
             };
             let key = TsImportKey {
-                specifier: spec.clone(),
+                specifier: spec.to_string(),
                 imported_name: imported_key_name,
                 local_name: orig_local.clone(),
                 is_default: dep.is_default,
@@ -1668,7 +1671,7 @@ pub(crate) fn try_project_incremental_ts_module(
             if t.language != "ts" {
                 return Ok(None);
             }
-            let now_used = current_targets.contains_key(&dep.node_id);
+            let now_used = current_targets.contains_key(dep.node_id.as_str());
             if t.module == module || (dep.used && !now_used) {
                 actions.insert(key, TsSpecAction::Remove);
                 continue;
@@ -1678,14 +1681,14 @@ pub(crate) fn try_project_incremental_ts_module(
                 continue;
             }
 
-            if !covered_target_ids.insert(dep.node_id.clone()) {
-                multi_binding_ids.insert(dep.node_id.clone());
+            if !covered_target_ids.insert(dep.node_id.to_string()) {
+                multi_binding_ids.insert(dep.node_id.to_string());
             }
 
             let target_fp = t
                 .file_path
-                .clone()
-                .unwrap_or_else(|| format!("{}.ts", t.module.replace("__", "/")));
+                .as_deref()
+                .map_or_else(|| format!("{}.ts", t.module.replace("__", "/")), str::to_owned);
 
             if t.module != dep.module || t.file_path != dep.file_path {
                 let new_spec = style.format_relative_specifier(exact_path, &target_fp);
@@ -1701,7 +1704,7 @@ pub(crate) fn try_project_incremental_ts_module(
                     None
                 };
                 if let Some(ref alias) = new_alias {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(
                     key,
@@ -1715,17 +1718,17 @@ pub(crate) fn try_project_incremental_ts_module(
                 );
             } else if dep.is_default {
                 if t.is_default_export {
-                    preserved_local_names.insert(dep.node_id.clone(), orig_local);
+                    preserved_local_names.insert(dep.node_id.to_string(), orig_local);
                     actions.insert(key, TsSpecAction::Keep);
                 } else {
-                    let new_spec = spec.clone();
+                    let new_spec = spec.to_string();
                     let new_alias = if orig_local == t.name {
                         None
                     } else {
                         Some(orig_local)
                     };
                     if let Some(ref alias) = new_alias {
-                        preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                        preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                     }
                     actions.insert(
                         key,
@@ -1748,7 +1751,7 @@ pub(crate) fn try_project_incremental_ts_module(
                     None
                 };
                 if let Some(ref alias) = keep_alias {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(
                     key,
@@ -1759,7 +1762,7 @@ pub(crate) fn try_project_incremental_ts_module(
                 );
             } else {
                 if let Some(ref alias) = dep.local_name {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
                 actions.insert(key, TsSpecAction::Keep);
             }
@@ -1778,8 +1781,8 @@ pub(crate) fn try_project_incremental_ts_module(
                 bound_names.insert(target.name.clone());
                 let target_fp = target
                     .file_path
-                    .clone()
-                    .unwrap_or_else(|| format!("{}.ts", target.module.replace("__", "/")));
+                    .as_deref()
+                    .map_or_else(|| format!("{}.ts", target.module.replace("__", "/")), str::to_owned);
                 let spec = style.format_relative_specifier(exact_path, &target_fp);
                 new_imports.push(NewTsImportItem {
                     specifier: spec,
@@ -1814,7 +1817,7 @@ pub(crate) fn try_project_incremental_ts_module(
         for dep in &head_layout.import_deps {
             if let Some(ref alias) = dep.local_name {
                 if deps_by_node.get(dep.node_id.as_str()).map_or(0, Vec::len) == 1 {
-                    preserved_local_names.insert(dep.node_id.clone(), alias.clone());
+                    preserved_local_names.insert(dep.node_id.to_string(), alias.clone());
                 }
             }
         }

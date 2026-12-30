@@ -6,6 +6,7 @@ pub mod diff;
 pub use diff::{diff_frontiers, SemanticFrontierDiff};
 pub mod graph;
 pub mod info_flow;
+pub mod intern;
 pub mod merkle;
 pub mod migration;
 pub mod path_safety;
@@ -43,13 +44,14 @@ pub use finality::{
 };
 pub use graph::{
     compute_module_projection_digest, compute_node_projection_digest, extract_contract_refs,
-    extract_node_refs, extract_span_refs, extract_template_refs, format_contract_summary,
-    hash_body, hash_contract, normalize_self_spans, normalize_ws_with_spans, prehash_semantic_node,
-    prehash_semantic_node_with_digest, remap_source_layout, remap_symbol_spans,
-    render_contract_signature, render_contract_signature_meta,
-    render_contract_signature_normalized, render_node_body, render_span_indexed,
-    render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
-    visit_template_refs, GraphAuxMeta, GraphIndexBacking, SemanticGraph,
+    extract_node_refs, extract_node_refs_shared, extract_span_refs, extract_template_refs,
+    format_contract_summary, hash_body, hash_contract, hash_contract_bytes, normalize_self_spans,
+    normalize_ws_with_spans, prehash_semantic_node, prehash_semantic_node_with_digest,
+    remap_source_layout, remap_symbol_spans, render_contract_signature,
+    render_contract_signature_meta, render_contract_signature_normalized, render_node_body,
+    render_span_indexed, render_variant_body, resolve_template, visit_contract_refs,
+    visit_graph_op_refs, visit_node_refs, visit_template_refs, GraphAuxMeta, GraphIndexBacking,
+    SemanticGraph,
 };
 pub use info_flow::{
     format_info_flow_violations, is_private_lens_meta, is_private_lens_node, is_private_lens_scope,
@@ -59,6 +61,10 @@ pub use info_flow::{
     InfoFlowViolation, InfoFlowViolationKind, OversizedBlobMode,
     DEFAULT_GIT_EXPORT_MAX_BLOB_BYTES, PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE,
     PRIVATE_LENS_MODULE_PREFIX,
+};
+pub use intern::{
+    ArenaSpan, CompactStrArena, CompactStrArenaBuilder, InternerStats, NodeInternerStats,
+    ScopedNodeInterner, ScopedStringInterner, SharedExternalImports, SharedStr,
 };
 pub use merkle::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
@@ -104,10 +110,10 @@ mod tests {
     fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         SemanticNode {
             id: id.to_string(),
-            module: module.to_string(),
+            module: module.into(),
             kind: NodeKind::Function,
             name: name.to_string(),
-            language: "ts".to_string(),
+            language: "ts".into(),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -122,7 +128,7 @@ mod tests {
             },
             body: body.to_string(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: crate::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
@@ -449,7 +455,7 @@ mod tests {
                         GraphOp::SetProjection {
                             node_id: nid.to_string(),
                             projection: NodeProjection {
-                                file_path: Some(format!("{nm}.ts")),
+                                file_path: Some(format!("{nm}.ts").into()),
                                 ..NodeProjection::default()
                             },
                         },
@@ -618,14 +624,14 @@ mod tests {
             g.add_edge(
                 "a",
                 Edge {
-                    to: "b".to_string(),
+                    to: "b".into(),
                     kind: EdgeKind::Calls,
                 },
             );
             g.add_edge(
                 "b",
                 Edge {
-                    to: "c".to_string(),
+                    to: "c".into(),
                     kind: EdgeKind::Calls,
                 },
             );
@@ -633,7 +639,7 @@ mod tests {
                 g.add_edge(
                     "b",
                     Edge {
-                        to: "ext_net".to_string(),
+                        to: "ext_net".into(),
                         kind: EdgeKind::EffectNet,
                     },
                 );
@@ -642,7 +648,7 @@ mod tests {
                 g.add_edge(
                     "c",
                     Edge {
-                        to: "ext_net".to_string(),
+                        to: "ext_net".into(),
                         kind: EdgeKind::EffectNet,
                     },
                 );
@@ -650,7 +656,7 @@ mod tests {
             g.add_edge(
                 "unused",
                 Edge {
-                    to: "ext_net".to_string(),
+                    to: "ext_net".into(),
                     kind: EdgeKind::EffectNet,
                 },
             );
@@ -734,13 +740,13 @@ mod tests {
 
             let mut n1 = make_fn("n1", "m1", "init1", "b0");
             n1.contract.signature = "s0".to_string();
-            n1.file_path = Some("m1.ts".to_string());
+            n1.file_path = Some("m1.ts".into());
             let mut n2 = make_fn("n2", "m2", "init2", "b0");
             n2.contract.signature = "s0".to_string();
-            n2.file_path = Some("m2.ts".to_string());
+            n2.file_path = Some("m2.ts".into());
             let mut n3 = make_fn("n3", new_mod, &format!("extra_{idx}"), "");
             n3.contract.signature = String::new();
-            n3.file_path = Some(add_fp);
+            n3.file_path = Some(add_fp.into());
             let base = SemanticGraph::new([n1, n2]);
             let patches = vec![
                 make_patch(
@@ -778,7 +784,7 @@ mod tests {
                     vec![GraphOp::SetProjection {
                         node_id: "n2".to_string(),
                         projection: NodeProjection {
-                            file_path: Some(proj_fp),
+                            file_path: Some(proj_fp.into()),
                             ..NodeProjection::default()
                         },
                     }],
@@ -893,7 +899,7 @@ mod tests {
             );
             if i > 0 && i % 50 != 0 {
                 node.edges.push(Edge {
-                    to: format!("fn_{}", i - 1),
+                    to: format!("fn_{}", i - 1).into(),
                     kind: EdgeKind::Calls,
                 });
             }
@@ -1311,7 +1317,7 @@ mod tests {
                 node_id: "fn_main".to_string(),
                 new_body: "export function @{self}() { return helper(); }".to_string(),
                 new_edges: vec![Edge {
-                    to: "fn_helper".to_string(),
+                    to: "fn_helper".into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
@@ -1625,11 +1631,11 @@ mod tests {
         let mut n_c = make_fn("n_c", "m", "c", "3");
         let n_d = make_fn("n_d", "m", "d", "4");
         n_b.edges.push(Edge {
-            to: "n_a".to_string(),
+            to: "n_a".into(),
             kind: EdgeKind::Calls,
         });
         n_c.edges.push(Edge {
-            to: "n_b".to_string(),
+            to: "n_b".into(),
             kind: EdgeKind::Calls,
         });
         n_a.body = "return 1;".to_string();
@@ -1721,7 +1727,7 @@ mod tests {
             let mut n = make_fn(&format!("n_{i}"), "m", &format!("f_{i}"), "1");
             if i % 4 != 0 {
                 n.edges.push(Edge {
-                    to: format!("n_{}", i - 1),
+                    to: format!("n_{}", i - 1).into(),
                     kind: EdgeKind::Calls,
                 });
             }
@@ -1810,7 +1816,7 @@ mod tests {
         let mut n1 = make_fn("n1", "m0", "f1", "1");
         let n2 = make_fn("n2", "m1", "f2", "2");
         n1.edges.push(Edge {
-            to: "n0".to_string(),
+            to: "n0".into(),
             kind: EdgeKind::Calls,
         });
         n0.body = "return 0;".to_string();
@@ -1957,7 +1963,7 @@ mod tests {
         for i in 0..1_999 {
             let mut n = make_fn(&format!("fn_{i}"), "mono", &format!("f_{i}"), "return @{fn_hub};");
             n.edges.push(Edge {
-                to: "fn_hub".to_string(),
+                to: "fn_hub".into(),
                 kind: EdgeKind::Calls,
             });
             nodes.push(n);
@@ -2085,11 +2091,11 @@ mod tests {
         let mut n0 = make_fn("n0", "m0", "alpha", "return 0;");
         let mut n1 = make_fn("n1", "m0", "beta", "return @{n0}();");
         n1.edges.push(Edge {
-            to: "n0".to_string(),
+            to: "n0".into(),
             kind: EdgeKind::Calls,
         });
         let n2 = make_fn("n2", "m1", "gamma", "return 2;");
-        n0.file_path = Some("src/m0.ts".to_string());
+        n0.file_path = Some("src/m0.ts".into());
         let base = SemanticGraph::new([n0, n1, n2]);
         let snapshot = base.clone();
 
@@ -2098,7 +2104,7 @@ mod tests {
             node_id: "n1".to_string(),
             new_body: "return @{n2}();".to_string(),
             new_edges: vec![Edge {
-                to: "n2".to_string(),
+                to: "n2".into(),
                 kind: EdgeKind::Calls,
             }],
                 new_symbol_spans: None,
@@ -2119,7 +2125,7 @@ mod tests {
         g.apply_op(&GraphOp::SetProjection {
             node_id: "n1".to_string(),
             projection: NodeProjection {
-                file_path: Some("src/custom.ts".to_string()),
+                file_path: Some("src/custom.ts".into()),
                 exported: false,
                 ..NodeProjection::default()
             },
@@ -2185,7 +2191,7 @@ mod tests {
             );
             if i % 10 != 0 {
                 n.edges.push(Edge {
-                    to: format!("f{}", i - 1),
+                    to: format!("f{}", i - 1).into(),
                     kind: EdgeKind::Calls,
                 });
                 n.body = format!("return @{{f{}}}() + 1;", i - 1);
@@ -2227,7 +2233,7 @@ mod tests {
                 vec![GraphOp::SetProjection {
                     node_id: "f80".to_string(),
                     projection: NodeProjection {
-                        file_path: Some("src/m8.ts".to_string()),
+                        file_path: Some("src/m8.ts".into()),
                         order_rank: Some(99),
                         exported: true,
                         ..NodeProjection::default()
@@ -2241,7 +2247,7 @@ mod tests {
                     node_id: "f121".to_string(),
                     new_body: "return @{f120}() + 2;".to_string(),
                     new_edges: vec![Edge {
-                        to: "f120".to_string(),
+                        to: "f120".into(),
                         kind: EdgeKind::Calls,
                     }],
                 new_symbol_spans: None,
@@ -2523,7 +2529,7 @@ mod tests {
                 node_id: "n32".to_string(),
                 new_body: "@{hub}()".to_string(),
                 new_edges: vec![Edge {
-                    to: "hub".to_string(),
+                    to: "hub".into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
@@ -2575,7 +2581,7 @@ mod tests {
         );
         caller.span_indexed = true;
         caller.edges = vec![Edge {
-            to: "fn_dep".to_string(),
+            to: "fn_dep".into(),
             kind: EdgeKind::Calls,
         }];
         caller.symbol_spans = vec![
@@ -2590,7 +2596,7 @@ mod tests {
                 start: 52,
                 end: 59,
                 target: SymbolRefTarget::Node {
-                    node_id: "fn_dep".to_string(),
+                    node_id: "fn_dep".into(),
                 },
                 kind: SymbolSpanKind::Reference,
                 binding_mode: SpanBindingMode::Direct,
@@ -2753,7 +2759,7 @@ mod tests {
     #[test]
     fn move_node_commutes_with_distinct_set_projection_and_add_node_preserving_merkle_root() {
         let mut n1 = make_fn("n1", "src_mod", "fn1", "return 1;");
-        n1.file_path = Some("src_mod.ts".to_string());
+        n1.file_path = Some("src_mod.ts".into());
         let mut n2 = make_fn("n2", "target_mod", "fn2", "return 2;");
         n2.file_path = None;
         let base = SemanticGraph::new([n1, n2]);
@@ -2767,7 +2773,7 @@ mod tests {
             let proj_op = GraphOp::SetProjection {
                 node_id: "n2".to_string(),
                 projection: NodeProjection {
-                    file_path: Some("target_mod_custom.ts".to_string()),
+                    file_path: Some("target_mod_custom.ts".into()),
                     ..NodeProjection::default()
                 },
             };
@@ -2781,7 +2787,7 @@ mod tests {
             ba.apply_op(&move_op).unwrap();
             assert_eq!(ab.get_node("n1"), ba.get_node("n1"));
             assert_eq!(ab.get_node("n2"), ba.get_node("n2"));
-            assert_eq!(ab.get_node("n1").unwrap().file_path, target_file_path);
+            assert_eq!(ab.get_node("n1").unwrap().file_path.as_deref(), target_file_path.as_deref());
             assert_eq!(ab.merkle_root_hex(), ba.merkle_root_hex());
 
             let p_mv = make_patch("p_mv", "a", vec![move_op.clone()]);
@@ -2794,7 +2800,7 @@ mod tests {
             assert_eq!(res_ab.graph.merkle_root_hex(), ab.merkle_root_hex());
 
             let mut added_node = make_fn("n3", "target_mod", "fn3", "return 3;");
-            added_node.file_path = Some("target_mod_added.ts".to_string());
+            added_node.file_path = Some("target_mod_added.ts".into());
             let add_op = GraphOp::AddNode { node: added_node };
             assert_eq!(classify_op_pair(&move_op, &add_op), PairRelation::Commutes);
 
@@ -2807,8 +2813,8 @@ mod tests {
             assert_eq!(mv_then_add.get_node("n1"), add_then_mv.get_node("n1"));
             assert_eq!(mv_then_add.get_node("n3"), add_then_mv.get_node("n3"));
             assert_eq!(
-                mv_then_add.get_node("n1").unwrap().file_path,
-                target_file_path
+                mv_then_add.get_node("n1").unwrap().file_path.as_deref(),
+                target_file_path.as_deref()
             );
             assert_eq!(mv_then_add.merkle_root_hex(), add_then_mv.merkle_root_hex());
         }
@@ -3159,8 +3165,8 @@ mod tests {
         let mut n1 = make_fn("n1", "mod_a", "second", "pub fn second() {}");
         let mut n2 = make_fn("n2", "mod_a", "third", "pub fn third() {}");
         for n in [&mut n0, &mut n1, &mut n2] {
-            n.language = "rs".to_string();
-            n.file_path = Some("src/mod_a.rs".to_string());
+            n.language = "rs".into();
+            n.file_path = Some("src/mod_a.rs".into());
         }
         let d0 = compute_node_projection_digest(&n0);
         let d1 = compute_node_projection_digest(&n1);
@@ -3170,10 +3176,10 @@ mod tests {
             prefix_sep_len: 1,
             suffix: String::new(),
             file_header: Some("// header\n".to_string()),
-            header_sep: Some("\n".to_string()),
-            file_suffix: Some("\n".to_string()),
-            module: Some("mod_a".to_string()),
-            file_path: Some("src/mod_a.rs".to_string()),
+            header_sep: Some("\n".into()),
+            file_suffix: Some("\n".into()),
+            module: Some("mod_a".into()),
+            file_path: Some("src/mod_a.rs".into()),
             module_node_ids: vec!["n0".into(), "n1".into(), "n2".into()],
             import_deps: vec![],
             projection_digest: Some("p".to_string()),
@@ -3265,7 +3271,7 @@ mod tests {
             );
             if i > 0 {
                 n.edges.push(Edge {
-                    to: format!("fn_{:05}", i - 1),
+                    to: format!("fn_{:05}", i - 1).into(),
                     kind: EdgeKind::Calls,
                 });
             }
@@ -3305,7 +3311,7 @@ mod tests {
             );
             if i == 1 {
                 n.edges.push(Edge {
-                    to: "fn_00000".to_string(),
+                    to: "fn_00000".into(),
                     kind: EdgeKind::Calls,
                 });
             }

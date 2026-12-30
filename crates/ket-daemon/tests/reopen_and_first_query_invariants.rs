@@ -21,17 +21,17 @@ use std::path::Path;
 fn make_synthetic_node(idx: usize, module: &str, name: &str, calls: Option<&str>) -> SemanticNode {
     let edges = calls.map_or_default(|to| {
         vec![Edge {
-            to: to.to_string(),
+            to: to.into(),
             kind: EdgeKind::Calls,
         }]
     });
     SemanticNode {
         id: format!("n_{module}_{idx:05}"),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "ts".to_string(),
-        file_path: Some(format!("src/{module}.ts")),
+        language: "ts".into(),
+        file_path: Some(format!("src/{module}.ts").into()),
         directive: None,
         order_rank: Some((idx as i64 + 1) * 10),
         leading_trivia: None,
@@ -45,7 +45,7 @@ fn make_synthetic_node(idx: usize, module: &str, name: &str, calls: Option<&str>
         },
         body: format!("export function {name}(x: number): number {{ return x + {idx}; }}"),
         edges,
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
@@ -148,7 +148,7 @@ fn lazy_secondary_indexes_preserve_cow_snapshots_and_mutations() {
         vec![(
             "n_mod_012_00120".to_string(),
             Edge {
-                to: "n_core_00000".to_string(),
+                to: "n_core_00000".into(),
                 kind: EdgeKind::Calls,
             },
         )],

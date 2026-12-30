@@ -1,7 +1,7 @@
 //! Versioned, minimal binding context for local agent patch verification.
 
 use crate::merkle::MerkleValue;
-use crate::types::{Contract, Edge, FrontierId, ModuleName, NodeId, NodeKind, SemanticNode};
+use crate::types::{Contract, Edge, FrontierId, NodeId, NodeKind, SemanticNode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -27,14 +27,14 @@ pub fn binding_stub_digest(stub: &BindingSymbolStub) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct BindingSymbolStub {
     pub id: NodeId,
-    pub module: ModuleName,
+    pub module: crate::SharedStr,
     pub kind: NodeKind,
     pub name: String,
-    pub language: String,
+    pub language: crate::SharedStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+    pub file_path: Option<crate::SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directive: Option<String>,
+    pub directive: Option<crate::SharedStr>,
     #[serde(default)]
     pub contract: Contract,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -79,7 +79,7 @@ impl BindingSymbolStub {
             contract: self.contract.clone(),
             body: String::new(),
             edges: self.edges.clone(),
-            external_imports: Vec::new(),
+            external_imports: crate::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),

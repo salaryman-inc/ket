@@ -343,11 +343,11 @@ mod tests {
     fn sample_node(lang: &str, module: &str, name: &str, sig: &str, file_path: Option<&str>) -> SemanticNode {
         SemanticNode {
             id: format!("{lang}_fn_{module}_{name}"),
-            module: module.to_string(),
+            module: module.into(),
             kind: NodeKind::Function,
             name: name.to_string(),
-            language: lang.to_string(),
-            file_path: file_path.map(String::from),
+            language: lang.into(),
+            file_path: file_path.map(ket_core::SharedStr::new),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -361,7 +361,7 @@ mod tests {
             },
             body: String::new(),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
