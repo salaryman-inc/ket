@@ -38,9 +38,10 @@ pub(crate) use discovery::{
 };
 pub(crate) use search_index::SearchIndexCache;
 pub(crate) use read::{
-    classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
-    reject_read, render_safe_node_code, resolve_symbol_alias, NodeReadAccess, ReadContextData,
-    ReadContextRef, ReadTracking, RegisteredWitnesses, WitnessSummary,
+    classify_node_meta_read_access, classify_node_read_access, filter_status_payload_for_policy,
+    filter_ui_state_for_policy, reject_read, render_safe_node_code, resolve_symbol_alias,
+    NodeReadAccess, ReadContextData, ReadContextRef, ReadTracking, RegisteredWitnesses,
+    WitnessSummary,
 };
 pub(crate) use witness_index::{
     derive_snapshot_index, resolve_live_index as resolve_live_witness_index, CachedWitnessState,
@@ -7239,8 +7240,23 @@ impl KetWorkspaceServer {
         Ok(None)
     }
 
+    /// Return cumulative file-backed node metadata and body I/O telemetry for the live graph.
+    pub fn graph_read_telemetry(&self) -> ket_core::GraphReadTelemetry {
+        self.repo.graph.read_telemetry()
+    }
+
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         self.last_phase_timings = ket_core::PhaseTimings::default();
+        let before_io = self.repo.graph.read_telemetry();
+        let res = self.call_tool_dispatch(name, args);
+        let after_io = self.repo.graph.read_telemetry();
+        self.last_phase_timings
+            .node_io
+            .add_assign(&after_io.delta_since(&before_io));
+        res
+    }
+
+    fn call_tool_dispatch(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         check_tool_profile(self.profile, name)?;
         if !matches!(
             name,

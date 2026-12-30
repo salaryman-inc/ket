@@ -1,6 +1,8 @@
 //! Per-MCP-session Frontier freshness tracking and ACL-safe `frontierNotice` formatting.
 
-use crate::workspace::{classify_node_read_access, KetWorkspaceServer, NodeReadAccess};
+use crate::workspace::{
+    classify_node_meta_read_access, classify_node_read_access, KetWorkspaceServer, NodeReadAccess,
+};
 use ket_core::{NodeId, PatchId, SemanticGraph, SuperpositionNode};
 use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
@@ -70,8 +72,8 @@ fn node_is_visible(
     policy: Option<&CapabilityPolicy>,
 ) -> bool {
     graph
-        .get_node(node_id)
-        .is_some_and(|node| classify_node_read_access(node, policy) != NodeReadAccess::Denied)
+        .get_node_meta(node_id)
+        .is_some_and(|meta| classify_node_meta_read_access(&meta, policy) != NodeReadAccess::Denied)
 }
 
 fn format_visible_superpositions(
@@ -81,8 +83,11 @@ fn format_visible_superpositions(
 ) -> Vec<(NodeId, String)> {
     let mut visible = Vec::new();
     for sup in superpositions {
-        let live_node = graph.get_node(&sup.node_id).unwrap_or(&sup.base);
-        if classify_node_read_access(live_node, policy) == NodeReadAccess::Denied {
+        let access = graph.get_node_meta(&sup.node_id).map_or_else(
+            || classify_node_read_access(&sup.base, policy),
+            |meta| classify_node_meta_read_access(&meta, policy),
+        );
+        if access == NodeReadAccess::Denied {
             continue;
         }
         visible.push((

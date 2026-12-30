@@ -7,7 +7,7 @@
 //! and a `SHA-512` checksum. Missing, stale, symlinked, or corrupted files safely fall back
 //! to incremental catch-up from a known frontier snapshot or full rebuild.
 
-use ket_core::{FrontierId, SemanticGraph, SemanticNode};
+use ket_core::{FrontierId, SemanticGraph, SemanticNodeMeta};
 use ket_crypto::persistence::write_atomic;
 use ket_lang::suites::{
     ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryOwned,
@@ -40,20 +40,20 @@ impl DiscoveredWitnessIndex {
         &self.inner
     }
 
-    pub(crate) fn witnesses_for_node_owned(
+    pub(crate) fn witnesses_for_node_meta_owned(
         &self,
         graph: &SemanticGraph,
-        node: &SemanticNode,
+        meta: &SemanticNodeMeta,
     ) -> Result<Vec<WitnessSummaryOwned>, String> {
-        self.inner.witnesses_for_node_owned(graph, node)
+        self.inner.witnesses_for_node_meta_owned(graph, meta)
     }
 
-    pub(crate) fn expanded_witnesses_for_nodes(
+    pub(crate) fn expanded_witnesses_for_node_metas(
         &self,
         graph: &SemanticGraph,
-        nodes: &[&SemanticNode],
+        metas: &[&SemanticNodeMeta],
     ) -> Vec<ExpandedWitnessSummary> {
-        self.inner.expanded_witnesses_for_nodes(graph, nodes)
+        self.inner.expanded_witnesses_for_node_metas(graph, metas)
     }
 
     pub(crate) fn expand_status_json(&self, graph: &SemanticGraph) -> Vec<Value> {
@@ -64,17 +64,17 @@ impl DiscoveredWitnessIndex {
             .collect()
     }
 
-    pub(crate) fn count_visible_suites<P>(
+    pub(crate) fn count_visible_suites_meta<P>(
         &self,
         graph: &SemanticGraph,
-        matching_nodes: Option<&[&SemanticNode]>,
+        matching_metas: Option<&[&SemanticNodeMeta]>,
         is_denied: Option<P>,
     ) -> (usize, bool)
     where
-        P: Fn(&SemanticNode) -> bool,
+        P: Fn(&SemanticNodeMeta) -> bool,
     {
         self.inner
-            .count_visible_suites(graph, matching_nodes, is_denied)
+            .count_visible_suites_meta(graph, matching_metas, is_denied)
     }
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn resolve_live_index(
 
     if let Some(mut disk_index) = load_persisted(store_root) {
         if disk_index.matches_exact(&current_root, &current_fps) {
-            if !disk_index.is_file_backed() {
+            if !disk_index.is_file_backed() || !disk_index.has_suite_targets() {
                 let _ = persist_best_effort(store_root, &mut disk_index);
             }
             let arc = Arc::new(DiscoveredWitnessIndex::from_index(disk_index));

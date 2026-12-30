@@ -166,7 +166,11 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                     let snap_us = snap_start.elapsed().as_secs_f64() * 1e6;
                     req_timings.snapshot_publish_us += snap_us;
                     req_timings.storage_us += snap_us;
+                    let before_io = view.graph.read_telemetry();
                     let result = resources::rpc(&view, Some(&events), &req, &mut subscriptions);
+                    req_timings
+                        .node_io
+                        .add_assign(&view.graph.read_telemetry().delta_since(&before_io));
                     if previous.is_none() && !subscriptions.is_empty() {
                         previous = Some(view);
                     }
@@ -187,9 +191,13 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                             view.changes(prev, &events);
                         }
                     }
+                    let before_io = view.graph.read_telemetry();
                     let resp = handle_json_rpc(&req, &server.get_tool_definitions(), |_, args| {
                         changes::execute_changes(&view, &events, args)
                     });
+                    req_timings
+                        .node_io
+                        .add_assign(&view.graph.read_telemetry().delta_since(&before_io));
                     previous = Some(view);
                     resp
                 } else if method == "initialize" {

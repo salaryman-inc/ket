@@ -2,14 +2,14 @@
 //! caller/callee traversal with read-capability enforcement.
 
 use super::read::{
-    classify_node_read_access, filter_status_payload_for_policy, render_safe_node_code,
-    NodeReadAccess, RegisteredWitnesses,
+    classify_node_meta_read_access, filter_status_payload_for_policy, render_safe_code_for_meta,
+    render_safe_node_code_from_meta, NodeReadAccess, RegisteredWitnesses,
 };
 use super::superposition::format_superpositions_for_mcp;
 use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
-    extract_contract_refs, extract_node_refs, CausalConflict, EdgeKind, FinalityController, NodeId,
-    NodeKind, SemanticGraph, SemanticNode, SuperpositionNode,
+    extract_contract_refs, CausalConflict, EdgeKind, FinalityController, NodeId, NodeKind,
+    SemanticGraph, SemanticNode, SemanticNodeMeta, SuperpositionNode,
 };
 use ket_crypto::CapabilityPolicy;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
@@ -17,6 +17,7 @@ use regex_automata::util::syntax::Config as SyntaxConfig;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const MAX_EXPLORE_LIMIT: usize = 1000;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
@@ -251,30 +252,15 @@ pub(crate) fn normalize_rel_path(path: &str) -> String {
     normalized
 }
 
+/// Derive the canonical workspace-relative file path for lightweight `meta`.
+pub(crate) fn effective_file_path_meta(meta: &SemanticNodeMeta) -> Option<String> {
+    meta.effective_file_path()
+}
+
 /// Derive the canonical workspace-relative file path for `node`, falling back to its module
 /// projection path when `file_path` is unset on a code node.
 pub(crate) fn effective_file_path(node: &SemanticNode) -> Option<String> {
-    if let Some(ref fp) = node.file_path {
-        let norm = normalize_rel_path(fp);
-        if !norm.is_empty() {
-            return Some(norm);
-        }
-    }
-    if node.kind == NodeKind::Asset {
-        let norm = normalize_rel_path(&node.name);
-        return (!norm.is_empty()).then_some(norm);
-    }
-    if node.kind.is_polyglot_resource() || node.kind.is_secret() {
-        return None;
-    }
-    let mod_path = node.module.replace("__", "/");
-    match node.language.as_str() {
-        "ts" | "tsx" => Some(format!("{mod_path}.ts")),
-        "py" => Some(format!("{mod_path}.py")),
-        "rs" => Some(format!("src/{mod_path}.rs")),
-        "svelte" => Some(format!("{mod_path}.svelte")),
-        _ => None,
-    }
+    ket_core::effective_file_path_for_node(node)
 }
 
 pub(crate) const fn node_kind_str(kind: &NodeKind) -> &'static str {
@@ -435,6 +421,39 @@ pub(crate) fn matches_file_filter(pattern: &str, file_path: Option<&str>) -> boo
     candidate == trimmed || candidate.starts_with(&format!("{trimmed}/"))
 }
 
+fn is_test_file_path(fp: &str) -> bool {
+    let lower_fp = fp.to_ascii_lowercase();
+    let file_name = lower_fp.rsplit('/').next().unwrap_or(&lower_fp);
+    lower_fp.contains("/tests/")
+        || lower_fp.starts_with("tests/")
+        || lower_fp.contains("/__tests__/")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.py")
+        || file_name.ends_with("_test.ts")
+}
+
+pub(crate) fn is_test_node_meta(meta: &SemanticNodeMeta) -> bool {
+    if meta
+        .contract
+        .behavior_tags
+        .iter()
+        .any(|tag| tag.eq_ignore_ascii_case("test"))
+    {
+        return true;
+    }
+    let lower_name = meta.name.to_ascii_lowercase();
+    if lower_name.starts_with("test_") || lower_name.ends_with("_test") {
+        return true;
+    }
+    if meta.body_has_test_attr {
+        return true;
+    }
+    effective_file_path_meta(meta).is_some_and(|fp| is_test_file_path(&fp))
+}
+
 pub(crate) fn is_test_node(node: &SemanticNode) -> bool {
     if node
         .contract
@@ -451,29 +470,57 @@ pub(crate) fn is_test_node(node: &SemanticNode) -> bool {
     if node.body.contains("#[test]") || node.body.contains("#[tokio::test]") {
         return true;
     }
-    if let Some(fp) = effective_file_path(node) {
-        let lower_fp = fp.to_ascii_lowercase();
-        let file_name = lower_fp.rsplit('/').next().unwrap_or(&lower_fp);
-        if lower_fp.contains("/tests/")
-            || lower_fp.starts_with("tests/")
-            || lower_fp.contains("/__tests__/")
-            || file_name.contains(".test.")
-            || file_name.contains(".spec.")
-            || file_name.starts_with("test_")
-            || file_name.ends_with("_test.rs")
-            || file_name.ends_with("_test.py")
-            || file_name.ends_with("_test.ts")
-        {
-            return true;
-        }
-    }
-    false
+    effective_file_path(node).is_some_and(|fp| is_test_file_path(&fp))
 }
 
 pub(crate) fn signature_has_keyword(signature: &str, keyword: &str) -> bool {
     signature
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|tok| tok == keyword)
+}
+
+/// Match lightweight `meta` against a single or comma-separated kind filter without decoding body.
+pub(crate) fn matches_kind_filter_meta(filter: &str, meta: &SemanticNodeMeta) -> bool {
+    let kind_name = node_kind_str(&meta.kind);
+    for raw_part in filter.split(',') {
+        let part = raw_part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        if part == kind_name {
+            return true;
+        }
+        let matched = match part.as_str() {
+            "fn" | "func" => meta.kind == NodeKind::Function,
+            "var" | "constant" => meta.kind == NodeKind::Const,
+            "struct" => {
+                meta.kind == NodeKind::Type
+                    && signature_has_keyword(&meta.contract.signature, "struct")
+            }
+            "enum" => {
+                meta.kind == NodeKind::Type
+                    && signature_has_keyword(&meta.contract.signature, "enum")
+            }
+            "interface" => {
+                meta.kind == NodeKind::Type
+                    && signature_has_keyword(&meta.contract.signature, "interface")
+            }
+            "trait" => {
+                meta.kind == NodeKind::Type
+                    && signature_has_keyword(&meta.contract.signature, "trait")
+            }
+            "graphql_type" => meta.kind == NodeKind::GraphQlType,
+            "graphql_operation" => meta.kind == NodeKind::GraphQlOperation,
+            "resource" => meta.kind.is_resource_semantic() || meta.kind.is_polyglot_resource(),
+            "polyglot" => meta.kind.is_polyglot_resource(),
+            "test" => is_test_node_meta(meta),
+            _ => false,
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// Match `node` against a single or comma-separated kind filter (including friendly aliases such
@@ -521,7 +568,7 @@ pub(crate) fn matches_kind_filter(filter: &str, node: &SemanticNode) -> bool {
     false
 }
 
-fn matches_explore_query(query_lower: &str, node: &SemanticNode) -> bool {
+fn matches_explore_query_meta(query_lower: &str, node: &SemanticNodeMeta) -> bool {
     if node.name.to_ascii_lowercase().contains(query_lower)
         || node.id.to_ascii_lowercase().contains(query_lower)
         || node.module.to_ascii_lowercase().contains(query_lower)
@@ -536,7 +583,30 @@ fn matches_explore_query(query_lower: &str, node: &SemanticNode) -> bool {
     {
         return true;
     }
-    effective_file_path(node).is_some_and(|fp| fp.to_ascii_lowercase().contains(query_lower))
+    effective_file_path_meta(node).is_some_and(|fp| fp.to_ascii_lowercase().contains(query_lower))
+}
+
+fn node_explore_entry_meta(node: &SemanticNodeMeta, access: NodeReadAccess) -> Value {
+    let mut item = json!({
+        "id": node.id,
+        "symbol": format!("{}::{}", node.module, node.name),
+        "module": node.module,
+        "name": node.name,
+        "kind": node.kind,
+        "language": node.language,
+        "filePath": effective_file_path_meta(node),
+        "signature": node.contract.signature,
+    });
+    if access == NodeReadAccess::ContractStub {
+        item["redacted"] = json!(true);
+        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+    } else if access == NodeReadAccess::RedactedSecret || node.is_confidential() {
+        item["redacted"] = json!(true);
+        if node.is_confidential() {
+            item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        }
+    }
+    item
 }
 
 fn parse_positive_limit(args: &Value, max: usize) -> Result<Option<usize>, String> {
@@ -570,29 +640,6 @@ fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
         }
         Some(_) => Err("cursor must be a string".to_string()),
     }
-}
-
-fn node_explore_entry(node: &SemanticNode, access: NodeReadAccess) -> Value {
-    let mut item = json!({
-        "id": node.id,
-        "symbol": format!("{}::{}", node.module, node.name),
-        "module": node.module,
-        "name": node.name,
-        "kind": node.kind,
-        "language": node.language,
-        "filePath": effective_file_path(node),
-        "signature": node.contract.signature,
-    });
-    if access == NodeReadAccess::ContractStub {
-        item["redacted"] = json!(true);
-        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
-    } else if access == NodeReadAccess::RedactedSecret || node.is_confidential() {
-        item["redacted"] = json!(true);
-        if node.is_confidential() {
-            item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
-        }
-    }
-    item
 }
 
 /// Returns `true` when `args` requests filtered, paginated, or summary-only `ket_explore` output
@@ -634,13 +681,68 @@ fn causal_conflict_allowed(
     };
     target_id.is_none_or(|nid| {
         graph
-            .get_node(nid)
-            .is_none_or(|n| classify_node_read_access(n, Some(policy)) != NodeReadAccess::Denied)
+            .get_node_meta(nid)
+            .is_none_or(|n| classify_node_meta_read_access(&n, Some(policy)) != NodeReadAccess::Denied)
     })
 }
 
+fn graph_has_any_denied_node(graph: &SemanticGraph, policy: &CapabilityPolicy) -> bool {
+    if !policy.allowed_read_modules.iter().any(|m| m == "*") {
+        for module in graph.get_modules() {
+            if !policy.allows_read_module(&module) {
+                return true;
+            }
+        }
+    }
+    for nid in graph.restricted_node_ids() {
+        if let Some(meta) = graph.get_node_meta(&nid) {
+            if classify_node_meta_read_access(&meta, Some(policy)) == NodeReadAccess::Denied {
+                return true;
+            }
+        }
+    }
+    for nid in graph.secret_node_ids() {
+        if let Some(meta) = graph.get_node_meta(&nid) {
+            if classify_node_meta_read_access(&meta, Some(policy)) == NodeReadAccess::Denied {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_filtered_node_metas(
+    graph: &SemanticGraph,
+    module_filter: Option<&str>,
+    file_filter: Option<&str>,
+) -> Vec<Arc<SemanticNodeMeta>> {
+    if let Some(m) = module_filter.filter(|p| !matches!(p.trim(), "" | "*" | "**")) {
+        let mut out = Vec::new();
+        for module in graph.get_modules() {
+            if matches_module_filter(m, &module) {
+                out.extend(graph.get_node_metas_by_module(&module));
+            }
+        }
+        return out;
+    }
+    if let Some(f) = file_filter.filter(|p| !matches!(normalize_rel_path(p).as_str(), "" | "*" | "**")) {
+        let mut out = Vec::new();
+        for fp in graph.get_files() {
+            if matches_file_filter(f, Some(fp.as_str())) {
+                out.extend(graph.get_node_metas_by_file(&fp));
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    for module in graph.get_modules() {
+        out.extend(graph.get_node_metas_by_module(&module));
+    }
+    out
+}
+
 /// Build filtered, paginated, or `summaryOnly` `ket_explore` output directly from the graph and
-/// factored witness index without materializing all nodes or expanding quadratic witness lists.
+/// factored witness index without materializing all nodes or decoding heavy node bodies.
 pub(crate) fn build_explore_direct(
     input: &DirectExploreInput<'_>,
     policy: Option<&CapabilityPolicy>,
@@ -683,11 +785,13 @@ pub(crate) fn build_explore_direct(
     );
 
     let mut acl_filtered = input.secret_audit_filtered
-        || (formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some());
+        || (formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some())
+        || policy.is_some_and(|pol| graph_has_any_denied_node(input.graph, pol));
 
-    let mut matching: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
-    for node in input.graph.nodes.values() {
-        let access = classify_node_read_access(node, policy);
+    let candidate_metas = collect_filtered_node_metas(input.graph, module_filter, file_filter);
+    let mut matching: Vec<(Arc<SemanticNodeMeta>, NodeReadAccess)> = Vec::new();
+    for node in candidate_metas {
+        let access = classify_node_meta_read_access(&node, policy);
         if access == NodeReadAccess::Denied {
             if policy.is_some() {
                 acl_filtered = true;
@@ -700,18 +804,18 @@ pub(crate) fn build_explore_direct(
             }
         }
         if let Some(f) = file_filter {
-            let fp = effective_file_path(node);
+            let fp = effective_file_path_meta(&node);
             if !matches_file_filter(f, fp.as_deref()) {
                 continue;
             }
         }
         if let Some(k) = kind_filter {
-            if !matches_kind_filter(k, node) {
+            if !matches_kind_filter_meta(k, &node) {
                 continue;
             }
         }
         if let Some(ref q) = query_filter {
-            if !matches_explore_query(q, node) {
+            if !matches_explore_query_meta(q, &node) {
                 continue;
             }
         }
@@ -755,7 +859,7 @@ pub(crate) fn build_explore_direct(
         let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
         for sup in &active_superpositions {
             if let Some(nid) = sup["nodeId"].as_str() {
-                if let Some(node) = input.graph.get_node(nid) {
+                if let Some(node) = input.graph.get_node_meta(nid) {
                     *sup_by_module.entry(node.module.clone()).or_default() += 1;
                 }
             }
@@ -766,7 +870,7 @@ pub(crate) fn build_explore_direct(
             let k = node_kind_str(&node.kind);
             *by_kind_total.entry(k).or_default() += 1;
             let entry = modules_map.entry(node.module.clone()).or_default();
-            if let Some(fp) = effective_file_path(node) {
+            if let Some(fp) = effective_file_path_meta(node) {
                 entry.files.insert(fp);
             }
             entry.node_count += 1;
@@ -791,10 +895,9 @@ pub(crate) fn build_explore_direct(
         let registered_targets = |targets: &[NodeId]| -> bool {
             if let Some(pol) = policy {
                 if targets.iter().any(|tid| {
-                    input
-                        .graph
-                        .get_node(tid)
-                        .is_some_and(|n| classify_node_read_access(n, Some(pol)) == NodeReadAccess::Denied)
+                    input.graph.get_node_meta(tid).is_some_and(|n| {
+                        classify_node_meta_read_access(&n, Some(pol)) == NodeReadAccess::Denied
+                    })
                 }) {
                     return false;
                 }
@@ -805,8 +908,8 @@ pub(crate) fn build_explore_direct(
                 targets.iter().any(|tid| ids.contains(tid.as_str()))
             } else {
                 targets.iter().any(|tid| {
-                    input.graph.get_node(tid).is_some_and(|n| {
-                        classify_node_read_access(n, policy) != NodeReadAccess::Denied
+                    input.graph.get_node_meta(tid).is_some_and(|n| {
+                        classify_node_meta_read_access(&n, policy) != NodeReadAccess::Denied
                     })
                 })
             }
@@ -822,20 +925,20 @@ pub(crate) fn build_explore_direct(
                 .count(),
         };
         let discovered_count = if let Some(disc) = input.discovered_witnesses {
-            let matching_node_refs: Option<Vec<&SemanticNode>> =
-                has_node_filters.then(|| matching.iter().map(|(n, _)| *n).collect());
+            let matching_meta_refs: Option<Vec<&SemanticNodeMeta>> =
+                has_node_filters.then(|| matching.iter().map(|(n, _)| n.as_ref()).collect());
             let (cnt, denied_any) = if let Some(pol) = policy {
-                disc.count_visible_suites(
+                disc.count_visible_suites_meta(
                     input.graph,
-                    matching_node_refs.as_deref(),
-                    Some(|n: &SemanticNode| {
-                        classify_node_read_access(n, Some(pol)) == NodeReadAccess::Denied
+                    matching_meta_refs.as_deref(),
+                    Some(|n: &SemanticNodeMeta| {
+                        classify_node_meta_read_access(n, Some(pol)) == NodeReadAccess::Denied
                     }),
                 )
             } else {
-                disc.count_visible_suites::<fn(&SemanticNode) -> bool>(
+                disc.count_visible_suites_meta::<fn(&SemanticNodeMeta) -> bool>(
                     input.graph,
-                    matching_node_refs.as_deref(),
+                    matching_meta_refs.as_deref(),
                     None,
                 )
             };
@@ -877,7 +980,7 @@ pub(crate) fn build_explore_direct(
         .iter()
         .skip(offset)
         .take(page_limit)
-        .map(|(n, access)| node_explore_entry(n, *access))
+        .map(|(n, access)| node_explore_entry_meta(n, *access))
         .collect();
     let returned = page_nodes.len();
     let truncated = offset.saturating_add(returned) < total_matching;
@@ -954,21 +1057,45 @@ pub(crate) fn build_explore_response(
         raw_superpositions,
     );
 
-    let mut visible_nodes: Vec<(&SemanticNode, NodeReadAccess)> = Vec::new();
     let mut acl_filtered = base_status["filtered"].as_bool().unwrap_or(false)
         || (formatted_superpositions.len() < active_superpositions_source.len()
-            && policy.is_some());
-    for node in graph.nodes.values() {
-        let access = classify_node_read_access(node, policy);
+            && policy.is_some())
+        || policy.is_some_and(|pol| graph_has_any_denied_node(graph, pol));
+
+    let candidate_metas = collect_filtered_node_metas(graph, module_filter, file_filter);
+    let mut matching: Vec<(Arc<SemanticNodeMeta>, NodeReadAccess)> = Vec::new();
+    for node in candidate_metas {
+        let access = classify_node_meta_read_access(&node, policy);
         if access == NodeReadAccess::Denied {
             if policy.is_some() {
                 acl_filtered = true;
             }
             continue;
         }
-        visible_nodes.push((node, access));
+        if let Some(m) = module_filter {
+            if !matches_module_filter(m, &node.module) {
+                continue;
+            }
+        }
+        if let Some(f) = file_filter {
+            let fp = effective_file_path_meta(&node);
+            if !matches_file_filter(f, fp.as_deref()) {
+                continue;
+            }
+        }
+        if let Some(k) = kind_filter {
+            if !matches_kind_filter_meta(k, &node) {
+                continue;
+            }
+        }
+        if let Some(ref q) = query_filter {
+            if !matches_explore_query_meta(q, &node) {
+                continue;
+            }
+        }
+        matching.push((node, access));
     }
-    visible_nodes.sort_by(|(a, _), (b, _)| {
+    matching.sort_by(|(a, _), (b, _)| {
         a.module
             .cmp(&b.module)
             .then_with(|| a.name.cmp(&b.name))
@@ -977,9 +1104,9 @@ pub(crate) fn build_explore_response(
 
     if !has_explore_opts {
         let mut out = base_status;
-        let nodes: Vec<Value> = visible_nodes
+        let nodes: Vec<Value> = matching
             .iter()
-            .map(|(n, access)| node_explore_entry(n, *access))
+            .map(|(n, access)| node_explore_entry_meta(n, *access))
             .collect();
         let total = nodes.len();
         out["nodeCount"] = json!(total);
@@ -993,34 +1120,6 @@ pub(crate) fn build_explore_response(
         }
         return Ok(out);
     }
-
-    let matching: Vec<(&SemanticNode, NodeReadAccess)> = visible_nodes
-        .into_iter()
-        .filter(|(node, _)| {
-            if let Some(m) = module_filter {
-                if !matches_module_filter(m, &node.module) {
-                    return false;
-                }
-            }
-            if let Some(f) = file_filter {
-                let fp = effective_file_path(node);
-                if !matches_file_filter(f, fp.as_deref()) {
-                    return false;
-                }
-            }
-            if let Some(k) = kind_filter {
-                if !matches_kind_filter(k, node) {
-                    return false;
-                }
-            }
-            if let Some(ref q) = query_filter {
-                if !matches_explore_query(q, node) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
 
     let matching_ids: BTreeSet<&str> = matching.iter().map(|(n, _)| n.id.as_str()).collect();
 
@@ -1042,7 +1141,7 @@ pub(crate) fn build_explore_response(
         let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
         for sup in &active_superpositions {
             if let Some(nid) = sup["nodeId"].as_str() {
-                if let Some(node) = graph.get_node(nid) {
+                if let Some(node) = graph.get_node_meta(nid) {
                     *sup_by_module.entry(node.module.clone()).or_default() += 1;
                 }
             }
@@ -1053,7 +1152,7 @@ pub(crate) fn build_explore_response(
             let k = node_kind_str(&node.kind);
             *by_kind_total.entry(k).or_default() += 1;
             let entry = modules_map.entry(node.module.clone()).or_default();
-            if let Some(fp) = effective_file_path(node) {
+            if let Some(fp) = effective_file_path_meta(node) {
                 entry.files.insert(fp);
             }
             entry.node_count += 1;
@@ -1127,7 +1226,7 @@ pub(crate) fn build_explore_response(
         .iter()
         .skip(offset)
         .take(page_limit)
-        .map(|(n, access)| node_explore_entry(n, *access))
+        .map(|(n, access)| node_explore_entry_meta(n, *access))
         .collect();
     let returned = page_nodes.len();
     let truncated = offset.saturating_add(returned) < total_matching;
@@ -1151,10 +1250,11 @@ pub(crate) fn build_explore_response(
     Ok(out)
 }
 
-/// Collect direct callers and cross-language polyglot callers of `target`, respecting `policy`.
-pub(crate) fn collect_direct_callers(
+/// Collect direct callers and cross-language polyglot callers of lightweight `target`, respecting
+/// `policy` without decoding heavy node bodies.
+pub(crate) fn collect_direct_callers_meta(
     graph: &SemanticGraph,
-    target: &SemanticNode,
+    target: &SemanticNodeMeta,
     policy: Option<&CapabilityPolicy>,
 ) -> Vec<ReferenceLink> {
     let mut links: BTreeMap<NodeId, ReferenceLink> = BTreeMap::new();
@@ -1163,11 +1263,11 @@ pub(crate) fn collect_direct_callers(
         if caller_id == target.id {
             continue;
         }
-        let Some(caller_arc) = graph.get_node_arc(&caller_id) else {
+        let Some(caller_arc) = graph.get_node_meta(&caller_id) else {
             continue;
         };
         let caller = caller_arc.as_ref();
-        let access = classify_node_read_access(caller, policy);
+        let access = classify_node_meta_read_access(caller, policy);
         if access == NodeReadAccess::Denied {
             continue;
         }
@@ -1192,7 +1292,7 @@ pub(crate) fn collect_direct_callers(
                 }
             }
             if kinds.is_empty()
-                && (extract_node_refs(caller).iter().any(|id| id == &target.id)
+                && (caller.body_refs.iter().any(|id| id == &target.id)
                     || extract_contract_refs(&caller.contract, caller.is_span_indexed())
                         .iter()
                         .any(|id| id == &target.id))
@@ -1217,12 +1317,12 @@ pub(crate) fn collect_direct_callers(
         if edge.kind != EdgeKind::Implements {
             continue;
         }
-        let Some(resource_arc) = graph.get_node_arc(&edge.to) else {
+        let Some(resource_arc) = graph.get_node_meta(&edge.to) else {
             continue;
         };
         let resource = resource_arc.as_ref();
         if !resource.kind.is_polyglot_resource()
-            || classify_node_read_access(resource, policy) == NodeReadAccess::Denied
+            || classify_node_meta_read_access(resource, policy) == NodeReadAccess::Denied
         {
             continue;
         }
@@ -1230,11 +1330,11 @@ pub(crate) fn collect_direct_callers(
             if consumer_id == target.id {
                 continue;
             }
-            let Some(consumer_arc) = graph.get_node_arc(&consumer_id) else {
+            let Some(consumer_arc) = graph.get_node_meta(&consumer_id) else {
                 continue;
             };
             let consumer = consumer_arc.as_ref();
-            if classify_node_read_access(consumer, policy) == NodeReadAccess::Denied {
+            if classify_node_meta_read_access(consumer, policy) == NodeReadAccess::Denied {
                 continue;
             }
             if !consumer
@@ -1261,11 +1361,12 @@ pub(crate) fn collect_direct_callers(
     sort_reference_links(graph, links)
 }
 
-/// Collect direct callees and cross-language polyglot targets referenced by `source`, respecting
-/// `policy` and withholding body-internal edges for `ContractStub` (`BodyOnly`) nodes.
-pub(crate) fn collect_direct_callees(
+/// Collect direct callees and cross-language polyglot targets referenced by lightweight `source`,
+/// respecting `policy` and withholding body-internal edges for `ContractStub` (`BodyOnly`) nodes
+/// without decoding heavy node bodies.
+pub(crate) fn collect_direct_callees_meta(
     graph: &SemanticGraph,
-    source: &SemanticNode,
+    source: &SemanticNodeMeta,
     source_access: NodeReadAccess,
     policy: Option<&CapabilityPolicy>,
 ) -> Vec<ReferenceLink> {
@@ -1276,11 +1377,11 @@ pub(crate) fn collect_direct_callees(
             if ref_id == source.id {
                 continue;
             }
-            let Some(callee_arc) = graph.get_node_arc(&ref_id) else {
+            let Some(callee_arc) = graph.get_node_meta(&ref_id) else {
                 continue;
             };
             let callee = callee_arc.as_ref();
-            if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+            if classify_node_meta_read_access(callee, policy) == NodeReadAccess::Denied {
                 continue;
             }
             let entry = links
@@ -1299,11 +1400,11 @@ pub(crate) fn collect_direct_callees(
         if edge.kind == EdgeKind::OrderedAfter || edge.to == source.id {
             continue;
         }
-        let Some(callee_arc) = graph.get_node_arc(&edge.to) else {
+        let Some(callee_arc) = graph.get_node_meta(&edge.to) else {
             continue;
         };
         let callee = callee_arc.as_ref();
-        if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+        if classify_node_meta_read_access(callee, policy) == NodeReadAccess::Denied {
             continue;
         }
         let entry = links
@@ -1322,12 +1423,12 @@ pub(crate) fn collect_direct_callees(
                 if provider_id == source.id {
                     continue;
                 }
-                let Some(provider_arc) = graph.get_node_arc(&provider_id) else {
+                let Some(provider_arc) = graph.get_node_meta(&provider_id) else {
                     continue;
                 };
                 let provider = provider_arc.as_ref();
                 if provider.kind == NodeKind::Asset
-                    || classify_node_read_access(provider, policy) == NodeReadAccess::Denied
+                    || classify_node_meta_read_access(provider, policy) == NodeReadAccess::Denied
                 {
                     continue;
                 }
@@ -1353,8 +1454,10 @@ pub(crate) fn collect_direct_callees(
         }
     }
 
-    for ref_id in extract_node_refs(source)
-        .into_iter()
+    for ref_id in source
+        .body_refs
+        .iter()
+        .cloned()
         .chain(extract_contract_refs(
             &source.contract,
             source.is_span_indexed(),
@@ -1363,11 +1466,11 @@ pub(crate) fn collect_direct_callees(
         if ref_id == source.id || links.contains_key(&ref_id) {
             continue;
         }
-        let Some(callee_arc) = graph.get_node_arc(&ref_id) else {
+        let Some(callee_arc) = graph.get_node_meta(&ref_id) else {
             continue;
         };
         let callee = callee_arc.as_ref();
-        if classify_node_read_access(callee, policy) == NodeReadAccess::Denied {
+        if classify_node_meta_read_access(callee, policy) == NodeReadAccess::Denied {
             continue;
         }
         let entry = links
@@ -1390,7 +1493,7 @@ fn sort_reference_links(
     let mut keyed: Vec<((String, String, String), ReferenceLink)> = links
         .into_values()
         .map(|link| {
-            let key = graph.get_node_arc(&link.node_id).map_or_else(
+            let key = graph.get_node_meta(&link.node_id).map_or_else(
                 || (String::new(), String::new(), link.node_id.clone()),
                 |n| (n.module.clone(), n.name.clone(), n.id.clone()),
             );
@@ -1681,9 +1784,9 @@ fn execute_search_unindexed_resolved(
             return Err(format!("Node not found for callersOf: {target_ref}"));
         };
         let target = graph
-            .get_node(&target_id)
+            .try_get_node_meta(&target_id)?
             .ok_or_else(|| format!("Node not found for callersOf: {target_id}"))?;
-        let access = classify_node_read_access(target, policy);
+        let access = classify_node_meta_read_access(&target, policy);
         if access == NodeReadAccess::Denied {
             let reason = if target.is_opaque_scope() {
                 "opaque_scope_read_denied"
@@ -1699,7 +1802,7 @@ fn execute_search_unindexed_resolved(
             "symbol": format!("{}::{}", target.module, target.name),
             "kind": target.kind,
         }));
-        let map = collect_direct_callers(graph, target, policy)
+        let map = collect_direct_callers_meta(graph, &target, policy)
             .into_iter()
             .map(|l| (l.node_id.clone(), l))
             .collect();
@@ -1711,9 +1814,9 @@ fn execute_search_unindexed_resolved(
             return Err(format!("Node not found for calleesOf: {source_ref}"));
         };
         let source = graph
-            .get_node(&source_id)
+            .try_get_node_meta(&source_id)?
             .ok_or_else(|| format!("Node not found for calleesOf: {source_id}"))?;
-        let access = classify_node_read_access(source, policy);
+        let access = classify_node_meta_read_access(&source, policy);
         if access == NodeReadAccess::Denied {
             let reason = if source.is_opaque_scope() {
                 "opaque_scope_read_denied"
@@ -1729,7 +1832,7 @@ fn execute_search_unindexed_resolved(
             "symbol": format!("{}::{}", source.module, source.name),
             "kind": source.kind,
         }));
-        let map = collect_direct_callees(graph, source, access, policy)
+        let map = collect_direct_callees_meta(graph, &source, access, policy)
             .into_iter()
             .map(|l| (l.node_id.clone(), l))
             .collect();
@@ -1737,15 +1840,20 @@ fn execute_search_unindexed_resolved(
     }
 
     let mut filtered_by_acl = false;
-    let mut candidate_nodes: Vec<&SemanticNode> = match (&incoming_map, &outgoing_map) {
+    let mut candidate_nodes: Vec<Arc<SemanticNodeMeta>> = match (&incoming_map, &outgoing_map) {
         (Some(cm), Some(dm)) => cm
             .keys()
             .filter(|id| dm.contains_key(*id))
-            .filter_map(|id| graph.get_node(id))
+            .filter_map(|id| graph.get_node_meta(id))
             .collect(),
-        (Some(cm), None) => cm.keys().filter_map(|id| graph.get_node(id)).collect(),
-        (None, Some(dm)) => dm.keys().filter_map(|id| graph.get_node(id)).collect(),
-        (None, None) => graph.nodes.values().collect(),
+        (Some(cm), None) => cm.keys().filter_map(|id| graph.get_node_meta(id)).collect(),
+        (None, Some(dm)) => dm.keys().filter_map(|id| graph.get_node_meta(id)).collect(),
+        (None, None) => {
+            if let Some(pol) = policy {
+                filtered_by_acl = graph_has_any_denied_node(graph, pol);
+            }
+            collect_filtered_node_metas(graph, module_filter, file_filter)
+        }
     };
     candidate_nodes.sort_by(|a, b| {
         a.module
@@ -1757,8 +1865,8 @@ fn execute_search_unindexed_resolved(
     if let (Some(target_ref), Some(_)) = (incoming_target, policy) {
         if let Some(tid) = super::read::resolve_symbol_alias(graph, target_ref) {
             for inc in graph.incoming_referrers(&tid) {
-                if let Some(n) = graph.get_node(&inc) {
-                    if classify_node_read_access(n, policy) == NodeReadAccess::Denied {
+                if let Some(n) = graph.get_node_meta(&inc) {
+                    if classify_node_meta_read_access(&n, policy) == NodeReadAccess::Denied {
                         filtered_by_acl = true;
                         break;
                     }
@@ -1768,10 +1876,10 @@ fn execute_search_unindexed_resolved(
     }
     if let (Some(source_ref), Some(_)) = (outgoing_source, policy) {
         if let Some(sid) = super::read::resolve_symbol_alias(graph, source_ref) {
-            if let Some(src) = graph.get_node(&sid) {
+            if let Some(src) = graph.get_node_meta(&sid) {
                 for e in &src.edges {
-                    if let Some(n) = graph.get_node(&e.to) {
-                        if classify_node_read_access(n, policy) == NodeReadAccess::Denied {
+                    if let Some(n) = graph.get_node_meta(&e.to) {
+                        if classify_node_meta_read_access(&n, policy) == NodeReadAccess::Denied {
                             filtered_by_acl = true;
                             break;
                         }
@@ -1785,7 +1893,7 @@ fn execute_search_unindexed_resolved(
     let mut results = Vec::new();
 
     for node in candidate_nodes {
-        let access = classify_node_read_access(node, policy);
+        let access = classify_node_meta_read_access(&node, policy);
         if access == NodeReadAccess::Denied {
             if policy.is_some() {
                 filtered_by_acl = true;
@@ -1797,14 +1905,14 @@ fn execute_search_unindexed_resolved(
                 continue;
             }
         }
-        let file = effective_file_path(node);
+        let file = effective_file_path_meta(&node);
         if let Some(f) = file_filter {
             if !matches_file_filter(f, file.as_deref()) {
                 continue;
             }
         }
         if let Some(k) = kind_filter {
-            if !matches_kind_filter(k, node) {
+            if !matches_kind_filter_meta(k, &node) {
                 continue;
             }
         }
@@ -1815,18 +1923,24 @@ fn execute_search_unindexed_resolved(
         let mut context_lines = Vec::new();
 
         if let Some(re) = matcher {
+            let need_page_item = total_matching >= offset && results.len() < limit;
             if re.is_match_fast(&node.name) || re.is_match_fast(&symbol) {
                 matched_in.push("symbol");
             }
             if re.is_match_fast(&node.contract.signature) {
                 matched_in.push("signature");
             }
-            let rendered = render_safe_node_code(node, graph)?;
-            let (line_nums, ctx) = collect_code_context_lines(&rendered, re);
-            if !line_nums.is_empty() {
-                matched_in.push("code");
-                matched_lines = line_nums;
-                context_lines = ctx;
+            if need_page_item || matched_in.is_empty() {
+                let rendered = match render_safe_node_code_from_meta(&node, graph)? {
+                    Some(stub_or_redacted) => stub_or_redacted,
+                    None => render_safe_code_for_meta(&node, graph)?,
+                };
+                let (line_nums, ctx) = collect_code_context_lines(&rendered, re);
+                if !line_nums.is_empty() {
+                    matched_in.push("code");
+                    matched_lines = line_nums;
+                    context_lines = ctx;
+                }
             }
             if matched_in.is_empty() {
                 continue;

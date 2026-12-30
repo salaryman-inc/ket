@@ -2212,15 +2212,19 @@ impl Dispatcher {
             req["method"].as_str(),
             Some("resources/list" | "resources/templates/list" | "resources/read")
         ) {
+            let snap = self.snapshot();
+            let before_io = snap.graph.read_telemetry();
             let ser_start = Instant::now();
             let resp = super::resources::rpc(
-                &self.snapshot(),
+                &snap,
                 Some(&self.events),
                 &req,
                 &mut BTreeSet::new(),
             );
             let mut t = PhaseTimings::default();
             t.serialization_us += PhaseTimings::elapsed_us(ser_start);
+            t.node_io
+                .add_assign(&snap.graph.read_telemetry().delta_since(&before_io));
             return Ok((resp, t));
         }
         let name = req["params"]["name"].as_str().unwrap_or_default();
@@ -2268,6 +2272,7 @@ impl Dispatcher {
                     let mut security_rejected = false;
                     let mut tool_us = 0.0;
                     let mut read_t = PhaseTimings::default();
+                    let before_io = view.graph.read_telemetry();
                     let call_start = Instant::now();
                     let first = handle_json_rpc(&req_for_read, &tools, |tool, args| {
                         check_tool_profile(profile, tool)?;
@@ -2281,22 +2286,22 @@ impl Dispatcher {
                         let read_is_sensitive = tool == "ket_read"
                             && (value["nodeId"]
                                 .as_str()
-                                .and_then(|id| view.graph.get_node_arc(id))
-                                .is_some_and(|n| crate::security::sensitive_read(&n))
+                                .and_then(|id| view.graph.get_node_meta(id))
+                                .is_some_and(|n| crate::security::sensitive_read_meta(&n))
                                 || value["items"].as_array().is_some_and(|items| {
                                     items.iter().any(|item| {
                                         item["nodeId"]
                                             .as_str()
-                                            .and_then(|id| view.graph.get_node_arc(id))
-                                            .is_some_and(|n| crate::security::sensitive_read(&n))
+                                            .and_then(|id| view.graph.get_node_meta(id))
+                                            .is_some_and(|n| crate::security::sensitive_read_meta(&n))
                                     })
                                 })
                                 || value["symbols"].as_array().is_some_and(|symbols| {
                                     symbols.iter().any(|sym| {
                                         sym["nodeId"]
                                             .as_str()
-                                            .and_then(|id| view.graph.get_node_arc(id))
-                                            .is_some_and(|n| crate::security::sensitive_read(&n))
+                                            .and_then(|id| view.graph.get_node_meta(id))
+                                            .is_some_and(|n| crate::security::sensitive_read_meta(&n))
                                     })
                                 }));
                         if read_is_sensitive {
@@ -2322,6 +2327,9 @@ impl Dispatcher {
                         Ok(value)
                     });
                     let total_us = call_start.elapsed().as_secs_f64() * 1e6;
+                    read_t
+                        .node_io
+                        .add_assign(&view.graph.read_telemetry().delta_since(&before_io));
                     (first, security_rejected, tool_us, total_us, read_t)
                 })
                 .await
@@ -2330,6 +2338,7 @@ impl Dispatcher {
             t.credential_us += read_t.credential_us;
             t.cache_hits = t.cache_hits.saturating_add(read_t.cache_hits);
             t.cache_misses = t.cache_misses.saturating_add(read_t.cache_misses);
+            t.node_io.add_assign(&read_t.node_io);
             if has_actor {
                 t.access_check_us += tool_us;
             }

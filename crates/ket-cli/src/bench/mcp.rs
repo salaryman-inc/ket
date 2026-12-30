@@ -94,6 +94,7 @@ fn sanitize_error(msg: &str) -> String {
 }
 
 impl SampleOutcome {
+    #[allow(clippy::large_types_passed_by_value)]
     const fn success(elapsed_us: f64, phases: PhaseTimings) -> Self {
         Self {
             elapsed_us,
@@ -104,6 +105,7 @@ impl SampleOutcome {
         }
     }
 
+    #[allow(clippy::large_types_passed_by_value)]
     fn error(
         elapsed_us: f64,
         kind: impl Into<String>,

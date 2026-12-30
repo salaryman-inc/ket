@@ -130,6 +130,8 @@ pub struct PhaseTimings {
     pub submit_request_bytes: u64,
     #[serde(default)]
     pub submit_response_bytes: u64,
+    #[serde(default, skip_serializing_if = "crate::merkle::GraphReadTelemetry::is_empty")]
+    pub node_io: crate::merkle::GraphReadTelemetry,
 }
 
 impl PhaseTimings {
@@ -174,6 +176,7 @@ impl PhaseTimings {
         self.submit_response_bytes = self
             .submit_response_bytes
             .saturating_add(other.submit_response_bytes);
+        self.node_io.add_assign(&other.node_io);
     }
 
     /// Server-side compute duration accounted for by this record.
