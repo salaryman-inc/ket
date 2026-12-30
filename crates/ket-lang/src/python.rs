@@ -43,8 +43,83 @@ pub(crate) fn resolve_py_import_module(current_rel_path: &str, specifier: &str) 
 #[derive(Debug, Default)]
 pub struct PythonLanguageAdapter;
 
-pub(super) fn imports(source: &str) -> Result<BTreeMap<String, (String, String)>, String> {
+pub(crate) type ParsedPyImports = BTreeMap<String, (String, String)>;
+
+pub(super) fn imports(source: &str) -> Result<ParsedPyImports, String> {
+    if !source.contains("import") {
+        return Ok(BTreeMap::new());
+    }
     crate::official::analyze("py", "imports", "", source)
+}
+
+const PY_IMPORTS_BATCH_MAX_FILES: usize = 128;
+const PY_IMPORTS_BATCH_MAX_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn imports_batch(sources: &[&str]) -> Result<Vec<ParsedPyImports>, String> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![BTreeMap::new(); sources.len()];
+    let mut pending: Vec<(usize, &str)> = Vec::new();
+    for (idx, &source) in sources.iter().enumerate() {
+        if source.contains("import") {
+            pending.push((idx, source));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(out);
+    }
+    if pending.len() == 1 {
+        let (idx, source) = pending[0];
+        out[idx] = crate::official::analyze("py", "imports", "", source)?;
+        return Ok(out);
+    }
+    let mut pos = 0usize;
+    let mut batch_supported = true;
+    while pos < pending.len() {
+        let start = pos;
+        let mut bytes = 0usize;
+        while pos < pending.len() && pos - start < PY_IMPORTS_BATCH_MAX_FILES {
+            let len = pending[pos].1.len();
+            if pos > start && bytes.saturating_add(len) > PY_IMPORTS_BATCH_MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            pos += 1;
+        }
+        let chunk = &pending[start..pos];
+        if batch_supported && chunk.len() > 1 {
+            let payload: Vec<&str> = chunk.iter().map(|&(_, s)| s).collect();
+            match crate::official::request::<Vec<BTreeMap<String, (String, String)>>>(
+                "py",
+                "plugin/analyze",
+                &serde_json::json!({ "kind": "imports_batch", "files": payload }),
+            ) {
+                Ok(parsed) if parsed.len() == chunk.len() => {
+                    for ((idx, _), imps) in chunk.iter().zip(parsed) {
+                        out[*idx] = imps;
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    batch_supported = false;
+                }
+                Err(err)
+                    if err.contains("Unknown analysis")
+                        || err.contains("Oversized plugin response") =>
+                {
+                    if err.contains("Unknown analysis") {
+                        batch_supported = false;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for &(idx, source) in chunk {
+            out[idx] = crate::official::analyze("py", "imports", "", source)?;
+        }
+    }
+    Ok(out)
 }
 
 impl LanguageAdapter for PythonLanguageAdapter {

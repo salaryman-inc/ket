@@ -2,11 +2,12 @@ use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use crate::workspace::{
     build_explore_response, check_lens_edit_offline, check_tool_profile, compute_node_provenance,
-    evaluate_lens_check_edit, execute_search, filter_status_payload_for_policy,
-    format_superpositions_for_mcp, reject_read, render_safe_node_code,
-    replay_frontier_graph_readonly, unix_now_secs, KetWorkspaceServer, LensCheckEditReport,
-    LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance, PreparedCheck,
-    ReadAuthoritySnapshot, ReadContextData, ReadTracking, WorkspaceDirFingerprint,
+    derive_snapshot_index, evaluate_lens_check_edit, execute_search,
+    filter_status_payload_for_policy, format_superpositions_for_mcp, reject_read,
+    render_safe_node_code, replay_frontier_graph_readonly, unix_now_secs, DiscoveredWitnessIndex,
+    KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile,
+    NodeChangeProvenance, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
+    WorkspaceDirFingerprint,
 };
 use ket_core::{
     event_types, CausalPatch, EdgeKind, EventReplayBuffer, FrontierId, GraphOp, KetEvent, NodeId,
@@ -282,7 +283,8 @@ pub(super) struct Snapshot {
     log_integrity: Value,
     secret_audit: Value,
     registered_witnesses: Value,
-    discovered_witnesses: Value,
+    registry: Arc<LanguageRegistry>,
+    historical_witnesses: Mutex<Vec<(String, Arc<DiscoveredWitnessIndex>)>>,
     pub(super) releases: crate::releases::Releases,
     pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
@@ -674,12 +676,6 @@ impl Snapshot {
             .iter()
             .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
             .collect::<Vec<_>>());
-        let discovered_witnesses = json!(read_context
-            .discovered_witnesses
-            .summaries
-            .iter()
-            .map(|w| json!({"id": w.id, "targetNodes": w.target_nodes}))
-            .collect::<Vec<_>>());
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
@@ -691,7 +687,8 @@ impl Snapshot {
             log_integrity,
             secret_audit,
             registered_witnesses,
-            discovered_witnesses,
+            registry: Arc::clone(&ws.registry),
+            historical_witnesses: Mutex::new(Vec::new()),
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
@@ -784,7 +781,7 @@ impl Snapshot {
                 "counterexamples": counterexamples,
                 "secretAudit": self.secret_audit,
                 "registeredWitnesses": self.registered_witnesses,
-                "testWitnesses": self.discovered_witnesses,
+                "testWitnesses": self.read_context.discovered_witnesses.expand_status_json(&self.graph),
             })
         })
     }
@@ -1560,7 +1557,19 @@ impl Snapshot {
                     args,
                     unix_now_secs(),
                     self.read_context.as_ref(),
-                    || Ok(Arc::clone(&self.read_context.discovered_witnesses)),
+                    |target_graph| {
+                        let mut cache = self
+                            .historical_witnesses
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        derive_snapshot_index(
+                            &mut cache,
+                            &self.graph,
+                            &self.read_context.discovered_witnesses,
+                            target_graph,
+                            &self.registry,
+                        )
+                    },
                     |actor, req_args| {
                         let cred_start = Instant::now();
                         let r = self.authority.resolve_actor_policy_from_args(actor, req_args);

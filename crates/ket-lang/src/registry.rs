@@ -210,6 +210,7 @@ pub struct LanguageRegistry {
     pub formatters: Option<crate::ProjectionFormatters>,
     external: BTreeSet<String>,
     packages: BTreeSet<String>,
+    plugin_fingerprints: BTreeMap<String, String>,
     guards: BTreeMap<String, PackageGuard>,
     matchers: BTreeMap<String, FormatMatcher>,
     opaque: BTreeSet<String>,
@@ -244,6 +245,7 @@ impl LanguageRegistry {
             formatters: None,
             external: BTreeSet::new(),
             packages: BTreeSet::new(),
+            plugin_fingerprints: BTreeMap::new(),
             guards: BTreeMap::new(),
             matchers: BTreeMap::new(),
             opaque: BTreeSet::new(),
@@ -347,6 +349,8 @@ impl LanguageRegistry {
             .map_err(|_| "Adapter registry poisoned")?
             .remove(&pin.id);
         self.external.insert(pin.id.clone());
+        self.plugin_fingerprints
+            .insert(pin.id.clone(), format!("ext-v1:{}", pin.expected_sha512));
         let id = pin.id;
         let exts = pin.extensions;
         self.factories
@@ -370,14 +374,18 @@ impl LanguageRegistry {
         args: Vec<String>,
         policy: crate::SandboxPolicy,
     ) -> Result<(), String> {
+        let runtime_str = runtime.into();
+        let fp = format!("ext-v1:{}:{runtime_str}:{args:?}", pin.expected_sha512);
         let adapter = Arc::new(
-            crate::ExternalPluginAdapter::new(pin.clone(), policy)?.with_runtime(runtime, args),
+            crate::ExternalPluginAdapter::new(pin.clone(), policy)?
+                .with_runtime(runtime_str, args),
         );
         self.loaded
             .get_mut()
             .map_err(|_| "Adapter registry poisoned")?
             .remove(&pin.id);
         self.external.insert(pin.id.clone());
+        self.plugin_fingerprints.insert(pin.id.clone(), fp);
         let id = pin.id;
         let exts = pin.extensions;
         self.factories
@@ -416,6 +424,64 @@ impl LanguageRegistry {
         guard: impl Fn() -> Result<(), String> + Send + Sync + 'static,
     ) {
         self.guards.insert(id.into(), Box::new(guard));
+    }
+
+    /// Record a deterministic version/digest fingerprint for a registered portable package.
+    pub fn set_package_fingerprint(&mut self, id: &str, fingerprint: String) {
+        self.plugin_fingerprints.insert(id.to_string(), fingerprint);
+    }
+
+    /// Returns `true` if `id` is registered as an external plugin or portable language package.
+    pub fn is_external_adapter(&self, id: &str) -> bool {
+        self.external.contains(id)
+    }
+
+    /// Returns `true` if `id` may produce plugin-discovered witnesses beyond built-in suite discovery.
+    pub fn may_discover_plugin_tests(&self, id: &str) -> bool {
+        self.has_adapter(id)
+            && (self.external.contains(id) || !matches!(id, "ts" | "rs" | "py" | "svelte"))
+    }
+
+    /// Compute a stable cache-validation fingerprint for language adapter `id` (enforcing any
+    /// publisher policy guard before returning). Returns `Ok(None)` for built-in host adapters
+    /// that neither discover plugin tests nor override a language worker.
+    pub fn plugin_witness_fingerprint(&self, id: &str) -> Result<Option<String>, String> {
+        if !self.has_adapter(id) {
+            return Ok(None);
+        }
+        if let Some(guard) = self.guards.get(id) {
+            guard()?;
+        }
+        if let Some(fp) = self.plugin_fingerprints.get(id) {
+            return Ok(Some(fp.clone()));
+        }
+        if id == "blood" && !self.external.contains("blood") {
+            return Ok(Some("native-blood-v1".to_string()));
+        }
+        if matches!(id, "ts" | "rs" | "py" | "svelte") && !self.external.contains(id) {
+            return Ok(None);
+        }
+        let adapter = self.get_adapter(id)?;
+        Ok(Some(
+            adapter
+                .verifier_fingerprint_identity()
+                .map_or_else(|| "uncacheable".to_string(), |fp| format!("adapter-v1:{fp}")),
+        ))
+    }
+
+    /// Fast `O(|adapters|)` fingerprint of all witness-relevant adapters registered on this
+    /// registry (never scans the graph or spawns external plugins).
+    pub fn witness_registry_fingerprints(&self) -> Result<BTreeMap<String, String>, String> {
+        let mut out = BTreeMap::new();
+        for id in self.factories.keys() {
+            if !self.external.contains(id) && matches!(id.as_str(), "ts" | "rs" | "py" | "svelte") {
+                continue;
+            }
+            if let Some(fp) = self.plugin_witness_fingerprint(id)? {
+                out.insert(id.clone(), fp);
+            }
+        }
+        Ok(out)
     }
 
     pub fn has_portable_packages(&self) -> bool {

@@ -881,6 +881,10 @@ fn register_packages(
             registry.register_matcher(id, move |path, bytes| hints.matches(path, bytes));
         }
         let protocol = p.protocol.clone();
+        let pkg_digest = ket_lang::sha512_hex(
+            &serde_json::to_vec(&req.release).map_err(|e| e.to_string())?,
+        );
+        registry.set_package_fingerprint(id, format!("pkg-v1:{protocol}:{pkg_digest}"));
         if let Some((contract, op)) = contract {
             let c = std::sync::Arc::clone(contract);
             let name = id.clone();

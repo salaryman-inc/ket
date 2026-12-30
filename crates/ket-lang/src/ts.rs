@@ -69,7 +69,82 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
 pub struct TypeScriptLanguageAdapter;
 
 pub(crate) fn imports(path: &str, source: &str) -> Result<Vec<ParsedTsImport>, String> {
+    if !source.contains("import") {
+        return Ok(Vec::new());
+    }
     crate::official::analyze("ts", "imports", path, source)
+}
+
+const IMPORTS_BATCH_MAX_FILES: usize = 128;
+const IMPORTS_BATCH_MAX_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn imports_batch(
+    files: &[(&str, &str)],
+) -> Result<Vec<Vec<ParsedTsImport>>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![Vec::new(); files.len()];
+    let mut pending: Vec<(usize, &str, &str)> = Vec::new();
+    for (idx, &(path, source)) in files.iter().enumerate() {
+        if source.contains("import") {
+            pending.push((idx, path, source));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(out);
+    }
+    if pending.len() == 1 {
+        let (idx, path, source) = pending[0];
+        out[idx] = crate::official::analyze("ts", "imports", path, source)?;
+        return Ok(out);
+    }
+    let mut pos = 0usize;
+    let mut batch_supported = true;
+    while pos < pending.len() {
+        let start = pos;
+        let mut bytes = 0usize;
+        while pos < pending.len() && pos - start < IMPORTS_BATCH_MAX_FILES {
+            let len = pending[pos].1.len() + pending[pos].2.len();
+            if pos > start && bytes.saturating_add(len) > IMPORTS_BATCH_MAX_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            pos += 1;
+        }
+        let chunk = &pending[start..pos];
+        if batch_supported && chunk.len() > 1 {
+            let payload: Vec<(&str, &str)> = chunk.iter().map(|&(_, p, s)| (p, s)).collect();
+            match crate::official::request::<Vec<Vec<ParsedTsImport>>>(
+                "ts",
+                "plugin/analyze",
+                &serde_json::json!({ "kind": "imports_batch", "files": payload }),
+            ) {
+                Ok(parsed) if parsed.len() == chunk.len() => {
+                    for ((idx, _, _), imps) in chunk.iter().zip(parsed) {
+                        out[*idx] = imps;
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    batch_supported = false;
+                }
+                Err(err)
+                    if err.contains("Unknown analysis")
+                        || err.contains("Oversized plugin response") =>
+                {
+                    if err.contains("Unknown analysis") {
+                        batch_supported = false;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        for &(idx, path, source) in chunk {
+            out[idx] = crate::official::analyze("ts", "imports", path, source)?;
+        }
+    }
+    Ok(out)
 }
 
 impl LanguageAdapter for TypeScriptLanguageAdapter {

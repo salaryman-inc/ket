@@ -398,6 +398,7 @@ fn copy_dir_excluding_secrets(src: &Path, dst: &Path) -> Result<()> {
                 | "daemon.json"
                 | "lock"
                 | "cache"
+                | "witness-index.bin"
         ) {
             continue;
         }

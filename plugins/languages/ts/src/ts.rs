@@ -226,6 +226,115 @@ const fn merged_decl_kind(existing: &NodeKind, incoming: &NodeKind) -> NodeKind 
     }
 }
 
+/// Fast import-only `oxc_parser` pass matching `parse_ts_with_oxc(...).imports` exactly.
+pub fn parse_ts_imports_with_oxc(file_name: &str, source: &str) -> Vec<ParsedTsImport> {
+    if !source.contains("import") {
+        return Vec::new();
+    }
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(file_name).unwrap_or_else(|_| SourceType::tsx());
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    let mut imports = Vec::new();
+    for stmt in &ret.program.body {
+        if let Statement::ImportDeclaration(imp) = stmt {
+            let Some(ref specs) = imp.specifiers else {
+                continue;
+            };
+            if specs.is_empty() {
+                continue;
+            }
+            let spec = imp.source.value.as_str().to_string();
+            let is_type_only = imp.import_kind.is_type();
+            for sp_item in specs {
+                match sp_item {
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(d) => {
+                        let local = d.local.name.as_str().to_string();
+                        imports.push(ParsedTsImport {
+                            specifier: spec.clone(),
+                            local_name: local.clone(),
+                            imported_name: "default".to_string(),
+                            clause: local,
+                            is_type_only,
+                        });
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                        let local = ns.local.name.as_str().to_string();
+                        imports.push(ParsedTsImport {
+                            specifier: spec.clone(),
+                            local_name: local.clone(),
+                            imported_name: "*".to_string(),
+                            clause: format!("* as {local}"),
+                            is_type_only,
+                        });
+                    }
+                    ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                        let imported = named.imported.name().as_str().to_string();
+                        let local = named.local.name.as_str().to_string();
+                        let clause = if imported == local {
+                            format!("{{ {local} }}")
+                        } else {
+                            format!("{{ {imported} as {local} }}")
+                        };
+                        imports.push(ParsedTsImport {
+                            specifier: spec.clone(),
+                            local_name: local,
+                            imported_name: imported,
+                            clause,
+                            is_type_only: is_type_only || named.import_kind.is_type(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    imports
+}
+
+/// Extract imports for a batch of `(path, source)` files, preserving input order.
+pub fn parse_ts_imports_batch(files: &[(String, String)]) -> Result<Vec<Vec<ParsedTsImport>>, String> {
+    if files.len() < PARALLEL_FILE_THRESHOLD {
+        return Ok(files
+            .iter()
+            .map(|(path, source)| parse_ts_imports_with_oxc(path, source))
+            .collect());
+    }
+    let worker_count = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, MAX_PARALLEL_WORKERS)
+        .min(files.len());
+    if worker_count <= 1 {
+        return Ok(files
+            .iter()
+            .map(|(path, source)| parse_ts_imports_with_oxc(path, source))
+            .collect());
+    }
+    let chunk_size = files.len().div_ceil(worker_count);
+    let mut results: Vec<Vec<ParsedTsImport>> = Vec::with_capacity(files.len());
+    thread::scope(|scope| -> Result<(), String> {
+        let mut handles = Vec::new();
+        for chunk in files.chunks(chunk_size) {
+            let handle = thread::Builder::new()
+                .stack_size(PARSE_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    chunk
+                        .iter()
+                        .map(|(path, source)| parse_ts_imports_with_oxc(path, source))
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|e| format!("Failed to spawn TS import parser worker: {e}"))?;
+            handles.push(handle);
+        }
+        for handle in handles {
+            let chunk_out = handle
+                .join()
+                .map_err(|_| "TS import parser worker panicked".to_string())?;
+            results.extend(chunk_out);
+        }
+        Ok(())
+    })?;
+    Ok(results)
+}
+
 /// Real `oxc_parser` AST extraction for TypeScript & TSX source!
 pub fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
     let allocator = Allocator::default();

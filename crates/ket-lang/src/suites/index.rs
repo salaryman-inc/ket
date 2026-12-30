@@ -1,0 +1,2734 @@
+//! Factored, versioned, incrementally-updatable test witness index.
+//!
+//! Instead of materializing the quadratic `(suite × symbol_with_same_name)` cross-product on
+//! every reopen or edit, this index stores:
+//! - A compact **hot read section** containing sorted contiguous interned identifiers, per-suite
+//!   resolved direct targets, delta-varint unbound identifier lists, and plugin witnesses.
+//!   Cold contextual reads read, SHA-512 verify, and decode ONLY this hot section.
+//! - A lazily loaded **edit metadata section** containing cached parsed TS/Py imports, TS
+//!   relative asset stems, bound identifier IDs, static direct targets, and Rust rendered-body
+//!   dependencies. It is only read and decoded when an incremental edit occurs.
+
+use super::{extract_rust_cases, python_file, relative_file, standalone_test};
+use crate::{asset_bytes, LanguageRegistry};
+use ket_core::{extract_node_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolRefTarget};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+
+/// Binary container magic bytes (`KETWIDX\0`).
+const MAGIC: &[u8; 8] = b"KETWIDX\0";
+/// On-disk binary wire format version (v2: split hot read section + deferred edit metadata section).
+pub const WITNESS_INDEX_FORMAT_VERSION: u32 = 2;
+/// Witness discovery semantics version; bump whenever discovery/association rules change.
+pub const WITNESS_INDEX_SEMANTICS_VERSION: u32 = 1;
+const FLAG_ZSTD: u32 = 1;
+/// Fixed 176-byte header layout:
+/// `magic(8) + format_ver(4) + flags(4)`
+/// `+ hot_comp_len(8) + hot_uncomp_len(8) + hot_comp_sha512(64)`
+/// `+ edit_comp_len(8) + edit_uncomp_len(8) + edit_comp_sha512(64)`.
+const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 64 + 8 + 8 + 64;
+const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const ZSTD_LEVEL: i32 = 1;
+const UNCACHEABLE_FINGERPRINT: &str = "uncacheable";
+
+/// Lightweight borrowed summary for contextual symbol reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WitnessSummaryRef<'a> {
+    pub id: &'a str,
+    pub description: &'a str,
+    pub kind: &'static str,
+    pub status: &'static str,
+}
+
+/// Fully expanded witness summary including resolved `target_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpandedWitnessSummary {
+    pub id: String,
+    pub description: String,
+    pub target_nodes: Vec<NodeId>,
+}
+
+/// Diagnostic counters from an incremental [`WitnessIndex::update_from_diff`] call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WitnessIndexUpdateStats {
+    pub changed_nodes: usize,
+    pub reextracted_sources: usize,
+    pub reresolved_sources: usize,
+    pub refreshed_plugins: usize,
+    pub rebuilt_postings: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+enum WitnessLang {
+    Rust = 0,
+    TypeScript = 1,
+    Python = 2,
+}
+
+impl WitnessLang {
+    const fn from_str(s: &str) -> Option<Self> {
+        match s.as_bytes() {
+            b"rs" => Some(Self::Rust),
+            b"ts" => Some(Self::TypeScript),
+            b"py" => Some(Self::Python),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rs",
+            Self::TypeScript => "ts",
+            Self::Python => "py",
+        }
+    }
+
+    fn from_u8(v: u8) -> Result<Self, String> {
+        match v {
+            0 => Ok(Self::Rust),
+            1 => Ok(Self::TypeScript),
+            2 => Ok(Self::Python),
+            _ => Err(format!("Invalid witness language tag {v}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedTsImport {
+    module: String,
+    imported_name: String,
+    local_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedPyImport {
+    alias: String,
+    module_dunder: String,
+    name: String,
+}
+
+/// Hot per-case data needed for contextual read queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HotCaseRecord {
+    id: String,
+    description: String,
+    self_if_targets_empty: bool,
+    resolved_direct_targets: Vec<NodeId>,
+    /// Sorted unique unbound interned identifier IDs (`all_idents \ bound_idents`).
+    unbound_idents: Vec<u32>,
+}
+
+/// Hot per-source-node data needed for contextual read queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HotSourceRecord {
+    source_node_id: NodeId,
+    language: WitnessLang,
+    path: String,
+    is_rust_statement: bool,
+    cases: Vec<HotCaseRecord>,
+}
+
+/// Deferred per-case edit metadata needed only for incremental updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditCaseRecord {
+    static_direct_targets: Vec<NodeId>,
+    ts_imports: Vec<CachedTsImport>,
+    /// Base relative paths (`relative_file(path, literal)`); expanded to `[p, p.js, p/index.js]`.
+    ts_asset_bases: Vec<String>,
+    py_imports: Vec<CachedPyImport>,
+    /// Sorted unique bound interned identifier IDs (disjoint from `unbound_idents`).
+    bound_idents: Vec<u32>,
+}
+
+/// Deferred per-source edit metadata aligned 1-to-1 with [`HotSourceRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditSourceRecord {
+    body_ref_deps: Vec<NodeId>,
+    cases: Vec<EditCaseRecord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EditMetadata {
+    sources: Vec<EditSourceRecord>,
+    plugin_ref_deps: Vec<Vec<NodeId>>,
+}
+
+#[derive(Debug, Clone)]
+enum DeferredEditSource {
+    File {
+        path: PathBuf,
+        offset: u64,
+        compressed_len: usize,
+        uncompressed_len: usize,
+        sha512: [u8; 64],
+    },
+    Inline {
+        compressed: Vec<u8>,
+        uncompressed_len: usize,
+        sha512: [u8; 64],
+    },
+}
+
+#[derive(Debug, Clone)]
+enum EditMetaState {
+    Loaded(EditMetadata),
+    Deferred(DeferredEditSource),
+}
+
+impl Default for EditMetaState {
+    fn default() -> Self {
+        Self::Loaded(EditMetadata::default())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginWitnessRecord {
+    id: String,
+    description: String,
+    target_nodes: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PluginLangBucket {
+    lang_id: String,
+    witnesses: Vec<PluginWitnessRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuiteRef {
+    Builtin { source_idx: u32, case_idx: u32 },
+    Plugin { bucket_idx: u32, case_idx: u32 },
+}
+
+/// Sorted contiguous string table with O(log V) lookup on decode and O(1) incremental appends.
+#[derive(Debug, Clone, Default)]
+struct InternTable {
+    sorted_bytes: Vec<u8>,
+    sorted_offsets: Vec<u32>,
+    extra: Vec<String>,
+    extra_map: HashMap<String, u32>,
+}
+
+impl InternTable {
+    const fn sorted_len(&self) -> usize {
+        self.sorted_offsets.len().saturating_sub(1)
+    }
+
+    const fn len(&self) -> usize {
+        self.sorted_len() + self.extra.len()
+    }
+
+    fn sorted_str(&self, idx: usize) -> &str {
+        let start = self.sorted_offsets[idx] as usize;
+        let end = self.sorted_offsets[idx + 1] as usize;
+        std::str::from_utf8(&self.sorted_bytes[start..end]).unwrap_or("")
+    }
+
+    fn get(&self, s: &str) -> Option<u32> {
+        let n = self.sorted_len();
+        if n > 0 {
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                match self.sorted_str(mid).cmp(s) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(mid as u32),
+                }
+            }
+        }
+        self.extra_map.get(s).copied()
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(id) = self.get(s) {
+            return id;
+        }
+        let id = self.len() as u32;
+        self.extra.push(s.to_owned());
+        self.extra_map.insert(s.to_owned(), id);
+        id
+    }
+
+    fn resolve(&self, id: u32) -> &str {
+        let idx = id as usize;
+        let sorted = self.sorted_len();
+        if idx < sorted {
+            self.sorted_str(idx)
+        } else {
+            self.extra[idx - sorted].as_str()
+        }
+    }
+
+    fn compact(&mut self) -> Option<Vec<u32>> {
+        if self.extra.is_empty() {
+            return None;
+        }
+        let total = self.len();
+        let mut pairs: Vec<(String, u32)> = Vec::with_capacity(total);
+        for i in 0..self.sorted_len() {
+            pairs.push((self.sorted_str(i).to_owned(), i as u32));
+        }
+        let base = self.sorted_len();
+        for (i, s) in self.extra.drain(..).enumerate() {
+            pairs.push((s, (base + i) as u32));
+        }
+        self.extra_map.clear();
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let total_bytes: usize = pairs.iter().map(|(s, _)| s.len()).sum();
+        let mut new_bytes = Vec::with_capacity(total_bytes);
+        let mut new_offsets = Vec::with_capacity(total + 1);
+        let mut remap = vec![0u32; total];
+        new_offsets.push(0);
+        for (new_id, (s, old_id)) in pairs.into_iter().enumerate() {
+            new_bytes.extend_from_slice(s.as_bytes());
+            new_offsets.push(new_bytes.len() as u32);
+            remap[old_id as usize] = new_id as u32;
+        }
+        self.sorted_bytes = new_bytes;
+        self.sorted_offsets = new_offsets;
+        Some(remap)
+    }
+}
+
+/// Compact Compressed Sparse Row (CSR) reverse posting lists for one language.
+#[derive(Debug, Clone, Default)]
+struct CsrPostings {
+    offsets: Vec<u32>,
+    suites: Vec<u32>,
+}
+
+impl CsrPostings {
+    fn slice(&self, ident_id: u32) -> &[u32] {
+        let idx = ident_id as usize;
+        if idx + 1 >= self.offsets.len() {
+            return &[];
+        }
+        let start = self.offsets[idx] as usize;
+        let end = self.offsets[idx + 1] as usize;
+        &self.suites[start..end]
+    }
+}
+
+/// Lazily constructed reverse dependency maps used only during incremental updates.
+#[derive(Debug, Clone, Default)]
+struct WatchMaps {
+    rust_sources_by_body_ref: HashMap<NodeId, Vec<NodeId>>,
+    ts_sources_by_watch_module: HashMap<String, Vec<NodeId>>,
+    ts_sources_by_asset_name: HashMap<String, Vec<NodeId>>,
+    py_sources_by_watch_symbol: HashMap<(String, String), Vec<NodeId>>,
+    plugin_langs_by_ref_dep: HashMap<NodeId, Vec<String>>,
+}
+
+/// Factored, incrementally updatable witness index with exact equivalence to
+/// `ket_lang::suites::all_witnesses`.
+#[derive(Debug, Clone, Default)]
+pub struct WitnessIndex {
+    graph_merkle_root: String,
+    registry_fingerprints: BTreeMap<String, String>,
+    intern: InternTable,
+    builtin_sources: Vec<HotSourceRecord>,
+    plugin_buckets: Vec<PluginLangBucket>,
+    edit_meta: EditMetaState,
+    // Derived in-memory query structures:
+    suites: Vec<SuiteRef>,
+    /// Flat sorted `(target_node_id, suite_idx)` pairs (avoids per-key `Vec` & `HashMap` overhead).
+    direct_target_pairs: Vec<(NodeId, u32)>,
+    rs_postings: CsrPostings,
+    ts_postings: CsrPostings,
+    py_postings: CsrPostings,
+    rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
+    watch_maps: Option<WatchMaps>,
+}
+
+impl WitnessIndex {
+    /// Merkle root hex of the [`SemanticGraph`] this index corresponds to.
+    pub fn graph_merkle_root(&self) -> &str {
+        &self.graph_merkle_root
+    }
+
+    /// Registered plugin/package fingerprints bound to this index.
+    pub const fn registry_fingerprints(&self) -> &BTreeMap<String, String> {
+        &self.registry_fingerprints
+    }
+
+    /// Total number of discovered witnesses (built-in + plugin).
+    pub const fn suite_count(&self) -> usize {
+        self.suites.len()
+    }
+
+    /// Returns `true` if any adapter fingerprint prevents reusing a persisted disk image.
+    pub fn has_uncacheable_plugin(&self) -> bool {
+        self.registry_fingerprints
+            .values()
+            .any(|v| v == UNCACHEABLE_FINGERPRINT)
+    }
+
+    /// Check whether this index matches `graph`'s Merkle root and `registry`'s plugin fingerprints.
+    pub fn matches_exact(
+        &self,
+        graph_merkle_root: &str,
+        current_fps: &BTreeMap<String, String>,
+    ) -> bool {
+        !self.has_uncacheable_plugin()
+            && self.graph_merkle_root == graph_merkle_root
+            && &self.registry_fingerprints == current_fps
+    }
+
+    /// Check whether this index's core built-in parsers (`ts`, `rs`, `py`) are compatible with
+    /// `current_fps` so incremental update from an older snapshot can safely reuse cached imports.
+    pub fn builtin_parsers_compatible(&self, current_fps: &BTreeMap<String, String>) -> bool {
+        for lang in ["ts", "rs", "py"] {
+            if self.registry_fingerprints.get(lang) != current_fps.get(lang) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Build a fresh witness index from `graph` and `registry` without materializing the
+    /// quadratic identifier-to-node cross product.
+    pub fn build(registry: &LanguageRegistry, graph: &SemanticGraph) -> Result<Self, String> {
+        let _workers = crate::official::Scope::enter(registry, graph)?;
+        let registry_fingerprints = registry.witness_registry_fingerprints()?;
+        let mut intern = InternTable::default();
+        let mut combined_sources: Vec<(HotSourceRecord, EditSourceRecord)> = Vec::new();
+
+        let mut pending_ts: Vec<(&SemanticNode, &str, String)> = Vec::new();
+        let mut pending_py: Vec<(&SemanticNode, &str, String)> = Vec::new();
+        let mut active_plugin_langs: BTreeSet<String> = BTreeSet::new();
+
+        for node in graph.nodes.values() {
+            if !node.kind.is_secret()
+                && !node.is_opaque_scope()
+                && registry.may_discover_plugin_tests(&node.language)
+            {
+                active_plugin_langs.insert(node.language.clone());
+            }
+            let Some(path) = node.file_path.as_deref() else {
+                continue;
+            };
+            if standalone_test(path) && node.kind == NodeKind::Asset {
+                let Ok(source) = String::from_utf8(asset_bytes(node)?) else {
+                    continue;
+                };
+                if python_file(path) {
+                    pending_py.push((node, path, source));
+                } else {
+                    pending_ts.push((node, path, source));
+                }
+            } else if node.language == "rs" {
+                if let Some(pair) = extract_rust_source_record(graph, node, &mut intern)? {
+                    combined_sources.push(pair);
+                }
+            }
+        }
+
+        if !pending_ts.is_empty() {
+            let batch_inputs: Vec<(&str, &str)> = pending_ts
+                .iter()
+                .map(|(_, path, src)| (*path, src.as_str()))
+                .collect();
+            let parsed_batches = crate::ts::imports_batch(&batch_inputs)?;
+            for ((node, path, source), imports) in pending_ts.into_iter().zip(parsed_batches) {
+                combined_sources.push(build_ts_source_record(
+                    graph,
+                    node,
+                    path,
+                    &source,
+                    &imports,
+                    &mut intern,
+                ));
+            }
+        }
+
+        if !pending_py.is_empty() {
+            let batch_inputs: Vec<&str> = pending_py
+                .iter()
+                .map(|(_, _, src)| src.as_str())
+                .collect();
+            let parsed_batches = crate::python::imports_batch(&batch_inputs)?;
+            for ((node, path, source), imports) in pending_py.into_iter().zip(parsed_batches) {
+                combined_sources.push(build_py_source_record(
+                    graph,
+                    node,
+                    path,
+                    &source,
+                    &imports,
+                    &mut intern,
+                ));
+            }
+        }
+
+        combined_sources.sort_by(|a, b| a.0.source_node_id.cmp(&b.0.source_node_id));
+        let (builtin_sources, edit_sources): (Vec<_>, Vec<_>) =
+            combined_sources.into_iter().unzip();
+
+        let mut plugin_buckets = Vec::new();
+        let mut plugin_ref_deps = Vec::new();
+        for lang_id in active_plugin_langs {
+            if let Some((bucket, deps)) = discover_plugin_bucket(registry, graph, &lang_id)? {
+                plugin_buckets.push(bucket);
+                plugin_ref_deps.push(deps);
+            }
+        }
+
+        let mut index = Self {
+            graph_merkle_root: graph.merkle_root_hex(),
+            registry_fingerprints,
+            intern,
+            builtin_sources,
+            plugin_buckets,
+            edit_meta: EditMetaState::Loaded(EditMetadata {
+                sources: edit_sources,
+                plugin_ref_deps,
+            }),
+            suites: Vec::new(),
+            direct_target_pairs: Vec::new(),
+            rs_postings: CsrPostings::default(),
+            ts_postings: CsrPostings::default(),
+            py_postings: CsrPostings::default(),
+            rust_stmt_self_fallback: HashMap::new(),
+            watch_maps: None,
+        };
+        index.compact_intern_if_needed();
+        index.rebuild_derived();
+        Ok(index)
+    }
+
+    /// Incrementally update this index from `prev_graph` to `new_graph` in `O(|diff| + |affected|)`.
+    pub fn update_from_diff(
+        &mut self,
+        prev_graph: &SemanticGraph,
+        new_graph: &SemanticGraph,
+        registry: &LanguageRegistry,
+    ) -> Result<WitnessIndexUpdateStats, String> {
+        let new_root = new_graph.merkle_root_hex();
+        let new_fps = registry.witness_registry_fingerprints()?;
+        if !self.builtin_parsers_compatible(&new_fps) {
+            *self = Self::build(registry, new_graph)?;
+            return Ok(WitnessIndexUpdateStats {
+                changed_nodes: new_graph.nodes.len(),
+                reextracted_sources: self.builtin_sources.len(),
+                reresolved_sources: 0,
+                refreshed_plugins: self.plugin_buckets.len(),
+                rebuilt_postings: true,
+            });
+        }
+
+        let changed_ids = prev_graph.diff_node_ids(new_graph);
+        let plugins_changed = self.registry_fingerprints != new_fps || self.has_uncacheable_plugin();
+        if changed_ids.is_empty() && !plugins_changed {
+            self.graph_merkle_root = new_root;
+            return Ok(WitnessIndexUpdateStats::default());
+        }
+
+        // Load deferred edit metadata lazily; if the backing file was removed/corrupted, rebuild.
+        if self.ensure_edit_metadata_loaded().is_err() {
+            *self = Self::build(registry, new_graph)?;
+            return Ok(WitnessIndexUpdateStats {
+                changed_nodes: changed_ids.len(),
+                reextracted_sources: self.builtin_sources.len(),
+                reresolved_sources: 0,
+                refreshed_plugins: self.plugin_buckets.len(),
+                rebuilt_postings: true,
+            });
+        }
+
+        let mut stats = WitnessIndexUpdateStats {
+            changed_nodes: changed_ids.len(),
+            ..WitnessIndexUpdateStats::default()
+        };
+
+        self.ensure_watch_maps();
+        let mut sources_to_reextract: BTreeSet<NodeId> = BTreeSet::new();
+        let mut sources_to_reresolve: BTreeSet<NodeId> = BTreeSet::new();
+        let mut affected_plugin_langs: BTreeSet<String> = BTreeSet::new();
+
+        for (lang_id, new_fp) in &new_fps {
+            if registry.may_discover_plugin_tests(lang_id)
+                && (self.registry_fingerprints.get(lang_id) != Some(new_fp)
+                    || new_fp == UNCACHEABLE_FINGERPRINT)
+            {
+                affected_plugin_langs.insert(lang_id.clone());
+            }
+        }
+        for lang_id in self.registry_fingerprints.keys() {
+            if !new_fps.contains_key(lang_id) {
+                affected_plugin_langs.insert(lang_id.clone());
+            }
+        }
+
+        {
+            let watch = self.watch_maps.as_ref().unwrap();
+            for cid in &changed_ids {
+                let old_node = prev_graph.get_node(cid);
+                let new_node = new_graph.get_node(cid);
+
+                if self.has_builtin_source(cid)
+                    || new_node.is_some_and(is_potential_builtin_source)
+                {
+                    sources_to_reextract.insert(cid.clone());
+                }
+
+                if let Some(deps) = watch.rust_sources_by_body_ref.get(cid) {
+                    for src_id in deps {
+                        sources_to_reextract.insert(src_id.clone());
+                    }
+                }
+
+                for node_opt in [old_node, new_node] {
+                    let Some(node) = node_opt else {
+                        continue;
+                    };
+                    if let Some(ts_srcs) = watch.ts_sources_by_watch_module.get(&node.module) {
+                        for src_id in ts_srcs {
+                            sources_to_reresolve.insert(src_id.clone());
+                        }
+                    }
+                    if node.module == "__assets__" {
+                        if let Some(ts_srcs) = watch.ts_sources_by_asset_name.get(&node.name) {
+                            for src_id in ts_srcs {
+                                sources_to_reresolve.insert(src_id.clone());
+                            }
+                        }
+                    }
+                    if let Some(py_srcs) = watch
+                        .py_sources_by_watch_symbol
+                        .get(&(node.module.clone(), node.name.clone()))
+                    {
+                        for src_id in py_srcs {
+                            sources_to_reresolve.insert(src_id.clone());
+                        }
+                    }
+                    if registry.may_discover_plugin_tests(&node.language) {
+                        affected_plugin_langs.insert(node.language.clone());
+                    }
+                }
+
+                if let Some(langs) = watch.plugin_langs_by_ref_dep.get(cid) {
+                    for lang_id in langs {
+                        affected_plugin_langs.insert(lang_id.clone());
+                    }
+                }
+            }
+        }
+
+        for id in &sources_to_reextract {
+            sources_to_reresolve.remove(id);
+        }
+        sources_to_reresolve.retain(|id| self.has_builtin_source(id));
+
+        let mut any_index_changed = false;
+
+        if !sources_to_reextract.is_empty()
+            || !sources_to_reresolve.is_empty()
+            || !affected_plugin_langs.is_empty()
+        {
+            let _workers = crate::official::Scope::enter(registry, new_graph)?;
+
+            if !sources_to_reextract.is_empty() {
+                stats.reextracted_sources = sources_to_reextract.len();
+                let mut replacements: BTreeMap<NodeId, Option<(HotSourceRecord, EditSourceRecord)>> =
+                    BTreeMap::new();
+                let mut pending_ts: Vec<(&SemanticNode, &str, String)> = Vec::new();
+                let mut pending_py: Vec<(&SemanticNode, &str, String)> = Vec::new();
+
+                for src_id in &sources_to_reextract {
+                    let Some(node) = new_graph.get_node(src_id) else {
+                        replacements.insert(src_id.clone(), None);
+                        continue;
+                    };
+                    let Some(path) = node.file_path.as_deref() else {
+                        replacements.insert(src_id.clone(), None);
+                        continue;
+                    };
+                    if standalone_test(path) && node.kind == NodeKind::Asset {
+                        let Ok(source) = String::from_utf8(asset_bytes(node)?) else {
+                            replacements.insert(src_id.clone(), None);
+                            continue;
+                        };
+                        if python_file(path) {
+                            pending_py.push((node, path, source));
+                        } else {
+                            pending_ts.push((node, path, source));
+                        }
+                    } else if node.language == "rs" {
+                        let rec = extract_rust_source_record(new_graph, node, &mut self.intern)?;
+                        replacements.insert(src_id.clone(), rec);
+                    } else {
+                        replacements.insert(src_id.clone(), None);
+                    }
+                }
+
+                if !pending_ts.is_empty() {
+                    let batch_inputs: Vec<(&str, &str)> = pending_ts
+                        .iter()
+                        .map(|(_, path, src)| (*path, src.as_str()))
+                        .collect();
+                    let parsed_batches = crate::ts::imports_batch(&batch_inputs)?;
+                    for ((node, path, source), imports) in pending_ts.into_iter().zip(parsed_batches)
+                    {
+                        let rec = build_ts_source_record(
+                            new_graph,
+                            node,
+                            path,
+                            &source,
+                            &imports,
+                            &mut self.intern,
+                        );
+                        replacements.insert(node.id.clone(), Some(rec));
+                    }
+                }
+
+                if !pending_py.is_empty() {
+                    let batch_inputs: Vec<&str> = pending_py
+                        .iter()
+                        .map(|(_, _, src)| src.as_str())
+                        .collect();
+                    let parsed_batches = crate::python::imports_batch(&batch_inputs)?;
+                    for ((node, path, source), imports) in pending_py.into_iter().zip(parsed_batches)
+                    {
+                        let rec = build_py_source_record(
+                            new_graph,
+                            node,
+                            path,
+                            &source,
+                            &imports,
+                            &mut self.intern,
+                        );
+                        replacements.insert(node.id.clone(), Some(rec));
+                    }
+                }
+
+                let EditMetaState::Loaded(ref mut edit_meta) = self.edit_meta else {
+                    unreachable!("edit metadata was loaded above");
+                };
+                let mut updated_hot =
+                    Vec::with_capacity(self.builtin_sources.len() + replacements.len());
+                let mut updated_edit =
+                    Vec::with_capacity(edit_meta.sources.len() + replacements.len());
+                let mut old_iter = self
+                    .builtin_sources
+                    .drain(..)
+                    .zip(edit_meta.sources.drain(..))
+                    .peekable();
+
+                for (id, repl) in replacements {
+                    while let Some((existing_hot, _)) = old_iter.peek() {
+                        if existing_hot.source_node_id < id {
+                            let (h, e) = old_iter.next().unwrap();
+                            updated_hot.push(h);
+                            updated_edit.push(e);
+                        } else {
+                            break;
+                        }
+                    }
+                    let old = if old_iter
+                        .peek()
+                        .is_some_and(|(h, _)| h.source_node_id == id)
+                    {
+                        old_iter.next()
+                    } else {
+                        None
+                    };
+                    if old != repl {
+                        any_index_changed = true;
+                    }
+                    if let Some((h, e)) = repl {
+                        updated_hot.push(h);
+                        updated_edit.push(e);
+                    }
+                }
+                for (h, e) in old_iter {
+                    updated_hot.push(h);
+                    updated_edit.push(e);
+                }
+                self.builtin_sources = updated_hot;
+                edit_meta.sources = updated_edit;
+            }
+
+            if !sources_to_reresolve.is_empty() {
+                stats.reresolved_sources = sources_to_reresolve.len();
+                let EditMetaState::Loaded(ref mut edit_meta) = self.edit_meta else {
+                    unreachable!("edit metadata was loaded above");
+                };
+                for src_id in &sources_to_reresolve {
+                    if let Ok(idx) = self
+                        .builtin_sources
+                        .binary_search_by(|r| r.source_node_id.as_str().cmp(src_id.as_str()))
+                    {
+                        let changed = reresolve_source_record(
+                            &mut self.builtin_sources[idx],
+                            &mut edit_meta.sources[idx],
+                            new_graph,
+                            &self.intern,
+                        );
+                        if changed {
+                            any_index_changed = true;
+                        }
+                    }
+                }
+            }
+
+            if !affected_plugin_langs.is_empty() {
+                stats.refreshed_plugins = affected_plugin_langs.len();
+                let EditMetaState::Loaded(ref mut edit_meta) = self.edit_meta else {
+                    unreachable!("edit metadata was loaded above");
+                };
+                for lang_id in affected_plugin_langs {
+                    let has_visible_nodes = new_graph.nodes.values().any(|n| {
+                        n.language == lang_id && !n.kind.is_secret() && !n.is_opaque_scope()
+                    });
+                    let next_bucket =
+                        if has_visible_nodes && registry.may_discover_plugin_tests(&lang_id) {
+                            discover_plugin_bucket(registry, new_graph, &lang_id)?
+                        } else {
+                            None
+                        };
+                    match self
+                        .plugin_buckets
+                        .binary_search_by(|b| b.lang_id.as_str().cmp(lang_id.as_str()))
+                    {
+                        Ok(idx) => {
+                            if let Some((bucket, deps)) = next_bucket {
+                                if self.plugin_buckets[idx] != bucket
+                                    || edit_meta.plugin_ref_deps[idx] != deps
+                                {
+                                    self.plugin_buckets[idx] = bucket;
+                                    edit_meta.plugin_ref_deps[idx] = deps;
+                                    any_index_changed = true;
+                                }
+                            } else {
+                                self.plugin_buckets.remove(idx);
+                                edit_meta.plugin_ref_deps.remove(idx);
+                                any_index_changed = true;
+                            }
+                        }
+                        Err(insert_idx) => {
+                            if let Some((bucket, deps)) = next_bucket {
+                                self.plugin_buckets.insert(insert_idx, bucket);
+                                edit_meta.plugin_ref_deps.insert(insert_idx, deps);
+                                any_index_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.graph_merkle_root = new_root;
+        self.registry_fingerprints = new_fps;
+        if any_index_changed {
+            self.watch_maps = None;
+            self.rebuild_derived();
+            stats.rebuilt_postings = true;
+        }
+        Ok(stats)
+    }
+
+    /// Return the exact ordered discovered witness summaries targeting `node` in `graph`.
+    pub fn witnesses_for_node<'a>(
+        &'a self,
+        graph: &SemanticGraph,
+        node: &SemanticNode,
+    ) -> Vec<WitnessSummaryRef<'a>> {
+        let mut matched: Vec<u32> = Vec::new();
+        self.collect_matching_suite_indices(graph, node, &mut matched);
+        matched
+            .into_iter()
+            .map(|idx| self.summary_ref(idx))
+            .collect()
+    }
+
+    /// Return deduplicated, canonical-order witnesses matching any node in `nodes`,
+    /// with on-demand expanded `target_nodes`.
+    pub fn expanded_witnesses_for_nodes(
+        &self,
+        graph: &SemanticGraph,
+        nodes: &[&SemanticNode],
+    ) -> Vec<ExpandedWitnessSummary> {
+        let mut matched_set: BTreeSet<u32> = BTreeSet::new();
+        let mut tmp: Vec<u32> = Vec::new();
+        for &node in nodes {
+            tmp.clear();
+            self.collect_matching_suite_indices(graph, node, &mut tmp);
+            matched_set.extend(tmp.iter().copied());
+        }
+        matched_set
+            .into_iter()
+            .map(|idx| self.expand_suite(graph, idx))
+            .collect()
+    }
+
+    /// Return all discovered witnesses with expanded `target_nodes` in canonical order.
+    pub fn expand_all(&self, graph: &SemanticGraph) -> Vec<ExpandedWitnessSummary> {
+        (0..self.suites.len() as u32)
+            .map(|idx| self.expand_suite(graph, idx))
+            .collect()
+    }
+
+    /// Encode this index into a v2 split-section `zstd`-compressed binary envelope where each
+    /// section is independently protected by `SHA-512`.
+    pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {
+        self.ensure_edit_metadata_loaded()?;
+        if self.compact_intern_if_needed() {
+            self.rebuild_derived();
+        }
+        let hot_payload = self.encode_hot_section()?;
+        let edit_payload = self.encode_edit_section()?;
+
+        if hot_payload.len() > MAX_UNCOMPRESSED_BYTES
+            || edit_payload.len() > MAX_UNCOMPRESSED_BYTES
+        {
+            return Err("Witness index payload exceeds maximum uncompressed size limit".into());
+        }
+
+        let hot_compressed = zstd::stream::encode_all(hot_payload.as_slice(), ZSTD_LEVEL)
+            .map_err(|e| format!("Failed to compress witness index hot section: {e}"))?;
+        let edit_compressed = zstd::stream::encode_all(edit_payload.as_slice(), ZSTD_LEVEL)
+            .map_err(|e| format!("Failed to compress witness index edit section: {e}"))?;
+
+        let hot_sha512: [u8; 64] = Sha512::digest(&hot_compressed).into();
+        let edit_sha512: [u8; 64] = Sha512::digest(&edit_compressed).into();
+
+        let total = HEADER_LEN + hot_compressed.len() + edit_compressed.len();
+        if total > MAX_ENCODED_BYTES {
+            return Err("Encoded witness index exceeds maximum file size limit".into());
+        }
+
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&WITNESS_INDEX_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
+        out.extend_from_slice(&(hot_compressed.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(hot_payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hot_sha512);
+        out.extend_from_slice(&(edit_compressed.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(edit_payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&edit_sha512);
+        out.extend_from_slice(&hot_compressed);
+        out.extend_from_slice(&edit_compressed);
+        Ok(out)
+    }
+
+    /// Decode and strictly validate a persisted witness index directly from a file on disk,
+    /// reading and decompressing ONLY the hot read section while deferring the edit metadata
+    /// section until an incremental update actually occurs.
+    pub fn decode_binary_file(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        if file_len < HEADER_LEN as u64 || file_len > MAX_ENCODED_BYTES as u64 {
+            return Err("Invalid witness index file size".into());
+        }
+        let mut hdr_bytes = [0u8; HEADER_LEN];
+        file.read_exact(&mut hdr_bytes).map_err(|e| e.to_string())?;
+        let hdr = parse_header(&hdr_bytes, file_len)?;
+
+        let mut hot_compressed = vec![0u8; hdr.hot_comp_len];
+        file.read_exact(&mut hot_compressed)
+            .map_err(|e| e.to_string())?;
+
+        // Verify the compressed edit section's SHA-512 without decompressing or decoding it so
+        // any corruption anywhere in the file is detected immediately on load.
+        let mut edit_hasher = Sha512::new();
+        let mut remaining_edit = hdr.edit_comp_len;
+        let mut scratch = vec![0u8; 64 * 1024];
+        while remaining_edit > 0 {
+            let chunk_len = remaining_edit.min(scratch.len());
+            file.read_exact(&mut scratch[..chunk_len])
+                .map_err(|e| e.to_string())?;
+            edit_hasher.update(&scratch[..chunk_len]);
+            remaining_edit -= chunk_len;
+        }
+        let actual_edit_sha: [u8; 64] = edit_hasher.finalize().into();
+        if actual_edit_sha != hdr.edit_sha512 {
+            return Err("Witness index edit section SHA-512 checksum mismatch".into());
+        }
+
+        let edit_source = DeferredEditSource::File {
+            path: path.to_path_buf(),
+            offset: (HEADER_LEN + hdr.hot_comp_len) as u64,
+            compressed_len: hdr.edit_comp_len,
+            uncompressed_len: hdr.edit_uncomp_len,
+            sha512: hdr.edit_sha512,
+        };
+        Self::decode_hot_section_from_compressed(&hdr, &hot_compressed, edit_source)
+    }
+
+    /// Decode and strictly validate an in-memory persisted witness index byte buffer (verifying
+    /// BOTH hot and edit section SHA-512 checksums).
+    pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < HEADER_LEN || bytes.len() > MAX_ENCODED_BYTES {
+            return Err("Invalid witness index file size".into());
+        }
+        let hdr = parse_header(&bytes[..HEADER_LEN], bytes.len() as u64)?;
+        let hot_start = HEADER_LEN;
+        let hot_end = hot_start + hdr.hot_comp_len;
+        let edit_end = hot_end + hdr.edit_comp_len;
+        let hot_compressed = &bytes[hot_start..hot_end];
+        let edit_compressed = &bytes[hot_end..edit_end];
+
+        let actual_edit_sha: [u8; 64] = Sha512::digest(edit_compressed).into();
+        if actual_edit_sha != hdr.edit_sha512 {
+            return Err("Witness index edit section SHA-512 checksum mismatch".into());
+        }
+        let edit_source = DeferredEditSource::Inline {
+            compressed: edit_compressed.to_vec(),
+            uncompressed_len: hdr.edit_uncomp_len,
+            sha512: hdr.edit_sha512,
+        };
+        Self::decode_hot_section_from_compressed(&hdr, hot_compressed, edit_source)
+    }
+
+    fn decode_hot_section_from_compressed(
+        hdr: &ParsedHeader,
+        hot_compressed: &[u8],
+        edit_source: DeferredEditSource,
+    ) -> Result<Self, String> {
+        let actual_hot_sha: [u8; 64] = Sha512::digest(hot_compressed).into();
+        if actual_hot_sha != hdr.hot_sha512 {
+            return Err("Witness index hot section SHA-512 checksum mismatch".into());
+        }
+        let hot_payload = decompress_bounded(hot_compressed, hdr.hot_uncomp_len)?;
+
+        let mut r = Reader::new(&hot_payload);
+        let graph_merkle_root = r.read_str()?;
+        let semantics_version = r.read_u32()?;
+        if semantics_version != WITNESS_INDEX_SEMANTICS_VERSION {
+            return Err(format!(
+                "Unsupported witness index semantics version {semantics_version}"
+            ));
+        }
+
+        let fp_len = r.read_u32()? as usize;
+        let mut registry_fingerprints = BTreeMap::new();
+        for _ in 0..fp_len {
+            let k = r.read_str()?;
+            let v = r.read_str()?;
+            registry_fingerprints.insert(k, v);
+        }
+
+        let intern_bytes_len = r.read_u32()? as usize;
+        let intern_bytes = r.read_bytes(intern_bytes_len)?.to_vec();
+        let intern_offsets_len = r.read_u32()? as usize;
+        let mut intern_offsets = Vec::with_capacity(intern_offsets_len.min(r.remaining() / 4));
+        for _ in 0..intern_offsets_len {
+            intern_offsets.push(r.read_u32()?);
+        }
+        validate_intern_table(&intern_bytes, &intern_offsets)?;
+        let intern_count = intern_offsets.len().saturating_sub(1) as u32;
+        let intern = InternTable {
+            sorted_bytes: intern_bytes,
+            sorted_offsets: intern_offsets,
+            extra: Vec::new(),
+            extra_map: HashMap::new(),
+        };
+
+        let src_count = r.read_u32()? as usize;
+        let mut builtin_sources = Vec::with_capacity(src_count.min(65_536));
+        for _ in 0..src_count {
+            let source_node_id = r.read_str()?;
+            let language = WitnessLang::from_u8(r.read_u8()?)?;
+            let path = r.read_str()?;
+            let is_rust_statement = r.read_bool()?;
+            let case_count = r.read_varint_u32()? as usize;
+            let mut cases = Vec::with_capacity(case_count.min(1024));
+            for _ in 0..case_count {
+                let (id, description) = if language == WitnessLang::Rust {
+                    let selector = r.read_str()?;
+                    (format!("suite:{path}:{selector}"), selector)
+                } else {
+                    (format!("suite:{path}"), format!("./{path}"))
+                };
+                let self_if_targets_empty = r.read_bool()?;
+                let resolved_direct_targets = r.read_str_vec()?;
+                let unbound_idents = r.read_sorted_u32_deltas(intern_count)?;
+                cases.push(HotCaseRecord {
+                    id,
+                    description,
+                    self_if_targets_empty,
+                    resolved_direct_targets,
+                    unbound_idents,
+                });
+            }
+            builtin_sources.push(HotSourceRecord {
+                source_node_id,
+                language,
+                path,
+                is_rust_statement,
+                cases,
+            });
+        }
+        if !builtin_sources
+            .windows(2)
+            .all(|w| w[0].source_node_id < w[1].source_node_id)
+        {
+            return Err("Unsorted or duplicate built-in witness sources".into());
+        }
+
+        let bucket_count = r.read_u32()? as usize;
+        let mut plugin_buckets = Vec::with_capacity(bucket_count.min(256));
+        for _ in 0..bucket_count {
+            let lang_id = r.read_str()?;
+            let w_count = r.read_u32()? as usize;
+            let mut witnesses = Vec::with_capacity(w_count.min(4096));
+            for _ in 0..w_count {
+                witnesses.push(PluginWitnessRecord {
+                    id: r.read_str()?,
+                    description: r.read_str()?,
+                    target_nodes: r.read_str_vec()?,
+                });
+            }
+            plugin_buckets.push(PluginLangBucket { lang_id, witnesses });
+        }
+        if !plugin_buckets.windows(2).all(|w| w[0].lang_id < w[1].lang_id) {
+            return Err("Unsorted or duplicate plugin witness buckets".into());
+        }
+
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in witness index hot section".into());
+        }
+
+        let mut index = Self {
+            graph_merkle_root,
+            registry_fingerprints,
+            intern,
+            builtin_sources,
+            plugin_buckets,
+            edit_meta: EditMetaState::Deferred(edit_source),
+            suites: Vec::new(),
+            direct_target_pairs: Vec::new(),
+            rs_postings: CsrPostings::default(),
+            ts_postings: CsrPostings::default(),
+            py_postings: CsrPostings::default(),
+            rust_stmt_self_fallback: HashMap::new(),
+            watch_maps: None,
+        };
+        index.rebuild_derived();
+        Ok(index)
+    }
+
+    fn encode_hot_section(&self) -> Result<Vec<u8>, String> {
+        let mut payload = Vec::with_capacity(4096);
+        write_str(&mut payload, &self.graph_merkle_root)?;
+        payload.extend_from_slice(&WITNESS_INDEX_SEMANTICS_VERSION.to_le_bytes());
+
+        write_u32(&mut payload, self.registry_fingerprints.len())?;
+        for (k, v) in &self.registry_fingerprints {
+            write_str(&mut payload, k)?;
+            write_str(&mut payload, v)?;
+        }
+
+        write_u32(&mut payload, self.intern.sorted_bytes.len())?;
+        payload.extend_from_slice(&self.intern.sorted_bytes);
+        write_u32(&mut payload, self.intern.sorted_offsets.len())?;
+        for &off in &self.intern.sorted_offsets {
+            payload.extend_from_slice(&off.to_le_bytes());
+        }
+
+        write_u32(&mut payload, self.builtin_sources.len())?;
+        for src in &self.builtin_sources {
+            write_str(&mut payload, &src.source_node_id)?;
+            payload.push(src.language as u8);
+            write_str(&mut payload, &src.path)?;
+            payload.push(u8::from(src.is_rust_statement));
+            write_varint_u32(&mut payload, u32::try_from(src.cases.len()).map_err(|_| "case count overflow")?);
+            for case in &src.cases {
+                if src.language == WitnessLang::Rust {
+                    write_str(&mut payload, &case.description)?;
+                }
+                payload.push(u8::from(case.self_if_targets_empty));
+                write_str_vec(&mut payload, &case.resolved_direct_targets)?;
+                write_sorted_u32_deltas(&mut payload, &case.unbound_idents)?;
+            }
+        }
+
+        write_u32(&mut payload, self.plugin_buckets.len())?;
+        for bucket in &self.plugin_buckets {
+            write_str(&mut payload, &bucket.lang_id)?;
+            write_u32(&mut payload, bucket.witnesses.len())?;
+            for w in &bucket.witnesses {
+                write_str(&mut payload, &w.id)?;
+                write_str(&mut payload, &w.description)?;
+                write_str_vec(&mut payload, &w.target_nodes)?;
+            }
+        }
+        Ok(payload)
+    }
+
+    fn encode_edit_section(&self) -> Result<Vec<u8>, String> {
+        let EditMetaState::Loaded(ref edit) = self.edit_meta else {
+            return Err("Edit metadata not loaded before encoding".into());
+        };
+        let mut payload = Vec::with_capacity(1024);
+        write_u32(&mut payload, edit.sources.len())?;
+        for src in &edit.sources {
+            write_str_vec(&mut payload, &src.body_ref_deps)?;
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(src.cases.len()).map_err(|_| "edit case count overflow")?,
+            );
+            for case in &src.cases {
+                write_str_vec(&mut payload, &case.static_direct_targets)?;
+                write_varint_u32(
+                    &mut payload,
+                    u32::try_from(case.ts_imports.len()).map_err(|_| "ts_imports overflow")?,
+                );
+                for imp in &case.ts_imports {
+                    write_str(&mut payload, &imp.module)?;
+                    write_str(&mut payload, &imp.imported_name)?;
+                    write_str(&mut payload, &imp.local_name)?;
+                }
+                write_str_vec(&mut payload, &case.ts_asset_bases)?;
+                write_varint_u32(
+                    &mut payload,
+                    u32::try_from(case.py_imports.len()).map_err(|_| "py_imports overflow")?,
+                );
+                for imp in &case.py_imports {
+                    write_str(&mut payload, &imp.alias)?;
+                    write_str(&mut payload, &imp.module_dunder)?;
+                    write_str(&mut payload, &imp.name)?;
+                }
+                write_sorted_u32_deltas(&mut payload, &case.bound_idents)?;
+            }
+        }
+        write_u32(&mut payload, edit.plugin_ref_deps.len())?;
+        for deps in &edit.plugin_ref_deps {
+            write_str_vec(&mut payload, deps)?;
+        }
+        Ok(payload)
+    }
+
+    fn ensure_edit_metadata_loaded(&mut self) -> Result<(), String> {
+        let deferred = match &self.edit_meta {
+            EditMetaState::Loaded(_) => return Ok(()),
+            EditMetaState::Deferred(src) => src.clone(),
+        };
+        let (compressed, uncompressed_len, expected_sha512) = match deferred {
+            DeferredEditSource::File {
+                path,
+                offset,
+                compressed_len,
+                uncompressed_len,
+                sha512,
+            } => {
+                let mut file = File::open(&path).map_err(|e| e.to_string())?;
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; compressed_len];
+                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                (buf, uncompressed_len, sha512)
+            }
+            DeferredEditSource::Inline {
+                compressed,
+                uncompressed_len,
+                sha512,
+            } => (compressed, uncompressed_len, sha512),
+        };
+
+        let actual_sha: [u8; 64] = Sha512::digest(&compressed).into();
+        if actual_sha != expected_sha512 {
+            return Err("Witness index edit section SHA-512 checksum mismatch".into());
+        }
+        let payload = decompress_bounded(&compressed, uncompressed_len)?;
+        let intern_count = self.intern.sorted_len() as u32;
+        let mut r = Reader::new(&payload);
+
+        let src_count = r.read_u32()? as usize;
+        if src_count != self.builtin_sources.len() {
+            return Err("Witness index edit source count mismatch".into());
+        }
+        let mut sources = Vec::with_capacity(src_count);
+        for hot_src in &self.builtin_sources {
+            let body_ref_deps = r.read_str_vec()?;
+            let case_count = r.read_varint_u32()? as usize;
+            if case_count != hot_src.cases.len() {
+                return Err("Witness index edit case count mismatch".into());
+            }
+            let mut cases = Vec::with_capacity(case_count);
+            for _ in 0..case_count {
+                let static_direct_targets = r.read_str_vec()?;
+                let ts_imp_count = r.read_varint_u32()? as usize;
+                let mut ts_imports = Vec::with_capacity(ts_imp_count.min(1024));
+                for _ in 0..ts_imp_count {
+                    ts_imports.push(CachedTsImport {
+                        module: r.read_str()?,
+                        imported_name: r.read_str()?,
+                        local_name: r.read_str()?,
+                    });
+                }
+                let ts_asset_bases = r.read_str_vec()?;
+                let py_imp_count = r.read_varint_u32()? as usize;
+                let mut py_imports = Vec::with_capacity(py_imp_count.min(1024));
+                for _ in 0..py_imp_count {
+                    py_imports.push(CachedPyImport {
+                        alias: r.read_str()?,
+                        module_dunder: r.read_str()?,
+                        name: r.read_str()?,
+                    });
+                }
+                let bound_idents = r.read_sorted_u32_deltas(intern_count)?;
+                cases.push(EditCaseRecord {
+                    static_direct_targets,
+                    ts_imports,
+                    ts_asset_bases,
+                    py_imports,
+                    bound_idents,
+                });
+            }
+            sources.push(EditSourceRecord {
+                body_ref_deps,
+                cases,
+            });
+        }
+
+        let bucket_count = r.read_u32()? as usize;
+        if bucket_count != self.plugin_buckets.len() {
+            return Err("Witness index edit plugin bucket count mismatch".into());
+        }
+        let mut plugin_ref_deps = Vec::with_capacity(bucket_count);
+        for _ in 0..bucket_count {
+            plugin_ref_deps.push(r.read_str_vec()?);
+        }
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in witness index edit section".into());
+        }
+
+        self.edit_meta = EditMetaState::Loaded(EditMetadata {
+            sources,
+            plugin_ref_deps,
+        });
+        Ok(())
+    }
+
+    fn has_builtin_source(&self, node_id: &str) -> bool {
+        self.builtin_sources
+            .binary_search_by(|r| r.source_node_id.as_str().cmp(node_id))
+            .is_ok()
+    }
+
+    fn compact_intern_if_needed(&mut self) -> bool {
+        let Some(remap) = self.intern.compact() else {
+            return false;
+        };
+        for src in &mut self.builtin_sources {
+            for case in &mut src.cases {
+                for id in &mut case.unbound_idents {
+                    *id = remap[*id as usize];
+                }
+                case.unbound_idents.sort_unstable();
+            }
+        }
+        if let EditMetaState::Loaded(ref mut edit) = self.edit_meta {
+            for src in &mut edit.sources {
+                for case in &mut src.cases {
+                    for id in &mut case.bound_idents {
+                        *id = remap[*id as usize];
+                    }
+                    case.bound_idents.sort_unstable();
+                }
+            }
+        }
+        true
+    }
+
+    fn summary_ref(&self, suite_idx: u32) -> WitnessSummaryRef<'_> {
+        match self.suites[suite_idx as usize] {
+            SuiteRef::Builtin {
+                source_idx,
+                case_idx,
+            } => {
+                let case = &self.builtin_sources[source_idx as usize].cases[case_idx as usize];
+                WitnessSummaryRef {
+                    id: case.id.as_str(),
+                    description: case.description.as_str(),
+                    kind: "discovered",
+                    status: "discovered",
+                }
+            }
+            SuiteRef::Plugin {
+                bucket_idx,
+                case_idx,
+            } => {
+                let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                WitnessSummaryRef {
+                    id: w.id.as_str(),
+                    description: w.description.as_str(),
+                    kind: "discovered",
+                    status: "discovered",
+                }
+            }
+        }
+    }
+
+    fn direct_suites_for(&self, node_id: &str, out: &mut Vec<u32>) {
+        let start = self
+            .direct_target_pairs
+            .partition_point(|(k, _)| k.as_str() < node_id);
+        for (k, suite_idx) in &self.direct_target_pairs[start..] {
+            if k.as_str() != node_id {
+                break;
+            }
+            if out.last().copied() != Some(*suite_idx) {
+                out.push(*suite_idx);
+            }
+        }
+    }
+
+    fn collect_matching_suite_indices(
+        &self,
+        graph: &SemanticGraph,
+        node: &SemanticNode,
+        out: &mut Vec<u32>,
+    ) {
+        let mut direct_tmp: Vec<u32> = Vec::new();
+        self.direct_suites_for(&node.id, &mut direct_tmp);
+
+        let ident_slice = WitnessLang::from_str(&node.language)
+            .and_then(|lang| {
+                let ident_id = self.intern.get(&node.name)?;
+                Some(match lang {
+                    WitnessLang::Rust => self.rs_postings.slice(ident_id),
+                    WitnessLang::TypeScript => self.ts_postings.slice(ident_id),
+                    WitnessLang::Python => self.py_postings.slice(ident_id),
+                })
+            })
+            .unwrap_or(&[]);
+
+        merge_sorted_u32(&direct_tmp, ident_slice, out);
+
+        if node.language == "rs" && node.kind == NodeKind::Statement {
+            if let Some(stmt_cases) = self.rust_stmt_self_fallback.get(&node.id) {
+                let mut added_any = false;
+                for &suite_idx in stmt_cases {
+                    if self.rust_statement_targets_empty(graph, suite_idx) {
+                        out.push(suite_idx);
+                        added_any = true;
+                    }
+                }
+                if added_any {
+                    out.sort_unstable();
+                    out.dedup();
+                }
+            }
+        }
+    }
+
+    fn rust_statement_targets_empty(&self, graph: &SemanticGraph, suite_idx: u32) -> bool {
+        let SuiteRef::Builtin {
+            source_idx,
+            case_idx,
+        } = self.suites[suite_idx as usize]
+        else {
+            return false;
+        };
+        let case = &self.builtin_sources[source_idx as usize].cases[case_idx as usize];
+        if !case.self_if_targets_empty || !case.resolved_direct_targets.is_empty() {
+            return false;
+        }
+        for &ident_id in &case.unbound_idents {
+            let ident = self.intern.resolve(ident_id);
+            let mut found = false;
+            graph.visit_nodes_by_name(ident, |symbol| {
+                if symbol.language == "rs" {
+                    found = true;
+                }
+            });
+            if found {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn expand_suite(&self, graph: &SemanticGraph, suite_idx: u32) -> ExpandedWitnessSummary {
+        match self.suites[suite_idx as usize] {
+            SuiteRef::Builtin {
+                source_idx,
+                case_idx,
+            } => {
+                let src = &self.builtin_sources[source_idx as usize];
+                let case = &src.cases[case_idx as usize];
+                let lang_str = src.language.as_str();
+                let mut targets: BTreeSet<NodeId> =
+                    case.resolved_direct_targets.iter().cloned().collect();
+                for &ident_id in &case.unbound_idents {
+                    let ident = self.intern.resolve(ident_id);
+                    graph.visit_nodes_by_name(ident, |symbol| {
+                        if symbol.language == lang_str {
+                            targets.insert(symbol.id.clone());
+                        }
+                    });
+                }
+                if case.self_if_targets_empty && targets.is_empty() {
+                    targets.insert(src.source_node_id.clone());
+                }
+                ExpandedWitnessSummary {
+                    id: case.id.clone(),
+                    description: case.description.clone(),
+                    target_nodes: targets.into_iter().collect(),
+                }
+            }
+            SuiteRef::Plugin {
+                bucket_idx,
+                case_idx,
+            } => {
+                let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                ExpandedWitnessSummary {
+                    id: w.id.clone(),
+                    description: w.description.clone(),
+                    target_nodes: w.target_nodes.clone(),
+                }
+            }
+        }
+    }
+
+    fn rebuild_derived(&mut self) {
+        let builtin_cases: usize = self.builtin_sources.iter().map(|s| s.cases.len()).sum();
+        let plugin_cases: usize = self.plugin_buckets.iter().map(|b| b.witnesses.len()).sum();
+        let total_suites = builtin_cases + plugin_cases;
+
+        let mut suites = Vec::with_capacity(total_suites);
+        let mut direct_pairs: Vec<(NodeId, u32)> = Vec::with_capacity(total_suites * 2);
+        let mut rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>> = HashMap::new();
+
+        let intern_len = self.intern.len();
+        let mut rs_counts = vec![0u32; intern_len];
+        let mut ts_counts = vec![0u32; intern_len];
+        let mut py_counts = vec![0u32; intern_len];
+        let mut rs_total = 0usize;
+        let mut ts_total = 0usize;
+        let mut py_total = 0usize;
+
+        for (src_idx, src) in self.builtin_sources.iter().enumerate() {
+            for (case_idx, case) in src.cases.iter().enumerate() {
+                let suite_idx = suites.len() as u32;
+                suites.push(SuiteRef::Builtin {
+                    source_idx: src_idx as u32,
+                    case_idx: case_idx as u32,
+                });
+                for target in &case.resolved_direct_targets {
+                    direct_pairs.push((target.clone(), suite_idx));
+                }
+                if case.self_if_targets_empty {
+                    rust_stmt_self_fallback
+                        .entry(src.source_node_id.clone())
+                        .or_default()
+                        .push(suite_idx);
+                }
+                let (counts, total) = match src.language {
+                    WitnessLang::Rust => (&mut rs_counts, &mut rs_total),
+                    WitnessLang::TypeScript => (&mut ts_counts, &mut ts_total),
+                    WitnessLang::Python => (&mut py_counts, &mut py_total),
+                };
+                for &ident_id in &case.unbound_idents {
+                    counts[ident_id as usize] += 1;
+                    *total += 1;
+                }
+            }
+        }
+
+        for (bucket_idx, bucket) in self.plugin_buckets.iter().enumerate() {
+            for (case_idx, w) in bucket.witnesses.iter().enumerate() {
+                let suite_idx = suites.len() as u32;
+                suites.push(SuiteRef::Plugin {
+                    bucket_idx: bucket_idx as u32,
+                    case_idx: case_idx as u32,
+                });
+                for target in &w.target_nodes {
+                    direct_pairs.push((target.clone(), suite_idx));
+                }
+            }
+        }
+
+        direct_pairs.sort_unstable();
+        direct_pairs.dedup();
+
+        let mut rs_postings = allocate_csr(&rs_counts, rs_total);
+        let mut ts_postings = allocate_csr(&ts_counts, ts_total);
+        let mut py_postings = allocate_csr(&py_counts, py_total);
+        let mut rs_cursor = rs_postings.offsets.clone();
+        let mut ts_cursor = ts_postings.offsets.clone();
+        let mut py_cursor = py_postings.offsets.clone();
+
+        let mut suite_idx = 0u32;
+        for src in &self.builtin_sources {
+            for case in &src.cases {
+                let (postings, cursor) = match src.language {
+                    WitnessLang::Rust => (&mut rs_postings.suites, &mut rs_cursor),
+                    WitnessLang::TypeScript => (&mut ts_postings.suites, &mut ts_cursor),
+                    WitnessLang::Python => (&mut py_postings.suites, &mut py_cursor),
+                };
+                if !postings.is_empty() {
+                    for &ident_id in &case.unbound_idents {
+                        let slot = &mut cursor[ident_id as usize];
+                        postings[*slot as usize] = suite_idx;
+                        *slot += 1;
+                    }
+                }
+                suite_idx += 1;
+            }
+        }
+
+        self.suites = suites;
+        self.direct_target_pairs = direct_pairs;
+        self.rs_postings = rs_postings;
+        self.ts_postings = ts_postings;
+        self.py_postings = py_postings;
+        self.rust_stmt_self_fallback = rust_stmt_self_fallback;
+    }
+
+    fn ensure_watch_maps(&mut self) {
+        if self.watch_maps.is_some() {
+            return;
+        }
+        let EditMetaState::Loaded(ref edit) = self.edit_meta else {
+            return;
+        };
+        let mut watch = WatchMaps::default();
+        for (hot_src, edit_src) in self.builtin_sources.iter().zip(&edit.sources) {
+            for dep in &edit_src.body_ref_deps {
+                watch
+                    .rust_sources_by_body_ref
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(hot_src.source_node_id.clone());
+            }
+            for case in &edit_src.cases {
+                for imp in &case.ts_imports {
+                    watch
+                        .ts_sources_by_watch_module
+                        .entry(imp.module.clone())
+                        .or_default()
+                        .push(hot_src.source_node_id.clone());
+                    watch
+                        .ts_sources_by_watch_module
+                        .entry(format!("{}__index", imp.module))
+                        .or_default()
+                        .push(hot_src.source_node_id.clone());
+                }
+                for base in &case.ts_asset_bases {
+                    for candidate in [
+                        base.clone(),
+                        format!("{base}.js"),
+                        format!("{base}/index.js"),
+                    ] {
+                        watch
+                            .ts_sources_by_asset_name
+                            .entry(candidate)
+                            .or_default()
+                            .push(hot_src.source_node_id.clone());
+                    }
+                }
+                for imp in &case.py_imports {
+                    watch
+                        .py_sources_by_watch_symbol
+                        .entry((imp.module_dunder.clone(), imp.name.clone()))
+                        .or_default()
+                        .push(hot_src.source_node_id.clone());
+                }
+            }
+        }
+        for (bucket, deps) in self.plugin_buckets.iter().zip(&edit.plugin_ref_deps) {
+            for dep in deps {
+                watch
+                    .plugin_langs_by_ref_dep
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(bucket.lang_id.clone());
+            }
+        }
+        self.watch_maps = Some(watch);
+    }
+}
+
+struct ParsedHeader {
+    hot_comp_len: usize,
+    hot_uncomp_len: usize,
+    hot_sha512: [u8; 64],
+    edit_comp_len: usize,
+    edit_uncomp_len: usize,
+    edit_sha512: [u8; 64],
+}
+
+fn parse_header(bytes: &[u8], file_len: u64) -> Result<ParsedHeader, String> {
+    if bytes.len() < HEADER_LEN {
+        return Err("Truncated witness index header".into());
+    }
+    if &bytes[..8] != MAGIC {
+        return Err("Invalid witness index magic".into());
+    }
+    let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if format_version != WITNESS_INDEX_FORMAT_VERSION {
+        return Err(format!(
+            "Unsupported witness index format version {format_version}"
+        ));
+    }
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    if flags != FLAG_ZSTD {
+        return Err(format!("Unsupported witness index flags {flags}"));
+    }
+    let hot_comp_len_u64 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let hot_uncomp_len_u64 = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    let hot_sha512: [u8; 64] = bytes[32..96].try_into().unwrap();
+    let edit_comp_len_u64 = u64::from_le_bytes(bytes[96..104].try_into().unwrap());
+    let edit_uncomp_len_u64 = u64::from_le_bytes(bytes[104..112].try_into().unwrap());
+    let edit_sha512: [u8; 64] = bytes[112..176].try_into().unwrap();
+
+    let expected_total = (HEADER_LEN as u64)
+        .checked_add(hot_comp_len_u64)
+        .and_then(|v| v.checked_add(edit_comp_len_u64))
+        .ok_or_else(|| "Witness index section length overflow".to_string())?;
+    if expected_total != file_len {
+        return Err("Witness index file length does not match header".into());
+    }
+    let hot_comp_len = usize::try_from(hot_comp_len_u64).map_err(|_| "length overflow")?;
+    let hot_uncomp_len = usize::try_from(hot_uncomp_len_u64).map_err(|_| "length overflow")?;
+    let edit_comp_len = usize::try_from(edit_comp_len_u64).map_err(|_| "length overflow")?;
+    let edit_uncomp_len = usize::try_from(edit_uncomp_len_u64).map_err(|_| "length overflow")?;
+    if hot_uncomp_len > MAX_UNCOMPRESSED_BYTES || edit_uncomp_len > MAX_UNCOMPRESSED_BYTES {
+        return Err("Witness index uncompressed length exceeds limit".into());
+    }
+
+    Ok(ParsedHeader {
+        hot_comp_len,
+        hot_uncomp_len,
+        hot_sha512,
+        edit_comp_len,
+        edit_uncomp_len,
+        edit_sha512,
+    })
+}
+
+fn decompress_bounded(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let mut decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| format!("Invalid zstd stream: {e}"))?;
+    let mut payload = Vec::with_capacity(expected_len.min(32 * 1024 * 1024));
+    let mut limited = (&mut decoder).take((expected_len as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut payload)
+        .map_err(|e| format!("Witness index decompression failed: {e}"))?;
+    if payload.len() != expected_len {
+        return Err("Witness index decompressed length mismatch".into());
+    }
+    Ok(payload)
+}
+
+fn allocate_csr(counts: &[u32], total: usize) -> CsrPostings {
+    if total == 0 {
+        return CsrPostings::default();
+    }
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    let mut acc = 0u32;
+    offsets.push(0);
+    for &c in counts {
+        acc += c;
+        offsets.push(acc);
+    }
+    CsrPostings {
+        offsets,
+        suites: vec![0u32; total],
+    }
+}
+
+fn merge_sorted_u32(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
+    out.reserve(a.len() + b.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+}
+
+fn subtract_sorted_u32(all: &[u32], bound: &[u32]) -> Vec<u32> {
+    if bound.is_empty() {
+        return all.to_vec();
+    }
+    let mut out = Vec::with_capacity(all.len());
+    let mut j = 0usize;
+    for &a in all {
+        while j < bound.len() && bound[j] < a {
+            j += 1;
+        }
+        if j < bound.len() && bound[j] == a {
+            j += 1;
+            continue;
+        }
+        out.push(a);
+    }
+    out
+}
+
+fn is_potential_builtin_source(node: &SemanticNode) -> bool {
+    let Some(path) = node.file_path.as_deref() else {
+        return false;
+    };
+    if standalone_test(path) && node.kind == NodeKind::Asset {
+        return true;
+    }
+    if node.language == "rs" {
+        return match node.kind {
+            NodeKind::Function => {
+                node.leading_trivia
+                    .as_deref()
+                    .is_some_and(crate::rust_lang::has_test_attribute)
+                    || node.body.contains("#[test]")
+            }
+            NodeKind::Statement => node.body.contains("#[test]"),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn collect_body_ref_deps(node: &SemanticNode) -> Vec<NodeId> {
+    let mut deps: BTreeSet<NodeId> = extract_node_refs(node).into_iter().collect();
+    if node.is_span_indexed() {
+        for span in &node.symbol_spans {
+            if let SymbolRefTarget::Node { node_id } = &span.target {
+                deps.insert(node_id.clone());
+            }
+        }
+    }
+    deps.into_iter().collect()
+}
+
+fn intern_code_idents(code: &str, intern: &mut InternTable) -> Vec<u32> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut ids: Vec<u32> = Vec::new();
+    for ident in code
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+        .filter(|word| {
+            !word.is_empty() && !word.as_bytes()[0].is_ascii_digit() && seen.insert(*word)
+        })
+    {
+        ids.push(intern.intern(ident));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn extract_rust_source_record(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    intern: &mut InternTable,
+) -> Result<Option<(HotSourceRecord, EditSourceRecord)>, String> {
+    let Some(path) = node.file_path.as_deref() else {
+        return Ok(None);
+    };
+    let raw_cases = extract_rust_cases(graph, node)?;
+    if raw_cases.is_empty() {
+        return Ok(None);
+    }
+    let is_rust_statement = node.kind == NodeKind::Statement;
+    let body_ref_deps = collect_body_ref_deps(node);
+    let mut static_targets_set: BTreeSet<NodeId> = BTreeSet::new();
+    if !is_rust_statement {
+        static_targets_set.insert(node.id.clone());
+    }
+    if node.kind == NodeKind::Function {
+        static_targets_set.extend(node.edges.iter().map(|e| e.to.clone()));
+    }
+    let static_direct_targets: Vec<NodeId> = static_targets_set.into_iter().collect();
+
+    let mut hot_cases = Vec::with_capacity(raw_cases.len());
+    let mut edit_cases = Vec::with_capacity(raw_cases.len());
+    for (selector, code) in raw_cases {
+        let all_idents = intern_code_idents(&code, intern);
+        hot_cases.push(HotCaseRecord {
+            id: format!("suite:{path}:{selector}"),
+            description: selector,
+            self_if_targets_empty: is_rust_statement,
+            resolved_direct_targets: static_direct_targets.clone(),
+            unbound_idents: all_idents,
+        });
+        edit_cases.push(EditCaseRecord {
+            static_direct_targets: static_direct_targets.clone(),
+            ts_imports: Vec::new(),
+            ts_asset_bases: Vec::new(),
+            py_imports: Vec::new(),
+            bound_idents: Vec::new(),
+        });
+    }
+
+    Ok(Some((
+        HotSourceRecord {
+            source_node_id: node.id.clone(),
+            language: WitnessLang::Rust,
+            path: path.to_owned(),
+            is_rust_statement,
+            cases: hot_cases,
+        },
+        EditSourceRecord {
+            body_ref_deps,
+            cases: edit_cases,
+        },
+    )))
+}
+
+fn build_ts_source_record(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    path: &str,
+    source: &str,
+    parsed_imports: &[crate::ts::ParsedTsImport],
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
+    let mut ts_imports = Vec::new();
+    for imp in parsed_imports {
+        let Some(file) = relative_file(path, &imp.specifier) else {
+            continue;
+        };
+        let stem = file.strip_suffix(".js").unwrap_or(&file);
+        let module = crate::ts::file_to_ts_module(Path::new(""), Path::new(stem));
+        ts_imports.push(CachedTsImport {
+            module,
+            imported_name: imp.imported_name.clone(),
+            local_name: imp.local_name.clone(),
+        });
+    }
+
+    let mut asset_bases_set: BTreeSet<String> = BTreeSet::new();
+    for literal in source.split(['\'', '"']).skip(1).step_by(2) {
+        if let Some(file) = relative_file(path, literal) {
+            asset_bases_set.insert(file);
+        }
+    }
+    let ts_asset_bases: Vec<String> = asset_bases_set.into_iter().collect();
+    let all_idents = intern_code_idents(source, intern);
+    let static_direct_targets = vec![node.id.clone()];
+
+    let mut hot_case = HotCaseRecord {
+        id: format!("suite:{path}"),
+        description: format!("./{path}"),
+        self_if_targets_empty: false,
+        resolved_direct_targets: Vec::new(),
+        unbound_idents: Vec::new(),
+    };
+    let mut edit_case = EditCaseRecord {
+        static_direct_targets,
+        ts_imports,
+        ts_asset_bases,
+        py_imports: Vec::new(),
+        bound_idents: Vec::new(),
+    };
+    resolve_ts_case(&all_idents, &mut hot_case, &mut edit_case, graph, intern);
+
+    (
+        HotSourceRecord {
+            source_node_id: node.id.clone(),
+            language: WitnessLang::TypeScript,
+            path: path.to_owned(),
+            is_rust_statement: false,
+            cases: vec![hot_case],
+        },
+        EditSourceRecord {
+            body_ref_deps: Vec::new(),
+            cases: vec![edit_case],
+        },
+    )
+}
+
+fn build_py_source_record(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    path: &str,
+    source: &str,
+    parsed_imports: &BTreeMap<String, (String, String)>,
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
+    let py_imports: Vec<CachedPyImport> = parsed_imports
+        .iter()
+        .map(|(alias, (module, name))| CachedPyImport {
+            alias: alias.clone(),
+            module_dunder: module.replace('.', "__"),
+            name: name.clone(),
+        })
+        .collect();
+    let all_idents = intern_code_idents(source, intern);
+    let static_direct_targets = vec![node.id.clone()];
+
+    let mut hot_case = HotCaseRecord {
+        id: format!("suite:{path}"),
+        description: format!("./{path}"),
+        self_if_targets_empty: false,
+        resolved_direct_targets: Vec::new(),
+        unbound_idents: Vec::new(),
+    };
+    let mut edit_case = EditCaseRecord {
+        static_direct_targets,
+        ts_imports: Vec::new(),
+        ts_asset_bases: Vec::new(),
+        py_imports,
+        bound_idents: Vec::new(),
+    };
+    resolve_py_case(&all_idents, &mut hot_case, &mut edit_case, graph, intern);
+
+    (
+        HotSourceRecord {
+            source_node_id: node.id.clone(),
+            language: WitnessLang::Python,
+            path: path.to_owned(),
+            is_rust_statement: false,
+            cases: vec![hot_case],
+        },
+        EditSourceRecord {
+            body_ref_deps: Vec::new(),
+            cases: vec![edit_case],
+        },
+    )
+}
+
+fn resolve_ts_case(
+    all_idents: &[u32],
+    hot_case: &mut HotCaseRecord,
+    edit_case: &mut EditCaseRecord,
+    graph: &SemanticGraph,
+    intern: &InternTable,
+) {
+    let mut direct: BTreeSet<NodeId> = edit_case.static_direct_targets.iter().cloned().collect();
+    let mut bound: BTreeSet<&str> = BTreeSet::new();
+
+    for imp in &edit_case.ts_imports {
+        let mut symbols = graph.get_nodes_by_module(&imp.module);
+        if symbols.is_empty() {
+            symbols = graph.get_nodes_by_module(&format!("{}__index", imp.module));
+        }
+        for symbol in symbols {
+            if symbol.language == "ts"
+                && match imp.imported_name.as_str() {
+                    "default" => symbol.is_default_export,
+                    "*" => symbol.exported,
+                    name => name == symbol.name,
+                }
+            {
+                bound.insert(imp.imported_name.as_str());
+                bound.insert(imp.local_name.as_str());
+                direct.insert(symbol.id.clone());
+            }
+        }
+    }
+
+    for base in &edit_case.ts_asset_bases {
+        for candidate in [
+            base.as_str(),
+            &format!("{base}.js"),
+            &format!("{base}/index.js"),
+        ] {
+            if let Some(asset) = graph.find_by_module_and_name("__assets__", candidate) {
+                direct.insert(asset.id.clone());
+            }
+        }
+    }
+
+    let mut bound_ids = Vec::new();
+    for b in bound {
+        if let Some(id) = intern.get(b) {
+            if all_idents.binary_search(&id).is_ok() {
+                bound_ids.push(id);
+            }
+        }
+    }
+    bound_ids.sort_unstable();
+    bound_ids.dedup();
+    hot_case.resolved_direct_targets = direct.into_iter().collect();
+    hot_case.unbound_idents = subtract_sorted_u32(all_idents, &bound_ids);
+    edit_case.bound_idents = bound_ids;
+}
+
+fn resolve_py_case(
+    all_idents: &[u32],
+    hot_case: &mut HotCaseRecord,
+    edit_case: &mut EditCaseRecord,
+    graph: &SemanticGraph,
+    intern: &InternTable,
+) {
+    let mut direct: BTreeSet<NodeId> = edit_case.static_direct_targets.iter().cloned().collect();
+    let mut bound: BTreeSet<&str> = BTreeSet::new();
+
+    for imp in &edit_case.py_imports {
+        if let Some(symbol) = graph.find_by_module_and_name(&imp.module_dunder, &imp.name) {
+            bound.insert(imp.name.as_str());
+            bound.insert(imp.alias.as_str());
+            direct.insert(symbol.id.clone());
+        }
+    }
+
+    let mut bound_ids = Vec::new();
+    for b in bound {
+        if let Some(id) = intern.get(b) {
+            if all_idents.binary_search(&id).is_ok() {
+                bound_ids.push(id);
+            }
+        }
+    }
+    bound_ids.sort_unstable();
+    bound_ids.dedup();
+    hot_case.resolved_direct_targets = direct.into_iter().collect();
+    hot_case.unbound_idents = subtract_sorted_u32(all_idents, &bound_ids);
+    edit_case.bound_idents = bound_ids;
+}
+
+fn reresolve_source_record(
+    hot_src: &mut HotSourceRecord,
+    edit_src: &mut EditSourceRecord,
+    graph: &SemanticGraph,
+    intern: &InternTable,
+) -> bool {
+    let mut changed = false;
+    for (hot_case, edit_case) in hot_src.cases.iter_mut().zip(&mut edit_src.cases) {
+        let mut all_idents =
+            Vec::with_capacity(hot_case.unbound_idents.len() + edit_case.bound_idents.len());
+        merge_sorted_u32(
+            &hot_case.unbound_idents,
+            &edit_case.bound_idents,
+            &mut all_idents,
+        );
+        let prev_targets = hot_case.resolved_direct_targets.clone();
+        let prev_bound = edit_case.bound_idents.clone();
+        match hot_src.language {
+            WitnessLang::TypeScript => {
+                resolve_ts_case(&all_idents, hot_case, edit_case, graph, intern);
+            }
+            WitnessLang::Python => {
+                resolve_py_case(&all_idents, hot_case, edit_case, graph, intern);
+            }
+            WitnessLang::Rust => {}
+        }
+        if hot_case.resolved_direct_targets != prev_targets || edit_case.bound_idents != prev_bound
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn discover_plugin_bucket(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    lang_id: &str,
+) -> Result<Option<(PluginLangBucket, Vec<NodeId>)>, String> {
+    let cases = registry.get_adapter(lang_id)?.discover_tests(graph)?;
+    if cases.is_empty() {
+        return Ok(None);
+    }
+    let mut ref_deps: BTreeSet<NodeId> = BTreeSet::new();
+    if lang_id == "blood" {
+        for case in &cases {
+            if let Some(node) = graph.get_node(&case.node_id) {
+                for edge in &node.edges {
+                    ref_deps.insert(edge.to.clone());
+                }
+                for dep in collect_body_ref_deps(node) {
+                    ref_deps.insert(dep);
+                }
+            }
+        }
+    }
+    let witnesses = cases
+        .into_iter()
+        .map(|case| PluginWitnessRecord {
+            id: case.witness.id,
+            description: case.witness.description,
+            target_nodes: case.witness.target_nodes,
+        })
+        .collect();
+    Ok(Some((
+        PluginLangBucket {
+            lang_id: lang_id.to_owned(),
+            witnesses,
+        },
+        ref_deps.into_iter().collect(),
+    )))
+}
+
+fn validate_intern_table(bytes: &[u8], offsets: &[u32]) -> Result<(), String> {
+    if offsets.is_empty() {
+        if !bytes.is_empty() {
+            return Err("Non-empty intern bytes with empty offsets".into());
+        }
+        return Ok(());
+    }
+    if offsets[0] != 0 || (*offsets.last().unwrap() as usize) != bytes.len() {
+        return Err("Invalid intern table boundary offsets".into());
+    }
+    let mut prev_str: Option<&str> = None;
+    for pair in offsets.windows(2) {
+        let start = pair[0] as usize;
+        let end = pair[1] as usize;
+        if start > end || end > bytes.len() {
+            return Err("Out-of-bounds intern table offset".into());
+        }
+        let s = std::str::from_utf8(&bytes[start..end])
+            .map_err(|_| "Invalid UTF-8 in intern table".to_string())?;
+        if let Some(prev) = prev_str {
+            if prev >= s {
+                return Err("Intern table entries are not strictly sorted".into());
+            }
+        }
+        prev_str = Some(s);
+    }
+    Ok(())
+}
+
+fn write_u32(out: &mut Vec<u8>, value: usize) -> Result<(), String> {
+    let v = u32::try_from(value).map_err(|_| "Witness index length exceeds u32".to_string())?;
+    out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+fn write_varint_u32(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    write_varint_u32(
+        out,
+        u32::try_from(s.len()).map_err(|_| "Witness index string length exceeds u32")?,
+    );
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn write_str_vec(out: &mut Vec<u8>, items: &[String]) -> Result<(), String> {
+    write_varint_u32(
+        out,
+        u32::try_from(items.len()).map_err(|_| "Witness index vector length exceeds u32")?,
+    );
+    for s in items {
+        write_str(out, s)?;
+    }
+    Ok(())
+}
+
+fn write_sorted_u32_deltas(out: &mut Vec<u8>, items: &[u32]) -> Result<(), String> {
+    write_varint_u32(
+        out,
+        u32::try_from(items.len()).map_err(|_| "Witness index ident list exceeds u32")?,
+    );
+    let mut prev = 0u32;
+    for (i, &v) in items.iter().enumerate() {
+        let delta = if i == 0 {
+            v
+        } else {
+            v.checked_sub(prev)
+                .and_then(|d| d.checked_sub(1))
+                .ok_or_else(|| "Unsorted identifier IDs during encoding".to_string())?
+        };
+        write_varint_u32(out, delta);
+        prev = v;
+    }
+    Ok(())
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "Witness index integer overflow".to_string())?;
+        if end > self.buf.len() {
+            return Err("Unexpected EOF in witness index".into());
+        }
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, String> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(format!("Invalid boolean tag {v} in witness index")),
+        }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_varint_u32(&mut self) -> Result<u32, String> {
+        let mut value = 0u32;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let b = self.read_u8()?;
+            let low = u32::from(b & 0x7f);
+            if shift == 28 && low > 0x0f {
+                return Err("Varint u32 overflow in witness index".into());
+            }
+            value |= low << shift;
+            if b & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+        Err("Unterminated varint u32 in witness index".into())
+    }
+
+    fn read_str(&mut self) -> Result<String, String> {
+        let len = self.read_varint_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| "Invalid UTF-8 string in witness index".to_string())
+    }
+
+    fn read_str_vec(&mut self) -> Result<Vec<String>, String> {
+        let len = self.read_varint_u32()? as usize;
+        let mut out = Vec::with_capacity(len.min(self.remaining()));
+        for _ in 0..len {
+            out.push(self.read_str()?);
+        }
+        Ok(out)
+    }
+
+    fn read_sorted_u32_deltas(&mut self, intern_count: u32) -> Result<Vec<u32>, String> {
+        let len = self.read_varint_u32()? as usize;
+        let mut out = Vec::with_capacity(len.min(self.remaining()));
+        let mut prev = 0u32;
+        for i in 0..len {
+            let delta = self.read_varint_u32()?;
+            let id = if i == 0 {
+                delta
+            } else {
+                prev.checked_add(1)
+                    .and_then(|v| v.checked_add(delta))
+                    .ok_or_else(|| "Ident delta overflow in witness index".to_string())?
+            };
+            if id >= intern_count {
+                return Err("Out-of-range interned identifier ID in witness index".into());
+            }
+            out.push(id);
+            prev = id;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::suites::all_witnesses;
+    use crate::{asset_node, create_default_language_registry};
+    use ket_core::{
+        Contract, Edge, EdgeKind, SemanticGraph, SemanticNode, SpanBindingMode, SymbolSpanKind,
+        SymbolSpanRef,
+    };
+
+    fn make_node(
+        id: &str,
+        module: &str,
+        name: &str,
+        kind: NodeKind,
+        language: &str,
+        file_path: &str,
+        body: &str,
+    ) -> SemanticNode {
+        SemanticNode {
+            id: id.to_string(),
+            module: module.to_string(),
+            kind,
+            name: name.to_string(),
+            language: language.to_string(),
+            file_path: Some(file_path.to_string()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: name.to_string(),
+                behavior_tags: Vec::new(),
+                signature_spans: Vec::new(),
+            },
+            body: body.to_string(),
+            edges: Vec::new(),
+            external_imports: Vec::new(),
+            symbol_spans: Vec::new(),
+            span_indexed: false,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+            source_layout: None,
+        }
+    }
+
+    fn assert_exact_equivalence(
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        index: &WitnessIndex,
+        label: &str,
+    ) {
+        let exhaustive = all_witnesses(registry, graph).expect("exhaustive all_witnesses");
+        let expanded = index.expand_all(graph);
+        let mut expected_tuples: Vec<(String, String, Vec<String>)> = exhaustive
+            .iter()
+            .map(|w| (w.id.clone(), w.description.clone(), w.target_nodes.clone()))
+            .collect();
+        let mut actual_tuples: Vec<(String, String, Vec<String>)> = expanded
+            .iter()
+            .map(|w| (w.id.clone(), w.description.clone(), w.target_nodes.clone()))
+            .collect();
+        expected_tuples.sort();
+        actual_tuples.sort();
+        assert_eq!(
+            actual_tuples, expected_tuples,
+            "expand_all diverged from all_witnesses at step '{label}'"
+        );
+
+        for node in graph.nodes.values() {
+            let mut expected_for_node: Vec<(&str, &str)> = exhaustive
+                .iter()
+                .filter(|w| w.target_nodes.iter().any(|t| t == &node.id))
+                .map(|w| (w.id.as_str(), w.description.as_str()))
+                .collect();
+            let mut actual_for_node: Vec<(&str, &str)> = index
+                .witnesses_for_node(graph, node)
+                .into_iter()
+                .map(|w| (w.id, w.description))
+                .collect();
+            expected_for_node.sort_unstable();
+            actual_for_node.sort_unstable();
+            assert_eq!(
+                actual_for_node, expected_for_node,
+                "witnesses_for_node diverged for node '{}' at step '{label}'",
+                node.id
+            );
+        }
+    }
+
+    #[test]
+    fn witness_index_exact_equivalence_and_incremental_updates() {
+        let registry = create_default_language_registry();
+        let mut graph = SemanticGraph::new(Vec::new());
+
+        graph.upsert_node(make_node(
+            "rs_fn_compute",
+            "math",
+            "compute",
+            NodeKind::Function,
+            "rs",
+            "src/math.rs",
+            "pub fn compute(x: i32) -> i32 { x + 1 }",
+        ));
+        graph.upsert_node(make_node(
+            "rs_fn_helper",
+            "math",
+            "helper",
+            NodeKind::Function,
+            "rs",
+            "src/math.rs",
+            "pub fn helper(x: i32) -> i32 { x * 2 }",
+        ));
+        let mut rs_test = make_node(
+            "rs_fn_test_compute",
+            "math",
+            "test_compute",
+            NodeKind::Function,
+            "rs",
+            "src/math.rs",
+            "fn test_compute() { assert_eq!(compute(1), 2); }",
+        );
+        rs_test.leading_trivia = Some("#[test]".to_string());
+        rs_test.span_indexed = true;
+        rs_test.symbol_spans = vec![SymbolSpanRef {
+            start: 31,
+            end: 38,
+            target: SymbolRefTarget::Node {
+                node_id: "rs_fn_compute".to_string(),
+            },
+            kind: SymbolSpanKind::Reference,
+            binding_mode: SpanBindingMode::Direct,
+        }];
+        rs_test.edges.push(Edge {
+            to: "rs_fn_helper".to_string(),
+            kind: EdgeKind::Calls,
+        });
+        graph.upsert_node(rs_test);
+
+        graph.upsert_node(make_node(
+            "rs_stmt_orphan",
+            "math",
+            "__stmt_1__",
+            NodeKind::Statement,
+            "rs",
+            "src/math.rs",
+            "mod orphan_tests { #[test] fn test_orphan_only() { ghost_symbol(); } }",
+        ));
+
+        graph.upsert_node(make_node(
+            "ts_util_index_foo",
+            "src__util__index",
+            "sharedName",
+            NodeKind::Function,
+            "ts",
+            "src/util/index.ts",
+            "export function sharedName() { return 1; }",
+        ));
+        graph.upsert_node(make_node(
+            "ts_other_foo",
+            "src__other",
+            "sharedName",
+            NodeKind::Function,
+            "ts",
+            "src/other.ts",
+            "export function sharedName() { return 2; }",
+        ));
+        graph.upsert_node(asset_node("src/fixture.js", b"module.exports = 1;"));
+        graph.upsert_node(asset_node(
+            "src/app.test.ts",
+            b"import { sharedName } from './util';\nconst f = './fixture';\nsharedName();\n",
+        ));
+
+        graph.upsert_node(make_node(
+            "py_mod_calc",
+            "pkg__calc",
+            "calc_fn",
+            NodeKind::Function,
+            "py",
+            "pkg/calc.py",
+            "def calc_fn(): return 1",
+        ));
+        graph.upsert_node(make_node(
+            "py_other_calc",
+            "pkg__other",
+            "calc_fn",
+            NodeKind::Function,
+            "py",
+            "pkg/other.py",
+            "def calc_fn(): return 2",
+        ));
+        graph.upsert_node(asset_node(
+            "tests/test_calc.py",
+            b"from pkg.calc import calc_fn as c\nc()\n",
+        ));
+
+        let blood_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            blood_dir.path().join("calc.blood"),
+            "namespace calc\nfn add(x: u64) -> u64 { x }\ntest \"add works\" { assert add(1) == 1 }\n",
+        )
+        .unwrap();
+        let blood_ingested = registry
+            .get_adapter("blood")
+            .unwrap()
+            .ingest(blood_dir.path())
+            .unwrap();
+        let mut blood_test_id = String::new();
+        for node in blood_ingested.graph.nodes.values().cloned() {
+            if node.name.starts_with("test ") {
+                blood_test_id = node.id.clone();
+            }
+            graph.upsert_node(node);
+        }
+        assert!(!blood_test_id.is_empty());
+
+        let mut index = WitnessIndex::build(&registry, &graph).expect("build witness index");
+        assert_exact_equivalence(&registry, &graph, &index, "initial");
+
+        // File round-trip check (exercises deferred edit section loading on first edit!).
+        let tmp_idx_dir = tempfile::tempdir().unwrap();
+        let tmp_idx_path = tmp_idx_dir.path().join("witness-index.bin");
+        let encoded = index.encode_binary().expect("encode witness index");
+        std::fs::write(&tmp_idx_path, &encoded).unwrap();
+        let mut decoded =
+            WitnessIndex::decode_binary_file(&tmp_idx_path).expect("decode witness index file");
+        assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
+        assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_hot_only");
+        // Hot queries must NOT have loaded edit metadata!
+        assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
+
+        // Step 1: Non-test Rust edit loads edit metadata lazily and skips rebuilding postings.
+        let prev = graph.clone();
+        let mut edited_helper = graph.get_node("rs_fn_helper").unwrap().clone();
+        edited_helper.body = "pub fn helper(x: i32) -> i32 { x * 3 }".to_string();
+        graph.upsert_node(edited_helper);
+        let stats = decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_eq!(stats.reextracted_sources, 0);
+        assert!(!stats.rebuilt_postings);
+        assert_exact_equivalence(&registry, &graph, &decoded, "non_test_rust_edit");
+
+        // Step 2: Rename Rust symbol referenced by span-indexed Rust test.
+        let prev = graph.clone();
+        let mut renamed_compute = graph.get_node("rs_fn_compute").unwrap().clone();
+        renamed_compute.name = "compute_v2".to_string();
+        graph.upsert_node(renamed_compute);
+        let stats = decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert!(stats.reextracted_sources >= 1);
+        assert_exact_equivalence(&registry, &graph, &decoded, "rust_symbol_rename");
+
+        // Step 3: Add Rust symbol matching orphan statement test -> flips self-target off, then remove.
+        let prev = graph.clone();
+        graph.upsert_node(make_node(
+            "rs_fn_ghost",
+            "math",
+            "ghost_symbol",
+            NodeKind::Function,
+            "rs",
+            "src/math.rs",
+            "pub fn ghost_symbol() {}",
+        ));
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "rust_stmt_gains_target");
+
+        let prev = graph.clone();
+        graph.remove_node("rs_fn_ghost");
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "rust_stmt_loses_target");
+
+        // Step 4: Shadow TS `__index` module by adding a direct `src__util` node.
+        let prev = graph.clone();
+        graph.upsert_node(make_node(
+            "ts_util_direct_other",
+            "src__util",
+            "unrelatedExport",
+            NodeKind::Function,
+            "ts",
+            "src/util.ts",
+            "export function unrelatedExport() {}",
+        ));
+        let stats = decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_eq!(stats.reextracted_sources, 0);
+        assert_eq!(stats.reresolved_sources, 1);
+        assert_exact_equivalence(&registry, &graph, &decoded, "ts_shadow_index_module");
+
+        // Step 5: Delete `src__util` node & `sharedName` -> unbound fallback activates.
+        let prev = graph.clone();
+        graph.remove_node("ts_util_direct_other");
+        graph.remove_node("ts_util_index_foo");
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "ts_import_deleted_unbound_fallback");
+
+        // Step 6: Remove TS asset literal target.
+        let prev = graph.clone();
+        let fixture_id = graph
+            .find_by_module_and_name("__assets__", "src/fixture.js")
+            .unwrap()
+            .id
+            .clone();
+        graph.remove_node(&fixture_id);
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "ts_asset_removed");
+
+        // Step 7: Delete imported Python symbol so unbound fallback targets `py_other_calc`.
+        let prev = graph.clone();
+        graph.remove_node("py_mod_calc");
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "py_import_deleted");
+
+        // Step 8: Rename TS test file into a non-test asset and remove Blood test.
+        let prev = graph.clone();
+        let ts_test_id = graph
+            .find_by_module_and_name("__assets__", "src/app.test.ts")
+            .unwrap()
+            .id
+            .clone();
+        let mut renamed_test = graph.get_node(&ts_test_id).unwrap().clone();
+        renamed_test.file_path = Some("src/app.txt".to_string());
+        graph.upsert_node(renamed_test);
+        graph.remove_node(&blood_test_id);
+        decoded.update_from_diff(&prev, &graph, &registry).unwrap();
+        assert_exact_equivalence(&registry, &graph, &decoded, "test_renamed_and_blood_deleted");
+
+        let reencoded = decoded.encode_binary().expect("re-encode after updates");
+        let redecoded = WitnessIndex::decode_binary(&reencoded).expect("re-decode");
+        assert_exact_equivalence(&registry, &graph, &redecoded, "final_redecoded");
+    }
+
+    #[test]
+    fn witness_index_binary_codec_rejects_corrupt_inputs() {
+        let registry = create_default_language_registry();
+        let mut graph = SemanticGraph::new(Vec::new());
+        let mut t = make_node(
+            "rs_test_1",
+            "lib",
+            "test_one",
+            NodeKind::Function,
+            "rs",
+            "src/lib.rs",
+            "fn test_one() { assert!(true); }",
+        );
+        t.leading_trivia = Some("#[test]".to_string());
+        graph.upsert_node(t);
+
+        let mut idx = WitnessIndex::build(&registry, &graph).unwrap();
+        let valid = idx.encode_binary().unwrap();
+
+        assert!(WitnessIndex::decode_binary(&[]).is_err());
+        assert!(WitnessIndex::decode_binary(&valid[..HEADER_LEN - 1]).is_err());
+        assert!(WitnessIndex::decode_binary(&valid[..valid.len() - 2]).is_err());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(WitnessIndex::decode_binary(&bad_magic).is_err());
+
+        let mut bad_ver = valid.clone();
+        bad_ver[8..12].copy_from_slice(&999u32.to_le_bytes());
+        assert!(WitnessIndex::decode_binary(&bad_ver).is_err());
+
+        let mut bad_flags = valid.clone();
+        bad_flags[12..16].copy_from_slice(&7u32.to_le_bytes());
+        assert!(WitnessIndex::decode_binary(&bad_flags).is_err());
+
+        let mut bad_hot_checksum = valid.clone();
+        bad_hot_checksum[40] ^= 0x01;
+        assert!(WitnessIndex::decode_binary(&bad_hot_checksum).is_err());
+
+        let mut bad_edit_checksum = valid.clone();
+        bad_edit_checksum[120] ^= 0x01;
+        assert!(WitnessIndex::decode_binary(&bad_edit_checksum).is_err());
+
+        let mut bad_payload = valid;
+        let last = bad_payload.len() - 1;
+        bad_payload[last] ^= 0x55;
+        assert!(WitnessIndex::decode_binary(&bad_payload).is_err());
+    }
+}

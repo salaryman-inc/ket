@@ -1,0 +1,368 @@
+//! Versioned disk persistence, incremental maintenance, and snapshot lookup for discovered
+//! test witnesses.
+//!
+//! Isolated from semantic search (`discovery.rs`) so witness caching evolves independently.
+//! The persisted file `.ket/witness-index.bin` is a derived, non-authoritative acceleration
+//! structure protected by magic bytes, format/semantics versions, bounded `zstd` decompression,
+//! and a `SHA-512` checksum. Missing, stale, symlinked, or corrupted files safely fall back
+//! to incremental catch-up from a known frontier snapshot or full rebuild.
+
+use ket_core::{FrontierId, SemanticGraph, SemanticNode};
+use ket_crypto::persistence::write_atomic;
+use ket_lang::suites::{
+    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryRef,
+};
+use ket_lang::LanguageRegistry;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Derived persisted witness index file stored directly under `.ket/`.
+pub(crate) const WITNESS_INDEX_FILE: &str = "witness-index.bin";
+const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 4;
+const MAX_PERSISTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Compact, factored witness index used when assembling `ket_read`, `ket_status`, and
+/// `ket_explore` responses.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DiscoveredWitnessIndex {
+    inner: WitnessIndex,
+}
+
+impl DiscoveredWitnessIndex {
+    pub(crate) const fn from_index(inner: WitnessIndex) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) const fn inner(&self) -> &WitnessIndex {
+        &self.inner
+    }
+
+    pub(crate) fn witnesses_for_node<'a>(
+        &'a self,
+        graph: &SemanticGraph,
+        node: &SemanticNode,
+    ) -> Vec<WitnessSummaryRef<'a>> {
+        self.inner.witnesses_for_node(graph, node)
+    }
+
+    pub(crate) fn expanded_witnesses_for_nodes(
+        &self,
+        graph: &SemanticGraph,
+        nodes: &[&SemanticNode],
+    ) -> Vec<ExpandedWitnessSummary> {
+        self.inner.expanded_witnesses_for_nodes(graph, nodes)
+    }
+
+    pub(crate) fn expand_status_json(&self, graph: &SemanticGraph) -> Vec<Value> {
+        self.inner
+            .expand_all(graph)
+            .into_iter()
+            .map(|w| json!({ "id": w.id, "targetNodes": w.target_nodes }))
+            .collect()
+    }
+}
+
+/// In-memory cached witness index paired with its structurally-shared `SemanticGraph` snapshot
+/// and a small LRU cache for pinned historical snapshot reads.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedWitnessState {
+    pub(crate) merkle_root: String,
+    pub(crate) registry_fingerprints: BTreeMap<String, String>,
+    pub(crate) base_graph: SemanticGraph,
+    pub(crate) index: Arc<DiscoveredWitnessIndex>,
+    pub(crate) persisted_merkle_root: Option<String>,
+    pub(crate) snapshot_cache: Vec<(String, BTreeMap<String, String>, Arc<DiscoveredWitnessIndex>)>,
+}
+
+/// Return the path to `.ket/witness-index.bin` for `store_root`.
+pub(crate) fn witness_index_path(store_root: &Path) -> PathBuf {
+    store_root.join(".ket").join(WITNESS_INDEX_FILE)
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Safely load and validate `.ket/witness-index.bin`, returning `None` on missing, symlinked,
+/// oversized, truncated, incompatible, or corrupted files.
+pub(crate) fn load_persisted(store_root: &Path) -> Option<WitnessIndex> {
+    let ket_dir = store_root.join(".ket");
+    let path = witness_index_path(store_root);
+    if is_symlink_path(&ket_dir) || is_symlink_path(&path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PERSISTED_FILE_BYTES {
+        return None;
+    }
+    let index = WitnessIndex::decode_binary_file(&path).ok()?;
+    if index.has_uncacheable_plugin() {
+        return None;
+    }
+    Some(index)
+}
+
+/// Best-effort atomic write of `.ket/witness-index.bin`.
+///
+/// Never fails reads or writes on read-only stores or symlinks; the file is strictly a derived
+/// acceleration cache. Returns `true` if persisted to disk.
+pub(crate) fn persist_best_effort(store_root: &Path, index: &mut WitnessIndex) -> bool {
+    if index.has_uncacheable_plugin() {
+        return false;
+    }
+    let ket_dir = store_root.join(".ket");
+    let path = witness_index_path(store_root);
+    if !ket_dir.is_dir() || is_symlink_path(&ket_dir) || is_symlink_path(&path) {
+        return false;
+    }
+    let Ok(bytes) = index.encode_binary() else {
+        return false;
+    };
+    write_atomic(&path, &bytes).is_ok()
+}
+
+/// Build and persist a fresh witness index for a newly initialized workspace (`genesis`).
+/// Failures to persist are ignored because the index can always be reconstructed on demand.
+pub(crate) fn build_and_persist_genesis(
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+) {
+    if let Ok(mut idx) = WitnessIndex::build(registry, graph) {
+        let _ = persist_best_effort(store_root, &mut idx);
+    }
+}
+
+fn find_matching_snapshot<'a>(
+    frontier_snapshots: &'a BTreeMap<FrontierId, SemanticGraph>,
+    genesis_graph: &'a SemanticGraph,
+    target_merkle_root: &str,
+) -> Option<&'a SemanticGraph> {
+    if genesis_graph.merkle_root_hex() == target_merkle_root {
+        return Some(genesis_graph);
+    }
+    frontier_snapshots
+        .values()
+        .find(|g| g.merkle_root_hex() == target_merkle_root)
+}
+
+/// Resolve the up-to-date witness index for `current_graph`, reusing:
+/// 1. In-memory warm cache (`O(1)` when Merkle root and registry fingerprints match).
+/// 2. In-memory incremental diff update (`O(|diff| + |affected|)`) on post-edit reads.
+/// 3. Persisted `.ket/witness-index.bin` (exact hit or incremental catch-up from a known
+///    frontier snapshot such as `genesis`).
+/// 4. Clean rebuild + atomic persist on missing, stale, or corrupted caches.
+pub(crate) fn resolve_live_index(
+    slot: &mut Option<CachedWitnessState>,
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    current_graph: &SemanticGraph,
+    genesis_graph: &SemanticGraph,
+    frontier_snapshots: &BTreeMap<FrontierId, SemanticGraph>,
+) -> Result<(Arc<DiscoveredWitnessIndex>, Option<WitnessIndexUpdateStats>), String> {
+    let current_root = current_graph.merkle_root_hex();
+    let current_fps = registry.witness_registry_fingerprints()?;
+
+    // 1. Warm in-memory hit.
+    if let Some(cached) = slot.as_ref() {
+        if cached.merkle_root == current_root
+            && cached.registry_fingerprints == current_fps
+            && !cached.index.inner().has_uncacheable_plugin()
+        {
+            return Ok((Arc::clone(&cached.index), None));
+        }
+    }
+
+    // 2. Post-edit incremental update from previous in-memory state.
+    if let Some(cached) = slot.take() {
+        let mut next_index = cached.index.inner().clone();
+        let stats = next_index.update_from_diff(&cached.base_graph, current_graph, registry)?;
+        let arc = Arc::new(DiscoveredWitnessIndex::from_index(next_index));
+        *slot = Some(CachedWitnessState {
+            merkle_root: current_root,
+            registry_fingerprints: current_fps,
+            base_graph: current_graph.clone(),
+            index: Arc::clone(&arc),
+            persisted_merkle_root: cached.persisted_merkle_root,
+            snapshot_cache: cached.snapshot_cache,
+        });
+        return Ok((arc, Some(stats)));
+    }
+
+    // 3. Cold load from `.ket/witness-index.bin` (exact hit or incremental catch-up).
+    if let Some(mut disk_index) = load_persisted(store_root) {
+        if disk_index.matches_exact(&current_root, &current_fps) {
+            let arc = Arc::new(DiscoveredWitnessIndex::from_index(disk_index));
+            *slot = Some(CachedWitnessState {
+                merkle_root: current_root.clone(),
+                registry_fingerprints: current_fps,
+                base_graph: current_graph.clone(),
+                index: Arc::clone(&arc),
+                persisted_merkle_root: Some(current_root),
+                snapshot_cache: Vec::new(),
+            });
+            return Ok((arc, None));
+        }
+        if disk_index.builtin_parsers_compatible(&current_fps) {
+            if let Some(base_snap) = find_matching_snapshot(
+                frontier_snapshots,
+                genesis_graph,
+                disk_index.graph_merkle_root(),
+            ) {
+                let stats = disk_index.update_from_diff(base_snap, current_graph, registry)?;
+                let persisted = persist_best_effort(store_root, &mut disk_index);
+                let arc = Arc::new(DiscoveredWitnessIndex::from_index(disk_index));
+                *slot = Some(CachedWitnessState {
+                    merkle_root: current_root.clone(),
+                    registry_fingerprints: current_fps,
+                    base_graph: current_graph.clone(),
+                    index: Arc::clone(&arc),
+                    persisted_merkle_root: persisted.then_some(current_root),
+                    snapshot_cache: Vec::new(),
+                });
+                return Ok((arc, Some(stats)));
+            }
+        }
+    }
+
+    // 4. Missing, unrecognized stale, or corrupted cache: rebuild cleanly and persist.
+    let mut built = WitnessIndex::build(registry, current_graph)?;
+    let persisted = persist_best_effort(store_root, &mut built);
+    let arc = Arc::new(DiscoveredWitnessIndex::from_index(built));
+    *slot = Some(CachedWitnessState {
+        merkle_root: current_root.clone(),
+        registry_fingerprints: current_fps,
+        base_graph: current_graph.clone(),
+        index: Arc::clone(&arc),
+        persisted_merkle_root: persisted.then_some(current_root),
+        snapshot_cache: Vec::new(),
+    });
+    Ok((arc, None))
+}
+
+/// Resolve the exact witness index for an arbitrary `target_graph` (live or pinned historical
+/// snapshot), deriving historical snapshots incrementally from the live index in `O(|diff|)`.
+pub(crate) fn resolve_for_graph(
+    slot: &mut Option<CachedWitnessState>,
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    live_graph: &SemanticGraph,
+    target_graph: &SemanticGraph,
+    genesis_graph: &SemanticGraph,
+    frontier_snapshots: &BTreeMap<FrontierId, SemanticGraph>,
+) -> Result<Arc<DiscoveredWitnessIndex>, String> {
+    let target_root = target_graph.merkle_root_hex();
+    let live_root = live_graph.merkle_root_hex();
+    let (live_index, _) = resolve_live_index(
+        slot,
+        store_root,
+        registry,
+        live_graph,
+        genesis_graph,
+        frontier_snapshots,
+    )?;
+    if target_root == live_root {
+        return Ok(live_index);
+    }
+
+    let current_fps = registry.witness_registry_fingerprints()?;
+    let cacheable = !live_index.inner().has_uncacheable_plugin();
+    if cacheable {
+        if let Some(cached) = slot.as_ref() {
+            if let Some((_, _, idx)) = cached
+                .snapshot_cache
+                .iter()
+                .find(|(root, fps, _)| root == &target_root && fps == &current_fps)
+            {
+                return Ok(Arc::clone(idx));
+            }
+        }
+    }
+
+    let mut derived = live_index.inner().clone();
+    derived.update_from_diff(live_graph, target_graph, registry)?;
+    let arc = Arc::new(DiscoveredWitnessIndex::from_index(derived));
+
+    if cacheable {
+        if let Some(cached) = slot.as_mut() {
+            if cached.snapshot_cache.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
+                cached.snapshot_cache.remove(0);
+            }
+            cached
+                .snapshot_cache
+                .push((target_root, current_fps, Arc::clone(&arc)));
+        }
+    }
+    Ok(arc)
+}
+
+/// Derive a historical snapshot witness index incrementally from a captured HTTP `Snapshot`
+/// live index, caching up to `MAX_SNAPSHOT_CACHE_ENTRIES` historical roots.
+pub(crate) fn derive_snapshot_index(
+    snapshot_cache: &mut Vec<(String, Arc<DiscoveredWitnessIndex>)>,
+    live_graph: &SemanticGraph,
+    live_index: &Arc<DiscoveredWitnessIndex>,
+    target_graph: &SemanticGraph,
+    registry: &LanguageRegistry,
+) -> Result<Arc<DiscoveredWitnessIndex>, String> {
+    let target_root = target_graph.merkle_root_hex();
+    if target_root == live_graph.merkle_root_hex() {
+        return Ok(Arc::clone(live_index));
+    }
+    if !live_index.inner().has_uncacheable_plugin() {
+        if let Some((_, idx)) = snapshot_cache.iter().find(|(r, _)| r == &target_root) {
+            return Ok(Arc::clone(idx));
+        }
+    }
+    let mut derived = live_index.inner().clone();
+    derived.update_from_diff(live_graph, target_graph, registry)?;
+    let arc = Arc::new(DiscoveredWitnessIndex::from_index(derived));
+    if !live_index.inner().has_uncacheable_plugin() {
+        if snapshot_cache.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
+            snapshot_cache.remove(0);
+        }
+        snapshot_cache.push((target_root, Arc::clone(&arc)));
+    }
+    Ok(arc)
+}
+
+/// Persist an already-loaded in-memory witness index during checkpoint publication when its
+/// graph has advanced past the last persisted root.
+pub(crate) fn sync_loaded_index_on_checkpoint(
+    slot: &mut Option<CachedWitnessState>,
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    current_graph: &SemanticGraph,
+) {
+    let Some(cached) = slot.as_mut() else {
+        return;
+    };
+    let current_root = current_graph.merkle_root_hex();
+    let Ok(current_fps) = registry.witness_registry_fingerprints() else {
+        return;
+    };
+    if cached.merkle_root != current_root || cached.registry_fingerprints != current_fps {
+        let mut next_index = cached.index.inner().clone();
+        if next_index
+            .update_from_diff(&cached.base_graph, current_graph, registry)
+            .is_ok()
+        {
+            let persisted = persist_best_effort(store_root, &mut next_index);
+            cached.merkle_root.clone_from(&current_root);
+            cached.registry_fingerprints = current_fps;
+            cached.base_graph = current_graph.clone();
+            cached.index = Arc::new(DiscoveredWitnessIndex::from_index(next_index));
+            if persisted {
+                cached.persisted_merkle_root = Some(current_root);
+            }
+        }
+    } else if cached.persisted_merkle_root.as_deref() != Some(current_root.as_str()) {
+        let mut copy = cached.index.inner().clone();
+        if persist_best_effort(store_root, &mut copy) {
+            cached.persisted_merkle_root = Some(current_root);
+        }
+    }
+}
