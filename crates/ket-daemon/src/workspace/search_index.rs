@@ -21,17 +21,21 @@
 //!   `filtered` ACL flag, redaction markers, regex semantics, and `render_safe_node_code` errors.
 
 use super::discovery::{
-    collect_code_context_lines, effective_file_path, is_test_node, matches_file_filter,
-    matches_kind_filter, matches_module_filter, normalize_rel_path, signature_has_keyword,
-    QueryMatcher,
+    collect_code_context_lines, effective_file_path, effective_file_path_meta, is_test_node,
+    matches_file_filter, matches_kind_filter, matches_module_filter, normalize_rel_path,
+    signature_has_keyword, QueryMatcher,
 };
-use super::read::{classify_node_read_access, render_safe_node_code, NodeReadAccess};
+use super::read::{
+    classify_node_meta_read_access, render_safe_node_code, render_safe_node_code_from_meta,
+    NodeReadAccess,
+};
 use super::search_index_v3::{
     open_v3_from_manifest, save_v3_segment, BackedBaseSegment, BackedTrigramPosting,
     DecodedDocBlock, LoadedFiles, LoadedModules,
 };
 use ket_core::{
-    extract_contract_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolRefTarget,
+    extract_contract_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SemanticNodeMeta,
+    SymbolRefTarget,
 };
 use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
@@ -223,15 +227,15 @@ pub(crate) fn render_safe_node_code_cow<'a>(
                 return Ok(());
             }
             *prev_end = span.end;
-            let target_arc;
+            let target_name_owned;
             let target_name = match &span.target {
                 SymbolRefTarget::SelfDecl => node.name.as_str(),
                 SymbolRefTarget::Node { node_id } => {
                     if graph.is_file_backed() {
-                        target_arc = graph.get_node_arc(node_id).ok_or_else(|| {
+                        target_name_owned = graph.try_get_node_name(node_id)?.ok_or_else(|| {
                             format!("Dangling symbol reference {node_id} during projection")
                         })?;
-                        target_arc.name.as_str()
+                        target_name_owned.as_str()
                     } else {
                         graph
                             .get_node(node_id)
@@ -468,6 +472,73 @@ fn symbol_matches(module: &str, name: &str, matcher: &QueryMatcher) -> bool {
     }
 }
 
+/// Fast boolean match check starting from lightweight [`SemanticNodeMeta`], decoding the heavy
+/// node body only when `symbol` and `signature` do not already satisfy `matcher` (or when
+/// `render_matches_body` is false and the node is public).
+fn meta_matches_query_fast(
+    meta: &SemanticNodeMeta,
+    graph: &SemanticGraph,
+    matcher: &QueryMatcher,
+    render_matches_body: bool,
+) -> Result<bool, String> {
+    let rendered_from_meta = render_safe_node_code_from_meta(meta, graph)?;
+    if symbol_matches(&meta.module, &meta.name, matcher) {
+        if !render_matches_body && rendered_from_meta.is_none() {
+            let Some(node) = graph.try_get_node_arc(&meta.id)? else {
+                return Ok(false);
+            };
+            let _ = render_safe_node_code_cow(&node, graph)?;
+        }
+        return Ok(true);
+    }
+    if matcher.is_match_fast(&meta.contract.signature) {
+        if !render_matches_body && rendered_from_meta.is_none() {
+            let Some(node) = graph.try_get_node_arc(&meta.id)? else {
+                return Ok(false);
+            };
+            let _ = render_safe_node_code_cow(&node, graph)?;
+        }
+        return Ok(true);
+    }
+    if let Some(rendered) = rendered_from_meta {
+        return Ok(text_matches_query_fast(&rendered, matcher));
+    }
+    let Some(node) = graph.try_get_node_arc(&meta.id)? else {
+        return Ok(false);
+    };
+    let rendered = if render_matches_body {
+        Cow::Borrowed(node.body.as_str())
+    } else {
+        render_safe_node_code_cow(&node, graph)?
+    };
+    Ok(text_matches_query_fast(rendered.as_ref(), matcher))
+}
+
+fn text_matches_query_fast(rendered: &str, matcher: &QueryMatcher) -> bool {
+    match matcher {
+        QueryMatcher::Substring {
+            needle,
+            case_sensitive,
+        } => {
+            let has_newline = needle.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+            if !has_newline {
+                if *case_sensitive {
+                    rendered.contains(needle.as_str())
+                } else {
+                    contains_ascii_ci(rendered.as_bytes(), needle.as_bytes())
+                }
+            } else if *case_sensitive {
+                rendered.lines().any(|line| line.contains(needle.as_str()))
+            } else {
+                rendered
+                    .lines()
+                    .any(|line| contains_ascii_ci(line.as_bytes(), needle.as_bytes()))
+            }
+        }
+        QueryMatcher::Regex(re) => rendered.lines().any(|line| re.is_match(line)),
+    }
+}
+
 /// Fast boolean match check for a candidate node without building `contextLines` JSON.
 fn node_matches_query_fast(
     node: &SemanticNode,
@@ -492,28 +563,7 @@ fn node_matches_query_fast(
     } else {
         render_safe_node_code_cow(node, graph)?
     };
-    match matcher {
-        QueryMatcher::Substring {
-            needle,
-            case_sensitive,
-        } => {
-            let has_newline = needle.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
-            if !has_newline {
-                if *case_sensitive {
-                    Ok(rendered.contains(needle.as_str()))
-                } else {
-                    Ok(contains_ascii_ci(rendered.as_bytes(), needle.as_bytes()))
-                }
-            } else if *case_sensitive {
-                Ok(rendered.lines().any(|line| line.contains(needle.as_str())))
-            } else {
-                Ok(rendered
-                    .lines()
-                    .any(|line| contains_ascii_ci(line.as_bytes(), needle.as_bytes())))
-            }
-        }
-        QueryMatcher::Regex(re) => Ok(rendered.lines().any(|line| re.is_match(line))),
-    }
+    Ok(text_matches_query_fast(rendered.as_ref(), matcher))
 }
 
 /// Conservative extraction of guaranteed-present literal substrings (length >= 3) from a regex
@@ -4218,13 +4268,16 @@ pub(crate) fn execute_indexed_search(
                            total_matching: &mut usize,
                            page_matches: &mut Vec<PageMatch>|
      -> Result<(), SearchExecError> {
-        let Some(node) = graph.get_node_arc(&ov.node_id) else {
+        let Some(meta) = graph
+            .try_get_node_meta(&ov.node_id)
+            .map_err(SearchExecError::Query)?
+        else {
             return Ok(());
         };
         if need_verify {
             let matcher = params.matcher.unwrap();
             let rmb = (ov.flags & FLAG_RENDER_MATCHES_BODY) != 0;
-            if !node_matches_query_fast(&node, graph, matcher, rmb)
+            if !meta_matches_query_fast(&meta, graph, matcher, rmb)
                 .map_err(SearchExecError::Query)?
             {
                 return Ok(());
@@ -4290,22 +4343,26 @@ pub(crate) fn execute_indexed_search(
         }
 
         if need_verify {
-            let node_arc: Arc<SemanticNode> = if let Some(n) =
-                doc_nodes_slice.and_then(|s| s[doc_id as usize].as_ref())
-            {
-                Arc::clone(n)
-            } else {
-                let Some(n) = graph.get_node_arc(doc_node_id) else {
-                    return Ok(());
-                };
-                n
-            };
             let matcher = params.matcher.unwrap();
             let rmb = (meta.flags & FLAG_RENDER_MATCHES_BODY) != 0;
-            if !node_matches_query_fast(&node_arc, graph, matcher, rmb)
-                .map_err(SearchExecError::Query)?
-            {
-                return Ok(());
+            if let Some(n) = doc_nodes_slice.and_then(|s| s[doc_id as usize].as_ref()) {
+                if !node_matches_query_fast(n, graph, matcher, rmb)
+                    .map_err(SearchExecError::Query)?
+                {
+                    return Ok(());
+                }
+            } else {
+                let Some(node_meta) = graph
+                    .try_get_node_meta(doc_node_id)
+                    .map_err(SearchExecError::Query)?
+                else {
+                    return Ok(());
+                };
+                if !meta_matches_query_fast(&node_meta, graph, matcher, rmb)
+                    .map_err(SearchExecError::Query)?
+                {
+                    return Ok(());
+                }
             }
         }
         let match_idx = *total_matching;
@@ -4375,31 +4432,49 @@ pub(crate) fn execute_indexed_search(
 
     let mut results = Vec::with_capacity(page_matches.len());
     for pm in page_matches {
-        let node = match pm {
+        match pm {
             PageMatch::BaseDoc(doc_id) => {
                 if let Some(n) = doc_nodes_slice.and_then(|s| s[doc_id as usize].as_ref()) {
-                    Arc::clone(n)
+                    let meta = SemanticNodeMeta::from_node(n);
+                    results.push(
+                        format_single_match_from_meta(
+                            &meta,
+                            Some(n.as_ref()),
+                            graph,
+                            params.matcher,
+                            policy,
+                        )
+                        .map_err(SearchExecError::Query)?,
+                    );
                 } else {
                     let (_, nid) = doc_cursor
                         .get(doc_id)
                         .map_err(SearchExecError::IndexCorrupt)?;
-                    let Some(n) = graph.get_node_arc(nid) else {
+                    let Some(meta) = graph
+                        .try_get_node_meta(nid)
+                        .map_err(SearchExecError::Query)?
+                    else {
                         continue;
                     };
-                    n
+                    results.push(
+                        format_single_match_from_meta(&meta, None, graph, params.matcher, policy)
+                            .map_err(SearchExecError::Query)?,
+                    );
                 }
             }
             PageMatch::Overlay(slot) => {
-                let Some(n) = graph.get_node_arc(&overlay_candidates[slot].node_id) else {
+                let Some(meta) = graph
+                    .try_get_node_meta(&overlay_candidates[slot].node_id)
+                    .map_err(SearchExecError::Query)?
+                else {
                     continue;
                 };
-                n
+                results.push(
+                    format_single_match_from_meta(&meta, None, graph, params.matcher, policy)
+                        .map_err(SearchExecError::Query)?,
+                );
             }
-        };
-        results.push(
-            format_single_match(&node, graph, params.matcher, policy)
-                .map_err(SearchExecError::Query)?,
-        );
+        }
     }
 
     Ok(build_search_response(
@@ -4753,39 +4828,53 @@ fn format_base_page_matches(
         let (_, nid) = cursor
             .get(doc_id)
             .map_err(SearchExecError::IndexCorrupt)?;
-        let Some(node) = graph.get_node_arc(nid) else {
+        let Some(meta) = graph
+            .try_get_node_meta(nid)
+            .map_err(SearchExecError::Query)?
+        else {
             continue;
         };
         results.push(
-            format_single_match(&node, graph, matcher, policy)
+            format_single_match_from_meta(&meta, None, graph, matcher, policy)
                 .map_err(SearchExecError::Query)?,
         );
     }
     Ok(results)
 }
 
-fn format_single_match(
-    node: &SemanticNode,
+fn format_single_match_from_meta(
+    meta: &SemanticNodeMeta,
+    preloaded_node: Option<&SemanticNode>,
     graph: &SemanticGraph,
     matcher: Option<&QueryMatcher>,
     policy: Option<&CapabilityPolicy>,
 ) -> Result<Value, String> {
-    let access = classify_node_read_access(node, policy);
-    let file = effective_file_path(node);
-    let symbol = format!("{}::{}", node.module, node.name);
+    let access = classify_node_meta_read_access(meta, policy);
+    let file = effective_file_path_meta(meta);
+    let symbol = format!("{}::{}", meta.module, meta.name);
     let mut matched_in = Vec::new();
     let mut matched_lines = Vec::new();
     let mut context_lines = Vec::new();
 
     if let Some(re) = matcher {
-        if re.is_match_fast(&node.name) || re.is_match_fast(&symbol) {
+        if re.is_match_fast(&meta.name) || re.is_match_fast(&symbol) {
             matched_in.push("symbol");
         }
-        if re.is_match_fast(&node.contract.signature) {
+        if re.is_match_fast(&meta.contract.signature) {
             matched_in.push("signature");
         }
-        let rendered = render_safe_node_code_cow(node, graph)?;
-        let (line_nums, ctx) = collect_code_context_lines(rendered.as_ref(), re);
+        let rendered_cow: Cow<'_, str> =
+            if let Some(stub_or_redacted) = render_safe_node_code_from_meta(meta, graph)? {
+                Cow::Owned(stub_or_redacted)
+            } else if let Some(node) = preloaded_node {
+                render_safe_node_code_cow(node, graph)?
+            } else {
+                let node_arc = graph
+                    .try_get_node_arc(&meta.id)?
+                    .ok_or_else(|| format!("Node not found: {}", meta.id))?;
+                Cow::Owned(render_safe_node_code_cow(&node_arc, graph)?.into_owned())
+            };
+        let (line_nums, ctx) = collect_code_context_lines(rendered_cow.as_ref(), re);
         if !line_nums.is_empty() {
             matched_in.push("code");
             matched_lines = line_nums;
@@ -4794,14 +4883,14 @@ fn format_single_match(
     }
 
     let mut item = json!({
-        "nodeId": node.id,
+        "nodeId": meta.id,
         "symbol": symbol,
-        "module": node.module,
-        "name": node.name,
+        "module": meta.module,
+        "name": meta.name,
         "file": file,
-        "kind": node.kind,
-        "language": node.language,
-        "signature": node.contract.signature,
+        "kind": meta.kind,
+        "language": meta.language,
+        "signature": meta.contract.signature,
     });
     if !matched_in.is_empty() {
         item["matchedIn"] = json!(matched_in);
@@ -4810,7 +4899,7 @@ fn format_single_match(
     }
     if access == NodeReadAccess::ContractStub {
         item["redacted"] = json!(true);
-        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        item["confidentialityMode"] = json!(meta.confidentiality_mode().as_str());
     } else if access == NodeReadAccess::RedactedSecret {
         item["redacted"] = json!(true);
     }

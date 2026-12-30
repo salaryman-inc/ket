@@ -199,6 +199,7 @@ pub use secrets::{
 };
 pub use stubs::{
     contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
+    render_node_meta_contract_stub,
     stub_ts_import_specifier,
 };
 pub use verification::validate_project_dep_dir;

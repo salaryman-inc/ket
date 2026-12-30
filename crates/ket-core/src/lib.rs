@@ -46,22 +46,24 @@ pub use graph::{
     extract_node_refs, extract_span_refs, extract_template_refs, format_contract_summary,
     hash_body, hash_contract, normalize_self_spans, normalize_ws_with_spans, prehash_semantic_node,
     prehash_semantic_node_with_digest, remap_source_layout, remap_symbol_spans,
-    render_contract_signature, render_contract_signature_normalized, render_node_body,
-    render_span_indexed, render_variant_body, resolve_template, visit_contract_refs,
-    visit_graph_op_refs, visit_template_refs, GraphAuxMeta, GraphIndexBacking, SemanticGraph,
+    render_contract_signature, render_contract_signature_meta,
+    render_contract_signature_normalized, render_node_body, render_span_indexed,
+    render_variant_body, resolve_template, visit_contract_refs, visit_graph_op_refs,
+    visit_template_refs, GraphAuxMeta, GraphIndexBacking, SemanticGraph,
 };
 pub use info_flow::{
-    format_info_flow_violations, is_private_lens_node, is_private_lens_scope,
-    is_restricted_export_path, node_confidentiality_level, validate_patch_info_flow,
-    BodyOnlyExportPolicy, ConfidentialityLevel, GitBlobManifest, GitBlobManifestEntry,
-    GitExportBlobPolicy, GitExportPolicy, InfoFlowContext, InfoFlowViolation,
-    InfoFlowViolationKind, OversizedBlobMode, DEFAULT_GIT_EXPORT_MAX_BLOB_BYTES,
-    PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE, PRIVATE_LENS_MODULE_PREFIX,
+    format_info_flow_violations, is_private_lens_meta, is_private_lens_node, is_private_lens_scope,
+    is_restricted_export_path, node_confidentiality_level, node_meta_confidentiality_level,
+    validate_patch_info_flow, BodyOnlyExportPolicy, ConfidentialityLevel, GitBlobManifest,
+    GitBlobManifestEntry, GitExportBlobPolicy, GitExportPolicy, InfoFlowContext,
+    InfoFlowViolation, InfoFlowViolationKind, OversizedBlobMode,
+    DEFAULT_GIT_EXPORT_MAX_BLOB_BYTES, PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE,
+    PRIVATE_LENS_MODULE_PREFIX,
 };
 pub use merkle::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
-    MerkleBacking, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary, MerkleValue, PersistentMap,
-    PrehashedMerkleEntry, Sha512Fn,
+    GraphReadTelemetry, MerkleBacking, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary,
+    MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,
@@ -78,8 +80,8 @@ pub use redaction::{
 pub use secrets::{
     infer_track_from_scope, opaque_scope_aad_contract_hash, secret_node_id, validate_env_key_name,
     validate_scope_id, BodyOnlyPlaintext, ConfidentialityEnvelope, ConfidentialityMode,
-    EncryptedEnvValue, OpaqueNodePlaintext, SecretEnvelopeAad, SecretMetadata, SecretValueKind,
-    OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE, SECRETS_LANGUAGE, SECRETS_MODULE,
+    EncryptedEnvValue, OpaqueNodePlaintext, SecretEnvelopeAad, SecretMetaSummary, SecretMetadata,
+    SecretValueKind, OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE, SECRETS_LANGUAGE, SECRETS_MODULE,
     SECRET_ENVELOPE_ALGORITHM,
 };
 pub use solver::{CausalDag, KetRepo};

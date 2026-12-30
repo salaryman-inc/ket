@@ -2605,7 +2605,7 @@ impl ContentObjectStore {
                                 &kpack_path,
                                 pack_id,
                                 &merkle_root_hex,
-                                &prepared,
+                                prepared,
                                 direct_layout,
                             )
                         }

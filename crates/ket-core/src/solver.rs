@@ -491,6 +491,35 @@ impl KetRepo {
             HashSet::new()
         };
 
+        let mut existing_metas: HashMap<&str, std::sync::Arc<crate::types::SemanticNodeMeta>> =
+            HashMap::new();
+        for p in patches {
+            for op in &p.mutates {
+                match op {
+                    GraphOp::RenameSymbol { node_id, .. }
+                    | GraphOp::MoveNode { node_id, .. }
+                    | GraphOp::RemoveNode { node_id } => {
+                        if !existing_metas.contains_key(node_id.as_str()) {
+                            if let Some(meta) = graph.get_node_meta(node_id) {
+                                existing_metas.insert(node_id.as_str(), meta);
+                            }
+                        }
+                    }
+                    GraphOp::MutateBody { node_id, .. }
+                    | GraphOp::ChangeContract { node_id, .. }
+                    | GraphOp::ResolveSuperposition { node_id, .. }
+                        if has_query_assumptions
+                            && !existing_metas.contains_key(node_id.as_str()) =>
+                    {
+                        if let Some(meta) = graph.get_node_meta(node_id) {
+                            existing_metas.insert(node_id.as_str(), meta);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let mut writers = WriterTable::new();
         let mut readers: Vec<(PartitionKey<'_>, usize)> = Vec::new();
         let mut merged = false;
@@ -613,7 +642,7 @@ impl KetRepo {
                     }
                     GraphOp::SetProjection { .. } => {}
                     GraphOp::RenameSymbol { node_id, new_name } => {
-                        if let Some(existing) = graph.get_node(node_id) {
+                        if let Some(existing) = existing_metas.get(node_id.as_str()) {
                             writers.insert_or_union(
                                 PartitionKey::Namespace(&existing.module, &existing.name),
                                 idx,
@@ -649,7 +678,7 @@ impl KetRepo {
                                 &mut merged,
                             );
                         }
-                        if let Some(existing) = graph.get_node(node_id) {
+                        if let Some(existing) = existing_metas.get(node_id.as_str()) {
                             writers.insert_or_union(
                                 PartitionKey::Namespace(&existing.module, &existing.name),
                                 idx,
@@ -673,7 +702,7 @@ impl KetRepo {
                         }
                     }
                     GraphOp::RemoveNode { node_id } => {
-                        if let Some(existing) = graph.get_node(node_id) {
+                        if let Some(existing) = existing_metas.get(node_id.as_str()) {
                             writers.insert_or_union(
                                 PartitionKey::Namespace(&existing.module, &existing.name),
                                 idx,
@@ -744,7 +773,7 @@ impl KetRepo {
                                     _ => {}
                                 }
                             }
-                            if let Some(existing) = graph.get_node(node_id) {
+                            if let Some(existing) = existing_metas.get(node_id.as_str()) {
                                 for edge in &existing.edges {
                                     match edge.kind {
                                         crate::types::EdgeKind::Implements => {
@@ -1203,9 +1232,9 @@ impl KetRepo {
                         let dag_head = self
                             .dag
                             .concurrent_body_writer(node_id, p, current_frontier);
-                        if let Some(cur_node) = self.graph.get_node(node_id) {
-                            let base_node = base_graph.and_then(|bg| bg.get_node(node_id));
-                            let snapshot_diverged = base_node.is_some_and(|bn| {
+                        if let Some(cur_node) = self.graph.get_node_arc(node_id) {
+                            let base_node = base_graph.and_then(|bg| bg.get_node_arc(node_id));
+                            let snapshot_diverged = base_node.as_ref().is_some_and(|bn| {
                                 bn.body != cur_node.body
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
@@ -1215,7 +1244,7 @@ impl KetRepo {
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
                                     dag_head.or_else(|| self.last_writer_by_node.get(node_id));
-                                let base_for_sup = base_node.unwrap_or(cur_node);
+                                let base_for_sup = base_node.as_deref().unwrap_or(&cur_node);
                                 stale_superpositions.push(SuperpositionNode {
                                     resolution: None,
                                     node_id: node_id.clone(),
@@ -1281,9 +1310,9 @@ impl KetRepo {
                         let dag_head = self
                             .dag
                             .concurrent_body_writer(node_id, p, current_frontier);
-                        if let Some(cur_node) = self.graph.get_node(node_id) {
-                            let base_node = base_graph.and_then(|bg| bg.get_node(node_id));
-                            let snapshot_diverged = base_node.is_some_and(|bn| {
+                        if let Some(cur_node) = self.graph.get_node_arc(node_id) {
+                            let base_node = base_graph.and_then(|bg| bg.get_node_arc(node_id));
+                            let snapshot_diverged = base_node.as_ref().is_some_and(|bn| {
                                 bn.body != cur_node.body
                                     || bn.contract != cur_node.contract
                                     || bn.edges != cur_node.edges
@@ -1293,7 +1322,7 @@ impl KetRepo {
                             if dag_head.is_some() || snapshot_diverged {
                                 let head_writer =
                                     dag_head.or_else(|| self.last_writer_by_node.get(node_id));
-                                let base_for_sup = base_node.unwrap_or(cur_node);
+                                let base_for_sup = base_node.as_deref().unwrap_or(&cur_node);
                                 stale_superpositions.push(SuperpositionNode {
                                     resolution: None,
                                     node_id: node_id.clone(),
@@ -1352,9 +1381,9 @@ impl KetRepo {
                         let dag_head = self
                             .dag
                             .concurrent_name_writer(node_id, p, current_frontier);
-                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                        if let Some(cur_node) = self.graph.get_node_meta(node_id) {
                             let base_diverged = base_graph
-                                .and_then(|bg| bg.get_node(node_id))
+                                .and_then(|bg| bg.get_node_meta(node_id))
                                 .is_some_and(|bn| bn.name != cur_node.name);
                             if (dag_head.is_some() || base_diverged) && cur_node.name != *new_name {
                                 stale_structural.push(StructuralConflict {
@@ -1373,9 +1402,9 @@ impl KetRepo {
                         node_id,
                         projection,
                     } => {
-                        if let Some(current) = self.graph.get_node(node_id) {
+                        if let Some(current) = self.graph.get_node_arc(node_id) {
                             let changed = base_graph
-                                .and_then(|g| g.get_node(node_id))
+                                .and_then(|g| g.get_node_arc(node_id))
                                 .is_some_and(|n| n.projection() != current.projection());
                             let concurrent = self
                                 .dag
@@ -1399,9 +1428,9 @@ impl KetRepo {
                         let dag_head = self
                             .dag
                             .concurrent_module_writer(node_id, p, current_frontier);
-                        if let Some(cur_node) = self.graph.get_node(node_id) {
+                        if let Some(cur_node) = self.graph.get_node_meta(node_id) {
                             let base_diverged = base_graph
-                                .and_then(|bg| bg.get_node(node_id))
+                                .and_then(|bg| bg.get_node_meta(node_id))
                                 .is_some_and(|bn| {
                                     bn.module != cur_node.module
                                         || bn.file_path != cur_node.file_path

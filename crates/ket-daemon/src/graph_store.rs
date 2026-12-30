@@ -12,9 +12,12 @@ use crate::object_pack::{
 };
 use ket_core::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves,
-    prehash_semantic_node_with_digest, GraphAuxMeta, GraphIndexBacking, MerkleBacking,
-    MerkleShardLeaf, MerkleShardSummary, ModuleName, NodeId, PrehashedMerkleEntry, SemanticGraph,
-    SemanticNode,
+    effective_file_path_for_node, prehash_semantic_node_with_digest, BlobRef,
+    ConfidentialityMode, Contract, Edge, EdgeKind, ExternalImport, GraphAuxMeta,
+    GraphIndexBacking, GraphReadTelemetry, MerkleBacking, MerkleShardLeaf, MerkleShardSummary,
+    ModuleName, NodeId, NodeKind, PrehashedMerkleEntry, SecretMetaSummary, SecretValueKind,
+    SemanticGraph, SemanticNode, SemanticNodeMeta, SpanBindingMode, SymbolRefTarget,
+    SymbolSpanKind, SymbolSpanRef,
 };
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::{fast_sha384, fast_sha512, FastSha384};
@@ -23,25 +26,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const KGRAPH_MAGIC: &[u8; 8] = b"KETGRPH1";
-const KGRAPH_SCHEMA_VERSION: u32 = 1;
+const KGRAPH_SCHEMA_VERSION: u32 = 3;
 const KGRAPH_FLAG_ZSTD: u32 = 1;
 const KGRAPH_PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 64;
 const MAX_KGRAPH_HEADER_COMP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_KGRAPH_HEADER_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_KGRAPH_BLOCK_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
 const KGRAPH_ZSTD_LEVEL: i32 = 1;
-const NODE_LOC_ENTRIES_PER_BLOCK: usize = 2048;
+const NODE_META_TARGET_BLOCK_BYTES: usize = 64 * 1024;
 const INDEX_TARGET_BLOCK_BYTES: usize = 64 * 1024;
 const STREAM_HASH_BUF_BYTES: usize = 256 * 1024;
 const STREAM_BUILD_BATCH_BLOCKS: usize = 8;
 
-const DEFAULT_NODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_KPACK_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_INDEX_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_LOC_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_KPACK_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_INDEX_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_META_BLOCK_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Cross-platform, `unsafe`-free positional read-only file handle that rejects symlinks and
 /// validates bounds before reading.
@@ -296,9 +300,66 @@ pub(crate) struct NodeLocEntry {
     pub(crate) sha384: [u8; 48],
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NodeLocInfo {
+    block_idx: u32,
+    offset_in_block: u32,
+    raw_len: u32,
+    sha384: [u8; 48],
+}
+
+#[derive(Debug, Clone)]
+struct NodeMetaRecord {
+    loc: NodeLocInfo,
+    meta: Arc<SemanticNodeMeta>,
+}
+
+#[derive(Debug, Default)]
+struct GraphStoreTelemetry {
+    meta_lookups: AtomicU64,
+    meta_cache_hits: AtomicU64,
+    meta_disk_loads: AtomicU64,
+    meta_decoded_bytes: AtomicU64,
+    body_lookups: AtomicU64,
+    body_cache_hits: AtomicU64,
+    body_disk_loads: AtomicU64,
+    body_decoded_bytes: AtomicU64,
+    body_payload_bytes: AtomicU64,
+    kpack_block_reads: AtomicU64,
+    kpack_block_decompressed_bytes: AtomicU64,
+    full_materializations: AtomicU64,
+}
+
+impl GraphStoreTelemetry {
+    fn snapshot(&self) -> GraphReadTelemetry {
+        GraphReadTelemetry {
+            meta_lookups: self.meta_lookups.load(Ordering::Relaxed),
+            meta_cache_hits: self.meta_cache_hits.load(Ordering::Relaxed),
+            meta_disk_loads: self.meta_disk_loads.load(Ordering::Relaxed),
+            meta_decoded_bytes: self.meta_decoded_bytes.load(Ordering::Relaxed),
+            body_lookups: self.body_lookups.load(Ordering::Relaxed),
+            body_cache_hits: self.body_cache_hits.load(Ordering::Relaxed),
+            body_disk_loads: self.body_disk_loads.load(Ordering::Relaxed),
+            body_decoded_bytes: self.body_decoded_bytes.load(Ordering::Relaxed),
+            body_payload_bytes: self.body_payload_bytes.load(Ordering::Relaxed),
+            kpack_block_reads: self.kpack_block_reads.load(Ordering::Relaxed),
+            kpack_block_decompressed_bytes: self
+                .kpack_block_decompressed_bytes
+                .load(Ordering::Relaxed),
+            full_materializations: self.full_materializations.load(Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct KeyListBlock {
     entries: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Debug)]
+struct NameLangBlock {
+    langs: Vec<String>,
+    entries: Vec<(String, Vec<(String, u8)>)>,
 }
 
 /// Directory storing derived, content-addressed `.kgraph` companion indexes under `.ket/graph/`.
@@ -362,19 +423,24 @@ pub(crate) struct FileBackedGraphStore {
     node_count: usize,
     merkle_root: [u8; 64],
     shard_summaries: Box<[MerkleShardSummary; 256]>,
-    node_loc_blocks: Vec<KeyedBlockDesc>,
+    node_meta_blocks: Vec<KeyedBlockDesc>,
     module_blocks: Vec<KeyedBlockDesc>,
     all_modules_block: Option<FixedBlockDesc>,
+    file_blocks: Vec<KeyedBlockDesc>,
+    all_files_block: Option<FixedBlockDesc>,
     name_blocks: Vec<KeyedBlockDesc>,
     rev_edge_blocks: Vec<KeyedBlockDesc>,
     merkle_shard_blocks: Box<[Option<FixedBlockDesc>; 256]>,
     node_cache: Mutex<ByteLruCache<String, Arc<SemanticNode>>>,
     kpack_block_cache: Mutex<ByteLruCache<u32, Arc<Vec<u8>>>>,
-    loc_block_cache: Mutex<ByteLruCache<usize, Arc<Vec<NodeLocEntry>>>>,
+    meta_block_cache: Mutex<ByteLruCache<usize, Arc<Vec<NodeMetaRecord>>>>,
     module_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
-    name_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
+    file_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
+    name_block_cache: Mutex<ByteLruCache<usize, Arc<NameLangBlock>>>,
     rev_block_cache: Mutex<ByteLruCache<usize, Arc<KeyListBlock>>>,
     all_modules_cache: Mutex<Option<Arc<Vec<ModuleName>>>>,
+    all_files_cache: Mutex<Option<Arc<Vec<String>>>>,
+    telemetry: GraphStoreTelemetry,
 }
 
 impl FileBackedGraphStore {
@@ -438,9 +504,9 @@ impl FileBackedGraphStore {
             return Err(format!("Invalid graph index magic {}", kgraph_path.display()));
         }
         let version = u32::from_le_bytes(preamble[8..12].try_into().unwrap());
-        if version == 0 || version > KGRAPH_SCHEMA_VERSION {
+        if version != KGRAPH_SCHEMA_VERSION {
             return Err(format!(
-                "{}: Unsupported graph index schemaVersion {version}. Upgrade ket.",
+                "{}: Unsupported graph index schemaVersion {version} (expected {KGRAPH_SCHEMA_VERSION}).",
                 kgraph_path.display()
             ));
         }
@@ -563,9 +629,11 @@ impl FileBackedGraphStore {
 
         let data_start = (KGRAPH_PREAMBLE_LEN + header_comp_len) as u64;
         let file_len = kgraph_file.len();
-        let node_loc_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
+        let node_meta_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
         let module_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
         let all_modules_block = read_opt_fixed_desc(&mut r, data_start, file_len)?;
+        let file_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
+        let all_files_block = read_opt_fixed_desc(&mut r, data_start, file_len)?;
         let name_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
         let rev_edge_blocks = read_keyed_dir(&mut r, data_start, file_len)?;
         let mut merkle_shard_blocks: Box<[Option<FixedBlockDesc>; 256]> = vec![None; 256]
@@ -594,19 +662,24 @@ impl FileBackedGraphStore {
             node_count,
             merkle_root,
             shard_summaries,
-            node_loc_blocks,
+            node_meta_blocks,
             module_blocks,
             all_modules_block,
+            file_blocks,
+            all_files_block,
             name_blocks,
             rev_edge_blocks,
             merkle_shard_blocks,
             node_cache: Mutex::new(ByteLruCache::new(DEFAULT_NODE_CACHE_BYTES)),
             kpack_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_KPACK_BLOCK_CACHE_BYTES)),
-            loc_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_LOC_BLOCK_CACHE_BYTES)),
+            meta_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_META_BLOCK_CACHE_BYTES)),
             module_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
+            file_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
             name_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
             rev_block_cache: Mutex::new(ByteLruCache::new(DEFAULT_INDEX_BLOCK_CACHE_BYTES)),
             all_modules_cache: Mutex::new(None),
+            all_files_cache: Mutex::new(None),
+            telemetry: GraphStoreTelemetry::default(),
         });
         Ok((store, aux_meta))
     }
@@ -647,6 +720,12 @@ impl FileBackedGraphStore {
             .read_vec_at(info.file_offset, info.compressed_len as usize)?;
         let raw = decompress_section(self.kpack_flags, &comp, info.uncompressed_len as usize)?;
         let byte_len = raw.len();
+        self.telemetry
+            .kpack_block_reads
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .kpack_block_decompressed_bytes
+            .fetch_add(byte_len as u64, Ordering::Relaxed);
         let arc = Arc::new(raw);
         let mut cache = self
             .kpack_block_cache
@@ -656,35 +735,94 @@ impl FileBackedGraphStore {
         Ok(arc)
     }
 
-    fn find_node_loc(&self, node_id: &str) -> Result<Option<NodeLocEntry>, String> {
-        if self.node_loc_blocks.is_empty() {
+    fn find_node_record(&self, node_id: &str) -> Result<Option<NodeMetaRecord>, String> {
+        if self.node_meta_blocks.is_empty() {
             return Ok(None);
         }
         let pos = self
-            .node_loc_blocks
+            .node_meta_blocks
             .partition_point(|b| b.first_key.as_str() <= node_id);
         if pos == 0 {
             return Ok(None);
         }
         let block_idx = pos - 1;
-        let block = self.load_loc_block(block_idx)?;
+        let (block, cache_hit) = self.load_meta_block(block_idx)?;
+        if cache_hit {
+            self.telemetry
+                .meta_cache_hits
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(block
-            .binary_search_by(|e| e.node_id.as_str().cmp(node_id))
+            .binary_search_by(|e| e.meta.id.as_str().cmp(node_id))
             .ok()
             .map(|i| block[i].clone()))
     }
 
-    fn load_loc_block(&self, block_idx: usize) -> Result<Arc<Vec<NodeLocEntry>>, String> {
+    fn load_meta_block(
+        &self,
+        block_idx: usize,
+    ) -> Result<(Arc<Vec<NodeMetaRecord>>, bool), String> {
         {
             let mut cache = self
-                .loc_block_cache
+                .meta_block_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(hit) = cache.get(&block_idx) {
-                return Ok(hit);
+                return Ok((hit, true));
             }
         }
-        let desc = &self.node_loc_blocks[block_idx];
+        let desc = &self.node_meta_blocks[block_idx];
+        let raw = self.read_verified_block(
+            desc.file_offset,
+            desc.comp_len,
+            desc.uncomp_len,
+            &desc.sha512,
+        )?;
+        self.telemetry
+            .meta_disk_loads
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .meta_decoded_bytes
+            .fetch_add(raw.len() as u64, Ordering::Relaxed);
+        let mut r = ByteReader::new(&raw);
+        let count = r.read_u32()? as usize;
+        let mut locs = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let kpack_block_idx = r.read_u32()?;
+            let offset_in_block = r.read_u32()?;
+            let raw_len = r.read_u32()?;
+            let sha384 = r.read_fixed::<48>()?;
+            locs.push(NodeLocInfo {
+                block_idx: kpack_block_idx,
+                offset_in_block,
+                raw_len,
+                sha384,
+            });
+        }
+        let mut entries = Vec::with_capacity(count.min(4096));
+        let mut approx_bytes = 64usize;
+        for loc in locs {
+            let meta = read_node_meta(&mut r)?;
+            approx_bytes += meta.approx_heap_bytes() + 72;
+            entries.push(NodeMetaRecord {
+                loc,
+                meta: Arc::new(meta),
+            });
+        }
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in node_meta block".into());
+        }
+        let arc = Arc::new(entries);
+        let mut cache = self
+            .meta_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
+        Ok((arc, false))
+    }
+
+    fn read_meta_block_locs_only(&self, block_idx: usize) -> Result<Vec<NodeLocInfo>, String> {
+        let desc = &self.node_meta_blocks[block_idx];
         let raw = self.read_verified_block(
             desc.file_offset,
             desc.comp_len,
@@ -693,33 +831,20 @@ impl FileBackedGraphStore {
         )?;
         let mut r = ByteReader::new(&raw);
         let count = r.read_u32()? as usize;
-        let mut entries = Vec::with_capacity(count.min(NODE_LOC_ENTRIES_PER_BLOCK + 16));
-        let mut approx_bytes = 64usize;
+        let mut locs = Vec::with_capacity(count.min(4096));
         for _ in 0..count {
-            let node_id = r.read_string()?;
             let kpack_block_idx = r.read_u32()?;
             let offset_in_block = r.read_u32()?;
             let raw_len = r.read_u32()?;
             let sha384 = r.read_fixed::<48>()?;
-            approx_bytes += node_id.len() + 80;
-            entries.push(NodeLocEntry {
-                node_id,
+            locs.push(NodeLocInfo {
                 block_idx: kpack_block_idx,
                 offset_in_block,
                 raw_len,
                 sha384,
             });
         }
-        if r.remaining() != 0 {
-            return Err("Trailing bytes in node_loc block".into());
-        }
-        let arc = Arc::new(entries);
-        let mut cache = self
-            .loc_block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
-        Ok(arc)
+        Ok(locs)
     }
 
     fn lookup_key_list(
@@ -787,7 +912,100 @@ impl FileBackedGraphStore {
             .map_or_else(Vec::new, |i| block.entries[i].1.clone()))
     }
 
-    fn hydrate_node_from_loc(&self, loc: &NodeLocEntry) -> Result<Arc<SemanticNode>, String> {
+    fn load_name_lang_block(&self, block_idx: usize) -> Result<Arc<NameLangBlock>, String> {
+        {
+            let mut cache = self
+                .name_block_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&block_idx) {
+                return Ok(hit);
+            }
+        }
+        let desc = &self.name_blocks[block_idx];
+        let raw = self.read_verified_block(
+            desc.file_offset,
+            desc.comp_len,
+            desc.uncomp_len,
+            &desc.sha512,
+        )?;
+        let mut r = ByteReader::new(&raw);
+        let lang_count = r.read_u32()? as usize;
+        if lang_count > 256 {
+            return Err("Too many languages in graph name block".into());
+        }
+        let mut langs = Vec::with_capacity(lang_count);
+        let mut approx_bytes = 64usize;
+        for _ in 0..lang_count {
+            let l = r.read_string()?;
+            approx_bytes += l.len() + 24;
+            langs.push(l);
+        }
+        let count = r.read_u32()? as usize;
+        let mut entries = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let k = r.read_string()?;
+            let vcount = r.read_u32()? as usize;
+            let mut vals = Vec::with_capacity(vcount.min(r.remaining()));
+            approx_bytes += k.len() + 48;
+            for _ in 0..vcount {
+                let v = r.read_string()?;
+                let li = r.read_u8()?;
+                if usize::from(li) >= langs.len() {
+                    return Err("Language index out of bounds in graph name block".into());
+                }
+                approx_bytes += v.len() + 32;
+                vals.push((v, li));
+            }
+            entries.push((k, vals));
+        }
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in graph name-lang block".into());
+        }
+        let arc = Arc::new(NameLangBlock { langs, entries });
+        let mut cache = self
+            .name_block_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
+        Ok(arc)
+    }
+
+    fn lookup_name_ids(&self, name: &str, lang_filter: Option<&str>) -> Result<Vec<String>, String> {
+        if self.name_blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pos = self
+            .name_blocks
+            .partition_point(|b| b.first_key.as_str() <= name);
+        if pos == 0 {
+            return Ok(Vec::new());
+        }
+        let block = self.load_name_lang_block(pos - 1)?;
+        let Ok(idx) = block.entries.binary_search_by(|(k, _)| k.as_str().cmp(name)) else {
+            return Ok(Vec::new());
+        };
+        let list = &block.entries[idx].1;
+        if let Some(target_lang) = lang_filter {
+            let Some(lang_idx) = block.langs.iter().position(|l| l == target_lang) else {
+                return Ok(Vec::new());
+            };
+            let target_u8 = lang_idx as u8;
+            Ok(list
+                .iter()
+                .filter(|(_, li)| *li == target_u8)
+                .map(|(id, _)| id.clone())
+                .collect())
+        } else {
+            Ok(list.iter().map(|(id, _)| id.clone()).collect())
+        }
+    }
+
+    fn hydrate_node_from_loc(
+        &self,
+        node_id: &str,
+        loc: NodeLocInfo,
+    ) -> Result<Arc<SemanticNode>, String> {
         let raw_block = self.read_kpack_block(loc.block_idx)?;
         let start = loc.offset_in_block as usize;
         let end = start
@@ -798,22 +1016,31 @@ impl FileBackedGraphStore {
             .ok_or_else(|| "Node blob slice out of bounds in kpack block".to_string())?;
         if fast_sha384(slice) != loc.sha384 {
             return Err(format!(
-                "SHA-384 mismatch reading packed node {} from {}",
-                loc.node_id,
+                "SHA-384 mismatch reading packed node {node_id} from {}",
                 self.kpack_file.path().display()
             ));
         }
         let mut node: SemanticNode = serde_json::from_slice(slice)
-            .map_err(|e| format!("Corrupt packed node {}: {e}", loc.node_id))?;
+            .map_err(|e| format!("Corrupt packed node {node_id}: {e}"))?;
         node.compact();
         let node = hydrate_legacy_binary_asset(&self.store_root, node)?;
-        let approx_cost = 256 + node.body.len() + node.contract.signature.len() + node.edges.len() * 48;
+        self.telemetry
+            .body_disk_loads
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .body_decoded_bytes
+            .fetch_add(u64::from(loc.raw_len), Ordering::Relaxed);
+        self.telemetry
+            .body_payload_bytes
+            .fetch_add(node.body.len() as u64, Ordering::Relaxed);
+        let approx_cost =
+            256 + node.body.len() + node.contract.signature.len() + node.edges.len() * 48;
         let arc = Arc::new(node);
         let mut cache = self
             .node_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(loc.node_id.clone(), Arc::clone(&arc), approx_cost);
+        cache.insert(node_id.to_owned(), Arc::clone(&arc), approx_cost);
         Ok(arc)
     }
 }
@@ -857,19 +1084,23 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
     }
 
     fn get_arc(&self, key: &str) -> Result<Option<Arc<SemanticNode>>, String> {
+        self.telemetry.body_lookups.fetch_add(1, Ordering::Relaxed);
         {
             let mut cache = self
                 .node_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(hit) = cache.get(&key.to_owned()) {
+                self.telemetry
+                    .body_cache_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(hit));
             }
         }
-        let Some(loc) = self.find_node_loc(key)? else {
+        let Some(rec) = self.find_node_record(key)? else {
             return Ok(None);
         };
-        self.hydrate_node_from_loc(&loc).map(Some)
+        self.hydrate_node_from_loc(key, rec.loc).map(Some)
     }
 
     fn contains_key(&self, key: &str) -> Result<bool, String> {
@@ -882,7 +1113,7 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
                 return Ok(true);
             }
         }
-        Ok(self.find_node_loc(key)?.is_some())
+        Ok(self.find_node_record(key)?.is_some())
     }
 
     fn load_merkle_shard(&self, byte_idx: u8) -> Result<Vec<MerkleShardLeaf>, String> {
@@ -917,10 +1148,13 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
     }
 
     fn load_all_prehashed(&self) -> Result<Vec<PrehashedMerkleEntry<SemanticNode>>, String> {
+        self.telemetry
+            .full_materializations
+            .fetch_add(1, Ordering::Relaxed);
         let mut per_block: Vec<Vec<(u32, u32, [u8; 48])>> = vec![Vec::new(); self.kpack_blocks.len()];
-        for idx in 0..self.node_loc_blocks.len() {
-            let locs = self.load_loc_block(idx)?;
-            for loc in locs.iter() {
+        for idx in 0..self.node_meta_blocks.len() {
+            let locs = self.read_meta_block_locs_only(idx)?;
+            for loc in locs {
                 if let Some(slot) = per_block.get_mut(loc.block_idx as usize) {
                     slot.push((loc.offset_in_block, loc.raw_len, loc.sha384));
                 }
@@ -946,6 +1180,12 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
                 raw_block.clear();
                 raw_block.extend_from_slice(&comp);
             }
+            self.telemetry
+                .kpack_block_reads
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry
+                .kpack_block_decompressed_bytes
+                .fetch_add(raw_block.len() as u64, Ordering::Relaxed);
             for (off, len, expected_sha) in items {
                 let s = off as usize;
                 let e = s + len as usize;
@@ -959,12 +1199,25 @@ impl MerkleBacking<SemanticNode> for FileBackedGraphStore {
                     .map_err(|err| format!("Corrupt packed node JSON: {err}"))?;
                 node.compact();
                 let node = hydrate_legacy_binary_asset(&self.store_root, node)?;
+                self.telemetry
+                    .body_disk_loads
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry
+                    .body_decoded_bytes
+                    .fetch_add(u64::from(len), Ordering::Relaxed);
+                self.telemetry
+                    .body_payload_bytes
+                    .fetch_add(node.body.len() as u64, Ordering::Relaxed);
                 let (_, _, entry) =
                     prehash_semantic_node_with_digest(Arc::new(node), &mut scratch, fast_sha512);
                 all.push(entry);
             }
         }
         Ok(all)
+    }
+
+    fn telemetry_snapshot(&self) -> GraphReadTelemetry {
+        self.telemetry.snapshot()
     }
 }
 
@@ -974,7 +1227,11 @@ impl GraphIndexBacking for FileBackedGraphStore {
     }
 
     fn name_node_ids(&self, name: &str) -> Result<Vec<NodeId>, String> {
-        self.lookup_key_list(&self.name_blocks, &self.name_block_cache, name)
+        self.lookup_name_ids(name, None)
+    }
+
+    fn name_node_ids_for_lang(&self, name: &str, lang: &str) -> Result<Option<Vec<NodeId>>, String> {
+        self.lookup_name_ids(name, Some(lang)).map(Some)
     }
 
     fn reverse_edge_referrers(&self, target_id: &str) -> Result<Vec<NodeId>, String> {
@@ -1017,6 +1274,56 @@ impl GraphIndexBacking for FileBackedGraphStore {
         *guard = Some(Arc::clone(&arc));
         Ok((*arc).clone())
     }
+
+    fn get_node_meta(&self, node_id: &str) -> Result<Option<Arc<SemanticNodeMeta>>, String> {
+        self.telemetry.meta_lookups.fetch_add(1, Ordering::Relaxed);
+        Ok(self.find_node_record(node_id)?.map(|rec| rec.meta))
+    }
+
+    fn file_node_ids(&self, file_path: &str) -> Result<Vec<NodeId>, String> {
+        self.lookup_key_list(&self.file_blocks, &self.file_block_cache, file_path)
+    }
+
+    fn all_files(&self) -> Result<Vec<String>, String> {
+        {
+            let guard = self
+                .all_files_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref cached) = *guard {
+                return Ok((**cached).clone());
+            }
+        }
+        let Some(desc) = self.all_files_block else {
+            return Ok(Vec::new());
+        };
+        let raw = self.read_verified_block(
+            desc.file_offset,
+            desc.comp_len,
+            desc.uncomp_len,
+            &desc.sha512,
+        )?;
+        let mut r = ByteReader::new(&raw);
+        let count = r.read_u32()? as usize;
+        let mut files = Vec::with_capacity(count.min(131_072));
+        for _ in 0..count {
+            files.push(r.read_string()?);
+        }
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in all_files block".into());
+        }
+        let arc = Arc::new(files);
+        let mut guard = self
+            .all_files_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&arc));
+        Ok((*arc).clone())
+    }
+
+    fn telemetry_snapshot(&self) -> GraphReadTelemetry {
+        self.telemetry.snapshot()
+    }
 }
 
 /// Precomputed in-memory graph index tables and verified Merkle shard summaries that can be
@@ -1027,23 +1334,24 @@ pub(crate) struct PreparedDirectGraphIndex {
     computed_root: [u8; 64],
     aux_meta: GraphAuxMeta,
     shard_summaries: Box<[MerkleShardSummary; 256]>,
+    metas: Vec<SemanticNodeMeta>,
     by_module: BTreeMap<String, Vec<String>>,
-    by_name: BTreeMap<String, Vec<String>>,
+    by_file: BTreeMap<String, Vec<String>>,
+    by_name: BTreeMap<String, Vec<(String, String)>>,
     rev_edges: BTreeMap<String, Vec<String>>,
     shard_leaves: Vec<Vec<MerkleShardLeaf>>,
 }
 
 struct DirectNodeRecord {
-    node_id: String,
-    module: String,
-    name: String,
+    meta: SemanticNodeMeta,
+    effective_file: Option<String>,
     refs: Vec<String>,
     leaf: MerkleShardLeaf,
 }
 
 impl PreparedDirectGraphIndex {
-    /// Build secondary indexes and Merkle shard summaries directly from an in-memory
-    /// [`SemanticGraph`] in parallel, verifying the exact Merkle root against
+    /// Build secondary indexes, node metadata records, and Merkle shard summaries directly from
+    /// an in-memory [`SemanticGraph`] in parallel, verifying the exact Merkle root against
     /// `expected_merkle_root_hex`.
     pub(crate) fn build_from_graph(
         graph: &SemanticGraph,
@@ -1064,16 +1372,15 @@ impl PreparedDirectGraphIndex {
             let mut local_aux = GraphAuxMeta::default();
             let mut scratch = Vec::with_capacity(8192);
             for node_arc in slice {
+                let meta = SemanticNodeMeta::from_node(node_arc);
+                let effective_file = effective_file_path_for_node(node_arc);
                 let mut refs_set = BTreeSet::new();
-                for edge in &node_arc.edges {
+                for edge in &meta.edges {
                     refs_set.insert(edge.to.clone());
                 }
-                for r_id in ket_core::extract_node_refs(node_arc) {
-                    refs_set.insert(r_id);
+                for r_id in &meta.body_refs {
+                    refs_set.insert(r_id.clone());
                 }
-                let module = node_arc.module.clone();
-                let name = node_arc.name.clone();
-                let node_id = node_arc.id.clone();
                 let (_, value_digest, entry) = prehash_semantic_node_with_digest(
                     Arc::clone(node_arc),
                     &mut scratch,
@@ -1081,9 +1388,8 @@ impl PreparedDirectGraphIndex {
                 );
                 local_aux.record_node(&entry.key, &entry.value);
                 recs.push(DirectNodeRecord {
-                    node_id,
-                    module,
-                    name,
+                    meta,
+                    effective_file,
                     refs: refs_set.into_iter().collect(),
                     leaf: MerkleShardLeaf {
                         key_hash: entry.key_hash,
@@ -1101,10 +1407,10 @@ impl PreparedDirectGraphIndex {
         } else {
             let chunk_size = node_count.div_ceil(workers);
             std::thread::scope(|scope| {
-                let handles: Vec<_> = nodes
-                    .chunks(chunk_size)
-                    .map(|chunk| scope.spawn(move || process_slice(chunk)))
-                    .collect();
+                let mut handles = Vec::new();
+                for chunk in nodes.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || process_slice(chunk)));
+                }
                 let mut out = Vec::with_capacity(handles.len());
                 for h in handles {
                     out.push(
@@ -1116,8 +1422,10 @@ impl PreparedDirectGraphIndex {
             })?
         };
 
+        let mut metas: Vec<SemanticNodeMeta> = Vec::with_capacity(node_count);
         let mut by_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         let mut rev_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
         let mut aux_meta = GraphAuxMeta::default();
@@ -1125,14 +1433,24 @@ impl PreparedDirectGraphIndex {
         for (recs, local_aux) in partials {
             aux_meta.merge(local_aux);
             for rec in recs {
-                let id = rec.node_id;
-                by_module.entry(rec.module).or_default().push(id.clone());
-                by_name.entry(rec.name).or_default().push(id.clone());
+                let id = rec.meta.id.clone();
+                by_module
+                    .entry(rec.meta.module.clone())
+                    .or_default()
+                    .push(id.clone());
+                if let Some(fp) = rec.effective_file {
+                    by_file.entry(fp).or_default().push(id.clone());
+                }
+                by_name
+                    .entry(rec.meta.name.clone())
+                    .or_default()
+                    .push((id.clone(), rec.meta.language.clone()));
                 for target in rec.refs {
                     rev_edges.entry(target).or_default().push(id.clone());
                 }
                 let byte_idx = rec.leaf.key_hash[0] as usize;
                 shard_leaves[byte_idx].push(rec.leaf);
+                metas.push(rec.meta);
             }
         }
         ket_core::startup_profile_span(
@@ -1142,27 +1460,25 @@ impl PreparedDirectGraphIndex {
         );
 
         let t_merkle = std::time::Instant::now();
-        let (shard_summaries_vec, (), (), ()) = std::thread::scope(|scope| {
+        let shard_summaries_vec = std::thread::scope(|scope| {
             let shard_handle = scope.spawn(|| {
                 let chunk_size = 256usize.div_ceil(workers.max(1));
                 std::thread::scope(|s2| {
-                    let handles: Vec<_> = shard_leaves
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            s2.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|leaves| {
-                                        if leaves.is_empty() {
-                                            MerkleShardSummary::default()
-                                        } else {
-                                            compute_shard_summary_from_leaves(leaves, fast_sha512)
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect();
+                    let mut handles = Vec::new();
+                    for chunk in shard_leaves.chunks(chunk_size) {
+                        handles.push(s2.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|leaves| {
+                                    if leaves.is_empty() {
+                                        MerkleShardSummary::default()
+                                    } else {
+                                        compute_shard_summary_from_leaves(leaves, fast_sha512)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
                     let mut out = Vec::with_capacity(256);
                     for h in handles {
                         out.extend(
@@ -1173,8 +1489,17 @@ impl PreparedDirectGraphIndex {
                     Ok::<_, String>(out)
                 })
             });
+            let meta_handle = scope.spawn(|| {
+                metas.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            });
             let mod_handle = scope.spawn(|| {
                 for v in by_module.values_mut() {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+            });
+            let file_handle = scope.spawn(|| {
+                for v in by_file.values_mut() {
                     v.sort_unstable();
                     v.dedup();
                 }
@@ -1194,10 +1519,12 @@ impl PreparedDirectGraphIndex {
             let summaries = shard_handle
                 .join()
                 .map_err(|_| "Direct graph shard coordinator panicked".to_string())??;
+            let _ = meta_handle.join();
             let _ = mod_handle.join();
+            let _ = file_handle.join();
             let _ = name_handle.join();
             let _ = rev_handle.join();
-            Ok::<_, String>((summaries, (), (), ()))
+            Ok::<_, String>(summaries)
         })?;
         let shard_summaries: Box<[MerkleShardSummary; 256]> = shard_summaries_vec
             .into_boxed_slice()
@@ -1217,7 +1544,9 @@ impl PreparedDirectGraphIndex {
             computed_root,
             aux_meta,
             shard_summaries,
+            metas,
             by_module,
+            by_file,
             by_name,
             rev_edges,
             shard_leaves,
@@ -1233,11 +1562,12 @@ pub(crate) fn finish_and_open_file_backed_graph(
     pack_path: &Path,
     pack_id: &str,
     expected_merkle_root_hex: &str,
-    prepared: &PreparedDirectGraphIndex,
+    prepared: PreparedDirectGraphIndex,
     mut layout: KpackDirectLayout,
 ) -> Result<SemanticGraph, String> {
     let expected_pack_bytes = decode_sha384_hex(pack_id)?;
-    if prepared.node_count != layout.node_locs.len() {
+    if prepared.node_count != layout.node_locs.len() || prepared.metas.len() != layout.node_locs.len()
+    {
         return open_or_build_file_backed_graph(
             store_root,
             pack_path,
@@ -1250,6 +1580,27 @@ pub(crate) fn finish_and_open_file_backed_graph(
     layout
         .node_locs
         .sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
+    let mut node_metas: Vec<(NodeLocInfo, SemanticNodeMeta)> =
+        Vec::with_capacity(layout.node_locs.len());
+    for (loc, meta) in layout.node_locs.into_iter().zip(prepared.metas) {
+        if loc.node_id != meta.id {
+            return open_or_build_file_backed_graph(
+                store_root,
+                pack_path,
+                pack_id,
+                expected_merkle_root_hex,
+            );
+        }
+        node_metas.push((
+            NodeLocInfo {
+                block_idx: loc.block_idx,
+                offset_in_block: loc.offset_in_block,
+                raw_len: loc.raw_len,
+                sha384: loc.sha384,
+            },
+            meta,
+        ));
+    }
     write_kgraph_file(
         store_root,
         pack_id,
@@ -1260,8 +1611,9 @@ pub(crate) fn finish_and_open_file_backed_graph(
         &layout.blocks,
         &prepared.aux_meta,
         &prepared.shard_summaries,
-        &layout.node_locs,
+        &node_metas,
         &prepared.by_module,
+        &prepared.by_file,
         &prepared.by_name,
         &prepared.rev_edges,
         &prepared.shard_leaves,
@@ -1302,7 +1654,7 @@ pub(crate) fn build_and_open_file_backed_graph_from_memory(
         pack_path,
         pack_id,
         expected_merkle_root_hex,
-        &prepared,
+        prepared,
         layout,
     )
 }
@@ -1344,9 +1696,9 @@ pub(crate) fn open_or_build_file_backed_graph(
 }
 
 struct BatchNodeRecord {
-    loc: NodeLocEntry,
-    module: String,
-    name: String,
+    loc: NodeLocInfo,
+    meta: SemanticNodeMeta,
+    effective_file: Option<String>,
     refs: Vec<String>,
     leaf: MerkleShardLeaf,
 }
@@ -1378,9 +1730,11 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         ));
     }
 
-    let mut node_locs: Vec<NodeLocEntry> = Vec::with_capacity(layout.entries.len());
+    let mut node_metas: Vec<(NodeLocInfo, SemanticNodeMeta)> =
+        Vec::with_capacity(layout.entries.len());
     let mut by_module: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut rev_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
     let mut aux_meta = GraphAuxMeta::default();
@@ -1427,29 +1781,27 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
                     .map_err(|err| format!("Corrupt packed node JSON: {err}"))?;
                 node.compact();
                 let node = hydrate_legacy_binary_asset(store_root, node)?;
+                let meta = SemanticNodeMeta::from_node(&node);
+                let effective_file = effective_file_path_for_node(&node);
                 let mut refs_set = BTreeSet::new();
-                for edge in &node.edges {
+                for edge in &meta.edges {
                     refs_set.insert(edge.to.clone());
                 }
-                for r_id in ket_core::extract_node_refs(&node) {
-                    refs_set.insert(r_id);
+                for r_id in &meta.body_refs {
+                    refs_set.insert(r_id.clone());
                 }
-                let module = node.module.clone();
-                let name = node.name.clone();
-                let node_id = node.id.clone();
                 let (_, value_digest, entry) =
                     prehash_semantic_node_with_digest(Arc::new(node), &mut scratch, fast_sha512);
                 local_aux.record_node(&entry.key, &entry.value);
                 recs.push(BatchNodeRecord {
-                    loc: NodeLocEntry {
-                        node_id,
+                    loc: NodeLocInfo {
                         block_idx: *b_idx as u32,
                         offset_in_block: off,
                         raw_len: len,
                         sha384: expected_sha,
                     },
-                    module,
-                    name,
+                    meta,
+                    effective_file,
                     refs: refs_set.into_iter().collect(),
                     leaf: MerkleShardLeaf {
                         key_hash: entry.key_hash,
@@ -1495,15 +1847,24 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         for (recs, local_aux) in batch_outputs {
             aux_meta.merge(local_aux);
             for rec in recs {
-                let id = rec.loc.node_id.clone();
-                by_module.entry(rec.module).or_default().push(id.clone());
-                by_name.entry(rec.name).or_default().push(id.clone());
+                let id = rec.meta.id.clone();
+                by_module
+                    .entry(rec.meta.module.clone())
+                    .or_default()
+                    .push(id.clone());
+                if let Some(fp) = rec.effective_file {
+                    by_file.entry(fp).or_default().push(id.clone());
+                }
+                by_name
+                    .entry(rec.meta.name.clone())
+                    .or_default()
+                    .push((id.clone(), rec.meta.language.clone()));
                 for target in rec.refs {
                     rev_edges.entry(target).or_default().push(id.clone());
                 }
                 let byte_idx = rec.leaf.key_hash[0] as usize;
                 shard_leaves[byte_idx].push(rec.leaf);
-                node_locs.push(rec.loc);
+                node_metas.push((rec.loc, rec.meta));
             }
         }
         batch_start = batch_end;
@@ -1512,7 +1873,7 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
     ket_core::startup_profile_span(
         "kgraph.decode_and_index",
         t_decode,
-        &format!("blocks={block_count} nodes={}", node_locs.len()),
+        &format!("blocks={block_count} nodes={}", node_metas.len()),
     );
     let t_merkle = std::time::Instant::now();
     let mut shard_summaries: Box<[MerkleShardSummary; 256]> =
@@ -1533,8 +1894,12 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         ));
     }
 
-    node_locs.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
+    node_metas.sort_unstable_by(|a, b| a.1.id.cmp(&b.1.id));
     for v in by_module.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in by_file.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -1559,8 +1924,9 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         &layout.blocks,
         &aux_meta,
         &shard_summaries,
-        &node_locs,
+        &node_metas,
         &by_module,
+        &by_file,
         &by_name,
         &rev_edges,
         &shard_leaves,
@@ -1580,29 +1946,17 @@ fn write_kgraph_file(
     kpack_blocks: &[KpackBlockInfo],
     aux_meta: &GraphAuxMeta,
     shard_summaries: &[MerkleShardSummary; 256],
-    node_locs: &[NodeLocEntry],
+    node_metas: &[(NodeLocInfo, SemanticNodeMeta)],
     by_module: &BTreeMap<String, Vec<String>>,
-    by_name: &BTreeMap<String, Vec<String>>,
+    by_file: &BTreeMap<String, Vec<String>>,
+    by_name: &BTreeMap<String, Vec<(String, String)>>,
     rev_edges: &BTreeMap<String, Vec<String>>,
     shard_leaves: &[Vec<MerkleShardLeaf>],
 ) -> Result<(), String> {
     let mut raw_blocks: Vec<Vec<u8>> = Vec::new();
     let mut comp_blocks: Vec<(Vec<u8>, u32, [u8; 64])> = Vec::new();
 
-    let mut loc_meta: Vec<(String, usize)> = Vec::new();
-    for chunk in node_locs.chunks(NODE_LOC_ENTRIES_PER_BLOCK) {
-        let mut buf = Vec::with_capacity(chunk.len() * 88);
-        write_u32_le(&mut buf, chunk.len() as u32);
-        for e in chunk {
-            write_str_le(&mut buf, &e.node_id);
-            write_u32_le(&mut buf, e.block_idx);
-            write_u32_le(&mut buf, e.offset_in_block);
-            write_u32_le(&mut buf, e.raw_len);
-            buf.extend_from_slice(&e.sha384);
-        }
-        loc_meta.push((chunk[0].node_id.clone(), raw_blocks.len()));
-        raw_blocks.push(buf);
-    }
+    let meta_dir_entries = pack_node_meta_blocks(node_metas, &mut raw_blocks);
 
     let module_meta = pack_key_list_blocks(by_module, &mut raw_blocks);
     let all_modules_idx = if by_module.is_empty() {
@@ -1617,7 +1971,20 @@ fn write_kgraph_file(
         raw_blocks.push(buf);
         Some(idx)
     };
-    let name_meta = pack_key_list_blocks(by_name, &mut raw_blocks);
+    let file_meta = pack_key_list_blocks(by_file, &mut raw_blocks);
+    let all_files_idx = if by_file.is_empty() {
+        None
+    } else {
+        let mut buf = Vec::with_capacity(by_file.len() * 48);
+        write_u32_le(&mut buf, by_file.len() as u32);
+        for f in by_file.keys() {
+            write_str_le(&mut buf, f);
+        }
+        let idx = raw_blocks.len();
+        raw_blocks.push(buf);
+        Some(idx)
+    };
+    let name_meta = pack_name_lang_blocks(by_name, &mut raw_blocks);
     let rev_meta = pack_key_list_blocks(rev_edges, &mut raw_blocks);
 
     let mut shard_block_indices: [Option<usize>; 256] = [None; 256];
@@ -1703,9 +2070,11 @@ fn write_kgraph_file(
         header_raw.push(u8::from(s.is_single_leaf));
         header_raw.extend_from_slice(&s.content_hash);
     }
-    write_keyed_dir(&mut header_raw, &loc_meta, &rel_offsets, &comp_blocks);
+    write_keyed_dir(&mut header_raw, &meta_dir_entries, &rel_offsets, &comp_blocks);
     write_keyed_dir(&mut header_raw, &module_meta, &rel_offsets, &comp_blocks);
     write_opt_fixed_desc(&mut header_raw, all_modules_idx, &rel_offsets, &comp_blocks);
+    write_keyed_dir(&mut header_raw, &file_meta, &rel_offsets, &comp_blocks);
+    write_opt_fixed_desc(&mut header_raw, all_files_idx, &rel_offsets, &comp_blocks);
     write_keyed_dir(&mut header_raw, &name_meta, &rel_offsets, &comp_blocks);
     write_keyed_dir(&mut header_raw, &rev_meta, &rel_offsets, &comp_blocks);
     for idx_opt in shard_block_indices {
@@ -1720,7 +2089,7 @@ fn write_kgraph_file(
     preamble_prefix[0..8].copy_from_slice(KGRAPH_MAGIC);
     preamble_prefix[8..12].copy_from_slice(&KGRAPH_SCHEMA_VERSION.to_le_bytes());
     preamble_prefix[12..16].copy_from_slice(&KGRAPH_FLAG_ZSTD.to_le_bytes());
-    preamble_prefix[16..20].copy_from_slice(&(node_locs.len() as u32).to_le_bytes());
+    preamble_prefix[16..20].copy_from_slice(&(node_metas.len() as u32).to_le_bytes());
     preamble_prefix[20..24].copy_from_slice(&(header_comp.len() as u32).to_le_bytes());
     preamble_prefix[24..28].copy_from_slice(&(header_raw.len() as u32).to_le_bytes());
     preamble_prefix[28..32].copy_from_slice(&0u32.to_le_bytes());
@@ -1797,6 +2166,592 @@ pub(crate) fn prune_orphan_graph_indexes(store_root: &Path, live_pack_ids: &BTre
     }
 }
 
+fn pack_node_meta_blocks(
+    items: &[(NodeLocInfo, SemanticNodeMeta)],
+    raw_blocks: &mut Vec<Vec<u8>>,
+) -> Vec<(String, usize)> {
+    let mut dir = Vec::new();
+    let mut batch: Vec<&(NodeLocInfo, SemanticNodeMeta)> = Vec::new();
+    let mut est_bytes = 4usize;
+
+    let flush = |batch: &mut Vec<&(NodeLocInfo, SemanticNodeMeta)>,
+                 raw_blocks: &mut Vec<Vec<u8>>,
+                 dir: &mut Vec<(String, usize)>| {
+        if batch.is_empty() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(NODE_META_TARGET_BLOCK_BYTES);
+        write_u32_le(&mut buf, batch.len() as u32);
+        for (loc, _) in batch.iter() {
+            write_u32_le(&mut buf, loc.block_idx);
+            write_u32_le(&mut buf, loc.offset_in_block);
+            write_u32_le(&mut buf, loc.raw_len);
+            buf.extend_from_slice(&loc.sha384);
+        }
+        for (_, meta) in batch.iter() {
+            write_node_meta(&mut buf, meta);
+        }
+        dir.push((batch[0].1.id.clone(), raw_blocks.len()));
+        raw_blocks.push(buf);
+        batch.clear();
+    };
+
+    for item in items {
+        let item_est = 60 + item.1.approx_heap_bytes();
+        if !batch.is_empty() && est_bytes + item_est > NODE_META_TARGET_BLOCK_BYTES {
+            flush(&mut batch, raw_blocks, &mut dir);
+            est_bytes = 4;
+        }
+        batch.push(item);
+        est_bytes += item_est;
+    }
+    flush(&mut batch, raw_blocks, &mut dir);
+    dir
+}
+
+const META_FLAG_EXPORTED: u16 = 1 << 0;
+const META_FLAG_DEFAULT_EXPORT: u16 = 1 << 1;
+const META_FLAG_SPAN_INDEXED: u16 = 1 << 2;
+const META_FLAG_BODY_HAS_TEST_ATTR: u16 = 1 << 3;
+const META_FLAG_HAS_FILE_PATH: u16 = 1 << 4;
+const META_FLAG_HAS_DIRECTIVE: u16 = 1 << 5;
+const META_FLAG_HAS_ORDER_RANK: u16 = 1 << 6;
+const META_FLAG_HAS_PREVIOUS_NAMES: u16 = 1 << 7;
+const META_FLAG_HAS_BEHAVIOR_TAGS: u16 = 1 << 8;
+const META_FLAG_HAS_SIG_SPANS: u16 = 1 << 9;
+const META_FLAG_HAS_EDGES: u16 = 1 << 10;
+const META_FLAG_HAS_EXT_IMPORTS: u16 = 1 << 11;
+const META_FLAG_HAS_BODY_REFS: u16 = 1 << 12;
+const META_FLAG_HAS_CONFIDENTIALITY: u16 = 1 << 13;
+const META_FLAG_HAS_SECRET_META: u16 = 1 << 14;
+const META_FLAG_HAS_BLOB_REF: u16 = 1 << 15;
+
+const fn node_kind_to_u8(kind: &NodeKind) -> u8 {
+    match kind {
+        NodeKind::Function => 0,
+        NodeKind::Type => 1,
+        NodeKind::Const => 2,
+        NodeKind::Class => 3,
+        NodeKind::Statement => 4,
+        NodeKind::Asset => 5,
+        NodeKind::DbTable => 6,
+        NodeKind::DbColumn => 7,
+        NodeKind::DbMigration => 8,
+        NodeKind::HttpRoute => 9,
+        NodeKind::TauriCommand => 10,
+        NodeKind::GraphQlType => 11,
+        NodeKind::GraphQlOperation => 12,
+        NodeKind::EnvVar => 13,
+        NodeKind::PackageDep => 14,
+        NodeKind::Secret => 15,
+        NodeKind::ResourceDocument => 16,
+        NodeKind::ResourceEntry => 17,
+        NodeKind::ResourceSchema => 18,
+        NodeKind::Heading => 19,
+        NodeKind::Section => 20,
+        NodeKind::CodeBlock => 21,
+    }
+}
+
+fn node_kind_from_u8(v: u8) -> Result<NodeKind, String> {
+    match v {
+        0 => Ok(NodeKind::Function),
+        1 => Ok(NodeKind::Type),
+        2 => Ok(NodeKind::Const),
+        3 => Ok(NodeKind::Class),
+        4 => Ok(NodeKind::Statement),
+        5 => Ok(NodeKind::Asset),
+        6 => Ok(NodeKind::DbTable),
+        7 => Ok(NodeKind::DbColumn),
+        8 => Ok(NodeKind::DbMigration),
+        9 => Ok(NodeKind::HttpRoute),
+        10 => Ok(NodeKind::TauriCommand),
+        11 => Ok(NodeKind::GraphQlType),
+        12 => Ok(NodeKind::GraphQlOperation),
+        13 => Ok(NodeKind::EnvVar),
+        14 => Ok(NodeKind::PackageDep),
+        15 => Ok(NodeKind::Secret),
+        16 => Ok(NodeKind::ResourceDocument),
+        17 => Ok(NodeKind::ResourceEntry),
+        18 => Ok(NodeKind::ResourceSchema),
+        19 => Ok(NodeKind::Heading),
+        20 => Ok(NodeKind::Section),
+        21 => Ok(NodeKind::CodeBlock),
+        _ => Err(format!("Invalid NodeKind tag {v} in graph metadata")),
+    }
+}
+
+const fn edge_kind_to_u8(kind: &EdgeKind) -> u8 {
+    match kind {
+        EdgeKind::Calls => 0,
+        EdgeKind::UsesType => 1,
+        EdgeKind::Reads => 2,
+        EdgeKind::Implements => 3,
+        EdgeKind::UsesResource => 4,
+        EdgeKind::OrderedAfter => 5,
+        EdgeKind::EffectNet => 6,
+        EdgeKind::EffectDb => 7,
+        EdgeKind::EffectFs => 8,
+        EdgeKind::EffectEnv => 9,
+        EdgeKind::References => 10,
+        EdgeKind::DerivedFrom => 11,
+    }
+}
+
+fn edge_kind_from_u8(v: u8) -> Result<EdgeKind, String> {
+    match v {
+        0 => Ok(EdgeKind::Calls),
+        1 => Ok(EdgeKind::UsesType),
+        2 => Ok(EdgeKind::Reads),
+        3 => Ok(EdgeKind::Implements),
+        4 => Ok(EdgeKind::UsesResource),
+        5 => Ok(EdgeKind::OrderedAfter),
+        6 => Ok(EdgeKind::EffectNet),
+        7 => Ok(EdgeKind::EffectDb),
+        8 => Ok(EdgeKind::EffectFs),
+        9 => Ok(EdgeKind::EffectEnv),
+        10 => Ok(EdgeKind::References),
+        11 => Ok(EdgeKind::DerivedFrom),
+        _ => Err(format!("Invalid EdgeKind tag {v} in graph metadata")),
+    }
+}
+
+const fn span_kind_to_u8(kind: SymbolSpanKind) -> u8 {
+    match kind {
+        SymbolSpanKind::Declaration => 0,
+        SymbolSpanKind::Reference => 1,
+        SymbolSpanKind::TypeReference => 2,
+        SymbolSpanKind::ShorthandProperty => 3,
+        SymbolSpanKind::MarkupExpression => 4,
+    }
+}
+
+fn span_kind_from_u8(v: u8) -> Result<SymbolSpanKind, String> {
+    match v {
+        0 => Ok(SymbolSpanKind::Declaration),
+        1 => Ok(SymbolSpanKind::Reference),
+        2 => Ok(SymbolSpanKind::TypeReference),
+        3 => Ok(SymbolSpanKind::ShorthandProperty),
+        4 => Ok(SymbolSpanKind::MarkupExpression),
+        _ => Err(format!("Invalid SymbolSpanKind tag {v} in graph metadata")),
+    }
+}
+
+const fn span_binding_mode_to_u8(mode: SpanBindingMode) -> u8 {
+    match mode {
+        SpanBindingMode::Direct => 0,
+        SpanBindingMode::ShorthandExpand => 1,
+        SpanBindingMode::QualifiedSegment => 2,
+    }
+}
+
+fn span_binding_mode_from_u8(v: u8) -> Result<SpanBindingMode, String> {
+    match v {
+        0 => Ok(SpanBindingMode::Direct),
+        1 => Ok(SpanBindingMode::ShorthandExpand),
+        2 => Ok(SpanBindingMode::QualifiedSegment),
+        _ => Err(format!("Invalid SpanBindingMode tag {v} in graph metadata")),
+    }
+}
+
+const fn conf_mode_to_u8(mode: ConfidentialityMode) -> u8 {
+    match mode {
+        ConfidentialityMode::Public => 0,
+        ConfidentialityMode::BodyOnly => 1,
+        ConfidentialityMode::OpaqueScope => 2,
+    }
+}
+
+fn conf_mode_from_u8(v: u8) -> Result<ConfidentialityMode, String> {
+    match v {
+        0 => Ok(ConfidentialityMode::Public),
+        1 => Ok(ConfidentialityMode::BodyOnly),
+        2 => Ok(ConfidentialityMode::OpaqueScope),
+        _ => Err(format!(
+            "Invalid ConfidentialityMode tag {v} in graph metadata"
+        )),
+    }
+}
+
+const fn secret_kind_to_u8(kind: SecretValueKind) -> u8 {
+    match kind {
+        SecretValueKind::String => 0,
+        SecretValueKind::Url => 1,
+        SecretValueKind::Int => 2,
+        SecretValueKind::Bool => 3,
+        SecretValueKind::Secret => 4,
+    }
+}
+
+fn secret_kind_from_u8(v: u8) -> Result<SecretValueKind, String> {
+    match v {
+        0 => Ok(SecretValueKind::String),
+        1 => Ok(SecretValueKind::Url),
+        2 => Ok(SecretValueKind::Int),
+        3 => Ok(SecretValueKind::Bool),
+        4 => Ok(SecretValueKind::Secret),
+        _ => Err(format!("Invalid SecretValueKind tag {v} in graph metadata")),
+    }
+}
+
+fn write_opt_str_le(dst: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            dst.push(1);
+            write_str_le(dst, s);
+        }
+        None => dst.push(0),
+    }
+}
+
+fn read_opt_str_le(r: &mut ByteReader<'_>) -> Result<Option<String>, String> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => r.read_string().map(Some),
+        t => Err(format!("Invalid opt string tag {t} in graph metadata")),
+    }
+}
+
+fn write_str_list_le(dst: &mut Vec<u8>, items: &[String]) {
+    write_u32_le(dst, items.len() as u32);
+    for s in items {
+        write_str_le(dst, s);
+    }
+}
+
+fn read_str_list_le(r: &mut ByteReader<'_>) -> Result<Vec<String>, String> {
+    let len = r.read_u32()? as usize;
+    let mut out = Vec::with_capacity(len.min(r.remaining() / 4));
+    for _ in 0..len {
+        out.push(r.read_string()?);
+    }
+    Ok(out)
+}
+
+fn write_node_meta(dst: &mut Vec<u8>, m: &SemanticNodeMeta) {
+    let mut flags: u16 = 0;
+    if m.exported {
+        flags |= META_FLAG_EXPORTED;
+    }
+    if m.is_default_export {
+        flags |= META_FLAG_DEFAULT_EXPORT;
+    }
+    if m.span_indexed {
+        flags |= META_FLAG_SPAN_INDEXED;
+    }
+    if m.body_has_test_attr {
+        flags |= META_FLAG_BODY_HAS_TEST_ATTR;
+    }
+    if m.file_path.is_some() {
+        flags |= META_FLAG_HAS_FILE_PATH;
+    }
+    if m.directive.is_some() {
+        flags |= META_FLAG_HAS_DIRECTIVE;
+    }
+    if m.order_rank.is_some() {
+        flags |= META_FLAG_HAS_ORDER_RANK;
+    }
+    if !m.previous_names.is_empty() {
+        flags |= META_FLAG_HAS_PREVIOUS_NAMES;
+    }
+    if !m.contract.behavior_tags.is_empty() {
+        flags |= META_FLAG_HAS_BEHAVIOR_TAGS;
+    }
+    if !m.contract.signature_spans.is_empty() {
+        flags |= META_FLAG_HAS_SIG_SPANS;
+    }
+    if !m.edges.is_empty() {
+        flags |= META_FLAG_HAS_EDGES;
+    }
+    if !m.external_imports.is_empty() {
+        flags |= META_FLAG_HAS_EXT_IMPORTS;
+    }
+    if !m.body_refs.is_empty() {
+        flags |= META_FLAG_HAS_BODY_REFS;
+    }
+    if m.confidentiality_mode != ConfidentialityMode::Public {
+        flags |= META_FLAG_HAS_CONFIDENTIALITY;
+    }
+    if m.secret_meta.is_some() {
+        flags |= META_FLAG_HAS_SECRET_META;
+    }
+    if m.blob_ref.is_some() {
+        flags |= META_FLAG_HAS_BLOB_REF;
+    }
+
+    write_str_le(dst, &m.id);
+    write_str_le(dst, &m.module);
+    write_str_le(dst, &m.name);
+    write_str_le(dst, &m.language);
+    dst.push(node_kind_to_u8(&m.kind));
+    dst.extend_from_slice(&flags.to_le_bytes());
+    write_u32_le(dst, m.body_byte_len);
+    write_str_le(dst, &m.contract.signature);
+
+    if let Some(ref fp) = m.file_path {
+        write_str_le(dst, fp);
+    }
+    if let Some(ref d) = m.directive {
+        write_str_le(dst, d);
+    }
+    if let Some(rank) = m.order_rank {
+        dst.extend_from_slice(&rank.to_le_bytes());
+    }
+    if !m.previous_names.is_empty() {
+        write_str_list_le(dst, &m.previous_names);
+    }
+    if !m.contract.behavior_tags.is_empty() {
+        write_str_list_le(dst, &m.contract.behavior_tags);
+    }
+    if !m.contract.signature_spans.is_empty() {
+        write_u32_le(dst, m.contract.signature_spans.len() as u32);
+        for s in &m.contract.signature_spans {
+            write_u32_le(dst, s.start as u32);
+            write_u32_le(dst, s.end as u32);
+            match &s.target {
+                SymbolRefTarget::SelfDecl => dst.push(0),
+                SymbolRefTarget::Node { node_id } => {
+                    dst.push(1);
+                    write_str_le(dst, node_id);
+                }
+            }
+            dst.push(span_kind_to_u8(s.kind));
+            dst.push(span_binding_mode_to_u8(s.binding_mode));
+        }
+    }
+    if !m.edges.is_empty() {
+        write_u32_le(dst, m.edges.len() as u32);
+        for e in &m.edges {
+            write_str_le(dst, &e.to);
+            dst.push(edge_kind_to_u8(&e.kind));
+        }
+    }
+    if !m.external_imports.is_empty() {
+        write_u32_le(dst, m.external_imports.len() as u32);
+        for ei in &m.external_imports {
+            write_str_le(dst, &ei.specifier);
+            write_str_le(dst, &ei.clause);
+            dst.push(u8::from(ei.is_type_only));
+        }
+    }
+    if !m.body_refs.is_empty() {
+        write_str_list_le(dst, &m.body_refs);
+    }
+    if m.confidentiality_mode != ConfidentialityMode::Public {
+        dst.push(conf_mode_to_u8(m.confidentiality_mode));
+        write_opt_str_le(dst, m.confidentiality_scope.as_deref());
+        write_opt_str_le(dst, m.confidentiality_envelope_sha512.as_deref());
+    }
+    if let Some(ref sm) = m.secret_meta {
+        write_str_le(dst, &sm.key_name);
+        dst.push(secret_kind_to_u8(sm.value_kind));
+        write_str_le(dst, &sm.scope_id);
+        write_str_list_le(dst, &sm.required_envs);
+        write_str_list_le(dst, &sm.configured_envs);
+        match sm.rotation_ttl_secs {
+            Some(ttl) => {
+                dst.push(1);
+                write_u64_le(dst, ttl);
+            }
+            None => dst.push(0),
+        }
+        write_opt_str_le(dst, sm.default_value.as_deref());
+        dst.push(u8::from(sm.client_exposed));
+        write_opt_str_le(dst, sm.description.as_deref());
+    }
+    if let Some(ref br) = m.blob_ref {
+        write_str_le(dst, &br.sha512);
+        write_u64_le(dst, br.byte_len);
+        write_str_le(dst, &br.media_type);
+        write_str_le(dst, &br.tree_root);
+        write_str_le(dst, &br.codec_id);
+        write_opt_str_le(dst, br.chunk_manifest.as_deref());
+    }
+}
+
+fn read_node_meta(r: &mut ByteReader<'_>) -> Result<SemanticNodeMeta, String> {
+    let id = r.read_string()?;
+    let module = r.read_string()?;
+    let name = r.read_string()?;
+    let language = r.read_string()?;
+    let kind = node_kind_from_u8(r.read_u8()?)?;
+    let flags = u16::from_le_bytes(r.read_fixed::<2>()?);
+    let body_byte_len = r.read_u32()?;
+    let signature = r.read_string()?;
+
+    let file_path = if (flags & META_FLAG_HAS_FILE_PATH) != 0 {
+        Some(r.read_string()?)
+    } else {
+        None
+    };
+    let directive = if (flags & META_FLAG_HAS_DIRECTIVE) != 0 {
+        Some(r.read_string()?)
+    } else {
+        None
+    };
+    let order_rank = if (flags & META_FLAG_HAS_ORDER_RANK) != 0 {
+        Some(i64::from_le_bytes(r.read_fixed::<8>()?))
+    } else {
+        None
+    };
+    let previous_names = if (flags & META_FLAG_HAS_PREVIOUS_NAMES) != 0 {
+        read_str_list_le(r)?
+    } else {
+        Vec::new()
+    };
+    let behavior_tags = if (flags & META_FLAG_HAS_BEHAVIOR_TAGS) != 0 {
+        read_str_list_le(r)?
+    } else {
+        Vec::new()
+    };
+    let signature_spans = if (flags & META_FLAG_HAS_SIG_SPANS) != 0 {
+        let len = r.read_u32()? as usize;
+        let mut spans = Vec::with_capacity(len.min(r.remaining() / 8));
+        for _ in 0..len {
+            let start = r.read_u32()? as usize;
+            let end = r.read_u32()? as usize;
+            let target = match r.read_u8()? {
+                0 => SymbolRefTarget::SelfDecl,
+                1 => SymbolRefTarget::Node {
+                    node_id: r.read_string()?,
+                },
+                t => return Err(format!("Invalid SymbolRefTarget tag {t} in graph metadata")),
+            };
+            let span_kind = span_kind_from_u8(r.read_u8()?)?;
+            let binding_mode = span_binding_mode_from_u8(r.read_u8()?)?;
+            spans.push(SymbolSpanRef {
+                start,
+                end,
+                target,
+                kind: span_kind,
+                binding_mode,
+            });
+        }
+        spans
+    } else {
+        Vec::new()
+    };
+    let edges = if (flags & META_FLAG_HAS_EDGES) != 0 {
+        let len = r.read_u32()? as usize;
+        let mut out = Vec::with_capacity(len.min(r.remaining() / 5));
+        for _ in 0..len {
+            let to = r.read_string()?;
+            let ek = edge_kind_from_u8(r.read_u8()?)?;
+            out.push(Edge { to, kind: ek });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let external_imports = if (flags & META_FLAG_HAS_EXT_IMPORTS) != 0 {
+        let len = r.read_u32()? as usize;
+        let mut out = Vec::with_capacity(len.min(r.remaining() / 9));
+        for _ in 0..len {
+            let specifier = r.read_string()?;
+            let clause = r.read_string()?;
+            let is_type_only = r.read_u8()? != 0;
+            out.push(ExternalImport {
+                specifier,
+                clause,
+                is_type_only,
+            });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let body_refs = if (flags & META_FLAG_HAS_BODY_REFS) != 0 {
+        read_str_list_le(r)?
+    } else {
+        Vec::new()
+    };
+    let (confidentiality_mode, confidentiality_scope, confidentiality_envelope_sha512) =
+        if (flags & META_FLAG_HAS_CONFIDENTIALITY) != 0 {
+            let mode = conf_mode_from_u8(r.read_u8()?)?;
+            let scope = read_opt_str_le(r)?;
+            let sha = read_opt_str_le(r)?;
+            (mode, scope, sha)
+        } else {
+            (ConfidentialityMode::Public, None, None)
+        };
+    let secret_meta = if (flags & META_FLAG_HAS_SECRET_META) != 0 {
+        let key_name = r.read_string()?;
+        let value_kind = secret_kind_from_u8(r.read_u8()?)?;
+        let scope_id = r.read_string()?;
+        let required_envs = read_str_list_le(r)?;
+        let configured_envs = read_str_list_le(r)?;
+        let rotation_ttl_secs = match r.read_u8()? {
+            0 => None,
+            1 => Some(r.read_u64()?),
+            t => return Err(format!("Invalid ttl tag {t} in graph metadata")),
+        };
+        let default_value = read_opt_str_le(r)?;
+        let client_exposed = r.read_u8()? != 0;
+        let description = read_opt_str_le(r)?;
+        Some(Box::new(SecretMetaSummary {
+            key_name,
+            value_kind,
+            scope_id,
+            required_envs,
+            configured_envs,
+            rotation_ttl_secs,
+            default_value,
+            client_exposed,
+            description,
+        }))
+    } else {
+        None
+    };
+    let blob_ref = if (flags & META_FLAG_HAS_BLOB_REF) != 0 {
+        let sha512 = r.read_string()?;
+        let byte_len = r.read_u64()?;
+        let media_type = r.read_string()?;
+        let tree_root = r.read_string()?;
+        let codec_id = r.read_string()?;
+        let chunk_manifest = read_opt_str_le(r)?;
+        Some(Box::new(BlobRef {
+            sha512,
+            byte_len,
+            media_type,
+            tree_root,
+            codec_id,
+            chunk_manifest,
+        }))
+    } else {
+        None
+    };
+
+    Ok(SemanticNodeMeta {
+        id,
+        module,
+        kind,
+        name,
+        language,
+        file_path,
+        directive,
+        order_rank,
+        previous_names,
+        exported: (flags & META_FLAG_EXPORTED) != 0,
+        is_default_export: (flags & META_FLAG_DEFAULT_EXPORT) != 0,
+        contract: Contract {
+            signature,
+            behavior_tags,
+            signature_spans,
+        },
+        edges,
+        external_imports,
+        span_indexed: (flags & META_FLAG_SPAN_INDEXED) != 0,
+        body_refs,
+        body_has_test_attr: (flags & META_FLAG_BODY_HAS_TEST_ATTR) != 0,
+        body_byte_len,
+        confidentiality_mode,
+        confidentiality_scope,
+        confidentiality_envelope_sha512,
+        secret_meta,
+        blob_ref,
+    })
+}
+
 fn pack_key_list_blocks(
     map: &BTreeMap<String, Vec<String>>,
     raw_blocks: &mut Vec<Vec<u8>>,
@@ -1832,6 +2787,65 @@ fn pack_key_list_blocks(
             cur_est = 4;
         }
         cur_entries.push((k, vals));
+        cur_est += est;
+    }
+    flush(&mut cur_entries, raw_blocks, &mut meta);
+    meta
+}
+
+fn pack_name_lang_blocks(
+    map: &BTreeMap<String, Vec<(String, String)>>,
+    raw_blocks: &mut Vec<Vec<u8>>,
+) -> Vec<(String, usize)> {
+    let mut meta = Vec::new();
+    let mut cur_entries: Vec<(&str, &[(String, String)])> = Vec::new();
+    let mut cur_est = 4usize;
+
+    let flush = |entries: &mut Vec<(&str, &[(String, String)])>,
+                 raw_blocks: &mut Vec<Vec<u8>>,
+                 meta: &mut Vec<(String, usize)>| {
+        if entries.is_empty() {
+            return;
+        }
+        let mut langs: Vec<&str> = Vec::new();
+        let mut lang_map: HashMap<&str, u8> = HashMap::new();
+        for (_, vals) in entries.iter() {
+            for (_, lang) in *vals {
+                if !lang_map.contains_key(lang.as_str()) {
+                    let idx = u8::try_from(langs.len()).unwrap_or(u8::MAX);
+                    langs.push(lang.as_str());
+                    lang_map.insert(lang.as_str(), idx);
+                }
+            }
+        }
+        let mut buf = Vec::with_capacity(INDEX_TARGET_BLOCK_BYTES);
+        write_u32_le(&mut buf, langs.len() as u32);
+        for lang in &langs {
+            write_str_le(&mut buf, lang);
+        }
+        write_u32_le(&mut buf, entries.len() as u32);
+        for (k, vals) in entries.iter() {
+            write_str_le(&mut buf, k);
+            write_u32_le(&mut buf, vals.len() as u32);
+            for (v, lang) in *vals {
+                write_str_le(&mut buf, v);
+                buf.push(lang_map[lang.as_str()]);
+            }
+        }
+        meta.push((entries[0].0.to_owned(), raw_blocks.len()));
+        raw_blocks.push(buf);
+        entries.clear();
+    };
+
+    for (k, vals) in map {
+        let est = 8
+            + k.len()
+            + vals.iter().map(|(v, _)| 5 + v.len()).sum::<usize>();
+        if !cur_entries.is_empty() && cur_est + est > INDEX_TARGET_BLOCK_BYTES {
+            flush(&mut cur_entries, raw_blocks, &mut meta);
+            cur_est = 4;
+        }
+        cur_entries.push((k.as_str(), vals.as_slice()));
         cur_est += est;
     }
     flush(&mut cur_entries, raw_blocks, &mut meta);
@@ -2111,5 +3125,130 @@ fn read_opt_fixed_desc(
             }))
         }
         tag => Err(format!("Invalid optional block tag {tag} in graph index")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Manual profiler for real repositories; set KET_PROFILE_WORKSPACE=/path/to/repo"]
+    fn profile_kpack_decoded_node_body_breakdown() {
+        let ws_dir = PathBuf::from(
+            std::env::var("KET_PROFILE_WORKSPACE")
+                .expect("set KET_PROFILE_WORKSPACE to a workspace containing .ket/objects/packs"),
+        );
+        let packs_dir = ws_dir.join(".ket/objects/packs");
+        let mut kpacks: Vec<PathBuf> = fs::read_dir(&packs_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("kpack"))
+            .collect();
+        kpacks.sort();
+        assert!(
+            !kpacks.is_empty(),
+            "no .kpack found in {}",
+            packs_dir.display()
+        );
+
+        let mut total_nodes = 0u64;
+        let mut total_raw_json_bytes = 0u64;
+        let mut total_body_bytes = 0u64;
+        let mut total_spans_bytes = 0u64;
+        let mut total_trivia_bytes = 0u64;
+        let mut total_layout_bytes = 0u64;
+        let mut total_assumptions_bytes = 0u64;
+        let mut total_meta_heap_bytes = 0u64;
+        let mut total_node_heap_bytes = 0u64;
+        let mut by_lang: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+
+        for pack in &kpacks {
+            let pack_id = pack.file_stem().unwrap().to_str().unwrap();
+            let layout = read_kpack_layout_for_graph(pack, pack_id).unwrap();
+            let file = PositionalFile::open(pack).unwrap();
+            let mut per_block: Vec<Vec<(u32, u32)>> = vec![Vec::new(); layout.blocks.len()];
+            for entry in &layout.entries {
+                per_block[entry.block_idx as usize].push((entry.offset_in_block, entry.raw_len));
+            }
+            for (b_idx, bmeta) in layout.blocks.iter().enumerate() {
+                let comp = file
+                    .read_vec_at(bmeta.file_offset, bmeta.compressed_len as usize)
+                    .unwrap();
+                let raw_block =
+                    decompress_section(layout.flags, &comp, bmeta.uncompressed_len as usize)
+                        .unwrap();
+                for &(off, len) in &per_block[b_idx] {
+                    let s = off as usize;
+                    let e = s + len as usize;
+                    let slice = &raw_block[s..e];
+                    let node: SemanticNode = serde_json::from_slice(slice).unwrap();
+                    total_nodes += 1;
+                    total_raw_json_bytes += u64::from(len);
+                    let body_len = node.body.len() as u64;
+                    let spans_len = (node.symbol_spans.len()
+                        * std::mem::size_of::<ket_core::SymbolSpanRef>())
+                        as u64
+                        + node
+                            .symbol_spans
+                            .iter()
+                            .map(|sp| sp.target_node_id().map_or(0, str::len) as u64)
+                            .sum::<u64>();
+                    let trivia_len = node.leading_trivia.as_ref().map_or(0, String::len) as u64;
+                    let layout_len = node
+                        .source_layout
+                        .as_ref()
+                        .map_or(0, |l| serde_json::to_vec(l).unwrap().len() as u64);
+                    let assumptions_len = if node.assumptions.is_empty() {
+                        0
+                    } else {
+                        serde_json::to_vec(&node.assumptions).unwrap().len() as u64
+                    };
+                    let meta = SemanticNodeMeta::from_node(&node);
+                    let meta_bytes = meta.approx_heap_bytes() as u64;
+                    let heavy_bytes =
+                        body_len + spans_len + trivia_len + layout_len + assumptions_len;
+                    let node_bytes = meta_bytes + heavy_bytes;
+
+                    total_body_bytes += body_len;
+                    total_spans_bytes += spans_len;
+                    total_trivia_bytes += trivia_len;
+                    total_layout_bytes += layout_len;
+                    total_assumptions_bytes += assumptions_len;
+                    total_meta_heap_bytes += meta_bytes;
+                    total_node_heap_bytes += node_bytes;
+
+                    let entry = by_lang.entry(node.language).or_default();
+                    entry.0 += 1;
+                    entry.1 += body_len;
+                    entry.2 += node_bytes;
+                }
+            }
+        }
+
+        let heavy_total = total_body_bytes
+            + total_spans_bytes
+            + total_trivia_bytes
+            + total_layout_bytes
+            + total_assumptions_bytes;
+        let out = serde_json::json!({
+            "workspace": ws_dir.display().to_string(),
+            "nodes": total_nodes,
+            "rawJsonMb": (total_raw_json_bytes as f64) / (1024.0 * 1024.0),
+            "decodedNodeApproxMb": (total_node_heap_bytes as f64) / (1024.0 * 1024.0),
+            "lightweightMetaApproxMb": (total_meta_heap_bytes as f64) / (1024.0 * 1024.0),
+            "heavyBodyPayloadApproxMb": (heavy_total as f64) / (1024.0 * 1024.0),
+            "heavySharePct": if total_node_heap_bytes > 0 { (heavy_total as f64) * 100.0 / (total_node_heap_bytes as f64) } else { 0.0 },
+            "breakdownMb": {
+                "body": (total_body_bytes as f64) / (1024.0 * 1024.0),
+                "symbolSpans": (total_spans_bytes as f64) / (1024.0 * 1024.0),
+                "leadingTrivia": (total_trivia_bytes as f64) / (1024.0 * 1024.0),
+                "sourceLayout": (total_layout_bytes as f64) / (1024.0 * 1024.0),
+                "assumptions": (total_assumptions_bytes as f64) / (1024.0 * 1024.0),
+            },
+            "byLanguage": by_lang,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
     }
 }

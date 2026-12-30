@@ -17,27 +17,30 @@
 
 use super::{
     decompress_bounded, merge_sorted_u32, read_varint_u32_slice, write_sorted_u32_deltas,
-    write_str, write_str_vec, write_u32, Reader, WitnessLang, FLAG_ZSTD, MAGIC,
-    MAX_ENCODED_BYTES, MAX_UNCOMPRESSED_BYTES, WITNESS_INDEX_SEMANTICS_VERSION, ZSTD_LEVEL,
+    write_str, write_str_vec, write_u32, ExpandedWitnessSummary, Reader, WitnessLang, FLAG_ZSTD,
+    MAGIC, MAX_ENCODED_BYTES, MAX_UNCOMPRESSED_BYTES, WITNESS_INDEX_SEMANTICS_VERSION, ZSTD_LEVEL,
 };
-use ket_core::{NodeId, NodeKind, SemanticGraph, SemanticNode};
+use ket_core::{NodeId, NodeKind, SemanticGraph, SemanticNodeMeta};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const WITNESS_INDEX_FORMAT_VERSION_V3: u32 = 3;
+const FLAG_SUITE_TARGETS: u32 = 4;
 const V3_PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 4 + 8 + 8 + 64;
 const V3_TRAILER_LEN: usize = 64;
 const MAX_V3_HEADER_COMP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_V3_BLOCK_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
 const SUITE_BLOCK_SIZE: usize = 512;
+const SUITE_TARGET_BLOCK_SIZE: usize = 64;
 const DIRECT_BLOCK_TARGET_BYTES: usize = 64 * 1024;
 const IDENT_BLOCK_TARGET_BYTES: usize = 64 * 1024;
 
 const SUITE_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const SUITE_TARGET_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const DIRECT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const IDENT_CACHE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -260,6 +263,17 @@ struct KeyRangeBlockDesc {
 }
 
 #[derive(Debug)]
+pub(super) struct SuiteInputV3 {
+    pub(super) id: String,
+    pub(super) description: String,
+    pub(super) self_fallback_idents: Vec<String>,
+    pub(super) lang: Option<WitnessLang>,
+    pub(super) self_if_empty_source: Option<NodeId>,
+    pub(super) direct_targets: Vec<NodeId>,
+    pub(super) unbound_idents: Vec<String>,
+}
+
+#[derive(Debug)]
 struct SuiteRecordV3 {
     id: String,
     description: String,
@@ -270,6 +284,20 @@ struct SuiteRecordV3 {
 struct DecodedSuiteBlock {
     first_suite_idx: u32,
     suites: Vec<SuiteRecordV3>,
+}
+
+#[derive(Debug)]
+struct SuiteTargetRecordV3 {
+    lang: Option<WitnessLang>,
+    self_if_empty_source: Option<NodeId>,
+    direct_targets: Vec<NodeId>,
+    unbound_idents: Vec<String>,
+}
+
+#[derive(Debug)]
+struct DecodedSuiteTargetBlock {
+    first_suite_idx: u32,
+    targets: Vec<SuiteTargetRecordV3>,
 }
 
 #[derive(Debug)]
@@ -291,22 +319,29 @@ struct DecodedIdentBlock {
 #[derive(Debug)]
 pub(super) struct BackedWitnessIndex {
     file: PositionalWitnessFile,
+    has_suite_targets: bool,
     pub(super) graph_merkle_root: String,
     pub(super) registry_fingerprints: BTreeMap<String, String>,
     pub(super) suite_count: usize,
     rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
     suite_blocks: Vec<SuiteBlockDesc>,
+    suite_target_blocks: Vec<SuiteBlockDesc>,
     direct_blocks: Vec<KeyRangeBlockDesc>,
     ident_blocks: Vec<KeyRangeBlockDesc>,
     pub(super) hot_v2: BlockDesc,
     pub(super) edit_v2: BlockDesc,
     suite_cache: Mutex<ByteLru<usize, Arc<DecodedSuiteBlock>>>,
+    suite_target_cache: Mutex<ByteLru<usize, Arc<DecodedSuiteTargetBlock>>>,
     direct_cache: Mutex<ByteLru<usize, Arc<DecodedDirectBlock>>>,
     ident_cache: Mutex<ByteLru<usize, Arc<DecodedIdentBlock>>>,
     pub(super) legacy_hot_fallback: OnceLock<Box<super::WitnessIndex>>,
 }
 
 impl BackedWitnessIndex {
+    pub(super) const fn has_suite_targets(&self) -> bool {
+        self.has_suite_targets
+    }
+
     pub(super) fn path(&self) -> &Path {
         self.file.path()
     }
@@ -361,7 +396,7 @@ impl BackedWitnessIndex {
             let id = r.read_str()?;
             let description = r.read_str()?;
             let self_fallback_idents = r.read_str_vec()?;
-            approx_bytes += id.len() + description.len() + self_fallback_idents.len() * 32 + 48;
+            approx_bytes += id.len() + description.len() + self_fallback_idents.len() * 32 + 64;
             suites.push(SuiteRecordV3 {
                 id,
                 description,
@@ -377,6 +412,69 @@ impl BackedWitnessIndex {
         });
         let mut cache = self
             .suite_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
+        Ok(arc)
+    }
+
+    fn load_suite_target_block(
+        &self,
+        block_idx: usize,
+    ) -> Result<Arc<DecodedSuiteTargetBlock>, String> {
+        {
+            let mut cache = self
+                .suite_target_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&block_idx) {
+                return Ok(hit);
+            }
+        }
+        let bdesc = self
+            .suite_target_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("Witness suite target block {block_idx} out of range"))?;
+        let raw = self.read_verified_block(bdesc.desc)?;
+        let mut r = Reader::new(&raw);
+        let count = r.read_u32()? as usize;
+        if count != bdesc.count as usize {
+            return Err("Witness suite target block count mismatch".into());
+        }
+        let mut targets = Vec::with_capacity(count);
+        let mut approx_bytes = 64usize;
+        for _ in 0..count {
+            let lang = match r.read_u8()? {
+                0 => None,
+                1 => Some(WitnessLang::Rust),
+                2 => Some(WitnessLang::TypeScript),
+                3 => Some(WitnessLang::Python),
+                other => return Err(format!("Invalid suite language tag {other}")),
+            };
+            let self_if_empty_source = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_str()?),
+                other => return Err(format!("Invalid self-fallback tag {other}")),
+            };
+            let direct_targets = r.read_str_vec()?;
+            let unbound_idents = r.read_str_vec()?;
+            approx_bytes += direct_targets.len() * 32 + unbound_idents.len() * 24 + 48;
+            targets.push(SuiteTargetRecordV3 {
+                lang,
+                self_if_empty_source,
+                direct_targets,
+                unbound_idents,
+            });
+        }
+        if r.remaining() != 0 {
+            return Err("Trailing bytes in witness suite target block".into());
+        }
+        let arc = Arc::new(DecodedSuiteTargetBlock {
+            first_suite_idx: bdesc.first_suite_idx,
+            targets,
+        });
+        let mut cache = self
+            .suite_target_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.insert(block_idx, Arc::clone(&arc), approx_bytes);
@@ -519,10 +617,8 @@ impl BackedWitnessIndex {
             .ok_or_else(|| "Suite local index out of bounds".to_string())?;
         for ident in &suite.self_fallback_idents {
             let mut found = false;
-            graph.visit_nodes_by_name(ident, |symbol| {
-                if symbol.language == "rs" {
-                    found = true;
-                }
+            graph.visit_node_ids_by_name_and_lang(ident, "rs", |_| {
+                found = true;
             });
             if found {
                 return Ok(false);
@@ -531,21 +627,24 @@ impl BackedWitnessIndex {
         Ok(true)
     }
 
-    pub(super) fn witnesses_for_node_owned(
+    fn collect_matching_suite_indices_for_parts(
         &self,
         graph: &SemanticGraph,
-        node: &SemanticNode,
-    ) -> Result<Vec<WitnessSummaryOwned>, String> {
-        let direct = self.lookup_direct_suites(&node.id)?;
-        let ident = match WitnessLang::from_str(&node.language) {
-            Some(lang) => self.lookup_ident_suites(lang, &node.name)?,
+        node_id: &str,
+        language: &str,
+        name: &str,
+        kind: &NodeKind,
+    ) -> Result<Vec<u32>, String> {
+        let direct = self.lookup_direct_suites(node_id)?;
+        let ident = match WitnessLang::from_str(language) {
+            Some(lang) => self.lookup_ident_suites(lang, name)?,
             None => Vec::new(),
         };
         let mut matched = Vec::new();
         merge_sorted_u32(&direct, &ident, &mut matched);
 
-        if node.language == "rs" && node.kind == NodeKind::Statement {
-            if let Some(stmt_cases) = self.rust_stmt_self_fallback.get(&node.id) {
+        if language == "rs" && *kind == NodeKind::Statement {
+            if let Some(stmt_cases) = self.rust_stmt_self_fallback.get(node_id) {
                 let mut added_any = false;
                 for &suite_idx in stmt_cases {
                     if self.rust_stmt_targets_empty(graph, suite_idx)? {
@@ -559,6 +658,19 @@ impl BackedWitnessIndex {
                 }
             }
         }
+        Ok(matched)
+    }
+
+    pub(super) fn witnesses_for_parts_owned(
+        &self,
+        graph: &SemanticGraph,
+        node_id: &str,
+        language: &str,
+        name: &str,
+        kind: &NodeKind,
+    ) -> Result<Vec<WitnessSummaryOwned>, String> {
+        let matched =
+            self.collect_matching_suite_indices_for_parts(graph, node_id, language, name, kind)?;
 
         let mut out = Vec::with_capacity(matched.len());
         let mut cached_block_idx = usize::MAX;
@@ -585,6 +697,86 @@ impl BackedWitnessIndex {
             });
         }
         Ok(out)
+    }
+
+    pub(super) fn expanded_witnesses_for_node_metas(
+        &self,
+        graph: &SemanticGraph,
+        metas: &[&SemanticNodeMeta],
+    ) -> Result<Option<Vec<ExpandedWitnessSummary>>, String> {
+        if !self.has_suite_targets {
+            return Ok(None);
+        }
+        let mut matched_set: BTreeSet<u32> = BTreeSet::new();
+        for meta in metas {
+            let m = self.collect_matching_suite_indices_for_parts(
+                graph,
+                &meta.id,
+                &meta.language,
+                &meta.name,
+                &meta.kind,
+            )?;
+            matched_set.extend(m);
+        }
+        let mut out = Vec::with_capacity(matched_set.len());
+        let mut cached_block_idx = usize::MAX;
+        let mut cached_block: Option<Arc<DecodedSuiteBlock>> = None;
+        let mut cached_target_idx = usize::MAX;
+        let mut cached_target_block: Option<Arc<DecodedSuiteTargetBlock>> = None;
+        for suite_idx in matched_set {
+            let block_idx = (suite_idx as usize) / SUITE_BLOCK_SIZE;
+            if block_idx != cached_block_idx || cached_block.is_none() {
+                cached_block = Some(self.load_suite_block(block_idx)?);
+                cached_block_idx = block_idx;
+            }
+            let block = cached_block.as_ref().unwrap();
+            let local = (suite_idx as usize)
+                .checked_sub(block.first_suite_idx as usize)
+                .ok_or_else(|| "Suite index out of block range".to_string())?;
+            let suite = block
+                .suites
+                .get(local)
+                .ok_or_else(|| "Suite entry out of bounds".to_string())?;
+
+            let tblock_idx = (suite_idx as usize) / SUITE_TARGET_BLOCK_SIZE;
+            if tblock_idx != cached_target_idx || cached_target_block.is_none() {
+                cached_target_block = Some(self.load_suite_target_block(tblock_idx)?);
+                cached_target_idx = tblock_idx;
+            }
+            let tblock = cached_target_block.as_ref().unwrap();
+            let tlocal = (suite_idx as usize)
+                .checked_sub(tblock.first_suite_idx as usize)
+                .ok_or_else(|| "Suite target index out of block range".to_string())?;
+            let target_rec = tblock
+                .targets
+                .get(tlocal)
+                .ok_or_else(|| "Suite target entry out of bounds".to_string())?;
+
+            let target_nodes = if let Some(lang) = target_rec.lang {
+                let lang_str = lang.as_str();
+                let mut targets: BTreeSet<NodeId> =
+                    target_rec.direct_targets.iter().cloned().collect();
+                for ident in &target_rec.unbound_idents {
+                    graph.visit_node_ids_by_name_and_lang(ident, lang_str, |id| {
+                        targets.insert(id.to_owned());
+                    });
+                }
+                if targets.is_empty() {
+                    if let Some(ref src_id) = target_rec.self_if_empty_source {
+                        targets.insert(src_id.clone());
+                    }
+                }
+                targets.into_iter().collect()
+            } else {
+                target_rec.direct_targets.clone()
+            };
+            out.push(ExpandedWitnessSummary {
+                id: suite.id.clone(),
+                description: suite.description.clone(),
+                target_nodes,
+            });
+        }
+        Ok(Some(out))
     }
 }
 
@@ -636,20 +828,23 @@ pub(super) fn open_v3_file(
     let hdr_raw = decompress_bounded(&hdr_comp, parsed_preamble.uncomp_len)?;
     let data_start = (V3_PREAMBLE_LEN + parsed_preamble.comp_len) as u64;
     let data_end = total_len - V3_TRAILER_LEN as u64;
-    let parsed_hdr = parse_v3_header(&hdr_raw, data_start, data_end)?;
+    let parsed_hdr = parse_v3_header(&hdr_raw, parsed_preamble.flags, data_start, data_end)?;
 
     Ok(Arc::new(BackedWitnessIndex {
         file,
+        has_suite_targets: (parsed_preamble.flags & FLAG_SUITE_TARGETS) != 0,
         graph_merkle_root: parsed_hdr.graph_merkle_root,
         registry_fingerprints: parsed_hdr.registry_fingerprints,
         suite_count: parsed_hdr.suite_count,
         rust_stmt_self_fallback: parsed_hdr.rust_stmt_self_fallback,
         suite_blocks: parsed_hdr.suite_blocks,
+        suite_target_blocks: parsed_hdr.suite_target_blocks,
         direct_blocks: parsed_hdr.direct_blocks,
         ident_blocks: parsed_hdr.ident_blocks,
         hot_v2: parsed_hdr.hot_v2,
         edit_v2: parsed_hdr.edit_v2,
         suite_cache: Mutex::new(ByteLru::new(SUITE_CACHE_BYTES)),
+        suite_target_cache: Mutex::new(ByteLru::new(SUITE_TARGET_CACHE_BYTES)),
         direct_cache: Mutex::new(ByteLru::new(DIRECT_CACHE_BYTES)),
         ident_cache: Mutex::new(ByteLru::new(IDENT_CACHE_BYTES)),
         legacy_hot_fallback: OnceLock::new(),
@@ -691,7 +886,7 @@ pub(super) fn parse_v3_in_memory(bytes: &[u8]) -> Result<V3InMemorySections<'_>,
         return Err("Witness index v3 header SHA-512 checksum mismatch".into());
     }
     let hdr_raw = decompress_bounded(hdr_comp, parsed_preamble.uncomp_len)?;
-    let parsed_hdr = parse_v3_header(&hdr_raw, hdr_end as u64, payload_end as u64)?;
+    let parsed_hdr = parse_v3_header(&hdr_raw, parsed_preamble.flags, hdr_end as u64, payload_end as u64)?;
 
     let hot_start = parsed_hdr.hot_v2.file_offset as usize;
     let hot_end = hot_start + parsed_hdr.hot_v2.comp_len as usize;
@@ -732,7 +927,7 @@ pub(super) fn encode_v3_binary(
     graph_merkle_root: &str,
     registry_fingerprints: &BTreeMap<String, String>,
     rust_stmt_self_fallback: &HashMap<NodeId, Vec<u32>>,
-    suites_data: &[(String, String, Vec<String>)],
+    suites_data: &[SuiteInputV3],
     direct_target_pairs: &[(NodeId, u32)],
     ident_postings: &[IdentPostingSlice<'_>],
     hot_v2_payload: &[u8],
@@ -752,14 +947,45 @@ pub(super) fn encode_v3_binary(
         let first_suite_idx = (chunk_idx * SUITE_BLOCK_SIZE) as u32;
         let mut buf = Vec::with_capacity(chunk.len() * 64);
         write_u32(&mut buf, chunk.len())?;
-        for (id, desc, fallback_idents) in chunk {
-            write_str(&mut buf, id)?;
-            write_str(&mut buf, desc)?;
-            write_str_vec(&mut buf, fallback_idents)?;
+        for s in chunk {
+            write_str(&mut buf, &s.id)?;
+            write_str(&mut buf, &s.description)?;
+            write_str_vec(&mut buf, &s.self_fallback_idents)?;
         }
         let block_idx = raw_blocks.len();
         raw_blocks.push(buf);
         pending_suite_blocks.push(PendingSuiteBlock {
+            first_suite_idx,
+            count: chunk.len() as u32,
+            block_idx,
+        });
+    }
+
+    let mut pending_suite_target_blocks = Vec::new();
+    for (chunk_idx, chunk) in suites_data.chunks(SUITE_TARGET_BLOCK_SIZE).enumerate() {
+        let first_suite_idx = (chunk_idx * SUITE_TARGET_BLOCK_SIZE) as u32;
+        let mut buf = Vec::with_capacity(chunk.len() * 96);
+        write_u32(&mut buf, chunk.len())?;
+        for s in chunk {
+            buf.push(match s.lang {
+                None => 0,
+                Some(WitnessLang::Rust) => 1,
+                Some(WitnessLang::TypeScript) => 2,
+                Some(WitnessLang::Python) => 3,
+            });
+            match s.self_if_empty_source {
+                None => buf.push(0),
+                Some(ref src_id) => {
+                    buf.push(1);
+                    write_str(&mut buf, src_id)?;
+                }
+            }
+            write_str_vec(&mut buf, &s.direct_targets)?;
+            write_str_vec(&mut buf, &s.unbound_idents)?;
+        }
+        let block_idx = raw_blocks.len();
+        raw_blocks.push(buf);
+        pending_suite_target_blocks.push(PendingSuiteBlock {
             first_suite_idx,
             count: chunk.len() as u32,
             block_idx,
@@ -983,6 +1209,13 @@ pub(super) fn encode_v3_binary(
     write_block_desc(&mut hdr_raw, hot_v2_idx, &rel_offsets, &comp_blocks)?;
     write_block_desc(&mut hdr_raw, edit_v2_idx, &rel_offsets, &comp_blocks)?;
 
+    write_u32(&mut hdr_raw, pending_suite_target_blocks.len())?;
+    for pb in &pending_suite_target_blocks {
+        hdr_raw.extend_from_slice(&pb.first_suite_idx.to_le_bytes());
+        hdr_raw.extend_from_slice(&pb.count.to_le_bytes());
+        write_block_desc(&mut hdr_raw, pb.block_idx, &rel_offsets, &comp_blocks)?;
+    }
+
     let hdr_comp = zstd::stream::encode_all(hdr_raw.as_slice(), ZSTD_LEVEL)
         .map_err(|e| format!("Failed to compress witness v3 header: {e}"))?;
     let total_len = (V3_PREAMBLE_LEN + hdr_comp.len()) as u64 + rel_cur + V3_TRAILER_LEN as u64;
@@ -993,7 +1226,7 @@ pub(super) fn encode_v3_binary(
     let mut preamble_prefix = [0u8; 40];
     preamble_prefix[0..8].copy_from_slice(MAGIC);
     preamble_prefix[8..12].copy_from_slice(&WITNESS_INDEX_FORMAT_VERSION_V3.to_le_bytes());
-    preamble_prefix[12..16].copy_from_slice(&FLAG_ZSTD.to_le_bytes());
+    preamble_prefix[12..16].copy_from_slice(&(FLAG_ZSTD | FLAG_SUITE_TARGETS).to_le_bytes());
     preamble_prefix[16..20].copy_from_slice(&(hdr_comp.len() as u32).to_le_bytes());
     preamble_prefix[20..24].copy_from_slice(&(hdr_raw.len() as u32).to_le_bytes());
     preamble_prefix[24..32].copy_from_slice(&total_len.to_le_bytes());
@@ -1017,6 +1250,7 @@ pub(super) fn encode_v3_binary(
 }
 
 struct ParsedV3Preamble {
+    flags: u32,
     comp_len: usize,
     uncomp_len: usize,
     sha512: [u8; 64],
@@ -1034,7 +1268,7 @@ fn parse_v3_preamble(bytes: &[u8], file_len: u64) -> Result<ParsedV3Preamble, St
         return Err(format!("Unsupported witness index v3 version {ver}"));
     }
     let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    if flags != FLAG_ZSTD {
+    if (flags & FLAG_ZSTD) == 0 || (flags & !(FLAG_ZSTD | FLAG_SUITE_TARGETS)) != 0 {
         return Err(format!("Unsupported witness index v3 flags {flags}"));
     }
     let comp_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
@@ -1057,6 +1291,7 @@ fn parse_v3_preamble(bytes: &[u8], file_len: u64) -> Result<ParsedV3Preamble, St
     }
     let sha512: [u8; 64] = bytes[40..104].try_into().unwrap();
     Ok(ParsedV3Preamble {
+        flags,
         comp_len,
         uncomp_len,
         sha512,
@@ -1069,13 +1304,19 @@ struct ParsedV3Header {
     suite_count: usize,
     rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
     suite_blocks: Vec<SuiteBlockDesc>,
+    suite_target_blocks: Vec<SuiteBlockDesc>,
     direct_blocks: Vec<KeyRangeBlockDesc>,
     ident_blocks: Vec<KeyRangeBlockDesc>,
     hot_v2: BlockDesc,
     edit_v2: BlockDesc,
 }
 
-fn parse_v3_header(raw: &[u8], data_start: u64, data_end: u64) -> Result<ParsedV3Header, String> {
+fn parse_v3_header(
+    raw: &[u8],
+    flags: u32,
+    data_start: u64,
+    data_end: u64,
+) -> Result<ParsedV3Header, String> {
     let mut r = Reader::new(raw);
     let graph_merkle_root = r.read_str()?;
     let semantics_version = r.read_u32()?;
@@ -1172,6 +1413,33 @@ fn parse_v3_header(raw: &[u8], data_start: u64, data_end: u64) -> Result<ParsedV
 
     let hot_v2 = read_block_desc(&mut r, data_start, data_end, MAX_UNCOMPRESSED_BYTES)?;
     let edit_v2 = read_block_desc(&mut r, data_start, data_end, MAX_UNCOMPRESSED_BYTES)?;
+    let suite_target_blocks = if (flags & FLAG_SUITE_TARGETS) != 0 {
+        let target_block_count = r.read_u32()? as usize;
+        let mut blocks = Vec::with_capacity(target_block_count.min(16_384));
+        let mut expected_idx = 0u32;
+        for _ in 0..target_block_count {
+            let first_suite_idx = r.read_u32()?;
+            let count = r.read_u32()?;
+            if first_suite_idx != expected_idx || count == 0 {
+                return Err("Invalid witness suite target block range".into());
+            }
+            expected_idx = expected_idx
+                .checked_add(count)
+                .ok_or_else(|| "Suite target block count overflow".to_string())?;
+            let desc = read_block_desc(&mut r, data_start, data_end, MAX_V3_BLOCK_UNCOMP_BYTES)?;
+            blocks.push(SuiteBlockDesc {
+                first_suite_idx,
+                count,
+                desc,
+            });
+        }
+        if expected_idx as usize != suite_count {
+            return Err("Witness suite target block total does not match suite_count".into());
+        }
+        blocks
+    } else {
+        Vec::new()
+    };
     if r.remaining() != 0 {
         return Err("Trailing bytes in witness index v3 header".into());
     }
@@ -1182,6 +1450,7 @@ fn parse_v3_header(raw: &[u8], data_start: u64, data_end: u64) -> Result<ParsedV
         suite_count,
         rust_stmt_self_fallback,
         suite_blocks,
+        suite_target_blocks,
         direct_blocks,
         ident_blocks,
         hot_v2,

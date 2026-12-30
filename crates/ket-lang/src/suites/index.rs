@@ -11,7 +11,10 @@
 
 use super::{extract_rust_cases, python_file, relative_file, standalone_test};
 use crate::{asset_bytes, LanguageRegistry};
-use ket_core::{extract_node_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SymbolRefTarget};
+use ket_core::{
+    extract_node_refs, NodeId, NodeKind, SemanticGraph, SemanticNode, SemanticNodeMeta,
+    SymbolRefTarget,
+};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -377,6 +380,14 @@ impl WitnessIndex {
     /// Returns `true` if this witness index is currently serving contextual reads from disk blocks.
     pub const fn is_file_backed(&self) -> bool {
         self.backed.is_some()
+    }
+
+    /// Returns `true` if a file-backed witness index carries per-suite target descriptors for
+    /// bounded grouped expansion without materializing `hot_v2`.
+    pub fn has_suite_targets(&self) -> bool {
+        self.backed
+            .as_ref()
+            .is_none_or(|b| b.has_suite_targets())
     }
 
     /// Returns `true` if any adapter fingerprint prevents reusing a persisted disk image.
@@ -962,11 +973,39 @@ impl WitnessIndex {
         graph: &SemanticGraph,
         node: &SemanticNode,
     ) -> Result<Vec<WitnessSummaryOwned>, String> {
+        self.witnesses_for_parts_owned(graph, &node.id, &node.language, &node.name, &node.kind)
+    }
+
+    /// Return the exact ordered discovered witness summaries targeting lightweight `meta` in
+    /// `graph` without decoding heavy node bodies.
+    pub fn witnesses_for_node_meta_owned(
+        &self,
+        graph: &SemanticGraph,
+        meta: &SemanticNodeMeta,
+    ) -> Result<Vec<WitnessSummaryOwned>, String> {
+        self.witnesses_for_parts_owned(graph, &meta.id, &meta.language, &meta.name, &meta.kind)
+    }
+
+    fn witnesses_for_parts_owned(
+        &self,
+        graph: &SemanticGraph,
+        node_id: &str,
+        language: &str,
+        name: &str,
+        kind: &NodeKind,
+    ) -> Result<Vec<WitnessSummaryOwned>, String> {
         if let Some(ref backed) = self.backed {
-            return backed.witnesses_for_node_owned(graph, node);
+            return backed.witnesses_for_parts_owned(graph, node_id, language, name, kind);
         }
         let mut matched: Vec<u32> = Vec::new();
-        self.collect_matching_suite_indices(graph, node, &mut matched);
+        self.collect_matching_suite_indices_for_parts(
+            graph,
+            node_id,
+            language,
+            name,
+            kind,
+            &mut matched,
+        );
         Ok(matched
             .into_iter()
             .map(|idx| {
@@ -1049,15 +1088,41 @@ impl WitnessIndex {
         graph: &SemanticGraph,
         nodes: &[&SemanticNode],
     ) -> Vec<ExpandedWitnessSummary> {
+        let metas: Vec<SemanticNodeMeta> = nodes
+            .iter()
+            .map(|n| SemanticNodeMeta::from_node(n))
+            .collect();
+        let meta_refs: Vec<&SemanticNodeMeta> = metas.iter().collect();
+        self.expanded_witnesses_for_node_metas(graph, &meta_refs)
+    }
+
+    /// Return deduplicated, canonical-order witnesses matching any node in `metas`,
+    /// expanding `target_nodes` via bounded block reads and lightweight metadata without
+    /// materializing `hot_v2` or decoding heavy node bodies.
+    pub fn expanded_witnesses_for_node_metas(
+        &self,
+        graph: &SemanticGraph,
+        metas: &[&SemanticNodeMeta],
+    ) -> Vec<ExpandedWitnessSummary> {
         if let Some(ref backed) = self.backed {
+            if let Ok(Some(expanded)) = backed.expanded_witnesses_for_node_metas(graph, metas) {
+                return expanded;
+            }
             return Self::materialize_from_backed(backed)
-                .map_or_default(|m| m.expanded_witnesses_for_nodes(graph, nodes));
+                .map_or_default(|m| m.expanded_witnesses_for_node_metas(graph, metas));
         }
         let mut matched_set: BTreeSet<u32> = BTreeSet::new();
         let mut tmp: Vec<u32> = Vec::new();
-        for &node in nodes {
+        for &meta in metas {
             tmp.clear();
-            self.collect_matching_suite_indices(graph, node, &mut tmp);
+            self.collect_matching_suite_indices_for_parts(
+                graph,
+                &meta.id,
+                &meta.language,
+                &meta.name,
+                &meta.kind,
+                &mut tmp,
+            );
             matched_set.extend(tmp.iter().copied());
         }
         matched_set
@@ -1154,6 +1219,98 @@ impl WitnessIndex {
         }
     }
 
+    /// Count discovered witnesses matching the explore summary filter and optional ACL predicate
+    /// using lightweight [`SemanticNodeMeta`] without decoding heavy node bodies.
+    pub fn count_visible_suites_meta<P>(
+        &self,
+        graph: &SemanticGraph,
+        matching_metas: Option<&[&SemanticNodeMeta]>,
+        is_denied: Option<P>,
+    ) -> (usize, bool)
+    where
+        P: Fn(&SemanticNodeMeta) -> bool,
+    {
+        if let Some(ref backed) = self.backed {
+            return Self::materialize_from_backed(backed).map_or((0, false), |m| {
+                m.count_visible_suites_meta(graph, matching_metas, is_denied)
+            });
+        }
+        match (matching_metas, is_denied) {
+            (None, None) => {
+                let mut count = 0usize;
+                for idx in 0..self.suites.len() as u32 {
+                    if self.suite_has_any_live_or_empty_target(graph, idx) {
+                        count += 1;
+                    }
+                }
+                (count, false)
+            }
+            (Some(metas), None) => {
+                let mut matched_set: HashSet<u32> = HashSet::new();
+                let mut tmp: Vec<u32> = Vec::new();
+                for &meta in metas {
+                    tmp.clear();
+                    self.collect_matching_suite_indices_for_parts(
+                        graph,
+                        &meta.id,
+                        &meta.language,
+                        &meta.name,
+                        &meta.kind,
+                        &mut tmp,
+                    );
+                    matched_set.extend(tmp.iter().copied());
+                }
+                (matched_set.len(), false)
+            }
+            (None, Some(check_denied)) => {
+                let mut count = 0usize;
+                let mut any_denied = false;
+                for idx in 0..self.suites.len() as u32 {
+                    if self.suite_has_denied_target_meta(graph, idx, &check_denied) {
+                        any_denied = true;
+                    } else if self.suite_has_any_live_or_empty_target(graph, idx) {
+                        count += 1;
+                    }
+                }
+                (count, any_denied)
+            }
+            (Some(metas), Some(check_denied)) => {
+                let mut matched_set: HashSet<u32> = HashSet::new();
+                let mut tmp: Vec<u32> = Vec::new();
+                for &meta in metas {
+                    tmp.clear();
+                    self.collect_matching_suite_indices_for_parts(
+                        graph,
+                        &meta.id,
+                        &meta.language,
+                        &meta.name,
+                        &meta.kind,
+                        &mut tmp,
+                    );
+                    matched_set.extend(tmp.iter().copied());
+                }
+                let mut count = 0usize;
+                let mut any_denied = false;
+                for idx in matched_set {
+                    if self.suite_has_denied_target_meta(graph, idx, &check_denied) {
+                        any_denied = true;
+                    } else {
+                        count += 1;
+                    }
+                }
+                if !any_denied {
+                    for idx in 0..self.suites.len() as u32 {
+                        if self.suite_has_denied_target_meta(graph, idx, &check_denied) {
+                            any_denied = true;
+                            break;
+                        }
+                    }
+                }
+                (count, any_denied)
+            }
+        }
+    }
+
     fn suite_has_any_live_or_empty_target(&self, graph: &SemanticGraph, suite_idx: u32) -> bool {
         match self.suites[suite_idx as usize] {
             SuiteRef::Builtin {
@@ -1163,13 +1320,17 @@ impl WitnessIndex {
                 let src = &self.builtin_sources[source_idx as usize];
                 let case = &src.cases[case_idx as usize];
                 let lang_str = src.language.as_str();
-                if case.resolved_direct_targets.iter().any(|tid| graph.get_node_arc(tid).is_some()) {
+                if case
+                    .resolved_direct_targets
+                    .iter()
+                    .any(|tid| graph.nodes.contains_key(tid))
+                {
                     return true;
                 }
                 let mut any_unbound_live = false;
                 for &ident_id in &case.unbound_idents {
                     let ident = self.intern.resolve(ident_id);
-                    graph.visit_nodes_by_name(ident, |symbol| {
+                    graph.visit_node_metas_by_name(ident, |symbol| {
                         if symbol.language == lang_str {
                             any_unbound_live = true;
                         }
@@ -1180,7 +1341,7 @@ impl WitnessIndex {
                 }
                 if case.resolved_direct_targets.is_empty() {
                     return !case.self_if_targets_empty
-                        || graph.get_node_arc(&src.source_node_id).is_some();
+                        || graph.nodes.contains_key(&src.source_node_id);
                 }
                 false
             }
@@ -1190,7 +1351,66 @@ impl WitnessIndex {
             } => {
                 let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
                 w.target_nodes.is_empty()
-                    || w.target_nodes.iter().any(|tid| graph.get_node_arc(tid).is_some())
+                    || w.target_nodes.iter().any(|tid| graph.nodes.contains_key(tid))
+            }
+        }
+    }
+
+    fn suite_has_denied_target_meta<P>(
+        &self,
+        graph: &SemanticGraph,
+        suite_idx: u32,
+        check_denied: &P,
+    ) -> bool
+    where
+        P: Fn(&SemanticNodeMeta) -> bool,
+    {
+        match self.suites[suite_idx as usize] {
+            SuiteRef::Builtin {
+                source_idx,
+                case_idx,
+            } => {
+                let src = &self.builtin_sources[source_idx as usize];
+                let case = &src.cases[case_idx as usize];
+                let lang_str = src.language.as_str();
+                let mut any_target = !case.resolved_direct_targets.is_empty();
+                for tid in &case.resolved_direct_targets {
+                    if let Some(meta) = graph.get_node_meta(tid) {
+                        if check_denied(&meta) {
+                            return true;
+                        }
+                    }
+                }
+                let mut denied = false;
+                for &ident_id in &case.unbound_idents {
+                    let ident = self.intern.resolve(ident_id);
+                    graph.visit_node_metas_by_name(ident, |symbol| {
+                        if symbol.language == lang_str {
+                            any_target = true;
+                            if check_denied(symbol) {
+                                denied = true;
+                            }
+                        }
+                    });
+                    if denied {
+                        return true;
+                    }
+                }
+                if case.self_if_targets_empty && !any_target {
+                    if let Some(meta) = graph.get_node_meta(&src.source_node_id) {
+                        return check_denied(&meta);
+                    }
+                }
+                false
+            }
+            SuiteRef::Plugin {
+                bucket_idx,
+                case_idx,
+            } => {
+                let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                w.target_nodes
+                    .iter()
+                    .any(|tid| graph.get_node_meta(tid).is_some_and(|m| check_denied(&m)))
             }
         }
     }
@@ -1332,33 +1552,52 @@ impl WitnessIndex {
         let hot_payload = self.encode_hot_section()?;
         let edit_payload = self.encode_edit_section()?;
 
-        let mut suites_data: Vec<(String, String, Vec<String>)> =
-            Vec::with_capacity(self.suites.len());
+        let mut suites_data: Vec<v3::SuiteInputV3> = Vec::with_capacity(self.suites.len());
         for &sref in &self.suites {
             match sref {
                 SuiteRef::Builtin {
                     source_idx,
                     case_idx,
                 } => {
-                    let case =
-                        &self.builtin_sources[source_idx as usize].cases[case_idx as usize];
+                    let src = &self.builtin_sources[source_idx as usize];
+                    let case = &src.cases[case_idx as usize];
+                    let unbound_idents: Vec<String> = case
+                        .unbound_idents
+                        .iter()
+                        .map(|&id| self.intern.resolve(id).to_owned())
+                        .collect();
                     let fallback_idents =
                         if case.self_if_targets_empty && case.resolved_direct_targets.is_empty() {
-                            case.unbound_idents
-                                .iter()
-                                .map(|&id| self.intern.resolve(id).to_owned())
-                                .collect()
+                            unbound_idents.clone()
                         } else {
                             Vec::new()
                         };
-                    suites_data.push((case.id.clone(), case.description.clone(), fallback_idents));
+                    suites_data.push(v3::SuiteInputV3 {
+                        id: case.id.clone(),
+                        description: case.description.clone(),
+                        self_fallback_idents: fallback_idents,
+                        lang: Some(src.language),
+                        self_if_empty_source: case
+                            .self_if_targets_empty
+                            .then(|| src.source_node_id.clone()),
+                        direct_targets: case.resolved_direct_targets.clone(),
+                        unbound_idents,
+                    });
                 }
                 SuiteRef::Plugin {
                     bucket_idx,
                     case_idx,
                 } => {
                     let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
-                    suites_data.push((w.id.clone(), w.description.clone(), Vec::new()));
+                    suites_data.push(v3::SuiteInputV3 {
+                        id: w.id.clone(),
+                        description: w.description.clone(),
+                        self_fallback_idents: Vec::new(),
+                        lang: None,
+                        self_if_empty_source: None,
+                        direct_targets: w.target_nodes.clone(),
+                        unbound_idents: Vec::new(),
+                    });
                 }
             }
         }
@@ -1989,12 +2228,31 @@ impl WitnessIndex {
         node: &SemanticNode,
         out: &mut Vec<u32>,
     ) {
-        let mut direct_tmp: Vec<u32> = Vec::new();
-        self.direct_suites_for(&node.id, &mut direct_tmp);
+        self.collect_matching_suite_indices_for_parts(
+            graph,
+            &node.id,
+            &node.language,
+            &node.name,
+            &node.kind,
+            out,
+        );
+    }
 
-        let ident_slice = WitnessLang::from_str(&node.language)
+    fn collect_matching_suite_indices_for_parts(
+        &self,
+        graph: &SemanticGraph,
+        node_id: &str,
+        language: &str,
+        name: &str,
+        kind: &NodeKind,
+        out: &mut Vec<u32>,
+    ) {
+        let mut direct_tmp: Vec<u32> = Vec::new();
+        self.direct_suites_for(node_id, &mut direct_tmp);
+
+        let ident_slice = WitnessLang::from_str(language)
             .and_then(|lang| {
-                let ident_id = self.intern.get(&node.name)?;
+                let ident_id = self.intern.get(name)?;
                 Some(match lang {
                     WitnessLang::Rust => self.rs_postings.slice(ident_id),
                     WitnessLang::TypeScript => self.ts_postings.slice(ident_id),
@@ -2005,8 +2263,8 @@ impl WitnessIndex {
 
         merge_sorted_u32(&direct_tmp, ident_slice, out);
 
-        if node.language == "rs" && node.kind == NodeKind::Statement {
-            if let Some(stmt_cases) = self.rust_stmt_self_fallback.get(&node.id) {
+        if language == "rs" && *kind == NodeKind::Statement {
+            if let Some(stmt_cases) = self.rust_stmt_self_fallback.get(node_id) {
                 let mut added_any = false;
                 for &suite_idx in stmt_cases {
                     if self.rust_statement_targets_empty(graph, suite_idx) {
@@ -2037,7 +2295,7 @@ impl WitnessIndex {
         for &ident_id in &case.unbound_idents {
             let ident = self.intern.resolve(ident_id);
             let mut found = false;
-            graph.visit_nodes_by_name(ident, |symbol| {
+            graph.visit_node_metas_by_name(ident, |symbol| {
                 if symbol.language == "rs" {
                     found = true;
                 }
@@ -2062,7 +2320,7 @@ impl WitnessIndex {
                     case.resolved_direct_targets.iter().cloned().collect();
                 for &ident_id in &case.unbound_idents {
                     let ident = self.intern.resolve(ident_id);
-                    graph.visit_nodes_by_name(ident, |symbol| {
+                    graph.visit_node_metas_by_name(ident, |symbol| {
                         if symbol.language == lang_str {
                             targets.insert(symbol.id.clone());
                         }

@@ -1,7 +1,10 @@
 //! Compact, LLM-friendly rendered superposition summaries for MCP tool responses.
 
 use super::discovery::effective_file_path;
-use super::read::{classify_node_read_access, render_safe_node_code, NodeReadAccess};
+use super::read::{
+    classify_node_meta_read_access, classify_node_read_access, render_safe_node_code,
+    NodeReadAccess,
+};
 use super::{unix_now_secs, KetWorkspaceServer};
 use ket_core::{
     GraphOp, ResolutionOwnership, FinalityController, FinalityState, SemanticGraph,
@@ -92,8 +95,17 @@ pub(crate) fn render_superposition(
     verification: Option<&VerificationResult>,
     finality: Option<&FinalityController>,
 ) -> Option<Value> {
-    let live_node = graph.get_node(&sup.node_id).unwrap_or(&sup.base);
-    let access = classify_node_read_access(live_node, policy);
+    let live_meta = graph.get_node_meta(&sup.node_id);
+    let (access, conf_mode_str) = match live_meta.as_deref() {
+        Some(meta) => (
+            classify_node_meta_read_access(meta, policy),
+            meta.confidentiality_mode().as_str(),
+        ),
+        None => (
+            classify_node_read_access(&sup.base, policy),
+            sup.base.confidentiality_mode().as_str(),
+        ),
+    };
     if access == NodeReadAccess::Denied {
         return None;
     }
@@ -158,7 +170,7 @@ pub(crate) fn render_superposition(
     });
     if redacted {
         out["redacted"] = json!(true);
-        out["confidentialityMode"] = json!(live_node.confidentiality_mode().as_str());
+        out["confidentialityMode"] = json!(conf_mode_str);
     }
     add_ownership(&mut out, sup);
     Some(out)
@@ -174,8 +186,10 @@ pub(crate) fn serialize_raw_superpositions(
     superpositions
         .iter()
         .filter_map(|sup| {
-            let live_node = graph.get_node(&sup.node_id).unwrap_or(&sup.base);
-            let access = classify_node_read_access(live_node, policy);
+            let access = match graph.get_node_meta(&sup.node_id) {
+                Some(meta) => classify_node_meta_read_access(&meta, policy),
+                None => classify_node_read_access(&sup.base, policy),
+            };
             if access == NodeReadAccess::Denied {
                 return None;
             }
@@ -303,8 +317,15 @@ impl KetWorkspaceServer {
         let Ok((_, authority)) = self.resolve_actor_authority(&owner.owner_actor_id, &cert) else {
             return false;
         };
-        let node = self.repo.graph.get_node(&sup.node_id).unwrap_or(&sup.base);
-        if classify_node_read_access(node, Some(&authority.policy)) != NodeReadAccess::Full {
+        let access = self
+            .repo
+            .graph
+            .get_node_meta(&sup.node_id)
+            .map_or_else(
+                || classify_node_read_access(&sup.base, Some(&authority.policy)),
+                |meta| classify_node_meta_read_access(&meta, Some(&authority.policy)),
+            );
+        if access != NodeReadAccess::Full {
             return false;
         }
         if self

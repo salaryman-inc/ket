@@ -6,6 +6,7 @@
 //! cryptographic SHA-512 root hashes (CNSA 2.0), `O(k log N)` subtree-skipping diffs, and
 //! single-pass bottom-up bulk construction (`from_entries`).
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,6 +72,100 @@ pub struct MerkleShardLeaf {
     pub leaf_hash: [u8; 64],
 }
 
+/// Snapshot of cumulative node metadata and body materialization counters for a graph backing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphReadTelemetry {
+    pub meta_lookups: u64,
+    pub meta_cache_hits: u64,
+    pub meta_disk_loads: u64,
+    pub meta_decoded_bytes: u64,
+    pub body_lookups: u64,
+    pub body_cache_hits: u64,
+    pub body_disk_loads: u64,
+    pub body_decoded_bytes: u64,
+    pub body_payload_bytes: u64,
+    pub kpack_block_reads: u64,
+    pub kpack_block_decompressed_bytes: u64,
+    pub full_materializations: u64,
+}
+
+impl GraphReadTelemetry {
+    /// Compute the per-operation delta between `before` and `self`.
+    pub const fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            meta_lookups: self.meta_lookups.saturating_sub(before.meta_lookups),
+            meta_cache_hits: self.meta_cache_hits.saturating_sub(before.meta_cache_hits),
+            meta_disk_loads: self.meta_disk_loads.saturating_sub(before.meta_disk_loads),
+            meta_decoded_bytes: self
+                .meta_decoded_bytes
+                .saturating_sub(before.meta_decoded_bytes),
+            body_lookups: self.body_lookups.saturating_sub(before.body_lookups),
+            body_cache_hits: self.body_cache_hits.saturating_sub(before.body_cache_hits),
+            body_disk_loads: self.body_disk_loads.saturating_sub(before.body_disk_loads),
+            body_decoded_bytes: self
+                .body_decoded_bytes
+                .saturating_sub(before.body_decoded_bytes),
+            body_payload_bytes: self
+                .body_payload_bytes
+                .saturating_sub(before.body_payload_bytes),
+            kpack_block_reads: self
+                .kpack_block_reads
+                .saturating_sub(before.kpack_block_reads),
+            kpack_block_decompressed_bytes: self
+                .kpack_block_decompressed_bytes
+                .saturating_sub(before.kpack_block_decompressed_bytes),
+            full_materializations: self
+                .full_materializations
+                .saturating_sub(before.full_materializations),
+        }
+    }
+
+    /// Returns `true` when every telemetry counter is zero.
+    pub const fn is_empty(&self) -> bool {
+        self.meta_lookups == 0
+            && self.meta_cache_hits == 0
+            && self.meta_disk_loads == 0
+            && self.meta_decoded_bytes == 0
+            && self.body_lookups == 0
+            && self.body_cache_hits == 0
+            && self.body_disk_loads == 0
+            && self.body_decoded_bytes == 0
+            && self.body_payload_bytes == 0
+            && self.kpack_block_reads == 0
+            && self.kpack_block_decompressed_bytes == 0
+            && self.full_materializations == 0
+    }
+
+    /// Accumulate another telemetry sample into this aggregate.
+    pub const fn add_assign(&mut self, other: &Self) {
+        self.meta_lookups = self.meta_lookups.saturating_add(other.meta_lookups);
+        self.meta_cache_hits = self.meta_cache_hits.saturating_add(other.meta_cache_hits);
+        self.meta_disk_loads = self.meta_disk_loads.saturating_add(other.meta_disk_loads);
+        self.meta_decoded_bytes = self
+            .meta_decoded_bytes
+            .saturating_add(other.meta_decoded_bytes);
+        self.body_lookups = self.body_lookups.saturating_add(other.body_lookups);
+        self.body_cache_hits = self.body_cache_hits.saturating_add(other.body_cache_hits);
+        self.body_disk_loads = self.body_disk_loads.saturating_add(other.body_disk_loads);
+        self.body_decoded_bytes = self
+            .body_decoded_bytes
+            .saturating_add(other.body_decoded_bytes);
+        self.body_payload_bytes = self
+            .body_payload_bytes
+            .saturating_add(other.body_payload_bytes);
+        self.kpack_block_reads = self
+            .kpack_block_reads
+            .saturating_add(other.kpack_block_reads);
+        self.kpack_block_decompressed_bytes = self
+            .kpack_block_decompressed_bytes
+            .saturating_add(other.kpack_block_decompressed_bytes);
+        self.full_materializations = self
+            .full_materializations
+            .saturating_add(other.full_materializations);
+    }
+}
+
 /// Verified read-only backing provider for a file-backed [`MerkleNodeMap`].
 pub trait MerkleBacking<V>: fmt::Debug + Send + Sync {
     /// Content-addressed identifier of the immutable backing store (e.g., `.kpack` SHA-384).
@@ -93,6 +188,10 @@ pub trait MerkleBacking<V>: fmt::Debug + Send + Sync {
     fn load_merkle_shard(&self, byte_idx: u8) -> Result<Vec<MerkleShardLeaf>, String>;
     /// Load all pre-hashed entries from the verified backing store for full materialization.
     fn load_all_prehashed(&self) -> Result<Vec<PrehashedMerkleEntry<V>>, String>;
+    /// Return cumulative body/metadata load telemetry for this backing store.
+    fn telemetry_snapshot(&self) -> GraphReadTelemetry {
+        GraphReadTelemetry::default()
+    }
 }
 
 fn compute_branch_hash_from_child_hashes(
@@ -1711,6 +1810,29 @@ impl<V> MerkleNodeMap<V> {
         self.root_ref()
             .and_then(|r| r.get(key, kh, 0))
             .map(Arc::as_ref)
+    }
+
+    /// Check only the in-memory `CoW` overlay for a file-backed map without touching the backing
+    /// store or triggering materialization.
+    ///
+    /// Returns `Some(Some(val))` if upserted in the overlay, `Some(None)` if deleted in the
+    /// overlay, or `None` if unmodified relative to the immutable backing store (or unbacked).
+    pub fn get_overlay_entry(&self, key: &str) -> Option<Option<Arc<V>>> {
+        let state = self.backed.as_ref()?;
+        let entry = state.overlay.get(key)?;
+        Some(match entry {
+            OverlayEntry::Upsert { value, .. } => Some(Arc::clone(value)),
+            OverlayEntry::Removed => None,
+        })
+    }
+
+    /// Return cumulative read telemetry from the backing store, if file-backed.
+    pub fn backing_telemetry(&self) -> GraphReadTelemetry {
+        self.backed
+            .as_ref()
+            .map_or_else(GraphReadTelemetry::default, |state| {
+                state.backing.telemetry_snapshot()
+            })
     }
 
     /// Fallible lookup returning an `Arc<V>` handle without materializing a file-backed map.
