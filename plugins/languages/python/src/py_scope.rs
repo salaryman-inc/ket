@@ -169,8 +169,8 @@ pub(crate) fn parse_py_imports_detailed(
                     }
                 }
                 raw_imports.push(ExternalImport {
-                    specifier: spec,
-                    clause: clause_no_comment,
+                    specifier: ket_core::SharedStr::from(spec),
+                    clause: ket_core::SharedStr::from(clause_no_comment),
                     is_type_only: false,
                 });
             }
@@ -198,8 +198,8 @@ pub(crate) fn parse_py_imports_detailed(
                 }
             }
             raw_imports.push(ExternalImport {
-                specifier: clause.to_string(),
-                clause: String::new(),
+                specifier: ket_core::SharedStr::new(clause),
+                clause: ket_core::SharedStr::default(),
                 is_type_only: false,
             });
         } else {
@@ -1545,11 +1545,12 @@ fn record_py_fstring_expr_spans<F>(
                     });
                 } else if let Some((target_id, target_mod, _)) = resolve(ident) {
                     if target_id != self_id {
+                        let shared_tid = ket_core::SharedStr::new(&target_id);
                         spans.push(SymbolSpanRef {
                             start: abs_start,
                             end: abs_end,
                             target: SymbolRefTarget::Node {
-                                node_id: target_id.clone(),
+                                node_id: shared_tid.clone(),
                             },
                             kind: SymbolSpanKind::Reference,
                             binding_mode: SpanBindingMode::Direct,
@@ -1561,7 +1562,7 @@ fn record_py_fstring_expr_spans<F>(
                         };
                         if edge_seen.insert(format!("{target_id}:{edge_kind:?}")) {
                             edges.push(Edge {
-                                to: target_id.clone(),
+                                to: shared_tid,
                                 kind: edge_kind.clone(),
                             });
                         }
@@ -1684,7 +1685,7 @@ where
                 let target = format!("effect:db:{ident}.execute");
                 if edge_seen.insert(format!("{target}:EffectDb")) {
                     edges.push(Edge {
-                        to: target,
+                        to: ket_core::SharedStr::from(target),
                         kind: EdgeKind::EffectDb,
                     });
                 }
@@ -1710,7 +1711,7 @@ where
             let target = format!("effect:net:{ident}");
             if edge_seen.insert(format!("{target}:EffectNet")) {
                 edges.push(Edge {
-                    to: target,
+                    to: ket_core::SharedStr::from(target),
                     kind: EdgeKind::EffectNet,
                 });
             }
@@ -1731,7 +1732,7 @@ where
             let target = format!("effect:db:{ident}");
             if edge_seen.insert(format!("{target}:EffectDb")) {
                 edges.push(Edge {
-                    to: target,
+                    to: ket_core::SharedStr::from(target),
                     kind: EdgeKind::EffectDb,
                 });
             }
@@ -1745,11 +1746,12 @@ where
                 } else {
                     SymbolSpanKind::Reference
                 };
+                let shared_tid = ket_core::SharedStr::new(&target_id);
                 spans.push(SymbolSpanRef {
                     start: tok.start,
                     end: tok.end,
                     target: SymbolRefTarget::Node {
-                        node_id: target_id.clone(),
+                        node_id: shared_tid.clone(),
                     },
                     kind: span_kind,
                     binding_mode: SpanBindingMode::Direct,
@@ -1761,7 +1763,7 @@ where
                 };
                 if edge_seen.insert(format!("{target_id}:{edge_kind:?}")) {
                     edges.push(Edge {
-                        to: target_id.clone(),
+                        to: shared_tid,
                         kind: edge_kind.clone(),
                     });
                 }

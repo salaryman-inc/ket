@@ -67,7 +67,7 @@ fn nodes(report: &mut Report<'_>, size: usize) -> Result<()> {
         let mut n = node(i, &format!("m{}", i / WIDTH));
         if !i.is_multiple_of(WIDTH) {
             n.edges.push(Edge {
-                to: format!("f{}", i - 1),
+                to: ket_core::SharedStr::from(format!("f{}", i - 1)),
                 kind: EdgeKind::Calls,
             });
             n.body = format!("pub fn @{{self}}() -> usize {{ @{{f{}}}() + 1 }}", i - 1);
@@ -402,7 +402,7 @@ pub(super) fn py_bench_graph(size: usize) -> SemanticGraph {
             format!("def @{{self}}() -> int:\n    return {i}")
         } else {
             edges.push(Edge {
-                to: format!("py_f{}", i - 1),
+                to: ket_core::SharedStr::from(format!("py_f{}", i - 1)),
                 kind: EdgeKind::Calls,
             });
             format!(
@@ -412,11 +412,11 @@ pub(super) fn py_bench_graph(size: usize) -> SemanticGraph {
         };
         SemanticNode {
             id: format!("py_f{i}"),
-            module: module.clone(),
+            module: ket_core::SharedStr::new(&module),
             kind: NodeKind::Function,
             name: format!("f{i}"),
             language: "py".into(),
-            file_path: Some(format!("{module}.py")),
+            file_path: Some(ket_core::SharedStr::from(format!("{module}.py"))),
             directive: None,
             order_rank: Some(i as i64),
             leading_trivia: None,
@@ -430,7 +430,7 @@ pub(super) fn py_bench_graph(size: usize) -> SemanticGraph {
             },
             body,
             edges,
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],
@@ -450,7 +450,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             format!("export function @{{self}}(): number {{ return {i}; }}")
         } else {
             edges.push(Edge {
-                to: format!("ts_f{}", i - 1),
+                to: ket_core::SharedStr::from(format!("ts_f{}", i - 1)),
                 kind: EdgeKind::Calls,
             });
             format!(
@@ -460,11 +460,11 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
         };
         SemanticNode {
             id: format!("ts_f{i}"),
-            module: module.clone(),
+            module: ket_core::SharedStr::new(&module),
             kind: NodeKind::Function,
             name: format!("f{i}"),
             language: "ts".into(),
-            file_path: Some(format!("{module}.ts")),
+            file_path: Some(ket_core::SharedStr::from(format!("{module}.ts"))),
             directive: None,
             order_rank: Some(i as i64),
             leading_trivia: None,
@@ -478,7 +478,7 @@ fn ts_bench_graph(size: usize) -> SemanticGraph {
             },
             body,
             edges,
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],

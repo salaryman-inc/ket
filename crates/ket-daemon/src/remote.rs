@@ -2741,7 +2741,7 @@ fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<S
         out.insert(target_id.to_string());
         if let GraphOp::AddNode { node } = op {
             if let Some(ref fp) = node.file_path {
-                out.insert(fp.clone());
+                out.insert(fp.to_string());
                 out.insert(format!("suite:{fp}"));
             }
             if node.kind == NodeKind::Asset {
@@ -2751,7 +2751,7 @@ fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<S
         }
         if let Some(node) = graph.get_node(target_id) {
             if let Some(ref fp) = node.file_path {
-                out.insert(fp.clone());
+                out.insert(fp.to_string());
                 out.insert(format!("suite:{fp}"));
             }
             if node.kind == NodeKind::Asset {

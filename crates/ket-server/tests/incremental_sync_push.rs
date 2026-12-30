@@ -98,10 +98,10 @@ fn make_checkpoint(
             id.to_string(),
             NodeHeader {
                 id: id.to_string(),
-                module: node.module.clone(),
+                module: node.module.to_string(),
                 name: node.name.clone(),
                 kind: node.kind.clone(),
-                language: node.language.clone(),
+                language: node.language.to_string(),
                 contract_hash: sha384_hex(
                     serde_json::to_vec(&node.contract).unwrap().as_slice(),
                 ),

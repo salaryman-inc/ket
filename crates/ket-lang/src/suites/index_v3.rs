@@ -21,8 +21,9 @@ use super::{
     MAGIC, MAX_ENCODED_BYTES, MAX_UNCOMPRESSED_BYTES, WITNESS_INDEX_SEMANTICS_VERSION, ZSTD_LEVEL,
 };
 use ket_core::{
-    BoundedArcLru, CacheMetricsSnapshot, NodeId, NodeKind, SemanticGraph, SemanticNodeMeta,
-    WorkspaceCacheBudgets,
+    ArenaSpan, CompactStrArena, CompactStrArenaBuilder, NodeId, NodeKind, SemanticGraph,
+    SemanticNodeMeta,
+    BoundedArcLru, CacheMetricsSnapshot, WorkspaceCacheBudgets,
 };
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -223,10 +224,10 @@ struct SuiteBlockDesc {
     desc: BlockDesc,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct KeyRangeBlockDesc {
-    first_key: String,
-    last_key: String,
+    first_key: ArenaSpan,
+    last_key: ArenaSpan,
     desc: BlockDesc,
 }
 
@@ -294,6 +295,7 @@ pub(super) struct BackedWitnessIndex {
     rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
     suite_blocks: Vec<SuiteBlockDesc>,
     suite_target_blocks: Vec<SuiteBlockDesc>,
+    key_dir_arena: CompactStrArena,
     direct_blocks: Vec<KeyRangeBlockDesc>,
     ident_blocks: Vec<KeyRangeBlockDesc>,
     pub(super) hot_v2: BlockDesc,
@@ -337,8 +339,8 @@ impl BackedWitnessIndex {
             + self.graph_merkle_root.len() as u64
             + (self.suite_blocks.len() * std::mem::size_of::<SuiteBlockDesc>()) as u64
             + (self.suite_target_blocks.len() * std::mem::size_of::<SuiteBlockDesc>()) as u64
-            + (self.direct_blocks.len() * 128) as u64
-            + (self.ident_blocks.len() * 128) as u64;
+            + self.key_dir_arena.byte_len() as u64
+            + ((self.direct_blocks.len() + self.ident_blocks.len()) * std::mem::size_of::<KeyRangeBlockDesc>()) as u64;
         for (k, v) in &self.rust_stmt_self_fallback {
             bytes = bytes.saturating_add(k.len() as u64 + (v.len() * 4) as u64 + 64);
         }
@@ -585,12 +587,12 @@ impl BackedWitnessIndex {
         }
         let pos = self
             .direct_blocks
-            .partition_point(|b| b.first_key.as_str() <= node_id);
+            .partition_point(|b| self.key_dir_arena.get(b.first_key) <= node_id);
         if pos == 0 {
             return Ok(Vec::new());
         }
         let block_idx = pos - 1;
-        if node_id > self.direct_blocks[block_idx].last_key.as_str() {
+        if node_id > self.key_dir_arena.get(self.direct_blocks[block_idx].last_key) {
             return Ok(Vec::new());
         }
         let entry = self.load_direct_block(block_idx)?;
@@ -610,12 +612,12 @@ impl BackedWitnessIndex {
         }
         let pos = self
             .ident_blocks
-            .partition_point(|b| b.first_key.as_str() <= name);
+            .partition_point(|b| self.key_dir_arena.get(b.first_key) <= name);
         if pos == 0 {
             return Ok(Vec::new());
         }
         let block_idx = pos - 1;
-        if name > self.ident_blocks[block_idx].last_key.as_str() {
+        if name > self.key_dir_arena.get(self.ident_blocks[block_idx].last_key) {
             return Ok(Vec::new());
         }
         let entry = self.load_ident_block(block_idx)?;
@@ -878,6 +880,7 @@ pub(super) fn open_v3_file(
         rust_stmt_self_fallback: parsed_hdr.rust_stmt_self_fallback,
         suite_blocks: parsed_hdr.suite_blocks,
         suite_target_blocks: parsed_hdr.suite_target_blocks,
+        key_dir_arena: parsed_hdr.key_dir_arena,
         direct_blocks: parsed_hdr.direct_blocks,
         ident_blocks: parsed_hdr.ident_blocks,
         hot_v2: parsed_hdr.hot_v2,
@@ -1343,6 +1346,7 @@ struct ParsedV3Header {
     rust_stmt_self_fallback: HashMap<NodeId, Vec<u32>>,
     suite_blocks: Vec<SuiteBlockDesc>,
     suite_target_blocks: Vec<SuiteBlockDesc>,
+    key_dir_arena: CompactStrArena,
     direct_blocks: Vec<KeyRangeBlockDesc>,
     ident_blocks: Vec<KeyRangeBlockDesc>,
     hot_v2: BlockDesc,
@@ -1403,6 +1407,7 @@ fn parse_v3_header(
         return Err("Witness suite block total does not match suite_count".into());
     }
 
+    let mut key_dir_builder = CompactStrArenaBuilder::default();
     let db_count = r.read_u32()? as usize;
     let mut direct_blocks = Vec::with_capacity(db_count.min(4096));
     let mut prev_last: Option<String> = None;
@@ -1417,11 +1422,13 @@ fn parse_v3_header(
                 return Err("Witness direct blocks are not strictly sorted".into());
             }
         }
-        prev_last = Some(last_key.clone());
+        let first_span = key_dir_builder.push(&first_key)?;
+        let last_span = key_dir_builder.push(&last_key)?;
+        prev_last = Some(last_key);
         let desc = read_block_desc(&mut r, data_start, data_end, MAX_V3_BLOCK_UNCOMP_BYTES)?;
         direct_blocks.push(KeyRangeBlockDesc {
-            first_key,
-            last_key,
+            first_key: first_span,
+            last_key: last_span,
             desc,
         });
     }
@@ -1440,14 +1447,17 @@ fn parse_v3_header(
                 return Err("Witness ident blocks are not strictly sorted".into());
             }
         }
-        prev_ident = Some(last_key.clone());
+        let first_span = key_dir_builder.push(&first_key)?;
+        let last_span = key_dir_builder.push(&last_key)?;
+        prev_ident = Some(last_key);
         let desc = read_block_desc(&mut r, data_start, data_end, MAX_V3_BLOCK_UNCOMP_BYTES)?;
         ident_blocks.push(KeyRangeBlockDesc {
-            first_key,
-            last_key,
+            first_key: first_span,
+            last_key: last_span,
             desc,
         });
     }
+    let key_dir_arena = key_dir_builder.finish();
 
     let hot_v2 = read_block_desc(&mut r, data_start, data_end, MAX_UNCOMPRESSED_BYTES)?;
     let edit_v2 = read_block_desc(&mut r, data_start, data_end, MAX_UNCOMPRESSED_BYTES)?;
@@ -1489,6 +1499,7 @@ fn parse_v3_header(
         rust_stmt_self_fallback,
         suite_blocks,
         suite_target_blocks,
+        key_dir_arena,
         direct_blocks,
         ident_blocks,
         hot_v2,

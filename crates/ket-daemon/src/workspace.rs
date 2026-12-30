@@ -3703,7 +3703,7 @@ impl KetWorkspaceServer {
                     .bind_edit(
                         &self.repo.graph,
                         &LanguageBindRequest {
-                            module: sup.base.module.clone(),
+                            module: sup.base.module.to_string(),
                             code,
                             target_node_id: Some(node_id.clone()),
                             behavior_tags: vec![],
@@ -4981,7 +4981,7 @@ impl KetWorkspaceServer {
             edges
                 .iter()
                 .filter(|e| matches!(e.kind, EdgeKind::EffectNet | EdgeKind::EffectDb))
-                .map(|e| (format!("{:?}", e.kind), e.to.clone()))
+                .map(|e| (format!("{:?}", e.kind), e.to.to_string()))
                 .collect()
         };
 
@@ -4993,9 +4993,9 @@ impl KetWorkspaceServer {
                     target_file_path,
                 } => {
                     if let Some(mut node) = eval_graph.get_node(node_id).cloned() {
-                        node.module.clone_from(target_module);
+                        node.module = ket_core::SharedStr::new(target_module);
                         if let Some(fp) = target_file_path {
-                            node.file_path = Some(fp.clone());
+                            node.file_path = Some(ket_core::SharedStr::new(fp));
                         }
                         eval_graph.nodes.insert(node_id.clone(), node);
                     }
@@ -5075,7 +5075,7 @@ impl KetWorkspaceServer {
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
-                            module: existing.module.clone(),
+                            module: existing.module.to_string(),
                             code: rendered.clone(),
                             target_node_id: Some(node_id.clone()),
                             behavior_tags: existing.contract.behavior_tags.clone(),
@@ -5135,7 +5135,7 @@ impl KetWorkspaceServer {
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
-                            module: node.module.clone(),
+                            module: node.module.to_string(),
                             code: rendered.clone(),
                             target_node_id: None,
                             behavior_tags: node.contract.behavior_tags.clone(),
@@ -9084,7 +9084,7 @@ impl KetWorkspaceServer {
                     adapter.bind_edit(
                         &self.repo.graph,
                         &LanguageBindRequest {
-                            module: sup.base.module.clone(),
+                            module: sup.base.module.to_string(),
                             code: code.clone(),
                             target_node_id: Some(node_id.clone()),
                             behavior_tags: vec![],
@@ -10999,14 +10999,14 @@ impl KetWorkspaceServer {
         let language = args["language"]
             .as_str()
             .map(String::from)
-            .or_else(|| target_node_ref.map(|n| n.language.clone()))
+            .or_else(|| target_node_ref.map(|n| n.language.to_string()))
             .or_else(|| {
                 self.repo
                     .graph
                     .nodes
                     .values()
                     .find(|n| n.kind != NodeKind::Asset && !n.kind.is_secret())
-                    .map(|n| n.language.clone())
+                    .map(|n| n.language.to_string())
             })
             .unwrap_or_else(|| "py".to_string());
         let target_symbol = target_node_ref.map(|n| n.name.as_str());
@@ -11581,7 +11581,7 @@ impl KetWorkspaceServer {
             .and_then(|tid| self.repo.graph.get_node(tid));
         let entry = BilingualNode {
             node_id: source_node.id.clone(),
-            source_lang: source_node.language.clone(),
+            source_lang: source_node.language.to_string(),
             target_lang: target_lang.to_string(),
             source_body_hash: hash_body(&source_node.body),
             target_body_hash: target_node.map(|t| hash_body(&t.body)),
@@ -11631,7 +11631,7 @@ impl KetWorkspaceServer {
             let target_id = target_node.map(|t| t.id.clone());
             let entry = BilingualNode {
                 node_id: src.id.clone(),
-                source_lang: src.language.clone(),
+                source_lang: src.language.to_string(),
                 target_lang: target_lang.to_string(),
                 source_body_hash: hash_body(&src.body),
                 target_body_hash: target_node.map(|t| hash_body(&t.body)),

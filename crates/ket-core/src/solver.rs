@@ -1437,7 +1437,7 @@ impl KetRepo {
                                 });
                             if (dag_head.is_some() || base_diverged)
                                 && (cur_node.module != *target_module
-                                    || cur_node.file_path != *target_file_path)
+                                    || cur_node.file_path.as_deref() != target_file_path.as_deref())
                             {
                                 stale_structural.push(StructuralConflict {
                                     kind: StructuralConflictKind::ConcurrentMove,

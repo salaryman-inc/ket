@@ -7,17 +7,19 @@
 //! without replaying the audit log from genesis.
 
 use crate::checkpoint_codec::{
-    check_compact_checkpoint_schema, encode_compact_checkpoint, is_compact_checkpoint_bytes,
-    read_compact_checkpoint_meta_fast, try_read_compact_checkpoint_full,
+    check_compact_checkpoint_schema, encode_compact_checkpoint,
+    encode_compact_checkpoint_from_nodes, is_compact_checkpoint_bytes,
+    read_compact_checkpoint_meta_fast, try_read_compact_checkpoint_full, CompactHeaderInput,
 };
 use crate::object_pack::{
     build_and_write_object_pack, decode_sha384_hex, is_valid_sha384_hex,
     read_all_nodes_from_pack_parallel, read_and_build_graph_from_pack_parallel, KpackDirectLayout,
-    PackCatalog, PACK_OBJECT_THRESHOLD,
+    PackCatalog, PackHeaderMode, PackedNodeHashes, PACK_OBJECT_THRESHOLD,
 };
 use ket_core::{
     hash_contract, prehash_semantic_node, CausalDag, CausalPatch, GraphAuxMeta, ModuleName, NodeId,
-    NodeKind, PatchId, PrehashedMerkleEntry, SemanticGraph, SemanticNode, Witness, WitnessIndex,
+    NodeKind, PatchId, PrehashedMerkleEntry, ScopedNodeInterner, SemanticGraph, SemanticNode,
+    Witness, WitnessIndex,
 };
 use ket_crypto::persistence::{
     ensure_directory, sweep_stale_staging_dirs, write_atomic, write_atomic_batch, WorkspaceLock,
@@ -512,6 +514,7 @@ where
                     let mut local_buckets: [Vec<PrehashedMerkleEntry<SemanticNode>>; 16] =
                         std::array::from_fn(|_| Vec::new());
                     let mut local_aux = GraphAuxMeta::default();
+                    let mut interner = ScopedNodeInterner::new();
                     let mut scratch = Vec::with_capacity(8192);
                     loop {
                         let batch = {
@@ -534,6 +537,7 @@ where
                                 break;
                             };
                             compact_node(&mut node);
+                            interner.intern_node(&mut node);
                             let Ok(node) = hydrate_ref(node) else {
                                 failed_ref.store(true, Ordering::Relaxed);
                                 break;
@@ -1201,6 +1205,7 @@ type ComputedNodeBlob = (usize, [u8; 48], NodeHeader, Option<Vec<u8>>);
 
 struct NodeBlobBatchResult {
     headers: Vec<NodeHeader>,
+    compact_hashes: Vec<PackedNodeHashes>,
     serialized_nodes: Vec<Vec<u8>>,
     pack_ref: Option<CheckpointPackRef>,
     direct_pack_layout: Option<KpackDirectLayout>,
@@ -1531,6 +1536,7 @@ impl ContentObjectStore {
         nodes: &[&SemanticNode],
         retain_serialized: bool,
         merkle_root_hex: Option<&str>,
+        prefer_compact_headers: bool,
     ) -> Result<NodeBlobBatchResult, String> {
         sweep_stale_staging_dirs(&self.root);
 
@@ -1565,8 +1571,16 @@ impl ContentObjectStore {
                 }
             }
             if public_nodes.len() >= PACK_OBJECT_THRESHOLD {
-                let written_pack = build_and_write_object_pack(&self.packs_dir, &public_nodes)?;
+                let use_compact = prefer_compact_headers && loose_only_nodes.is_empty();
+                let header_mode = if use_compact {
+                    PackHeaderMode::CompactHashes
+                } else {
+                    PackHeaderMode::FullHeaders
+                };
+                let written_pack =
+                    build_and_write_object_pack(&self.packs_dir, &public_nodes, header_mode)?;
                 let mut headers = written_pack.headers;
+                let compact_hashes = written_pack.compact_hashes;
                 let mut extra_nodes = Vec::with_capacity(loose_only_nodes.len());
                 let mut pending_loose: Vec<(PathBuf, Vec<u8>)> =
                     Vec::with_capacity(loose_only_nodes.len());
@@ -1580,10 +1594,10 @@ impl ContentObjectStore {
                     extra_nodes.push(Self::stored_node(node));
                     headers.push(NodeHeader {
                         id: node.id.clone(),
-                        module: node.module.clone(),
+                        module: node.module.to_string(),
                         name: node.name.clone(),
                         kind: node.kind.clone(),
-                        language: node.language.clone(),
+                        language: node.language.to_string(),
                         contract_hash: hash_contract(&node.contract),
                         blob_hash,
                     });
@@ -1613,6 +1627,7 @@ impl ContentObjectStore {
                     .then_some(written_pack.direct_layout);
                 return Ok(NodeBlobBatchResult {
                     headers,
+                    compact_hashes,
                     serialized_nodes: Vec::new(),
                     pack_ref,
                     direct_pack_layout,
@@ -1668,10 +1683,10 @@ impl ContentObjectStore {
                                     let blob_hash = hex::encode(sha_bytes);
                                     let header = NodeHeader {
                                         id: node.id.clone(),
-                                        module: node.module.clone(),
+                                        module: node.module.to_string(),
                                         name: node.name.clone(),
                                         kind: node.kind.clone(),
-                                        language: node.language.clone(),
+                                        language: node.language.to_string(),
                                         contract_hash: hash_contract(&node.contract),
                                         blob_hash,
                                     };
@@ -1713,7 +1728,7 @@ impl ContentObjectStore {
                     let node = nodes[idx];
                     let is_secret = node.is_confidential() || node.kind.is_secret();
                     if !is_secret {
-                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes) {
+                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes)? {
                             covering_packs.insert(pack.pack_id.clone());
                             deduplicated_blobs += 1;
                             headers.push(header);
@@ -1744,8 +1759,11 @@ impl ContentObjectStore {
             }
 
             if new_public_nodes.len() >= PACK_OBJECT_THRESHOLD {
-                let written_pack =
-                    build_and_write_object_pack(&self.packs_dir, &new_public_nodes)?;
+                let written_pack = build_and_write_object_pack(
+                    &self.packs_dir,
+                    &new_public_nodes,
+                    PackHeaderMode::None,
+                )?;
                 covering_packs.insert(written_pack.pack_id);
                 new_blobs_written += written_pack.entry_count;
                 bytes_written += written_pack.bytes_written;
@@ -1788,6 +1806,7 @@ impl ContentObjectStore {
             });
             return Ok(NodeBlobBatchResult {
                 headers,
+                compact_hashes: Vec::new(),
                 serialized_nodes: Vec::new(),
                 pack_ref,
                 direct_pack_layout: None,
@@ -1824,7 +1843,10 @@ impl ContentObjectStore {
             let exists_in_pack = !(node.is_confidential() || node.kind.is_secret())
                 && catalog_guard
                     .as_ref()
-                    .is_some_and(|c| c.contains_hash(&sha_bytes));
+                    .map(|c| c.find_pack_for_hash(&sha_bytes))
+                    .transpose()?
+                    .flatten()
+                    .is_some();
             let needs_write = !exists_in_pack
                 && !queued_paths.contains(&json_path)
                 && !loose_exists_on_disk(&blob_hash, &json_path);
@@ -1851,10 +1873,10 @@ impl ContentObjectStore {
 
             headers.push(NodeHeader {
                 id: node.id.clone(),
-                module: node.module.clone(),
+                module: node.module.to_string(),
                 name: node.name.clone(),
                 kind: node.kind.clone(),
-                language: node.language.clone(),
+                language: node.language.to_string(),
                 contract_hash: hash_contract(&node.contract),
                 blob_hash,
             });
@@ -1877,6 +1899,7 @@ impl ContentObjectStore {
 
         Ok(NodeBlobBatchResult {
             headers,
+            compact_hashes: Vec::new(),
             serialized_nodes,
             pack_ref: None,
             direct_pack_layout: None,
@@ -2000,7 +2023,7 @@ impl ContentObjectStore {
         let mut extra_nodes = Vec::new();
         for (id, header) in &checkpoint.node_headers {
             let hash_bytes = decode_sha384_hex(&header.blob_hash)?;
-            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes) {
+            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes)? {
                 packs.insert(pack.pack_id.clone());
             } else if let Some(node) = graph.get_node(id) {
                 extra_nodes.push(Self::stored_node(node));
@@ -2455,7 +2478,8 @@ impl ContentObjectStore {
                                 removed.push(id.clone());
                             }
                         }
-                        let batch = self.put_node_blobs_batch_locked(&upserted_refs, false, None)?;
+                        let batch =
+                            self.put_node_blobs_batch_locked(&upserted_refs, false, None, false)?;
                         let new_blobs_written = batch.new_blobs_written;
                         let mut bytes_written = batch.bytes_written;
                         for header in batch.headers {
@@ -2517,6 +2541,8 @@ impl ContentObjectStore {
             && !graph.has_restricted_nodes()
             && !graph.has_secret_nodes();
 
+        let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
+        let prefer_compact_headers = !retain_full_headers && all_nodes.len() >= PACK_OBJECT_THRESHOLD;
         let (batch_res, prepared_kgraph) = if should_prebuild_kgraph {
             std::thread::scope(|scope| {
                 let merkle_ref = merkle_root_hex.as_str();
@@ -2526,9 +2552,12 @@ impl ContentObjectStore {
                     )
                 });
                 let t_blobs = std::time::Instant::now();
-                let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
-                let batch =
-                    self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex));
+                let batch = self.put_node_blobs_batch_locked(
+                    &all_nodes,
+                    true,
+                    Some(&merkle_root_hex),
+                    prefer_compact_headers,
+                );
                 ket_core::startup_profile_span(
                     "checkpoint.put_node_blobs",
                     t_blobs,
@@ -2539,8 +2568,12 @@ impl ContentObjectStore {
             })
         } else {
             let t_blobs = std::time::Instant::now();
-            let all_nodes: Vec<&SemanticNode> = graph.nodes.values().collect();
-            let batch = self.put_node_blobs_batch_locked(&all_nodes, true, Some(&merkle_root_hex));
+            let batch = self.put_node_blobs_batch_locked(
+                &all_nodes,
+                true,
+                Some(&merkle_root_hex),
+                prefer_compact_headers,
+            );
             ket_core::startup_profile_span(
                 "checkpoint.put_node_blobs",
                 t_blobs,
@@ -2553,7 +2586,6 @@ impl ContentObjectStore {
         let deduplicated_blobs = batch.deduplicated_blobs;
         let mut bytes_written = batch.bytes_written;
         let t_manifest = std::time::Instant::now();
-        batch.headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
 
         let checkpoint_shell = FrontierCheckpoint {
             frontier_id: frontier_id.to_string(),
@@ -2567,20 +2599,58 @@ impl ContentObjectStore {
             delta_packs: Vec::new(),
             removed_node_ids: Vec::new(),
         };
-        let encoded_bytes: Vec<u8> = if batch.headers.len() >= PACK_OBJECT_THRESHOLD {
-            if let Some(compact) = encode_compact_checkpoint(&checkpoint_shell, &batch.headers)? {
-                compact
+        let encoded_bytes: Vec<u8> = if batch.compact_hashes.is_empty() {
+            batch.headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            if batch.headers.len() >= PACK_OBJECT_THRESHOLD {
+                if let Some(compact) = encode_compact_checkpoint(&checkpoint_shell, &batch.headers)?
+                {
+                    compact
+                } else {
+                    Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &batch.headers)?
+                        .into_bytes()
+                }
             } else {
-                Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &batch.headers)?
-                    .into_bytes()
+                let mut full_cp = checkpoint_shell.clone();
+                for header in &batch.headers {
+                    full_cp.node_headers.insert(header.id.clone(), header.clone());
+                }
+                schema::encode(&full_cp)?.into_bytes()
             }
         } else {
-            let mut full_cp = checkpoint_shell.clone();
-            for header in &batch.headers {
-                full_cp.node_headers.insert(header.id.clone(), header.clone());
+            let mut sorted_inputs: Vec<CompactHeaderInput<'_>> = batch
+                .compact_hashes
+                .iter()
+                .map(|entry| CompactHeaderInput {
+                    node: all_nodes[entry.node_idx],
+                    contract_sha384: entry.contract_sha384,
+                    blob_sha384: entry.blob_sha384,
+                })
+                .collect();
+            sorted_inputs.sort_unstable_by(|a, b| a.node.id.as_str().cmp(b.node.id.as_str()));
+            if let Some(compact) =
+                encode_compact_checkpoint_from_nodes(&checkpoint_shell, &sorted_inputs)?
+            {
+                drop(sorted_inputs);
+                drop(batch.compact_hashes);
+                compact
+            } else {
+                let fallback_headers: Vec<NodeHeader> = sorted_inputs
+                    .iter()
+                    .map(|item| NodeHeader {
+                        id: item.node.id.clone(),
+                        module: item.node.module.to_string(),
+                        name: item.node.name.clone(),
+                        kind: item.node.kind.clone(),
+                        language: item.node.language.to_string(),
+                        contract_hash: hex::encode(item.contract_sha384),
+                        blob_hash: hex::encode(item.blob_sha384),
+                    })
+                    .collect();
+                Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &fallback_headers)?
+                    .into_bytes()
             }
-            schema::encode(&full_cp)?.into_bytes()
         };
+        drop(all_nodes);
         let node_headers = if retain_full_headers {
             let mut map = BTreeMap::new();
             for header in batch.headers {
@@ -2741,7 +2811,8 @@ impl ContentObjectStore {
                             removed.push(id.clone());
                         }
                     }
-                    let batch = self.put_node_blobs_batch_locked(&upserted_refs, false, None)?;
+                    let batch =
+                        self.put_node_blobs_batch_locked(&upserted_refs, false, None, false)?;
                     let new_blobs_written = batch.new_blobs_written;
                     let mut bytes_written = batch.bytes_written;
                     for header in batch.headers {

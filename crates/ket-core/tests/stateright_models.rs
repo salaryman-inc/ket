@@ -14,10 +14,10 @@ use std::hash::{Hash, Hasher};
 fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "ts".to_string(),
+        language: "ts".into(),
         file_path: None,
         directive: None,
         order_rank: None,
@@ -32,7 +32,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         },
         body: body.to_string(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],

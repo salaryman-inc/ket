@@ -935,7 +935,7 @@ impl Snapshot {
             let prev = previous.graph.get_node_arc(&nid);
             if let Some(node) = curr.as_deref() {
                 scope.changed_node_ids.insert(nid);
-                scope.touched_modules.insert(node.module.clone());
+                scope.touched_modules.insert(node.module.to_string());
                 scope
                     .touched_symbols
                     .insert(format!("{}::{}", node.module, node.name));
@@ -950,7 +950,7 @@ impl Snapshot {
                 scope.removed_node_ids.insert(nid);
             }
             if let Some(old) = prev {
-                scope.touched_modules.insert(old.module.clone());
+                scope.touched_modules.insert(old.module.to_string());
                 scope
                     .touched_symbols
                     .insert(format!("{}::{}", old.module, old.name));
@@ -1473,6 +1473,10 @@ impl Snapshot {
         (String, Option<ket_crypto::CertDecision>),
     > {
         self.authority.resolve_actor_policy(actor_id, cert_val)
+    }
+
+    pub(super) fn capture_notice_certificate(&self, args: &mut Value) {
+        self.authority.capture_notice_certificate(args);
     }
 
     pub(super) fn resolve_actor_policy_from_args(

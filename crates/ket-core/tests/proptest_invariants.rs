@@ -12,10 +12,10 @@ use std::collections::BTreeSet;
 fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind: NodeKind::Function,
         name: name.to_string(),
-        language: "ts".to_string(),
+        language: "ts".into(),
         file_path: None,
         directive: None,
         order_rank: None,
@@ -30,7 +30,7 @@ fn make_fn(id: &str, module: &str, name: &str, body: &str) -> SemanticNode {
         },
         body: body.to_string(),
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
         span_indexed: false,
         assumptions: vec![],
@@ -338,7 +338,7 @@ proptest! {
                 node_id: "n0".to_string(),
                 new_body: bodies[3].clone(),
                 new_edges: vec![Edge {
-                    to: "n1".to_string(),
+                    to: "n1".into(),
                     kind: EdgeKind::Calls,
                 }],
                 new_symbol_spans: None,
@@ -514,7 +514,7 @@ proptest! {
         );
         if add_calls_removed {
             new_node.edges.push(Edge {
-                to: remove_target.clone(),
+                to: remove_target.as_str().into(),
                 kind: EdgeKind::Calls,
             });
         }

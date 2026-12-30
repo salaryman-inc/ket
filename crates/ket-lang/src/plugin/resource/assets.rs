@@ -98,7 +98,7 @@ pub(super) fn link(
                 out.added_edges.push((
                     n.id.clone(),
                     Edge {
-                        to: target.id.clone(),
+                        to: target.id.as_str().into(),
                         kind: EdgeKind::UsesResource,
                     },
                 ));
@@ -295,9 +295,17 @@ pub fn plan_media_moves(
                 };
                 Some(target + &s[path.len()..])
             };
-            for import in &mut node.external_imports {
-                if let Some(next) = rewrite(&import.specifier) {
-                    import.specifier = next;
+            if !node.external_imports.is_empty() {
+                let mut rewritten_imports = node.external_imports.to_vec();
+                let mut did_rewrite = false;
+                for import in &mut rewritten_imports {
+                    if let Some(next) = rewrite(&import.specifier) {
+                        import.specifier = next.into();
+                        did_rewrite = true;
+                    }
+                }
+                if did_rewrite {
+                    node.external_imports = rewritten_imports.into();
                 }
             }
             let body = node.body.clone();

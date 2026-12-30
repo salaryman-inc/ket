@@ -349,6 +349,21 @@ impl ReadAuthoritySnapshot {
         }
     }
 
+    /// Retain only the credential, never its old permissions. First-time signer
+    /// registration can change the authority fingerprint during a submission.
+    pub(crate) fn capture_notice_certificate(&self, args: &mut Value) {
+        if !args["cert"].is_null() || args["certRef"].is_null() {
+            return;
+        }
+        let Ok((id, digest)) = parse_cert_ref(&args["certRef"]) else {
+            return;
+        };
+        if let Some((cert, _, _)) = self.verified_certs.get(&self.authority_fingerprint, id, digest) {
+            args["cert"] = serde_json::json!(cert);
+            args["certRef"] = Value::Null;
+        }
+    }
+
     pub(crate) fn resolve_actor_policy(
         &self,
         actor: &str,
@@ -818,7 +833,7 @@ impl KetWorkspaceServer {
             out.insert(target_id.to_string());
             if let GraphOp::AddNode { node } = op {
                 if let Some(ref fp) = node.file_path {
-                    out.insert(fp.clone());
+                    out.insert(fp.to_string());
                     out.insert(format!("suite:{fp}"));
                 }
                 if node.kind == NodeKind::Asset {
@@ -828,7 +843,7 @@ impl KetWorkspaceServer {
             }
             if let Some(node) = self.repo.graph.get_node(target_id) {
                 if let Some(ref fp) = node.file_path {
-                    out.insert(fp.clone());
+                    out.insert(fp.to_string());
                     out.insert(format!("suite:{fp}"));
                 }
                 if node.kind == NodeKind::Asset {

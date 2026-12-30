@@ -138,12 +138,12 @@ impl MarkdownProseResourceAdapter {
     fn make_doc_node(file_path: &str, format: ProseFormat, block_count: usize) -> SemanticNode {
         SemanticNode {
             id: markdown_doc_id(file_path),
-            module: markdown_module_name(file_path),
+            module: markdown_module_name(file_path).into(),
             kind: NodeKind::ResourceDocument,
             name: file_path.to_string(),
-            language: resource_language_for_adapter(RESOURCE_ADAPTER_MARKDOWN),
-            file_path: Some(file_path.to_string()),
-            directive: Some(format.as_str().to_string()),
+            language: resource_language_for_adapter(RESOURCE_ADAPTER_MARKDOWN).into(),
+            file_path: Some(file_path.into()),
+            directive: Some(format.as_str().into()),
             order_rank: Some(0),
             leading_trivia: None,
             previous_names: Vec::new(),
@@ -156,7 +156,7 @@ impl MarkdownProseResourceAdapter {
             },
             body: String::new(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -174,12 +174,12 @@ impl MarkdownProseResourceAdapter {
     ) -> SemanticNode {
         SemanticNode {
             id: markdown_block_id(file_path, &block.key),
-            module: markdown_module_name(file_path),
+            module: markdown_module_name(file_path).into(),
             kind: block.kind.clone(),
             name: block.key.clone(),
-            language: resource_language_for_adapter(RESOURCE_ADAPTER_MARKDOWN),
-            file_path: Some(file_path.to_string()),
-            directive: Some(format.as_str().to_string()),
+            language: resource_language_for_adapter(RESOURCE_ADAPTER_MARKDOWN).into(),
+            file_path: Some(file_path.into()),
+            directive: Some(format.as_str().into()),
             order_rank: Some(block.order_rank),
             leading_trivia: None,
             previous_names: Vec::new(),
@@ -192,7 +192,7 @@ impl MarkdownProseResourceAdapter {
             },
             body: block.body.clone(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: Vec::new(),
             span_indexed: true,
             assumptions: Vec::new(),
@@ -1288,7 +1288,7 @@ fn populate_block_links_and_edges(
             if let Some(sym_id) = idx.resolve_symbol(&token) {
                 if sym_id != &node.id && seen_edges.insert((sym_id.clone(), EdgeKind::References)) {
                     node.edges.push(Edge {
-                        to: sym_id.clone(),
+                        to: sym_id.as_str().into(),
                         kind: EdgeKind::References,
                     });
                 }
@@ -1302,7 +1302,7 @@ fn populate_block_links_and_edges(
                         && seen_edges.insert((target_id.clone(), EdgeKind::UsesResource))
                     {
                         node.edges.push(Edge {
-                            to: target_id.clone(),
+                            to: target_id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         });
                     }
@@ -1310,7 +1310,7 @@ fn populate_block_links_and_edges(
                         start: link.path_start,
                         end: link.path_end,
                         target: SymbolRefTarget::Node {
-                            node_id: target_id.clone(),
+                            node_id: target_id.as_str().into(),
                         },
                         kind: SymbolSpanKind::Reference,
                         binding_mode: SpanBindingMode::Direct,
@@ -1322,7 +1322,7 @@ fn populate_block_links_and_edges(
             if let Some(sym_id) = idx.resolve_symbol(&mention) {
                 if sym_id != &node.id && seen_edges.insert((sym_id.clone(), EdgeKind::References)) {
                     node.edges.push(Edge {
-                        to: sym_id.clone(),
+                        to: sym_id.as_str().into(),
                         kind: EdgeKind::References,
                     });
                 }
@@ -1404,7 +1404,7 @@ pub fn bind_markdown_links_in_graph(graph: &mut SemanticGraph) -> usize {
                             && seen.insert((sym_id.clone(), EdgeKind::References))
                         {
                             new_edges.push(Edge {
-                                to: sym_id.clone(),
+                                to: sym_id.as_str().into(),
                                 kind: EdgeKind::References,
                             });
                             bound_count += 1;
@@ -1419,7 +1419,7 @@ pub fn bind_markdown_links_in_graph(graph: &mut SemanticGraph) -> usize {
                                 && seen.insert((target_id.clone(), EdgeKind::UsesResource))
                             {
                                 new_edges.push(Edge {
-                                    to: target_id.clone(),
+                                    to: target_id.as_str().into(),
                                     kind: EdgeKind::UsesResource,
                                 });
                                 bound_count += 1;
@@ -1428,7 +1428,7 @@ pub fn bind_markdown_links_in_graph(graph: &mut SemanticGraph) -> usize {
                                 start: link.path_start,
                                 end: link.path_end,
                                 target: SymbolRefTarget::Node {
-                                    node_id: target_id.clone(),
+                                    node_id: target_id.as_str().into(),
                                 },
                                 kind: SymbolSpanKind::Reference,
                                 binding_mode: SpanBindingMode::Direct,
@@ -1442,7 +1442,7 @@ pub fn bind_markdown_links_in_graph(graph: &mut SemanticGraph) -> usize {
                             && seen.insert((sym_id.clone(), EdgeKind::References))
                         {
                             new_edges.push(Edge {
-                                to: sym_id.clone(),
+                                to: sym_id.as_str().into(),
                                 kind: EdgeKind::References,
                             });
                             bound_count += 1;
@@ -1547,7 +1547,7 @@ pub fn extract_markdown_link_edges(graph: &SemanticGraph) -> PolyglotResourceLin
                             out.added_edges.push((
                                 node.id.clone(),
                                 Edge {
-                                    to: target_id.clone(),
+                                    to: target_id.as_str().into(),
                                     kind: EdgeKind::UsesResource,
                                 },
                             ));
@@ -1564,7 +1564,7 @@ pub fn extract_markdown_link_edges(graph: &SemanticGraph) -> PolyglotResourceLin
                     out.added_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: sym_id.clone(),
+                            to: sym_id.as_str().into(),
                             kind: EdgeKind::References,
                         },
                     ));

@@ -347,7 +347,7 @@ fn build_leak_gate_context(
         if level.is_restricted_target() {
             ctx.opaque_tokens.insert(node.id.clone());
             if let Some(ref fp) = node.file_path {
-                ctx.opaque_paths.insert(fp.clone());
+                ctx.opaque_paths.insert(fp.to_string());
             }
         }
         if let Some(ref conf) = node.confidentiality {
@@ -419,10 +419,10 @@ fn build_leak_gate_context(
                                         ctx.opaque_tokens.insert(plain.name.clone());
                                     }
                                     if plain.module.len() >= 3 {
-                                        ctx.opaque_tokens.insert(plain.module.clone());
+                                        ctx.opaque_tokens.insert(plain.module.to_string());
                                     }
                                     if let Some(ref fp) = plain.file_path {
-                                        ctx.opaque_paths.insert(fp.clone());
+                                        ctx.opaque_paths.insert(fp.to_string());
                                     }
                                     let trimmed = plain.body.trim();
                                     if trimmed.len() >= 12 {

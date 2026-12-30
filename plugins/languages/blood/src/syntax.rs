@@ -67,7 +67,7 @@ fn effects(t: &[Token<'_>]) -> Vec<Edge> {
             };
             let edge = Edge {
                 kind,
-                to: format!("effect:{key}:{path}"),
+                to: ket_core::SharedStr::from(format!("effect:{key}:{path}")),
             };
             if !edges.contains(&edge) {
                 edges.push(edge);
@@ -152,7 +152,7 @@ pub(super) fn parse(module: &str, file: &str, source: &str) -> Result<Vec<Semant
             .collect::<Vec<_>>()
             .join(" ");
         if role == "namespace" {
-            scope = Some(id.clone());
+            scope = Some(ket_core::SharedStr::new(&id));
         }
         nodes.push(SemanticNode {
             id,
@@ -173,7 +173,7 @@ pub(super) fn parse(module: &str, file: &str, source: &str) -> Result<Vec<Semant
             },
             body: source[start..end].into(),
             edges: effects(&t[first..last]),
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: spans,
             span_indexed: true,
             assumptions: vec![],

@@ -55,7 +55,10 @@ pub fn project_asset_nodes(graph: &SemanticGraph) -> Vec<ProjectedAsset> {
         .filter(|n| n.kind == NodeKind::Asset && crate::binary_asset_digest(n).is_none())
         .map(|n| ProjectedAsset {
             node_id: n.id.clone(),
-            file_path: n.file_path.clone().unwrap_or_else(|| n.name.clone()),
+            file_path: n
+                .file_path
+                .as_deref()
+                .map_or_else(|| n.name.clone(), str::to_owned),
             content: if n.is_span_indexed() {
                 n.body.clone()
             } else {

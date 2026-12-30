@@ -208,9 +208,11 @@ fn restricted_edges_missing_handler_and_missing_history() {
     public
         .edges
         .push(serde_json::from_value(json!({"to":"classified","kind":"calls"})).unwrap());
-    public
-        .external_imports
-        .push(serde_json::from_value(json!({"specifier":"classified","clause":"body"})).unwrap());
+    public.external_imports = vec![serde_json::from_value(
+        json!({"specifier":"classified","clause":"body"}),
+    )
+    .unwrap()]
+    .into();
     let tracks = TrackManager::new(SemanticGraph::new([public, node("classified")]));
     let mut policy = CapabilityPolicy::operator_full();
     policy.allowed_read_modules = vec!["public".into()];
@@ -233,11 +235,12 @@ fn restricted_edges_missing_handler_and_missing_history() {
 fn importer(path: &str, spec: &str) -> SemanticNode {
     let mut n = node("consumer");
     n.file_path = Some(path.into());
-    n.external_imports.push(ket_core::ExternalImport {
+    n.external_imports = vec![ket_core::ExternalImport {
         specifier: spec.into(),
         clause: "do not expose".into(),
         is_type_only: false,
-    });
+    }]
+    .into();
     n
 }
 

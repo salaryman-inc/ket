@@ -307,8 +307,8 @@ fn inverse(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, 
             },
             GraphOp::MoveNode { .. } => GraphOp::MoveNode {
                 node_id,
-                target_module: old.module.clone(),
-                target_file_path: old.file_path.clone(),
+                target_module: old.module.to_string(),
+                target_file_path: old.file_path.as_deref().map(str::to_owned),
             },
             GraphOp::MutateBody { .. } => GraphOp::MutateBody {
                 node_id,

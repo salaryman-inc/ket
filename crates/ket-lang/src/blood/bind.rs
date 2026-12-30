@@ -2,7 +2,7 @@
 use super::syntax::{ident, lex, word, Token};
 use ket_core::{EdgeKind, NodeKind, SemanticGraph, SemanticNode, SpanBindingMode, SymbolSpanKind};
 pub fn namespace(n: &SemanticNode) -> bool {
-    n.directive.as_ref() == Some(&n.id)
+    n.directive.as_deref() == Some(n.id.as_str())
 }
 pub fn moved(n: &SemanticNode) -> bool {
     !n.id.starts_with(&format!("blood:{}:", n.module))

@@ -2,8 +2,8 @@
 //! code-module confidentiality envelopes (`BodyOnly` and `OpaqueScope`).
 
 use crate::types::{
-    ActorId, Assumption, BlobRef, Contract, Edge, ExternalImport, ModuleName, NodeId, NodeKind,
-    PatchId, SemanticNode, SourceLayout, SymbolSpanRef,
+    ActorId, Assumption, BlobRef, Contract, Edge, NodeId, NodeKind, PatchId, SemanticNode,
+    SourceLayout, SymbolSpanRef,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
@@ -105,14 +105,14 @@ pub struct BodyOnlyPlaintext {
 #[serde(rename_all = "camelCase")]
 pub struct OpaqueNodePlaintext {
     pub id: NodeId,
-    pub module: ModuleName,
+    pub module: crate::SharedStr,
     pub kind: NodeKind,
     pub name: String,
-    pub language: String,
+    pub language: crate::SharedStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+    pub file_path: Option<crate::SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directive: Option<String>,
+    pub directive: Option<crate::SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_rank: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,8 +128,8 @@ pub struct OpaqueNodePlaintext {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<Edge>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_imports: Vec<ExternalImport>,
+    #[serde(default, skip_serializing_if = "crate::SharedExternalImports::is_empty")]
+    pub external_imports: crate::SharedExternalImports,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_spans: Vec<SymbolSpanRef>,
     #[serde(default)]
@@ -544,10 +544,10 @@ impl SecretMetadata {
         let body = self.canonical_body()?;
         Ok(SemanticNode {
             id,
-            module: SECRETS_MODULE.to_string(),
+            module: crate::SharedStr::new(SECRETS_MODULE),
             kind: NodeKind::Secret,
             name: self.key_name.clone(),
-            language: SECRETS_LANGUAGE.to_string(),
+            language: crate::SharedStr::new(SECRETS_LANGUAGE),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -558,7 +558,7 @@ impl SecretMetadata {
             contract,
             body,
             edges: vec![],
-            external_imports: vec![],
+            external_imports: crate::SharedExternalImports::empty(),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],

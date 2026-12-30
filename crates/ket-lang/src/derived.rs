@@ -129,9 +129,8 @@ pub fn contracts(graph: &SemanticGraph) -> Result<BTreeMap<NodeId, DerivedFrom>,
             .values()
             .filter(|n| n.kind == NodeKind::Asset || n.kind.is_resource_semantic())
             .filter(|n| {
-                d.recipe
-                    .sources
-                    .contains(n.file_path.as_ref().unwrap_or(&n.name))
+                let path = n.file_path.as_deref().unwrap_or(n.name.as_str());
+                d.recipe.sources.iter().any(|s| s == path)
             })
             .map(|n| n.id.clone())
             .collect();
@@ -163,7 +162,7 @@ pub(crate) fn relink(graph: &mut SemanticGraph) -> Result<(), String> {
         if let Some(d) = desired.get(&node.id) {
             next.edges.extend(d.source_node_ids.iter().map(|to| Edge {
                 kind: EdgeKind::DerivedFrom,
-                to: to.clone(),
+                to: to.into(),
             }));
         }
         if next.edges != node.edges {

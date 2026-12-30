@@ -9,7 +9,7 @@
 //! entire file with a trailing `SHA-384` digest and fail-closed `schemaVersion` header.
 
 use crate::object_store::{FrontierCheckpoint, NodeHeader};
-use ket_core::{NodeId, NodeKind};
+use ket_core::{NodeId, NodeKind, SemanticNode};
 use ket_crypto::{fast_sha384, schema};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -280,6 +280,132 @@ fn read_len_prefixed_str<'a>(src: &'a [u8], pos: &mut usize) -> Result<&'a str, 
         .map_err(|e| format!("Invalid UTF-8 in compact checkpoint block: {e}"))
 }
 
+/// Borrowed node metadata and precomputed binary hashes for zero-copy `KETCP1` encoding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactHeaderInput<'a> {
+    pub(crate) node: &'a SemanticNode,
+    pub(crate) contract_sha384: [u8; 48],
+    pub(crate) blob_sha384: [u8; 48],
+}
+
+fn encode_compact_block_from_inputs(
+    slice: &[CompactHeaderInput<'_>],
+) -> Result<EncodedCompactBlock, String> {
+    let mut modules: Vec<&str> = Vec::new();
+    let mut module_map: HashMap<&str, u32> = HashMap::new();
+    let mut langs: Vec<&str> = Vec::new();
+    let mut lang_map: HashMap<&str, u32> = HashMap::new();
+
+    let mut hashes_raw = Vec::with_capacity(slice.len() * HASH_PAIR_LEN);
+    let mut entry_meta: Vec<(&str, &str, u32, u32, u8)> = Vec::with_capacity(slice.len());
+
+    for item in slice {
+        let node = item.node;
+        hashes_raw.extend_from_slice(&item.contract_sha384);
+        hashes_raw.extend_from_slice(&item.blob_sha384);
+
+        let mod_idx = if let Some(&idx) = module_map.get(node.module.as_str()) {
+            idx
+        } else {
+            let idx = u32::try_from(modules.len())
+                .map_err(|_| "Compact checkpoint module table overflow".to_string())?;
+            modules.push(node.module.as_str());
+            module_map.insert(node.module.as_str(), idx);
+            idx
+        };
+        let lang_idx = if let Some(&idx) = lang_map.get(node.language.as_str()) {
+            idx
+        } else {
+            let idx = u32::try_from(langs.len())
+                .map_err(|_| "Compact checkpoint language table overflow".to_string())?;
+            langs.push(node.language.as_str());
+            lang_map.insert(node.language.as_str(), idx);
+            idx
+        };
+        entry_meta.push((
+            node.id.as_str(),
+            node.name.as_str(),
+            mod_idx,
+            lang_idx,
+            node_kind_to_tag(&node.kind),
+        ));
+    }
+
+    let mut meta_raw = Vec::with_capacity(slice.len() * 64 + 1024);
+    meta_raw.extend_from_slice(&(modules.len() as u32).to_le_bytes());
+    for m in &modules {
+        push_len_prefixed(&mut meta_raw, m)?;
+    }
+    meta_raw.extend_from_slice(&(langs.len() as u32).to_le_bytes());
+    for l in &langs {
+        push_len_prefixed(&mut meta_raw, l)?;
+    }
+    meta_raw.extend_from_slice(&(entry_meta.len() as u32).to_le_bytes());
+    for (id, name, mod_idx, lang_idx, kind_tag) in entry_meta {
+        push_len_prefixed(&mut meta_raw, id)?;
+        push_len_prefixed(&mut meta_raw, name)?;
+        meta_raw.extend_from_slice(&mod_idx.to_le_bytes());
+        meta_raw.extend_from_slice(&lang_idx.to_le_bytes());
+        meta_raw.push(kind_tag);
+    }
+
+    if meta_raw.len() > MAX_UNCOMPRESSED_BLOCK_META_BYTES {
+        return Err("Compact checkpoint metadata block exceeds maximum size".into());
+    }
+    let meta_uncompressed_len = u32::try_from(meta_raw.len())
+        .map_err(|_| "Compact checkpoint block length overflow".to_string())?;
+    let meta_compressed = ket_lang::zstd_compress_block(&meta_raw, ZSTD_LEVEL)
+        .map_err(|e| format!("Compact checkpoint zstd compress: {e}"))?;
+    let entry_count = u32::try_from(slice.len())
+        .map_err(|_| "Compact checkpoint entry count overflow".to_string())?;
+
+    Ok(EncodedCompactBlock {
+        meta_compressed,
+        meta_uncompressed_len,
+        hashes_raw,
+        entry_count,
+    })
+}
+
+fn assemble_compact_checkpoint_bytes(
+    meta_json: &str,
+    header_count: usize,
+    blocks: &[EncodedCompactBlock],
+) -> Vec<u8> {
+    let block_count = blocks.len();
+    let payload_size: usize = blocks
+        .iter()
+        .map(|b| b.meta_compressed.len() + b.hashes_raw.len())
+        .sum();
+    let total_size =
+        HEADER_LEN + meta_json.len() + block_count * BLOCK_META_LEN + payload_size + FOOTER_LEN;
+
+    let mut buf = Vec::with_capacity(total_size);
+    buf.extend_from_slice(COMPACT_CP_MAGIC);
+    buf.extend_from_slice(&COMPACT_CP_SCHEMA_VERSION.to_le_bytes());
+    buf.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
+    buf.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(header_count as u32).to_le_bytes());
+    buf.extend_from_slice(&(block_count as u32).to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(meta_json.as_bytes());
+
+    for block in blocks {
+        buf.extend_from_slice(&(block.meta_compressed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&block.meta_uncompressed_len.to_le_bytes());
+        buf.extend_from_slice(&block.entry_count.to_le_bytes());
+    }
+    for block in blocks {
+        buf.extend_from_slice(&block.meta_compressed);
+        buf.extend_from_slice(&block.hashes_raw);
+    }
+
+    let digest = fast_sha384(&buf);
+    buf.extend_from_slice(&digest);
+    buf.extend_from_slice(COMPACT_CP_FOOTER_MAGIC);
+    buf
+}
+
 fn encode_compact_block(slice: &[NodeHeader]) -> Result<Option<EncodedCompactBlock>, String> {
     let mut modules: Vec<&str> = Vec::new();
     let mut module_map: HashMap<&str, u32> = HashMap::new();
@@ -528,38 +654,83 @@ pub(crate) fn encode_compact_checkpoint(
         return Ok(None);
     };
 
-    let block_count = blocks.len();
-    let payload_size: usize = blocks
-        .iter()
-        .map(|b| b.meta_compressed.len() + b.hashes_raw.len())
-        .sum();
-    let total_size =
-        HEADER_LEN + meta_json.len() + block_count * BLOCK_META_LEN + payload_size + FOOTER_LEN;
+    Ok(Some(assemble_compact_checkpoint_bytes(
+        &meta_json,
+        sorted_headers.len(),
+        &blocks,
+    )))
+}
 
-    let mut buf = Vec::with_capacity(total_size);
-    buf.extend_from_slice(COMPACT_CP_MAGIC);
-    buf.extend_from_slice(&COMPACT_CP_SCHEMA_VERSION.to_le_bytes());
-    buf.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
-    buf.extend_from_slice(&(meta_json.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(sorted_headers.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(block_count as u32).to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(meta_json.as_bytes());
-
-    for block in &blocks {
-        buf.extend_from_slice(&(block.meta_compressed.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&block.meta_uncompressed_len.to_le_bytes());
-        buf.extend_from_slice(&block.entry_count.to_le_bytes());
+/// Encode a large full base [`FrontierCheckpoint`] directly from borrowed [`SemanticNode`]s
+/// and raw `SHA-384` digests without materializing intermediate [`NodeHeader`] strings.
+pub(crate) fn encode_compact_checkpoint_from_nodes(
+    checkpoint_shell: &FrontierCheckpoint,
+    sorted_entries: &[CompactHeaderInput<'_>],
+) -> Result<Option<Vec<u8>>, String> {
+    if checkpoint_shell.base_checkpoint.is_some() || sorted_entries.is_empty() {
+        return Ok(None);
     }
-    for block in &blocks {
-        buf.extend_from_slice(&block.meta_compressed);
-        buf.extend_from_slice(&block.hashes_raw);
+    let empty_cp = FrontierCheckpoint {
+        frontier_id: checkpoint_shell.frontier_id.clone(),
+        frontier_index: checkpoint_shell.frontier_index,
+        merkle_root_hex: checkpoint_shell.merkle_root_hex.clone(),
+        log_entry_count: checkpoint_shell.log_entry_count,
+        history_hash: checkpoint_shell.history_hash.clone(),
+        prefix_cache_sha512: checkpoint_shell.prefix_cache_sha512.clone(),
+        base_checkpoint: None,
+        delta_packs: Vec::new(),
+        removed_node_ids: Vec::new(),
+        node_headers: BTreeMap::new(),
+    };
+    let meta_json = schema::encode(&empty_cp)?;
+    if meta_json.len() > MAX_META_JSON_BYTES {
+        return Ok(None);
     }
 
-    let digest = fast_sha384(&buf);
-    buf.extend_from_slice(&digest);
-    buf.extend_from_slice(COMPACT_CP_FOOTER_MAGIC);
-    Ok(Some(buf))
+    let slices: Vec<&[CompactHeaderInput<'_>]> =
+        sorted_entries.chunks(TARGET_ENTRIES_PER_BLOCK).collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(MAX_COMPACT_WORKERS)
+        .min(slices.len());
+
+    let blocks: Vec<EncodedCompactBlock> = if workers <= 1 {
+        let mut out = Vec::with_capacity(slices.len());
+        for slice in &slices {
+            out.push(encode_compact_block_from_inputs(slice)?);
+        }
+        out
+    } else {
+        let chunk_size = slices.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = slices
+                .chunks(chunk_size)
+                .map(|worker_slices| {
+                    scope.spawn(move || {
+                        let mut part = Vec::with_capacity(worker_slices.len());
+                        for slice in worker_slices {
+                            part.push(encode_compact_block_from_inputs(slice)?);
+                        }
+                        Ok::<Vec<EncodedCompactBlock>, String>(part)
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(slices.len());
+            for handle in handles {
+                let part = handle
+                    .join()
+                    .map_err(|_| "Compact checkpoint encoder thread panicked".to_string())??;
+                all.extend(part);
+            }
+            Ok::<Vec<EncodedCompactBlock>, String>(all)
+        })?
+    };
+
+    Ok(Some(assemble_compact_checkpoint_bytes(
+        &meta_json,
+        sorted_entries.len(),
+        &blocks,
+    )))
 }
 
 /// Fast `O(1)` metadata-only reader for `KETCP1` checkpoint manifests.
@@ -774,4 +945,111 @@ pub(crate) fn try_read_compact_checkpoint_full(
     }
     let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_compact_checkpoint(path, &raw).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{hash_contract_bytes, Contract, SemanticNode, SharedExternalImports, SharedStr};
+
+    #[test]
+    fn direct_node_compact_checkpoint_matches_header_encoder_bit_for_bit() {
+        let mut nodes = Vec::new();
+        let mut inputs_storage = Vec::new();
+        for i in 0..128usize {
+            let module = format!("pkg__mod_{}", i / 8);
+            let node = SemanticNode {
+                id: format!("ts_fn_{module}_{i:04}"),
+                module: SharedStr::new(&module),
+                kind: if i % 3 == 0 {
+                    NodeKind::Type
+                } else {
+                    NodeKind::Function
+                },
+                name: format!("sym_{i:04}"),
+                language: SharedStr::new(if i % 2 == 0 { "ts" } else { "rs" }),
+                file_path: Some(SharedStr::from(format!("src/{module}.ts"))),
+                directive: None,
+                order_rank: Some(i as i64),
+                leading_trivia: None,
+                previous_names: Vec::new(),
+                exported: true,
+                is_default_export: false,
+                contract: Contract {
+                    signature: format!("export function sym_{i:04}(): void"),
+                    behavior_tags: vec!["pure".to_owned()],
+                    signature_spans: Vec::new(),
+                },
+                body: format!("export function sym_{i:04}(): void {{}}"),
+                edges: Vec::new(),
+                external_imports: SharedExternalImports::default(),
+                symbol_spans: Vec::new(),
+                span_indexed: false,
+                assumptions: Vec::new(),
+                blob_ref: None,
+                secret_metadata: None,
+                confidentiality: None,
+                source_layout: None,
+            };
+            let contract_sha384 = hash_contract_bytes(&node.contract);
+            let blob_sha384 = fast_sha384(node.body.as_bytes());
+            nodes.push(node);
+            inputs_storage.push((contract_sha384, blob_sha384));
+        }
+
+        let mut pairs: Vec<(usize, &str)> = nodes
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (idx, n.id.as_str()))
+            .collect();
+        pairs.sort_unstable_by(|a, b| a.1.cmp(b.1));
+
+        let sorted_inputs: Vec<CompactHeaderInput<'_>> = pairs
+            .iter()
+            .map(|&(idx, _)| CompactHeaderInput {
+                node: &nodes[idx],
+                contract_sha384: inputs_storage[idx].0,
+                blob_sha384: inputs_storage[idx].1,
+            })
+            .collect();
+        let sorted_headers: Vec<NodeHeader> = sorted_inputs
+            .iter()
+            .map(|item| NodeHeader {
+                id: item.node.id.clone(),
+                module: item.node.module.to_string(),
+                name: item.node.name.clone(),
+                kind: item.node.kind.clone(),
+                language: item.node.language.to_string(),
+                contract_hash: hex::encode(item.contract_sha384),
+                blob_hash: hex::encode(item.blob_sha384),
+            })
+            .collect();
+
+        let shell = FrontierCheckpoint {
+            frontier_id: "F0".to_owned(),
+            frontier_index: 0,
+            merkle_root_hex: "ab".repeat(64),
+            log_entry_count: 1,
+            node_headers: BTreeMap::new(),
+            history_hash: None,
+            prefix_cache_sha512: None,
+            base_checkpoint: None,
+            delta_packs: Vec::new(),
+            removed_node_ids: Vec::new(),
+        };
+
+        let bytes_via_headers = encode_compact_checkpoint(&shell, &sorted_headers)
+            .unwrap()
+            .unwrap();
+        let bytes_direct = encode_compact_checkpoint_from_nodes(&shell, &sorted_inputs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes_direct, bytes_via_headers);
+
+        let decoded = decode_compact_checkpoint(Path::new("F0.json"), &bytes_direct).unwrap();
+        assert_eq!(decoded.node_headers.len(), sorted_headers.len());
+        for h in &sorted_headers {
+            assert_eq!(decoded.node_headers.get(&h.id), Some(h));
+        }
+    }
 }

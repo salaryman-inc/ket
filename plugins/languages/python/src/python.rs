@@ -186,7 +186,7 @@ impl PythonStagedParse {
                     file_lookup.insert(imp.local_name.clone(), target.clone());
                     if rel.ends_with("__init__.py") {
                         reexport_edges.push(Edge {
-                            to: target.0.clone(),
+                            to: ket_core::SharedStr::new(&target.0),
                             kind: ket_core::EdgeKind::Reads,
                         });
                     }
@@ -201,8 +201,10 @@ impl PythonStagedParse {
                 }
             }
 
+            let shared_ext_imports = ket_core::SharedExternalImports::from(external_imports);
+            let shared_lang = ket_core::SharedStr::new("py");
             if defs.is_empty()
-                && (!external_imports.is_empty() || !reexport_edges.is_empty())
+                && (!shared_ext_imports.is_empty() || !reexport_edges.is_empty())
                 && rel.ends_with("__init__.py")
             {
                 let id = self
@@ -212,11 +214,11 @@ impl PythonStagedParse {
                     .unwrap_or_else(|| format!("py_pkg_{module}"));
                 per_file.push(vec![SemanticNode {
                     id,
-                    module,
+                    module: ket_core::SharedStr::from(module),
                     kind: NodeKind::Statement,
                     name: "__pkg_init__".to_string(),
-                    language: "py".to_string(),
-                    file_path: Some(rel),
+                    language: shared_lang,
+                    file_path: Some(ket_core::SharedStr::from(rel)),
                     directive: None,
                     order_rank: Some(100),
                     leading_trivia: None,
@@ -230,7 +232,7 @@ impl PythonStagedParse {
                     },
                     body: String::new(),
                     edges: reexport_edges,
-                    external_imports,
+                    external_imports: shared_ext_imports,
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
@@ -242,6 +244,8 @@ impl PythonStagedParse {
                 continue;
             }
 
+            let shared_module = ket_core::SharedStr::new(&module);
+            let shared_file_path = Some(ket_core::SharedStr::new(&rel));
             let mut attach_reexports = reexport_edges;
             let mut file_nodes = Vec::with_capacity(defs.len());
             for (idx, item) in defs.into_iter().enumerate() {
@@ -270,11 +274,11 @@ impl PythonStagedParse {
                     !(item.kind == NodeKind::Statement && item.name.starts_with("__stmt_"));
                 file_nodes.push(SemanticNode {
                     id,
-                    module: module.clone(),
+                    module: shared_module.clone(),
                     kind: item.kind,
                     name: item.name,
-                    language: "py".to_string(),
-                    file_path: Some(rel.clone()),
+                    language: shared_lang.clone(),
+                    file_path: shared_file_path.clone(),
                     directive: None,
                     order_rank: Some(item.order_rank),
                     leading_trivia: item.leading_trivia,
@@ -284,7 +288,7 @@ impl PythonStagedParse {
                     contract,
                     body: item.body,
                     edges,
-                    external_imports: external_imports.clone(),
+                    external_imports: shared_ext_imports.clone(),
                     symbol_spans,
                     span_indexed: true,
                     assumptions: vec![],
@@ -403,7 +407,7 @@ impl crate::Adapter for PythonLanguageAdapter {
             files_ingested: files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,
-            modules: modules.into_iter().collect(),
+            modules: modules.into_iter().map(|m| m.to_string()).collect(),
         })
     }
 
@@ -452,7 +456,7 @@ impl crate::Adapter for PythonLanguageAdapter {
                         .copied()
                         .find(|n| n.language == "py" && n.module == input.module)
                         .or_else(|| candidates.into_iter().find(|n| n.language == "py"));
-                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 },
             );
 
@@ -577,13 +581,18 @@ impl crate::Adapter for PythonLanguageAdapter {
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
-                        module: input.module.clone(),
+                        module: ket_core::SharedStr::new(&input.module),
                         kind: item.kind,
                         name: item.name,
-                        language: "py".to_string(),
+                        language: ket_core::SharedStr::new("py"),
                         file_path: sibling
                             .and_then(|s| s.file_path.clone())
-                            .or_else(|| Some(format!("{}.py", input.module.replace("__", "/")))),
+                            .or_else(|| {
+                                Some(ket_core::SharedStr::from(format!(
+                                    "{}.py",
+                                    input.module.replace("__", "/")
+                                )))
+                            }),
                         directive: None,
                         order_rank: None,
                         leading_trivia: item.leading_trivia,
@@ -593,7 +602,7 @@ impl crate::Adapter for PythonLanguageAdapter {
                         contract: new_contract,
                         body: item.body,
                         edges,
-                        external_imports,
+                        external_imports: ket_core::SharedExternalImports::from(external_imports),
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
@@ -638,7 +647,7 @@ impl crate::Adapter for PythonLanguageAdapter {
             py_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
             let exact_path = py_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| format!("{}.py", module.replace("__", "/")));
 
             let mut generated_imports = Vec::new();

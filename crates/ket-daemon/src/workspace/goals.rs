@@ -277,13 +277,13 @@ impl KetWorkspaceServer {
                 .iter()
                 .flat_map(|p| &p.mutates)
                 .filter_map(|op| match op {
-                    GraphOp::AddNode { node } => Some(node.module.clone()),
+                    GraphOp::AddNode { node } => Some(node.module.to_string()),
                     _ => self
                         .repo
                         .graph
                         .get_node(op.target_node_id())
                         .or_else(|| self.genesis_graph.get_node(op.target_node_id()))
-                        .map(|n| n.module.clone()),
+                        .map(|n| n.module.to_string()),
                 })
                 .collect();
         }

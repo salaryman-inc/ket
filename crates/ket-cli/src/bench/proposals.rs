@@ -120,7 +120,7 @@ fn build_fixture(
             if !local_idx.is_multiple_of(50) {
                 let dep = i - 1;
                 n.edges.push(Edge {
-                    to: format!("f{dep}"),
+                    to: ket_core::SharedStr::from(format!("f{dep}")),
                     kind: EdgeKind::Calls,
                 });
                 n.body = format!("pub fn @{{self}}() -> usize {{ @{{f{dep}}}() + 1 }}");
@@ -180,7 +180,7 @@ fn build_fixture(
                     100_000 + i
                 ),
                 vec![Edge {
-                    to: "f1".to_string(),
+                    to: ket_core::SharedStr::new("f1"),
                     kind: EdgeKind::Calls,
                 }],
                 vec![Assumption::Contract {

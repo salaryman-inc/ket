@@ -345,8 +345,8 @@ fn parse_rust_source_fallback(source: &str) -> ParsedRustFile {
             } else {
                 let root_crate = use_body.split("::").next().unwrap_or(use_body).trim();
                 out.external_imports.push(ExternalImport {
-                    specifier: root_crate.to_string(),
-                    clause: raw_item.to_string(),
+                    specifier: ket_core::SharedStr::new(root_crate),
+                    clause: ket_core::SharedStr::new(raw_item),
                     is_type_only: false,
                 });
             }
@@ -356,8 +356,8 @@ fn parse_rust_source_fallback(source: &str) -> ParsedRustFile {
         if after_pub.starts_with("mod ") && raw_item.ends_with(';') {
             pending_trivia.push(raw_item.to_owned());
             out.external_imports.push(ExternalImport {
-                specifier: "mod".to_owned(),
-                clause: pending_trivia.join("\n"),
+                specifier: ket_core::SharedStr::new("mod"),
+                clause: ket_core::SharedStr::from(pending_trivia.join("\n")),
                 is_type_only: false,
             });
             pending_trivia.clear();
@@ -672,6 +672,10 @@ impl RustStagedParse {
             }
         }
         let header_end_floor = parsed.header_end_floor;
+        let shared_module = ket_core::SharedStr::new(module);
+        let shared_lang = ket_core::SharedStr::new("rs");
+        let shared_file_path = Some(ket_core::SharedStr::new(rel));
+        let shared_ext_imports = ket_core::SharedExternalImports::from(parsed.external_imports);
         let mut nodes = Vec::with_capacity(parsed.items.len());
         let mut offsets = Vec::with_capacity(parsed.items.len());
         for (idx, item) in parsed.items.into_iter().enumerate() {
@@ -732,11 +736,11 @@ impl RustStagedParse {
 
             nodes.push(SemanticNode {
                 id: self_id,
-                module: module.to_owned(),
+                module: shared_module.clone(),
                 kind: item.kind,
                 name: item.name,
-                language: "rs".to_string(),
-                file_path: Some(rel.to_owned()),
+                language: shared_lang.clone(),
+                file_path: shared_file_path.clone(),
                 directive: None,
                 order_rank: Some(item.order_rank),
                 leading_trivia: item.leading_trivia,
@@ -746,7 +750,7 @@ impl RustStagedParse {
                 contract,
                 body: item.body,
                 edges,
-                external_imports: parsed.external_imports.clone(),
+                external_imports: shared_ext_imports.clone(),
                 symbol_spans,
                 span_indexed: true,
                 assumptions: vec![],
@@ -1111,7 +1115,7 @@ impl crate::Adapter for RustLanguageAdapter {
             files_ingested: files.len(),
             assets_ingested: 0,
             edges_resolved: total_edges,
-            modules: modules.into_iter().collect(),
+            modules: modules.into_iter().map(|m| m.to_string()).collect(),
         })
     }
 
@@ -1160,14 +1164,15 @@ impl crate::Adapter for RustLanguageAdapter {
                             n.language == "rs"
                                 && (n.module == mh || n.module.ends_with(&format!("__src__{mh}")))
                         });
-                        return matched.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()));
+                        return matched
+                            .map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()));
                     }
                     let chosen = candidates
                         .iter()
                         .copied()
                         .find(|n| n.language == "rs" && n.module == input.module)
                         .or_else(|| candidates.into_iter().find(|n| n.language == "rs"));
-                    chosen.map(|t| (t.id.clone(), t.module.clone(), t.kind.clone()))
+                    chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 },
             );
 
@@ -1348,14 +1353,14 @@ impl crate::Adapter for RustLanguageAdapter {
                     .into_iter()
                     .find(|n| n.language == "rs")
                     .and_then(|n| n.file_path.clone())
-                    .unwrap_or_else(|| format!("src/{}.rs", input.module));
+                    .unwrap_or_else(|| ket_core::SharedStr::from(format!("src/{}.rs", input.module)));
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
-                        module: input.module.clone(),
+                        module: ket_core::SharedStr::new(&input.module),
                         kind: item.kind,
                         name: item.name,
-                        language: "rs".to_string(),
+                        language: ket_core::SharedStr::new("rs"),
                         file_path: Some(sibling_fp),
                         directive: None,
                         order_rank: None,
@@ -1366,7 +1371,7 @@ impl crate::Adapter for RustLanguageAdapter {
                         contract: new_contract,
                         body: item.body,
                         edges,
-                        external_imports: vec![],
+                        external_imports: ket_core::SharedExternalImports::default(),
                         symbol_spans,
                         span_indexed: true,
                         assumptions: vec![],
@@ -1403,7 +1408,7 @@ impl crate::Adapter for RustLanguageAdapter {
             }
             let exact_path = rs_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| format!("src/{module}.rs"));
             if let Some(preserved_code) =
                 try_project_incremental_rust_module(graph, module, &exact_path, &rs_nodes)?
@@ -1421,7 +1426,7 @@ impl crate::Adapter for RustLanguageAdapter {
 
             let exact_path = rs_nodes
                 .iter()
-                .find_map(|n| n.file_path.clone())
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .unwrap_or_else(|| format!("src/{module}.rs"));
 
             let mut generated_imports = Vec::new();
@@ -1448,8 +1453,8 @@ impl crate::Adapter for RustLanguageAdapter {
             }
             for n in &rs_nodes {
                 for ei in &n.external_imports {
-                    if seen.insert(ei.clause.clone()) {
-                        generated_imports.push(ei.clause.clone());
+                    if seen.insert(ei.clause.to_string()) {
+                        generated_imports.push(ei.clause.to_string());
                     }
                 }
             }

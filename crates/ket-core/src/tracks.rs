@@ -944,14 +944,14 @@ fn compute_proposal_footprint(
             });
             match op {
                 GraphOp::AddNode { node } => {
-                    dep_modules.insert(node.module.clone());
+                    dep_modules.insert(node.module.as_str().to_owned());
                 }
                 GraphOp::MoveNode { target_module, .. } => {
                     dep_modules.insert(target_module.clone());
                 }
                 GraphOp::RenameSymbol { node_id, .. } => {
                     if let Some(node) = base_graph.and_then(|g| g.get_node(node_id)) {
-                        dep_modules.insert(node.module.clone());
+                        dep_modules.insert(node.module.as_str().to_owned());
                     } else if base_graph.is_none() {
                         force_recompute = true;
                     }
@@ -1017,10 +1017,10 @@ fn record_patch_delta_impact(
                     | GraphOp::RenameSymbol { .. }
                     | GraphOp::MoveNode { .. }
             ) {
-                impact.touched_modules.insert(old_node.module.clone());
+                impact.touched_modules.insert(old_node.module.as_str().to_owned());
             }
             for edge in &old_node.edges {
-                impact.referenced_nodes.insert(edge.to.clone());
+                impact.referenced_nodes.insert(edge.to.as_str().to_owned());
             }
             visit_node_refs(old_node, |r| {
                 impact.referenced_nodes.insert(r.to_string());
@@ -1034,7 +1034,7 @@ fn record_patch_delta_impact(
         });
         match op {
             GraphOp::AddNode { node } => {
-                impact.touched_modules.insert(node.module.clone());
+                impact.touched_modules.insert(node.module.as_str().to_owned());
             }
             GraphOp::MoveNode { target_module, .. } => {
                 impact.touched_modules.insert(target_module.clone());

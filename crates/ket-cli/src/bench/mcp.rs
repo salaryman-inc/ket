@@ -361,7 +361,7 @@ fn append_background_py_nodes(graph: &mut SemanticGraph, start_idx: usize, total
             format!("def @{{self}}() -> int:\n    return {i}")
         } else {
             edges.push(Edge {
-                to: format!("py_f{}", i - 1),
+                to: ket_core::SharedStr::from(format!("py_f{}", i - 1)),
                 kind: EdgeKind::Calls,
             });
             format!(
@@ -371,11 +371,11 @@ fn append_background_py_nodes(graph: &mut SemanticGraph, start_idx: usize, total
         };
         graph.upsert_node(SemanticNode {
             id: format!("py_f{i}"),
-            module: module.clone(),
+            module: ket_core::SharedStr::new(&module),
             kind: NodeKind::Function,
             name: format!("f{i}"),
             language: "py".into(),
-            file_path: Some(format!("{module}.py")),
+            file_path: Some(ket_core::SharedStr::from(format!("{module}.py"))),
             directive: None,
             order_rank: Some(i as i64),
             leading_trivia: None,
@@ -389,7 +389,7 @@ fn append_background_py_nodes(graph: &mut SemanticGraph, start_idx: usize, total
             },
             body,
             edges,
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: vec![],
             span_indexed: false,
             assumptions: vec![],

@@ -1398,10 +1398,10 @@ pub fn encrypt_opaque_node(
     let canonical_body = conf.canonical_body_json()?;
     Ok(SemanticNode {
         id: assigned_id,
-        module: OPAQUE_SCOPE_MODULE.to_string(),
+        module: OPAQUE_SCOPE_MODULE.into(),
         kind: NodeKind::Statement,
         name: format!("opaque_{digest_prefix}"),
-        language: OPAQUE_SCOPE_LANGUAGE.to_string(),
+        language: OPAQUE_SCOPE_LANGUAGE.into(),
         file_path: None,
         directive: None,
         order_rank: None,
@@ -1416,7 +1416,7 @@ pub fn encrypt_opaque_node(
         },
         body: canonical_body,
         edges: vec![],
-        external_imports: vec![],
+        external_imports: ket_core::SharedExternalImports::empty(),
         symbol_spans: vec![],
         span_indexed: true,
         assumptions: vec![],

@@ -79,7 +79,7 @@ impl Receipt {
         let represented = |nodes: &BTreeMap<String, SemanticNode>| {
             nodes
                 .values()
-                .filter_map(|n| n.file_path.clone())
+                .filter_map(|n| n.file_path.as_deref().map(str::to_owned))
                 .filter(|p| p != "ket.plugins")
                 .collect::<BTreeSet<_>>()
         };
@@ -87,7 +87,9 @@ impl Receipt {
             || represented(&added) != paths
             || graph.nodes.values().any(|n| {
                 !n.kind.is_polyglot_resource()
-                    && n.file_path.as_ref().is_some_and(|p| paths.contains(p))
+                    && n.file_path
+                        .as_deref()
+                        .is_some_and(|p| paths.contains(p))
                     && !removed.contains_key(&n.id)
             })
         {

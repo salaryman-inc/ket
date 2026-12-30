@@ -63,7 +63,7 @@ fn warm_edits_with_five_hundred_files() {
         let graph = a.ingest(&root).unwrap().graph;
         let node = graph.nodes.values().find(|n| n.name == "f0").unwrap();
         let mut input = LanguageBindRequest {
-            module: node.module.clone(),
+            module: node.module.to_string(),
             target_node_id: Some(node.id.clone()),
             behavior_tags: vec![],
             code: String::new(),

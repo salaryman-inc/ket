@@ -105,10 +105,10 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
 
         let tauri_node = SemanticNode {
             id: tauri_id,
-            module: "__tauri__".to_string(),
+            module: "__tauri__".into(),
             kind: NodeKind::TauriCommand,
             name: node.name.clone(),
-            language: "tauri".to_string(),
+            language: "tauri".into(),
             file_path: None,
             directive: None,
             order_rank: None,
@@ -130,7 +130,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
                 resolved_sig
             ),
             edges: vec![],
-            external_imports: vec![],
+            external_imports: ket_core::SharedExternalImports::empty(),
             symbol_spans: vec![],
             span_indexed: true,
             assumptions: vec![],
@@ -145,7 +145,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
         added_edges.push((
             node.id.clone(),
             Edge {
-                to: tauri_node.id,
+                to: tauri_node.id.into(),
                 kind: EdgeKind::Implements,
             },
         ));
@@ -172,7 +172,7 @@ pub fn link_tauri_commands(graph: &SemanticGraph) -> PolyglotResourceLinkResult 
                 added_edges.push((
                     node.id.clone(),
                     Edge {
-                        to: target.id.clone(),
+                        to: target.id.as_str().into(),
                         kind: EdgeKind::UsesResource,
                     },
                 ));

@@ -2312,7 +2312,7 @@ impl TenantManager {
             match classify_tenant_node_access(node, &policy) {
                 TenantNodeReadAccess::Full => filtered_nodes.push(node.clone()),
                 TenantNodeReadAccess::ContractStub => {
-                    stub_groups.insert((node.module.clone(), node.language.clone()));
+                    stub_groups.insert((node.module.to_string(), node.language.to_string()));
                     let stub_body = ket_lang::render_node_contract_stub(node, &latest_graph)
                         .unwrap_or_else(|_| node.contract.signature.clone());
                     let mut stub_node = node.clone();
@@ -3779,6 +3779,8 @@ impl TenantManager {
                 push_span.record("sessionId", session);
             }
         }
+        let touched_modules: BTreeSet<String> =
+            touched_modules.into_iter().map(|m| m.to_string()).collect();
         if new_entries.iter().any(|e| {
             e.patch
                 .mutates
@@ -6365,7 +6367,7 @@ fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<S
         out.insert(target_id.to_string());
         if let GraphOp::AddNode { node } = op {
             if let Some(ref fp) = node.file_path {
-                out.insert(fp.clone());
+                out.insert(fp.to_string());
                 out.insert(format!("suite:{fp}"));
             }
             if node.kind == NodeKind::Asset {
@@ -6375,7 +6377,7 @@ fn touched_targets_in_graph(graph: &SemanticGraph, patch: &CausalPatch) -> Vec<S
         }
         if let Some(node) = graph.get_node(target_id) {
             if let Some(ref fp) = node.file_path {
-                out.insert(fp.clone());
+                out.insert(fp.to_string());
                 out.insert(format!("suite:{fp}"));
             }
             if node.kind == NodeKind::Asset {

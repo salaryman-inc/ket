@@ -534,7 +534,7 @@ mod tests {
             .bind_edit(
                 &base,
                 &LanguageBindRequest {
-                    module: sv_submit.module.clone(),
+                    module: sv_submit.module.to_string(),
                     target_node_id: Some(sv_submit.id.clone()),
                     code: "export async function submitOrder(orderId: string, subtotal: number): Promise<string> {\n  const total = await invoke<number>(\"quote_order\", { order_id: orderId, subtotal });\n  return \"Total: \" + formatQuote(total);\n}".to_string(),
                     behavior_tags: vec![],

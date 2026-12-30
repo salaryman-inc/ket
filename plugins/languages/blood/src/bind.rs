@@ -24,7 +24,7 @@ pub(super) fn resolve(graph: &SemanticGraph, n: &mut SemanticNode) -> Result<(),
             if let [ty] = types.as_slice() {
                 n.edges.push(Edge {
                     kind: EdgeKind::UsesType,
-                    to: ty.id.clone(),
+                    to: ket_core::SharedStr::new(&ty.id),
                 });
             }
         }
@@ -76,7 +76,7 @@ pub(super) fn resolve(graph: &SemanticGraph, n: &mut SemanticNode) -> Result<(),
                         SymbolRefTarget::SelfDecl
                     } else {
                         let edge = Edge {
-                            to: target.id.clone(),
+                            to: ket_core::SharedStr::new(&target.id),
                             kind: if ty {
                                 EdgeKind::UsesType
                             } else if matches!(word(&t, end + 1), "(" | "<") {
@@ -89,7 +89,7 @@ pub(super) fn resolve(graph: &SemanticGraph, n: &mut SemanticNode) -> Result<(),
                             n.edges.push(edge);
                         }
                         SymbolRefTarget::Node {
-                            node_id: target.id.clone(),
+                            node_id: ket_core::SharedStr::new(&target.id),
                         }
                     };
                     if part > i {
@@ -143,7 +143,7 @@ pub(super) fn edit(
         .collect::<Vec<_>>();
     let path = local
         .iter()
-        .find_map(|n| n.file_path.clone())
+        .find_map(|n| n.file_path.as_deref().map(str::to_owned))
         .unwrap_or_else(|| format!("{}.blood", input.module.replace("__", "/")));
     let parse = |source: &str| -> Result<SemanticNode, String> {
         let mut nodes = syntax::parse(&input.module, &path, source)?;
@@ -231,7 +231,7 @@ pub(super) fn edit(
             bound_symbols.push(BoundSymbol {
                 identifier: v.name.clone(),
                 resolved_node_id: v.id.clone(),
-                resolved_module: v.module.clone(),
+                resolved_module: v.module.to_string(),
                 edge_kind: e.kind.clone(),
             });
         }
@@ -304,8 +304,8 @@ fn file_edit(
                 .behavior_tags
                 .clone_from(&prev.contract.behavior_tags);
         }
-        if let Some(id) = node.directive.as_ref().and_then(|id| ids.get(id)) {
-            node.directive = Some(id.clone());
+        if let Some(id) = node.directive.as_deref().and_then(|id| ids.get(id)) {
+            node.directive = Some(ket_core::SharedStr::new(id));
         }
         if candidate.get_node(&node.id).is_some() {
             return Err("Duplicate Blood file binding".into());
@@ -325,7 +325,7 @@ fn file_edit(
                 result.bound_symbols.push(BoundSymbol {
                     identifier: target.name.clone(),
                     resolved_node_id: target.id.clone(),
-                    resolved_module: target.module.clone(),
+                    resolved_module: target.module.to_string(),
                     edge_kind: edge.kind.clone(),
                 });
             }

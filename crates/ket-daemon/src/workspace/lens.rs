@@ -547,7 +547,7 @@ fn project(
     let mut languages = BTreeSet::new();
     for node in graph.nodes.values() {
         if node.kind == NodeKind::Asset {
-            let rel = node.file_path.as_ref().unwrap_or(&node.name);
+            let rel = node.file_path.as_deref().unwrap_or(&node.name);
             ket_core::validate_relative_path(rel)
                 .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
             if ignores.ignored(Path::new(rel), false)? {
@@ -557,24 +557,26 @@ fn project(
                 blob_ref.validate()?;
                 manifest
                     .base_file_nodes
-                    .entry(rel.clone())
+                    .entry(rel.to_owned())
                     .or_default()
                     .insert(node.id.clone(), blob_ref.sha512.clone());
                 manifest
                     .file_hashes
-                    .insert(rel.clone(), blob_ref.sha512.clone());
+                    .insert(rel.to_owned(), blob_ref.sha512.clone());
                 if mode.should_materialize(&node.id, rel) {
-                    blob_assets.insert(rel.clone(), (node.id.clone(), (**blob_ref).clone()));
+                    blob_assets.insert(rel.to_owned(), (node.id.clone(), (**blob_ref).clone()));
                 } else {
-                    manifest.lazy_assets.insert(rel.clone(), (**blob_ref).clone());
+                    manifest
+                        .lazy_assets
+                        .insert(rel.to_owned(), (**blob_ref).clone());
                 }
             } else {
                 manifest
                     .base_file_nodes
-                    .entry(rel.clone())
+                    .entry(rel.to_owned())
                     .or_default()
                     .insert(node.id.clone(), digest(&node.body));
-                files.insert(rel.clone(), asset_bytes(node)?);
+                files.insert(rel.to_owned(), asset_bytes(node)?);
             }
         } else if !node.kind.is_polyglot_resource()
             && !node.kind.is_secret()

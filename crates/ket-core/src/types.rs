@@ -1,4 +1,6 @@
+use crate::intern::{SharedExternalImports, SharedStr};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), String> {
@@ -195,15 +197,15 @@ pub enum EdgeKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Edge {
-    pub to: NodeId,
+    pub to: SharedStr,
     pub kind: EdgeKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalImport {
-    pub specifier: String,
-    pub clause: String,
+    pub specifier: SharedStr,
+    pub clause: SharedStr,
     #[serde(default)]
     pub is_type_only: bool,
 }
@@ -227,7 +229,7 @@ pub enum SymbolRefTarget {
     /// A reference to another semantic node in the graph by its stable `NodeId`.
     Node {
         #[serde(rename = "nodeId")]
-        node_id: NodeId,
+        node_id: SharedStr,
     },
 }
 
@@ -276,7 +278,7 @@ pub struct SymbolSpanRef {
 
 impl SymbolSpanRef {
     /// Return the referenced external `NodeId`, or `None` for `SelfDecl`.
-    pub const fn target_node_id(&self) -> Option<&str> {
+    pub fn target_node_id(&self) -> Option<&str> {
         match &self.target {
             SymbolRefTarget::SelfDecl => None,
             SymbolRefTarget::Node { node_id } => Some(node_id.as_str()),
@@ -353,10 +355,10 @@ pub struct Contract {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceImportDep {
-    pub node_id: NodeId,
-    pub module: ModuleName,
+    pub node_id: SharedStr,
+    pub module: SharedStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+    pub file_path: Option<SharedStr>,
     pub name: String,
     pub kind: NodeKind,
     #[serde(default)]
@@ -369,7 +371,7 @@ pub struct SourceImportDep {
     /// Original import specifier in the file header (`./util`, `@/util`, `crate::util`).
     /// `None` when referenced only via a qualified path without an import statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub specifier: Option<String>,
+    pub specifier: Option<SharedStr>,
     /// Whether the original import binding was type-only (e.g. TypeScript `import type`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_type_only: bool,
@@ -397,15 +399,15 @@ pub struct SourceLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub header_sep: Option<String>,
+    pub header_sep: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_suffix: Option<String>,
+    pub file_suffix: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub module: Option<ModuleName>,
+    pub module: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+    pub file_path: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub module_node_ids: Vec<NodeId>,
+    pub module_node_ids: Vec<SharedStr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub import_deps: Vec<SourceImportDep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,15 +420,15 @@ pub struct SourceLayout {
 #[serde(rename_all = "camelCase")]
 pub struct SemanticNode {
     pub id: NodeId,
-    pub module: ModuleName,
+    pub module: SharedStr,
     pub kind: NodeKind,
     pub name: String,
     #[serde(default = "default_ts_lang")]
-    pub language: String,
+    pub language: SharedStr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_path: Option<String>,
+    pub file_path: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directive: Option<String>,
+    pub directive: Option<SharedStr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_rank: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,8 +444,8 @@ pub struct SemanticNode {
     pub body: String,
     #[serde(default)]
     pub edges: Vec<Edge>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_imports: Vec<ExternalImport>,
+    #[serde(default, skip_serializing_if = "SharedExternalImports::is_empty")]
+    pub external_imports: SharedExternalImports,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_spans: Vec<SymbolSpanRef>,
     /// When `true`, `body` stores lossless raw source bytes and `symbol_spans` is authoritative
@@ -468,8 +470,8 @@ pub struct SemanticNode {
     pub source_layout: Option<Box<SourceLayout>>,
 }
 
-fn default_ts_lang() -> String {
-    "ts".to_string()
+fn default_ts_lang() -> SharedStr {
+    SharedStr::new("ts")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,13 +566,13 @@ impl std::fmt::Display for ResolutionOwnership {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeProjection {
-    pub file_path: Option<String>,
-    pub directive: Option<String>,
+    pub file_path: Option<SharedStr>,
+    pub directive: Option<SharedStr>,
     pub order_rank: Option<i64>,
     pub leading_trivia: Option<String>,
     pub exported: bool,
     pub is_default_export: bool,
-    pub external_imports: Vec<ExternalImport>,
+    pub external_imports: SharedExternalImports,
 }
 
 impl SemanticNode {
@@ -622,11 +624,7 @@ impl SemanticNode {
             }
         }
         shrink_str(&mut self.id);
-        shrink_str(&mut self.module);
         shrink_str(&mut self.name);
-        shrink_str(&mut self.language);
-        shrink_opt_str(&mut self.file_path);
-        shrink_opt_str(&mut self.directive);
         shrink_opt_str(&mut self.leading_trivia);
         shrink_str(&mut self.contract.signature);
         shrink_str(&mut self.body);
@@ -642,9 +640,6 @@ impl SemanticNode {
         if self.edges.capacity() > self.edges.len() {
             self.edges.shrink_to_fit();
         }
-        if self.external_imports.capacity() > self.external_imports.len() {
-            self.external_imports.shrink_to_fit();
-        }
         if self.symbol_spans.capacity() > self.symbol_spans.len() {
             self.symbol_spans.shrink_to_fit();
         }
@@ -655,8 +650,6 @@ impl SemanticNode {
             shrink_str(&mut layout.prefix);
             shrink_str(&mut layout.suffix);
             shrink_opt_str(&mut layout.file_header);
-            shrink_opt_str(&mut layout.header_sep);
-            shrink_opt_str(&mut layout.file_suffix);
             if layout.module_node_ids.capacity() > layout.module_node_ids.len() {
                 layout.module_node_ids.shrink_to_fit();
             }
@@ -679,13 +672,57 @@ impl SemanticNode {
     }
 }
 
-/// Normalize a workspace-relative file path using forward slashes and stripping leading `./`.
-pub fn normalize_rel_path_str(path: &str) -> String {
-    let mut normalized = path.trim().replace('\\', "/");
+/// Normalize a workspace-relative file path without allocating when already clean.
+pub fn normalize_rel_path_cow(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim();
+    if !trimmed.as_bytes().contains(&b'\\') {
+        let mut s = trimmed;
+        while let Some(stripped) = s.strip_prefix("./") {
+            s = stripped;
+        }
+        return Cow::Borrowed(s);
+    }
+    let mut normalized = trimmed.replace('\\', "/");
     while let Some(stripped) = normalized.strip_prefix("./") {
         normalized = stripped.to_string();
     }
-    normalized
+    Cow::Owned(normalized)
+}
+
+/// Normalize a workspace-relative file path using forward slashes and stripping leading `./`.
+pub fn normalize_rel_path_str(path: &str) -> String {
+    normalize_rel_path_cow(path).into_owned()
+}
+
+/// Derive the canonical workspace-relative file path without allocating when `file_path` is clean.
+pub fn effective_file_path_for_parts_cow<'a>(
+    file_path: Option<&'a str>,
+    kind: &NodeKind,
+    name: &'a str,
+    module: &str,
+    language: &str,
+) -> Option<Cow<'a, str>> {
+    if let Some(fp) = file_path {
+        let norm = normalize_rel_path_cow(fp);
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+    }
+    if *kind == NodeKind::Asset {
+        let norm = normalize_rel_path_cow(name);
+        return (!norm.is_empty()).then_some(norm);
+    }
+    if kind.is_polyglot_resource() || kind.is_secret() {
+        return None;
+    }
+    let mod_path = module.replace("__", "/");
+    match language {
+        "ts" | "tsx" => Some(Cow::Owned(format!("{mod_path}.ts"))),
+        "py" => Some(Cow::Owned(format!("{mod_path}.py"))),
+        "rs" => Some(Cow::Owned(format!("src/{mod_path}.rs"))),
+        "svelte" => Some(Cow::Owned(format!("{mod_path}.svelte"))),
+        _ => None,
+    }
 }
 
 /// Derive the canonical workspace-relative file path from lightweight node identity fields.
@@ -696,38 +733,23 @@ pub fn effective_file_path_for_parts(
     module: &str,
     language: &str,
 ) -> Option<String> {
-    if let Some(fp) = file_path {
-        let norm = normalize_rel_path_str(fp);
-        if !norm.is_empty() {
-            return Some(norm);
-        }
-    }
-    if *kind == NodeKind::Asset {
-        let norm = normalize_rel_path_str(name);
-        return (!norm.is_empty()).then_some(norm);
-    }
-    if kind.is_polyglot_resource() || kind.is_secret() {
-        return None;
-    }
-    let mod_path = module.replace("__", "/");
-    match language {
-        "ts" | "tsx" => Some(format!("{mod_path}.ts")),
-        "py" => Some(format!("{mod_path}.py")),
-        "rs" => Some(format!("src/{mod_path}.rs")),
-        "svelte" => Some(format!("{mod_path}.svelte")),
-        _ => None,
-    }
+    effective_file_path_for_parts_cow(file_path, kind, name, module, language).map(Cow::into_owned)
 }
 
-/// Derive the canonical workspace-relative file path for `node`.
-pub fn effective_file_path_for_node(node: &SemanticNode) -> Option<String> {
-    effective_file_path_for_parts(
+/// Derive the canonical workspace-relative file path for `node` without allocating when clean.
+pub fn effective_file_path_for_node_cow(node: &SemanticNode) -> Option<Cow<'_, str>> {
+    effective_file_path_for_parts_cow(
         node.file_path.as_deref(),
         &node.kind,
         &node.name,
         &node.module,
         &node.language,
     )
+}
+
+/// Derive the canonical workspace-relative file path for `node`.
+pub fn effective_file_path_for_node(node: &SemanticNode) -> Option<String> {
+    effective_file_path_for_node_cow(node).map(Cow::into_owned)
 }
 
 /// Lightweight identity, relationship, authorization, and search metadata for a [`SemanticNode`].
@@ -739,22 +761,22 @@ pub fn effective_file_path_for_node(node: &SemanticNode) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticNodeMeta {
     pub id: NodeId,
-    pub module: ModuleName,
+    pub module: SharedStr,
     pub kind: NodeKind,
     pub name: String,
-    pub language: String,
-    pub file_path: Option<String>,
-    pub directive: Option<String>,
+    pub language: SharedStr,
+    pub file_path: Option<SharedStr>,
+    pub directive: Option<SharedStr>,
     pub order_rank: Option<i64>,
     pub previous_names: Vec<String>,
     pub exported: bool,
     pub is_default_export: bool,
     pub contract: Contract,
     pub edges: Vec<Edge>,
-    pub external_imports: Vec<ExternalImport>,
+    pub external_imports: SharedExternalImports,
     pub span_indexed: bool,
     /// Sorted, deduplicated external `NodeId`s referenced by body spans or legacy templates.
-    pub body_refs: Vec<NodeId>,
+    pub body_refs: Vec<SharedStr>,
     /// True when the raw body contains `#[test]` or `#[tokio::test]`.
     pub body_has_test_attr: bool,
     /// Raw `body.len()` in bytes for diagnostics without decoding the body.
@@ -784,7 +806,7 @@ impl SemanticNodeMeta {
             .map(Box::new);
         let body_has_test_attr =
             node.body.contains("#[test]") || node.body.contains("#[tokio::test]");
-        let body_refs = crate::graph::extract_node_refs(node);
+        let body_refs: Vec<SharedStr> = crate::graph::extract_node_refs_shared(node);
         Self {
             id: node.id.clone(),
             module: node.module.clone(),
@@ -859,18 +881,28 @@ impl SemanticNodeMeta {
 
     /// Approximate heap byte cost for bounded cache accounting.
     pub fn approx_heap_bytes(&self) -> usize {
-        192 + self.id.len()
-            + self.module.len()
+        let shared_str_cost = |s: &SharedStr| {
+            let count = s.strong_count().max(1);
+            (16 + s.len()).div_ceil(count)
+        };
+        let ext_imports_cost = if self.external_imports.is_empty() {
+            0
+        } else {
+            let count = self.external_imports.strong_count().max(1);
+            (16 + self.external_imports.len() * 40).div_ceil(count)
+        };
+        160 + self.id.len()
+            + shared_str_cost(&self.module)
             + self.name.len()
-            + self.language.len()
-            + self.file_path.as_ref().map_or(0, String::len)
-            + self.directive.as_ref().map_or(0, String::len)
+            + shared_str_cost(&self.language)
+            + self.file_path.as_ref().map_or(0, shared_str_cost)
+            + self.directive.as_ref().map_or(0, shared_str_cost)
             + self.contract.signature.len()
             + self.contract.behavior_tags.len() * 24
-            + self.contract.signature_spans.len() * 48
-            + self.edges.len() * 40
-            + self.external_imports.len() * 48
-            + self.body_refs.len() * 32
+            + self.contract.signature_spans.len() * 40
+            + self.edges.len() * 24
+            + ext_imports_cost
+            + self.body_refs.len() * 20
             + self.previous_names.len() * 24
     }
 }
@@ -880,12 +912,12 @@ impl SemanticNode {
     pub fn approx_heap_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<Self>()
             + self.id.capacity()
-            + self.module.capacity()
+            + self.module.len()
             + self.name.capacity()
-            + self.language.capacity()
+            + self.language.len()
             + self.body.capacity()
-            + self.file_path.as_ref().map_or(0, String::capacity)
-            + self.directive.as_ref().map_or(0, String::capacity)
+            + self.file_path.as_ref().map_or(0, SharedStr::len)
+            + self.directive.as_ref().map_or(0, SharedStr::len)
             + self.leading_trivia.as_ref().map_or(0, String::capacity)
             + self.contract.signature.capacity();
         for pn in &self.previous_names {
@@ -895,29 +927,29 @@ impl SemanticNode {
             bytes = bytes.saturating_add(std::mem::size_of::<String>() + tag.capacity());
         }
         bytes = bytes.saturating_add(
-            self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            self.contract.signature_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
         );
         for span in &self.contract.signature_spans {
             if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.capacity());
+                bytes = bytes.saturating_add(node_id.len());
             }
         }
         for edge in &self.edges {
-            bytes = bytes.saturating_add(std::mem::size_of::<Edge>() + edge.to.capacity());
+            bytes = bytes.saturating_add(std::mem::size_of::<Edge>() + edge.to.len());
         }
         for imp in &self.external_imports {
             bytes = bytes.saturating_add(
                 std::mem::size_of::<ExternalImport>()
-                    + imp.specifier.capacity()
-                    + imp.clause.capacity(),
+                    + imp.specifier.len()
+                    + imp.clause.len(),
             );
         }
         bytes = bytes.saturating_add(
-            self.symbol_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            self.symbol_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
         );
         for span in &self.symbol_spans {
             if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.capacity());
+                bytes = bytes.saturating_add(node_id.len());
             }
         }
         bytes = bytes.saturating_add(
@@ -959,13 +991,13 @@ impl SemanticNode {
                     + layout.prefix.capacity()
                     + layout.suffix.capacity()
                     + layout.file_header.as_ref().map_or(0, String::capacity)
-                    + layout.header_sep.as_ref().map_or(0, String::capacity)
-                    + layout.file_suffix.as_ref().map_or(0, String::capacity)
-                    + layout.module.as_ref().map_or(0, String::capacity)
-                    + layout.file_path.as_ref().map_or(0, String::capacity),
+                    + layout.header_sep.as_ref().map_or(0, SharedStr::len)
+                    + layout.file_suffix.as_ref().map_or(0, SharedStr::len)
+                    + layout.module.as_ref().map_or(0, SharedStr::len)
+                    + layout.file_path.as_ref().map_or(0, SharedStr::len),
             );
             for mid in &layout.module_node_ids {
-                bytes = bytes.saturating_add(std::mem::size_of::<String>() + mid.capacity());
+                bytes = bytes.saturating_add(std::mem::size_of::<SharedStr>() + mid.len());
             }
         }
         bytes

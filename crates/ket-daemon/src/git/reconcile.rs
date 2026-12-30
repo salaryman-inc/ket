@@ -1,7 +1,7 @@
 use super::Result;
 use ket_core::{
     normalize_self_spans, remap_source_layout, remap_symbol_spans, GraphOp, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SymbolRefTarget,
+    SemanticGraph, SemanticNode, SharedStr, SymbolRefTarget,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,7 @@ fn candidates<'a>(
     graph: &'a SemanticGraph,
     excluded: &BTreeSet<String>,
     pass: usize,
-) -> BTreeMap<(String, u8, String, String), Option<&'a str>> {
+) -> BTreeMap<(SharedStr, u8, SharedStr, String), Option<&'a str>> {
     let mut index = BTreeMap::new();
     for n in graph.nodes.values() {
         if excluded.contains(&n.id) {
@@ -32,9 +32,9 @@ fn candidates<'a>(
                 }
             }
             _ if n.kind == NodeKind::Asset => continue,
-            1 => (String::new(), n.name.clone()),
+            1 => (SharedStr::default(), n.name.clone()),
             2 => (
-                String::new(),
+                SharedStr::default(),
                 normalize_self_spans(&n.body, &n.symbol_spans, n.is_span_indexed()),
             ),
             3 => (
@@ -53,7 +53,7 @@ fn candidates<'a>(
                         .any(|s| s.target == SymbolRefTarget::SelfDecl)) =>
             {
                 (
-                    String::new(),
+                    SharedStr::default(),
                     normalize_self_spans(
                         &n.contract.signature,
                         &n.contract.signature_spans,
@@ -133,8 +133,8 @@ pub(crate) fn align(
             node.contract.signature = remap_tokens(&n.contract.signature, &ids);
         }
         for edge in &mut node.edges {
-            if let Some(stable) = ids.get(&edge.to) {
-                edge.to.clone_from(stable);
+            if let Some(stable) = ids.get(edge.to.as_str()) {
+                edge.to = SharedStr::new(stable);
             }
         }
         remap_source_layout(&mut node.source_layout, &ids);
@@ -206,8 +206,8 @@ pub(super) fn delta(
             }
             delta.clean.push(GraphOp::MoveNode {
                 node_id: id.clone(),
-                target_module: new.module.clone(),
-                target_file_path: new.file_path.clone(),
+                target_module: new.module.to_string(),
+                target_file_path: new.file_path.as_deref().map(str::to_owned),
             });
         }
         if moved || (new.projection() != old.projection() && cur.projection() != new.projection()) {

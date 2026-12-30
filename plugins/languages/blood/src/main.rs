@@ -144,11 +144,11 @@ impl Adapter for Blood {
             let Some(first) = nodes.first() else { continue };
             let path = first
                 .file_path
-                .clone()
-                .unwrap_or_else(|| format!("{}.blood", module.replace("__", "/")));
+                .as_deref()
+                .map_or_else(|| format!("{}.blood", module.replace("__", "/")), str::to_owned);
             let mut code = String::new();
             for n in nodes {
-                if n.file_path.as_ref().is_some_and(|p| p != &path) {
+                if n.file_path.as_deref().is_some_and(|p| p != path) {
                     return Err(format!("Conflicting Blood paths for {module}"));
                 }
                 if moved(n) && !code.ends_with('\n') {

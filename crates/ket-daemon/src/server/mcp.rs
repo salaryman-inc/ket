@@ -264,7 +264,10 @@ async fn execute_session_request(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let req_args = req["params"]["arguments"].clone();
+        let mut req_args = req["params"]["arguments"].clone();
+        if !prepare_only && !req_args["clientSignature"].is_null() {
+            pre_snapshot.capture_notice_certificate(&mut req_args);
+        }
         let (mut rpc_resp, t) = state
             .rpc_timed(req)
             .await

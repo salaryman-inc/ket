@@ -595,8 +595,8 @@ fn node_id(id: &str, path: &str, key: &str) -> String {
 }
 fn assign(n: &mut SemanticNode, id: &str, path: &str, key: &str, kind: NodeKind) {
     n.id = node_id(id, path, key);
-    n.module = format!("{id}/{path}");
-    n.language = crate::resource_language_for_adapter(id);
+    n.module = format!("{id}/{path}").into();
+    n.language = crate::resource_language_for_adapter(id).into();
     n.kind = kind;
     n.name = if key.is_empty() {
         path.into()
@@ -774,7 +774,7 @@ pub fn contracts(
                     out.added_edges.push((
                         caller.id.clone(),
                         Edge {
-                            to: target,
+                            to: target.into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
@@ -785,7 +785,7 @@ pub fn contracts(
             let from = node_id(id, path, &link.from);
             let mut targets = graph.nodes.values().filter(|n| {
                 n.kind.is_resource_semantic()
-                    && n.file_path.as_ref() == Some(&link.path)
+                    && n.file_path.as_deref() == Some(link.path.as_str())
                     && n.name == link.key
                     && !n.is_confidential()
             });
@@ -801,7 +801,7 @@ pub fn contracts(
             out.added_edges.push((
                 from.clone(),
                 Edge {
-                    to: target.id.clone(),
+                    to: target.id.as_str().into(),
                     kind: EdgeKind::UsesResource,
                 },
             ));

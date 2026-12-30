@@ -693,11 +693,11 @@ fn confidentiality_acls_preserved_across_file_backed_reopen() {
 
         let opaque_node = SemanticNode {
             id: "opaque_secret_fn".to_string(),
-            module: "mod_000".to_string(),
+            module: "mod_000".into(),
             kind: NodeKind::Function,
             name: "hidden_vault".to_string(),
-            language: "rs".to_string(),
-            file_path: Some("src/mod_000.rs".to_string()),
+            language: "rs".into(),
+            file_path: Some("src/mod_000.rs".into()),
             directive: None,
             order_rank: None,
             leading_trivia: None,
@@ -711,7 +711,7 @@ fn confidentiality_acls_preserved_across_file_backed_reopen() {
             },
             body: "OPAQUE_CIPHERTEXT_PAYLOAD_XYZ".to_string(),
             edges: Vec::new(),
-            external_imports: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
             symbol_spans: Vec::new(),
             span_indexed: false,
             assumptions: Vec::new(),

@@ -255,7 +255,7 @@ impl Contract {
                     && !self
                         .lock
                         .packages
-                        .get(&n.language)
+                        .get(n.language.as_str())
                         .is_some_and(|r| r.release.package.capabilities.contains("language"))
                 {
                     return Err(format!(
@@ -298,7 +298,7 @@ impl Contract {
                         && !graph
                             .nodes
                             .values()
-                            .any(|n| n.file_path.as_ref() == Some(path))
+                            .any(|n| n.file_path.as_deref() == Some(path.as_str()))
                         && p.matches(path, &[])
                 })
             {

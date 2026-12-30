@@ -417,7 +417,7 @@ fn lens_projection_and_graph_op_ingress_block_ntfs_path_bypasses() {
                     leading_trivia: None,
                     exported: true,
                     is_default_export: false,
-                    external_imports: vec![],
+                    external_imports: ket_core::SharedExternalImports::default(),
                 },
             }],
         );

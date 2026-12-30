@@ -18,11 +18,11 @@ use std::path::Path;
 fn sample_node(id: &str, module: &str, name: &str, kind: NodeKind, body: &str) -> SemanticNode {
     SemanticNode {
         id: id.to_string(),
-        module: module.to_string(),
+        module: module.into(),
         kind,
         name: name.to_string(),
-        language: "ts".to_string(),
-        file_path: Some(format!("src/{module}.ts")),
+        language: "ts".into(),
+        file_path: Some(format!("src/{module}.ts").into()),
         directive: None,
         order_rank: Some(100),
         leading_trivia: None,
@@ -36,7 +36,7 @@ fn sample_node(id: &str, module: &str, name: &str, kind: NodeKind, body: &str) -
         },
         body: body.to_string(),
         edges: Vec::new(),
-        external_imports: Vec::new(),
+        external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: Vec::new(),
         span_indexed: true,
         assumptions: Vec::new(),
@@ -59,23 +59,23 @@ fn apply_link_batch_matches_sequential_mutations_and_merkle_root() {
     let mut batched = SemanticGraph::new(base_nodes);
 
     let mut res_v1 = sample_node("http_route_get_items", "__openapi__", "GET /items", NodeKind::HttpRoute, "v1");
-    res_v1.language = "openapi".to_string();
+    res_v1.language = "openapi".into();
     res_v1.file_path = None;
     let mut res_v2 = res_v1.clone();
     res_v2.contract.signature = "openapi:GET /items v2".to_string();
     res_v2.body = "v2".to_string();
 
     let mut res_gql = sample_node("gql_type_item", "__graphql__", "Item", NodeKind::GraphQlType, "type Item");
-    res_gql.language = "graphql".to_string();
+    res_gql.language = "graphql".into();
     res_gql.file_path = None;
 
     let added_nodes = vec![res_v1, res_v2, res_gql];
     let added_edges = vec![
-        ("fn_a".to_string(), Edge { to: "http_route_get_items".to_string(), kind: EdgeKind::UsesResource }),
-        ("fn_a".to_string(), Edge { to: "http_route_get_items".to_string(), kind: EdgeKind::UsesResource }),
-        ("fn_a".to_string(), Edge { to: "gql_type_item".to_string(), kind: EdgeKind::UsesResource }),
-        ("fn_b".to_string(), Edge { to: "http_route_get_items".to_string(), kind: EdgeKind::Implements }),
-        ("missing_node".to_string(), Edge { to: "gql_type_item".to_string(), kind: EdgeKind::UsesResource }),
+        ("fn_a".to_string(), Edge { to: "http_route_get_items".into(), kind: EdgeKind::UsesResource }),
+        ("fn_a".to_string(), Edge { to: "http_route_get_items".into(), kind: EdgeKind::UsesResource }),
+        ("fn_a".to_string(), Edge { to: "gql_type_item".into(), kind: EdgeKind::UsesResource }),
+        ("fn_b".to_string(), Edge { to: "http_route_get_items".into(), kind: EdgeKind::Implements }),
+        ("missing_node".to_string(), Edge { to: "gql_type_item".into(), kind: EdgeKind::UsesResource }),
     ];
     let added_assumptions = vec![
         (
