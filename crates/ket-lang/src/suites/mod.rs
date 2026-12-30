@@ -2,7 +2,12 @@
 //! code in a signed patch. This keeps selection correct across replay and deletion.
 
 mod cases;
+pub mod index;
 mod plugins;
+pub use index::{
+    ExpandedWitnessSummary, WitnessIndex, WitnessIndexUpdateStats, WitnessSummaryRef,
+    WITNESS_INDEX_FORMAT_VERSION, WITNESS_INDEX_SEMANTICS_VERSION,
+};
 pub use plugins::all_witnesses;
 mod reports;
 #[cfg(test)]
@@ -121,7 +126,7 @@ impl TestPolicy {
     }
 }
 
-fn python_file(path: &str) -> bool {
+pub(super) fn python_file(path: &str) -> bool {
     Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
@@ -151,7 +156,7 @@ struct Suite {
     language: &'static str,
 }
 
-fn relative_file(path: &str, specifier: &str) -> Option<String> {
+pub(super) fn relative_file(path: &str, specifier: &str) -> Option<String> {
     if !specifier.starts_with('.') {
         return None;
     }
@@ -246,6 +251,44 @@ fn targets_for(
     Ok(targets)
 }
 
+pub(super) fn extract_rust_cases(
+    graph: &SemanticGraph,
+    node: &ket_core::SemanticNode,
+) -> Result<Vec<(String, String)>, String> {
+    match node.kind {
+        NodeKind::Function => {
+            let trivia_has_test = node
+                .leading_trivia
+                .as_deref()
+                .is_some_and(crate::rust_lang::has_test_attribute);
+            if trivia_has_test && !node.body.trim_start().starts_with('#') {
+                Ok(vec![(
+                    node.name.clone(),
+                    render_node_body(node, graph)?.trim().to_string(),
+                )])
+            } else if trivia_has_test || node.body.contains("#[test]") {
+                let text = format!(
+                    "{}\n{}",
+                    node.leading_trivia.as_deref().unwrap_or_default(),
+                    render_node_body(node, graph)?
+                );
+                Ok(crate::rust_lang::test_cases(&text))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        NodeKind::Statement if node.body.contains("#[test]") => {
+            let text = format!(
+                "{}\n{}",
+                node.leading_trivia.as_deref().unwrap_or_default(),
+                render_node_body(node, graph)?
+            );
+            Ok(crate::rust_lang::test_cases(&text))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
     let mut suites = vec![];
     for node in graph.nodes.values() {
@@ -261,38 +304,7 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
                 vec![(format!("./{path}"), source)],
             )
         } else if node.language == "rs" {
-            let cases = match node.kind {
-                NodeKind::Function => {
-                    let trivia_has_test = node
-                        .leading_trivia
-                        .as_deref()
-                        .is_some_and(crate::rust_lang::has_test_attribute);
-                    if trivia_has_test && !node.body.trim_start().starts_with('#') {
-                        vec![(
-                            node.name.clone(),
-                            render_node_body(node, graph)?.trim().to_string(),
-                        )]
-                    } else if trivia_has_test || node.body.contains("#[test]") {
-                        let text = format!(
-                            "{}\n{}",
-                            node.leading_trivia.as_deref().unwrap_or_default(),
-                            render_node_body(node, graph)?
-                        );
-                        crate::rust_lang::test_cases(&text)
-                    } else {
-                        continue;
-                    }
-                }
-                NodeKind::Statement if node.body.contains("#[test]") => {
-                    let text = format!(
-                        "{}\n{}",
-                        node.leading_trivia.as_deref().unwrap_or_default(),
-                        render_node_body(node, graph)?
-                    );
-                    crate::rust_lang::test_cases(&text)
-                }
-                _ => continue,
-            };
+            let cases = extract_rust_cases(graph, node)?;
             if cases.is_empty() {
                 continue;
             }

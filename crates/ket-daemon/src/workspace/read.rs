@@ -5,9 +5,10 @@ use super::discovery::{
 use super::superposition::{
     format_superpositions_for_mcp, render_superposition, serialize_raw_superpositions,
 };
+use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
     extract_contract_refs, CausalConflict, FinalityController, FrontierId, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SuperpositionNode, Witness, WitnessIndex,
+    SemanticGraph, SemanticNode, SuperpositionNode, WitnessIndex,
 };
 use ket_crypto::{
     canonical_read_payload, canonical_read_target, is_grouped_read_args, ActorKeyPair,
@@ -39,45 +40,6 @@ pub(crate) struct WitnessSummary {
     pub(crate) target_nodes: Vec<NodeId>,
     pub(crate) kind: &'static str,
     pub(crate) status: &'static str,
-}
-
-/// Cached discovered witness summaries indexed by target node ID for `O(log N)` lookup during reads.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DiscoveredWitnessIndex {
-    pub(crate) summaries: Vec<WitnessSummary>,
-    by_target: BTreeMap<NodeId, Vec<usize>>,
-}
-
-impl DiscoveredWitnessIndex {
-    /// Build an indexed cache of discovered witnesses, dropping source bodies not needed for read context.
-    pub(crate) fn from_witnesses(witnesses: Vec<Witness>) -> Self {
-        let mut summaries = Vec::with_capacity(witnesses.len());
-        let mut by_target: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
-        for w in witnesses {
-            let idx = summaries.len();
-            for target in &w.target_nodes {
-                let slots = by_target.entry(target.clone()).or_default();
-                if slots.last().copied() != Some(idx) {
-                    slots.push(idx);
-                }
-            }
-            summaries.push(WitnessSummary {
-                id: w.id,
-                description: w.description,
-                target_nodes: w.target_nodes,
-                kind: "discovered",
-                status: "discovered",
-            });
-        }
-        Self {
-            summaries,
-            by_target,
-        }
-    }
-
-    pub(crate) fn indices_for_target(&self, node_id: &str) -> &[usize] {
-        self.by_target.get(node_id).map_or(&[], Vec::as_slice)
-    }
 }
 
 /// Borrowed registered witnesses supplied either directly from workspace state or from a snapshot.
@@ -719,7 +681,7 @@ impl ReadTracking {
         )
             -> Result<(ActorKeyPair, CapabilityPolicy), (String, Option<CertDecision>)>,
         S: Fn(&str) -> Option<&'a SemanticGraph>,
-        W: FnOnce() -> Result<Arc<DiscoveredWitnessIndex>, String>,
+        W: FnOnce(&SemanticGraph) -> Result<Arc<DiscoveredWitnessIndex>, String>,
     {
         let has_depth_arg = args.get("depth").is_some_and(|v| !v.is_null());
         let grouped_mode = is_grouped_read_args(args)
@@ -846,7 +808,7 @@ impl ReadTracking {
     ) -> Result<Value, String>
     where
         S: Fn(&str) -> Option<&'a SemanticGraph>,
-        W: FnOnce() -> Result<Arc<DiscoveredWitnessIndex>, String>,
+        W: FnOnce(&SemanticGraph) -> Result<Arc<DiscoveredWitnessIndex>, String>,
     {
         if args["file"].as_str().is_some_and(|s| !s.trim().is_empty())
             || args["module"]
@@ -1240,7 +1202,7 @@ impl ReadTracking {
         }
 
         if include_context {
-            let discovered = resolve_discovered()?;
+            let discovered = resolve_discovered(snap_graph)?;
             let group_ctx = build_grouped_context(
                 snap_graph,
                 &page_nodes,
@@ -1284,7 +1246,7 @@ impl ReadTracking {
         resolve_discovered: W,
     ) -> Result<Value, String>
     where
-        W: FnOnce() -> Result<Arc<DiscoveredWitnessIndex>, String>,
+        W: FnOnce(&SemanticGraph) -> Result<Arc<DiscoveredWitnessIndex>, String>,
     {
         let node_id = resolve_symbol_alias(graph, raw_ref)
             .ok_or_else(|| format!("Node not found: {raw_ref}"))?;
@@ -1356,7 +1318,7 @@ impl ReadTracking {
         }
 
         if include_context {
-            let discovered = resolve_discovered()?;
+            let discovered = resolve_discovered(graph)?;
             let (has_sup, ctx_json) = build_symbol_context(
                 graph,
                 node,
@@ -1748,14 +1710,18 @@ fn build_symbol_context(
     let mut witnesses: Vec<Value> = Vec::new();
     for w in iter_registered_witnesses(context_data.registered_witnesses)
         .filter(|w| w.target_nodes.iter().any(|t| t == &node.id))
-        .chain(
-            discovered
-                .indices_for_target(&node.id)
-                .iter()
-                .filter_map(|&idx| discovered.summaries.get(idx))
-                .map(witness_view_from_summary),
-        )
     {
+        if is_suite_source_denied(graph, w.id, policy_opt) {
+            continue;
+        }
+        witnesses.push(json!({
+            "id": w.id,
+            "kind": w.kind,
+            "description": w.description,
+            "status": w.status,
+        }));
+    }
+    for w in discovered.witnesses_for_node(graph, node) {
         if is_suite_source_denied(graph, w.id, policy_opt) {
             continue;
         }
@@ -2586,10 +2552,18 @@ fn build_grouped_context(
         })
         .collect();
 
-    let mut matching_discovered: BTreeSet<usize> = BTreeSet::new();
-    for &(node, _) in page_nodes {
-        matching_discovered.extend(discovered.indices_for_target(&node.id).iter().copied());
-    }
+    let page_node_refs: Vec<&SemanticNode> = page_nodes.iter().map(|&(node, _)| node).collect();
+    let expanded_discovered: Vec<WitnessSummary> = discovered
+        .expanded_witnesses_for_nodes(graph, &page_node_refs)
+        .into_iter()
+        .map(|w| WitnessSummary {
+            id: w.id,
+            description: w.description,
+            target_nodes: w.target_nodes,
+            kind: "discovered",
+            status: "discovered",
+        })
+        .collect();
     let mut visible_witnesses: Vec<WitnessView<'_>> =
         iter_registered_witnesses(context_data.registered_witnesses)
             .filter(|w| {
@@ -2597,12 +2571,7 @@ fn build_grouped_context(
                     .iter()
                     .any(|t| returned_ids.contains(t.as_str()))
             })
-            .chain(
-                matching_discovered
-                    .into_iter()
-                    .filter_map(|idx| discovered.summaries.get(idx))
-                    .map(witness_view_from_summary),
-            )
+            .chain(expanded_discovered.iter().map(witness_view_from_summary))
             .filter(|w| {
                 if is_suite_source_denied(graph, w.id, policy_opt) {
                     return false;

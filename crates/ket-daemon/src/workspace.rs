@@ -28,6 +28,7 @@ mod text;
 pub use superposition::SuperpositionPolicy;
 pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
 mod webhook;
+mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub(crate) use access::{policy_fingerprint, ReadAuthoritySnapshot};
 pub(crate) use discovery::{
@@ -36,9 +37,11 @@ pub(crate) use discovery::{
 pub(crate) use search_index::SearchIndexCache;
 pub(crate) use read::{
     classify_node_read_access, filter_status_payload_for_policy, filter_ui_state_for_policy,
-    reject_read, render_safe_node_code, resolve_symbol_alias, DiscoveredWitnessIndex,
-    NodeReadAccess, ReadContextData, ReadContextRef, ReadTracking, RegisteredWitnesses,
-    WitnessSummary,
+    reject_read, render_safe_node_code, resolve_symbol_alias, NodeReadAccess, ReadContextData,
+    ReadContextRef, ReadTracking, RegisteredWitnesses, WitnessSummary,
+};
+pub(crate) use witness_index::{
+    derive_snapshot_index, CachedWitnessState, DiscoveredWitnessIndex,
 };
 pub(crate) use readonly::replay_frontier_graph_readonly;
 pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
@@ -2016,7 +2019,7 @@ pub struct KetWorkspaceServer {
     patch_counter: usize,
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
-    cached_discovered_witnesses: RefCell<Option<(String, Arc<DiscoveredWitnessIndex>)>>,
+    cached_discovered_witnesses: RefCell<Option<CachedWitnessState>>,
     pub(crate) read_tracking: ReadTracking,
     warm_verifiers: Arc<WarmVerificationPool>,
     pub verification_cache: VerificationCache,
@@ -2194,6 +2197,7 @@ impl KetWorkspaceServer {
                     None,
                     DEFAULT_MAX_DELTA_CHAIN_LEN,
                 )?;
+                witness_index::build_and_persist_genesis(&store_root, &registry, &graph);
                 (graph, genesis_cp)
             };
         let latest_cp = object_store.load_raw_checkpoint("latest")?;
@@ -6323,6 +6327,12 @@ impl KetWorkspaceServer {
             label: frontier_id,
             checkpoint: written_cp,
         }));
+        witness_index::sync_loaded_index_on_checkpoint(
+            &mut self.cached_discovered_witnesses.borrow_mut(),
+            &self.store_root,
+            &self.registry,
+            &self.repo.graph,
+        );
         Ok(())
     }
 
@@ -7052,18 +7062,30 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn discovered_witnesses_cached(&self) -> Result<Arc<DiscoveredWitnessIndex>, String> {
-        let root = self.repo.graph.merkle_root_hex();
-        if let Some((cached_root, cached)) = self.cached_discovered_witnesses.borrow().as_ref() {
-            if cached_root == &root {
-                return Ok(Arc::clone(cached));
-            }
-        }
-        let discovered = Arc::new(DiscoveredWitnessIndex::from_witnesses(
-            ket_lang::suites::all_witnesses(&self.registry, &self.repo.graph)?,
-        ));
-        self.cached_discovered_witnesses
-            .replace(Some((root, Arc::clone(&discovered))));
-        Ok(discovered)
+        let (index, _) = witness_index::resolve_live_index(
+            &mut self.cached_discovered_witnesses.borrow_mut(),
+            &self.store_root,
+            &self.registry,
+            &self.repo.graph,
+            &self.genesis_graph,
+            &self.repo.frontier_snapshots,
+        )?;
+        Ok(index)
+    }
+
+    pub(crate) fn discovered_witnesses_for_graph(
+        &self,
+        target_graph: &SemanticGraph,
+    ) -> Result<Arc<DiscoveredWitnessIndex>, String> {
+        witness_index::resolve_for_graph(
+            &mut self.cached_discovered_witnesses.borrow_mut(),
+            &self.store_root,
+            &self.registry,
+            &self.repo.graph,
+            target_graph,
+            &self.genesis_graph,
+            &self.repo.frontier_snapshots,
+        )
     }
 
     fn record_submission_outcome(
@@ -7349,10 +7371,7 @@ impl KetWorkspaceServer {
                         .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
                         .collect::<Vec<_>>(),
                     "testWitnesses": self.discovered_witnesses_cached()?
-                        .summaries
-                        .iter()
-                        .map(|w| json!({"id": w.id, "targetNodes": w.target_nodes}))
-                        .collect::<Vec<_>>(),
+                        .expand_status_json(&self.repo.graph),
                 });
                 if name == "ket_explore" {
                     let mut result = discovery::build_explore_response(
@@ -7509,7 +7528,7 @@ impl KetWorkspaceServer {
                     args,
                     unix_now_secs(),
                     context_ref,
-                    || self.discovered_witnesses_cached(),
+                    |target_graph| self.discovered_witnesses_for_graph(target_graph),
                     |actor, req_args| {
                         let cred_start = Instant::now();
                         let r = self.resolve_actor_authority_from_args(actor, req_args);
@@ -11748,7 +11767,7 @@ mod read_witness_cache_tests {
             .cached_discovered_witnesses
             .borrow()
             .as_ref()
-            .map(|(_, idx)| Arc::clone(idx))
+            .map(|st| Arc::clone(&st.index))
             .expect("cache populated after context read");
 
         let explore = reopened.call_tool("ket_explore", &json!({})).unwrap();
@@ -11757,7 +11776,7 @@ mod read_witness_cache_tests {
             .cached_discovered_witnesses
             .borrow()
             .as_ref()
-            .map(|(_, idx)| Arc::clone(idx))
+            .map(|st| Arc::clone(&st.index))
             .expect("cache retained across explore");
         assert!(
             Arc::ptr_eq(&cached_first, &cached_after_explore),
@@ -11790,7 +11809,7 @@ mod read_witness_cache_tests {
             .cached_discovered_witnesses
             .borrow()
             .as_ref()
-            .map(|(_, idx)| Arc::clone(idx))
+            .map(|st| Arc::clone(&st.index))
             .unwrap();
         assert!(!Arc::ptr_eq(&cached_first, &cached_after_mutation));
     }
