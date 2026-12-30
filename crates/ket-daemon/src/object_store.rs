@@ -85,12 +85,19 @@ pub struct FrontierCheckpoint {
     pub node_headers: BTreeMap<NodeId, NodeHeader>,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Verified, reusable metadata for a checkpointed historical log prefix.
 ///
 /// Captures the exact byte span and `SHA-512` digest of the checkpointed prefix in
-/// `log.jsonl` alongside the materialized causal DAG, per-node head writers (deduplicated
-/// by patch ID), and registered behavioral witnesses so cold startup can skip re-parsing
-/// and re-hashing historical log lines while strictly falling back on any mismatch.
+/// `log.jsonl` (plus optional sealed `.ket/log.klog` metadata) alongside the materialized
+/// causal DAG, per-node head writer references (indexed into the verified log rather than
+/// duplicating signed patches), and registered behavioral witnesses so cold startup can
+/// skip re-parsing and re-hashing historical log lines while strictly falling back on any
+/// mismatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointPrefixCache {
@@ -98,12 +105,19 @@ pub struct CheckpointPrefixCache {
     pub frontier_index: usize,
     pub merkle_root_hex: String,
     pub log_entry_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub sealed_log_entry_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_log_sha512: Option<String>,
     pub log_byte_len: usize,
     pub log_prefix_sha512: String,
     pub log_tip_hash: String,
     pub history_hash: String,
     pub parents_by_patch: BTreeMap<PatchId, Vec<PatchId>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub writer_patches: BTreeMap<PatchId, CausalPatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub writer_patch_indices: BTreeMap<PatchId, usize>,
     pub last_body_writer_by_node: BTreeMap<NodeId, PatchId>,
     pub last_name_writer_by_node: BTreeMap<NodeId, PatchId>,
     pub last_module_writer_by_node: BTreeMap<NodeId, PatchId>,
@@ -124,12 +138,19 @@ struct CheckpointPrefixCacheWire {
     frontier_index: usize,
     merkle_root_hex: String,
     log_entry_count: usize,
+    #[serde(default)]
+    sealed_log_entry_count: usize,
+    #[serde(default)]
+    sealed_log_sha512: Option<String>,
     log_byte_len: usize,
     log_prefix_sha512: String,
     log_tip_hash: String,
     history_hash: String,
     parents_by_patch: BTreeMap<PatchId, Vec<PatchId>>,
+    #[serde(default)]
     writer_patches: BTreeMap<PatchId, CausalPatch>,
+    #[serde(default)]
+    writer_patch_indices: BTreeMap<PatchId, usize>,
     last_body_writer_by_node: BTreeMap<NodeId, PatchId>,
     last_name_writer_by_node: BTreeMap<NodeId, PatchId>,
     last_module_writer_by_node: BTreeMap<NodeId, PatchId>,
@@ -144,12 +165,15 @@ impl From<CheckpointPrefixCacheWire> for CheckpointPrefixCache {
             frontier_index: wire.frontier_index,
             merkle_root_hex: wire.merkle_root_hex,
             log_entry_count: wire.log_entry_count,
+            sealed_log_entry_count: wire.sealed_log_entry_count,
+            sealed_log_sha512: wire.sealed_log_sha512,
             log_byte_len: wire.log_byte_len,
             log_prefix_sha512: wire.log_prefix_sha512,
             log_tip_hash: wire.log_tip_hash,
             history_hash: wire.history_hash,
             parents_by_patch: wire.parents_by_patch,
             writer_patches: wire.writer_patches,
+            writer_patch_indices: wire.writer_patch_indices,
             last_body_writer_by_node: wire.last_body_writer_by_node,
             last_name_writer_by_node: wire.last_name_writer_by_node,
             last_module_writer_by_node: wire.last_module_writer_by_node,
@@ -161,11 +185,13 @@ impl From<CheckpointPrefixCacheWire> for CheckpointPrefixCache {
 
 impl CheckpointPrefixCache {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_state(
+    pub(crate) fn from_state_with_indices<F>(
         frontier_id: String,
         frontier_index: usize,
         merkle_root_hex: String,
         log_entry_count: usize,
+        sealed_log_entry_count: usize,
+        sealed_log_sha512: Option<String>,
         log_byte_len: usize,
         log_prefix_sha512: String,
         log_tip_hash: String,
@@ -173,14 +199,29 @@ impl CheckpointPrefixCache {
         dag: &CausalDag,
         last_writer_by_node: &BTreeMap<NodeId, CausalPatch>,
         registered_witnesses: &WitnessIndex,
-    ) -> Self {
+        index_of: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<usize>,
+    {
         let mut writer_patches = BTreeMap::new();
+        let mut writer_patch_indices = BTreeMap::new();
         let mut record_map = |map: &BTreeMap<NodeId, CausalPatch>| -> BTreeMap<NodeId, PatchId> {
             let mut ids = BTreeMap::new();
             for (node_id, patch) in map {
-                writer_patches
-                    .entry(patch.id.clone())
-                    .or_insert_with(|| patch.clone());
+                if !writer_patch_indices.contains_key(&patch.id)
+                    && !writer_patches.contains_key(&patch.id)
+                {
+                    if let Some(idx) = index_of(&patch.id) {
+                        if idx < log_entry_count {
+                            writer_patch_indices.insert(patch.id.clone(), idx);
+                        } else {
+                            writer_patches.insert(patch.id.clone(), patch.clone());
+                        }
+                    } else {
+                        writer_patches.insert(patch.id.clone(), patch.clone());
+                    }
+                }
                 ids.insert(node_id.clone(), patch.id.clone());
             }
             ids
@@ -195,12 +236,15 @@ impl CheckpointPrefixCache {
             frontier_index,
             merkle_root_hex,
             log_entry_count,
+            sealed_log_entry_count,
+            sealed_log_sha512,
             log_byte_len,
             log_prefix_sha512,
             log_tip_hash,
             history_hash,
             parents_by_patch: dag.parents_by_patch.clone(),
             writer_patches,
+            writer_patch_indices,
             last_body_writer_by_node,
             last_name_writer_by_node,
             last_module_writer_by_node,
@@ -209,14 +253,22 @@ impl CheckpointPrefixCache {
         }
     }
 
-    pub(crate) fn restore_repo_state(
+    pub(crate) fn restore_repo_state_with_patches(
         self,
+        resolved_by_index: &BTreeMap<usize, CausalPatch>,
     ) -> Option<(CausalDag, BTreeMap<NodeId, CausalPatch>, WitnessIndex)> {
+        let lookup = |patch_id: &str| -> Option<CausalPatch> {
+            if let Some(patch) = self.writer_patches.get(patch_id) {
+                return Some(patch.clone());
+            }
+            let idx = self.writer_patch_indices.get(patch_id)?;
+            let patch = resolved_by_index.get(idx)?;
+            (patch.id == patch_id).then(|| patch.clone())
+        };
         let resolve = |ids: &BTreeMap<NodeId, PatchId>| -> Option<BTreeMap<NodeId, CausalPatch>> {
             let mut out = BTreeMap::new();
             for (node_id, patch_id) in ids {
-                let patch = self.writer_patches.get(patch_id)?.clone();
-                out.insert(node_id.clone(), patch);
+                out.insert(node_id.clone(), lookup(patch_id)?);
             }
             Some(out)
         };
@@ -2445,6 +2497,167 @@ impl ContentObjectStore {
             },
             checkpoint,
         ))
+    }
+
+    /// Write a single cumulative delta checkpoint relative to `(base_graph, base_label)` so
+    /// repeated edits stay `O(net_changed_nodes)` instead of chaining `F1..Fn` delta packs
+    /// and re-materializing full base manifests every 32 edits.
+    ///
+    /// Superseded unpinned intermediate checkpoint files are removed only after `latest.json`
+    /// has been durably published so crash recovery never observes a dangling reference.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_checkpoint_cumulative_delta_locked(
+        &self,
+        frontier_id: &str,
+        frontier_index: usize,
+        log_entry_count: usize,
+        graph: &SemanticGraph,
+        history_hash: Option<String>,
+        prefix_cache: Option<&CheckpointPrefixCache>,
+        base: Option<(&SemanticGraph, &str)>,
+        prev_checkpoint: Option<(&str, &FrontierCheckpoint)>,
+        pinned_labels: &BTreeSet<String>,
+    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
+        let merkle_root_hex = graph.merkle_root_hex();
+        let prefix_encoded = prefix_cache.map(schema::encode).transpose()?;
+        let prefix_cache_sha512 = prefix_encoded
+            .as_ref()
+            .map(|encoded| hex::encode(Sha512::digest(encoded.as_bytes())));
+
+        let mut pruned_candidates: BTreeSet<String> = BTreeSet::new();
+        if let Some((prev_label, prev_cp)) = prev_checkpoint {
+            pruned_candidates.insert(prev_label.to_string());
+            for delta in &prev_cp.delta_packs {
+                pruned_candidates.insert(delta.clone());
+            }
+            if let Some(ref prev_base) = prev_cp.base_checkpoint {
+                if base.is_none_or(|(_, b)| b != prev_base) {
+                    pruned_candidates.insert(prev_base.clone());
+                }
+            }
+        }
+
+        if let Some((base_graph, base_label)) = base {
+            let base_manifest_ok = self
+                .checkpoints_dir
+                .join(format!("{base_label}.json"))
+                .is_file();
+            let base_pack_ok = self
+                .checkpoints_dir
+                .join(format!("{base_label}.pack"))
+                .is_file();
+            let label_fresh = base_label != frontier_id
+                && validate_checkpoint_label(base_label).is_ok()
+                && validate_checkpoint_label(frontier_id).is_ok();
+            if base_manifest_ok && base_pack_ok && label_fresh {
+                let changed_ids = base_graph.diff_node_ids(graph);
+                if changed_ids.len() * 4 < graph.nodes.len() {
+                    let mut upserted_refs = Vec::with_capacity(changed_ids.len());
+                    let mut upserted = Vec::with_capacity(changed_ids.len());
+                    let mut removed = Vec::new();
+                    let mut delta_headers = BTreeMap::new();
+                    for id in &changed_ids {
+                        if let Some(node) = graph.get_node(id) {
+                            upserted_refs.push(node);
+                            upserted.push(Self::stored_node(node));
+                        } else {
+                            removed.push(id.clone());
+                        }
+                    }
+                    let batch = self.put_node_blobs_batch_locked(&upserted_refs, false, None)?;
+                    let new_blobs_written = batch.new_blobs_written;
+                    let mut bytes_written = batch.bytes_written;
+                    for header in batch.headers {
+                        delta_headers.insert(header.id.clone(), header);
+                    }
+                    let delta_pack = CheckpointDeltaPack {
+                        base_merkle_root_hex: base_graph.merkle_root_hex(),
+                        merkle_root_hex: merkle_root_hex.clone(),
+                        upserted,
+                        removed: removed.clone(),
+                    };
+                    let pack_encoded = schema::encode(&delta_pack)?;
+                    let checkpoint = FrontierCheckpoint {
+                        frontier_id: frontier_id.to_string(),
+                        frontier_index,
+                        merkle_root_hex: merkle_root_hex.clone(),
+                        log_entry_count,
+                        history_hash,
+                        prefix_cache_sha512,
+                        base_checkpoint: Some(base_label.to_string()),
+                        delta_packs: vec![frontier_id.to_string()],
+                        removed_node_ids: removed,
+                        node_headers: delta_headers,
+                    };
+                    let encoded = schema::encode(&checkpoint)?;
+                    bytes_written += self.publish_checkpoint_files(
+                        None,
+                        frontier_id,
+                        encoded.as_bytes(),
+                        &pack_encoded,
+                        prefix_encoded.as_deref(),
+                    )?;
+                    self.prune_superseded_checkpoints(
+                        &pruned_candidates,
+                        frontier_id,
+                        Some(base_label),
+                        pinned_labels,
+                    );
+                    let stats = CheckpointWriteStats {
+                        total_nodes: graph.nodes.len(),
+                        new_blobs_written,
+                        deduplicated_blobs: graph
+                            .nodes
+                            .len()
+                            .saturating_sub(new_blobs_written),
+                        merkle_root_hex,
+                        is_delta: true,
+                        delta_chain_len: 1,
+                        bytes_written,
+                    };
+                    return Ok((stats, checkpoint));
+                }
+            }
+        }
+
+        let (stats, checkpoint) = self.write_checkpoint_delta_locked(
+            None,
+            frontier_id,
+            frontier_index,
+            log_entry_count,
+            graph,
+            history_hash,
+            prefix_cache,
+            None,
+            0,
+            false,
+        )?;
+        self.prune_superseded_checkpoints(&pruned_candidates, frontier_id, None, pinned_labels);
+        Ok((stats, checkpoint))
+    }
+
+    fn prune_superseded_checkpoints(
+        &self,
+        candidates: &BTreeSet<String>,
+        active_frontier: &str,
+        active_base: Option<&str>,
+        pinned_labels: &BTreeSet<String>,
+    ) {
+        for label in candidates {
+            if label == "genesis"
+                || label == "latest"
+                || label == active_frontier
+                || active_base == Some(label.as_str())
+                || pinned_labels.contains(label)
+                || validate_checkpoint_label(label).is_err()
+            {
+                continue;
+            }
+            let manifest = self.checkpoints_dir.join(format!("{label}.json"));
+            let pack = self.checkpoints_dir.join(format!("{label}.pack"));
+            let _ = fs::remove_file(&manifest);
+            let _ = fs::remove_file(&pack);
+        }
     }
 
     fn publish_checkpoint_files(

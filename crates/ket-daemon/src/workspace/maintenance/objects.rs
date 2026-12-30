@@ -259,15 +259,31 @@ fn check_prefix_cache(
     if original.is_none() && cp.prefix_cache_sha512.is_none() {
         return Ok(());
     }
+    let ket_dir = path
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("."));
+    let sealed_pack = crate::log_pack::open_optional_log_pack(ket_dir)?;
+    let sealed_count = sealed_pack
+        .as_ref()
+        .map_or(0, |p| p.entry_count.min(cp.log_entry_count));
+    let sealed_sha512 = sealed_pack
+        .as_ref()
+        .filter(|_| sealed_count > 0)
+        .map(|p| p.file_sha512_hex.clone());
     let empty = BTreeSet::new();
     let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
     let mut canonical_prefix = String::new();
     let mut dag = CausalDag::default();
     let mut last_writer_by_node = BTreeMap::new();
     let mut registered_witnesses = WitnessIndex::default();
-    for entry in &log.entries[..cp.log_entry_count] {
-        canonical_prefix.push_str(&schema::encode(entry)?);
-        canonical_prefix.push('\n');
+    let mut patch_index_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, entry) in log.entries[..cp.log_entry_count].iter().enumerate() {
+        patch_index_by_id.insert(entry.patch.id.clone(), idx);
+        if idx >= sealed_count {
+            canonical_prefix.push_str(&schema::encode(entry)?);
+            canonical_prefix.push('\n');
+        }
         if !excised.contains(&entry.patch.id) {
             dag.record_committed(&entry.patch);
             registered_witnesses.apply_patch(&entry.patch);
@@ -279,11 +295,29 @@ fn check_prefix_cache(
     }
     let tip_hash = log.entries[cp.log_entry_count - 1].entry_hash.clone();
     let history_hash = KetWorkspaceServer::prefix_hash(log, cp.log_entry_count, excised);
-    let expected = CheckpointPrefixCache::from_state(
+    let expected_indexed = CheckpointPrefixCache::from_state_with_indices(
         cp.frontier_id.clone(),
         cp.frontier_index,
         cp.merkle_root_hex.clone(),
         cp.log_entry_count,
+        sealed_count,
+        sealed_sha512.clone(),
+        canonical_prefix.len(),
+        hex::encode(Sha512::digest(canonical_prefix.as_bytes())),
+        tip_hash.clone(),
+        history_hash.clone(),
+        &dag,
+        &last_writer_by_node,
+        &registered_witnesses,
+        |pid| patch_index_by_id.get(pid).copied(),
+    );
+    let expected_legacy = CheckpointPrefixCache::from_state_with_indices(
+        cp.frontier_id.clone(),
+        cp.frontier_index,
+        cp.merkle_root_hex.clone(),
+        cp.log_entry_count,
+        sealed_count,
+        sealed_sha512,
         canonical_prefix.len(),
         hex::encode(Sha512::digest(canonical_prefix.as_bytes())),
         tip_hash,
@@ -291,18 +325,26 @@ fn check_prefix_cache(
         &dag,
         &last_writer_by_node,
         &registered_witnesses,
+        |_| None,
     );
-    let expected_encoded = schema::encode(&expected)?;
+    let expected_encoded = schema::encode(&expected_indexed)?;
     let expected_sha512 = hex::encode(Sha512::digest(expected_encoded.as_bytes()));
+    let legacy_encoded = schema::encode(&expected_legacy)?;
+    let legacy_sha512 = hex::encode(Sha512::digest(legacy_encoded.as_bytes()));
     if let Some(declared) = cp.prefix_cache_sha512.as_deref() {
-        if declared != expected_sha512 {
+        if declared != expected_sha512 && declared != legacy_sha512 {
             return Err("Checkpoint latest prefix cache digest disagrees with signed history".into());
         }
     }
+    let repair_payload = if cp.prefix_cache_sha512.as_deref() == Some(legacy_sha512.as_str()) {
+        legacy_encoded
+    } else {
+        expected_encoded
+    };
     if let Some(data) = original.as_ref() {
         if let Ok(current) = schema::current(data) {
             let matches_value = serde_json::from_slice::<CheckpointPrefixCache>(data)
-                .is_ok_and(|actual| actual == expected);
+                .is_ok_and(|actual| actual == expected_indexed || actual == expected_legacy);
             let matches_digest = !current
                 || cp
                     .prefix_cache_sha512
@@ -323,7 +365,7 @@ fn check_prefix_cache(
             path.display()
         ));
     }
-    plan.replace(path, original, expected_encoded.into_bytes());
+    plan.replace(path, original, repair_payload.into_bytes());
     Ok(())
 }
 

@@ -15,8 +15,7 @@ use ket_core::{
     PatchId, PhaseTimings, ReplayPlan, SemanticGraph, SseCursor, StreamConnectedPayload,
     SuperpositionNode,
 };
-use ket_crypto::persistence::parse_json_lines_slice;
-use ket_crypto::{verify_landing_approval, verify_patch_signature, LogEntry};
+use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1780,16 +1779,9 @@ impl Dispatcher {
                     let Some(genesis) = view.frontier_snapshots.get("F0") else {
                         return Ok(None);
                     };
-                    let log_path = view.store_root.join(".ket/log.jsonl");
-                    let log_entries = if log_path.try_exists().map_err(|e| e.to_string())? {
-                        let raw = std::fs::read(&log_path)
-                            .map_err(|e| format!("{}: {e}", log_path.display()))?;
-                        let (entries, _, _) =
-                            parse_json_lines_slice::<LogEntry>(&log_path, &raw, 0)?;
-                        entries
-                    } else {
-                        Vec::new()
-                    };
+                    let log_entries = crate::log_pack::read_combined_log_entries_readonly(
+                        &view.store_root.join(".ket"),
+                    )?;
                     replay_frontier_graph_readonly(
                         &registry,
                         genesis,

@@ -405,15 +405,29 @@ pub fn track_graph(ws: &crate::KetWorkspaceServer, name: &str) -> Result<Semanti
         .ok_or_else(|| format!("Unknown Track {name}"))?
         .patch_ids;
     let registry = ket_lang::create_default_language_registry();
-    ws.tracks
-        .materialize_graph_with(ids, |graph, patch| {
-            let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
-            registry.relink_incremental(graph, &touched).map(|_| ())
-        })
-        .map(|g| {
-            g.with_store_root(&ws.store_root)
-                .with_project_root(&ws.source_dir)
-        })
+    let relink = |graph: &mut SemanticGraph, patch: &ket_core::CausalPatch| {
+        let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+        registry.relink_incremental(graph, &touched).map(|_| ())
+    };
+    let graph = if ids
+        .iter()
+        .all(|id| ws.tracks.patch_catalog.contains_key(id))
+    {
+        ws.tracks.materialize_graph_with(ids, relink)?
+    } else {
+        let mut hydrated = ket_core::TrackManager::new(ws.genesis_graph.clone());
+        hydrated.restore_persisted_state(ws.tracks.export_persisted_state());
+        for entry in ws.log.entries.try_as_slice()? {
+            hydrated
+                .patch_catalog
+                .entry(entry.patch.id.clone())
+                .or_insert_with(|| entry.patch.clone());
+        }
+        hydrated.materialize_graph_with(ids, relink)?
+    };
+    Ok(graph
+        .with_store_root(&ws.store_root)
+        .with_project_root(&ws.source_dir))
 }
 
 /// Check changed declarations even before their first file is added.

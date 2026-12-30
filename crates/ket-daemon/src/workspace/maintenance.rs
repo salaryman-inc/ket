@@ -205,7 +205,16 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
         keys.register_public_key(actor, key);
     }
     let log_path = dir.join("log.jsonl");
-    let log = PatchLogStore::from_entries(log_path.clone(), plan.lines(&log_path)?);
+    let sealed_pack = crate::log_pack::open_optional_log_pack(&dir)?;
+    let tail_entries = plan.lines(&log_path)?;
+    let log = if let Some(pack) = sealed_pack {
+        let reconciled = crate::log_pack::reconcile_tail_entries_with_sealed(&pack, tail_entries)?;
+        let mut combined = pack.read_all_entries()?;
+        combined.extend(reconciled);
+        PatchLogStore::from_entries(log_path.clone(), combined)
+    } else {
+        PatchLogStore::from_entries(log_path.clone(), tail_entries)
+    };
     let integrity = log.verify_integrity(Some(&keys));
     if !integrity.ok {
         return Err(format!("log.jsonl: {}", integrity.errors.join(", ")));
@@ -221,7 +230,7 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     }
     let state_path = dir.join("state.json");
     let state: Option<WorkspaceState> = if exists(&state_path)? {
-        if !exists(&log.path)? {
+        if !exists(&log.path)? && !exists(&crate::log_pack::log_pack_path(&dir))? {
             return Err("Missing log.jsonl for state.json".into());
         }
         Some(plan.record(&state_path)?)

@@ -12,7 +12,6 @@ use super::{
 };
 use crate::object_store::ContentObjectStore;
 use ket_core::{CausalConflict, FrontierId, KetRepo, PatchId, SemanticGraph, SuperpositionNode};
-use ket_crypto::persistence::parse_json_lines_slice;
 use ket_crypto::{schema, LogEntry};
 use ket_lang::{
     create_default_language_registry, replay_frontier_batch_on_graph,
@@ -71,6 +70,7 @@ pub struct WorkspaceDirFingerprint {
     pub config: Option<FileMetadataStamp>,
     pub state: Option<FileMetadataStamp>,
     pub log: Option<FileMetadataStamp>,
+    pub log_pack: Option<FileMetadataStamp>,
     pub genesis_checkpoint: Option<FileMetadataStamp>,
     pub latest_checkpoint: Option<FileMetadataStamp>,
     pub latest_pack: Option<FileMetadataStamp>,
@@ -87,6 +87,7 @@ impl WorkspaceDirFingerprint {
             config: FileMetadataStamp::capture(&ket_dir.join("config.json")),
             state: FileMetadataStamp::capture(&ket_dir.join("state.json")),
             log: FileMetadataStamp::capture(&ket_dir.join("log.jsonl")),
+            log_pack: FileMetadataStamp::capture(&crate::log_pack::log_pack_path(&ket_dir)),
             genesis_checkpoint: FileMetadataStamp::capture(&checkpoints.join("genesis.json")),
             latest_checkpoint: FileMetadataStamp::capture(&checkpoints.join("latest.json")),
             latest_pack: FileMetadataStamp::capture(&checkpoints.join("latest.pack")),
@@ -253,13 +254,7 @@ impl ReadOnlyWorkspaceSnapshot {
             identity::verify_trust_anchors(root, None, cfg, parsed_state.as_ref()).is_ok()
         });
 
-        let log_path = ket_dir.join("log.jsonl");
-        let log_entries = if let Some(raw) = read_optional_bytes(&log_path)? {
-            let (entries, _, _) = parse_json_lines_slice::<LogEntry>(&log_path, &raw, 0)?;
-            entries
-        } else {
-            Vec::new()
-        };
+        let log_entries = crate::log_pack::read_combined_log_entries_readonly(&ket_dir)?;
 
         let object_store = ContentObjectStore::open_readonly(root)?;
         let registry = create_default_language_registry();

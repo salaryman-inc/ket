@@ -76,22 +76,36 @@ pub struct RecoveryBundle {
 }
 
 fn read_log_entries(log_path: &Path) -> Result<(Vec<LogEntry>, Vec<String>)> {
-    if !exists(log_path)? {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let raw = String::from_utf8(read(log_path)?).map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    let mut lines = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
+    let ket_dir = log_path.parent().unwrap_or_else(|| Path::new("."));
+    let sealed = crate::log_pack::open_optional_log_pack(ket_dir)?;
+    let mut tail_entries = Vec::new();
+    let mut tail_lines = Vec::new();
+    if exists(log_path)? {
+        let raw = String::from_utf8(read(log_path)?).map_err(|e| e.to_string())?;
+        for (idx, line) in raw.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: LogEntry = schema::decode(line.as_bytes())
+                .map_err(|e| format!("{} line {}: {e}", log_path.display(), idx + 1))?;
+            tail_entries.push(entry);
+            tail_lines.push(line.to_string());
         }
-        let entry: LogEntry = schema::decode(line.as_bytes())
-            .map_err(|e| format!("{} line {}: {e}", log_path.display(), idx + 1))?;
-        entries.push(entry);
-        lines.push(line.to_string());
     }
-    Ok((entries, lines))
+    if let Some(pack) = sealed {
+        let reconciled = crate::log_pack::reconcile_tail_entries_with_sealed(&pack, tail_entries)?;
+        let mut entries = pack.read_all_entries()?;
+        let mut lines = Vec::with_capacity(entries.len() + reconciled.len());
+        for entry in &entries {
+            lines.push(schema::encode(entry)?);
+        }
+        for entry in &reconciled {
+            lines.push(schema::encode(entry)?);
+        }
+        entries.extend(reconciled);
+        return Ok((entries, lines));
+    }
+    Ok((tail_entries, tail_lines))
 }
 
 fn project_graph_files(graph: &SemanticGraph) -> BTreeMap<String, String> {

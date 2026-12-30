@@ -205,13 +205,17 @@ fn check_state(
             return Err("Missing excision finality record".into());
         }
     }
+    let mut effective_catalog = BTreeMap::new();
     for entry in &log.entries {
-        if track_state.patch_catalog.get(&entry.patch.id) != Some(&entry.patch) {
-            return Err(format!(
-                "Patch catalog disagrees with log for {}",
-                entry.patch.id
-            ));
+        if let Some(existing) = track_state.patch_catalog.get(&entry.patch.id) {
+            if existing != &entry.patch {
+                return Err(format!(
+                    "Patch catalog disagrees with log for {}",
+                    entry.patch.id
+                ));
+            }
         }
+        effective_catalog.insert(entry.patch.id.clone(), entry.patch.clone());
     }
     for (id, patch) in &track_state.patch_catalog {
         if id != &patch.id {
@@ -219,13 +223,14 @@ fn check_state(
         }
         if !committed.contains(id) {
             verify_catalog_patch(patch, keys)?;
+            effective_catalog.insert(id.clone(), patch.clone());
         }
     }
     let mut pending = BTreeSet::new();
     for patch in &s.pending {
         if !pending.insert(&patch.id)
             || committed.contains(&patch.id)
-            || track_state.patch_catalog.get(&patch.id) != Some(patch)
+            || effective_catalog.get(&patch.id) != Some(patch)
         {
             return Err(format!("Inconsistent pending patch {}", patch.id));
         }
@@ -233,13 +238,17 @@ fn check_state(
     if track_state.tracks.is_empty() {
         return Err("Invalid track configuration: no tracks defined".into());
     }
+    let mut hydrated_track_state = track_state.clone();
+    hydrated_track_state.patch_catalog = effective_catalog;
     let mut manager = TrackManager::new(genesis.clone());
-    manager.restore_persisted_state(track_state.clone());
+    manager.restore_persisted_state(hydrated_track_state.clone());
     manager.validate_topology()?;
     let valid_ids = |ids: &[String]| {
         let mut seen = BTreeSet::new();
         ids.iter().all(|id| {
-            track_state.patch_catalog.contains_key(id) && !excised.contains(id) && seen.insert(id)
+            hydrated_track_state.patch_catalog.contains_key(id)
+                && !excised.contains(id)
+                && seen.insert(id)
         })
     };
     let relink_registry = ket_lang::create_default_language_registry();
@@ -249,16 +258,16 @@ fn check_state(
             .relink_incremental(graph, &touched)
             .map(|_| ())
     };
-    for (name, track) in &track_state.tracks {
+    for (name, track) in &hydrated_track_state.tracks {
         if name != &track.name || !valid_ids(&track.patch_ids) {
             return Err(format!("Inconsistent track {name}"));
         }
         manager.materialize_graph_with(&track.patch_ids, relink_step)?;
     }
-    for (name, proposal) in &track_state.proposals {
+    for (name, proposal) in &hydrated_track_state.proposals {
         let mut authors = proposal.all_authors();
         for pid in &proposal.patch_ids {
-            if let Some(patch) = track_state.patch_catalog.get(pid) {
+            if let Some(patch) = hydrated_track_state.patch_catalog.get(pid) {
                 authors.insert(patch.author.clone());
             }
         }

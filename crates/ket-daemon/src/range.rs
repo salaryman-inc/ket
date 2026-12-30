@@ -296,6 +296,12 @@ impl<'a> History<'a> {
             self.tracks
                 .patch_catalog
                 .get(id)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .find(|e| e.patch.id == *id)
+                        .map(|e| &e.patch)
+                })
                 .filter(|p| p.id == *id && !self.excised.contains(id))
                 .ok_or("Missing track patch")
         };

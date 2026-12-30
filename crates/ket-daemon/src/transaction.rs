@@ -5,6 +5,9 @@
 //! crash-safe with truncation rollback and full-replacement fallback. Checkpoints are derived
 //! caches and can safely lag the transaction.
 
+use crate::log_pack::{
+    log_pack_path, open_optional_log_pack, reconcile_tail_entries_with_sealed,
+};
 use crate::workspace::identity;
 use crate::write_atomic;
 use ket_crypto::persistence::sync_directory;
@@ -299,13 +302,21 @@ impl Transaction {
         let resolved_log = resolve_jsonl_for_recovery(&dir, "log.jsonl", &tx.log)?;
         let _resolved_metrics = resolve_jsonl_for_recovery(&dir, "metrics.jsonl", &tx.metrics)?;
 
-        let mut tx_entries = Vec::new();
+        let mut tail_entries = Vec::new();
         for line in resolved_log.lines().filter(|line| !line.trim().is_empty()) {
             ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
             let entry: LogEntry = ket_crypto::schema::decode(line.as_bytes())
                 .map_err(|e| format!("Corrupt workspace transaction log entry: {e}"))?;
-            tx_entries.push(entry);
+            tail_entries.push(entry);
         }
+        let tx_entries = if let Some(sealed) = open_optional_log_pack(&dir)? {
+            let reconciled = reconcile_tail_entries_with_sealed(&sealed, tail_entries)?;
+            let mut combined = sealed.read_all_entries()?;
+            combined.extend(reconciled);
+            combined
+        } else {
+            tail_entries
+        };
 
         identity::verify_trust_anchors(store_root, key_home, &config, Some(&tx_state))?;
         let mut keys = KeyRegistry::default();
@@ -485,6 +496,7 @@ pub(crate) fn revision(dir: &Path) -> Result<[u8; 64], String> {
     Ok(combine_revision(&[
         file_digest(&dir.join("config.json"))?,
         file_tail_fingerprint(&dir.join("log.jsonl"))?,
+        file_tail_fingerprint(&log_pack_path(dir))?,
         file_digest(&dir.join("state.json"))?,
         file_tail_fingerprint(&dir.join("metrics.jsonl"))?,
         file_digest(&dir.join("migrations.json"))?,
@@ -789,5 +801,76 @@ mod tests {
         fs::write(dir.join("config.json"), &cfg_same_len).unwrap();
         let r3 = revision(&dir).unwrap();
         assert_ne!(r2, r3);
+    }
+
+    #[test]
+    fn transaction_recovery_succeeds_with_sealed_log_pack_and_jsonl_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = root.join(".ket");
+        let (kp, cfg, mut state, mut log) = make_valid_store(root, 4);
+
+        let initial_entries = log.entries.to_vec();
+        crate::log_pack::write_log_pack(&crate::log_pack::log_pack_path(&dir), &initial_entries)
+            .unwrap();
+        fs::write(dir.join("config.json"), schema::encode(&cfg).unwrap()).unwrap();
+        fs::write(dir.join("state.json"), schema::encode(&state).unwrap()).unwrap();
+        fs::write(dir.join("log.jsonl"), b"").unwrap();
+        fs::write(dir.join("metrics.jsonl"), b"").unwrap();
+
+        let mut next_patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
+            id: "p_5".to_string(),
+            author: "alice".to_string(),
+            intent: "tail edit after seal".to_string(),
+            goal_id: None,
+            base_frontier: "F4".to_string(),
+            parents: vec!["p_4".to_string()],
+            assumes: vec![],
+            mutates: vec![GraphOp::MutateBody {
+                node_id: "fn_m_f".to_string(),
+                new_body: "def f():\n    return 5\n".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            witnesses: vec![],
+            principal: None,
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        sign_patch(&mut next_patch, &kp).unwrap();
+        let entry5 = log.stage(next_patch).unwrap();
+        let suffix = format!("{}\n", schema::encode(&entry5).unwrap());
+
+        state.patch_counter = 5;
+        state.log_entry_count = 5;
+        state.log_tip = Some(entry5.entry_hash.clone());
+
+        let tx = Transaction {
+            config: schema::encode(&cfg).unwrap(),
+            state: schema::encode(&state).unwrap(),
+            log: JournalFileUpdate::Append {
+                prev_len: 0,
+                prev_sha512: hex::encode(Sha512::digest([])),
+                new_sha512: Some(hex::encode(Sha512::digest(suffix.as_bytes()))),
+                appended_suffix: suffix.clone(),
+            },
+            metrics: JournalFileUpdate::Replace(String::new()),
+            migrations: None,
+            webhook_outbox: None,
+            plugin_lock: None,
+        };
+        fs::write(dir.join(JOURNAL), schema::encode(&tx).unwrap()).unwrap();
+
+        Transaction::recover_with_key_home(root, None).unwrap();
+        assert!(!dir.join(JOURNAL).exists());
+        assert_eq!(fs::read_to_string(dir.join("log.jsonl")).unwrap(), suffix);
+        let combined = crate::log_pack::read_combined_log_entries_readonly(&dir).unwrap();
+        assert_eq!(combined.len(), 5);
+        assert_eq!(combined[4].entry_hash, entry5.entry_hash);
     }
 }
