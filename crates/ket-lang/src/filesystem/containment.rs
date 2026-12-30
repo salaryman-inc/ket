@@ -947,11 +947,8 @@ pub fn verify_source_protected_immutable(
     }
 }
 
+/// Clear the Windows read-only attribute without changing ACLs. Unix uses explicit mode bits.
 #[cfg(windows)]
-#[expect(
-    clippy::permissions_set_readonly_false,
-    reason = "Windows clears FILE_ATTRIBUTE_READONLY without changing ACLs. Unix uses explicit mode bits."
-)]
 pub(super) fn clear_readonly_attribute(perms: &mut fs::Permissions) {
     perms.set_readonly(false);
 }
