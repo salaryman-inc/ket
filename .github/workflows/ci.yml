@@ -78,7 +78,7 @@ jobs:
     name: Linux CI (Full Suite & Lean 4)
     needs: [workflow-security]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     env:

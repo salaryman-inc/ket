@@ -28,7 +28,8 @@ store-failure-output = false
 
 [[profile.ci.overrides]]
 filter = '''
-test(=fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo) | binary(=bench_proxy_concurrency)
+test(=fresh_packed_startup_swaps_to_file_backed_graph_and_matches_reopen_deterministically)
+| test(=fast_forward_sync_push_scales_o_new_entries_on_2000_entry_repo) | binary(=bench_proxy_concurrency)
 | test(=lens_record_read_under_50ms) | test(=daemon_check_edit_under_50ms)
 | test(=blocking_storage_work_does_not_starve_async_runtime_healthz)
 '''

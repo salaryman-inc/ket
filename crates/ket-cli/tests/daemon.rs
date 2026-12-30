@@ -146,6 +146,13 @@ fn land_starts_daemon_and_control_endpoints_fail_closed() {
     fs::write(path, desc.to_string()).unwrap();
     repo.ok(&["daemon", "stop"]);
     assert!(!repo.root.join(".ket/daemon.json").exists());
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(repo.root.join(".ket/daemon.lock"))
+        .unwrap();
+    lock.try_lock().expect("daemon stop must release the registration lock");
+    drop(lock);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     assert!(!repo
         .run(&[

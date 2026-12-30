@@ -228,7 +228,17 @@ impl Options {
                 if let Some(client) = DaemonClient::discover(&root)? {
                     client.shutdown()?;
                     let deadline = Instant::now() + Duration::from_secs(10);
-                    while root.join(".ket/daemon.json").exists() {
+                    let lock = File::options()
+                        .read(true)
+                        .write(true)
+                        .open(root.join(".ket/daemon.lock"))
+                        .map_err(|e| format!("Open daemon.lock: {e}"))?;
+                    loop {
+                        match lock.try_lock() {
+                            Ok(()) => break,
+                            Err(std::fs::TryLockError::WouldBlock) => {}
+                            Err(e) => return Err(format!("Check daemon shutdown: {e}")),
+                        }
                         if Instant::now() >= deadline {
                             return Err("Daemon shutdown timed out".into());
                         }
