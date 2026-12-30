@@ -2,6 +2,7 @@ mod changes;
 mod descriptor;
 mod freshness;
 mod http;
+mod lifecycle;
 mod mcp;
 mod prompts;
 mod resource_review;
@@ -12,6 +13,14 @@ mod upstream;
 
 pub use descriptor::DaemonClient;
 pub use http::KetHttpDaemon;
+pub use lifecycle::{
+    LifecycleClock, LifecycleEvaluation, ManualClock, MemoryPressureSignal, SystemClock,
+    WorkspaceLifecyclePolicy, WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
+    DEFAULT_MANAGED_IDLE_EXIT_SECS, DEFAULT_MANAGED_PRESSURE_IDLE_SECS,
+    DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS, DEFAULT_MAX_UNLOAD_BACKOFF_SECS,
+    DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
+    DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
+};
 
 /// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
 pub fn set_bench_timings_enabled(enabled: bool) {

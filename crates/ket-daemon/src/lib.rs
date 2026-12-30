@@ -29,7 +29,14 @@ pub use object_store::{
     CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
     FrontierCheckpoint, NodeHeader, DEFAULT_MAX_DELTA_CHAIN_LEN,
 };
-pub use server::{serve_stdio, KetHttpDaemon};
+pub use server::{
+    serve_stdio, KetHttpDaemon, LifecycleClock, LifecycleEvaluation, ManualClock,
+    MemoryPressureSignal, SystemClock, WorkspaceLifecyclePolicy, WorkspaceLifecycleReport,
+    WorkspaceResidencyState, WorkspaceWakeHook, DEFAULT_MANAGED_IDLE_EXIT_SECS,
+    DEFAULT_MANAGED_PRESSURE_IDLE_SECS, DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS,
+    DEFAULT_MAX_UNLOAD_BACKOFF_SECS, DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
+    DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
+};
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use git::{GitExportOptions, GIT_BLOB_MANIFEST_FILE};

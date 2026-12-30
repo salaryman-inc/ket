@@ -1,4 +1,9 @@
 use super::descriptor::{random_token, Registration};
+use super::lifecycle::{
+    LifecycleClock, LifecycleEvaluation, SystemClock, WorkspaceLifecyclePolicy,
+    WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
+};
+use super::mcp::Sessions;
 use super::state::Dispatcher;
 use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
 use crate::KetWorkspaceServer;
@@ -20,30 +25,46 @@ use std::convert::Infallible;
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::{broadcast, oneshot};
 
-struct Activity {
-    active: usize,
-    last: Instant,
-    shutdown: bool,
+pub(super) struct Activity {
+    pub(super) active: usize,
+    pub(super) last: Duration,
+    pub(super) shutdown: bool,
 }
 
-struct RequestGuard(Arc<Mutex<Activity>>);
+impl Activity {
+    pub(super) const fn new(now: Duration) -> Self {
+        Self {
+            active: 0,
+            last: now,
+            shutdown: false,
+        }
+    }
+}
+
+struct RequestGuard {
+    activity: Arc<Mutex<Activity>>,
+    clock: Arc<dyn LifecycleClock>,
+}
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        let mut activity = self.0.lock().unwrap();
-        activity.active -= 1;
-        activity.last = Instant::now();
+        let mut activity = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        activity.active = activity.active.saturating_sub(1);
+        activity.last = self.clock.now_monotonic();
     }
 }
 
 /// Retain activity until the response is dropped, preserving HTTP framing and trailers.
 struct ActiveBody {
     inner: axum::body::Body,
-    _guard: RequestGuard,
+    _guard: Option<RequestGuard>,
 }
 
 impl http_body::Body for ActiveBody {
@@ -68,6 +89,7 @@ impl http_body::Body for ActiveBody {
 
 struct Access {
     activity: Arc<Mutex<Activity>>,
+    clock: Arc<dyn LifecycleClock>,
     host: String,
     port: u16,
     bearer: String,
@@ -132,8 +154,23 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
                 .into_response();
         }
     }
-    access.activity.lock().unwrap().active += 1;
-    let guard = RequestGuard(access.activity.clone());
+    let is_control_probe = matches!(
+        path,
+        "/api/daemon/ping" | "/api/daemon/stop" | "/api/metrics"
+    );
+    let guard = if is_control_probe {
+        None
+    } else {
+        access
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active += 1;
+        Some(RequestGuard {
+            activity: access.activity.clone(),
+            clock: access.clock.clone(),
+        })
+    };
     let response = next.run(req).await;
     let mut response = response.map(|inner| {
         axum::body::Body::new(ActiveBody {
@@ -212,10 +249,20 @@ async fn range_diff(
     }
 }
 
-async fn snapshot(State(state): State<Shared>) -> Json<Value> {
-    let view = state.snapshot();
+async fn snapshot(State(state): State<Shared>) -> Response {
+    let view = match state.ensure_snapshot().await {
+        Ok(view) => view,
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
     let status = view.status_json();
     Json(json!({"status": &*status, "tracks": view.tracks, "upstream": state.events.upstream()}))
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -237,22 +284,27 @@ async fn metrics(
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|a| a.contains("text/plain"));
-    match state.memory_attribution().await {
-        Ok(report) => {
+    match state.metrics_report().await {
+        Ok((memory, lifecycle)) => {
             if wants_prom {
+                let mut body = memory
+                    .as_ref()
+                    .map_or_else(String::new, ket_core::WorkspaceMemoryReport::render_prometheus);
+                body.push_str(&lifecycle.render_prometheus());
                 (
                     StatusCode::OK,
                     [(
                         header::CONTENT_TYPE,
                         "text/plain; version=0.0.4; charset=utf-8",
                     )],
-                    report.render_prometheus(),
+                    body,
                 )
                     .into_response()
             } else {
                 Json(json!({
                     "ok": true,
-                    "memoryAttribution": report,
+                    "memoryAttribution": memory,
+                    "workspaceLifecycle": lifecycle,
                 }))
                 .into_response()
             }
@@ -265,11 +317,20 @@ async fn metrics(
     }
 }
 
-async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> impl IntoResponse {
+async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> Response {
     let last_event_id = headers.get("last-event-id").and_then(|v| v.to_str().ok());
     let since_query = extract_since_query_param(uri.query());
     let cursor = parse_sse_cursor(last_event_id, since_query);
-    let frontier = state.snapshot().frontier.clone();
+    let frontier = match state.ensure_snapshot().await {
+        Ok(view) => view.frontier.clone(),
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
     let sub = state.events.subscribe_with_cursor(cursor, frontier);
     let hub = state.events.clone();
 
@@ -310,21 +371,28 @@ async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> im
             }
         },
     );
-    Sse::new(updates).keep_alive(KeepAlive::default())
+    Sse::new(updates)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
-fn router(state: Shared, access: Arc<Access>) -> Router {
+fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router {
     let activity = access.activity.clone();
+    let stop_state = Arc::clone(&state);
     Router::new()
         .route("/api/daemon/ping", get(|| async { StatusCode::NO_CONTENT }))
         .route(
             "/api/daemon/stop",
             post(move || async move {
-                activity.lock().unwrap().shutdown = true;
+                activity
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .shutdown = true;
+                stop_state.mark_shutting_down();
                 StatusCode::NO_CONTENT
             }),
         )
-        .merge(super::mcp::routes())
+        .merge(super::mcp::routes(sessions))
         .merge(super::ui::routes())
         .route("/rpc", post(rpc))
         .route("/api/lens/land", post(land))
@@ -342,9 +410,13 @@ fn router(state: Shared, access: Arc<Access>) -> Router {
 async fn refresh_external_commits(state: Shared) {
     loop {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if let Err(err) = state.poll_external_refresh().await {
-            eprintln!("Daemon refresh failed: {err}");
+        if state.is_active() {
+            if let Err(err) = state.poll_external_refresh().await {
+                eprintln!("Daemon refresh failed: {err}");
+            }
         }
+        let eval_state = Arc::clone(&state);
+        let _ = tokio::task::spawn_blocking(move || eval_state.evaluate_lifecycle()).await;
     }
 }
 
@@ -352,7 +424,7 @@ async fn refresh_external_commits(state: Shared) {
 pub struct KetHttpDaemon {
     pub addr: String,
     token: String,
-    activity: Arc<Mutex<Activity>>,
+    state: Arc<Dispatcher>,
     events: Arc<super::state::EventHub>,
     stop: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
@@ -390,6 +462,47 @@ impl KetHttpDaemon {
         token: Option<String>,
         event_replay_capacity: usize,
     ) -> Result<Self, String> {
+        Self::start_with_lifecycle(
+            workspace,
+            port,
+            token,
+            event_replay_capacity,
+            WorkspaceLifecyclePolicy::foreground_default(),
+            Arc::new(SystemClock::new()),
+        )
+    }
+
+    /// Start the loopback HTTP daemon with explicit idle/pressure lifecycle policy and clock.
+    pub fn start_with_lifecycle(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        port: u16,
+        token: Option<String>,
+        event_replay_capacity: usize,
+        policy: WorkspaceLifecyclePolicy,
+        clock: Arc<dyn LifecycleClock>,
+    ) -> Result<Self, String> {
+        Self::start_with_lifecycle_and_wake_hook(
+            workspace,
+            port,
+            token,
+            event_replay_capacity,
+            policy,
+            clock,
+            None,
+        )
+    }
+
+    /// Start the loopback HTTP daemon with lifecycle policy, controllable clock, and optional
+    /// wake hook for deterministic failure/retry testing.
+    pub fn start_with_lifecycle_and_wake_hook(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        port: u16,
+        token: Option<String>,
+        event_replay_capacity: usize,
+        policy: WorkspaceLifecyclePolicy,
+        clock: Arc<dyn LifecycleClock>,
+        wake_hook: Option<WorkspaceWakeHook>,
+    ) -> Result<Self, String> {
         let token = token.map_or_else(random_token, Ok)?;
         if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err("Expected a nonempty ASCII bearer token without spaces".into());
@@ -410,21 +523,28 @@ impl KetHttpDaemon {
             })
             .store_root
             .clone();
-        let state = Arc::new(Dispatcher::new(workspace, event_replay_capacity)?);
-        let activity = Arc::new(Mutex::new(Activity {
-            active: 0,
-            last: Instant::now(),
-            shutdown: false,
-        }));
+        let activity = Arc::new(Mutex::new(Activity::new(clock.now_monotonic())));
+        let sessions = Arc::new(Sessions::new(Arc::clone(&clock)));
+        let state = Arc::new(Dispatcher::new_with_lifecycle(
+            workspace,
+            event_replay_capacity,
+            Arc::clone(&activity),
+            Arc::clone(&sessions),
+            policy,
+            Arc::clone(&clock),
+            wake_hook,
+        )?);
         let events = state.events.clone();
         let app = router(
-            state.clone(),
+            Arc::clone(&state),
             Arc::new(Access {
-                activity: activity.clone(),
+                activity,
+                clock,
                 host,
                 port: local_addr.port(),
                 bearer: format!("Bearer {token}"),
             }),
+            sessions,
         );
         let worker_threads =
             std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
@@ -439,11 +559,12 @@ impl KetHttpDaemon {
         };
         let registration = Registration::publish(&root, &addr, &token)?;
         let (stop, stopped) = oneshot::channel();
+        let bg_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("ket-http".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    tokio::spawn(refresh_external_commits(state));
+                    tokio::spawn(refresh_external_commits(bg_state));
                     tokio::select! {
                         _ = stopped => {},
                         result = axum::serve(listener, app) => {
@@ -460,17 +581,31 @@ impl KetHttpDaemon {
         Ok(Self {
             addr,
             token,
+            state,
             events,
-            activity,
             stop: Some(stop),
             handle: Some(handle),
         })
     }
 
+    /// Deterministically evaluate workspace unload, `#349` pressure, and exit guards against
+    /// the configured clock.
+    pub fn poll_lifecycle(&self) -> LifecycleEvaluation {
+        self.state.evaluate_lifecycle()
+    }
+
+    /// Return the current workspace residency state without waking a dormant workspace.
+    pub fn residency_state(&self) -> WorkspaceResidencyState {
+        self.state.residency_state()
+    }
+
+    /// Return a structural lifecycle telemetry snapshot without waking a dormant workspace.
+    pub fn lifecycle_report(&self) -> WorkspaceLifecycleReport {
+        self.state.lifecycle_report()
+    }
+
     pub fn should_stop(&self, timeout: Duration) -> bool {
-        let activity = self.activity.lock().unwrap();
-        activity.shutdown
-            || (!timeout.is_zero() && activity.active == 0 && activity.last.elapsed() >= timeout)
+        self.state.should_exit(timeout)
             || self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
@@ -495,6 +630,7 @@ impl KetHttpDaemon {
     }
 
     pub fn stop(&mut self) {
+        self.state.mark_shutting_down();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

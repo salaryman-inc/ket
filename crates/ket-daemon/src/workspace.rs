@@ -1971,6 +1971,36 @@ struct RecordedSubmission {
     response: Value,
 }
 
+/// Lightweight runtime settings preserved across managed workspace unload and on-demand wake.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceOpenSpec {
+    pub(crate) source_dir: PathBuf,
+    pub(crate) store_root: PathBuf,
+    pub(crate) profile: McpProfile,
+    pub(crate) key_home_override: Option<PathBuf>,
+    pub(crate) cache_budgets: ket_core::WorkspaceCacheBudgets,
+    pub(crate) unsafe_unsandboxed_witnesses: bool,
+    pub(crate) webhook_urls: Vec<String>,
+    pub(crate) webhook_secrets: BTreeMap<String, String>,
+    pub(crate) webhook_config: WebhookConfig,
+    pub(crate) webhook_auto_dispatch: bool,
+    pub(crate) max_metrics_events: usize,
+    pub(crate) max_metrics_bytes: usize,
+    custom_verifier: Option<VerifierHook>,
+    custom_verifier_fingerprint: String,
+}
+
+fn probe_lock_held(ket_dir: &Path) -> bool {
+    let path = ket_dir.join("probes.lock");
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::options().read(true).write(true).open(&path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
     pub auto_install_plugins: bool,
@@ -7165,6 +7195,118 @@ impl KetWorkspaceServer {
             total_baseline_bytes: 0,
         };
         ket_core::WorkspaceMemoryReport::build(self.cache_budgets, baseline, caches)
+    }
+
+    /// Return structural reasons why this workspace has unsaved state or active background
+    /// persistence work and must not be unloaded or exited yet.
+    pub fn pending_persistence_reasons(&self) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        let unpersisted_log = match self.last_persisted_log.borrow().as_ref() {
+            None => !self.log.entries.is_empty(),
+            Some(persisted) => {
+                persisted.entry_count != self.log.entries.len()
+                    || persisted.tip_hash != self.log.tip_hash()
+            }
+        };
+        if unpersisted_log {
+            reasons.push("unpersisted_log");
+        }
+        let persisted_actors = self.persisted_actors.borrow();
+        if self
+            .keys
+            .keys
+            .keys()
+            .any(|id| !persisted_actors.contains(id))
+        {
+            reasons.push("unpersisted_actors");
+        }
+        drop(persisted_actors);
+        if !self
+            .staged_webhook_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            reasons.push("staged_webhooks");
+        }
+        if !self.staged_escalations.borrow().is_empty() {
+            reasons.push("staged_escalations");
+        }
+        let ket_dir = self.store_root.join(".ket");
+        if self.webhook_auto_dispatch
+            && load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0)
+        {
+            reasons.push("webhook_outbox");
+        }
+        let has_pending_probes = self.wake_probes.get()
+            || (self.tests.has_background_probes()
+                && self.tests.require_trust().is_ok()
+                && self.finality.records.iter().any(|(id, rec)| {
+                    rec.state == ket_core::FinalityState::Tentative
+                        && !self.excised_patch_ids.contains(id)
+                }))
+            || probe_lock_held(&ket_dir);
+        if has_pending_probes {
+            reasons.push("background_probes");
+        }
+        if ket_dir.join("transaction.json").exists() {
+            reasons.push("pending_transaction");
+        }
+        reasons
+    }
+
+    /// Capture lightweight runtime configuration needed to reopen this workspace safely on wake.
+    pub(crate) fn capture_open_spec(&self) -> WorkspaceOpenSpec {
+        WorkspaceOpenSpec {
+            source_dir: self.source_dir.clone(),
+            store_root: self.store_root.clone(),
+            profile: self.profile,
+            key_home_override: self.key_home_override.clone(),
+            cache_budgets: self.cache_budgets,
+            unsafe_unsandboxed_witnesses: self.unsafe_unsandboxed_witnesses,
+            webhook_urls: self
+                .webhook_urls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            webhook_secrets: self
+                .webhook_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            webhook_config: self.webhook_config.clone(),
+            webhook_auto_dispatch: self.webhook_auto_dispatch,
+            max_metrics_events: self.max_metrics_events,
+            max_metrics_bytes: self.max_metrics_bytes,
+            custom_verifier: self.custom_verifier.clone(),
+            custom_verifier_fingerprint: self.custom_verifier_fingerprint.clone(),
+        }
+    }
+
+    /// Re-apply captured runtime configuration after reopening a dormant workspace from disk.
+    pub(crate) fn apply_open_spec(&mut self, spec: &WorkspaceOpenSpec) {
+        self.unsafe_unsandboxed_witnesses = spec.unsafe_unsandboxed_witnesses;
+        self.set_cache_budgets(spec.cache_budgets);
+        self.webhook_config = spec.webhook_config.clone();
+        self.webhook_auto_dispatch = spec.webhook_auto_dispatch;
+        self.max_metrics_events = spec.max_metrics_events;
+        self.max_metrics_bytes = spec.max_metrics_bytes;
+        for url in &spec.webhook_urls {
+            self.add_proposal_webhook(url);
+        }
+        for (url, secret) in &spec.webhook_secrets {
+            self.add_proposal_webhook_with_secret(url, secret);
+        }
+        self.custom_verifier.clone_from(&spec.custom_verifier);
+        self.custom_verifier_fingerprint
+            .clone_from(&spec.custom_verifier_fingerprint);
+    }
+
+    /// Clear pooled warm verifiers and retire any idle language worker processes owned by
+    /// this workspace.
+    pub(crate) fn release_idle_resources(&self) -> usize {
+        self.warm_verifiers.clear();
+        self.registry.retire_idle_workers()
     }
 
     /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from

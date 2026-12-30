@@ -126,6 +126,29 @@ python3 benchmarks/cache-memory/run.py \
   --out target/bench-349/after-sweep.json
 ```
 
+## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
+
+[Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:
+
+```sh
+# Fast deterministic controllable-clock PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test managed_workspace_lifecycle
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test daemon
+
+# Manual / nightly managed-daemon benchmark on disposable APFS clones
+python3 benchmarks/managed-lifecycle/run.py \
+  --before-bin target/bench-351/ket-before \
+  --after-bin target/bench-351/ket-after \
+  --rust-ws target/bench-351/rust-ws \
+  --kibana-ws target/bench-351/kibana-ws \
+  --rs0-ws target/bench-351/rs0-ws \
+  --ts0-ws target/bench-351/ts0-ws \
+  --idle-secs 15 \
+  --out target/bench-351/results.json
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.

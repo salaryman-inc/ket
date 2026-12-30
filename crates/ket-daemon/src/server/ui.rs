@@ -189,7 +189,10 @@ fn default_ui_state_for_anonymous(view: &Snapshot, raw_ui: &Value) -> Value {
 }
 
 async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
-    let view = state.snapshot();
+    let view = match state.ensure_snapshot().await {
+        Ok(view) => view,
+        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err).into_response(),
+    };
     let raw_ui = match state.ui_state_for(&view).await {
         Ok(val) => val,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
@@ -216,7 +219,10 @@ async fn ui_state(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> 
 }
 
 async fn ui_superpositions(State(state): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
-    let view = state.snapshot();
+    let view = match state.ensure_snapshot().await {
+        Ok(view) => view,
+        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err).into_response(),
+    };
     let raw_ui = match state.ui_state_for(&view).await {
         Ok(val) => val,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
@@ -244,7 +250,10 @@ async fn ui_story(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let view = state.snapshot();
+    let view = match state.ensure_snapshot().await {
+        Ok(view) => view,
+        Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err).into_response(),
+    };
     let raw_ui = match state.ui_state_for(&view).await {
         Ok(val) => val,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
