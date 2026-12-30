@@ -11,7 +11,7 @@ use ket_crypto::{
     schema, ActorKeyPair, KeyringManifest, LmsReleaseAttestation, PatchLogStore,
     ShreddedScopeRecord, SlsaProvenanceBundle,
 };
-use ket_lang::{legacy_binary_asset_digest, validate_sha512_hex, ChunkStore};
+use ket_lang::{legacy_binary_asset_digest, validate_sha512_hex, ChunkPackIndex, ChunkStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -268,6 +268,12 @@ enum LocalObjectKind {
         hash: String,
         path: PathBuf,
     },
+    ChunkPack {
+        hash: String,
+        path: PathBuf,
+        chunk_hashes: Vec<String>,
+        manifest_hashes: Vec<String>,
+    },
 }
 
 impl LocalObjectKind {
@@ -278,6 +284,7 @@ impl LocalObjectKind {
             Self::LegacyBin { hash, .. } => format!("bin:{hash}.bin"),
             Self::ChunkManifest { hash, .. } => format!("manifest:{hash}.json"),
             Self::Chunk { hash, .. } => format!("chunk:{hash}.chunk"),
+            Self::ChunkPack { hash, .. } => format!("chunk_pack:{hash}.kcpack"),
         }
     }
 
@@ -287,7 +294,8 @@ impl LocalObjectKind {
             | Self::ObjectPack { path, .. }
             | Self::LegacyBin { path, .. }
             | Self::ChunkManifest { path, .. }
-            | Self::Chunk { path, .. } => path,
+            | Self::Chunk { path, .. }
+            | Self::ChunkPack { path, .. } => path,
         }
     }
 
@@ -296,7 +304,7 @@ impl LocalObjectKind {
             Self::ChunkManifest { .. } => 0,
             Self::NodeBlob { .. } | Self::ObjectPack { .. } => 1,
             Self::LegacyBin { .. } => 2,
-            Self::Chunk { .. } => 3,
+            Self::Chunk { .. } | Self::ChunkPack { .. } => 3,
         }
     }
 }
@@ -326,6 +334,14 @@ impl LiveRootSet {
             LocalObjectKind::LegacyBin { hash, .. } => self.legacy_bins.contains(hash),
             LocalObjectKind::ChunkManifest { hash, .. } => self.manifests.contains(hash),
             LocalObjectKind::Chunk { hash, .. } => self.chunks.contains(hash),
+            LocalObjectKind::ChunkPack {
+                chunk_hashes,
+                manifest_hashes,
+                ..
+            } => {
+                chunk_hashes.iter().any(|h| self.chunks.contains(h))
+                    || manifest_hashes.iter().any(|h| self.manifests.contains(h))
+            }
         }
     }
 
@@ -648,6 +664,7 @@ fn enumerate_local_objects(
     }
     let chunks_dir = store.chunk_store().chunks_dir().to_path_buf();
     let manifests_dir = store.chunk_store().manifests_dir().to_path_buf();
+    let chunk_packs_dir = store.chunk_store().packs_dir().to_path_buf();
     let packs_dir = store.packs_dir().to_path_buf();
     let schema_file = objects_dir.join("schema.json");
 
@@ -721,7 +738,8 @@ fn enumerate_local_objects(
         for shard_entry in fs::read_dir(&chunks_dir).map_err(|e| e.to_string())? {
             let shard_entry = shard_entry.map_err(|e| e.to_string())?;
             let shard_path = shard_entry.path();
-            if shard_path == manifests_dir || !shard_path.is_dir() {
+            if shard_path == manifests_dir || shard_path == chunk_packs_dir || !shard_path.is_dir()
+            {
                 continue;
             }
             for file_entry in fs::read_dir(&shard_path).map_err(|e| e.to_string())? {
@@ -770,6 +788,37 @@ fn enumerate_local_objects(
                     len,
                 ));
             }
+        }
+    }
+
+    if chunk_packs_dir.try_exists().map_err(|e| e.to_string())? && chunk_packs_dir.is_dir() {
+        for file_entry in fs::read_dir(&chunk_packs_dir).map_err(|e| e.to_string())? {
+            let file_entry = file_entry.map_err(|e| e.to_string())?;
+            let path = file_entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("kcpack") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_sha512_hex(stem).is_err() {
+                continue;
+            }
+            let len = file_entry.metadata().map_or(0, |m| m.len());
+            let (chunk_hashes, manifest_hashes) = ChunkPackIndex::open(&path, stem)
+                .map_or_else(
+                    |_| (Vec::new(), Vec::new()),
+                    |idx| (idx.chunk_hashes_hex(), idx.manifest_hashes_hex()),
+                );
+            out.push((
+                LocalObjectKind::ChunkPack {
+                    hash: stem.to_string(),
+                    path,
+                    chunk_hashes,
+                    manifest_hashes,
+                },
+                len,
+            ));
         }
     }
 
@@ -902,7 +951,9 @@ pub(crate) fn run_local_gc_locked(
             if validate_checkpoint_label(label).is_err() {
                 continue;
             }
-            let cp: FrontierCheckpoint = schema::read(&path)?;
+            let Some(cp) = store.load_raw_checkpoint(label)? else {
+                continue;
+            };
             raw_checkpoints.insert(label.to_string(), (path, cp));
         }
     }

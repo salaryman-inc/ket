@@ -31,7 +31,6 @@ use ket_core::{
 };
 use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -43,6 +42,11 @@ use std::thread;
 const INDEX_MAGIC: &[u8; 8] = b"KETSIDX1";
 const DELTA_MAGIC: &[u8; 8] = b"KETSDEL1";
 const FORMAT_VERSION: u32 = 1;
+const BASE_FORMAT_VERSION_V2: u32 = 2;
+const SEARCH_FLAG_ZSTD: u32 = 1;
+const SEARCH_ZSTD_BLOCK_BYTES: usize = 1024 * 1024;
+const SEARCH_ZSTD_LEVEL: i32 = 1;
+const MAX_SEARCH_INDEX_UNCOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
 const INDEX_FILE_NAME: &str = "index.v1.bin";
 const DELTA_FILE_NAME: &str = "delta.v1.bin";
 
@@ -1476,88 +1480,536 @@ impl BaseSegment {
     }
 
 
+    fn write_payload(&self, w: &mut impl Write) -> io::Result<()> {
+        write_str(w, &self.base_merkle_root)?;
+        write_u32(w, self.docs.len() as u32)?;
+        write_u64(w, self.string_arena.len() as u64)?;
+        w.write_all(&self.string_arena)?;
+
+        for d in &self.docs {
+            write_u32(w, d.node_id_off)?;
+            write_u32(w, d.node_id_len)?;
+            write_u32(w, d.name_off)?;
+            write_u32(w, d.name_len)?;
+            write_u32(w, d.module_idx)?;
+            write_u32(w, d.file_idx)?;
+            write_u32(w, d.kind_bits)?;
+            write_u32(w, d.scope_idx)?;
+            write_u8(w, d.flags)?;
+        }
+
+        write_u32(w, self.modules.len() as u32)?;
+        for m in &self.modules {
+            write_u32(w, m.raw_off)?;
+            write_u32(w, m.raw_len)?;
+            write_u32(w, m.slash_off)?;
+            write_u32(w, m.slash_len)?;
+            write_u32(w, m.doc_ids_off)?;
+            write_u32(w, m.doc_ids_len)?;
+            write_u8(w, u8::from(m.has_module_acl_nodes))?;
+        }
+        write_u32_vec(w, &self.module_doc_ids)?;
+
+        write_u32(w, self.files.len() as u32)?;
+        for f in &self.files {
+            write_u32(w, f.path_off)?;
+            write_u32(w, f.path_len)?;
+            write_u32(w, f.doc_ids_off)?;
+            write_u32(w, f.doc_ids_len)?;
+        }
+        write_u32_vec(w, &self.file_doc_ids)?;
+
+        write_u32(w, self.scopes.len() as u32)?;
+        for s in &self.scopes {
+            write_u32(w, s.off)?;
+            write_u32(w, s.len)?;
+        }
+        write_u32_vec(w, &self.opaque_scope_indices)?;
+        write_u32_vec(w, &self.secret_scope_indices)?;
+        write_u32(w, self.opaque_doc_count)?;
+        write_u32_vec(w, &self.render_error_docs)?;
+
+        write_u32(w, self.body_only_sig_dependents.len() as u32)?;
+        for (target, deps) in &self.body_only_sig_dependents {
+            write_str(w, target)?;
+            write_u32(w, deps.len() as u32)?;
+            for dep in deps {
+                write_str(w, dep)?;
+            }
+        }
+
+        write_u32(w, self.trigram_entries.len() as u32)?;
+        for te in &self.trigram_entries {
+            write_u32(w, te.trigram)?;
+            write_u32(w, te.count)?;
+            write_u8(w, te.is_bitset)?;
+            write_u64(w, te.offset)?;
+            write_u32(w, te.byte_len)?;
+        }
+
+        write_u64(w, self.posting_bytes.len() as u64)?;
+        w.write_all(&self.posting_bytes)?;
+
+        write_u64(w, self.bitset_words.len() as u64)?;
+        for &word in &self.bitset_words {
+            write_u64(w, word)?;
+        }
+        Ok(())
+    }
+
     fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let estimated = self.string_arena.len()
+            + self.docs.len() * 33
+            + self.module_doc_ids.len() * 4
+            + self.file_doc_ids.len() * 4
+            + self.trigram_entries.len() * 21
+            + self.posting_bytes.len()
+            + self.bitset_words.len() * 8
+            + 1024;
+        let mut raw_payload = Vec::with_capacity(estimated);
+        self.write_payload(&mut raw_payload)
+            .map_err(|e| format!("Encode search index {}: {e}", path.display()))?;
+
+        let slices: Vec<&[u8]> = if raw_payload.is_empty() {
+            Vec::new()
+        } else {
+            raw_payload.chunks(SEARCH_ZSTD_BLOCK_BYTES).collect()
+        };
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_BUILD_THREADS)
+            .min(slices.len().max(1));
+
+        let compressed_blocks: Vec<(Vec<u8>, u32)> = if workers <= 1 {
+            slices
+                .iter()
+                .map(|slice| {
+                    let comp = ket_lang::zstd_compress_block(slice, SEARCH_ZSTD_LEVEL)?;
+                    Ok::<_, String>((comp, slice.len() as u32))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let chunk_size = slices.len().div_ceil(workers);
+            thread::scope(|scope| {
+                let handles: Vec<_> = slices
+                    .chunks(chunk_size)
+                    .map(|worker_slices| {
+                        scope.spawn(move || {
+                            worker_slices
+                                .iter()
+                                .map(|slice| {
+                                    let comp =
+                                        ket_lang::zstd_compress_block(slice, SEARCH_ZSTD_LEVEL)?;
+                                    Ok::<_, String>((comp, slice.len() as u32))
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(slices.len());
+                for handle in handles {
+                    let part = handle
+                        .join()
+                        .map_err(|_| "Search index compression thread panicked".to_string())??;
+                    all.extend(part);
+                }
+                Ok::<_, String>(all)
+            })?
+        };
+        let uncompressed_len = raw_payload.len() as u64;
+        drop(raw_payload);
+
         write_hashed_atomic(path, |w| {
             w.write_all(INDEX_MAGIC)?;
-            write_u32(w, FORMAT_VERSION)?;
-            write_str(w, &self.base_merkle_root)?;
-            write_u32(w, self.docs.len() as u32)?;
-            write_u64(w, self.string_arena.len() as u64)?;
-            w.write_all(&self.string_arena)?;
-
-            for d in &self.docs {
-                write_u32(w, d.node_id_off)?;
-                write_u32(w, d.node_id_len)?;
-                write_u32(w, d.name_off)?;
-                write_u32(w, d.name_len)?;
-                write_u32(w, d.module_idx)?;
-                write_u32(w, d.file_idx)?;
-                write_u32(w, d.kind_bits)?;
-                write_u32(w, d.scope_idx)?;
-                write_u8(w, d.flags)?;
+            write_u32(w, BASE_FORMAT_VERSION_V2)?;
+            write_u32(w, SEARCH_FLAG_ZSTD)?;
+            write_u64(w, uncompressed_len)?;
+            write_u32(w, compressed_blocks.len() as u32)?;
+            write_u32(w, 0)?;
+            for (comp, raw_len) in &compressed_blocks {
+                write_u32(w, comp.len() as u32)?;
+                write_u32(w, *raw_len)?;
             }
-
-            write_u32(w, self.modules.len() as u32)?;
-            for m in &self.modules {
-                write_u32(w, m.raw_off)?;
-                write_u32(w, m.raw_len)?;
-                write_u32(w, m.slash_off)?;
-                write_u32(w, m.slash_len)?;
-                write_u32(w, m.doc_ids_off)?;
-                write_u32(w, m.doc_ids_len)?;
-                write_u8(w, u8::from(m.has_module_acl_nodes))?;
-            }
-            write_u32_vec(w, &self.module_doc_ids)?;
-
-            write_u32(w, self.files.len() as u32)?;
-            for f in &self.files {
-                write_u32(w, f.path_off)?;
-                write_u32(w, f.path_len)?;
-                write_u32(w, f.doc_ids_off)?;
-                write_u32(w, f.doc_ids_len)?;
-            }
-            write_u32_vec(w, &self.file_doc_ids)?;
-
-            write_u32(w, self.scopes.len() as u32)?;
-            for s in &self.scopes {
-                write_u32(w, s.off)?;
-                write_u32(w, s.len)?;
-            }
-            write_u32_vec(w, &self.opaque_scope_indices)?;
-            write_u32_vec(w, &self.secret_scope_indices)?;
-            write_u32(w, self.opaque_doc_count)?;
-            write_u32_vec(w, &self.render_error_docs)?;
-
-            write_u32(w, self.body_only_sig_dependents.len() as u32)?;
-            for (target, deps) in &self.body_only_sig_dependents {
-                write_str(w, target)?;
-                write_u32(w, deps.len() as u32)?;
-                for dep in deps {
-                    write_str(w, dep)?;
-                }
-            }
-
-            write_u32(w, self.trigram_entries.len() as u32)?;
-            for te in &self.trigram_entries {
-                write_u32(w, te.trigram)?;
-                write_u32(w, te.count)?;
-                write_u8(w, te.is_bitset)?;
-                write_u64(w, te.offset)?;
-                write_u32(w, te.byte_len)?;
-            }
-
-            write_u64(w, self.posting_bytes.len() as u64)?;
-            w.write_all(&self.posting_bytes)?;
-
-            write_u64(w, self.bitset_words.len() as u64)?;
-            for &word in &self.bitset_words {
-                write_u64(w, word)?;
+            for (comp, _) in &compressed_blocks {
+                w.write_all(comp)?;
             }
             Ok(())
         })
     }
 
     fn load_from_file(path: &Path) -> Option<Self> {
+        let mut f = File::open(path).ok()?;
+        let mut hdr = [0u8; 12];
+        f.read_exact(&mut hdr).ok()?;
+        if &hdr[..8] != INDEX_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        drop(f);
+        match version {
+            FORMAT_VERSION => Self::load_from_file_v1(path),
+            BASE_FORMAT_VERSION_V2 => Self::load_from_file_v2(path),
+            _ => None,
+        }
+    }
+
+    fn load_from_file_v2(path: &Path) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        if raw.len() < 32 + 32 {
+            return None;
+        }
+        if &raw[..8] != INDEX_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if version != BASE_FORMAT_VERSION_V2 {
+            return None;
+        }
+        let flags = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        if (flags & !SEARCH_FLAG_ZSTD) != 0 {
+            return None;
+        }
+        let uncompressed_len = usize::try_from(u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]))
+        .ok()?;
+        if uncompressed_len > MAX_SEARCH_INDEX_UNCOMPRESSED_BYTES {
+            return None;
+        }
+        let block_count = u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]) as usize;
+        let reserved = u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+        if reserved != 0 {
+            return None;
+        }
+
+        let table_bytes_len = block_count.checked_mul(8)?;
+        let data_start = 32usize.checked_add(table_bytes_len)?;
+        let payload_end = raw.len().checked_sub(32)?;
+        if data_start > payload_end {
+            return None;
+        }
+
+        let mut block_specs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(block_count);
+        let mut comp_cursor = data_start;
+        let mut raw_cursor = 0usize;
+        for chunk in raw[32..data_start].as_chunks::<8>().0 {
+            let comp_len = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            let raw_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            let comp_end = comp_cursor.checked_add(comp_len)?;
+            let raw_end = raw_cursor.checked_add(raw_len)?;
+            if comp_end > payload_end || raw_end > uncompressed_len {
+                return None;
+            }
+            block_specs.push((comp_cursor, comp_end, raw_cursor, raw_end));
+            comp_cursor = comp_end;
+            raw_cursor = raw_end;
+        }
+        if comp_cursor != payload_end || raw_cursor != uncompressed_len {
+            return None;
+        }
+
+        let expected_sha256 = &raw[payload_end..];
+        let hashed_slice = &raw[..payload_end];
+        let use_zstd = (flags & SEARCH_FLAG_ZSTD) != 0;
+
+        let mut decompressed = vec![0u8; uncompressed_len];
+        let workers = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_BUILD_THREADS)
+            .min(block_count.max(1));
+
+        let (hash_ok, decomp_ok) = thread::scope(|scope| {
+            let hash_handle =
+                scope.spawn(move || ket_crypto::fast_sha256(hashed_slice).as_slice() == expected_sha256);
+
+            let decomp_ok = if block_specs.is_empty() {
+                true
+            } else if workers <= 1 {
+                let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new() else {
+                    return (false, false);
+                };
+                let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
+                let mut ok = true;
+                for &(cs, ce, rs, re) in &block_specs {
+                    let expected_len = re - rs;
+                    if use_zstd {
+                        if decompressor
+                            .decompress_into(&raw[cs..ce], &mut scratch, expected_len)
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        decompressed[rs..re].copy_from_slice(&scratch);
+                    } else if ce - cs == expected_len {
+                        decompressed[rs..re].copy_from_slice(&raw[cs..ce]);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                let chunk_size = block_specs.len().div_ceil(workers);
+                let mut dst_rest = decompressed.as_mut_slice();
+                let mut handles = Vec::with_capacity(workers);
+                for specs in block_specs.chunks(chunk_size) {
+                    let base_raw = specs[0].2;
+                    let end_raw = specs[specs.len() - 1].3;
+                    let (dst_chunk, next_rest) = dst_rest.split_at_mut(end_raw - base_raw);
+                    dst_rest = next_rest;
+                    let raw_ref = raw.as_slice();
+                    handles.push(scope.spawn(move || -> bool {
+                        let Ok(mut decompressor) = ket_lang::ZstdBlockDecompressor::new() else {
+                            return false;
+                        };
+                        let mut scratch = Vec::with_capacity(SEARCH_ZSTD_BLOCK_BYTES);
+                        for &(cs, ce, rs, re) in specs {
+                            let local_s = rs - base_raw;
+                            let local_e = re - base_raw;
+                            let expected_len = local_e - local_s;
+                            if use_zstd {
+                                if decompressor
+                                    .decompress_into(&raw_ref[cs..ce], &mut scratch, expected_len)
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                dst_chunk[local_s..local_e].copy_from_slice(&scratch);
+                            } else if ce - cs == expected_len {
+                                dst_chunk[local_s..local_e].copy_from_slice(&raw_ref[cs..ce]);
+                            } else {
+                                return false;
+                            }
+                        }
+                        true
+                    }));
+                }
+                let mut all_ok = true;
+                for h in handles {
+                    if !h.join().unwrap_or(false) {
+                        all_ok = false;
+                    }
+                }
+                all_ok
+            };
+
+            let hash_ok = hash_handle.join().unwrap_or(false);
+            (hash_ok, decomp_ok)
+        });
+        drop(raw);
+        if !hash_ok || !decomp_ok {
+            return None;
+        }
+        Self::parse_from_slice(&decompressed)
+    }
+
+    fn parse_from_slice(data: &[u8]) -> Option<Self> {
+        let mut r = SliceReader::new(data);
+        let base_merkle_root = r.read_string()?;
+        let doc_count = r.read_u32()? as usize;
+        let bitset_word_len = doc_count.div_ceil(64);
+        let arena_len = usize::try_from(r.read_u64()?).ok()?;
+        let string_arena = r.read_bytes(arena_len)?.to_vec();
+        let arena_str = std::str::from_utf8(&string_arena).ok()?;
+
+        let docs_bytes = r.read_bytes(doc_count.checked_mul(33)?)?;
+        let mut docs = Vec::with_capacity(doc_count);
+        for chunk in docs_bytes.as_chunks::<33>().0 {
+            let node_id_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let node_id_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let name_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let name_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let module_idx = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let file_idx = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+            let kind_bits = u32::from_le_bytes([chunk[24], chunk[25], chunk[26], chunk[27]]);
+            let scope_idx = u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
+            let flags = chunk[32];
+            check_arena_str_utf8(arena_str, node_id_off, node_id_len)?;
+            check_arena_str_utf8(arena_str, name_off, name_len)?;
+            docs.push(BaseDocMeta {
+                node_id_off,
+                node_id_len,
+                name_off,
+                name_len,
+                module_idx,
+                file_idx,
+                kind_bits,
+                scope_idx,
+                flags,
+            });
+        }
+
+        let mod_count = r.read_u32()? as usize;
+        let mods_bytes = r.read_bytes(mod_count.checked_mul(25)?)?;
+        let mut modules = Vec::with_capacity(mod_count);
+        for chunk in mods_bytes.as_chunks::<25>().0 {
+            let raw_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let raw_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let slash_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let slash_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let doc_ids_off = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let doc_ids_len = u32::from_le_bytes([chunk[20], chunk[21], chunk[22], chunk[23]]);
+            let has_module_acl_nodes = chunk[24] != 0;
+            check_arena_str_utf8(arena_str, raw_off, raw_len)?;
+            check_arena_str_utf8(arena_str, slash_off, slash_len)?;
+            modules.push(ModuleBucket {
+                raw_off,
+                raw_len,
+                slash_off,
+                slash_len,
+                doc_ids_off,
+                doc_ids_len,
+                has_module_acl_nodes,
+            });
+        }
+        let module_doc_ids = r.read_u32_vec()?;
+        for m in &modules {
+            let end = (m.doc_ids_off as usize).checked_add(m.doc_ids_len as usize)?;
+            if end > module_doc_ids.len() {
+                return None;
+            }
+        }
+        if module_doc_ids.iter().any(|&d| (d as usize) >= doc_count) {
+            return None;
+        }
+
+        let file_count = r.read_u32()? as usize;
+        let files_bytes = r.read_bytes(file_count.checked_mul(16)?)?;
+        let mut files = Vec::with_capacity(file_count);
+        for chunk in files_bytes.as_chunks::<16>().0 {
+            let path_off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let path_len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let doc_ids_off = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+            let doc_ids_len = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            check_arena_str_utf8(arena_str, path_off, path_len)?;
+            files.push(FileBucket {
+                path_off,
+                path_len,
+                doc_ids_off,
+                doc_ids_len,
+            });
+        }
+        let file_doc_ids = r.read_u32_vec()?;
+        for f in &files {
+            let end = (f.doc_ids_off as usize).checked_add(f.doc_ids_len as usize)?;
+            if end > file_doc_ids.len() {
+                return None;
+            }
+        }
+        if file_doc_ids.iter().any(|&d| (d as usize) >= doc_count) {
+            return None;
+        }
+
+        let scope_count = r.read_u32()? as usize;
+        let scopes_bytes = r.read_bytes(scope_count.checked_mul(8)?)?;
+        let mut scopes = Vec::with_capacity(scope_count);
+        for chunk in scopes_bytes.as_chunks::<8>().0 {
+            let off = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            check_arena_str_utf8(arena_str, off, len)?;
+            scopes.push(ScopeEntry { off, len });
+        }
+        let opaque_scope_indices = r.read_u32_vec()?;
+        let secret_scope_indices = r.read_u32_vec()?;
+        let opaque_doc_count = r.read_u32()?;
+        let render_error_docs = r.read_u32_vec()?;
+        if opaque_scope_indices.iter().any(|&i| (i as usize) >= scope_count)
+            || secret_scope_indices.iter().any(|&i| (i as usize) >= scope_count)
+            || render_error_docs.iter().any(|&d| (d as usize) >= doc_count)
+        {
+            return None;
+        }
+
+        for d in &docs {
+            if (d.module_idx as usize) >= modules.len() {
+                return None;
+            }
+            if d.file_idx != NONE_IDX && (d.file_idx as usize) >= files.len() {
+                return None;
+            }
+            if d.scope_idx != NONE_IDX && (d.scope_idx as usize) >= scopes.len() {
+                return None;
+            }
+        }
+
+        let dep_map_len = r.read_u32()? as usize;
+        let mut body_only_sig_dependents = BTreeMap::new();
+        for _ in 0..dep_map_len {
+            let target = r.read_string()?;
+            let dep_count = r.read_u32()? as usize;
+            let mut deps = Vec::with_capacity(dep_count.min(r.remaining() / 4));
+            for _ in 0..dep_count {
+                deps.push(r.read_string()?);
+            }
+            body_only_sig_dependents.insert(target, deps);
+        }
+
+        let tg_count = r.read_u32()? as usize;
+        let tg_bytes = r.read_bytes(tg_count.checked_mul(21)?)?;
+        let mut trigram_entries = Vec::with_capacity(tg_count);
+        for chunk in tg_bytes.as_chunks::<21>().0 {
+            let trigram = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let count = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let is_bitset = chunk[8];
+            let offset = u64::from_le_bytes([
+                chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+                chunk[16],
+            ]);
+            let byte_len = u32::from_le_bytes([chunk[17], chunk[18], chunk[19], chunk[20]]);
+            trigram_entries.push(TrigramEntry {
+                trigram,
+                count,
+                is_bitset,
+                offset,
+                byte_len,
+            });
+        }
+
+        let posting_len = usize::try_from(r.read_u64()?).ok()?;
+        let posting_bytes = r.read_bytes(posting_len)?.to_vec();
+
+        let bitset_len = usize::try_from(r.read_u64()?).ok()?;
+        let bitset_words = r.read_u64_vec(bitset_len)?;
+
+        if r.remaining() != 0 {
+            return None;
+        }
+        for te in &trigram_entries {
+            let off = usize::try_from(te.offset).ok()?;
+            if te.is_bitset != 0 {
+                if off.checked_add(bitset_word_len)? > bitset_words.len() {
+                    return None;
+                }
+            } else if off.checked_add(te.byte_len as usize)? > posting_bytes.len() {
+                return None;
+            }
+        }
+
+        Some(Self {
+            base_merkle_root,
+            string_arena,
+            docs,
+            modules,
+            module_doc_ids,
+            files,
+            file_doc_ids,
+            scopes,
+            opaque_scope_indices,
+            secret_scope_indices,
+            opaque_doc_count,
+            render_error_docs,
+            body_only_sig_dependents,
+            trigram_entries,
+            posting_bytes,
+            bitset_words,
+            bitset_word_len,
+            node_id_to_doc: OnceLock::new(),
+            doc_nodes: OnceLock::new(),
+        })
+    }
+
+    fn load_from_file_v1(path: &Path) -> Option<Self> {
         let mut r = StreamingFastHashReader::open(path, *INDEX_MAGIC)?;
 
         let version = r.read_u32()?;
@@ -3417,14 +3869,14 @@ fn build_search_response(
 
 struct HashingWriter<W: Write> {
     inner: W,
-    hasher: Sha256,
+    hasher: ket_crypto::FastSha256,
 }
 
 impl<W: Write> HashingWriter<W> {
     fn new(inner: W) -> Self {
         Self {
             inner,
-            hasher: Sha256::new(),
+            hasher: ket_crypto::FastSha256::new(),
         }
     }
 
@@ -3765,6 +4217,13 @@ impl<'a> SliceReader<'a> {
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn read_u64(&mut self) -> Option<u64> {
+        let b = self.read_bytes(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
     fn read_string(&mut self) -> Option<String> {
         let len = self.read_u32()? as usize;
         let bytes = self.read_bytes(len)?;
@@ -3778,6 +4237,16 @@ impl<'a> SliceReader<'a> {
         let mut out = vec![0u32; len];
         for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
             *dst = u32::from_le_bytes(*chunk);
+        }
+        Some(out)
+    }
+
+    fn read_u64_vec(&mut self, len: usize) -> Option<Vec<u64>> {
+        let byte_len = len.checked_mul(8)?;
+        let bytes = self.read_bytes(byte_len)?;
+        let mut out = vec![0u64; len];
+        for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *dst = u64::from_le_bytes(*chunk);
         }
         Some(out)
     }
@@ -4363,6 +4832,63 @@ mod tests {
                 json!({ "query": "xyz", "module": "target", "limit": 5 }),
             ],
             &empty,
+        );
+    }
+
+    #[test]
+    fn search_index_loads_both_legacy_v1_uncompressed_and_v2_zstd_formats() {
+        let mut nodes = Vec::new();
+        for i in 0..256usize {
+            nodes.push(make_node(
+                &format!("n_{i:04}"),
+                &format!("mod_{}", i / 16),
+                &format!("compute_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some(&format!("src/mod_{}.rs", i / 16)),
+                &format!("pub fn compute_{i:04}(x: usize) -> usize"),
+                &format!("pub fn compute_{i:04}(x: usize) -> usize {{ x + {i} }}"),
+            ));
+        }
+        let graph = SemanticGraph::new(nodes);
+        let seg = BaseSegment::build(&graph);
+        let tmp = tempfile::tempdir().unwrap();
+
+        let v2_path = tmp.path().join("index.v2.bin");
+        seg.save_to_file(&v2_path).unwrap();
+        let loaded_v2 = BaseSegment::load_from_file(&v2_path).expect("load v2");
+        assert_eq!(loaded_v2.base_merkle_root, seg.base_merkle_root);
+        assert_eq!(loaded_v2.docs.len(), seg.docs.len());
+        assert_eq!(loaded_v2.trigram_entries.len(), seg.trigram_entries.len());
+        assert_eq!(loaded_v2.posting_bytes, seg.posting_bytes);
+        assert_eq!(loaded_v2.bitset_words, seg.bitset_words);
+
+        let v1_path = tmp.path().join("index.v1.bin");
+        write_hashed_atomic(&v1_path, |w| {
+            w.write_all(INDEX_MAGIC)?;
+            write_u32(w, FORMAT_VERSION)?;
+            seg.write_payload(w)
+        })
+        .unwrap();
+        let loaded_v1 = BaseSegment::load_from_file(&v1_path).expect("load legacy v1");
+        assert_eq!(loaded_v1.base_merkle_root, seg.base_merkle_root);
+        assert_eq!(loaded_v1.docs.len(), seg.docs.len());
+        assert_eq!(loaded_v1.posting_bytes, seg.posting_bytes);
+
+        let v1_len = fs::metadata(&v1_path).unwrap().len();
+        let v2_len = fs::metadata(&v2_path).unwrap().len();
+        assert!(
+            v2_len < v1_len,
+            "compressed v2 index ({v2_len} B) must be smaller than uncompressed v1 ({v1_len} B)"
+        );
+
+        let mut bad_v2 = fs::read(&v2_path).unwrap();
+        let flip = bad_v2.len() / 2;
+        bad_v2[flip] ^= 0xff;
+        fs::write(&v2_path, &bad_v2).unwrap();
+        assert!(
+            BaseSegment::load_from_file(&v2_path).is_none(),
+            "corrupted v2 search index must fail closed"
         );
     }
 }

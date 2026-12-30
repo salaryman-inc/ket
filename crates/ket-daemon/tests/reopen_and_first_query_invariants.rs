@@ -321,18 +321,49 @@ fn packed_reopen_meta_fast_path_acls_corruption_and_search_witness_verification(
     assert!(WitnessIndex::decode_binary_file_with_hasher(&witness_path, fast_sha512).is_err());
     fs::write(&witness_path, &original_witness).unwrap();
 
-    let original_genesis_json = fs::read(&genesis_json).unwrap();
-    let mut truncated_genesis = original_genesis_json.clone();
-    truncated_genesis.truncate(truncated_genesis.len() - 20);
-    fs::write(&genesis_json, &truncated_genesis).unwrap();
+    let original_genesis_compact = fs::read(&genesis_json).unwrap();
+    assert!(
+        original_genesis_compact.starts_with(b"KETCP1\0\0"),
+        "large base genesis.json should use compact KETCP1 format"
+    );
+    let mut truncated_compact = original_genesis_compact.clone();
+    truncated_compact.truncate(truncated_compact.len() - 20);
+    fs::write(&genesis_json, &truncated_compact).unwrap();
     assert!(
         KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))
             .is_err(),
-        "truncated large genesis.json must fail closed"
+        "truncated compact KETCP1 genesis.json must fail closed"
     );
 
-    let trailing_dup = String::from_utf8(original_genesis_json.clone())
-        .unwrap()
+    fs::write(&genesis_json, &original_genesis_compact).unwrap();
+    let store = ContentObjectStore::open(&root).unwrap();
+    let full_cp = store.load_named_checkpoint("genesis").unwrap().unwrap();
+    let legacy_genesis_json = ket_crypto::schema::encode(&full_cp).unwrap();
+    assert!(
+        legacy_genesis_json.len() >= 64 * 1024,
+        "legacy JSON genesis.json must exceed 64 KiB to exercise fast canonical base meta reader"
+    );
+    fs::write(&genesis_json, legacy_genesis_json.as_bytes()).unwrap();
+    let reopened_legacy_manifest = KetWorkspaceServer::new_with_key_home(
+        &root,
+        None,
+        McpProfile::Full,
+        Some(home.clone()),
+    )
+    .unwrap();
+    assert_eq!(reopened_legacy_manifest.repo.graph.merkle_root_hex(), expected_root);
+    drop(reopened_legacy_manifest);
+
+    let mut truncated_legacy = legacy_genesis_json.as_bytes().to_vec();
+    truncated_legacy.truncate(truncated_legacy.len() - 20);
+    fs::write(&genesis_json, &truncated_legacy).unwrap();
+    assert!(
+        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))
+            .is_err(),
+        "truncated large legacy genesis.json must fail closed"
+    );
+
+    let trailing_dup = legacy_genesis_json
         .strip_suffix('}')
         .unwrap()
         .to_string()
@@ -345,7 +376,7 @@ fn packed_reopen_meta_fast_path_acls_corruption_and_search_witness_verification(
         dup_err.contains("schemaVersion") || dup_err.contains("duplicate"),
         "trailing duplicate schemaVersion must fail closed, got: {dup_err}"
     );
-    fs::write(&genesis_json, &original_genesis_json).unwrap();
+    fs::write(&genesis_json, &original_genesis_compact).unwrap();
 }
 
 #[test]

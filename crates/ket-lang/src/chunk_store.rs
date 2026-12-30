@@ -4,6 +4,10 @@
 //! without buffering entire files in RAM, while enforcing mandatory fail-closed `SHA-512`
 //! verification on every chunk, manifest, delta chain, and round-trip write.
 
+use crate::chunk_pack::{
+    build_and_write_chunk_pack, decode_sha512_hex, ChunkPackCatalog, ChunkPackEntryKind,
+    CHUNK_PACK_THRESHOLD,
+};
 use crate::storage_codec::{
     build_chunk_tree, fastcdc_next_cut, infer_media_type, sha512_hex, validate_sha512_hex,
     ChunkLeaf, ChunkManifest, ChunkResolver, StorageCodecRegistry, StorageRecipe,
@@ -16,14 +20,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// File size threshold above which `ingest_file_streaming` uses bounded-memory streaming `FastCDC`
 /// instead of reading the full file into RAM.
 pub const STREAMING_INGEST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const CHUNK_STAGING_DIR_PREFIX: &str = ".staging-chunks-";
-const CHUNK_BATCH_MAX_BYTES: usize = 16 * 1024 * 1024;
-const CHUNK_BATCH_MAX_FILES: usize = 256;
+const CHUNK_BATCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+const CHUNK_BATCH_MAX_FILES: usize = 4096;
 const CHUNK_BATCH_PARALLEL_THRESHOLD: usize = 16;
 const CHUNK_BATCH_MAX_WORKERS: usize = 4;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -364,7 +368,9 @@ pub struct ChunkStore {
     backing: Option<Box<Self>>,
     chunks_dir: PathBuf,
     manifests_dir: PathBuf,
+    packs_dir: PathBuf,
     batch: Option<Arc<Mutex<ChunkWriteBatchState>>>,
+    pack_catalog: Arc<RwLock<ChunkPackCatalog>>,
 }
 
 impl ChunkStore {
@@ -374,11 +380,14 @@ impl ChunkStore {
     pub fn open(store_root: impl AsRef<Path>) -> Result<Self, String> {
         let chunks_dir = store_root.as_ref().join(".ket").join("objects").join("chunks");
         let manifests_dir = chunks_dir.join("manifests");
+        let packs_dir = chunks_dir.join("packs");
         Ok(Self {
             backing: None,
             chunks_dir,
             manifests_dir,
+            packs_dir,
             batch: None,
+            pack_catalog: Arc::new(RwLock::new(ChunkPackCatalog::default())),
         })
     }
 
@@ -386,11 +395,14 @@ impl ChunkStore {
     pub fn open_readonly(store_root: impl AsRef<Path>) -> Self {
         let chunks_dir = store_root.as_ref().join(".ket").join("objects").join("chunks");
         let manifests_dir = chunks_dir.join("manifests");
+        let packs_dir = chunks_dir.join("packs");
         Self {
             backing: None,
             chunks_dir,
             manifests_dir,
+            packs_dir,
             batch: None,
+            pack_catalog: Arc::new(RwLock::new(ChunkPackCatalog::default())),
         }
     }
 
@@ -398,11 +410,14 @@ impl ChunkStore {
     pub fn from_chunks_dir(chunks_dir: impl AsRef<Path>) -> Self {
         let chunks_dir = chunks_dir.as_ref().to_path_buf();
         let manifests_dir = chunks_dir.join("manifests");
+        let packs_dir = chunks_dir.join("packs");
         Self {
             backing: None,
             chunks_dir,
             manifests_dir,
+            packs_dir,
             batch: None,
+            pack_catalog: Arc::new(RwLock::new(ChunkPackCatalog::default())),
         }
     }
 
@@ -414,7 +429,9 @@ impl ChunkStore {
             backing: self.backing.clone(),
             chunks_dir: self.chunks_dir.clone(),
             manifests_dir: self.manifests_dir.clone(),
+            packs_dir: self.packs_dir.clone(),
             batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::default()))),
+            pack_catalog: Arc::clone(&self.pack_catalog),
         }
     }
 
@@ -445,10 +462,16 @@ impl ChunkStore {
             if guard.pending_chunks.is_empty() && guard.pending_manifests.is_empty() {
                 return Ok(());
             }
-            let chunks: Vec<(PathBuf, Vec<u8>)> =
-                guard.pending_chunks.drain().map(|(_, v)| v).collect();
-            let manifests: Vec<(PathBuf, Vec<u8>)> =
-                guard.pending_manifests.drain().map(|(_, v)| v).collect();
+            let chunks: Vec<(String, PathBuf, Vec<u8>)> = guard
+                .pending_chunks
+                .drain()
+                .map(|(h, (p, b))| (h, p, b))
+                .collect();
+            let manifests: Vec<(String, PathBuf, Vec<u8>)> = guard
+                .pending_manifests
+                .drain()
+                .map(|(h, (p, b))| (h, p, b))
+                .collect();
             guard.buffered_bytes = 0;
             (chunks, manifests, need_sweep)
         };
@@ -456,17 +479,28 @@ impl ChunkStore {
         if need_sweep {
             sweep_stale_chunk_staging_dirs(staging_parent);
         }
+        if chunks.len() + manifests.len() >= CHUNK_PACK_THRESHOLD {
+            let chunk_pairs: Vec<(String, Vec<u8>)> =
+                chunks.into_iter().map(|(h, _, b)| (h, b)).collect();
+            let manifest_pairs: Vec<(String, Vec<u8>)> =
+                manifests.into_iter().map(|(h, _, b)| (h, b)).collect();
+            build_and_write_chunk_pack(&self.packs_dir, &chunk_pairs, &manifest_pairs)?;
+            if let Ok(mut catalog) = self.pack_catalog.write() {
+                let _ = catalog.refresh(&self.packs_dir);
+            }
+            return Ok(());
+        }
         if !chunks.is_empty() {
             let refs: Vec<(&Path, &[u8])> = chunks
                 .iter()
-                .map(|(p, b)| (p.as_path(), b.as_slice()))
+                .map(|(_, p, b)| (p.as_path(), b.as_slice()))
                 .collect();
             write_chunk_phase_batch(&self.chunks_dir, staging_parent, &refs)?;
         }
         if !manifests.is_empty() {
             let refs: Vec<(&Path, &[u8])> = manifests
                 .iter()
-                .map(|(p, b)| (p.as_path(), b.as_slice()))
+                .map(|(_, p, b)| (p.as_path(), b.as_slice()))
                 .collect();
             write_chunk_phase_batch(&self.manifests_dir, staging_parent, &refs)?;
         }
@@ -490,6 +524,22 @@ impl ChunkStore {
         &self.manifests_dir
     }
 
+    /// Chunk packfiles directory of this chunk store (`.ket/objects/chunks/packs`).
+    pub fn packs_dir(&self) -> &Path {
+        &self.packs_dir
+    }
+
+    fn has_packed_entry(&self, kind: ChunkPackEntryKind, sha512: &str) -> bool {
+        let Ok(hash_bytes) = decode_sha512_hex(sha512) else {
+            return false;
+        };
+        self.pack_catalog
+            .write()
+            .ok()
+            .and_then(|mut cat| cat.contains_entry(&self.packs_dir, kind, &hash_bytes).ok())
+            .unwrap_or(false)
+    }
+
     /// On-disk path for chunk `sha512`.
     pub fn chunk_path(&self, sha512: &str) -> Result<PathBuf, String> {
         validate_sha512_hex(sha512)?;
@@ -508,7 +558,7 @@ impl ChunkStore {
             .join(format!("{manifest_sha512}.json")))
     }
 
-    /// Returns `true` when chunk `sha512` is present on disk or staged in the active write batch.
+    /// Returns `true` when chunk `sha512` is present on disk, in a chunk pack, or staged in the active write batch.
     pub fn has_chunk_file(&self, sha512: &str) -> bool {
         if let Some(ref batch_lock) = self.batch {
             if batch_lock
@@ -520,10 +570,13 @@ impl ChunkStore {
                 return true;
             }
         }
-        self.chunk_path(sha512).is_ok_and(|p| p.is_file())
+        if self.chunk_path(sha512).is_ok_and(|p| p.is_file()) {
+            return true;
+        }
+        self.has_packed_entry(ChunkPackEntryKind::Chunk, sha512)
     }
 
-    /// Returns `true` when manifest `manifest_sha512` is present on disk or staged in the active write batch.
+    /// Returns `true` when manifest `manifest_sha512` is present on disk, in a chunk pack, or staged in the active write batch.
     pub fn has_manifest_file(&self, manifest_sha512: &str) -> bool {
         if let Some(ref batch_lock) = self.batch {
             if batch_lock
@@ -535,7 +588,10 @@ impl ChunkStore {
                 return true;
             }
         }
-        self.manifest_path(manifest_sha512).is_ok_and(|p| p.is_file())
+        if self.manifest_path(manifest_sha512).is_ok_and(|p| p.is_file()) {
+            return true;
+        }
+        self.has_packed_entry(ChunkPackEntryKind::Manifest, manifest_sha512)
     }
 
     /// Store raw chunk `bytes` under `sha512` after verifying exact `SHA-512` match.
@@ -550,11 +606,13 @@ impl ChunkStore {
         }
         let path = self.chunk_path(sha512)?;
         if let Some(ref batch_lock) = self.batch {
+            let already_on_disk =
+                path.is_file() || self.has_packed_entry(ChunkPackEntryKind::Chunk, sha512);
             let should_flush = {
                 let mut guard = batch_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.pending_chunks.contains_key(sha512) || path.is_file() {
+                if guard.pending_chunks.contains_key(sha512) || already_on_disk {
                     return Ok(false);
                 }
                 guard.buffered_bytes = guard.buffered_bytes.saturating_add(bytes.len());
@@ -568,14 +626,14 @@ impl ChunkStore {
             }
             return Ok(true);
         }
-        if path.is_file() {
+        if path.is_file() || self.has_packed_entry(ChunkPackEntryKind::Chunk, sha512) {
             return Ok(false);
         }
         write_file_atomic(&path, bytes)?;
         Ok(true)
     }
 
-    /// Read and `SHA-512`-verify chunk bytes from disk.
+    /// Read and `SHA-512`-verify chunk bytes from disk or chunk pack.
     pub fn get_chunk_verified(&self, sha512: &str) -> Result<Vec<u8>, String> {
         if let Some(ref batch_lock) = self.batch {
             if let Some((_, bytes)) = batch_lock
@@ -594,19 +652,36 @@ impl ChunkStore {
             }
         }
         let path = self.chunk_path(sha512)?;
-        if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
+        if path.is_file() {
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("Missing chunk {sha512} at {}: {e}", path.display()))?;
+            let actual = sha512_hex(&bytes);
+            if actual != sha512 {
+                return Err(format!(
+                    "Corrupt chunk {sha512} at {}: computed {actual}",
+                    path.display()
+                ));
+            }
+            return Ok(bytes);
+        }
+        let hash_bytes = decode_sha512_hex(sha512)?;
+        let packed = {
+            let mut catalog = self
+                .pack_catalog
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.lookup_entry_bytes(&self.packs_dir, ChunkPackEntryKind::Chunk, &hash_bytes)?
+        };
+        if let Some(bytes) = packed {
+            return Ok(bytes);
+        }
+        if let Some(parent) = self.backing.as_ref() {
             return parent.get_chunk_verified(sha512);
         }
-        let bytes = fs::read(&path)
-            .map_err(|e| format!("Missing chunk {sha512} at {}: {e}", path.display()))?;
-        let actual = sha512_hex(&bytes);
-        if actual != sha512 {
-            return Err(format!(
-                "Corrupt chunk {sha512} at {}: computed {actual}",
-                path.display()
-            ));
-        }
-        Ok(bytes)
+        Err(format!(
+            "Missing chunk {sha512} at {} (and not found in chunk packs)",
+            path.display()
+        ))
     }
 
     /// Persist a validated [`ChunkManifest`], returning `(manifest_sha512, was_new)`.
@@ -631,11 +706,13 @@ impl ChunkStore {
         manifest.validate_structure()?;
         let path = self.manifest_path(manifest_sha512)?;
         if let Some(ref batch_lock) = self.batch {
+            let already_on_disk = path.is_file()
+                || self.has_packed_entry(ChunkPackEntryKind::Manifest, manifest_sha512);
             let should_flush = {
                 let mut guard = batch_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.pending_manifests.contains_key(manifest_sha512) || path.is_file() {
+                if guard.pending_manifests.contains_key(manifest_sha512) || already_on_disk {
                     return Ok(false);
                 }
                 guard.buffered_bytes = guard.buffered_bytes.saturating_add(raw.len());
@@ -649,7 +726,9 @@ impl ChunkStore {
             }
             return Ok(true);
         }
-        if path.is_file() {
+        if path.is_file()
+            || self.has_packed_entry(ChunkPackEntryKind::Manifest, manifest_sha512)
+        {
             return Ok(false);
         }
         write_file_atomic(&path, raw)?;
@@ -675,19 +754,44 @@ impl ChunkStore {
             }
         }
         let path = self.manifest_path(manifest_sha512)?;
-        if let Some(parent) = self.backing.as_ref().filter(|_| !path.exists()) {
+        if path.is_file() {
+            let raw = fs::read(&path).map_err(|e| {
+                format!(
+                    "Missing chunk manifest {manifest_sha512} at {}: {e}",
+                    path.display()
+                )
+            })?;
+            let actual = sha512_hex(&raw);
+            if actual != manifest_sha512 {
+                return Err(format!(
+                    "Corrupt chunk manifest {manifest_sha512} at {}: computed {actual}",
+                    path.display()
+                ));
+            }
+            return Ok(raw);
+        }
+        let hash_bytes = decode_sha512_hex(manifest_sha512)?;
+        let packed = {
+            let mut catalog = self
+                .pack_catalog
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.lookup_entry_bytes(
+                &self.packs_dir,
+                ChunkPackEntryKind::Manifest,
+                &hash_bytes,
+            )?
+        };
+        if let Some(raw) = packed {
+            return Ok(raw);
+        }
+        if let Some(parent) = self.backing.as_ref() {
             return parent.get_manifest_raw(manifest_sha512);
         }
-        let raw = fs::read(&path)
-            .map_err(|e| format!("Missing chunk manifest {manifest_sha512} at {}: {e}", path.display()))?;
-        let actual = sha512_hex(&raw);
-        if actual != manifest_sha512 {
-            return Err(format!(
-                "Corrupt chunk manifest {manifest_sha512} at {}: computed {actual}",
-                path.display()
-            ));
-        }
-        Ok(raw)
+        Err(format!(
+            "Missing chunk manifest {manifest_sha512} at {} (and not found in chunk packs)",
+            path.display()
+        ))
     }
 
     /// Read and validate a [`ChunkManifest`] from disk.

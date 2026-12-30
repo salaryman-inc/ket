@@ -154,17 +154,33 @@ fn packed_large_workspace_creation_manifest_parity_subset_delta_reopen_and_fsck(
         genesis_pack_bytes.len()
     );
 
-    let raw_manifest = fs::read_to_string(root.join(".ket/checkpoints/genesis.json")).unwrap();
+    let raw_manifest = fs::read(root.join(".ket/checkpoints/genesis.json")).unwrap();
+    assert!(
+        raw_manifest.starts_with(b"KETCP1\0\0"),
+        "large base genesis.json should use compact KETCP1 encoding"
+    );
     let cp = ws
         .object_store
         .load_named_checkpoint("genesis")
         .unwrap()
         .unwrap();
     let canonical_manifest = ket_crypto::schema::encode(&cp).unwrap();
-    assert_eq!(
-        raw_manifest, canonical_manifest,
-        "parallel manifest encoder must produce bit-for-bit identical JSON"
+    assert!(
+        raw_manifest.len() * 3 < canonical_manifest.len(),
+        "compact KETCP1 manifest ({} bytes) must be >3x smaller than canonical JSON ({} bytes)",
+        raw_manifest.len(),
+        canonical_manifest.len()
     );
+    assert_eq!(cp.node_headers.len(), expected_nodes);
+    for (id, header) in &cp.node_headers {
+        let node = ws.repo.graph.get_node(id).unwrap();
+        assert_eq!(header.id, node.id);
+        assert_eq!(header.module, node.module);
+        assert_eq!(header.name, node.name);
+        assert_eq!(header.kind, node.kind);
+        assert_eq!(header.language, node.language);
+        assert_eq!(header.contract_hash, ket_core::hash_contract(&node.contract));
+    }
 
     {
         let mut metadata_only = cp.clone();

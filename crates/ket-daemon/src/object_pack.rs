@@ -32,9 +32,9 @@ const HEADER_LEN: usize = 8 + 4 + 4 + 4 + 4 + 8;
 const BLOCK_META_LEN: usize = 8 + 4 + 4;
 const INDEX_ENTRY_LEN: usize = 48 + 4 + 4 + 4;
 const FOOTER_LEN: usize = 48 + 8;
-const TARGET_BLOCK_BYTES: usize = 256 * 1024;
+const TARGET_BLOCK_BYTES: usize = 512 * 1024;
 const MAX_UNCOMPRESSED_BLOCK_BYTES: usize = 64 * 1024 * 1024;
-const ZSTD_LEVEL: i32 = 1;
+const ZSTD_LEVEL: i32 = 3;
 const MAX_PACK_WORKERS: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
@@ -562,11 +562,22 @@ fn worker_count_for(items: usize) -> usize {
         .min(items)
 }
 
-const fn estimated_node_bytes(node: &SemanticNode) -> usize {
+fn estimated_node_bytes(node: &SemanticNode) -> usize {
+    let layout_est = node.source_layout.as_ref().map_or(0, |l| {
+        160 + l.prefix.len()
+            + l.suffix.len()
+            + l.file_header.as_ref().map_or(0, String::len)
+            + l.header_sep.as_ref().map_or(0, String::len)
+            + l.file_suffix.as_ref().map_or(0, String::len)
+            + l.module_node_ids.len() * 48
+            + l.import_deps.len() * 140
+    });
     256 + node.body.len()
         + node.contract.signature.len()
         + node.edges.len() * 48
-        + node.symbol_spans.len() * 48
+        + node.symbol_spans.len() * 64
+        + node.external_imports.len() * 96
+        + layout_est
 }
 
 struct PreparedBlock {
@@ -681,7 +692,22 @@ pub(crate) fn build_and_write_object_pack(
     packs_dir: &Path,
     nodes: &[&SemanticNode],
 ) -> Result<WrittenObjectPack, String> {
-    let slices = partition_nodes_into_blocks(nodes);
+    let mut ordered_nodes: Vec<&SemanticNode> = nodes.to_vec();
+    ordered_nodes.sort_unstable_by(|a, b| {
+        (
+            a.module.as_str(),
+            a.file_path.as_deref().unwrap_or(""),
+            a.order_rank.unwrap_or(i64::MAX),
+            a.id.as_str(),
+        )
+            .cmp(&(
+                b.module.as_str(),
+                b.file_path.as_deref().unwrap_or(""),
+                b.order_rank.unwrap_or(i64::MAX),
+                b.id.as_str(),
+            ))
+    });
+    let slices = partition_nodes_into_blocks(&ordered_nodes);
     let workers = worker_count_for(slices.len());
 
     let prepared_blocks: Vec<PreparedBlock> = if workers == 1 {

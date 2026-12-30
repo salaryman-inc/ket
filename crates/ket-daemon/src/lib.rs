@@ -1,4 +1,5 @@
 pub mod advisory;
+pub(crate) mod checkpoint_codec;
 pub mod gc;
 pub mod git;
 pub(crate) mod object_pack;

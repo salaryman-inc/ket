@@ -6,6 +6,10 @@
 //! `hydrate_subset`, and hydrates full checkpoints in one sequential read (`O(1)` file opens)
 //! without replaying the audit log from genesis.
 
+use crate::checkpoint_codec::{
+    check_compact_checkpoint_schema, encode_compact_checkpoint, is_compact_checkpoint_bytes,
+    read_compact_checkpoint_meta_fast, try_read_compact_checkpoint_full,
+};
 use crate::object_pack::{
     build_and_write_object_pack, decode_sha384_hex, is_valid_sha384_hex,
     read_all_nodes_from_pack_parallel, read_and_build_graph_from_pack_parallel, PackCatalog,
@@ -2370,7 +2374,7 @@ impl ContentObjectStore {
                         bytes_written += self.publish_checkpoint_files(
                             None,
                             frontier_id,
-                            &encoded,
+                            encoded.as_bytes(),
                             &pack_encoded,
                             prefix_encoded.as_deref(),
                         )?;
@@ -2412,14 +2416,19 @@ impl ContentObjectStore {
             delta_packs: Vec::new(),
             removed_node_ids: Vec::new(),
         };
-        let encoded = if batch.headers.len() >= PACK_OBJECT_THRESHOLD {
-            Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &batch.headers)?
+        let encoded_bytes: Vec<u8> = if batch.headers.len() >= PACK_OBJECT_THRESHOLD {
+            if let Some(compact) = encode_compact_checkpoint(&checkpoint_shell, &batch.headers)? {
+                compact
+            } else {
+                Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &batch.headers)?
+                    .into_bytes()
+            }
         } else {
             let mut full_cp = checkpoint_shell.clone();
             for header in &batch.headers {
                 full_cp.node_headers.insert(header.id.clone(), header.clone());
             }
-            schema::encode(&full_cp)?
+            schema::encode(&full_cp)?.into_bytes()
         };
         let mut node_headers = BTreeMap::new();
         for header in batch.headers {
@@ -2437,7 +2446,7 @@ impl ContentObjectStore {
         bytes_written += self.publish_checkpoint_files(
             name,
             frontier_id,
-            &encoded,
+            &encoded_bytes,
             &pack,
             prefix_encoded.as_deref(),
         )?;
@@ -2460,7 +2469,7 @@ impl ContentObjectStore {
         &self,
         name: Option<&str>,
         frontier_id: &str,
-        encoded_manifest: &str,
+        encoded_manifest: &[u8],
         encoded_pack: &str,
         prefix_encoded: Option<&str>,
     ) -> Result<usize, String> {
@@ -2468,14 +2477,20 @@ impl ContentObjectStore {
         let publish = |label: &str| -> Result<usize, String> {
             let manifest = self.checkpoints_dir.join(format!("{label}.json"));
             let archive = self.checkpoints_dir.join(format!("{label}.pack"));
-            for path in [&manifest, &archive] {
-                if path.try_exists().map_err(|e| e.to_string())? {
-                    let raw = fs::read(path).map_err(|e| e.to_string())?;
-                    schema::current(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+            if manifest.try_exists().map_err(|e| e.to_string())? {
+                let raw = fs::read(&manifest).map_err(|e| e.to_string())?;
+                if is_compact_checkpoint_bytes(&raw) {
+                    check_compact_checkpoint_schema(&manifest, &raw)?;
+                } else {
+                    schema::current(&raw).map_err(|e| format!("{}: {e}", manifest.display()))?;
                 }
             }
+            if archive.try_exists().map_err(|e| e.to_string())? {
+                let raw = fs::read(&archive).map_err(|e| e.to_string())?;
+                schema::current(&raw).map_err(|e| format!("{}: {e}", archive.display()))?;
+            }
             write_atomic(&archive, encoded_pack.as_bytes())?;
-            write_atomic(&manifest, encoded_manifest.as_bytes())?;
+            write_atomic(&manifest, encoded_manifest)?;
             Ok(encoded_pack.len() + encoded_manifest.len())
         };
         bytes_written += publish(name.unwrap_or(frontier_id))?;
@@ -2550,6 +2565,9 @@ impl ContentObjectStore {
         if !path.exists() {
             return Ok(None);
         }
+        if let Some(cp) = try_read_compact_checkpoint_full(&path)? {
+            return Ok(Some(cp));
+        }
         read_checkpoint_streaming(&path, false).map(|(cp, _)| Some(cp))
     }
 
@@ -2563,6 +2581,9 @@ impl ContentObjectStore {
         let path = self.checkpoints_dir.join(format!("{name}.json"));
         if !path.exists() {
             return Ok(None);
+        }
+        if let Some(cp) = read_compact_checkpoint_meta_fast(&path)? {
+            return Ok(Some(cp));
         }
         if let Some(cp) = try_read_canonical_base_checkpoint_meta_fast(&path) {
             return Ok(Some(cp));
