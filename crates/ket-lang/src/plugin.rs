@@ -522,7 +522,11 @@ impl ExternalPluginAdapter {
         let nodes = nodes.into_values().collect::<Vec<_>>();
         let (mut v, _) = self.invoke_rpc(
             "plugin/project_files",
-            &json!({"modules":modules,"nodes":nodes}),
+            &json!({
+                "modules": modules,
+                "nodes": nodes,
+                "maxOutputBytes": self.sandbox_policy.max_output_bytes,
+            }),
             None,
         )?;
         let out: Vec<ProjectedModule> =
@@ -567,8 +571,15 @@ impl ExternalPluginAdapter {
             32
         };
         for chunk in files.chunks(batch_size) {
-            let (value, _) =
-                self.invoke_rpc(&format!("{method}s"), &json!({"files":chunk}), None)?;
+            let params = if method == "plugin/project_file" {
+                json!({
+                    "files": chunk,
+                    "maxOutputBytes": self.sandbox_policy.max_output_bytes,
+                })
+            } else {
+                json!({"files": chunk})
+            };
+            let (value, _) = self.invoke_rpc(&format!("{method}s"), &params, None)?;
             let items = value["files"]
                 .as_array()
                 .filter(|a| a.len() == chunk.len())
@@ -1405,7 +1416,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let caps = self.capabilities()?;
         if caps.source_model.as_deref() == Some("ket.source/v1") {
             let max_batch_bytes =
-                (self.sandbox_policy.max_output_bytes / 4).clamp(64 * 1024, 512 * 1024);
+                (self.sandbox_policy.max_output_bytes / 4).clamp(1024, 512 * 1024);
             let mut projected = Vec::new();
             let mut batch: Vec<&ModuleName> = Vec::new();
             let mut batch_bytes = 0usize;
