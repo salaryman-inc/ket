@@ -194,6 +194,9 @@ fn build_rich_workspace() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Acto
     drop(ws);
 
     ket_with_home(&root, &home, &["sync", "--local"], true);
+    if root.join(".ket/daemon.json").exists() {
+        ket_with_home(&root, &home, &["daemon", "stop"], true);
+    }
 
     (tmp, root, home, tip_path, bot)
 }
