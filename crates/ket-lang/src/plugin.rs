@@ -696,25 +696,99 @@ pub(crate) fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[Strin
         .collect()
 }
 
-fn extract_code_identifiers(code: &str) -> BTreeSet<String> {
+fn extract_code_identifiers(code: &str, lang_id: &str) -> BTreeSet<String> {
+    let allow_dollar = matches!(lang_id, "ts" | "svelte");
+    let is_start = |c: char| c.is_alphabetic() || c == '_' || (allow_dollar && c == '$');
+    let is_cont = |c: char| c.is_alphanumeric() || c == '_' || (allow_dollar && c == '$');
     let mut idents = BTreeSet::new();
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+    let mut chars = code.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if is_start(ch) {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if is_cont(next_ch) {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            if i - start <= 128 {
-                idents.insert(code[start..i].to_owned());
+            if end - start <= 128 {
+                let ident = &code[start..end];
+                idents.insert(ident.to_owned());
+                if lang_id == "rs" && ident == "r" {
+                    if let Some(&(hash_idx, '#')) = chars.peek() {
+                        let rest = &code[hash_idx + 1..];
+                        let mut raw_len = 0usize;
+                        let mut raw_chars = rest.chars();
+                        if let Some(first) = raw_chars.next().filter(|&c| is_start(c)) {
+                            raw_len += first.len_utf8();
+                            for next in raw_chars {
+                                if is_cont(next) {
+                                    raw_len += next.len_utf8();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if raw_len > 0 && raw_len + 2 <= 128 {
+                                idents.insert(format!("r#{}", &rest[..raw_len]));
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            i += 1;
         }
     }
     idents
+}
+
+fn deterministic_id_prefixes(lang_id: &str) -> &'static [&'static str] {
+    match lang_id {
+        "ts" => &["fn", "ty", "const", "cls"],
+        "svelte" => &["sv_fn", "sv_ty", "sv_const", "sv_cls"],
+        "py" => &["py_fn", "py_cls", "py_const", "py_stmt"],
+        "rs" => &["rs_fn", "rs_ty", "rs_const", "rs_impl"],
+        _ => &[],
+    }
+}
+
+fn is_visible_bind_node(node: &SemanticNode, lang_id: &str) -> bool {
+    (node.language == lang_id || node.kind.is_polyglot_resource())
+        && !node.kind.is_secret()
+        && !node.is_opaque_scope()
+}
+
+fn include_occupied_deterministic_candidates_for_name(
+    graph: &SemanticGraph,
+    lang_id: &str,
+    module: &str,
+    name: &str,
+    prefixes: &[&str],
+    selected: &mut BTreeMap<NodeId, SemanticNode>,
+) -> bool {
+    let mut added_any = false;
+    for prefix in prefixes {
+        let mut attempt: u64 = 0;
+        loop {
+            let candidate =
+                SemanticGraph::deterministic_id_candidate(prefix, module, name, attempt);
+            if let Some(occupant) = graph.get_node(&candidate) {
+                if is_visible_bind_node(occupant, lang_id)
+                    && !selected.contains_key(&occupant.id)
+                {
+                    selected.insert(occupant.id.clone(), occupant.clone());
+                    added_any = true;
+                }
+            } else if !graph.is_tombstoned(&candidate) {
+                break;
+            }
+            let Some(next_attempt) = attempt.checked_add(1) else {
+                break;
+            };
+            attempt = next_attempt;
+        }
+    }
+    added_any
 }
 
 fn python_import_module_names(code: &str) -> Vec<String> {
@@ -799,7 +873,7 @@ fn build_minimal_bind_subgraph(
             .or_insert_with(|| sibling.clone());
     }
 
-    let idents = extract_code_identifiers(&input.code);
+    let idents = extract_code_identifiers(&input.code, lang_id);
     for ident in &idents {
         let candidates = graph.find_by_name(ident);
         if candidates.is_empty() {
@@ -855,6 +929,25 @@ fn build_minimal_bind_subgraph(
                     .entry(first.id.clone())
                     .or_insert_with(|| first.clone());
             }
+        }
+    }
+
+    let prefixes = deterministic_id_prefixes(lang_id);
+    if !prefixes.is_empty()
+        && input
+            .target_node_id
+            .as_deref()
+            .is_none_or(|tid| graph.get_node(tid).is_none())
+    {
+        for ident in &idents {
+            include_occupied_deterministic_candidates_for_name(
+                graph,
+                lang_id,
+                &input.module,
+                ident,
+                prefixes,
+                &mut selected,
+            );
         }
     }
 
@@ -1280,6 +1373,45 @@ impl ExternalPluginAdapter {
             ingested_file_count,
         ))
     }
+    fn send_bind_edit(
+        &self,
+        caps: &ExternalPluginCapabilities,
+        request: &Value,
+        effective_graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+    ) -> Result<BindEditResponse, String> {
+        let (res_val, _) =
+            if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
+                self.session.exchange(
+                    self,
+                    "plugin/bind_edit",
+                    request,
+                    &self.sandbox_policy,
+                    Some(effective_graph),
+                )?
+            } else {
+                let mut req = request.clone();
+                let context_nodes: Vec<_> = effective_graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        ((caps.protocol != V2 || caps.package_context)
+                            && n.language == self.pin.id)
+                            || n.module == input.module
+                            || input.target_node_id.as_deref() == Some(n.id.as_str())
+                            || n.kind.is_polyglot_resource()
+                    })
+                    .collect();
+                req["nodes"] = json!(context_nodes);
+                self.invoke_rpc("plugin/bind_edit", &req, None)?
+            };
+        serde_json::from_value(res_val).map_err(|e| {
+            format!(
+                "Invalid plugin/bind_edit response from \"{}\": {e}",
+                self.pin.id
+            )
+        })
+    }
 }
 
 impl LanguageAdapter for ExternalPluginAdapter {
@@ -1432,42 +1564,75 @@ impl LanguageAdapter for ExternalPluginAdapter {
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String> {
         let caps = self.capabilities()?;
-        let mut request = json!({
-                "module":input.module,"code":input.code,"targetNodeId":input.target_node_id,"behaviorTags":input.behavior_tags
+        let request = json!({
+            "module": input.module,
+            "code": input.code,
+            "targetNodeId": input.target_node_id,
+            "behaviorTags": input.behavior_tags
         });
-        let compact_subgraph = (graph.nodes.len() > 256
+        let mut compact_subgraph = (graph.nodes.len() > 256
             && matches!(self.pin.id.as_str(), "py" | "ts" | "rs" | "svelte"))
         .then(|| build_minimal_bind_subgraph(graph, &self.pin.id, input));
-        let effective_graph = compact_subgraph.as_ref().unwrap_or(graph);
-        let (res_val, _) =
-            if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
-                self.session.exchange(
-                    self,
-                    "plugin/bind_edit",
-                    &request,
-                    &self.sandbox_policy,
-                    Some(effective_graph),
-                )?
-            } else {
-                let context_nodes: Vec<_> = effective_graph
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        ((caps.protocol != V2 || caps.package_context) && n.language == self.pin.id)
-                            || n.module == input.module
-                            || input.target_node_id.as_deref() == Some(n.id.as_str())
-                            || n.kind.is_polyglot_resource()
-                    })
-                    .collect();
-                request["nodes"] = json!(context_nodes);
-                self.invoke_rpc("plugin/bind_edit", &request, None)?
-            };
-        let bound: BindEditResponse = serde_json::from_value(res_val).map_err(|e| {
-            format!(
-                "Invalid plugin/bind_edit response from \"{}\": {e}",
-                self.pin.id
-            )
-        })?;
+
+        let mut bound = self.send_bind_edit(
+            &caps,
+            &request,
+            compact_subgraph.as_ref().unwrap_or(graph),
+            input,
+        )?;
+
+        if let Some(subgraph) = compact_subgraph.as_mut() {
+            for _ in 0..4 {
+                let mut added_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+                for op in &bound.ops {
+                    let GraphOp::AddNode { node } = op else {
+                        continue;
+                    };
+                    if !graph.nodes.contains_key(&node.id) {
+                        continue;
+                    }
+                    if let Some(occupant) = graph.get_node(&node.id) {
+                        if is_visible_bind_node(occupant, &self.pin.id)
+                            && !subgraph.nodes.contains_key(&occupant.id)
+                        {
+                            added_nodes
+                                .entry(occupant.id.clone())
+                                .or_insert_with(|| occupant.clone());
+                        }
+                    }
+                    let prefix_owned = node
+                        .id
+                        .rsplit_once('_')
+                        .map(|(prefix, _)| prefix.to_owned());
+                    let prefixes: Vec<&str> = match prefix_owned.as_deref() {
+                        Some(p) if !p.is_empty() => vec![p],
+                        _ => deterministic_id_prefixes(&self.pin.id).to_vec(),
+                    };
+                    let mut probed = BTreeMap::new();
+                    include_occupied_deterministic_candidates_for_name(
+                        graph,
+                        &self.pin.id,
+                        &input.module,
+                        &node.name,
+                        &prefixes,
+                        &mut probed,
+                    );
+                    for (id, occupant) in probed {
+                        if !subgraph.nodes.contains_key(&id) {
+                            added_nodes.entry(id).or_insert(occupant);
+                        }
+                    }
+                }
+                if added_nodes.is_empty() {
+                    break;
+                }
+                for (_, occupant) in added_nodes {
+                    subgraph.upsert_node(occupant);
+                }
+                bound = self.send_bind_edit(&caps, &request, subgraph, input)?;
+            }
+        }
+
         Ok(LanguageBindResult {
             ops: bound.ops,
             assumes: bound.assumes,
@@ -1865,7 +2030,124 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::plan_staged_parse_chunks;
+    use super::{
+        build_minimal_bind_subgraph, extract_code_identifiers, plan_staged_parse_chunks,
+    };
+    use crate::registry::LanguageBindRequest;
+    use ket_core::{Contract, NodeKind, SemanticGraph, SemanticNode, SharedStr};
+
+    fn make_test_node(id: &str, module: &str, name: &str, lang: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.to_owned(),
+            module: SharedStr::new(module),
+            kind: NodeKind::Function,
+            name: name.to_owned(),
+            language: SharedStr::new(lang),
+            file_path: Some(SharedStr::from(format!("{module}.{lang}"))),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("fn {name}()"),
+                behavior_tags: Vec::new(),
+                signature_spans: Vec::new(),
+            },
+            body: format!("export function {name}() {{ return 1; }}"),
+            edges: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+            source_layout: None,
+        }
+    }
+
+    #[test]
+    fn build_minimal_bind_subgraph_includes_renamed_deterministic_occupants_and_stays_bounded() {
+        let mut nodes = Vec::new();
+        for i in 0..300 {
+            nodes.push(make_test_node(
+                &format!("fn_000_bulk_{i:03}"),
+                "m",
+                &format!("bulk_{i:03}"),
+                "ts",
+            ));
+        }
+
+        let id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 0);
+        let id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 1);
+        let id_dollar = SemanticGraph::deterministic_id_candidate("fn", "m", "$g", 0);
+        nodes.push(make_test_node(&id0, "m", "h1", "ts"));
+        nodes.push(make_test_node(&id1, "other_mod", "h2", "ts"));
+        nodes.push(make_test_node(&id_dollar, "m", "h_dollar", "ts"));
+
+        let graph = SemanticGraph::new(nodes);
+        assert!(graph.nodes.len() > 256);
+
+        let create_g = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function g() { return 2; }".into(),
+        };
+        let sub_g = build_minimal_bind_subgraph(&graph, "ts", &create_g);
+        assert!(
+            sub_g.nodes.len() <= 4,
+            "minimal bind subgraph should remain bounded, got {} nodes",
+            sub_g.nodes.len()
+        );
+        assert!(sub_g.get_node(&id0).is_some());
+        assert!(sub_g.get_node(&id1).is_some());
+        assert_eq!(
+            sub_g.allocate_deterministic_id("fn", "m", "g"),
+            graph.allocate_deterministic_id("fn", "m", "g")
+        );
+
+        let create_dollar = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function $g() { return 3; }".into(),
+        };
+        let sub_dollar = build_minimal_bind_subgraph(&graph, "ts", &create_dollar);
+        assert!(sub_dollar.get_node(&id_dollar).is_some());
+        assert_eq!(
+            sub_dollar.allocate_deterministic_id("fn", "m", "$g"),
+            graph.allocate_deterministic_id("fn", "m", "$g")
+        );
+
+        let edit_existing = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: Some("fn_000_bulk_000".into()),
+            behavior_tags: Vec::new(),
+            code: "export function bulk_000() { return g(); }".into(),
+        };
+        let sub_edit = build_minimal_bind_subgraph(&graph, "ts", &edit_existing);
+        assert!(sub_edit.nodes.len() <= 2);
+        assert!(sub_edit.get_node(&id0).is_none());
+        assert!(sub_edit.get_node(&id1).is_none());
+
+        let mut tombstoned_chain = graph;
+        assert!(tombstoned_chain.remove_node(&id0));
+        let sub_tomb = build_minimal_bind_subgraph(&tombstoned_chain, "ts", &create_g);
+        assert!(
+            sub_tomb.get_node(&id1).is_some(),
+            "probing must advance past tombstoned attempt 0 to include live occupant at attempt 1"
+        );
+        assert_eq!(
+            sub_tomb.allocate_deterministic_id("fn", "m", "g"),
+            tombstoned_chain.allocate_deterministic_id("fn", "m", "g")
+        );
+
+        let rs_idents = extract_code_identifiers("pub fn r#type() -> usize { 1 }", "rs");
+        assert!(rs_idents.contains("r#type"));
+    }
 
     #[test]
     fn plan_staged_parse_chunks_enforces_byte_budget_above_file_count_limit() {
