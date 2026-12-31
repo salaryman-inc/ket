@@ -5189,6 +5189,88 @@ fn verify_hashed_payload(raw: &[u8], magic: [u8; 8]) -> Option<&[u8]> {
     Some(&raw[magic.len()..payload_end])
 }
 
+/// Inspect derived search index files under `.ket/search/` without touching authoritative state.
+///
+/// Returns `(valid, corrupt, stale_temp, pruned)`. When `repair` is `true`, corrupt index/delta
+/// files and stale temp segments are removed so the next `ket_search` rebuilds cleanly.
+pub(crate) fn inspect_search_index_dir(dir: &Path, repair: bool) -> (usize, usize, usize, usize) {
+    let mut valid = 0usize;
+    let mut corrupt = 0usize;
+    let mut stale_temp = 0usize;
+    let mut pruned = 0usize;
+
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return (0, 0, 0, 0);
+    };
+    let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+    entries.sort();
+
+    for path in &entries {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if super::maintenance::is_temp_artifact_name(name)
+            && fs::symlink_metadata(path).is_ok_and(|m| !m.is_symlink())
+        {
+            stale_temp += 1;
+            if repair && fs::remove_file(path).is_ok() {
+                pruned += 1;
+            }
+        }
+    }
+
+    let index_path = dir.join(INDEX_FILE_NAME);
+    let delta_path = dir.join(DELTA_FILE_NAME);
+    let mut loaded_base = None;
+    if index_path.is_file() && !index_path.is_symlink() {
+        if let Some(base) = BaseSegment::load_from_file(&index_path) {
+            valid += 1;
+            loaded_base = Some(base);
+        } else {
+            corrupt += 1;
+            if repair {
+                if fs::remove_file(&index_path).is_ok() {
+                    pruned += 1;
+                }
+                if delta_path.is_file() && !delta_path.is_symlink() && fs::remove_file(&delta_path).is_ok() {
+                    pruned += 1;
+                }
+                for path in &entries {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    if name.starts_with("seg-")
+                        && name.ends_with(".v3.bin")
+                        && !path.is_symlink()
+                        && fs::remove_file(path).is_ok()
+                    {
+                        pruned += 1;
+                    }
+                }
+            }
+            return (valid, corrupt, stale_temp, pruned);
+        }
+    }
+
+    if delta_path.is_file() && !delta_path.is_symlink() {
+        let delta_ok = loaded_base
+            .as_ref()
+            .is_some_and(|base| DeltaOverlay::load_from_file(base, &delta_path).is_some());
+        if delta_ok {
+            valid += 1;
+        } else {
+            corrupt += 1;
+            if repair && fs::remove_file(&delta_path).is_ok() {
+                pruned += 1;
+            }
+        }
+    }
+
+    (valid, corrupt, stale_temp, pruned)
+}
+
 fn write_u8(w: &mut impl Write, v: u8) -> io::Result<()> {
     w.write_all(&[v])
 }

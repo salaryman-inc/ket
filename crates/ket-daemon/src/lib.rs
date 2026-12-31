@@ -75,6 +75,8 @@ pub use ket_workspace::{
     DecryptedGraphView, FileMetadataStamp, FrontierCheckpoint, GcCategory, GcCategoryBreakdown,
     GcCategorySummary, GcOptions, GcReport, GitExportOptions, GrantScopeReport,
     HostedWorkspaceEngine, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding,
+    CandidateScopeMode, LensCheckOptions, dry_check_human_lens_with_options,
+    CandidateFingerprint,
     LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,

@@ -41,6 +41,7 @@ pub(super) fn reject_on_demand_flags_in_edit_mode(args: &Value) -> Result<(), St
 pub(super) struct OnDemandCheckOptions {
     pub(super) tests_only: bool,
     pub(super) typecheck_only: bool,
+    pub(super) fresh: bool,
     pub(super) requested_witness_ids: Vec<String>,
     pub(super) node_id: Option<String>,
     pub(super) symbol: Option<String>,
@@ -115,6 +116,7 @@ pub(super) fn parse_on_demand_options(args: &Value) -> Result<OnDemandCheckOptio
     }
     let tests_only = parse_optional_bool(args, "testsOnly")?;
     let typecheck_only = parse_optional_bool(args, "typecheckOnly")?;
+    let fresh = parse_optional_bool(args, "fresh")?;
     if tests_only && typecheck_only {
         return Err("ket_check: cannot set both `testsOnly` and `typecheckOnly`".to_string());
     }
@@ -133,6 +135,7 @@ pub(super) fn parse_on_demand_options(args: &Value) -> Result<OnDemandCheckOptio
     Ok(OnDemandCheckOptions {
         tests_only,
         typecheck_only,
+        fresh,
         requested_witness_ids,
         node_id,
         symbol,
