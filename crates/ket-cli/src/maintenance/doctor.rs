@@ -133,6 +133,40 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
         }
         emit_check(name, st, msg)?;
     }
+    if dir.join("config.json").is_file() {
+        match super::maintenance::inspect_workspace_trust(root, None) {
+            Ok(report) if report.requires_reapproval => {
+                let msg = format!(
+                    "status={} remotes={} externalPlugins={}; run `ket trust inspect` then `ket trust reanchor` before opening the live workspace.",
+                    report.trust_anchor_status.as_str(),
+                    report.remotes.len(),
+                    report.external_plugins.len(),
+                );
+                if mode == OutputMode::Human {
+                    println!("WARN trust_anchor: {msg}");
+                }
+                emit_check("trust_anchor", "warn", msg)?;
+            }
+            Ok(report) => {
+                let msg = format!(
+                    "status={} remotes={} externalPlugins={}",
+                    report.trust_anchor_status.as_str(),
+                    report.remotes.len(),
+                    report.external_plugins.len(),
+                );
+                if mode == OutputMode::Human {
+                    println!("OK trust_anchor: {msg}");
+                }
+                emit_check("trust_anchor", "ok", msg)?;
+            }
+            Err(err) => {
+                if mode == OutputMode::Human {
+                    println!("WARN trust_anchor: {err}");
+                }
+                emit_check("trust_anchor", "warn", err)?;
+            }
+        }
+    }
     match daemon(&dir.join("daemon.json")) {
         Ok(message) => {
             if mode == OutputMode::Human {
