@@ -45,6 +45,18 @@ pub const DEFAULT_CARGO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default per-request timeout for sandboxed warm compiler workers.
 pub const DEFAULT_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+static PROCESS_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Signal all in-flight sandboxed witnesses and workers to terminate promptly.
+pub fn request_cancel() {
+    PROCESS_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` after [`request_cancel`] has been invoked in this process.
+pub fn is_cancelled() -> bool {
+    PROCESS_CANCELLED.load(Ordering::SeqCst)
+}
+
 /// Default maximum committed memory per witness process/job (1 GiB).
 pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -794,24 +806,36 @@ impl SandboxedChild {
     /// On timeout, terminates the sandboxed worker process tree immediately so no wedged
     /// child can leak or hold workspace locks.
     pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<String, String> {
-        match self.stdout_rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => {
-                if line.is_empty() {
-                    Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
-                } else {
-                    Ok(line)
-                }
-            }
-            Ok(Err(e)) => Err(format!("sandboxed worker read failed: {e}")),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let start = std::time::Instant::now();
+        loop {
+            if is_cancelled() {
                 self.kill();
-                Err(format!(
+                return Err("Command cancelled by signal".into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.kill();
+                return Err(format!(
                     "sandboxed worker timed out after {}ms",
                     timeout.as_millis()
-                ))
+                ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly"))
+            let slice = remaining.min(Duration::from_millis(50));
+            match self.stdout_rx.recv_timeout(slice) {
+                Ok(Ok(line)) => {
+                    return if line.is_empty() {
+                        Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
+                    } else {
+                        Ok(line)
+                    };
+                }
+                Ok(Err(e)) => return Err(format!("sandboxed worker read failed: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly")
+                    );
+                }
             }
         }
     }
@@ -1511,6 +1535,7 @@ fn run_command_with_limits(
 
     let start = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     #[cfg(target_os = "macos")]
     let mut oom_killed: Option<u64> = None;
     #[cfg(target_os = "macos")]
@@ -1521,6 +1546,14 @@ fn run_command_with_limits(
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break Some(st);
+        }
+        if is_cancelled() {
+            cancelled = true;
+            #[cfg(unix)]
+            unix_kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
         }
         let now = Instant::now();
         #[cfg(target_os = "macos")]
@@ -1557,7 +1590,7 @@ fn run_command_with_limits(
         writer.finish(STDIN_JOIN_TIMEOUT);
     }
 
-    let was_killed = timed_out || {
+    let was_killed = timed_out || cancelled || {
         #[cfg(target_os = "macos")]
         {
             oom_killed.is_some()
@@ -1606,6 +1639,22 @@ fn run_command_with_limits(
             exit_code: Some(137),
             timed_out: false,
             status_desc: format!("Witness exceeded memory limit ({limit} bytes)"),
+            stdout: out_cap.text,
+            stderr: err_cap.text,
+            stdout_truncated: out_cap.truncated,
+            stderr_truncated: err_cap.truncated,
+            stdout_total_bytes: out_cap.total_bytes,
+            stderr_total_bytes: err_cap.total_bytes,
+            telemetry,
+        });
+    }
+
+    if cancelled {
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            status_desc: "Command cancelled by signal".to_string(),
             stdout: out_cap.text,
             stderr: err_cap.text,
             stdout_truncated: out_cap.truncated,
@@ -4069,10 +4118,26 @@ mod win_impl {
 
         let start = Instant::now();
         let setup_elapsed = setup_start.elapsed();
-        let outcome = proc.wait(Some(policy.timeout))?;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        loop {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let remaining = policy.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match proc.wait(Some(slice))? {
+                WaitOutcome::Exited => break,
+                WaitOutcome::TimedOut => {}
+            }
+        }
         let wait_elapsed = start.elapsed();
-        let timed_out = outcome == WaitOutcome::TimedOut;
-        let exit_code = if timed_out {
+        let exit_code = if timed_out || cancelled {
             if let Some(ref j) = job {
                 let _ = j.terminate(1);
             } else {
@@ -4094,7 +4159,7 @@ mod win_impl {
         if let Some(writer) = in_writer {
             writer.finish(STDIN_JOIN_TIMEOUT);
         }
-        let drain_timeout = if timed_out {
+        let drain_timeout = if timed_out || cancelled {
             PIPE_DRAIN_AFTER_KILL_TIMEOUT
         } else {
             PIPE_DRAIN_AFTER_EXIT_TIMEOUT
@@ -4129,6 +4194,22 @@ mod win_impl {
                 None
             },
         };
+
+        if cancelled {
+            return Ok(WitnessExecOutput {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                status_desc: "Command cancelled by signal".to_string(),
+                stdout: out_cap.text,
+                stderr: err_cap.text,
+                stdout_truncated: out_cap.truncated,
+                stderr_truncated: err_cap.truncated,
+                stdout_total_bytes: out_cap.total_bytes,
+                stderr_total_bytes: err_cap.total_bytes,
+                telemetry,
+            });
+        }
 
         if timed_out {
             if std::env::var_os("KET_CI_DIAGNOSTICS").is_some_and(|value| value == "1") {

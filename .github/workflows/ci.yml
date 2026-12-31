@@ -357,7 +357,7 @@ jobs:
             --test standalone_cli \
             -p ket-lang --test sandbox --test path_safety --test filesystem \
             -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants \
-            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test access --test maintenance --test packaging_and_ci
+            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci
 
       - name: Collect test timings and outcomes
         if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
@@ -622,7 +622,7 @@ jobs:
             --test standalone_cli `
             -p ket-lang --test sandbox --test path_safety --test filesystem `
             -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants `
-            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test access --test maintenance --test packaging_and_ci
+            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect test timings and outcomes

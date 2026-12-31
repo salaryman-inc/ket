@@ -98,14 +98,15 @@ impl DaemonClient {
 
     pub fn discover(root: &Path) -> Result<Option<Self>, String> {
         let dir = root.join(".ket");
-        if !dir
-            .join("daemon.lock")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
+        let lock_path = dir.join("daemon.lock");
+        if !lock_path.try_exists().map_err(|e| e.to_string())? {
             return Ok(None);
         }
-        let lock = open_lock(&dir)?;
+        let lock = match File::open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Open daemon.lock: {e}")),
+        };
         let deadline = std::time::Instant::now() + Duration::from_millis(250);
         let bytes = loop {
             match lock.try_lock_shared() {

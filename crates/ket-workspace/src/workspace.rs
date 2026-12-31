@@ -2153,6 +2153,7 @@ pub struct KetWorkspaceServer {
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
     hosted_mode: bool,
+    read_only: bool,
     key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub(crate) sandbox_caps: EffectiveSandboxCaps,
@@ -2187,6 +2188,93 @@ impl KetWorkspaceServer {
         ws.webhook_auto_dispatch = false;
         ws.search_index = SearchIndexCache::new(None);
         Ok(ws)
+    }
+
+    /// Open a workspace strictly read-only without acquiring `.ket/lock`, recovering
+    /// transactions, or mutating any file under `.ket/`.
+    pub fn open_readonly(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
+        if !source_dir.is_dir() {
+            return Err(format!(
+                "Workspace source directory {} is unavailable (missing path or disconnected drive)",
+                source_dir.display()
+            ));
+        }
+        let store = store_root.unwrap_or_else(|| source_dir.clone());
+        let ket_dir = store.join(".ket");
+        for guarded in ["lock", "transaction.json"] {
+            let p = ket_dir.join(guarded);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.is_symlink() {
+                    return Err(format!("Refusing symlink {}", p.display()));
+                }
+            }
+        }
+        if ket_dir.join("transaction.json").exists() {
+            return Err(
+                "Pending transaction requires a writable .ket store to complete recovery. Re-run on a writable workspace."
+                    .into(),
+            );
+        }
+        let mut ws = Self::load_inner(source_dir, store, McpProfile::Full, None, None, false)?;
+        ws.webhook_auto_dispatch = false;
+        ws.search_index = SearchIndexCache::new(None);
+        Ok(ws)
+    }
+
+    /// Open a workspace normally when `.ket/` is writable (preserving transaction recovery
+    /// and background workers), falling back to [`Self::open_readonly`] only when `.ket/`
+    /// cannot be locked read-write due to read-only permissions.
+    pub fn open_or_readonly(
+        source_dir: PathBuf,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+    ) -> Result<Self, String> {
+        match Self::new(source_dir.clone(), store_root.clone(), profile) {
+            Ok(ws) => Ok(ws),
+            Err(err) if Self::is_readonly_lock_error(&err) => {
+                Self::open_readonly(source_dir, store_root)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open a workspace for non-mutating CLI inspection, using locked review when `.ket/`
+    /// is writable and seamlessly falling back to [`Self::open_readonly`] on read-only stores.
+    pub fn open_for_inspection(
+        source_dir: PathBuf,
+        store_root: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let store = store_root.clone().unwrap_or_else(|| source_dir.clone());
+        match WorkspaceLock::acquire(&store.join(".ket")) {
+            Ok(lock) => {
+                if !source_dir.is_dir() {
+                    return Err(format!(
+                        "Workspace source directory {} is unavailable (missing path or disconnected drive)",
+                        source_dir.display()
+                    ));
+                }
+                Transaction::recover_with_key_home(&store, None)?;
+                let mut ws =
+                    Self::load_locked(source_dir, store, McpProfile::Full, None, &lock, false)?;
+                ws.webhook_auto_dispatch = false;
+                ws.search_index = SearchIndexCache::new(None);
+                Ok(ws)
+            }
+            Err(err) if Self::is_readonly_lock_error(&err) => {
+                Self::open_readonly(source_dir, store_root)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn is_readonly_lock_error(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("permission denied")
+            || lower.contains("read-only file system")
+            || lower.contains("access is denied")
+            || lower.contains("os error 13")
+            || lower.contains("os error 30")
+            || lower.contains("os error 5")
     }
 
     /// Open a workspace in hosted mode: public keys only, zero caller signing keys,
@@ -2329,11 +2417,34 @@ impl KetWorkspaceServer {
         lock: &WorkspaceLock,
         start_background_workers: bool,
     ) -> Result<Self, String> {
+        Self::load_inner(
+            source_dir,
+            store_root,
+            profile,
+            key_home,
+            Some(lock),
+            start_background_workers,
+        )
+    }
+
+    fn load_inner(
+        source_dir: PathBuf,
+        store_root: PathBuf,
+        profile: McpProfile,
+        key_home: Option<&Path>,
+        lock: Option<&WorkspaceLock>,
+        start_background_workers: bool,
+    ) -> Result<Self, String> {
+        let read_only = lock.is_none();
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
         let mut registry = create_default_language_registry();
-        let object_store = ContentObjectStore::open(&store_root)?;
+        let object_store = if read_only {
+            ContentObjectStore::open_readonly(&store_root)?
+        } else {
+            ContentObjectStore::open(&store_root)?
+        };
 
         let state_start = Instant::now();
         let config_path = ket_dir.join("config.json");
@@ -2370,7 +2481,18 @@ impl KetWorkspaceServer {
             BilingualMigrationTracker::default()
         };
         let metrics_path = ket_dir.join("metrics.jsonl");
-        let (metric_events, metrics_bytes) = read_json_lines_with_bytes(&metrics_path)?;
+        let (metric_events, metrics_bytes) = if read_only {
+            match read_optional_bytes(&metrics_path)? {
+                Some(data) => {
+                    let (records, _, _) =
+                        ket_crypto::persistence::parse_json_lines_slice(&metrics_path, &data, 0)?;
+                    (records, Some(data))
+                }
+                None => (Vec::new(), None),
+            }
+        } else {
+            read_json_lines_with_bytes(&metrics_path)?
+        };
         let metrics_append_state = match metrics_bytes.as_deref() {
             Some(bytes) => AppendFileState::from_bytes(metric_events.len(), bytes, None),
             None => AppendFileState::empty(None),
@@ -2421,7 +2543,7 @@ impl KetWorkspaceServer {
             .value("sandbox.allowUnsandboxed")
             .and_then(ket_core::ConfigValue::as_bool)
             .unwrap_or_else(unsafe_unsandboxed_env_enabled);
-        let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
+        let search_index = SearchIndexCache::new((!read_only).then(|| ket_dir.join("search")));
         search_index.set_budgets(cache_budgets);
         object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
         let cp_start = Instant::now();
@@ -2431,7 +2553,20 @@ impl KetWorkspaceServer {
                     .hydrate_graph_named("genesis", &genesis_cp)?
                     .with_project_root(&source_dir)
                     .with_store_root(&store_root);
-                (graph, genesis_cp)
+                (graph, Some(genesis_cp))
+            } else if read_only {
+                let path = source_dir.join(crate::plugins::FILE);
+                if path.is_file() {
+                    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+                    let mut portable = crate::plugins::Contract::decode(&bytes)?.registry(false)?;
+                    portable.inherit_settings(&registry);
+                    registry = portable;
+                }
+                let graph = registry
+                    .ingest_polyglot_repo(&source_dir)?
+                    .graph
+                    .with_store_root(&store_root);
+                (graph, None)
             } else {
                 let path = source_dir.join(crate::plugins::FILE);
                 if path.is_file() {
@@ -2513,7 +2648,7 @@ impl KetWorkspaceServer {
                 search_index.attach_indexed_graph(&final_graph);
                 let _ = registry.retire_idle_workers();
                 ket_core::startup_profile_span("workspace.genesis_cleanup", t_clean, "");
-                (final_graph, genesis_cp)
+                (final_graph, Some(genesis_cp))
             };
         let latest_cp = object_store.load_checkpoint_meta("latest")?;
         timings.checkpoint_hydrate_us = elapsed_us(cp_start);
@@ -2529,99 +2664,101 @@ impl KetWorkspaceServer {
         let sealed_sha512 = sealed_pack.as_ref().map(|p| p.file_sha512_hex.clone());
         let mut fast_path_result = None;
         let mut initial_writer_indices: BTreeMap<PatchId, usize> = BTreeMap::new();
-        if let Some(cp) = latest_cp.as_ref().filter(|cp| cp.log_entry_count > 0) {
-            if let (Some(expected_history_hash), Some(expected_prefix_sha512)) = (
-                cp.history_hash.as_deref(),
-                cp.prefix_cache_sha512.as_deref(),
-            ) {
-                let dag_start = Instant::now();
-                let maybe_cache = object_store.load_latest_prefix_cache(expected_prefix_sha512)?;
-                timings.dag_restore_us = elapsed_us(dag_start);
-                if let Some(cache) = maybe_cache {
-                    let sealed_matches = cache.sealed_log_entry_count == sealed_count
-                        && cache.sealed_log_sha512 == sealed_sha512;
-                    let metadata_matches = sealed_matches
-                        && cache.frontier_id == cp.frontier_id
-                        && cache.frontier_index == cp.frontier_index
-                        && cache.merkle_root_hex == cp.merkle_root_hex
-                        && cache.log_entry_count == cp.log_entry_count
-                        && cache.history_hash == expected_history_hash
-                        && Self::prefix_hash_from_tip(Some(&cache.log_tip_hash), excised_ref)
-                            == expected_history_hash;
-                    if metadata_matches {
-                        let log_start = Instant::now();
-                        let mut sealed_wanted = BTreeSet::new();
-                        let mut jsonl_wanted = BTreeSet::new();
-                        for &idx in cache.writer_patch_indices.values() {
-                            if idx < sealed_count {
-                                sealed_wanted.insert(idx);
-                            } else {
-                                jsonl_wanted.insert(idx);
+        if let Some(lock) = lock {
+            if let Some(cp) = latest_cp.as_ref().filter(|cp| cp.log_entry_count > 0) {
+                if let (Some(expected_history_hash), Some(expected_prefix_sha512)) = (
+                    cp.history_hash.as_deref(),
+                    cp.prefix_cache_sha512.as_deref(),
+                ) {
+                    let dag_start = Instant::now();
+                    let maybe_cache = object_store.load_latest_prefix_cache(expected_prefix_sha512)?;
+                    timings.dag_restore_us = elapsed_us(dag_start);
+                    if let Some(cache) = maybe_cache {
+                        let sealed_matches = cache.sealed_log_entry_count == sealed_count
+                            && cache.sealed_log_sha512 == sealed_sha512;
+                        let metadata_matches = sealed_matches
+                            && cache.frontier_id == cp.frontier_id
+                            && cache.frontier_index == cp.frontier_index
+                            && cache.merkle_root_hex == cp.merkle_root_hex
+                            && cache.log_entry_count == cp.log_entry_count
+                            && cache.history_hash == expected_history_hash
+                            && Self::prefix_hash_from_tip(Some(&cache.log_tip_hash), excised_ref)
+                                == expected_history_hash;
+                        if metadata_matches {
+                            let log_start = Instant::now();
+                            let mut sealed_wanted = BTreeSet::new();
+                            let mut jsonl_wanted = BTreeSet::new();
+                            for &idx in cache.writer_patch_indices.values() {
+                                if idx < sealed_count {
+                                    sealed_wanted.insert(idx);
+                                } else {
+                                    jsonl_wanted.insert(idx);
+                                }
                             }
-                        }
-                        let mut resolved_patches: BTreeMap<usize, CausalPatch> = BTreeMap::new();
-                        if !sealed_wanted.is_empty() {
-                            if let Some(ref pack) = sealed_pack {
-                                for (idx, entry) in pack.read_entries_by_index(&sealed_wanted)? {
+                            let mut resolved_patches: BTreeMap<usize, CausalPatch> = BTreeMap::new();
+                            if !sealed_wanted.is_empty() {
+                                if let Some(ref pack) = sealed_pack {
+                                    for (idx, entry) in pack.read_entries_by_index(&sealed_wanted)? {
+                                        resolved_patches.insert(idx, entry.patch);
+                                    }
+                                }
+                            }
+                            let sealed_arg = sealed_pack.as_ref().map(|p| {
+                                (p.entry_count, p.tip_hash_hex(), p.clone().into_loader())
+                            });
+                            let opened = PatchLogStore::open_with_verified_prefix_and_capture_locked(
+                                log_path.clone(),
+                                sealed_arg,
+                                cache.log_byte_len,
+                                &cache.log_prefix_sha512,
+                                cache.log_entry_count,
+                                &cache.log_tip_hash,
+                                (!jsonl_wanted.is_empty()).then_some(&jsonl_wanted),
+                                Some(&load_keys),
+                                lock,
+                            )?;
+                            timings.log_open_and_verify_us = elapsed_us(log_start);
+                            if let Some((log, log_hasher, _full_log_digest, total_log_bytes, captured)) =
+                                opened
+                            {
+                                for (idx, entry) in captured {
                                     resolved_patches.insert(idx, entry.patch);
                                 }
-                            }
-                        }
-                        let sealed_arg = sealed_pack.as_ref().map(|p| {
-                            (p.entry_count, p.tip_hash_hex(), p.clone().into_loader())
-                        });
-                        let opened = PatchLogStore::open_with_verified_prefix_and_capture_locked(
-                            log_path.clone(),
-                            sealed_arg,
-                            cache.log_byte_len,
-                            &cache.log_prefix_sha512,
-                            cache.log_entry_count,
-                            &cache.log_tip_hash,
-                            (!jsonl_wanted.is_empty()).then_some(&jsonl_wanted),
-                            Some(&load_keys),
-                            lock,
-                        )?;
-                        timings.log_open_and_verify_us = elapsed_us(log_start);
-                        if let Some((log, log_hasher, _full_log_digest, total_log_bytes, captured)) =
-                            opened
-                        {
-                            for (idx, entry) in captured {
-                                resolved_patches.insert(idx, entry.patch);
-                            }
-                            let cached_indices = cache.writer_patch_indices.clone();
-                            let dag_restore_start = Instant::now();
-                            let restored = cache.restore_repo_state_with_patches(&resolved_patches);
-                            timings.dag_restore_us += elapsed_us(dag_restore_start);
-                            if let Some((dag, last_writer_by_node, registered_witnesses)) = restored
-                            {
-                                initial_writer_indices = cached_indices;
-                                for entry in log.entries.suffix() {
-                                    initial_writer_indices
-                                        .insert(entry.patch.id.clone(), entry.index);
+                                let cached_indices = cache.writer_patch_indices.clone();
+                                let dag_restore_start = Instant::now();
+                                let restored = cache.restore_repo_state_with_patches(&resolved_patches);
+                                timings.dag_restore_us += elapsed_us(dag_restore_start);
+                                if let Some((dag, last_writer_by_node, registered_witnesses)) = restored
+                                {
+                                    initial_writer_indices = cached_indices;
+                                    for entry in log.entries.suffix() {
+                                        initial_writer_indices
+                                            .insert(entry.patch.id.clone(), entry.index);
+                                    }
+                                    let tip = log.tip_hash();
+                                    let tracker = AppendFileState::from_hasher(
+                                        log.entries.len(),
+                                        total_log_bytes as u64,
+                                        log_hasher,
+                                        Some(tip),
+                                    );
+                                    fast_path_result = Some((
+                                        log,
+                                        tracker,
+                                        dag,
+                                        last_writer_by_node,
+                                        registered_witnesses,
+                                    ));
                                 }
-                                let tip = log.tip_hash();
-                                let tracker = AppendFileState::from_hasher(
-                                    log.entries.len(),
-                                    total_log_bytes as u64,
-                                    log_hasher,
-                                    Some(tip),
-                                );
-                                fast_path_result = Some((
-                                    log,
-                                    tracker,
-                                    dag,
-                                    last_writer_by_node,
-                                    registered_witnesses,
-                                ));
                             }
                         }
                     }
+                } else {
+                    object_store.check_latest_prefix_schema()?;
                 }
             } else {
                 object_store.check_latest_prefix_schema()?;
             }
-        } else {
-            object_store.check_latest_prefix_schema()?;
         }
 
         let (log, log_append_state, fast_dag) = if let Some((
@@ -2640,7 +2777,12 @@ impl KetWorkspaceServer {
             )
         } else {
             let log_start = Instant::now();
-            let log = crate::log_pack::open_combined_log_locked(&ket_dir, lock)?;
+            let log = if let Some(lock) = lock {
+                crate::log_pack::open_combined_log_locked(&ket_dir, lock)?
+            } else {
+                let entries = crate::log_pack::read_combined_log_entries_readonly(&ket_dir)?;
+                PatchLogStore::from_entries(log_path.clone(), entries)
+            };
             let integrity = log.verify_integrity(Some(&load_keys));
             if !integrity.ok {
                 return Err(format!(
@@ -2692,13 +2834,15 @@ impl KetWorkspaceServer {
             staged_webhook_events.clone(),
         )));
 
-        let verification_cache = VerificationCache::open(
-            ket_dir.join("cache"),
-            VerificationCacheConfig {
-                max_bytes: cache_budgets.verification_cache_bytes,
-                ..VerificationCacheConfig::default()
-            },
-        );
+        let cache_cfg = VerificationCacheConfig {
+            max_bytes: cache_budgets.verification_cache_bytes,
+            ..VerificationCacheConfig::default()
+        };
+        let verification_cache = if read_only {
+            VerificationCache::in_memory(cache_cfg)
+        } else {
+            VerificationCache::open(ket_dir.join("cache"), cache_cfg)
+        };
         verification_cache.set_policy_salt(Some(sandbox_caps.policy_fingerprint()));
         let last_persisted_log = (log_append_state.byte_len > 0 || log.sealed_len() > 0).then(
             || PersistedLogDigest {
@@ -2765,11 +2909,9 @@ impl KetWorkspaceServer {
             patch_catalog_needs_log_hydration: Cell::new(false),
             log_append_state: RefCell::new(Some(log_append_state)),
             metrics_append_state: RefCell::new(Some(metrics_append_state)),
-            last_checkpoint: RefCell::new(Some(LastCheckpointState::new(
-                genesis_graph_for_cp,
-                "genesis".to_string(),
-                genesis_cp,
-            ))),
+            last_checkpoint: RefCell::new(genesis_cp.map(|cp| {
+                LastCheckpointState::new(genesis_graph_for_cp, "genesis".to_string(), cp)
+            })),
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
             quarantined_patches: Vec::new(),
@@ -2790,6 +2932,7 @@ impl KetWorkspaceServer {
             custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
             hosted_mode: false,
+            read_only,
             key_id: None,
             unsafe_unsandboxed_witnesses: initial_unsandboxed,
             sandbox_caps,
@@ -6250,6 +6393,9 @@ impl KetWorkspaceServer {
     /// Refresh only after locking. A long-lived daemon must never solve a new
     /// edit on a snapshot taken before a concurrent CLI writer committed.
     pub fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
+        if self.read_only {
+            return Err("Workspace opened read-only; cannot acquire write lock".into());
+        }
         let dir = self.store_root.join(".ket");
         let lock =
             WorkspaceLock::acquire_with_timeout(&dir, self.commit_retry_policy.lock_timeout())?;
@@ -6340,6 +6486,9 @@ impl KetWorkspaceServer {
         &mut self,
         operation: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
+        if self.read_only {
+            return operation(self);
+        }
         let _lock = self.lock_current()?;
         operation(self)
     }
@@ -6503,6 +6652,9 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn lock_snapshot(&self) -> Result<WorkspaceLock, String> {
+        if self.read_only {
+            return Err("Workspace opened read-only; cannot persist changes".into());
+        }
         let dir = self.store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&dir)?;
         Transaction::recover_with_key_home(&self.store_root, self.key_home_override.as_deref())?;
@@ -6528,6 +6680,9 @@ impl KetWorkspaceServer {
     }
 
     fn persist_metadata_with_lock(&self, plugin_lock: Option<String>) -> Result<(), String> {
+        if self.read_only {
+            return Err("Workspace opened read-only; cannot persist metadata".into());
+        }
         let ket_dir = self.store_root.join(".ket");
         let mut public_keys = BTreeMap::new();
         for (aid, kp) in &self.keys.keys {

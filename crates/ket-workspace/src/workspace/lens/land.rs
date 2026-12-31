@@ -2496,6 +2496,9 @@ pub fn land_human_lens_with_transport(
                 let submitted = if let Some(job) = job {
                     drop(lock);
                     let preverified = job.execute();
+                    if ket_lang::is_cancelled() {
+                        return Err("Command cancelled by signal".into());
+                    }
 
                     lock = server.lock_current()?;
 
@@ -2550,6 +2553,9 @@ pub fn land_human_lens_with_transport(
                         }
                     }
                 } else {
+                    if ket_lang::is_cancelled() {
+                        return Err("Command cancelled by signal".into());
+                    }
                     server.disk_revision.set(None);
                     server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
                 };

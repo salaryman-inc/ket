@@ -40,6 +40,7 @@ If you want command-by-command usage instructions rather than architecture expla
 
 - [Quick start & CLI overview](../README.md)
 - [CLI Contract: Non-Interactive Behavior, Structured Output, Safety & Errors](cli-contract.md)
+- [Standalone Ket CLI Contract for CI & Ephemeral Runners](ci-standalone-cli-contract.md)
 - [Keys, certificates, capabilities, and delegation](../ACCESS.md)
 - [Connecting coding agents via MCP & `ket agent-proxy`](../AGENTS-MCP.md)
 - [Resumable scoped agent subscriptions (`ket_changes`, event cursors vs Frontiers)](resumable-subscriptions.md)

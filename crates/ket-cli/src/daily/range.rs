@@ -18,12 +18,6 @@ pub(crate) struct Args {
     stat: bool,
 }
 
-impl Args {
-    pub(super) fn is_range(&self) -> bool {
-        self.target.as_deref().is_some_and(|s| s.contains(".."))
-    }
-}
-
 fn label(s: &Surface) -> String {
     if s.kind == ket_core::NodeKind::Asset {
         return s.file.clone().unwrap_or_else(|| s.name.clone());

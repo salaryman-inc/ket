@@ -49,21 +49,22 @@ When `stdout` or `stderr` is not a TTY (piped/redirected), or when `NO_COLOR` is
 
 ## 3. Stable Error Identifiers and Exit Categories
 
-Every non-zero exit maps deterministically to a stable exit category (`0..=10`) and a stable uppercase error identifier (`E_*`):
+Every non-zero exit maps deterministically to a stable exit category (`0..=10`, plus `130` for signal cancellation) and a stable uppercase error identifier (`E_*`):
 
 | Exit Code | Category (`exitCategory`) | Stable Error Identifier(s) (`error.code`) | Meaning |
 | ---: | --- | --- | --- |
 | `0` | `success` | — | Command completed successfully (including clean `--dry-run` previews). |
 | `1` | `general_error` | `E_GENERAL` | Unclassified internal or operational failure. |
 | `2` | `invalid_invocation` | `E_INVALID_INVOCATION`, `E_INTERACTIVE_REQUIRED`, `E_CONFIRMATION_REQUIRED` | Bad flags/arguments, clap usage error, `--jsonl` on a non-streaming command, interactive prompt refused without `--interactive`/TTY, or destructive command missing reviewed `--plan <planId>`. |
-| `3` | `verification_failed` | `E_VERIFICATION_FAILED` | Typecheck error, witness failure, derived verification failure, or behavioral probe rejection. |
+| `3` | `verification_failed` | `E_VERIFICATION_FAILED` | Typecheck error, witness failure, derived verification failure, verification timeout, or behavioral probe rejection. |
 | `4` | `conflict` | `E_CONFLICT` | Structural conflict, causal conflict, active superposition, overlapping revert, already-initialized workspace, or dirty lens close without authorization. |
 | `5` | `stale_state` | `E_STALE_STATE`, `E_STALE_PLAN` | Workspace frontier/log tip/revision moved since review, stale `--plan <planId>` digest, or stale daemon metadata. |
 | `6` | `permission_denied` | `E_PERMISSION_DENIED` | Policy/capability denial, approval required or self-approval blocked, self-excision blocked, expired/revoked cert or actor, HTTP 401/403, unsafe key permissions. |
-| `7` | `service_unavailable` | `E_SERVICE_UNAVAILABLE` | Local daemon startup/shutdown/IPC failure or timeout, unreachable remote `ket-server`, HTTP 5xx, OIDC/network/SSE failure. |
-| `8` | `missing_dependency` | `E_MISSING_DEPENDENCY` | Missing `.ket` workspace or `.ket-lens`, missing external tool (`tsc`, `cargo`, `python3`, `git`), missing/unreviewed plugin, missing session/key/target, `deps_changed`. |
+| `7` | `service_unavailable` | `E_SERVICE_UNAVAILABLE` | Local daemon startup/shutdown/IPC failure, ownership transition conflict, timeout, unreachable remote `ket-server`, HTTP 5xx, OIDC/network/SSE failure. |
+| `8` | `missing_dependency` | `E_MISSING_DEPENDENCY` | Missing `.ket` workspace or `.ket-lens`, missing external tool (`tsc`, `cargo`, `python3`, `git`, test runner, sandbox primitive), missing/unreviewed plugin, missing session/key/target, `deps_changed`. |
 | `9` | `integrity_error` | `E_INTEGRITY_ERROR` | `ket fsck` failure, invalid ML-DSA-87 or LMS/HSS signature, SHA-512/Merkle mismatch, corrupt pack/checkpoint/object, unsupported `schemaVersion`, symlink/path escape. |
 | `10` | `resource_limit` | `E_RESOURCE_LIMIT` | Asset/text byte budget exceeded (`max_bytes`), storage quota exceeded, workspace lock contention, LMS leaf exhaustion, disk/file descriptor limits. |
+| `130` | `cancelled` | `E_CANCELLED` | Command interrupted or cancelled by `SIGINT`/`SIGTERM`; in-flight sandboxed workers are terminated and reaped with zero partial publication. |
 
 ### Structured Error Envelope (`--json` on `stderr`)
 
@@ -108,4 +109,4 @@ Destructive commands never treat non-interactive mode as implicit consent:
 
 - **Additive JSON evolution:** Existing JSON keys on `ket status --json`, `ket check --json`, `ket land --json`, `ket diff --json`, `ket log --json`, `ket gc --json`, `ket lens * --json`, `ket secret * --json`, and `ket push`/`ket pull` are preserved. Negative typed domain reports (`check --json`, `land --json`, `lens check-edit --json --fail-on-conflict`) keep their existing `stdout` JSON schema and add `errorCode`, `exitCategory`, `exitCode`, and `nextSteps` additively.
 - **Stable exit codes and error codes:** Existing exit codes (`0..=10`) and `E_*` codes are never reassigned; future error codes will only be added within existing exit categories or new unused codes.
-- **Coordinated surfaces:** `ket check` / `ket land` parity (#401) and optional per-user service routing (#410, #411) inherit these exact exit codes, error identifiers, stdout/stderr separation, and JSON schemas.
+- **Coordinated surfaces:** `ket check` / `ket land` parity (#401), standalone CI & ephemeral runner contract ([`ci-standalone-cli-contract.md`](ci-standalone-cli-contract.md), #427), and optional per-user service routing (#410, #411) inherit these exact exit codes, error identifiers, stdout/stderr separation, and JSON schemas.
