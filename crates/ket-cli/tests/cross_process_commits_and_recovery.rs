@@ -4,7 +4,7 @@ use ket_daemon::workspace::maintenance::fsck;
 use ket_daemon::{
     compute_lens_submission_fingerprint, init_ket_workspace_in, land_human_lens_detailed,
     land_human_lens_with_options, open_human_lens, reconcile_lens_submission, register_lens,
-    save_pending_lens_submission, sync_human_lens, write_atomic, CommitRetryPolicy,
+    save_pending_lens_submission, sync_human_lens, write_atomic, CommitRetryPolicy, KetHttpDaemon,
     KetWorkspaceServer, LensLandOptions, LensLandStatus, LensRegistryEntry, LocalLensManifest,
     McpProfile, PendingLensBatch, PendingLensSubmission, SubmissionState,
 };
@@ -14,7 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -145,6 +145,7 @@ fn standalone_two_process_disjoint_lands_verify_concurrently_without_daemon_or_l
 
     thread::sleep(Duration::from_millis(60));
     barrier_lock.unlock().unwrap();
+    drop(barrier_lock);
 
     let out_a = child_a.wait_with_output().unwrap();
     let out_b = child_b.wait_with_output().unwrap();
@@ -324,6 +325,7 @@ fn standalone_concurrent_incompatible_updates_surface_superposition_causal_and_s
             .unwrap();
         thread::sleep(Duration::from_millis(60));
         barrier.unlock().unwrap();
+        drop(barrier);
 
         let oa = ca.wait_with_output().unwrap();
         let ob = cb.wait_with_output().unwrap();
@@ -516,19 +518,25 @@ fn stale_check_rejected_bounded_retries_surface_contention_and_authority_recheck
         fs::write(lens.path().join("sec.py"), "def sec():\n    return 999\n").unwrap();
 
         let now = now_unix_secs();
+        let expires_at = now + 5;
         let cert = issue_signed_cert(
             &ca,
             "cert-expiring-001",
             "ephemeral-agent",
             &agent_kp.public_key_b64,
             now.saturating_sub(5),
-            now + 2,
+            expires_at,
             vec!["*".to_owned()],
         )
         .unwrap();
 
+        let entered_phase2 = Arc::new(AtomicBool::new(false));
+        let entered_flag = Arc::clone(&entered_phase2);
         ws.set_custom_verifier(Some(Arc::new(move |graph, witnesses| {
-            thread::sleep(Duration::from_millis(2600));
+            entered_flag.store(true, Ordering::SeqCst);
+            while now_unix_secs() <= expires_at {
+                thread::sleep(Duration::from_millis(100));
+            }
             ket_lang::create_default_language_registry()
                 .verify_polyglot_graph(graph, witnesses)
                 .unwrap()
@@ -551,6 +559,10 @@ fn stale_check_rejected_bounded_retries_surface_contention_and_authority_recheck
             },
         )
         .unwrap_err();
+        assert!(
+            entered_phase2.load(Ordering::SeqCst),
+            "expected Phase 1 to accept valid cert before Phase 3 rejected expiry"
+        );
         assert!(
             err.to_ascii_lowercase().contains("expired")
                 || err.to_ascii_lowercase().contains("certificate"),
@@ -698,6 +710,7 @@ fn gc_and_sync_prevent_lost_updates_during_concurrent_standalone_lands() {
         fs::write(lens.path().join("item.py"), "def item():\n    return 77\n").unwrap();
         let r = land_human_lens_detailed(lens.path(), &mut ws, "human-local", "edit item").unwrap();
         assert!(r.ok);
+        drop(ws);
 
         let ket_dir = fx.root.join(".ket");
         let tx = json!({
@@ -856,10 +869,12 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        thread::sleep(Duration::from_millis(120));
-        child.kill().unwrap();
-        let _ = child.wait().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "killed child must not report success");
         hold.unlock().unwrap();
+        drop(hold);
 
         let mut ws_check = fx.open().unwrap();
         assert_eq!(ws_check.repo.frontier_id(), "F0");
@@ -894,6 +909,7 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
         let ws = fx.open().unwrap();
         let lens = tempfile::tempdir().unwrap();
         open_human_lens(&ws.registry, &ws.repo.graph, lens.path(), "F0").unwrap();
+        drop(ws);
         fs::write(lens.path().join("m.py"), "def m():\n    return 55\n").unwrap();
 
         let pre_land_manifest_bytes =
@@ -1152,4 +1168,152 @@ fn standalone_call_tool_ket_land_surfaces_contention_when_retries_exhausted() {
     assert_eq!(res["reason"], "commit_contention", "{res}");
     assert_eq!(res["contention"]["initialFrontier"], "F0", "{res}");
     assert_eq!(res["contention"]["latestFrontier"], "F1", "{res}");
+}
+
+#[test]
+fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transitions() {
+    let fx = Fixture::new(&[("owned.py", "def owned():\n    return 1\n")]);
+    let ws = fx.open().unwrap();
+    let lens_a = tempfile::tempdir().unwrap();
+    let lens_b = tempfile::tempdir().unwrap();
+    open_human_lens(&ws.registry, &ws.repo.graph, lens_a.path(), "F0").unwrap();
+    open_human_lens(&ws.registry, &ws.repo.graph, lens_b.path(), "F0").unwrap();
+
+    let shared = Arc::new(Mutex::new(ws));
+    let mut daemon = KetHttpDaemon::start(Arc::clone(&shared), 0).unwrap();
+
+    fs::write(
+        lens_a.path().join("owned.py"),
+        "def owned():\n    return 10\n",
+    )
+    .unwrap();
+    let land_out = fx
+        .ket_cmd()
+        .args(["land", "--standalone", "--json"])
+        .arg(lens_a.path())
+        .arg("--src")
+        .arg(&fx.root)
+        .output()
+        .unwrap();
+    assert!(land_out.status.success(), "land failed: {land_out:?}");
+    let land_json: Value = serde_json::from_slice(&land_out.stdout).unwrap();
+    assert_eq!(land_json["ok"], true, "{land_json}");
+    assert_eq!(land_json["frontier"], "F1", "{land_json}");
+    assert_eq!(
+        shared.lock().unwrap().repo.frontier_id(),
+        "F1",
+        "active daemon owner must have processed the land rather than being bypassed"
+    );
+
+    let sync_out = fx
+        .ket_cmd()
+        .args(["sync", "--standalone", "--local", "--json"])
+        .arg(&fx.root)
+        .arg(lens_b.path())
+        .output()
+        .unwrap();
+    assert!(sync_out.status.success(), "sync failed: {sync_out:?}");
+    let sync_json: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_json["ok"], true, "{sync_json}");
+    assert_eq!(sync_json["frontier"], "F1", "{sync_json}");
+    assert!(fs::read_to_string(lens_b.path().join("owned.py"))
+        .unwrap()
+        .contains("return 10"));
+
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote_sync_out = fx
+        .ket_cmd()
+        .args(["sync", "--standalone", "--json", "--remote"])
+        .arg(remote_dir.path())
+        .arg(&fx.root)
+        .output()
+        .unwrap();
+    assert!(
+        remote_sync_out.status.success(),
+        "remote sync failed: {remote_sync_out:?}"
+    );
+    let remote_json: Value = serde_json::from_slice(&remote_sync_out.stdout).unwrap();
+    assert_eq!(remote_json["frontier"], "F1", "{remote_json}");
+    assert_eq!(remote_json["pushed_entries"], 1, "{remote_json}");
+
+    daemon.stop();
+    drop(daemon);
+    drop(shared);
+
+    fs::write(
+        lens_a.path().join("owned.py"),
+        "def owned():\n    return 20\n",
+    )
+    .unwrap();
+    let daemon_lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(fx.root.join(".ket/daemon.lock"))
+        .unwrap();
+    daemon_lock.lock().unwrap();
+    let _ = fs::remove_file(fx.root.join(".ket/daemon.json"));
+
+    let blocked_land = fx
+        .ket_cmd()
+        .args(["land", "--standalone", "--json"])
+        .arg(lens_a.path())
+        .arg("--src")
+        .arg(&fx.root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked_land.status.code(),
+        Some(7),
+        "broken active daemon.lock must fail closed with E_SERVICE_UNAVAILABLE: {blocked_land:?}"
+    );
+
+    let blocked_sync = fx
+        .ket_cmd()
+        .args(["sync", "--standalone", "--local", "--json"])
+        .arg(&fx.root)
+        .arg(lens_b.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        blocked_sync.status.code(),
+        Some(7),
+        "broken active daemon.lock must block sync with E_SERVICE_UNAVAILABLE: {blocked_sync:?}"
+    );
+    daemon_lock.unlock().unwrap();
+    drop(daemon_lock);
+
+    let start_lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(fx.root.join(".ket/daemon.start.lock"))
+        .unwrap();
+    start_lock.lock().unwrap();
+    let starting_land = fx
+        .ket_cmd()
+        .args(["land", "--standalone", "--json"])
+        .arg(lens_a.path())
+        .arg("--src")
+        .arg(&fx.root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        starting_land.status.code(),
+        Some(7),
+        "active daemon.start.lock must fail closed with E_SERVICE_UNAVAILABLE: {starting_land:?}"
+    );
+    start_lock.unlock().unwrap();
+    drop(start_lock);
+
+    let reopened = fx.open().unwrap();
+    assert_eq!(
+        reopened.repo.frontier_id(),
+        "F1",
+        "failed owner transitions must not mutate store"
+    );
+    assert_eq!(reopened.log.entries.len(), 1);
+    fsck(&fx.root, false, None).unwrap();
 }

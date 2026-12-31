@@ -5281,6 +5281,25 @@ impl KetWorkspaceServer {
         if !eff.policy.can_land_lens {
             return Err("Expected a signed lens edit from an authorized principal".into());
         }
+        let mut expected = self.lens_patch(
+            &patch.author,
+            &patch.intent,
+            patch.correlation(),
+            patch.base_frontier.clone(),
+            patch.assumes.clone(),
+            patch.mutates.clone(),
+            patch.read_deps.clone(),
+        )?;
+        if patch.id != expected.id || patch.parents != expected.parents {
+            return Err("Stale or invalid lens patch. Sync and retry.".into());
+        }
+        if !verify_patch_signature(&patch, &key) {
+            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
+        }
+        expected.signature.clone_from(&patch.signature);
+        if expected != patch {
+            return Err("Stale or invalid lens patch. Sync and retry.".into());
+        }
         if let Some(op_id) = patch
             .metadata
             .get(OPERATION_ID_METADATA_KEY)
@@ -5323,25 +5342,6 @@ impl KetWorkspaceServer {
                 | SubmissionState::Quarantined { .. }
                 | SubmissionState::NotFound { .. } => {}
             }
-        }
-        let mut expected = self.lens_patch(
-            &patch.author,
-            &patch.intent,
-            patch.correlation(),
-            patch.base_frontier.clone(),
-            patch.assumes.clone(),
-            patch.mutates.clone(),
-            patch.read_deps.clone(),
-        )?;
-        if patch.id != expected.id || patch.parents != expected.parents {
-            return Err("Stale or invalid lens patch. Sync and retry.".into());
-        }
-        if !verify_patch_signature(&patch, &key) {
-            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
-        }
-        expected.signature.clone_from(&patch.signature);
-        if expected != patch {
-            return Err("Stale or invalid lens patch. Sync and retry.".into());
         }
         self.submit_lens_patch(patch, cert)
     }

@@ -166,7 +166,7 @@ struct LandArgs {
     /// Optional explicit idempotency key for uncertain-submission reconciliation
     #[arg(long)]
     operation_id: Option<String>,
-    /// Run directly against `.ket/` in-process without starting or routing through a daemon
+    /// Run directly against `.ket/` without starting a background daemon (still respects any active daemon owner)
     #[arg(long)]
     standalone: bool,
     /// Optional bounded retry count when racing concurrent standalone commits
@@ -201,7 +201,7 @@ struct SyncArgs {
     /// Maximum CAS retry attempts when racing concurrent remote pushes
     #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
     max_retries: usize,
-    /// Run directly against `.ket/` in-process without starting or routing through a daemon
+    /// Run directly against `.ket/` without starting a background daemon (still respects any active daemon owner)
     #[arg(long)]
     standalone: bool,
 }
@@ -837,13 +837,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
                         (resolved_work, resolved_src, store, None)
                     };
+                let store_root = effective_store.as_deref().unwrap_or(&effective_src);
                 let client = if standalone {
-                    None
+                    daemon::active_owner(store_root)?
                 } else {
-                    daemon::ensure(
-                        &effective_src,
-                        effective_store.as_deref().unwrap_or(&effective_src),
-                    )?
+                    daemon::ensure(&effective_src, store_root)?
                 };
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
@@ -1026,12 +1024,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (daily::work_dir(effective_src)?, store, work_dir)
                 };
-                if !standalone {
-                    daemon::ensure(
-                        &resolved_src,
-                        resolved_store.as_deref().unwrap_or(&resolved_src),
-                    )?;
-                }
+                let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
+                let active_client = if standalone {
+                    daemon::active_owner(store_root)?
+                } else {
+                    daemon::ensure(&resolved_src, store_root)?
+                };
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
@@ -1046,6 +1044,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     auth.as_ref(),
                     max_retries,
                 )?;
+                if let Some(ref client) = active_client {
+                    client.sync()?;
+                }
                 if let Some(ref lens_dir) = resolved_lens {
                     let (registry, graph, frontier) = ws.with_snapshot(|ws| {
                         Ok((
@@ -1120,13 +1121,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         (root, w, store)
                     }
                 };
+                let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
                 let client = if standalone {
-                    None
+                    daemon::active_owner(store_root)?
                 } else {
-                    daemon::ensure(
-                        &resolved_src,
-                        resolved_store.as_deref().unwrap_or(&resolved_src),
-                    )?
+                    daemon::ensure(&resolved_src, store_root)?
                 };
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =

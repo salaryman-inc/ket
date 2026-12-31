@@ -80,6 +80,38 @@ fn context() -> Result<(PathBuf, PathBuf), String> {
     Ok((src, root))
 }
 
+pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
+    let start_lock_path = root.join(".ket/daemon.start.lock");
+    match File::options().read(true).open(&start_lock_path) {
+        Ok(start_lock) => {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                match start_lock.try_lock_shared() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(
+                            "Local Ket daemon is currently starting for this workspace; retry once startup completes or run 'ket daemon status'."
+                                .into(),
+                        );
+                    }
+                    Err(e) => return Err(format!("Check daemon.start.lock: {e}")),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Open daemon.start.lock: {e}")),
+    }
+
+    let Some(client) = DaemonClient::discover(root)? else {
+        return Ok(None);
+    };
+    client.ping()?;
+    Ok(Some(client))
+}
+
 pub(super) fn ensure(src: &Path, root: &Path) -> Result<Option<DaemonClient>, String> {
     if !root.join(".ket/config.json").is_file() {
         return DaemonClient::discover(root);
