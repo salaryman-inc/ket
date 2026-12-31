@@ -3,8 +3,8 @@ use super::reads::{
     DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use super::{
-    digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
-    LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
+    compute_lens_drift, digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
+    LensDriftReport, LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
 use ket_core::{
     extract_contract_refs, extract_span_refs, ActorId, ActorType, Assumption, CausalConflict,
@@ -673,6 +673,8 @@ pub struct LensCheckReport {
     pub frontier: FrontierId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_base: Option<FrontierId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<LensDriftReport>,
     pub clean: bool,
     pub files: Vec<String>,
     pub verification: VerificationResult,
@@ -2275,6 +2277,7 @@ pub fn dry_check_human_lens(
             checked_against_frontier: against_frontier,
             frontier,
             working_base: None,
+            drift: None,
             clean: true,
             files: Vec::new(),
             verification,
@@ -2287,6 +2290,7 @@ pub fn dry_check_human_lens(
     }
 
     let manifest = LocalLensManifest::load(work_dir)?;
+    let drift = Some(compute_lens_drift(&manifest, &frontier, false));
     let reads_log = load_lens_reads(work_dir)?;
     let working_base = Some(manifest.base_frontier.clone());
     let mut referenced_frontiers = manifest.referenced_base_frontiers();
@@ -2482,6 +2486,7 @@ pub fn dry_check_human_lens(
         checked_against_frontier: true,
         frontier,
         working_base,
+        drift,
         clean: processed.is_empty(),
         files: processed,
         verification,

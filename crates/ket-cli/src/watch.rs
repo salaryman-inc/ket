@@ -2,8 +2,9 @@ use crate::cli_contract::{self, OutputMode};
 use clap::Args;
 use ket_daemon::server::DaemonClient;
 use ket_daemon::{
-    human_lens_status, refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer,
-    McpProfile,
+    compute_lens_drift, compute_remote_freshness, human_lens_status,
+    refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer, LocalLensManifest,
+    McpProfile, RemoteFreshnessReport,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -37,12 +38,14 @@ pub(super) struct Watch {
 }
 
 type LensStatus = (String, BTreeMap<String, Option<String>>);
+type FileStamp = Option<(u64, Option<SystemTime>)>;
 
 #[derive(Default)]
 struct WatchState {
     previous: Option<(LensStatus, String)>,
-    last_log: Option<(u64, Option<SystemTime>)>,
+    last_stamp: Option<(FileStamp, FileStamp)>,
     frontier: String,
+    remote_freshness: Option<RemoteFreshnessReport>,
 }
 
 enum SseSignal {
@@ -293,21 +296,34 @@ impl Watch {
         src_dir: &Path,
         work_dir: &Path,
         store: Option<&PathBuf>,
-        log: &Path,
+        store_root: &Path,
         state: &mut WatchState,
         force_reload: bool,
     ) -> Result<(), String> {
         let mut status = human_lens_status(work_dir)?;
-        let stamp = fs::metadata(log).ok().map(|m| (m.len(), m.modified().ok()));
+        let log_stamp = fs::metadata(store_root.join(".ket/log.jsonl"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let state_stamp = fs::metadata(store_root.join(".ket/state.json"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let stamp = (log_stamp, state_stamp);
         let mut refreshed_sidecar = false;
+        let mut sync_outcome: Option<(Vec<String>, Vec<String>)> = None;
         if force_reload
             || state.frontier.is_empty()
-            || stamp != state.last_log
+            || state.last_stamp.as_ref() != Some(&stamp)
             || (self.sync && status.0 != state.frontier)
         {
             let server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
             state.frontier = server.repo.frontier_id();
-            state.last_log = stamp;
+            state.last_stamp = Some(stamp);
+            let observed_upstream = DaemonClient::discover(store_root)
+                .ok()
+                .flatten()
+                .and_then(|c| c.observed_upstream());
+            state.remote_freshness =
+                compute_remote_freshness(&server, observed_upstream.as_ref()).ok();
             if self.sync && status.0 != state.frontier {
                 let (updated, preserved) = sync_human_lens(
                     &server.registry,
@@ -326,7 +342,10 @@ impl Watch {
                             "preservedLocalFiles": preserved,
                         }))?;
                     }
-                    OutputMode::Json | OutputMode::Quiet => {}
+                    OutputMode::Json => {
+                        sync_outcome = Some((updated, preserved));
+                    }
+                    OutputMode::Quiet => {}
                     OutputMode::Human => {
                         println!(
                             "Synced {} (updated={}, preservedLocal={})",
@@ -357,6 +376,8 @@ impl Watch {
                 }
             }
             let ((base, dirty), head) = &current;
+            let manifest = LocalLensManifest::load(work_dir)?;
+            let drift = compute_lens_drift(&manifest, head, false);
             let dirty_files: Vec<&str> = dirty.keys().map(String::as_str).collect();
             let incoming_available = base != head;
             let next_steps: Vec<&str> = if incoming_available {
@@ -366,21 +387,33 @@ impl Watch {
             };
             match cli_contract::output_mode() {
                 OutputMode::Json => {
-                    cli_contract::emit_json_value(&json!({
+                    let mut payload = json!({
                         "ok": true,
                         "baseFrontier": base,
                         "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
                         "localChanges": dirty_files.len(),
                         "dirtyFiles": dirty_files,
                         "incomingChangesAvailable": incoming_available,
                         "nextSteps": next_steps,
-                    }))?;
+                    });
+                    if let Some((updated, preserved)) = sync_outcome {
+                        payload["synced"] = json!(true);
+                        payload["updatedCount"] = json!(updated.len());
+                        payload["preservedLocalCount"] = json!(preserved.len());
+                        payload["updatedFiles"] = json!(updated);
+                        payload["preservedLocalFiles"] = json!(preserved);
+                    }
+                    cli_contract::emit_json_value(&payload)?;
                 }
                 OutputMode::Jsonl => {
                     cli_contract::emit_jsonl_value(&json!({
                         "type": "snapshot",
                         "baseFrontier": base,
                         "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
                         "localChanges": dirty_files.len(),
                         "dirtyFiles": dirty_files,
                         "incomingChangesAvailable": incoming_available,
@@ -398,6 +431,16 @@ impl Watch {
                         "Lens {base}, Frontier {head}, local changes={}",
                         dirty.len()
                     );
+                    if drift.drifted {
+                        println!("{}", drift.format_human());
+                    }
+                    if let Some(ref rf) = state.remote_freshness {
+                        if !rf.remotes.is_empty() {
+                            for line in rf.format_human_lines() {
+                                println!("{line}");
+                            }
+                        }
+                    }
                     for path in dirty.keys() {
                         println!("  {path}");
                     }
@@ -425,10 +468,16 @@ impl Watch {
         let (src_dir, work_dir, store) = self.resolve_targets()?;
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
         crate::daemon::ensure(&src_dir, &store_root)?;
-        let log = store_root.join(".ket/log.jsonl");
         let mut state = WatchState::default();
 
-        self.refresh_and_report(&src_dir, &work_dir, store.as_ref(), &log, &mut state, false)?;
+        self.refresh_and_report(
+            &src_dir,
+            &work_dir,
+            store.as_ref(),
+            &store_root,
+            &mut state,
+            false,
+        )?;
         if self.once {
             return Ok(());
         }
@@ -436,7 +485,7 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let _guard = SseStopGuard(stop.clone());
         let (tx, rx) = mpsc::channel();
-        spawn_sse_listener(store_root, tx, stop);
+        spawn_sse_listener(store_root.clone(), tx, stop);
 
         let poll_interval = Duration::from_millis(self.interval_ms);
         loop {
@@ -450,7 +499,7 @@ impl Watch {
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
-                        &log,
+                        &store_root,
                         &mut state,
                         force,
                     )?;
@@ -460,7 +509,7 @@ impl Watch {
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
-                        &log,
+                        &store_root,
                         &mut state,
                         false,
                     )?;
@@ -471,7 +520,7 @@ impl Watch {
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
-                        &log,
+                        &store_root,
                         &mut state,
                         false,
                     )?;

@@ -1,4 +1,6 @@
-use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
+use crate::workspace::{
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, ObservedUpstreamFrontier,
+};
 use ket_core::CausalPatch;
 use ket_crypto::persistence::write_private;
 use ket_crypto::ShortLivedCert;
@@ -209,6 +211,33 @@ impl DaemonClient {
             .send_json(req)
             .and_then(|mut r| r.body_mut().read_json::<Result<LensCheckEditReport, String>>())
             .map_err(|e| format!("Daemon request failed (/api/lens/check-edit): {e}"))?
+    }
+
+    /// Read the daemon's cached non-authoritative upstream Frontier notification, if any.
+    pub fn observed_upstream(&self) -> Option<ObservedUpstreamFrontier> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_millis(500)))
+            .build()
+            .into();
+        let body: Value = agent
+            .get(format!("{}/api/status", self.addr()))
+            .header("Authorization", format!("Bearer {}", self.0.token))
+            .call()
+            .ok()?
+            .body_mut()
+            .read_json::<Value>()
+            .ok()?;
+        let upstream = body.get("upstream")?.as_object()?;
+        let remote = upstream.get("remote")?.as_str()?.to_owned();
+        let frontier = upstream.get("frontier")?.as_str()?.to_owned();
+        let seq = upstream.get("seq").and_then(Value::as_u64);
+        Some(ObservedUpstreamFrontier {
+            remote,
+            frontier,
+            seq,
+        })
     }
 
     /// Refresh the daemon and return the committed revision for local projection.
