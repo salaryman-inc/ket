@@ -6010,7 +6010,12 @@ impl KetWorkspaceServer {
             actor = actor,
             reason = reason,
         );
-        json!({"ok": false, "status": "security_rejected", "reason": reason})
+        json!({
+            "ok": false,
+            "status": "security_rejected",
+            "errorCode": crate::error::WorkspaceErrorCode::PermissionDenied,
+            "reason": reason
+        })
     }
 
     /// Keep the public audit key without granting a certificate holder a permanent policy.

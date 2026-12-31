@@ -29,9 +29,9 @@ use ket_daemon::workspace::{
     LensCheckOptions, LensLandOptions,
 };
 use ket_daemon::{
-    export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
-    register_lens, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
-    KetWorkspaceServer, LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
+    export_with_options_typed, init_ket_workspace_with_options, open_human_lens, register_lens,
+    sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon, KetWorkspaceServer,
+    LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
 };
 use ket_lang::{create_default_language_registry, SandboxPolicy};
 use serde_json::json;
@@ -694,7 +694,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
             );
             if report.is_fatal() {
-                return Err("offline scan failed".into());
+                return Err(CliError::verification_failed("offline scan failed").into_tagged_string());
             }
         }
         Commands::SuperpositionPolicy(args) => {
@@ -997,15 +997,7 @@ fn run(cli: Cli) -> Result<(), String> {
             })();
             match land_result {
                 Ok(report) => {
-                    let failure_code = match report.status {
-                        LensLandStatus::Landed => None,
-                        LensLandStatus::Superposition
-                        | LensLandStatus::CausalConflict
-                        | LensLandStatus::StructuralConflict => Some(ErrorCode::Conflict),
-                        LensLandStatus::Contention => Some(ErrorCode::StaleState),
-                        LensLandStatus::VerificationFailed => Some(ErrorCode::VerificationFailed),
-                        LensLandStatus::DepsChanged => Some(ErrorCode::MissingDependency),
-                    };
+                    let failure_code = report.error_code().map(ErrorCode::from);
                     let next_steps = match report.status {
                         LensLandStatus::Landed => Vec::new(),
                         LensLandStatus::Superposition => vec![
@@ -1237,13 +1229,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let client =
                     daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
-                let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
+                let revision = client
+                    .as_ref()
+                    .map(DaemonClient::sync_typed)
+                    .transpose()
+                    .map_err(cli_contract::map_workspace_err)?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 let (registry, graph, frontier) = ws.with_snapshot(|ws| {
                     if let Some(expected) = revision {
                         if expected != ws.revision_id()? {
-                            return Err("Workspace advanced during sync. Retry ket sync.".into());
+                            return Err(CliError::new(
+                                ErrorCode::StaleState,
+                                "Workspace advanced during sync. Retry ket sync.",
+                            )
+                            .into_tagged_string());
                         }
                     }
                     Ok((
@@ -1400,26 +1400,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let report = ws.with_snapshot(|ws| {
                     dry_check_human_lens_with_options(lens_dir, ws, &check_options)
                 })?;
-                let failure_code = if report.ok {
-                    None
-                } else if report.policy_denial.is_some()
-                    || report.status.as_deref() == Some("security_rejected")
-                {
-                    Some(ErrorCode::PermissionDenied)
-                } else if report.status.as_deref() == Some("deps_changed") {
-                    Some(ErrorCode::MissingDependency)
-                } else if report.has_conflicts() {
-                    Some(ErrorCode::Conflict)
-                } else if report
-                    .verification
-                    .type_errors
-                    .iter()
-                    .any(|e| e.to_ascii_lowercase().contains("max_bytes"))
-                {
-                    Some(ErrorCode::ResourceLimit)
-                } else {
-                    Some(ErrorCode::VerificationFailed)
-                };
+                let failure_code = report.error_code().map(ErrorCode::from);
                 let next_steps: Vec<String> = match failure_code {
                     None => Vec::new(),
                     Some(ErrorCode::PermissionDenied) => vec![
@@ -1664,7 +1645,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
             let options = GitExportOptions::from_policy(policy);
-            let (sha, files, ok) = export_frontier_to_git_with_options(&ws, &git_dir, &options)?;
+            let (sha, files, ok) = export_with_options_typed(&ws, &git_dir, &options)
+                .map_err(cli_contract::map_workspace_err)?;
             println!(
                 "Exported Frontier {} -> Git commit {} ({files} files, logVerified={ok})",
                 ws.repo.frontier_id(),

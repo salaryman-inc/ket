@@ -208,7 +208,8 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
     let quiet = cli_contract::is_quiet();
     let report = match command {
         Commands::Migrate { root } => {
-            let text = maintenance::migrate(&daily::work_dir(root)?)?;
+            let text = maintenance::migrate_typed(&daily::work_dir(root)?)
+                .map_err(cli_contract::map_workspace_err)?;
             if as_json {
                 cli_contract::emit_json_value(&json!({
                     "ok": true,
@@ -219,7 +220,8 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             text
         }
         Commands::Fsck { root, repair, tip } => {
-            let text = maintenance::fsck(&daily::work_dir(root)?, repair, tip.as_deref())?;
+            let text = maintenance::fsck_typed(&daily::work_dir(root)?, repair, tip.as_deref())
+                .map_err(cli_contract::map_workspace_err)?;
             if as_json {
                 cli_contract::emit_json_value(&json!({
                     "ok": true,

@@ -35,6 +35,7 @@ pub fn set_bench_timings_enabled(enabled: bool) {
 }
 
 use crate::workspace::KetWorkspaceServer;
+use crate::WorkspaceError;
 use freshness::{
     attach_frontier_notice, format_frontier_notice, is_prepare_only_tool_call,
     response_allows_notice, SessionWatermark,
@@ -92,11 +93,14 @@ fn handle_json_rpc(
                 "id": id,
                 "result": result
             }),
-            Err((code, message)) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": code, "message": message }
-            }),
+            Err((code, message)) => {
+                let typed = WorkspaceError::invalid_invocation(message);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": typed.to_json_rpc_error(i64::from(code))
+                })
+            }
         },
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
@@ -113,18 +117,24 @@ fn handle_json_rpc(
                         "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                     }
                 }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": err }
-                }),
+                Err(err) => {
+                    let typed = WorkspaceError::from_legacy_message(err);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": typed.to_json_rpc_error(-32000)
+                    })
+                }
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        _ => {
+            let typed = WorkspaceError::invalid_invocation(format!("Method not found: {method}"));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": typed.to_json_rpc_error(-32601)
+            })
+        }
     }
 }
 
