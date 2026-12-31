@@ -42,11 +42,7 @@ pub(super) enum Command {
         action: Box<goals::Action>,
     },
     /// Inspect local edits, pending patches and conflicts
-    Status {
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    Status,
     /// Show local edits or compare two exact refs (e.g. F1..F3 or prod..dev)
     Diff(Box<range::Args>),
     /// Export one page of the dependency inventory as JSON
@@ -57,6 +53,7 @@ pub(super) enum Command {
         /// Previous snapshot reference for a delta
         #[arg(long, requires = "base_pin")]
         from: Option<String>,
+        /// Base pin for delta inventory
         #[arg(long, requires = "from")]
         base_pin: Option<String>,
         #[arg(long)]
@@ -65,16 +62,9 @@ pub(super) enum Command {
         limit: Option<usize>,
     },
     /// List signed audit entries and causal parents
-    Log {
-        #[arg(long)]
-        json: bool,
-    },
+    Log,
     /// Inspect one patch or frontier (e.g. F2)
-    Show {
-        revision: String,
-        #[arg(long)]
-        json: bool,
-    },
+    Show { revision: String },
     /// Compare competing variants and sign a resolution
     Resolve(Box<resolve::Args>),
     /// Land a signed inverse without changing working files
@@ -96,22 +86,32 @@ pub(super) enum Command {
     /// Sign a quarantine, release, or step-up action.
     Security(Box<SecurityArgs>),
     /// Excise a compromised actor and causally tainted changes
-    Excise {
-        #[arg(required_unless_present = "goal", conflicts_with = "goal")]
-        actor: Option<String>,
-        #[arg(long, conflicts_with = "whole_goals")]
-        goal: Option<String>,
-        #[arg(long)]
-        whole_goals: bool,
-        #[arg(long)]
-        dry_run: bool,
-        /// Use the signing key of an authorized principal (required when excising the default local actor)
-        #[arg(long)]
-        key_file: Option<PathBuf>,
-        /// Optional short-lived certificate for a cert-authenticated requester
-        #[arg(long)]
-        cert_file: Option<PathBuf>,
-    },
+    Excise(Box<ExciseArgs>),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ExciseArgs {
+    #[arg(required_unless_present = "goal", conflicts_with = "goal")]
+    actor: Option<String>,
+    #[arg(long, conflicts_with = "whole_goals")]
+    goal: Option<String>,
+    #[arg(long)]
+    whole_goals: bool,
+    /// Preview affected patches and emit a plan ID without modifying the workspace
+    #[arg(long)]
+    dry_run: bool,
+    /// Authorize excision bound to the exact plan ID from `--dry-run`
+    #[arg(long, conflicts_with = "dry_run")]
+    plan: Option<String>,
+    /// Prompt for interactive plan confirmation in a TTY (automation should use `--dry-run` + `--plan`)
+    #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
+    interactive: bool,
+    /// Use the signing key of an authorized principal (required when excising the default local actor)
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Optional short-lived certificate for a cert-authenticated requester
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -413,9 +413,9 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     };
     match command {
         Command::Goal { action } => goals::run(&mut ws, &lens_dir, *action),
-        Command::Status { json } => {
+        Command::Status => {
             ws.refresh_superpositions()?;
-            tree::inspect(&ws, &lens_dir, false, None, json, None)
+            tree::inspect(&ws, &lens_dir, false, None, crate::cli_contract::is_json(), None)
         }
         Command::Inventory {
             at,
@@ -438,8 +438,10 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             Ok(())
         }
         Command::Diff(args) => range::run(&ws, &lens_dir, &args),
-        Command::Log { json } => history::print(&ws, None, json),
-        Command::Show { revision, json } => history::print(&ws, Some(&revision), json),
+        Command::Log => history::print(&ws, None, crate::cli_contract::is_json()),
+        Command::Show { revision } => {
+            history::print(&ws, Some(&revision), crate::cli_contract::is_json())
+        }
         Command::Checkout(args) => history::checkout(
             &ws,
             &args.frontier,
@@ -451,7 +453,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Revert { patch } => history::revert(&mut ws, &patch),
         Command::Resolve(_) => unreachable!(),
         Command::Track { action } => {
-            track::run(&mut ws, action.map_or(track::Action::List { json: false }, |a| *a))
+            track::run(&mut ws, action.map_or(track::Action::List, |a| *a))
         }
         Command::Integrate(args) => track::run(&mut ws, track::Action::Integrate(args)),
         Command::Proposal { action } => track::run(&mut ws, track::Action::Proposal { action }),
@@ -470,21 +472,16 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Command::Excise {
-            actor,
-            goal,
-            whole_goals,
-            dry_run,
-            key_file,
-            cert_file,
-        } => track::excise(
+        Command::Excise(args) => track::excise(
             &mut ws,
-            actor.as_deref(),
-            goal.as_deref(),
-            whole_goals,
-            key_file,
-            cert_file,
-            dry_run,
+            args.actor.as_deref(),
+            args.goal.as_deref(),
+            args.whole_goals,
+            args.key_file.as_deref(),
+            args.cert_file.as_deref(),
+            args.dry_run,
+            args.plan.as_deref(),
+            args.interactive,
         ),
     }
 }

@@ -1,13 +1,11 @@
 //! Explicit per-machine trust and per-workspace package activation.
+use crate::cli_contract::{self, CliError};
 use ket_daemon::{
     plugins::{Contract, Lock, Manager, Operation, FILE},
     KetWorkspaceServer, McpProfile,
 };
 use ket_lang::ExternalLanguagePluginPin;
-use std::{
-    io::IsTerminal,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -119,6 +117,7 @@ pub(super) fn init(
     src: &Path,
     root: &Path,
     auto: bool,
+    interactive: bool,
     offline: bool,
 ) -> Result<Vec<ExternalLanguagePluginPin>, String> {
     let offline = offline || ket_daemon::plugins::offline();
@@ -127,7 +126,11 @@ pub(super) fn init(
         let contract = read_contract(src)?;
         let needed = manager.detect_excluding(src, &contract.lock, &[], false, &contract.opaque)?;
         if !auto && !needed.packages.is_empty() {
-            return Err("Review ket.plugins and pass --auto-install-plugins".into());
+            return Err(CliError::missing_dependency(
+                "Review ket.plugins and pass --auto-install-plugins",
+            )
+            .with_next_step("Inspect `ket.plugins`, then re-run `ket init --auto-install-plugins`.")
+            .into_tagged_string());
         }
         contract.check(&needed)?;
         manager.resolve(&needed, offline)?;
@@ -151,11 +154,19 @@ pub(super) fn init(
         manager.resolve(&needed, true)?;
     }
     if !auto {
-        if !std::io::stdin().is_terminal() {
-            return Err(format!(
+        if !interactive {
+            return Err(CliError::missing_dependency(format!(
                 "Plugins available: {ids}. Review and pass --auto-install-plugins to activate"
-            ));
+            ))
+            .with_next_step(
+                "Re-run with `ket init --auto-install-plugins` (or `ket init --interactive` in a TTY).",
+            )
+            .into_tagged_string());
         }
+        cli_contract::require_interactive_tty(
+            "plugin installation",
+            "Re-run with `ket init --auto-install-plugins` for non-interactive automation.",
+        )?;
         eprintln!("Install trusted plugins {ids}? [y/N]");
         let mut answer = String::new();
         std::io::stdin()
@@ -163,7 +174,11 @@ pub(super) fn init(
             .map_err(|e| e.to_string())?;
         if !answer.trim().eq_ignore_ascii_case("y") {
             if !lock.packages.is_empty() {
-                return Err("Required plugins declined".into());
+                return Err(CliError::confirmation_required("Required plugins declined")
+                    .with_next_step(
+                        "Re-run with `ket init --auto-install-plugins` once plugins are reviewed.",
+                    )
+                    .into_tagged_string());
             }
             return Ok(vec![]);
         }

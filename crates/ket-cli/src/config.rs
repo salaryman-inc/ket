@@ -1,6 +1,6 @@
 //! `ket config` subcommands: `list`, `get`, `set`, `unset`, and `explain`.
 
-use crate::{daily, find_ket_workspace_root};
+use crate::{cli_contract, daily, find_ket_workspace_root};
 use clap::{Args, Subcommand};
 use ket_core::{
     find_config_descriptor, resolve_config, set_scoped_config_with, unknown_key_diagnostic,
@@ -27,9 +27,6 @@ struct ContextArgs {
     /// Explicit lens directory (auto-discovered from current directory when omitted)
     #[arg(long)]
     lens: Option<PathBuf>,
-    /// Emit machine-readable JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -142,7 +139,7 @@ fn run_list(scope_filter: Option<&str>, ctx: &ContextArgs) -> Result<(), String>
         full
     };
 
-    if ctx.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
@@ -176,7 +173,7 @@ fn run_get(key: &str, ctx: &ContextArgs) -> Result<(), String> {
         return Err(details);
     }
 
-    if ctx.json {
+    if cli_contract::is_explicit_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(setting).map_err(|e| e.to_string())?
@@ -193,7 +190,7 @@ fn run_set(key: &str, value: &str, raw_scope: &str, ctx: &ContextArgs) -> Result
     let explanation = set_scoped_config_with(&paths, scope, key, value, |k| std::env::var(k).ok())?;
     let desc = find_config_descriptor(key).ok_or_else(|| unknown_key_diagnostic(key))?;
 
-    if ctx.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -203,7 +200,7 @@ fn run_set(key: &str, value: &str, raw_scope: &str, ctx: &ContextArgs) -> Result
             }))
             .map_err(|e| e.to_string())?
         );
-    } else if !is_quiet(&paths) {
+    } else if !cli_contract::is_quiet() && !is_quiet(&paths) {
         println!(
             "Set {} in {} scope -> effective: {} (source: {})",
             explanation.key,
@@ -228,7 +225,7 @@ fn run_unset(key: &str, raw_scope: &str, ctx: &ContextArgs) -> Result<(), String
         unset_scoped_config_with(&paths, scope, key, |k| std::env::var(k).ok())?;
     let desc = find_config_descriptor(key).ok_or_else(|| unknown_key_diagnostic(key))?;
 
-    if ctx.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -239,7 +236,7 @@ fn run_unset(key: &str, raw_scope: &str, ctx: &ContextArgs) -> Result<(), String
             }))
             .map_err(|e| e.to_string())?
         );
-    } else if is_quiet(&paths) {
+    } else if cli_contract::is_quiet() || is_quiet(&paths) {
         return Ok(());
     } else if changed {
         println!(
@@ -267,7 +264,7 @@ fn run_explain(key: Option<&str>, ctx: &ContextArgs) -> Result<(), String> {
 
     if let Some(k) = key {
         let setting = report.get(k).ok_or_else(|| unknown_key_diagnostic(k))?;
-        if ctx.json {
+        if cli_contract::is_json() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(setting).map_err(|e| e.to_string())?
@@ -275,7 +272,7 @@ fn run_explain(key: Option<&str>, ctx: &ContextArgs) -> Result<(), String> {
         } else {
             print_explain_one_human(setting);
         }
-    } else if ctx.json {
+    } else if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?

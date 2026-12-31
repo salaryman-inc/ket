@@ -1,3 +1,4 @@
+use crate::cli_contract::{self, CliError, ErrorCode, OutputMode};
 use crate::daily;
 use clap::{Args, Subcommand, ValueEnum};
 use ket_crypto::{
@@ -62,6 +63,12 @@ pub(super) struct LensCommand {
     action: Box<LensAction>,
 }
 
+impl LensCommand {
+    pub(super) const fn is_list(&self) -> bool {
+        matches!(*self.action, LensAction::List(_))
+    }
+}
+
 #[derive(Subcommand)]
 pub(super) enum LensAction {
     /// Provision an ephemeral keypair, scoped certificate, and self-contained agent lens
@@ -116,9 +123,6 @@ pub(super) struct SpawnArgs {
     /// Optional issuer certificate when sub-delegating from a cert-authenticated orchestrator
     #[arg(long)]
     issuer_cert: Option<PathBuf>,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
@@ -135,9 +139,6 @@ pub(super) struct CheckEditArgs {
     /// Optional explicit backing store root
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
     /// Exit with a non-zero status code when conflicts, contract drift, or active superpositions are detected
     #[arg(long)]
     fail_on_conflict: bool,
@@ -160,9 +161,6 @@ pub(super) struct RecordReadArgs {
     /// Optional explicit backing store root
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Emit structured JSON output (default produces zero stdout/stderr noise for hook calls)
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
@@ -175,9 +173,6 @@ pub(super) struct InitHooksArgs {
     /// Also wire `ket lens record-read --stdin` file-read hooks alongside `ket lens check-edit`
     #[arg(long)]
     record_reads: bool,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
@@ -188,15 +183,18 @@ pub(super) struct ListArgs {
     /// Optional explicit backing store root
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Args)]
 pub(super) struct CloseArgs {
     /// Path to the lens directory to close
     dir: PathBuf,
+    /// Preview closure impact (dirty files, watcher, revocation) and emit a plan ID without deleting
+    #[arg(long)]
+    dry_run: bool,
+    /// Authorize closure bound to the exact reviewed plan ID from `--dry-run` (allows closing dirty lenses safely)
+    #[arg(long, conflicts_with = "dry_run")]
+    plan: Option<String>,
     /// Delete the lens directory even if it contains unlanded edits
     #[arg(long)]
     force: bool,
@@ -209,9 +207,6 @@ pub(super) struct CloseArgs {
     /// Optional explicit backing store root
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -686,7 +681,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         }
     }
 
-    if args.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -711,7 +706,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             }))
             .map_err(|e| e.to_string())?
         );
-    } else {
+    } else if !cli_contract::is_quiet() {
         println!(
             "Spawned agent lens at {} (actor={}, frontier={}, files={})",
             canon_lens.display(),
@@ -870,17 +865,44 @@ fn list(args: &ListArgs) -> Result<(), String> {
         }));
     }
 
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
+    match cli_contract::output_mode() {
+        OutputMode::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "frontier": ws.repo.frontier_id(),
+                    "storeRoot": ws.store_root,
+                    "lenses": rows,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        OutputMode::Jsonl => {
+            for row in &rows {
+                let mut item = row.clone();
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("type".into(), json!("lens"));
+                }
+                cli_contract::emit_jsonl_value(&item)?;
+            }
+            cli_contract::emit_jsonl_value(&json!({
+                "type": "summary",
                 "frontier": ws.repo.frontier_id(),
                 "storeRoot": ws.store_root,
-                "lenses": rows,
-            }))
-            .map_err(|e| e.to_string())?
-        );
-        return Ok(());
+                "count": rows.len(),
+            }))?;
+            return Ok(());
+        }
+        OutputMode::Quiet => {
+            for row in &rows {
+                if let Some(path) = row["path"].as_str() {
+                    println!("{path}");
+                }
+            }
+            return Ok(());
+        }
+        OutputMode::Human => {}
     }
 
     if rows.is_empty() {
@@ -979,14 +1001,94 @@ fn close(args: &CloseArgs) -> Result<(), String> {
 
         let m = manifest.as_ref().unwrap();
         let dirty = m.changed_paths(&canon_lens)?;
-        if !dirty.is_empty() && !args.force {
-            let files: Vec<&str> = dirty.keys().map(String::as_str).collect();
-            return Err(format!(
-                "Refusing to close lens '{}': {} unlanded edit(s) in [{}]. Run 'ket land' first or pass --force.",
+        let files: Vec<&str> = dirty.keys().map(String::as_str).collect();
+        let watch_pid = read_watch_pid(&canon_lens).filter(|&pid| is_process_alive(pid));
+        let registry = load_lens_registry(&canon_store)?;
+        let reg_actor = registry
+            .lenses
+            .iter()
+            .find(|entry| entry.path == canon_lens)
+            .and_then(|entry| entry.actor_id.clone());
+        let preview_actor = m.actor_id.clone().or(reg_actor);
+        let plan_state = json!({
+            "path": canon_lens,
+            "baseFrontier": m.base_frontier,
+            "dirty": dirty,
+            "revoke": args.revoke,
+            "actorId": preview_actor,
+        });
+        let plan_id = cli_contract::compute_plan_digest("lens-close", &plan_state);
+        let revoke_flag = if args.revoke { " --revoke" } else { "" };
+        let preview_cmd = format!(
+            "ket lens close {}{revoke_flag} --dry-run",
+            canon_lens.display()
+        );
+        let apply_cmd = format!(
+            "ket lens close {}{revoke_flag} --plan {plan_id}",
+            canon_lens.display()
+        );
+
+        if args.dry_run {
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "dryRun": true,
+                    "planId": plan_id,
+                    "path": canon_lens,
+                    "baseFrontier": m.base_frontier,
+                    "dirtyFiles": files,
+                    "dirtyCount": dirty.len(),
+                    "watchPid": watch_pid,
+                    "willRevokeActor": args.revoke.then_some(preview_actor),
+                    "nextSteps": [apply_cmd],
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Lens close preview (dry-run): {} (base={}, unlanded={})",
+                    canon_lens.display(),
+                    m.base_frontier,
+                    dirty.len()
+                );
+                if !files.is_empty() {
+                    println!("  unlanded: [{}]", files.join(", "));
+                }
+                if let Some(pid) = watch_pid {
+                    println!("  watcher:  pid={pid} (will stop)");
+                }
+                if args.revoke {
+                    println!(
+                        "  revoke:   {}",
+                        preview_actor.as_deref().unwrap_or("<none>")
+                    );
+                }
+                println!("  planId:   {plan_id}");
+                println!("Next: run `{apply_cmd}` to close this lens.");
+            }
+            return Ok(());
+        }
+
+        let plan_authorized = if let Some(ref supplied) = args.plan {
+            cli_contract::verify_plan_digest("lens close", supplied, &plan_id, &preview_cmd)?;
+            true
+        } else {
+            false
+        };
+
+        if !dirty.is_empty() && !args.force && !plan_authorized {
+            return Err(CliError::conflict(format!(
+                "Refusing to close lens '{}': {} unlanded edit(s) in [{}]. Run 'ket land' first, authorize with --plan {plan_id}, or pass --force.",
                 canon_lens.display(),
                 dirty.len(),
                 files.join(", ")
-            ));
+            ))
+            .with_next_step(format!("Preview impact: `{preview_cmd}`"))
+            .with_next_step(format!("Authorize reviewed closure: `{apply_cmd}`"))
+            .with_details(json!({
+                "planId": plan_id,
+                "dirtyFiles": files,
+                "dirtyCount": dirty.len(),
+            }))
+            .into_tagged_string());
         }
 
         let stopped_watcher = stop_watch_helper(&canon_lens);
@@ -1008,19 +1110,20 @@ fn close(args: &CloseArgs) -> Result<(), String> {
         fs::remove_dir_all(&canon_lens)
             .map_err(|e| format!("Remove lens directory {}: {e}", canon_lens.display()))?;
 
-        if args.json {
+        if cli_contract::is_json() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "path": canon_lens,
                     "removed": true,
+                    "planId": plan_id,
                     "stoppedWatcher": stopped_watcher,
                     "revokedActor": revoked_actor,
                 }))
                 .map_err(|e| e.to_string())?
             );
-        } else {
+        } else if !cli_contract::is_quiet() {
             println!("Closed lens {}", canon_lens.display());
             if stopped_watcher {
                 println!("  stopped background watcher");
@@ -1048,7 +1151,7 @@ fn close(args: &CloseArgs) -> Result<(), String> {
     } else {
         None
     };
-    if args.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1060,7 +1163,7 @@ fn close(args: &CloseArgs) -> Result<(), String> {
             }))
             .map_err(|e| e.to_string())?
         );
-    } else {
+    } else if !cli_contract::is_quiet() {
         println!(
             "Pruned missing lens registry entry {}",
             entry.path.display()
@@ -1305,7 +1408,7 @@ fn check_edit(args: &CheckEditArgs) -> Result<(), String> {
     }
 
     if targets.is_empty() {
-        if args.json {
+        if cli_contract::is_json() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1336,37 +1439,34 @@ fn check_edit(args: &CheckEditArgs) -> Result<(), String> {
     }
 
     let any_warnings = reports.iter().any(LensCheckEditReport::has_warnings);
-    if args.json {
-        if reports.len() == 1 {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&reports[0]).map_err(|e| e.to_string())?
-            );
+    let as_json = cli_contract::is_json();
+    let next_steps = vec![
+        "Run `ket diff` and `ket sync` to inspect and reconcile concurrent changes.".into(),
+    ];
+    if as_json {
+        let mut payload = if reports.len() == 1 {
+            serde_json::to_value(&reports[0]).map_err(|e| e.to_string())?
         } else if reports.is_empty() {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": true,
-                    "clean": true,
-                    "file": null,
-                    "concurrentModifications": [],
-                    "contractDrifts": [],
-                    "activeSuperpositions": [],
-                }))
-                .map_err(|e| e.to_string())?
-            );
+            json!({
+                "ok": true,
+                "clean": true,
+                "file": null,
+                "concurrentModifications": [],
+                "contractDrifts": [],
+                "activeSuperpositions": [],
+            })
         } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "ok": !any_warnings,
-                    "clean": !any_warnings,
-                    "reports": reports,
-                }))
-                .map_err(|e| e.to_string())?
-            );
+            json!({
+                "ok": !any_warnings,
+                "clean": !any_warnings,
+                "reports": reports,
+            })
+        };
+        if any_warnings && args.fail_on_conflict {
+            cli_contract::enrich_negative_json_report(&mut payload, ErrorCode::Conflict, &next_steps);
         }
-    } else {
+        cli_contract::emit_json_value(&payload)?;
+    } else if !cli_contract::is_quiet() {
         for report in &reports {
             let formatted = report.format_human();
             if !formatted.is_empty() {
@@ -1376,7 +1476,14 @@ fn check_edit(args: &CheckEditArgs) -> Result<(), String> {
     }
 
     if any_warnings && args.fail_on_conflict {
-        std::process::exit(2);
+        let mut err = CliError::conflict("Concurrent modifications or conflicts detected");
+        for step in next_steps {
+            err = err.with_next_step(step);
+        }
+        if as_json {
+            err = err.mark_stdout_emitted();
+        }
+        return Err(err.into_tagged_string());
     }
     Ok(())
 }
@@ -1436,7 +1543,7 @@ fn record_read(args: &RecordReadArgs) -> Result<(), String> {
     }
 
     if targets.is_empty() {
-        if args.json {
+        if cli_contract::is_json() {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1463,7 +1570,7 @@ fn record_read(args: &RecordReadArgs) -> Result<(), String> {
         }
     }
 
-    if args.json {
+    if cli_contract::is_json() {
         if reports.len() == 1 {
             println!(
                 "{}",
@@ -1739,7 +1846,7 @@ fn init_hooks(args: &InitHooksArgs) -> Result<(), String> {
         env::current_dir().map_err(|e| e.to_string())?
     };
     let written = install_harness_hook(&target_dir, args.harness, args.record_reads)?;
-    if args.json {
+    if cli_contract::is_json() {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1753,21 +1860,23 @@ fn init_hooks(args: &InitHooksArgs) -> Result<(), String> {
             }))
             .map_err(|e| e.to_string())?
         );
-    } else if args.record_reads {
-        println!(
-            "Initialized {} hook config at {} (commands: `{}` and `{}`)",
-            args.harness.as_str(),
-            written.display(),
-            CHECK_EDIT_HOOK_COMMAND,
-            RECORD_READ_HOOK_COMMAND
-        );
-    } else {
-        println!(
-            "Initialized {} hook config at {} (command: `{}`)",
-            args.harness.as_str(),
-            written.display(),
-            CHECK_EDIT_HOOK_COMMAND
-        );
+    } else if !cli_contract::is_quiet() {
+        if args.record_reads {
+            println!(
+                "Initialized {} hook config at {} (commands: `{}` and `{}`)",
+                args.harness.as_str(),
+                written.display(),
+                CHECK_EDIT_HOOK_COMMAND,
+                RECORD_READ_HOOK_COMMAND
+            );
+        } else {
+            println!(
+                "Initialized {} hook config at {} (command: `{}`)",
+                args.harness.as_str(),
+                written.display(),
+                CHECK_EDIT_HOOK_COMMAND
+            );
+        }
     }
     Ok(())
 }

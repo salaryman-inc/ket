@@ -27,6 +27,8 @@ fn ket_cmd(home: &Path, machine_cfg: &Path) -> Command {
         .env_remove("KET_TRUST_PROJECT_RUNNERS")
         .env_remove("KET_OUTPUT_FORMAT")
         .env_remove("KET_COLOR")
+        .env_remove("KET_QUIET")
+        .env_remove("KET_VERBOSITY")
         .env_remove("NO_COLOR");
     cmd
 }
@@ -146,6 +148,89 @@ fn cli_config_list_get_set_unset_explain_and_rejections() {
         quiet_set.stdout.is_empty(),
         "output.quiet should suppress human set confirmation"
     );
+
+    let default_json_list = ket_cmd(&home, &machine)
+        .current_dir(&work)
+        .env("KET_OUTPUT_FORMAT", "json")
+        .args(["config", "list"])
+        .output()
+        .unwrap();
+    assert!(default_json_list.status.success());
+    let parsed_list: Value = serde_json::from_slice(&default_json_list.stdout).unwrap();
+    assert!(parsed_list["settings"].is_array());
+}
+
+#[test]
+fn output_preferences_flow_through_cli_contract_renderers_and_respect_flag_precedence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let machine = tmp.path().join("machine-config.json");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("notes.txt"), "output pref test\n").unwrap();
+
+    let init = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .args(["init", "--tracks", "main"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "init stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let set_json = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .args(["config", "set", "output.format", "json"])
+        .output()
+        .unwrap();
+    assert!(set_json.status.success());
+
+    let daemon_status_json = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(daemon_status_json.status.success());
+    let status_val: Value = serde_json::from_slice(&daemon_status_json.stdout).unwrap();
+    assert_eq!(status_val["ok"], true);
+    assert_eq!(status_val["running"], false);
+
+    let daemon_status_quiet_flag = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .args(["--quiet", "daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(daemon_status_quiet_flag.status.success());
+    assert!(
+        daemon_status_quiet_flag.stdout.is_empty(),
+        "per-invocation --quiet flag must override user output.format = json"
+    );
+
+    let log_jsonl = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .env("KET_OUTPUT_FORMAT", "jsonl")
+        .args(["log"])
+        .output()
+        .unwrap();
+    assert!(log_jsonl.status.success());
+    for line in String::from_utf8_lossy(&log_jsonl.stdout).lines() {
+        let parsed: Value = serde_json::from_str(line).unwrap();
+        assert!(parsed.is_object());
+    }
+
+    let non_streaming_jsonl_fallback = ket_cmd(&home, &machine)
+        .current_dir(&repo)
+        .env("KET_OUTPUT_FORMAT", "jsonl")
+        .args(["daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(non_streaming_jsonl_fallback.status.success());
+    let fallback_val: Value =
+        serde_json::from_slice(&non_streaming_jsonl_fallback.stdout).unwrap();
+    assert_eq!(fallback_val["ok"], true);
 }
 
 #[test]

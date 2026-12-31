@@ -62,6 +62,12 @@ pub(super) enum Actor {
     /// Permanently disable an ID while retaining its audit key
     Revoke {
         actor: String,
+        /// Preview actor revocation impact and emit a plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize revocation only if live workspace state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
     /// Verify and reconnect a moved checkout to its enrolled local signing key
     ReconnectKey {
@@ -463,9 +469,62 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     .collect();
                 println!("{}", json!(actors));
             }
-            Actor::Revoke { actor } => {
-                workspace(store)?.revoke_actor(&actor)?;
-                println!("Revoked {actor}");
+            Actor::Revoke {
+                actor,
+                dry_run,
+                plan,
+            } => {
+                let mut ws = workspace(store)?;
+                let already_revoked = ws.access.revoked_actors.contains_key(&actor);
+                let active_cert = ws.access.active_certs.get(&actor).cloned();
+                let preview_state = json!({
+                    "logTip": ws.log.tip_hash(),
+                    "frontier": ws.repo.frontier_id(),
+                    "actorId": actor,
+                    "enrolled": ws.keys.keys.contains_key(&actor),
+                    "alreadyRevoked": already_revoked,
+                    "activeCertId": active_cert,
+                });
+                let plan_id =
+                    crate::cli_contract::compute_plan_digest("actor-revoke", &preview_state);
+                let refresh_cmd = format!("ket actor revoke {actor} --dry-run");
+                let apply_cmd = format!("ket actor revoke {actor} --plan {plan_id}");
+                if dry_run {
+                    if crate::cli_contract::is_json() {
+                        let mut payload = preview_state;
+                        payload["ok"] = json!(true);
+                        payload["dryRun"] = json!(true);
+                        payload["planId"] = json!(plan_id);
+                        payload["nextSteps"] = json!([apply_cmd]);
+                        crate::cli_contract::emit_json_value(&payload)?;
+                    } else if !crate::cli_contract::is_quiet() {
+                        println!(
+                            "Actor revoke preview (dry-run): {actor} (alreadyRevoked={already_revoked}, activeCert={})",
+                            active_cert.as_deref().unwrap_or("none")
+                        );
+                        println!("  planId: {plan_id}");
+                        println!("Next: run `{apply_cmd}` to revoke {actor}.");
+                    }
+                    return Ok(());
+                }
+                if let Some(ref supplied) = plan {
+                    crate::cli_contract::verify_plan_digest(
+                        "actor revoke",
+                        supplied,
+                        &plan_id,
+                        &refresh_cmd,
+                    )?;
+                }
+                ws.revoke_actor(&actor)?;
+                if crate::cli_contract::is_json() {
+                    crate::cli_contract::emit_json_value(&json!({
+                        "ok": true,
+                        "revokedActor": actor,
+                        "planId": plan_id,
+                    }))?;
+                } else if !crate::cli_contract::is_quiet() {
+                    println!("Revoked {actor}");
+                }
             }
             Actor::ReconnectKey { key } => {
                 let (actor, path) = workspace(store)?.reconnect_local_key(key.as_deref())?;

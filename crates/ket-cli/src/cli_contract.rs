@@ -1,0 +1,1277 @@
+//! Standardized non-interactive CLI contract: output modes, stable error identifiers,
+//! deterministic exit categories, redaction, pipe decoration suppression, and
+//! plan-bound authorization digests for destructive operations.
+
+use ket_core::RedactionRegistry;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::{self, IsTerminal, Write as _};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Schema version for structured CLI error envelopes and plan previews.
+pub(crate) const CLI_CONTRACT_SCHEMA_VERSION: u32 = 1;
+
+const SENSITIVE_ENV_VARS: &[&str] = &[
+    "KET_SERVER_ADMIN_TOKEN",
+    "KET_REMOTE_TOKEN",
+    "KET_OIDC_TOKEN",
+    "KET_DAEMON_TOKEN",
+    "KET_WEBHOOK_SECRET",
+];
+
+/// Output presentation mode selected via global CLI flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OutputMode {
+    #[default]
+    Human,
+    Quiet,
+    Json,
+    Jsonl,
+}
+
+static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
+static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Configured terminal color preference resolved from `output.color` and `NO_COLOR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ColorPreference {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorPreference {
+    pub(crate) fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Always => 1,
+            Self::Never => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Always,
+            2 => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Configured human output verbosity resolved from `output.verbosity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OutputVerbosity {
+    Compact,
+    #[default]
+    Normal,
+    Verbose,
+}
+
+impl OutputVerbosity {
+    pub(crate) fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "verbose" => Self::Verbose,
+            _ => Self::Normal,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Compact => 0,
+            Self::Normal => 1,
+            Self::Verbose => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Compact,
+            2 => Self::Verbose,
+            _ => Self::Normal,
+        }
+    }
+}
+
+impl OutputMode {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Human => 0,
+            Self::Quiet => 1,
+            Self::Json => 2,
+            Self::Jsonl => 3,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Quiet,
+            2 => Self::Json,
+            3 => Self::Jsonl,
+            _ => Self::Human,
+        }
+    }
+}
+
+/// Set the active process-wide CLI output mode for the current invocation.
+pub(crate) fn set_output_mode(mode: OutputMode) {
+    ACTIVE_OUTPUT_MODE.store(mode.to_u8(), Ordering::SeqCst);
+}
+
+/// Record whether `--json` was explicitly passed on the command line.
+pub(crate) fn set_explicit_json_flag(explicit: bool) {
+    EXPLICIT_JSON_FLAG.store(explicit, Ordering::SeqCst);
+}
+
+/// Returns `true` when `--json` was explicitly passed as a CLI flag.
+pub(crate) fn is_explicit_json() -> bool {
+    EXPLICIT_JSON_FLAG.load(Ordering::SeqCst)
+}
+
+/// Set the active terminal color preference resolved from configuration.
+pub(crate) fn set_color_preference(pref: ColorPreference) {
+    ACTIVE_COLOR_PREF.store(pref.to_u8(), Ordering::SeqCst);
+}
+
+/// Return the active terminal color preference.
+pub(crate) fn color_preference() -> ColorPreference {
+    ColorPreference::from_u8(ACTIVE_COLOR_PREF.load(Ordering::SeqCst))
+}
+
+/// Set the active human verbosity resolved from configuration.
+pub(crate) fn set_output_verbosity(verbosity: OutputVerbosity) {
+    ACTIVE_VERBOSITY.store(verbosity.to_u8(), Ordering::SeqCst);
+}
+
+/// Return the active human output verbosity.
+#[allow(dead_code)]
+pub(crate) fn output_verbosity() -> OutputVerbosity {
+    OutputVerbosity::from_u8(ACTIVE_VERBOSITY.load(Ordering::SeqCst))
+}
+
+/// Return the active CLI output mode.
+pub(crate) fn output_mode() -> OutputMode {
+    OutputMode::from_u8(ACTIVE_OUTPUT_MODE.load(Ordering::SeqCst))
+}
+
+/// Returns `true` when `--json` is active.
+pub(crate) fn is_json() -> bool {
+    output_mode() == OutputMode::Json
+}
+
+/// Returns `true` when `--jsonl` is active.
+pub(crate) fn is_jsonl() -> bool {
+    output_mode() == OutputMode::Jsonl
+}
+
+/// Returns `true` when `--quiet` (`-q`) is active.
+pub(crate) fn is_quiet() -> bool {
+    output_mode() == OutputMode::Quiet
+}
+
+/// Returns `true` when terminal decorations (colors, interactive tables) are permitted on stdout.
+pub(crate) fn stdout_decorations_enabled() -> bool {
+    if output_mode() != OutputMode::Human || !io::stdout().is_terminal() {
+        return false;
+    }
+    match color_preference() {
+        ColorPreference::Never => false,
+        ColorPreference::Always => true,
+        ColorPreference::Auto => !decorations_disabled_by_env(),
+    }
+}
+
+/// Returns `true` when terminal decorations are permitted on stderr.
+pub(crate) fn stderr_decorations_enabled() -> bool {
+    if output_mode() != OutputMode::Human || !io::stderr().is_terminal() {
+        return false;
+    }
+    match color_preference() {
+        ColorPreference::Never => false,
+        ColorPreference::Always => true,
+        ColorPreference::Auto => !decorations_disabled_by_env(),
+    }
+}
+
+fn decorations_disabled_by_env() -> bool {
+    std::env::var_os("NO_COLOR").is_some()
+        || std::env::var("CLICOLOR").ok().as_deref() == Some("0")
+        || std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"))
+}
+
+/// Stable semantic exit categories and process exit codes (`0..=10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExitCategory {
+    Success,
+    GeneralError,
+    InvalidInvocation,
+    VerificationFailed,
+    Conflict,
+    StaleState,
+    PermissionDenied,
+    ServiceUnavailable,
+    MissingDependency,
+    IntegrityError,
+    ResourceLimit,
+}
+
+impl ExitCategory {
+    /// Stable process exit code for this category.
+    pub(crate) const fn exit_code(self) -> i32 {
+        match self {
+            Self::Success => 0,
+            Self::GeneralError => 1,
+            Self::InvalidInvocation => 2,
+            Self::VerificationFailed => 3,
+            Self::Conflict => 4,
+            Self::StaleState => 5,
+            Self::PermissionDenied => 6,
+            Self::ServiceUnavailable => 7,
+            Self::MissingDependency => 8,
+            Self::IntegrityError => 9,
+            Self::ResourceLimit => 10,
+        }
+    }
+
+    /// Machine-readable `snake_case` category identifier.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::GeneralError => "general_error",
+            Self::InvalidInvocation => "invalid_invocation",
+            Self::VerificationFailed => "verification_failed",
+            Self::Conflict => "conflict",
+            Self::StaleState => "stale_state",
+            Self::PermissionDenied => "permission_denied",
+            Self::ServiceUnavailable => "service_unavailable",
+            Self::MissingDependency => "missing_dependency",
+            Self::IntegrityError => "integrity_error",
+            Self::ResourceLimit => "resource_limit",
+        }
+    }
+}
+
+/// Stable machine-readable CLI error identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) enum ErrorCode {
+    #[serde(rename = "E_GENERAL")]
+    General,
+    #[serde(rename = "E_INVALID_INVOCATION")]
+    InvalidInvocation,
+    #[serde(rename = "E_INTERACTIVE_REQUIRED")]
+    InteractiveRequired,
+    #[serde(rename = "E_CONFIRMATION_REQUIRED")]
+    ConfirmationRequired,
+    #[serde(rename = "E_VERIFICATION_FAILED")]
+    VerificationFailed,
+    #[serde(rename = "E_CONFLICT")]
+    Conflict,
+    #[serde(rename = "E_STALE_STATE")]
+    StaleState,
+    #[serde(rename = "E_STALE_PLAN")]
+    StalePlan,
+    #[serde(rename = "E_PERMISSION_DENIED")]
+    PermissionDenied,
+    #[serde(rename = "E_SERVICE_UNAVAILABLE")]
+    ServiceUnavailable,
+    #[serde(rename = "E_MISSING_DEPENDENCY")]
+    MissingDependency,
+    #[serde(rename = "E_INTEGRITY_ERROR")]
+    IntegrityError,
+    #[serde(rename = "E_RESOURCE_LIMIT")]
+    ResourceLimit,
+}
+
+impl ErrorCode {
+    /// Canonical uppercase error identifier string.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => "E_GENERAL",
+            Self::InvalidInvocation => "E_INVALID_INVOCATION",
+            Self::InteractiveRequired => "E_INTERACTIVE_REQUIRED",
+            Self::ConfirmationRequired => "E_CONFIRMATION_REQUIRED",
+            Self::VerificationFailed => "E_VERIFICATION_FAILED",
+            Self::Conflict => "E_CONFLICT",
+            Self::StaleState => "E_STALE_STATE",
+            Self::StalePlan => "E_STALE_PLAN",
+            Self::PermissionDenied => "E_PERMISSION_DENIED",
+            Self::ServiceUnavailable => "E_SERVICE_UNAVAILABLE",
+            Self::MissingDependency => "E_MISSING_DEPENDENCY",
+            Self::IntegrityError => "E_INTEGRITY_ERROR",
+            Self::ResourceLimit => "E_RESOURCE_LIMIT",
+        }
+    }
+
+    /// Exit category bound to this stable error identifier.
+    pub(crate) const fn category(self) -> ExitCategory {
+        match self {
+            Self::General => ExitCategory::GeneralError,
+            Self::InvalidInvocation | Self::InteractiveRequired | Self::ConfirmationRequired => {
+                ExitCategory::InvalidInvocation
+            }
+            Self::VerificationFailed => ExitCategory::VerificationFailed,
+            Self::Conflict => ExitCategory::Conflict,
+            Self::StaleState | Self::StalePlan => ExitCategory::StaleState,
+            Self::PermissionDenied => ExitCategory::PermissionDenied,
+            Self::ServiceUnavailable => ExitCategory::ServiceUnavailable,
+            Self::MissingDependency => ExitCategory::MissingDependency,
+            Self::IntegrityError => ExitCategory::IntegrityError,
+            Self::ResourceLimit => ExitCategory::ResourceLimit,
+        }
+    }
+
+    /// Exit code bound to this stable error identifier.
+    pub(crate) const fn exit_code(self) -> i32 {
+        self.category().exit_code()
+    }
+}
+
+/// Structured CLI failure carrying a stable error code, exit category, redacted message,
+/// actionable next steps, and optional structured payload details.
+#[derive(Debug, Clone)]
+pub(crate) struct CliError {
+    pub(crate) code: ErrorCode,
+    pub(crate) message: String,
+    pub(crate) next_steps: Vec<String>,
+    pub(crate) details: Option<Value>,
+    pub(crate) already_emitted_stdout: bool,
+}
+
+impl CliError {
+    /// Construct a new structured CLI error.
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            next_steps: Vec::new(),
+            details: None,
+            already_emitted_stdout: false,
+        }
+    }
+
+    /// Attach an actionable next step to this error.
+    pub(crate) fn with_next_step(mut self, step: impl Into<String>) -> Self {
+        let step = step.into();
+        if !step.trim().is_empty() && !self.next_steps.iter().any(|existing| existing == &step) {
+            self.next_steps.push(step);
+        }
+        self
+    }
+
+    /// Attach structured details (for `--json` / `--jsonl` error envelopes).
+    pub(crate) fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// Mark that a typed JSON domain failure report has already been emitted to stdout.
+    pub(crate) const fn mark_stdout_emitted(mut self) -> Self {
+        self.already_emitted_stdout = true;
+        self
+    }
+
+    pub(crate) fn invalid_invocation(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidInvocation, message)
+    }
+
+    pub(crate) fn interactive_required(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InteractiveRequired, message)
+    }
+
+    pub(crate) fn confirmation_required(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ConfirmationRequired, message)
+    }
+
+    pub(crate) fn verification_failed(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::VerificationFailed, message)
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    pub(crate) fn stale_plan(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::StalePlan, message)
+    }
+
+    pub(crate) fn missing_dependency(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::MissingDependency, message)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn permission_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    /// Process exit code for this error.
+    pub(crate) const fn exit_code(&self) -> i32 {
+        self.code.exit_code()
+    }
+
+    /// Classify an unstructured `String` error from lower layers into a stable [`CliError`]
+    /// with contextual next steps.
+    pub(crate) fn from_message(message: String) -> Self {
+        if let Some(typed) = decode_tagged_error(&message) {
+            return typed;
+        }
+        let code = classify_message(&message);
+        let mut err = Self::new(code, message);
+        for step in default_next_steps(code, &err.message) {
+            err = err.with_next_step(step);
+        }
+        err
+    }
+
+    /// Encode this structured error inside a `String` so existing `Result<_, String>` functions
+    /// can propagate exact error codes, next steps, and details without breaking signatures.
+    pub(crate) fn into_tagged_string(self) -> String {
+        let payload = json!({
+            "code": self.code.as_str(),
+            "message": self.message,
+            "nextSteps": self.next_steps,
+            "details": self.details,
+            "alreadyEmittedStdout": self.already_emitted_stdout,
+        });
+        format!("{TAGGED_ERROR_PREFIX}{payload}")
+    }
+
+    /// Render a redacted JSON error envelope for `--json` mode.
+    pub(crate) fn to_json_envelope(&self) -> Value {
+        let reg = build_cli_redaction_registry();
+        let mut error_obj = json!({
+            "code": self.code.as_str(),
+            "category": self.code.category().as_str(),
+            "exitCode": self.exit_code(),
+            "message": redact_with_registry(&reg, &self.message),
+            "nextSteps": self
+                .next_steps
+                .iter()
+                .map(|s| redact_with_registry(&reg, s))
+                .collect::<Vec<_>>(),
+        });
+        if let Some(ref details) = self.details {
+            let mut redacted = details.clone();
+            redact_json_with_registry(&reg, &mut redacted);
+            error_obj["details"] = redacted;
+        }
+        json!({
+            "ok": false,
+            "schemaVersion": CLI_CONTRACT_SCHEMA_VERSION,
+            "error": error_obj,
+        })
+    }
+
+    /// Render a redacted single-line JSONL error event for `--jsonl` mode.
+    pub(crate) fn to_jsonl_event(&self) -> Value {
+        let mut env = self.to_json_envelope();
+        if let Some(obj) = env.as_object_mut() {
+            obj.insert("type".into(), json!("error"));
+        }
+        env
+    }
+
+    /// Emit this error to stderr according to the active [`OutputMode`].
+    pub(crate) fn emit_stderr(&self) {
+        if self.already_emitted_stdout {
+            return;
+        }
+        let mode = output_mode();
+        match mode {
+            OutputMode::Json => {
+                if let Ok(encoded) = serde_json::to_string_pretty(&self.to_json_envelope()) {
+                    eprintln!("{encoded}");
+                }
+            }
+            OutputMode::Jsonl => {
+                if let Ok(encoded) = serde_json::to_string(&self.to_jsonl_event()) {
+                    eprintln!("{encoded}");
+                }
+            }
+            OutputMode::Quiet => {
+                let msg = redact_cli_text(&self.message);
+                eprintln!("ket error [{}]: {msg}", self.code.as_str());
+            }
+            OutputMode::Human => {
+                let reg = build_cli_redaction_registry();
+                let msg = redact_with_registry(&reg, &self.message);
+                eprintln!("ket error [{}]: {msg}", self.code.as_str());
+                for step in &self.next_steps {
+                    eprintln!("  next: {}", redact_with_registry(&reg, step));
+                }
+            }
+        }
+    }
+}
+
+const TAGGED_ERROR_PREFIX: &str = "\x1eKET_CLI_ERROR:";
+
+fn decode_tagged_error(raw: &str) -> Option<CliError> {
+    let body = raw.strip_prefix(TAGGED_ERROR_PREFIX)?;
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let code = match parsed.get("code")?.as_str()? {
+        "E_GENERAL" => ErrorCode::General,
+        "E_INVALID_INVOCATION" => ErrorCode::InvalidInvocation,
+        "E_INTERACTIVE_REQUIRED" => ErrorCode::InteractiveRequired,
+        "E_CONFIRMATION_REQUIRED" => ErrorCode::ConfirmationRequired,
+        "E_VERIFICATION_FAILED" => ErrorCode::VerificationFailed,
+        "E_CONFLICT" => ErrorCode::Conflict,
+        "E_STALE_STATE" => ErrorCode::StaleState,
+        "E_STALE_PLAN" => ErrorCode::StalePlan,
+        "E_PERMISSION_DENIED" => ErrorCode::PermissionDenied,
+        "E_SERVICE_UNAVAILABLE" => ErrorCode::ServiceUnavailable,
+        "E_MISSING_DEPENDENCY" => ErrorCode::MissingDependency,
+        "E_INTEGRITY_ERROR" => ErrorCode::IntegrityError,
+        "E_RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
+        _ => return None,
+    };
+    let message = parsed
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let next_steps = parsed
+        .get("nextSteps")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let details = parsed.get("details").filter(|v| !v.is_null()).cloned();
+    let already_emitted_stdout = parsed
+        .get("alreadyEmittedStdout")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(CliError {
+        code,
+        message,
+        next_steps,
+        details,
+        already_emitted_stdout,
+    })
+}
+
+/// Build a [`RedactionRegistry`] populated with high-confidence secret patterns and any
+/// sensitive Ket environment token values.
+pub(crate) fn build_cli_redaction_registry() -> RedactionRegistry {
+    let mut reg = RedactionRegistry::new();
+    for var in SENSITIVE_ENV_VARS {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                reg.register_secret_str(trimmed);
+            }
+        }
+    }
+    reg
+}
+
+/// Redact secret patterns, Bearer/URL tokens, and sensitive Ket environment tokens from CLI text.
+pub(crate) fn redact_cli_text(text: &str) -> String {
+    let reg = build_cli_redaction_registry();
+    redact_with_registry(&reg, text)
+}
+
+fn redact_with_registry(reg: &RedactionRegistry, text: &str) -> String {
+    let stage1 = reg.redact_text(text);
+    redact_bearer_and_url_tokens(&stage1)
+}
+
+fn redact_json_with_registry(reg: &RedactionRegistry, value: &mut Value) {
+    reg.redact_json_value(value);
+    redact_bearer_in_json(value);
+}
+
+fn redact_bearer_in_json(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = redact_bearer_and_url_tokens(s),
+        Value::Array(items) => {
+            for item in items {
+                redact_bearer_in_json(item);
+            }
+        }
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            for (k, mut v) in entries {
+                redact_bearer_in_json(&mut v);
+                map.insert(redact_bearer_and_url_tokens(&k), v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn redact_bearer_and_url_tokens(input: &str) -> String {
+    let mut out = replace_marker_value(input, "Bearer ", |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
+    });
+    out = replace_marker_value(&out, "bearer ", |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
+    });
+    out = replace_marker_value(&out, "#token=", |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b'&' | b')' | b']' | b'}')
+    });
+    out
+}
+
+fn replace_marker_value(input: &str, marker: &str, value_pred: fn(u8) -> bool) -> String {
+    if !input.contains(marker) {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = input[search_from..].find(marker) {
+        let start = search_from + rel;
+        let val_start = start + marker.len();
+        let mut end = val_start;
+        while end < bytes.len() && value_pred(bytes[end]) {
+            end += 1;
+        }
+        if end > val_start && &input[val_start..end] != ket_core::REDACTED_SECRET_MARKER {
+            out.push_str(&input[cursor..val_start]);
+            out.push_str(ket_core::REDACTED_SECRET_MARKER);
+            cursor = end;
+            search_from = end;
+        } else {
+            search_from = val_start;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Compute a deterministic cryptographic plan digest (`plan:<24-hex>`) bound to the exact
+/// destructive operation name and canonical JSON payload of the reviewed impact.
+pub(crate) fn compute_plan_digest(operation: &str, canonical_state: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ket-cli-plan-v1\0");
+    hasher.update(operation.as_bytes());
+    hasher.update(b"\0");
+    let encoded = serde_json::to_vec(canonical_state).unwrap_or_default();
+    hasher.update(&encoded);
+    let full = hex::encode(hasher.finalize());
+    format!("plan:{}", &full[..24])
+}
+
+/// Verify that a caller-supplied `--plan` digest matches the freshly computed live plan digest.
+pub(crate) fn verify_plan_digest(
+    operation: &str,
+    supplied: &str,
+    live: &str,
+    refresh_cmd: &str,
+) -> Result<(), String> {
+    if supplied.trim() == live {
+        return Ok(());
+    }
+    Err(CliError::stale_plan(format!(
+        "Stale {operation} plan '{supplied}': workspace state changed and the current plan is '{live}'"
+    ))
+    .with_next_step(format!(
+        "Re-run `{refresh_cmd}` to review the updated impact and obtain the current --plan digest."
+    ))
+    .with_details(json!({
+        "operation": operation,
+        "suppliedPlanId": supplied,
+        "currentPlanId": live,
+    }))
+    .into_tagged_string())
+}
+
+/// Require an explicit TTY when `--interactive` is requested; never treat piped or closed stdin
+/// as interactive consent.
+pub(crate) fn require_interactive_tty(flow: &str, automation_hint: &str) -> Result<(), String> {
+    if io::stdin().is_terminal() {
+        return Ok(());
+    }
+    Err(CliError::interactive_required(format!(
+        "Interactive {flow} requires a TTY on stdin; refusing to wait on non-interactive stdin"
+    ))
+    .with_next_step(automation_hint)
+    .into_tagged_string())
+}
+
+/// Prompt on a verified TTY to confirm a reviewed destructive plan digest.
+pub(crate) fn confirm_destructive_plan_tty(
+    operation: &str,
+    plan_id: &str,
+    automation_hint: &str,
+) -> Result<(), String> {
+    require_interactive_tty(operation, automation_hint)?;
+    eprint!("Type plan ID '{plan_id}' to authorize {operation} (anything else cancels): ");
+    io::stderr().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    let read = io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("Failed to read confirmation from TTY: {e}"))?;
+    if read == 0 || answer.trim() != plan_id {
+        return Err(CliError::confirmation_required(format!(
+            "Cancelled {operation}: confirmation did not match reviewed plan '{plan_id}'"
+        ))
+        .with_next_step(automation_hint)
+        .into_tagged_string());
+    }
+    Ok(())
+}
+
+/// Emit a single JSONL event line and flush stdout immediately.
+pub(crate) fn emit_jsonl_value(value: &Value) -> Result<(), String> {
+    let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}").map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+/// Emit a pretty JSON document to stdout.
+pub(crate) fn emit_json_value(value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Return a standard error when `--jsonl` is requested for a command without streaming support.
+pub(crate) fn unsupported_jsonl(command_name: &str) -> CliError {
+    CliError::invalid_invocation(format!(
+        "--jsonl streaming output is not supported for '{command_name}'"
+    ))
+    .with_next_step("Use --json for structured single-document output, or use --jsonl with streaming commands (watch, log, daemon logs, doctor, lens list).")
+}
+
+/// Enrich a typed JSON domain failure report (`check --json`, `land --json`, `lens check-edit --json`)
+/// with additive CLI contract fields without mutating or removing any existing client keys.
+pub(crate) fn enrich_negative_json_report(
+    report: &mut Value,
+    code: ErrorCode,
+    next_steps: &[String],
+) {
+    if let Some(obj) = report.as_object_mut() {
+        obj.entry("errorCode".to_owned())
+            .or_insert_with(|| json!(code.as_str()));
+        obj.entry("exitCategory".to_owned())
+            .or_insert_with(|| json!(code.category().as_str()));
+        obj.entry("exitCode".to_owned())
+            .or_insert_with(|| json!(code.exit_code()));
+        if !next_steps.is_empty() {
+            obj.entry("nextSteps".to_owned())
+                .or_insert_with(|| json!(next_steps));
+        }
+    }
+    let reg = build_cli_redaction_registry();
+    redact_json_with_registry(&reg, report);
+}
+
+/// Inspect raw argv before full clap parsing so clap usage errors can honor `--json`, `--jsonl`,
+/// and `--quiet`.
+pub(crate) fn detect_output_mode_from_argv() -> OutputMode {
+    let mut mode = OutputMode::Human;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--jsonl" {
+            mode = OutputMode::Jsonl;
+        } else if arg == "--json" {
+            mode = OutputMode::Json;
+        } else if arg == "--quiet" || arg == "-q" {
+            mode = OutputMode::Quiet;
+        }
+    }
+    mode
+}
+
+/// Convert a clap parse error into a structured `E_INVALID_INVOCATION` [`CliError`].
+pub(crate) fn from_clap_error(err: &clap::Error) -> CliError {
+    let rendered = err.to_string();
+    let concise = rendered
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("For more information")
+                && !line.starts_with("Usage:")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let message = if concise.is_empty() {
+        rendered.trim().to_owned()
+    } else {
+        concise
+            .strip_prefix("error:")
+            .map_or_else(|| concise.clone(), |rest| rest.trim().to_owned())
+    };
+    CliError::invalid_invocation(message)
+        .with_next_step("Run `ket --help` or `ket <subcommand> --help` to inspect valid flags and automation options.")
+}
+
+fn classify_message(raw: &str) -> ErrorCode {
+    let lower = raw.to_ascii_lowercase();
+
+    if contains_any(
+        &lower,
+        &[
+            "schemaversion",
+            "audit verification failed",
+            "signature",
+            "merkle",
+            "hash mismatch",
+            "tamper",
+            "corrupt",
+            "forged",
+            "unsafe output path",
+            "unsafe lens path",
+            "unsafe identity",
+            "unsafe agent key",
+            "symlink",
+            "attestation",
+            "fsck",
+            "ca public key mismatch",
+            "ca certificate key",
+            "does not match keyfile",
+            "prepared patch does not match",
+            "prepared content differs",
+            "missing audit boundary",
+            "cannot identify audit entries",
+            "cannot replay",
+            "pack",
+            "finality",
+            "digest mismatch",
+            "checksum",
+            "integrity",
+            "torn",
+        ],
+    ) && !contains_any(
+        &lower,
+        &[
+            "no active superposition",
+            "approval",
+            "revoked",
+            "expired",
+            "401",
+            "403",
+        ],
+    ) {
+        return ErrorCode::IntegrityError;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "byte budget",
+            "max_bytes",
+            "max_blob_bytes",
+            "oversized",
+            "quota",
+            "no space left",
+            "disk full",
+            "out of leaves",
+            "no leaves remaining",
+            "leaves exhausted",
+            "too many open files",
+            "lock busy",
+            "wouldblock",
+            "resource limit",
+            "memory limit",
+            "exceeds maximum",
+            "exceeded",
+        ],
+    ) {
+        return ErrorCode::ResourceLimit;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "stale plan",
+            "plan digest",
+            "plan mismatch",
+            "expectedrevision",
+            "expected revision",
+            "revision mismatch",
+            "stale",
+            "the conflict changed",
+            "workspace advanced during sync",
+            "changed since",
+            "predates excision",
+        ],
+    ) {
+        return if lower.contains("plan") {
+            ErrorCode::StalePlan
+        } else {
+            ErrorCode::StaleState
+        };
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "401",
+            "403",
+            "unauthorized",
+            "forbidden",
+            "permission denied",
+            "security_rejected",
+            "approval_required",
+            "requires approval",
+            "cannot self-approve",
+            "cannot excise self",
+            "revoked",
+            "expired",
+            "unsafe identity permissions",
+            "protected content",
+            "authentication required",
+            "not allowed",
+            "missing capability",
+            "capability denied",
+            "access denied",
+            "cannot delete protected track",
+            "protected track",
+            "refusing self-referential trust-root",
+            "refusing to register a private",
+            "belongs to",
+            "outside allowed",
+            "scope violation",
+            "device authorization denied",
+        ],
+    ) {
+        return ErrorCode::PermissionDenied;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "daemon startup failed",
+            "timed out waiting for daemon",
+            "daemon shutdown timed out",
+            "daemon already running",
+            "connection refused",
+            "connection reset",
+            "broken pipe",
+            "timed out",
+            "timeout",
+            "sse connect failed",
+            "sse read error",
+            "sse stream ended",
+            "oidc discovery failed",
+            "oidc request failed",
+            "ca issue request failed",
+            "authentication request failed (http 5",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "service unavailable",
+            "runner verification unavailable",
+            "dns",
+            "failed to connect",
+            "unreachable",
+            "network",
+        ],
+    ) {
+        return ErrorCode::ServiceUnavailable;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "superposition",
+            "causal conflict",
+            "structural conflict",
+            "unlanded edit",
+            "overlapping changes",
+            "already initialized",
+            "already exists",
+            "already contains an active ket lens",
+            "resolve pending patches",
+            "break an assumption",
+            "cannot revert",
+            "choose a new output directory",
+            "file exists",
+            "conflicting key already exists",
+            "conflict",
+        ],
+    ) {
+        return ErrorCode::Conflict;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "verification failed",
+            "failed verification",
+            "witness",
+            "type error",
+            "typecheck",
+            "checks_failed",
+            "offline scan failed",
+            "derived",
+            "resolution rejected",
+        ],
+    ) {
+        return ErrorCode::VerificationFailed;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "no .ket workspace",
+            "no ket workspace",
+            "not initialized",
+            "run 'ket init'",
+            "run ket init",
+            "no .ket-lens",
+            "no .ket workspace bound",
+            "required plugin",
+            "plugins available",
+            "review ket.plugins",
+            "missing identity or session",
+            "no refresh token",
+            "set visual or editor",
+            "no such file or directory",
+            "cannot find",
+            "not found",
+            "does not exist",
+            "unknown frontier",
+            "unknown patch",
+            "unknown goal",
+            "unknown remote",
+            "unknown track",
+            "no patches by",
+            "missing preimage",
+            "missing <script>",
+            "deps_changed",
+            "no adapter",
+            "unsupported language",
+            "set ket_home",
+            "cannot locate",
+        ],
+    ) {
+        return ErrorCode::MissingDependency;
+    }
+
+    if contains_any(
+        &lower,
+        &[
+            "invalid",
+            "expected ",
+            "cannot be used with",
+            "requires ",
+            "supply --",
+            "provide --",
+            "specify ",
+            "duplicate --",
+            "ambiguous",
+            "use --",
+            "refusing to close",
+            "refusing to spawn",
+            "refusing to remove",
+            "not a ket lens directory",
+            "cannot --revoke",
+            "resolution cancelled",
+        ],
+    ) {
+        return ErrorCode::InvalidInvocation;
+    }
+
+    ErrorCode::General
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+fn default_next_steps(code: ErrorCode, message: &str) -> Vec<String> {
+    let lower = message.to_ascii_lowercase();
+    match code {
+        ErrorCode::InvalidInvocation => vec![
+            "Run `ket --help` or `ket <subcommand> --help` to check flags and arguments.".into(),
+        ],
+        ErrorCode::InteractiveRequired => vec![
+            "Pass non-interactive automation flags instead of relying on a TTY prompt.".into(),
+        ],
+        ErrorCode::ConfirmationRequired => vec![
+            "Run with `--dry-run` first to review the impact and pass the returned `--plan <planId>`.".into(),
+        ],
+        ErrorCode::VerificationFailed => vec![
+            "Fix the reported type or witness failures, then re-run `ket check` before `ket land`.".into(),
+        ],
+        ErrorCode::Conflict => {
+            if lower.contains("superposition") {
+                vec![
+                    "Inspect competing variants with `ket diff` and resolve with `ket resolve <target> --from-lens` or `--take <N>`.".into(),
+                ]
+            } else if lower.contains("unlanded edit") {
+                vec![
+                    "Land edits with `ket land`, preview closure with `ket lens close <dir> --dry-run`, or authorize with `--plan <planId>` / `--force`.".into(),
+                ]
+            } else {
+                vec![
+                    "Run `ket status` and `ket diff` to inspect conflicts, or `ket sync` to reconcile.".into(),
+                ]
+            }
+        }
+        ErrorCode::StaleState => vec![
+            "Run `ket status` or `ket sync` to refresh local state, then retry the command.".into(),
+        ],
+        ErrorCode::StalePlan => vec![
+            "Re-run with `--dry-run` to inspect updated impact and obtain a fresh `--plan <planId>`.".into(),
+        ],
+        ErrorCode::PermissionDenied => {
+            if lower.contains("approval") {
+                vec![
+                    "Create a proposal (`ket proposal create`) and obtain independent approval (`ket proposal approve --key-file <reviewer-key>`).".into(),
+                ]
+            } else {
+                vec![
+                    "Check credentials, certificate expiry, and policy scopes with `ket whoami`, `ket policy show`, or `ket lens list`.".into(),
+                ]
+            }
+        }
+        ErrorCode::ServiceUnavailable => vec![
+            "Inspect local service health with `ket daemon status` and `ket daemon logs`, or check remote connectivity and retry.".into(),
+        ],
+        ErrorCode::MissingDependency => {
+            if lower.contains("ket init") || lower.contains(".ket workspace") {
+                vec!["Initialize a workspace with `ket init` or pass `--src <workspace>`.".into()]
+            } else if lower.contains("plugin") {
+                vec![
+                    "Review `ket.plugins` and run with `--auto-install-plugins` or `ket plugin sync`.".into(),
+                ]
+            } else {
+                vec!["Run `ket doctor` to diagnose missing tools, keys, or workspace prerequisites.".into()]
+            }
+        }
+        ErrorCode::IntegrityError => vec![
+            "Run `ket fsck` to inspect store integrity before attempting any recovery or upgrade.".into(),
+        ],
+        ErrorCode::ResourceLimit => vec![
+            "Inspect workspace sizes/locks with `ket doctor` or `ket gc --dry-run`, or adjust configured limits.".into(),
+        ],
+        ErrorCode::General => vec!["Run `ket doctor` to inspect workspace health.".into()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_codes_match_all_ten_contract_categories() {
+        assert_eq!(ExitCategory::Success.exit_code(), 0);
+        assert_eq!(ExitCategory::GeneralError.exit_code(), 1);
+        assert_eq!(ErrorCode::InvalidInvocation.exit_code(), 2);
+        assert_eq!(ErrorCode::InteractiveRequired.exit_code(), 2);
+        assert_eq!(ErrorCode::ConfirmationRequired.exit_code(), 2);
+        assert_eq!(ErrorCode::VerificationFailed.exit_code(), 3);
+        assert_eq!(ErrorCode::Conflict.exit_code(), 4);
+        assert_eq!(ErrorCode::StaleState.exit_code(), 5);
+        assert_eq!(ErrorCode::StalePlan.exit_code(), 5);
+        assert_eq!(ErrorCode::PermissionDenied.exit_code(), 6);
+        assert_eq!(ErrorCode::ServiceUnavailable.exit_code(), 7);
+        assert_eq!(ErrorCode::MissingDependency.exit_code(), 8);
+        assert_eq!(ErrorCode::IntegrityError.exit_code(), 9);
+        assert_eq!(ErrorCode::ResourceLimit.exit_code(), 10);
+    }
+
+    #[test]
+    fn message_classifier_maps_all_error_categories() {
+        assert_eq!(
+            CliError::from_message("Invalid --meta format".into()).code,
+            ErrorCode::InvalidInvocation
+        );
+        assert_eq!(
+            CliError::from_message("witness w1 failed verification".into()).code,
+            ErrorCode::VerificationFailed
+        );
+        assert_eq!(
+            CliError::from_message("Causal conflict on compute_tax".into()).code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            CliError::from_message("The conflict changed. Review the new variants".into()).code,
+            ErrorCode::StaleState
+        );
+        assert_eq!(
+            CliError::from_message("HTTP 401 unauthorized token".into()).code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            CliError::from_message("Daemon startup failed. See ket daemon logs".into()).code,
+            ErrorCode::ServiceUnavailable
+        );
+        assert_eq!(
+            CliError::from_message("No .ket workspace here or above. Run 'ket init'".into()).code,
+            ErrorCode::MissingDependency
+        );
+        assert_eq!(
+            CliError::from_message("Audit verification failed: invalid ML-DSA-87 signature".into())
+                .code,
+            ErrorCode::IntegrityError
+        );
+        assert_eq!(
+            CliError::from_message("Text byte budget exceeded".into()).code,
+            ErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn plan_digest_is_deterministic_and_sensitive_to_state_changes() {
+        let a = compute_plan_digest("excise", &json!({"tip": "abc", "count": 2}));
+        let b = compute_plan_digest("excise", &json!({"tip": "abc", "count": 2}));
+        let c = compute_plan_digest("excise", &json!({"tip": "def", "count": 2}));
+        assert_eq!(a, b);
+        assert!(a.starts_with("plan:"));
+        assert_ne!(a, c);
+        assert!(verify_plan_digest("excise", &a, &b, "ket excise bot --dry-run").is_ok());
+        let stale = verify_plan_digest("excise", &a, &c, "ket excise bot --dry-run").unwrap_err();
+        let decoded = CliError::from_message(stale);
+        assert_eq!(decoded.code, ErrorCode::StalePlan);
+        assert_eq!(decoded.exit_code(), 5);
+    }
+
+    #[test]
+    fn json_error_envelope_redacts_secrets_and_tokens() {
+        let gh_token = format!("{}{}", "ghp_", "0123456789abcdef0123456789abcdef0123");
+        let stripe_token = format!("{}{}", "sk_live_", "1234567890abcdefghij1234");
+        let err = CliError::permission_denied(format!(
+            "Remote rejected Authorization: Bearer super-secret-jwt-token-9999 and {gh_token}"
+        ))
+        .with_next_step(format!("Avoid leaking {stripe_token} in shell args"));
+        let env = err.to_json_envelope();
+        let serialized = env.to_string();
+        assert!(!serialized.contains("super-secret-jwt-token-9999"));
+        assert!(!serialized.contains(&gh_token));
+        assert!(!serialized.contains(&stripe_token));
+        assert!(serialized.contains("<REDACTED:secret>"));
+        assert_eq!(env["ok"], false);
+        assert_eq!(env["error"]["code"], "E_PERMISSION_DENIED");
+        assert_eq!(env["error"]["exitCode"], 6);
+    }
+
+    #[test]
+    fn tagged_error_roundtrips_cleanly() {
+        let original = CliError::confirmation_required("Excise requires plan")
+            .with_next_step("ket excise bot --plan plan:123")
+            .with_details(json!({"planId": "plan:123"}));
+        let tagged = original.into_tagged_string();
+        let decoded = CliError::from_message(tagged);
+        assert_eq!(decoded.code, ErrorCode::ConfirmationRequired);
+        assert_eq!(decoded.exit_code(), 2);
+        assert_eq!(decoded.next_steps, vec!["ket excise bot --plan plan:123"]);
+        assert_eq!(decoded.details.unwrap()["planId"], "plan:123");
+    }
+}

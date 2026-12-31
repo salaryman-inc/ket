@@ -2,6 +2,7 @@ mod access;
 mod agent_proxy;
 mod bench;
 mod bridge;
+mod cli_contract;
 mod config;
 mod daemon;
 mod daily;
@@ -20,15 +21,17 @@ mod secret;
 mod server;
 mod witness;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use cli_contract::{CliError, ErrorCode, OutputMode};
 use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_options, LensLandOptions};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
     register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
-    KetWorkspaceServer, LensRegistryEntry, McpProfile, TracksConfig,
+    KetWorkspaceServer, LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
 };
 use ket_lang::{create_default_language_registry, SandboxPolicy};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 mod watch;
@@ -37,6 +40,9 @@ mod watch;
 struct InitArgs {
     #[arg(long)]
     auto_install_plugins: bool,
+    /// Allow interactive prompts when a TTY is attached (never waits on pipes or closed stdin)
+    #[arg(long)]
+    interactive: bool,
     #[arg(long)]
     offline: bool,
     #[arg(default_value = ".")]
@@ -64,6 +70,15 @@ struct InitArgs {
     about = "ket — Semantic Version Control & Agentic Frontier Engine"
 )]
 struct Cli {
+    /// Suppress non-essential human summaries and next-step hints
+    #[arg(short = 'q', long, global = true, conflicts_with_all = ["json", "jsonl"])]
+    quiet: bool,
+    /// Emit structured JSON output to stdout (and JSON error envelopes to stderr)
+    #[arg(long, global = true, conflicts_with_all = ["quiet", "jsonl"])]
+    json: bool,
+    /// Stream newline-delimited JSON records on streaming commands (watch, log, daemon logs, doctor, lens list)
+    #[arg(long, global = true, conflicts_with_all = ["quiet", "json"])]
+    jsonl: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -149,9 +164,6 @@ struct LandArgs {
     /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
     #[arg(long)]
     cert_file: Option<PathBuf>,
-    /// Emit structured JSON output matching the typed land report
-    #[arg(long)]
-    json: bool,
     /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
@@ -197,9 +209,6 @@ struct CheckArgs {
     /// Skip live-Frontier conflict dry-solving and run local verification only
     #[arg(long, conflicts_with = "against_frontier")]
     no_against_frontier: bool,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
     /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
@@ -228,8 +237,6 @@ struct SignArgs {
     key_file: Option<PathBuf>,
     #[arg(long)]
     store: Option<PathBuf>,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(clap::Args)]
@@ -418,23 +425,223 @@ fn find_ket_workspace_root(start: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn parse_cli() -> Result<Cli, Option<CliError>> {
+    let argv_mode = cli_contract::detect_output_mode_from_argv();
+    cli_contract::set_output_mode(argv_mode);
+    let color = if cli_contract::stderr_decorations_enabled() {
+        clap::ColorChoice::Auto
+    } else {
+        clap::ColorChoice::Never
+    };
+    let cmd = Cli::command().color(color);
+    let matches = match cmd.try_get_matches() {
+        Ok(m) => m,
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                let _ = err.print();
+                return Err(None);
+            }
+            return Err(Some(cli_contract::from_clap_error(&err)));
+        }
+    };
+    match Cli::from_arg_matches(&matches) {
+        Ok(cli) => Ok(cli),
+        Err(err) => Err(Some(cli_contract::from_clap_error(&err))),
+    }
+}
+
+fn supports_jsonl(command: &Commands) -> bool {
+    match command {
+        Commands::Watch(_) => true,
+        Commands::Daily(daily) => matches!(**daily, daily::Command::Log),
+        Commands::Daemon(opts) => opts.is_logs(),
+        Commands::Maintenance(maint) => matches!(**maint, maintenance::Commands::Doctor { .. }),
+        Commands::Lens(lens) => lens.is_list(),
+        _ => false,
+    }
+}
+
+fn command_label(command: &Commands) -> &'static str {
+    match command {
+        Commands::Scan { .. } => "scan",
+        Commands::Plugin(_) => "plugin",
+        Commands::Derive(_) => "derive",
+        Commands::SuperpositionPolicy(_) => "superposition-policy",
+        Commands::Deps(_) => "deps",
+        Commands::Bridge(_) => "bridge",
+        Commands::Access(_) => "access",
+        Commands::Maintenance(_) => "maintenance",
+        Commands::Migration(_) => "migration",
+        Commands::Witness(_) => "witness",
+        Commands::Watch(_) => "watch",
+        Commands::Lens(_) => "lens",
+        Commands::PrivateLens(_) => "private-lens",
+        Commands::Login(_) => "login",
+        Commands::Whoami { .. } => "whoami",
+        Commands::Logout { .. } => "logout",
+        Commands::Clone(_) => "clone",
+        Commands::Init(_) => "init",
+        Commands::Open(_) => "open",
+        Commands::Land(_) => "land",
+        Commands::Sync(_) => "sync",
+        Commands::Ingest { .. } => "ingest",
+        Commands::ProbeWorker { .. } => "probe-worker",
+        Commands::Check(_) => "check",
+        Commands::Export { .. } => "export",
+        Commands::GitExport(_) => "git-export",
+        Commands::Metrics { .. } => "metrics",
+        Commands::Bench(_) => "bench",
+        Commands::Release { .. } => "release",
+        Commands::Provenance { .. } => "provenance",
+        Commands::Secret { .. } => "secret",
+        Commands::Runner(_) => "runner",
+        Commands::Server(_) => "server",
+        Commands::Serve(_) => "serve",
+        Commands::AgentProxy(_) => "agent-proxy",
+        Commands::Sign(_) => "sign",
+        Commands::Config(_) => "config",
+        Commands::Daemon(_) => "daemon",
+        Commands::Remote(_) => "remote",
+        Commands::Lease(_) => "lease",
+        Commands::Daily(daily) => match **daily {
+            daily::Command::Goal { .. } => "goal",
+            daily::Command::Status => "status",
+            daily::Command::Diff(_) => "diff",
+            daily::Command::Inventory { .. } => "inventory",
+            daily::Command::Log => "log",
+            daily::Command::Show { .. } => "show",
+            daily::Command::Resolve(_) => "resolve",
+            daily::Command::Revert { .. } => "revert",
+            daily::Command::Checkout(_) => "checkout",
+            daily::Command::Track { .. } => "track",
+            daily::Command::Integrate(_) => "integrate",
+            daily::Command::Proposal { .. } => "proposal",
+            daily::Command::Security(_) => "security",
+            daily::Command::Excise(_) => "excise",
+        },
+    }
+}
+
+fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
+    let explicit_flag = cli.jsonl || cli.json || cli.quiet;
+    let is_protocol_cmd = matches!(
+        cli.command,
+        Commands::Serve(_)
+            | Commands::AgentProxy(_)
+            | Commands::ProbeWorker { .. }
+            | Commands::Scan { .. }
+            | Commands::Runner(_)
+    );
+    let mut mode = if cli.jsonl {
+        OutputMode::Jsonl
+    } else if cli.json {
+        OutputMode::Json
+    } else if cli.quiet {
+        OutputMode::Quiet
+    } else {
+        OutputMode::Human
+    };
+
+    let lens = daily::discover_lens_cwd().ok().flatten();
+    let repo_root = lens
+        .as_ref()
+        .and_then(|l| {
+            l.manifest
+                .store_root
+                .clone()
+                .or_else(|| l.manifest.source_dir.clone())
+        })
+        .or_else(|| find_ket_workspace_root(Path::new(".")));
+    let paths = ket_core::ConfigPaths::discover(
+        repo_root.as_deref(),
+        lens.as_ref().map(|l| l.lens_root.as_path()),
+        |k| std::env::var(k).ok(),
+    );
+    if let Ok(report) = ket_core::resolve_config(&paths, &[]) {
+        if let Some(color) = report
+            .value("output.color")
+            .and_then(ket_core::ConfigValue::as_str)
+        {
+            cli_contract::set_color_preference(cli_contract::ColorPreference::from_config_str(
+                color,
+            ));
+        }
+        if let Some(verbosity) = report
+            .value("output.verbosity")
+            .and_then(ket_core::ConfigValue::as_str)
+        {
+            cli_contract::set_output_verbosity(cli_contract::OutputVerbosity::from_config_str(
+                verbosity,
+            ));
+        }
+        if !explicit_flag && !is_protocol_cmd {
+            let quiet_pref = report
+                .value("output.quiet")
+                .and_then(ket_core::ConfigValue::as_bool)
+                .unwrap_or(false);
+            let format_pref = report
+                .value("output.format")
+                .and_then(ket_core::ConfigValue::as_str)
+                .unwrap_or("human");
+            mode = match format_pref {
+                "json" => OutputMode::Json,
+                "jsonl" => {
+                    if supports_jsonl(&cli.command) {
+                        OutputMode::Jsonl
+                    } else {
+                        OutputMode::Json
+                    }
+                }
+                _ if quiet_pref => OutputMode::Quiet,
+                _ => OutputMode::Human,
+            };
+        }
+    }
+    cli_contract::set_output_mode(mode);
+    cli_contract::set_explicit_json_flag(cli.json);
+    (mode, cli.jsonl)
+}
+
 fn main() {
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            let cli = Cli::parse();
-            run(cli)
+        .spawn(|| match parse_cli() {
+            Ok(cli) => {
+                let (mode, explicit_jsonl) = apply_configured_output_preferences(&cli);
+                if explicit_jsonl && mode == OutputMode::Jsonl && !supports_jsonl(&cli.command) {
+                    return Err(Some(cli_contract::unsupported_jsonl(command_label(
+                        &cli.command,
+                    ))));
+                }
+                run(cli).map_err(|err| Some(CliError::from_message(err)))
+            }
+            Err(err) => Err(err),
         })
-        .map_err(|e| format!("Failed to spawn CLI execution thread: {e}"))
+        .map_err(|e| {
+            Some(CliError::new(
+                ErrorCode::General,
+                format!("Failed to spawn CLI execution thread: {e}"),
+            ))
+        })
         .and_then(|handle| {
-            handle
-                .join()
-                .map_err(|_| "CLI execution thread panicked".to_string())?
+            handle.join().unwrap_or_else(|_| {
+                Err(Some(CliError::new(
+                    ErrorCode::General,
+                    "CLI execution thread panicked",
+                )))
+            })
         });
-    if let Err(err) = result {
-        eprintln!("ket error: {err}");
-        std::process::exit(1);
+    match result {
+        Ok(()) => {}
+        Err(None) => std::process::exit(cli_contract::ExitCategory::Success.exit_code()),
+        Err(Some(cli_err)) => {
+            cli_err.emit_stderr();
+            std::process::exit(cli_err.exit_code());
+        }
     }
 }
 
@@ -486,7 +693,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 payload_b64,
                 key_file,
                 store,
-                json,
             } = *args;
             let bytes = B64
                 .decode(payload_b64.trim())
@@ -501,15 +707,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 daily::signer(&ws)?
             };
             let sig = key.sign_bytes(&bytes)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "actorId": key.actor_id,
-                        "algorithm": key.algorithm,
-                        "signature": sig,
-                    })
-                );
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "actorId": key.actor_id,
+                    "algorithm": key.algorithm,
+                    "signature": sig,
+                }))?;
             } else {
                 println!("{sig}");
             }
@@ -523,6 +726,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Init(args) => {
             let InitArgs {
                 auto_install_plugins,
+                interactive,
                 offline,
                 src_dir,
                 store,
@@ -533,9 +737,11 @@ fn run(cli: Cli) -> Result<(), String> {
             } = *args;
             let store_root = store.as_ref().unwrap_or(&src_dir);
             if store_root.join(".ket/config.json").exists() {
-                return Err(
-                    "Workspace already initialized. Refusing to replace keys or policies".into(),
-                );
+                return Err(CliError::conflict(
+                    "Workspace already initialized. Refusing to replace keys or policies",
+                )
+                .with_next_step("Inspect the existing workspace with `ket status` or `ket doctor`.")
+                .into_tagged_string());
             }
             let tracks_cfg = match tracks {
                 Some(ref names) => Some(TracksConfig::from_track_names(names, true)?),
@@ -548,7 +754,8 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 InitKeyMode::Default
             };
-            let pins = plugin::init(&src_dir, store_root, auto_install_plugins, offline)?;
+            let pins =
+                plugin::init(&src_dir, store_root, auto_install_plugins, interactive, offline)?;
             let (cfg, key, kp) = ket_daemon::workspace::init_with_plugins(
                 store_root,
                 actor.as_deref(),
@@ -561,10 +768,25 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
                 ws.with_snapshot(daily::initialize)?;
             }
-            println!("Initialized ket workspace in {}", store_root.display());
-            println!("  config:  {}", cfg.display());
-            println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
-            println!("  actorId: {}", kp.actor_id);
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "storeRoot": store_root,
+                    "config": cfg,
+                    "keypair": key,
+                    "actorId": kp.actor_id,
+                    "nextSteps": [
+                        "ket status",
+                        "ket check",
+                    ],
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!("Initialized ket workspace in {}", store_root.display());
+                println!("  config:  {}", cfg.display());
+                println!("  keypair: {} (ML-DSA-87 local private key)", key.display());
+                println!("  actorId: {}", kp.actor_id);
+                println!("Next: run `ket status` to inspect the workspace or `ket check` to verify.");
+            }
         }
         Commands::Open(args) => {
             let OpenArgs {
@@ -610,12 +832,22 @@ fn run(cli: Cli) -> Result<(), String> {
                     created_at: now,
                 },
             );
-            println!(
-                "Opened local Lens at {} ({} files @ {})",
-                work_dir.display(),
-                manifest.file_hashes.len(),
-                manifest.base_frontier
-            );
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "path": work_dir,
+                    "files": manifest.file_hashes.len(),
+                    "baseFrontier": manifest.base_frontier,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Opened local Lens at {} ({} files @ {})",
+                    work_dir.display(),
+                    manifest.file_hashes.len(),
+                    manifest.base_frontier
+                );
+                println!("Next: edit files in {} and run `ket check` or `ket land`.", work_dir.display());
+            }
         }
         Commands::Land(args) => {
             let LandArgs {
@@ -627,9 +859,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 correlation,
                 key_file,
                 cert_file,
-                json,
                 unsafe_unsandboxed_witnesses,
             } = *args;
+            let as_json = cli_contract::is_json();
             let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
                 let discovered = match work_dir.as_deref() {
                     Some(dir) => daily::discover_lens_from(dir)?,
@@ -721,17 +953,51 @@ fn run(cli: Cli) -> Result<(), String> {
             })();
             match land_result {
                 Ok(report) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                        );
+                    let failure_code = match report.status {
+                        LensLandStatus::Landed => None,
+                        LensLandStatus::Superposition
+                        | LensLandStatus::CausalConflict
+                        | LensLandStatus::StructuralConflict => Some(ErrorCode::Conflict),
+                        LensLandStatus::VerificationFailed => Some(ErrorCode::VerificationFailed),
+                        LensLandStatus::DepsChanged => Some(ErrorCode::MissingDependency),
+                    };
+                    let next_steps = match report.status {
+                        LensLandStatus::Landed => Vec::new(),
+                        LensLandStatus::Superposition => vec![
+                            "Inspect competing variants with `ket diff` and resolve with `ket resolve <target> --from-lens` or `--take <N>`.".into(),
+                        ],
+                        LensLandStatus::CausalConflict | LensLandStatus::StructuralConflict => vec![
+                            "Run `ket diff` and `ket sync` to inspect and reconcile concurrent changes, then retry `ket land`.".into(),
+                        ],
+                        LensLandStatus::VerificationFailed => vec![
+                            "Fix the verification errors and re-run `ket check` before `ket land`.".into(),
+                        ],
+                        LensLandStatus::DepsChanged => vec![
+                            "Run `ket deps sync` to synchronize local dependencies, then retry `ket land`.".into(),
+                        ],
+                    };
+                    if as_json {
+                        let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                         if !report.ok {
-                            std::process::exit(1);
+                            let code = failure_code.unwrap_or(ErrorCode::General);
+                            cli_contract::enrich_negative_json_report(&mut val, code, &next_steps);
+                            cli_contract::emit_json_value(&val)?;
+                            let mut err = CliError::new(code, report.format_human())
+                                .mark_stdout_emitted();
+                            for step in next_steps {
+                                err = err.with_next_step(step);
+                            }
+                            return Err(err.into_tagged_string());
                         }
+                        cli_contract::emit_json_value(&val)?;
                     } else if !report.ok {
-                        return Err(report.format_human());
-                    } else {
+                        let code = failure_code.unwrap_or(ErrorCode::General);
+                        let mut err = CliError::new(code, report.format_human());
+                        for step in next_steps {
+                            err = err.with_next_step(step);
+                        }
+                        return Err(err.into_tagged_string());
+                    } else if !cli_contract::is_quiet() {
                         println!(
                             "Landed {} patch(es) from {} file(s) -> {}",
                             report.landed_patches.len(),
@@ -744,18 +1010,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 Err(err) => {
-                    if json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "ok": false,
-                                "status": "error",
-                                "error": err,
-                            }))
-                            .map_err(|e| e.to_string())?
-                        );
-                        std::process::exit(1);
-                    }
                     return Err(err);
                 }
             }
@@ -851,10 +1105,26 @@ fn run(cli: Cli) -> Result<(), String> {
                         )
                     })?;
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string(&stats).map_err(|e| e.to_string())?
-                );
+                if cli_contract::is_json() {
+                    cli_contract::emit_json_value(
+                        &serde_json::to_value(&stats).map_err(|e| e.to_string())?,
+                    )?;
+                } else if !cli_contract::is_quiet() {
+                    println!(
+                        "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
+                        stats.frontier,
+                        stats.new_entries,
+                        stats.pushed_entries,
+                        stats.rebased_patches,
+                        stats.superpositions,
+                        stats.conflicts
+                    );
+                    if stats.superpositions > 0 || stats.conflicts > 0 {
+                        println!(
+                            "Next: inspect conflicts with `ket status` and `ket diff`, then resolve with `ket resolve <target> --from-lens`."
+                        );
+                    }
+                }
             } else {
                 let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir)
                 {
@@ -919,13 +1189,26 @@ fn run(cli: Cli) -> Result<(), String> {
                         &ws.repo.frontier_id(),
                     )
                 })?;
-                println!(
-                    "Synced {} -> {} (updated={}, preservedLocal={})",
-                    resolved_work.display(),
-                    ws.repo.frontier_id(),
-                    updated.len(),
-                    preserved.len()
-                );
+                if cli_contract::is_json() {
+                    cli_contract::emit_json_value(&json!({
+                        "ok": true,
+                        "mode": "local",
+                        "workDir": resolved_work,
+                        "frontier": ws.repo.frontier_id(),
+                        "updatedCount": updated.len(),
+                        "preservedLocalCount": preserved.len(),
+                        "updatedFiles": updated,
+                        "preservedLocalFiles": preserved,
+                    }))?;
+                } else if !cli_contract::is_quiet() {
+                    println!(
+                        "Synced {} -> {} (updated={}, preservedLocal={})",
+                        resolved_work.display(),
+                        ws.repo.frontier_id(),
+                        updated.len(),
+                        preserved.len()
+                    );
+                }
             }
         }
         Commands::Deps(args) => {
@@ -959,9 +1242,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 store,
                 against_frontier,
                 no_against_frontier,
-                json,
                 unsafe_unsandboxed_witnesses,
             } = *args;
+            let as_json = cli_contract::is_json();
             let discovered_lens = daily::discover_lens_from(&dir)?;
             let effective_store = store.or_else(|| {
                 discovered_lens
@@ -1039,22 +1322,60 @@ fn run(cli: Cli) -> Result<(), String> {
                 let report = ws.with_snapshot(|ws| {
                     dry_check_human_lens(lens_dir, ws, actor.as_deref(), run_against_frontier)
                 })?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                    );
+                let failure_code = if report.ok {
+                    None
+                } else if report.status.as_deref() == Some("deps_changed") {
+                    Some(ErrorCode::MissingDependency)
+                } else if report.has_conflicts() {
+                    Some(ErrorCode::Conflict)
+                } else if report
+                    .verification
+                    .type_errors
+                    .iter()
+                    .any(|e| e.to_ascii_lowercase().contains("max_bytes"))
+                {
+                    Some(ErrorCode::ResourceLimit)
+                } else {
+                    Some(ErrorCode::VerificationFailed)
+                };
+                let next_steps: Vec<String> = match failure_code {
+                    None => Vec::new(),
+                    Some(ErrorCode::MissingDependency) => vec![
+                        "Run `ket deps sync` to update local dependencies, then re-run `ket check`.".into(),
+                    ],
+                    Some(ErrorCode::Conflict) => vec![
+                        "Inspect conflicts with `ket diff` and sync with `ket sync`, then re-run `ket check`.".into(),
+                    ],
+                    Some(ErrorCode::ResourceLimit) => vec![
+                        "Reduce asset size or update `ket.assets` size budgets, then re-run `ket check`.".into(),
+                    ],
+                    Some(_) => vec![
+                        "Fix the reported type or witness failures, then re-run `ket check` before `ket land`.".into(),
+                    ],
+                };
+                if as_json {
+                    let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                     if !report.ok {
-                        std::process::exit(1);
+                        let code = failure_code.unwrap_or(ErrorCode::VerificationFailed);
+                        cli_contract::enrich_negative_json_report(&mut val, code, &next_steps);
+                        cli_contract::emit_json_value(&val)?;
+                        let mut err = CliError::new(code, "ket check failed").mark_stdout_emitted();
+                        for step in next_steps {
+                            err = err.with_next_step(step);
+                        }
+                        return Err(err.into_tagged_string());
                     }
+                    cli_contract::emit_json_value(&val)?;
                     return Ok(());
                 }
-                for witness in &report.verification.witness_results {
-                    println!(
-                        "{} {}",
-                        if witness.passed { "PASS" } else { "FAIL" },
-                        witness.witness_id
-                    );
+                if !cli_contract::is_quiet() {
+                    for witness in &report.verification.witness_results {
+                        println!(
+                            "{} {}",
+                            if witness.passed { "PASS" } else { "FAIL" },
+                            witness.witness_id
+                        );
+                    }
                 }
                 if !report.ok {
                     let mut errors = report.verification.type_errors.clone();
@@ -1070,50 +1391,75 @@ fn run(cli: Cli) -> Result<(), String> {
                     if !conflicts.is_empty() {
                         errors.push(conflicts);
                     }
-                    return Err(errors.join("\n"));
-                }
-            } else {
-                if against_frontier {
-                    return Err(
-                        "No .ket workspace found for --against-frontier. Pass --src <workspace> or run inside a ket workspace."
-                            .into(),
-                    );
-                }
-                let registry = create_default_language_registry();
-                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let chunks = ket_lang::ChunkStore::open(scratch.path())?;
-                let mut project = registry.ingest_polyglot_repo_with_store(
-                    &dir,
-                    Some(&chunks),
-                    &ket_lang::StorageCodecRegistry::default(),
-                )?;
-                project.graph = project.graph.with_store_root(scratch.path());
-                ket_lang::derived::verify(
-                    &project.graph,
-                    registry.resource_registry().map(AsRef::as_ref),
-                )?;
-                let policy = ket_daemon::apply_sandbox_config(
-                    SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed),
-                    &resolved_check_cfg,
-                );
-                let result =
-                    registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "ok": result.ok,
-                            "dryRun": true,
-                            "checkedAgainstFrontier": false,
-                            "verification": result,
-                        }))
-                        .map_err(|e| e.to_string())?
-                    );
-                    if !result.ok {
-                        std::process::exit(1);
+                    let code = failure_code.unwrap_or(ErrorCode::VerificationFailed);
+                    let mut err = CliError::new(code, errors.join("\n"));
+                    for step in next_steps {
+                        err = err.with_next_step(step);
                     }
-                    return Ok(());
+                    return Err(err.into_tagged_string());
                 }
+                if !cli_contract::is_quiet() {
+                    println!("Checked {}", dir.display());
+                    if !report.files.is_empty() {
+                        println!(
+                            "Next: run `ket land -m \"<summary>\"` to land {} verified file(s).",
+                            report.files.len()
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if against_frontier {
+                return Err(CliError::missing_dependency(
+                    "No .ket workspace found for --against-frontier. Pass --src <workspace> or run inside a ket workspace.",
+                )
+                .with_next_step("Run `ket init` at the project root or pass `--src <workspace>`.")
+                .into_tagged_string());
+            }
+            let registry = create_default_language_registry();
+            let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let chunks = ket_lang::ChunkStore::open(scratch.path())?;
+            let mut project = registry.ingest_polyglot_repo_with_store(
+                &dir,
+                Some(&chunks),
+                &ket_lang::StorageCodecRegistry::default(),
+            )?;
+            project.graph = project.graph.with_store_root(scratch.path());
+            ket_lang::derived::verify(
+                &project.graph,
+                registry.resource_registry().map(AsRef::as_ref),
+            )?;
+            let policy = ket_daemon::apply_sandbox_config(
+                SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed),
+                &resolved_check_cfg,
+            );
+            let result =
+                registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
+            if as_json {
+                let mut val = json!({
+                    "ok": result.ok,
+                    "dryRun": true,
+                    "checkedAgainstFrontier": false,
+                    "verification": result,
+                });
+                if !result.ok {
+                    let next_steps = vec![
+                        "Fix the reported type or witness failures, then re-run `ket check`.".into(),
+                    ];
+                    cli_contract::enrich_negative_json_report(
+                        &mut val,
+                        ErrorCode::VerificationFailed,
+                        &next_steps,
+                    );
+                    cli_contract::emit_json_value(&val)?;
+                    return Err(CliError::verification_failed("ket check failed")
+                        .mark_stdout_emitted()
+                        .into_tagged_string());
+                }
+                cli_contract::emit_json_value(&val)?;
+                return Ok(());
+            }
+            if !cli_contract::is_quiet() {
                 for witness in &result.witness_results {
                     println!(
                         "{} {}",
@@ -1121,13 +1467,19 @@ fn run(cli: Cli) -> Result<(), String> {
                         witness.witness_id
                     );
                 }
-                if !result.ok {
-                    let mut errors = result.type_errors;
-                    errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
-                    return Err(errors.join("\n"));
-                }
             }
-            println!("Checked {}", dir.display());
+            if !result.ok {
+                let mut errors = result.type_errors;
+                errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
+                return Err(CliError::verification_failed(errors.join("\n"))
+                    .with_next_step(
+                        "Fix the reported type or witness failures, then re-run `ket check`.",
+                    )
+                    .into_tagged_string());
+            }
+            if !cli_contract::is_quiet() {
+                println!("Checked {}", dir.display());
+            }
         }
         Commands::Daily(command) => return daily::run(*command),
         Commands::Ingest { dir } => {

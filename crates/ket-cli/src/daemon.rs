@@ -207,6 +207,10 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
 }
 
 impl Options {
+    pub(super) const fn is_logs(&self) -> bool {
+        matches!(self.action, Action::Logs)
+    }
+
     pub(super) fn run(self) -> Result<(), String> {
         if let Action::Start(opts) = self.action {
             return opts.run();
@@ -214,11 +218,27 @@ impl Options {
         let (src, root) = context()?;
         match self.action {
             Action::Start(_) => unreachable!(),
-            Action::Logs => print!(
-                "{}",
-                fs::read_to_string(root.join(".ket/daemon.log"))
-                    .map_err(|e| format!("Read daemon log: {e}"))?
-            ),
+            Action::Logs => {
+                let contents = fs::read_to_string(root.join(".ket/daemon.log"))
+                    .map_err(|e| format!("Read daemon log: {e}"))?;
+                if crate::cli_contract::is_jsonl() {
+                    for (idx, line) in contents.lines().enumerate() {
+                        crate::cli_contract::emit_jsonl_value(&serde_json::json!({
+                            "type": "log",
+                            "lineNumber": idx + 1,
+                            "line": line,
+                        }))?;
+                    }
+                } else if crate::cli_contract::is_json() {
+                    let lines: Vec<&str> = contents.lines().collect();
+                    crate::cli_contract::emit_json_value(&serde_json::json!({
+                        "ok": true,
+                        "lines": lines,
+                    }))?;
+                } else {
+                    print!("{contents}");
+                }
+            }
             Action::Ui => {
                 let client = background(&src, &root, None)?;
                 let token = client.token_for(client.addr()).unwrap();
@@ -230,17 +250,45 @@ impl Options {
                         write!(encoded, "%{b:02X}").unwrap();
                     }
                 }
-                println!("{}/#token={encoded}", client.addr());
+                let url = format!("{}/#token={encoded}", client.addr());
+                if crate::cli_contract::is_json() {
+                    crate::cli_contract::emit_json_value(&serde_json::json!({
+                        "ok": true,
+                        "url": url,
+                    }))?;
+                } else {
+                    println!("{url}");
+                }
             }
             Action::Status => match DaemonClient::discover(&root)? {
                 Some(client) => {
                     client.ping()?;
-                    println!("Running at {}", client.addr());
+                    if crate::cli_contract::is_json() {
+                        crate::cli_contract::emit_json_value(&serde_json::json!({
+                            "ok": true,
+                            "running": true,
+                            "addr": client.addr(),
+                        }))?;
+                    } else if !crate::cli_contract::is_quiet() {
+                        println!("Running at {}", client.addr());
+                    }
                 }
-                None => println!("Stopped"),
+                None => {
+                    if crate::cli_contract::is_json() {
+                        crate::cli_contract::emit_json_value(&serde_json::json!({
+                            "ok": true,
+                            "running": false,
+                            "addr": null,
+                        }))?;
+                    } else if !crate::cli_contract::is_quiet() {
+                        println!("Stopped");
+                    }
+                }
             },
             Action::Stop => {
+                let mut was_running = false;
                 if let Some(client) = DaemonClient::discover(&root)? {
+                    was_running = true;
                     client.shutdown()?;
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let lock = File::options()
@@ -260,7 +308,15 @@ impl Options {
                         std::thread::sleep(Duration::from_millis(40));
                     }
                 }
-                println!("Stopped");
+                if crate::cli_contract::is_json() {
+                    crate::cli_contract::emit_json_value(&serde_json::json!({
+                        "ok": true,
+                        "stopped": true,
+                        "wasRunning": was_running,
+                    }))?;
+                } else if !crate::cli_contract::is_quiet() {
+                    println!("Stopped");
+                }
             }
         }
         Ok(())
@@ -273,7 +329,16 @@ impl Start {
             daily::resolve_workspace_context(self.src_dir.clone(), self.store.clone())?;
         let root = store.as_deref().unwrap_or(&src);
         if !self.foreground && !self.managed {
-            println!("Running at {}", background(&src, root, Some(&self))?.addr());
+            let addr = background(&src, root, Some(&self))?.addr().to_owned();
+            if crate::cli_contract::is_json() {
+                crate::cli_contract::emit_json_value(&serde_json::json!({
+                    "ok": true,
+                    "running": true,
+                    "addr": addr,
+                }))?;
+            } else if !crate::cli_contract::is_quiet() {
+                println!("Running at {addr}");
+            }
             return Ok(());
         }
         let mut flag_overrides = Vec::new();

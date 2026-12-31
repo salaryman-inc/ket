@@ -1,9 +1,11 @@
+use crate::cli_contract::{self, OutputMode};
 use clap::Args;
 use ket_daemon::server::DaemonClient;
 use ket_daemon::{
     human_lens_status, refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer,
     McpProfile,
 };
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -90,7 +92,15 @@ fn parse_sse_signal(event_name: &str, data: &str) -> (Option<u64>, Option<SseSig
             }
             "upstream.frontier" => {
                 if let Some(frontier) = env.payload["frontier"].as_str() {
-                    eprintln!("Origin frontier {frontier:?} available. Run ket sync to reconcile.");
+                    if cli_contract::is_jsonl() {
+                        let _ = cli_contract::emit_jsonl_value(&json!({
+                            "type": "origin_frontier",
+                            "frontier": frontier,
+                            "nextSteps": ["ket sync"],
+                        }));
+                    } else if !cli_contract::is_quiet() {
+                        eprintln!("Origin frontier {frontier:?} available. Run ket sync to reconcile.");
+                    }
                 }
                 None
             }
@@ -305,13 +315,28 @@ impl Watch {
                     work_dir,
                     &state.frontier,
                 )?;
-                println!(
-                    "Synced {} (updated={}, preservedLocal={})",
-                    state.frontier,
-                    updated.len(),
-                    preserved.len()
-                );
-                let _ = io::stdout().flush();
+                match cli_contract::output_mode() {
+                    OutputMode::Jsonl => {
+                        cli_contract::emit_jsonl_value(&json!({
+                            "type": "sync",
+                            "frontier": state.frontier,
+                            "updatedCount": updated.len(),
+                            "preservedLocalCount": preserved.len(),
+                            "updatedFiles": updated,
+                            "preservedLocalFiles": preserved,
+                        }))?;
+                    }
+                    OutputMode::Json | OutputMode::Quiet => {}
+                    OutputMode::Human => {
+                        println!(
+                            "Synced {} (updated={}, preservedLocal={})",
+                            state.frontier,
+                            updated.len(),
+                            preserved.len()
+                        );
+                        let _ = io::stdout().flush();
+                    }
+                }
                 status = human_lens_status(work_dir)?;
             }
             if self.sync {
@@ -332,23 +357,71 @@ impl Watch {
                 }
             }
             let ((base, dirty), head) = &current;
-            println!(
-                "Lens {base}, Frontier {head}, local changes={}",
-                dirty.len()
-            );
-            for path in dirty.keys() {
-                println!("  {path}");
+            let dirty_files: Vec<&str> = dirty.keys().map(String::as_str).collect();
+            let incoming_available = base != head;
+            let next_steps: Vec<&str> = if incoming_available {
+                vec!["ket sync", "ket watch --sync"]
+            } else {
+                Vec::new()
+            };
+            match cli_contract::output_mode() {
+                OutputMode::Json => {
+                    cli_contract::emit_json_value(&json!({
+                        "ok": true,
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    }))?;
+                }
+                OutputMode::Jsonl => {
+                    cli_contract::emit_jsonl_value(&json!({
+                        "type": "snapshot",
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    }))?;
+                }
+                OutputMode::Quiet => {
+                    if !dirty_files.is_empty() || incoming_available {
+                        println!("{base}\t{head}\t{}", dirty_files.len());
+                        let _ = io::stdout().flush();
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Lens {base}, Frontier {head}, local changes={}",
+                        dirty.len()
+                    );
+                    for path in dirty.keys() {
+                        println!("  {path}");
+                    }
+                    if incoming_available {
+                        println!("Incoming changes available. Run ket sync or watch with --sync.");
+                    }
+                    let _ = io::stdout().flush();
+                }
             }
-            if base != head {
-                println!("Incoming changes available. Run ket sync or watch with --sync.");
-            }
-            let _ = io::stdout().flush();
             state.previous = Some(current);
         }
         Ok(())
     }
 
     pub(super) fn run(&self) -> Result<(), String> {
+        if cli_contract::is_json() && !self.once {
+            return Err(cli_contract::CliError::invalid_invocation(
+                "--json with continuous `ket watch` would emit multiple documents",
+            )
+            .with_next_step(
+                "Use `ket watch --jsonl` for streaming events or `ket watch --once --json` for a single snapshot.",
+            )
+            .into_tagged_string());
+        }
         let (src_dir, work_dir, store) = self.resolve_targets()?;
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
         crate::daemon::ensure(&src_dir, &store_root)?;
