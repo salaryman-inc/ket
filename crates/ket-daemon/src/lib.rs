@@ -1,3 +1,6 @@
+mod config_policy;
+pub use config_policy::lifecycle_policy_from_report;
+pub use ket_workspace::{apply_sandbox_config, EffectiveSandboxCaps};
 pub use ket_workspace::{
     advisory, engine, gc, git, log_pack, object_store, plugins, range, releases, remote, security,
     verifier,
@@ -55,6 +58,9 @@ pub use ket_workspace::{
     init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
     init_ket_workspace_with_options, land_human_lens, land_human_lens_detailed,
     land_human_lens_with_transport, list_upload_leases, load_lens_conflicts_sidecar,
+    compute_lens_drift, compute_remote_freshness, RemoteFreshnessReport,
+    ObservedUpstreamFrontier, LensDriftReport, LensDriftState,
+    RemoteFreshnessState, RemoteEndpointFreshness,
     load_lens_reads, load_lens_registry, load_pinned_release_trust_roots, open_agent_lens,
     open_human_lens, open_human_lens_with_mode, open_lens_for_actor, open_raw_lens,
     pin_provenance_bundle_for_gc, pin_release_attestation_for_gc, record_lens_file_read,

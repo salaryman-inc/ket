@@ -1,6 +1,6 @@
 mod dispatch;
 
-use crate::{daily, parse_profile, unsafe_unsandboxed_env_enabled, KetWorkspaceServer};
+use crate::{daily, parse_profile, KetWorkspaceServer};
 use dispatch::{
     run_dispatch_loop, DispatchConfig, OutboundHub, ProxyTransport, DEFAULT_MAX_CONCURRENT_READS,
     DEFAULT_MAX_OUTBOUND_BYTES, DEFAULT_MAX_OUTBOUND_MESSAGES, DEFAULT_MAX_QUEUED_REQUESTS,
@@ -70,8 +70,8 @@ pub(super) struct Options {
     #[arg(long)]
     store: Option<PathBuf>,
     /// MCP tool profile for embedded foreground execution (`agent` or `full`)
-    #[arg(long, value_parser = ["agent", "full"], default_value = "full")]
-    profile: String,
+    #[arg(long, value_parser = ["agent", "full"])]
+    profile: Option<String>,
     /// Optional total evictable workspace cache byte budget for embedded foreground execution (e.g. `16MiB`)
     #[arg(long)]
     cache_budget_bytes: Option<String>,
@@ -153,8 +153,8 @@ pub(super) struct ServeOptions {
     src_dir: PathBuf,
     #[arg(long)]
     store: Option<PathBuf>,
-    #[arg(long, value_parser = ["agent", "full"], default_value = "full")]
-    profile: String,
+    #[arg(long, value_parser = ["agent", "full"])]
+    profile: Option<String>,
     /// Backend selection: `embedded` (default, in-process stdio only), `auto` (delegate to active daemon when signed), or `service` (require active daemon)
     #[arg(long, value_parser = ["embedded", "foreground", "standalone", "auto", "service", "daemon"])]
     backend: Option<String>,
@@ -530,21 +530,62 @@ impl ProxyTransport for ForegroundSessionTransport {
 fn open_foreground_workspace(
     src: &Path,
     store: Option<PathBuf>,
-    profile: &str,
+    profile: Option<&str>,
     cache_budget_bytes: Option<&str>,
     unsafe_unsandboxed_witnesses: bool,
 ) -> Result<KetWorkspaceServer, String> {
-    let mut ws = KetWorkspaceServer::new(src, store, parse_profile(profile))?
-        .with_unsafe_unsandboxed_witnesses(
-            unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-        );
-    if let Some(raw_budget) = cache_budget_bytes {
-        let bytes = ket_core::parse_byte_size_str(raw_budget)
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
-        ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
-            bytes,
+    let mut flag_overrides = Vec::new();
+    if let Some(p) = profile {
+        flag_overrides.push((
+            "mcp.profile".to_string(),
+            "--profile".to_string(),
+            ket_core::ConfigValue::String(p.to_owned()),
         ));
+    }
+    if let Some(raw_budget) = cache_budget_bytes {
+        let bytes = ket_core::parse_byte_size_str(raw_budget).ok_or_else(|| {
+            format!("Invalid --cache-budget-bytes value '{raw_budget}'")
+        })?;
+        flag_overrides.push((
+            "cache.totalBudgetBytes".to_string(),
+            "--cache-budget-bytes".to_string(),
+            ket_core::ConfigValue::U64(bytes),
+        ));
+    }
+    if unsafe_unsandboxed_witnesses {
+        flag_overrides.push((
+            "sandbox.allowUnsandboxed".to_string(),
+            "--unsafe-unsandboxed-witnesses".to_string(),
+            ket_core::ConfigValue::Bool(true),
+        ));
+    }
+    let cfg_paths = ket_core::ConfigPaths::discover(Some(store.as_deref().unwrap_or(src)), None, |k| {
+        std::env::var(k).ok()
+    });
+    let resolved_cfg = ket_core::resolve_config_strict(&cfg_paths, &flag_overrides)?;
+    let effective_profile = resolved_cfg
+        .value("mcp.profile")
+        .and_then(ket_core::ConfigValue::as_str)
+        .unwrap_or("full");
+    let effective_unsandboxed = resolved_cfg
+        .value("sandbox.allowUnsandboxed")
+        .and_then(ket_core::ConfigValue::as_bool)
+        .unwrap_or(false);
+    let mut ws = KetWorkspaceServer::new(src, store, parse_profile(effective_profile))?
+        .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+    ws.set_config_flag_overrides(flag_overrides);
+    if let Some(setting) = resolved_cfg.get("cache.totalBudgetBytes") {
+        if setting.effective_scope != ket_core::ConfigScope::Default {
+            if let Some(bytes) = setting
+                .effective_value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+            {
+                ws.set_cache_budgets(
+                    ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(bytes),
+                );
+            }
+        }
     }
     Ok(ws)
 }
@@ -731,7 +772,7 @@ impl Options {
                 let ws = open_foreground_workspace(
                     &src,
                     store,
-                    &self.profile,
+                    self.profile.as_deref(),
                     self.cache_budget_bytes.as_deref(),
                     self.unsafe_unsandboxed_witnesses,
                 )?;
@@ -745,7 +786,7 @@ impl Options {
                 let ws = open_foreground_workspace(
                     &src,
                     store,
-                    &self.profile,
+                    self.profile.as_deref(),
                     self.cache_budget_bytes.as_deref(),
                     self.unsafe_unsandboxed_witnesses,
                 )?;
@@ -831,7 +872,7 @@ impl ServeOptions {
                 let ws = open_foreground_workspace(
                     &self.src_dir,
                     self.store,
-                    &self.profile,
+                    self.profile.as_deref(),
                     self.cache_budget_bytes.as_deref(),
                     self.unsafe_unsandboxed_witnesses,
                 )?;
@@ -848,7 +889,7 @@ impl ServeOptions {
                 let ws = open_foreground_workspace(
                     &self.src_dir,
                     self.store,
-                    &self.profile,
+                    self.profile.as_deref(),
                     self.cache_budget_bytes.as_deref(),
                     self.unsafe_unsandboxed_witnesses,
                 )?;
