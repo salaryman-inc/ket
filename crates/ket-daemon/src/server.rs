@@ -13,8 +13,9 @@ mod upstream;
 
 pub use descriptor::{
     DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
-    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest,
-    DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSignerCallback,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    RemoteSignRequest, RemoteSignResponse,
 };
 pub use http::KetHttpDaemon;
 pub use lifecycle::{

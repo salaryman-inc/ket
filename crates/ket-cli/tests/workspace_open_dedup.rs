@@ -1,18 +1,26 @@
-use ket_daemon::server::{DaemonClient, DaemonSyncWorktreeRequest};
+use ket_crypto::{
+    ActorKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy, RepoCapabilityOverride,
+};
+use ket_daemon::server::{DaemonClient, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest};
 use ket_daemon::{
     DaemonLandPrepareRequest, KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile,
 };
+use ket_server::{
+    Ed25519OidcSigner, KetServerConfig, KetServerHandle, OidcIssueRequest, OidcIssueResponse,
+    OidcProviderConfig, OidcProviderKind, StaticJwksProvider,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct DisposableRepo {
     _temp: tempfile::TempDir,
@@ -812,4 +820,576 @@ fn warm_service_clean_auto_merge_land_uses_zero_cli_opens() {
     assert!(merged.contains("line4-from-b"), "{merged}");
     let manifest = LocalLensManifest::load(&lens_b).unwrap();
     assert_ne!(manifest.base_frontier, "F0");
+}
+
+struct RecordingDaemonProxy {
+    proxy_addr: String,
+    recorded_remote_sync_bodies: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RecordingDaemonProxy {
+    fn start(real_addr: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let proxy_addr = format!("http://{local_addr}");
+        let recorded: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let upstream_host_port = real_addr
+            .strip_prefix("http://")
+            .unwrap()
+            .to_string();
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut client_stream) = stream else {
+                    continue;
+                };
+                let _ = client_stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = client_stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let Some((method, path, headers, body)) = read_http_request(&mut client_stream)
+                else {
+                    continue;
+                };
+                if method == "POST" && path == "/api/remote/sync" {
+                    recorded_srv
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&body).into_owned());
+                }
+                let Ok(mut upstream) = TcpStream::connect(&upstream_host_port) else {
+                    continue;
+                };
+                let _ = upstream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
+                let mut forwarded = format!("{method} {path} HTTP/1.1\r\n");
+                let _ = write!(forwarded, "Host: {upstream_host_port}\r\n");
+                for (k, v) in headers {
+                    let lower = k.to_ascii_lowercase();
+                    if lower == "host" || lower == "connection" || lower == "content-length" {
+                        continue;
+                    }
+                    let _ = write!(forwarded, "{k}: {v}\r\n");
+                }
+                let _ = write!(forwarded, "Content-Length: {}\r\n", body.len());
+                forwarded.push_str("Connection: close\r\n\r\n");
+                if upstream.write_all(forwarded.as_bytes()).is_err()
+                    || upstream.write_all(&body).is_err()
+                    || upstream.flush().is_err()
+                {
+                    continue;
+                }
+                let mut resp = Vec::new();
+                let _ = upstream.read_to_end(&mut resp);
+                let _ = client_stream.write_all(&resp);
+                let _ = client_stream.flush();
+            }
+        });
+
+        Self {
+            proxy_addr,
+            recorded_remote_sync_bodies: recorded,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RecordingDaemonProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(addr) = self.proxy_addr.strip_prefix("http://") {
+            let _ = TcpStream::connect(addr);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+type ParsedHttpRequest = (String, String, Vec<(String, String)>, Vec<u8>);
+
+fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.push((key, val));
+        }
+    }
+    let body_start = header_end + 4;
+    let mut body = Vec::with_capacity(content_length);
+    body.extend_from_slice(&buf[body_start..buf.len().min(body_start + content_length)]);
+    while body.len() < content_length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        let take = (content_length - body.len()).min(n);
+        body.extend_from_slice(&chunk[..take]);
+    }
+    Some((method, path, headers, body))
+}
+
+#[test]
+fn warm_service_remote_sync_keeps_private_keys_client_side_for_pop_sync_head_and_reconcile() {
+    let srv_dir = tempfile::tempdir().unwrap();
+    let idp = Ed25519OidcSigner::generate("ket-test-kid").unwrap();
+    let provider = OidcProviderConfig {
+        allowed_subjects: None,
+        provider_id: "test-oidc".to_string(),
+        issuer: "https://idp.test.local".to_string(),
+        audience: "ket-server".to_string(),
+        kind: OidcProviderKind::GenericOidc,
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy::operator_full(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/sync-app".to_string()],
+        allowed_repository_owner_ids: Vec::new(),
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: Vec::new(),
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(idp.jwks())),
+    };
+    let mut srv_cfg =
+        KetServerConfig::local(srv_dir.path(), "127.0.0.1:0", "dedup-admin").unwrap();
+    srv_cfg.oidc_providers = vec![provider];
+    let mut server = KetServerHandle::start(srv_cfg).unwrap();
+    server
+        .manager
+        .create_or_update_org(
+            "acme",
+            "Acme",
+            OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("acme", "sync-app", RepoCapabilityOverride::default())
+        .unwrap();
+    let remote_url = format!("{}/v1/repos/acme/sync-app", server.addr);
+
+    let repo = DisposableRepo::new();
+    let server_ca_pub = server.manager.ca.ca_public_key();
+    let server_ca_path = repo.root.parent().unwrap().join("server-ca.pub.json");
+    fs::write(
+        &server_ca_path,
+        serde_json::to_vec_pretty(&server_ca_pub).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut ws = repo.server();
+        ws.add_trusted_ca(&server_ca_pub);
+        ws.persist_all().unwrap();
+    }
+
+    let ci_key = ActorKeyPair::generate("oidc:ci-sync-bot").unwrap();
+    let ci_priv = ci_key.private_key_b64.clone().unwrap();
+    let alice_priv = repo.server().local_signer().unwrap().private_key_b64.unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let jwt = idp
+        .sign_jwt(&serde_json::json!({
+            "iss": "https://idp.test.local",
+            "aud": "ket-server",
+            "sub": "ci-sync-bot",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let issued: OidcIssueResponse = ureq::post(format!("{}/v1/ca/issue", server.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt,
+            subject_public_key_b64: ci_key.public_key_b64.clone(),
+            org: "acme".to_string(),
+            repo: "sync-app".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                allowed_modules: vec!["*".to_string()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap()
+        .body_mut()
+        .read_json()
+        .unwrap();
+    let ci_actor_id = issued.cert.actor_id.clone();
+    let ci_key_for_cert = ActorKeyPair {
+        actor_id: ci_actor_id.clone(),
+        algorithm: ci_key.algorithm.clone(),
+        public_key_b64: ci_key.public_key_b64.clone(),
+        private_key_b64: Some(ci_priv.clone()),
+    };
+    let ci_cert_path = repo.root.parent().unwrap().join("ci-sync.cert.json");
+    let ci_key_path = repo.root.parent().unwrap().join("ci-sync.key.json");
+    fs::write(
+        &ci_cert_path,
+        serde_json::to_vec_pretty(&issued.cert).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &ci_key_path,
+        serde_json::to_vec_pretty(&ci_key_for_cert).unwrap(),
+    )
+    .unwrap();
+
+    let alice_cfg: Value =
+        serde_json::from_slice(&fs::read(repo.root.join(".ket/config.json")).unwrap()).unwrap();
+    let alice_pk = alice_cfg["publicKeys"]["alice"].as_str().unwrap().to_string();
+    server
+        .manager
+        .enroll_repo_actor("acme", "sync-app", "alice", &alice_pk, None)
+        .unwrap();
+    server
+        .manager
+        .enroll_repo_actor("acme", "sync-app", &ci_actor_id, &ci_key.public_key_b64, None)
+        .unwrap();
+    {
+        let mut ws = repo.server();
+        ws.keys
+            .register_public_key(&ci_actor_id, &ci_key.public_key_b64);
+        ws.policies
+            .insert(ci_actor_id.clone(), CapabilityPolicy::operator_full());
+        ws.persist_all().unwrap();
+    }
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 10\n",
+    )
+    .unwrap();
+    repo.ok_profiled(&repo.root, &["land", "-m", "initial hosted edit"]);
+    repo.ok_profiled(&repo.root, &["daemon", "start"]);
+
+    let real_desc_bytes = fs::read(repo.root.join(".ket/daemon.json")).unwrap();
+    let real_desc: Value = serde_json::from_slice(&real_desc_bytes).unwrap();
+    let real_addr = real_desc["addr"].as_str().unwrap().to_string();
+    let real_token = real_desc["token"].as_str().unwrap().to_string();
+    let proxy = RecordingDaemonProxy::start(&real_addr);
+
+    let mut proxied_desc = real_desc;
+    proxied_desc["addr"] = Value::String(proxy.proxy_addr.clone());
+    fs::write(
+        repo.root.join(".ket/daemon.json"),
+        serde_json::to_vec_pretty(&proxied_desc).unwrap(),
+    )
+    .unwrap();
+
+    let fetch_real_metrics = || -> Value {
+        ureq::get(format!("{real_addr}/api/metrics"))
+            .header("Authorization", format!("Bearer {real_token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    };
+    let counts_before = daemon_open_counts(&fetch_real_metrics());
+    assert_eq!(counts_before, (1, 0, 1));
+
+    let (push_out, push_spans) = repo.ok_profiled(
+        &repo.root,
+        &[
+            "sync",
+            "--remote",
+            &remote_url,
+            "--cert",
+            ci_cert_path.to_str().unwrap(),
+            "--key",
+            ci_key_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let push_json: Value = serde_json::from_str(&push_out).unwrap();
+    assert_eq!(push_json["frontier"], "F1", "{push_json}");
+    assert_eq!(push_json["pushed_entries"], 1, "{push_json}");
+    assert_eq!(
+        workspace_load_counts(&push_spans),
+        (0, 0),
+        "warm hosted sync with --cert/--key must open 0 workspaces in CLI: {push_spans:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&fetch_real_metrics()),
+        counts_before,
+        "warm hosted sync must trigger 0 daemon opens/reloads"
+    );
+
+    let peer_dir = repo.root.parent().unwrap().join("peer-hosted");
+    let peer_home = repo.root.parent().unwrap().join("peer-hosted-home");
+    let bob_token = server
+        .manager
+        .issue_tenant_token("acme", "sync-app", "bob", true)
+        .unwrap();
+    let alice_pub_path = repo.root.parent().unwrap().join("alice-hosted.pub.json");
+    fs::write(
+        &alice_pub_path,
+        serde_json::to_vec_pretty(&ActorKeyPair {
+            actor_id: "alice".to_string(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: alice_pk,
+            private_key_b64: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let clone_out = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(repo.root.parent().unwrap())
+        .env("KET_HOME", &peer_home)
+        .env("KET_REMOTE_TOKEN", &bob_token)
+        .env_remove("KET_SIGNING_KEY")
+        .args([
+            "clone",
+            &remote_url,
+            peer_dir.to_str().unwrap(),
+            "--actor",
+            "bob",
+            "--trusted-key",
+            alice_pub_path.to_str().unwrap(),
+            "--trusted-ca",
+            server_ca_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clone_out.status.success(),
+        "peer clone failed: {}",
+        String::from_utf8_lossy(&clone_out.stderr)
+    );
+    let bob_cfg: Value =
+        serde_json::from_slice(&fs::read(peer_dir.join(".ket/config.json")).unwrap()).unwrap();
+    let bob_pk = bob_cfg["publicKeys"]["bob"].as_str().unwrap().to_string();
+    server
+        .manager
+        .enroll_repo_actor("acme", "sync-app", "bob", &bob_pk, None)
+        .unwrap();
+    let bob_pub_path = repo.root.parent().unwrap().join("bob-hosted.pub.json");
+    fs::write(
+        &bob_pub_path,
+        serde_json::to_vec_pretty(&ActorKeyPair {
+            actor_id: "bob".to_string(),
+            algorithm: "ML-DSA-87".to_string(),
+            public_key_b64: bob_pk,
+            private_key_b64: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        peer_dir.join("notes.txt"),
+        "line1\nline2\nline3\nline4-from-bob\n",
+    )
+    .unwrap();
+    let bob_land = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&peer_dir)
+        .env("KET_HOME", &peer_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args(["land", "-m", "bob disjoint hosted edit"])
+        .output()
+        .unwrap();
+    assert!(
+        bob_land.status.success(),
+        "bob land failed: {}",
+        String::from_utf8_lossy(&bob_land.stderr)
+    );
+    let bob_sync = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&peer_dir)
+        .env("KET_HOME", &peer_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args(["sync", "--remote", &remote_url, "--token", &bob_token])
+        .output()
+        .unwrap();
+    assert!(
+        bob_sync.status.success(),
+        "bob push failed: {}",
+        String::from_utf8_lossy(&bob_sync.stderr)
+    );
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 200\n",
+    )
+    .unwrap();
+    let (land_out, land_spans) =
+        repo.ok_profiled(&repo.root, &["land", "-m", "alice diverged edit"]);
+    assert!(land_out.contains("-> F2"), "{land_out}");
+    assert_eq!(workspace_load_counts(&land_spans), (0, 0));
+
+    let (reconcile_out, reconcile_spans) = repo.ok_profiled(
+        &repo.root,
+        &[
+            "sync",
+            "--remote",
+            &remote_url,
+            "--cert",
+            ci_cert_path.to_str().unwrap(),
+            "--key",
+            ci_key_path.to_str().unwrap(),
+            "--trusted-key",
+            bob_pub_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let reconcile_json: Value = serde_json::from_str(&reconcile_out).unwrap();
+    assert_eq!(reconcile_json["rebased_patches"], 1, "{reconcile_json}");
+    assert_eq!(reconcile_json["pushed_entries"], 1, "{reconcile_json}");
+    assert_eq!(
+        workspace_load_counts(&reconcile_spans),
+        (0, 0),
+        "warm diverged reconcile sync must open 0 workspaces in CLI: {reconcile_spans:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&fetch_real_metrics()),
+        counts_before,
+        "warm diverged reconcile sync must trigger 0 daemon opens/reloads"
+    );
+
+    let missing_key_out = repo.run_profiled(
+        &repo.root,
+        &[
+            "sync",
+            "--remote",
+            &remote_url,
+            "--cert",
+            ci_cert_path.to_str().unwrap(),
+        ],
+    );
+    assert!(!missing_key_out.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_key_out.stderr);
+    assert!(
+        missing_stderr.contains("proof-of-possession"),
+        "missing --key must fail with explicit PoP error: {missing_stderr}"
+    );
+    assert_eq!(
+        workspace_load_counts(&parse_profile_spans(&missing_key_out.stderr)),
+        (0, 0)
+    );
+
+    let wrong_key = ActorKeyPair::generate("wrong-actor").unwrap();
+    let wrong_key_path = repo.root.parent().unwrap().join("wrong.key.json");
+    fs::write(
+        &wrong_key_path,
+        serde_json::to_vec_pretty(&wrong_key).unwrap(),
+    )
+    .unwrap();
+    let mismatch_out = repo.run_profiled(
+        &repo.root,
+        &[
+            "sync",
+            "--remote",
+            &remote_url,
+            "--cert",
+            ci_cert_path.to_str().unwrap(),
+            "--key",
+            wrong_key_path.to_str().unwrap(),
+        ],
+    );
+    assert!(!mismatch_out.status.success());
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_out.stderr);
+    assert!(
+        mismatch_stderr.contains("subjectPublicKeyB64"),
+        "mismatched --key must fail locally: {mismatch_stderr}"
+    );
+    assert_eq!(
+        workspace_load_counts(&parse_profile_spans(&mismatch_out.stderr)),
+        (0, 0)
+    );
+
+    let bodies = proxy.recorded_remote_sync_bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        2,
+        "only the 2 valid remote sync calls should reach POST /api/remote/sync; invalid credential calls must fail locally"
+    );
+    for raw_body in &bodies {
+        assert!(
+            !raw_body.contains("privateKeyB64")
+                && !raw_body.contains("private_key_b64")
+                && !raw_body.contains("certKey")
+                && !raw_body.contains("cert_key")
+                && !raw_body.contains(&ci_priv)
+                && !raw_body.contains(&alice_priv),
+            "raw POST /api/remote/sync IPC payload must never contain private key material: {raw_body}"
+        );
+        let parsed: Value = serde_json::from_str(raw_body).unwrap();
+        assert!(parsed["signerCallback"]["addr"].is_string(), "{parsed}");
+        assert!(parsed["signerCallback"]["token"].is_string(), "{parsed}");
+        assert_eq!(parsed["signerPublicKey"]["actorId"], ci_actor_id);
+        assert!(parsed["signerPublicKey"].get("privateKeyB64").is_none());
+        assert!(parsed["auth"]["cert"].is_object());
+    }
+
+    fs::write(repo.root.join(".ket/daemon.json"), &real_desc_bytes).unwrap();
+    let real_client = DaemonClient::discover(&repo.root).unwrap().unwrap();
+    let leaked_signer_err = real_client
+        .remote_sync(&DaemonRemoteSyncRequest {
+            remote: remote_url.clone(),
+            max_retries: 1,
+            work_dir: None,
+            trusted_keys: Vec::new(),
+            trusted_cas: Vec::new(),
+            auth: None,
+            signer_public_key: Some(ci_key_for_cert.clone()),
+            signer_callback: None,
+        })
+        .unwrap_err();
+    assert!(
+        leaked_signer_err.contains("Private key material must never be sent to the daemon"),
+        "daemon must reject private key in signerPublicKey: {leaked_signer_err}"
+    );
+    let leaked_trusted_err = real_client
+        .remote_sync(&DaemonRemoteSyncRequest {
+            remote: remote_url,
+            max_retries: 1,
+            work_dir: None,
+            trusted_keys: vec![ci_key_for_cert],
+            trusted_cas: Vec::new(),
+            auth: None,
+            signer_public_key: None,
+            signer_callback: None,
+        })
+        .unwrap_err();
+    assert!(
+        leaked_trusted_err.contains("Private key material must never be sent to the daemon"),
+        "daemon must reject private key in trustedKeys: {leaked_trusted_err}"
+    );
+
+    assert_eq!(
+        daemon_open_counts(&fetch_real_metrics()),
+        counts_before,
+        "all warm sync and rejected IPC calls must preserve 0 daemon open/reload delta"
+    );
+    server.stop();
 }

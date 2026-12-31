@@ -71,6 +71,10 @@ pub struct DaemonSyncWorktreeResponse {
 }
 
 /// Serializable loopback authentication parameters for `POST /api/remote/sync`.
+///
+/// Never carries raw private signing keys; `X-Ket-Cert` proof-of-possession,
+/// `SyncHead`, and reconciled patch signatures stay strictly client-side via
+/// [`DaemonSignerCallback`].
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonRemoteAuth {
@@ -78,8 +82,6 @@ pub struct DaemonRemoteAuth {
     pub bearer_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert: Option<ShortLivedCert>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_key: Option<ActorKeyPair>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cert_chain: Vec<ShortLivedCert>,
 }
@@ -89,20 +91,8 @@ impl std::fmt::Debug for DaemonRemoteAuth {
         f.debug_struct("DaemonRemoteAuth")
             .field("has_bearer_token", &self.bearer_token.is_some())
             .field("has_cert", &self.cert.is_some())
-            .field("has_cert_key", &self.cert_key.is_some())
             .field("cert_chain_len", &self.cert_chain.len())
             .finish()
-    }
-}
-
-impl From<RemoteAuth> for DaemonRemoteAuth {
-    fn from(auth: RemoteAuth) -> Self {
-        Self {
-            bearer_token: auth.bearer_token,
-            cert: auth.cert,
-            cert_key: auth.cert_key,
-            cert_chain: auth.cert_chain,
-        }
     }
 }
 
@@ -111,10 +101,56 @@ impl From<DaemonRemoteAuth> for RemoteAuth {
         Self {
             bearer_token: auth.bearer_token,
             cert: auth.cert,
-            cert_key: auth.cert_key,
+            cert_key: None,
             cert_chain: auth.cert_chain,
         }
     }
+}
+
+/// Ephemeral loopback signing callback endpoint hosted by the CLI during a single
+/// warm-service `POST /api/remote/sync` request so private keys never leave the client.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSignerCallback {
+    pub addr: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for DaemonSignerCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonSignerCallback")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Typed signing challenge sent by the daemon to the CLI's ephemeral [`DaemonSignerCallback`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteSignRequest {
+    /// Sign an `X-Ket-Cert` HTTP proof-of-possession header for a remote sync request.
+    HttpPop {
+        method: String,
+        #[serde(rename = "pathAndQuery")]
+        path_and_query: String,
+        #[serde(rename = "bodySha384")]
+        body_sha384: String,
+        #[serde(rename = "certId")]
+        cert_id: String,
+        timestamp: u64,
+        nonce: String,
+    },
+    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest for remote push.
+    SyncHead { manifest: String },
+    /// Sign an algebraically reconciled [`CausalPatch`] during a diverged remote pull.
+    ReconciledPatch { patch: Box<CausalPatch> },
+}
+
+/// Signed ML-DSA-87 signature returned by the CLI's ephemeral [`DaemonSignerCallback`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteSignResponse {
+    pub signature: String,
 }
 
 /// Request payload for `POST /api/remote/sync`.
@@ -131,6 +167,10 @@ pub struct DaemonRemoteSyncRequest {
     pub trusted_cas: Vec<ActorKeyPair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<DaemonRemoteAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key: Option<ActorKeyPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_callback: Option<DaemonSignerCallback>,
 }
 
 /// Response payload for `POST /api/remote/sync`.

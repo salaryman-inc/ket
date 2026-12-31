@@ -1,7 +1,7 @@
 use super::descriptor::{
     DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteSyncRequest,
-    DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse,
-    DaemonWorkspaceContext,
+    DaemonRemoteSyncResponse, DaemonSignerCallback, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, RemoteSignRequest, RemoteSignResponse,
 };
 use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
@@ -3085,16 +3085,45 @@ impl Dispatcher {
     }
 
     /// Run remote pull/reconcile/push (and optional lens projection) inside the active daemon.
+    ///
+    /// Rejects any raw private key material in the IPC request and delegates all `X-Ket-Cert`
+    /// proof-of-possession, `SyncHead`, and reconciled patch signatures to the client's
+    /// loopback signing callback.
     pub(super) async fn remote_sync(
         self: &Arc<Self>,
         req: DaemonRemoteSyncRequest,
     ) -> Result<DaemonRemoteSyncResponse, String> {
+        for kp in req
+            .trusted_keys
+            .iter()
+            .chain(&req.trusted_cas)
+            .chain(req.signer_public_key.iter())
+        {
+            if kp.private_key_b64.is_some() {
+                return Err("Private key material must never be sent to the daemon".into());
+            }
+            kp.validate_public()?;
+        }
+        let external_signer: Option<Arc<dyn crate::remote::RemoteSyncSigner>> =
+            match (req.signer_public_key, req.signer_callback) {
+                (Some(public_key), Some(callback)) => Some(Arc::new(
+                    CallbackRemoteSyncSigner::new(&public_key, callback)?,
+                )),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "Remote sync signerPublicKey and signerCallback must be provided together"
+                            .into(),
+                    );
+                }
+            };
+        let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+
         self.write(move |ws| {
             let lock = ws.lock_current()?;
             let prev_keys = ws.keys.clone();
             let prev_cas = ws.trusted_cas.clone();
             for kp in &req.trusted_keys {
-                kp.validate_public()?;
                 if ws
                     .keys
                     .get(&kp.actor_id)
@@ -3107,7 +3136,6 @@ impl Dispatcher {
                 ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
             }
             for ca in &req.trusted_cas {
-                ca.validate_public()?;
                 ws.add_trusted_ca(&ca.public_only());
             }
             let remote_target = ws
@@ -3116,10 +3144,11 @@ impl Dispatcher {
                 .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
             let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
             drop(lock);
-            let stats = match crate::remote::sync_target(
+            let stats = match crate::remote::sync_target_with_signing_mode(
                 ws,
                 &remote_target,
                 auth.as_ref(),
+                &signing_mode,
                 req.max_retries,
             ) {
                 Ok(stats) => stats,
@@ -3701,6 +3730,95 @@ impl Dispatcher {
             }))
         })
         .await
+    }
+}
+
+struct CallbackRemoteSyncSigner {
+    public_key: ket_crypto::ActorKeyPair,
+    addr: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl CallbackRemoteSyncSigner {
+    fn new(
+        public_key: &ket_crypto::ActorKeyPair,
+        callback: DaemonSignerCallback,
+    ) -> Result<Self, String> {
+        if public_key.private_key_b64.is_some() {
+            return Err("Private key material must never be sent to the daemon".into());
+        }
+        public_key.validate_public()?;
+        if callback
+            .addr
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_none_or(|port| port == 0)
+            || callback.token.is_empty()
+            || !callback.token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("Invalid loopback signer callback address or token".into());
+        }
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        Ok(Self {
+            public_key: public_key.public_only(),
+            addr: callback.addr,
+            token: callback.token,
+            agent,
+        })
+    }
+
+    fn request_signature(&self, req: &RemoteSignRequest) -> Result<String, String> {
+        let resp: Result<RemoteSignResponse, String> = self
+            .agent
+            .post(format!("{}/sign", self.addr))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(req)
+            .and_then(|mut r| r.body_mut().read_json::<Result<RemoteSignResponse, String>>())
+            .map_err(|e| format!("Client-side signing callback failed: {e}"))?;
+        resp.map(|r| r.signature)
+    }
+}
+
+impl crate::remote::RemoteSyncSigner for CallbackRemoteSyncSigner {
+    fn public_key(&self) -> &ket_crypto::ActorKeyPair {
+        &self.public_key
+    }
+
+    fn sign_http_pop(
+        &self,
+        cert: &ket_crypto::ShortLivedCert,
+        method: &str,
+        path_and_query: &str,
+        body_sha384: &str,
+        timestamp: u64,
+        nonce: &str,
+    ) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::HttpPop {
+            method: method.to_owned(),
+            path_and_query: path_and_query.to_owned(),
+            body_sha384: body_sha384.to_owned(),
+            cert_id: cert.cert_id.clone(),
+            timestamp,
+            nonce: nonce.to_owned(),
+        })
+    }
+
+    fn sign_sync_head(&self, manifest: &str) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::SyncHead {
+            manifest: manifest.to_owned(),
+        })
+    }
+
+    fn sign_reconciled_patch(&self, patch: &CausalPatch) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::ReconciledPatch {
+            patch: Box::new(patch.clone()),
+        })
     }
 }
 
