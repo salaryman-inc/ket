@@ -267,7 +267,7 @@ fn read_dir_dev_ino(path: &Path) -> (Option<u64>, Option<u64>) {
 }
 
 #[cfg(not(unix))]
-fn read_dir_dev_ino(_path: &Path) -> (Option<u64>, Option<u64>) {
+const fn read_dir_dev_ino(_path: &Path) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
