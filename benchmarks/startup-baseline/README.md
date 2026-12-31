@@ -21,6 +21,15 @@ Each run records:
 - surviving daemons and workers after the CLI exits;
 - deterministic counters: workspace opens (CLI and daemon), graph hydrations, daemon spawns and wakes, worker spawns, lock acquisitions and contentions, and sign, verify and persist operations.
 
+Each run also records the exit code and the first `ket error` line of any command that exits non-zero. Non-zero exits appear in the Status column, so a fast failure cannot pass as a fast command.
+
+## Headline findings (observational, see the reports for caveats)
+
+- With no daemon running, every measured command on `main` finishes with no surviving daemon or worker. On `c57dd8f`, `land`, `sync`, `lens spawn` and `watch --once` spawned a daemon and left it running. On the small fixture, absent-state `land` peak tree memory fell from 90 MiB to 44 MiB.
+- Full Kibana `watch --once`: 59–73 s on `main` vs 88–150 s pre-change; CLI peak about 1.06 GiB vs about 1.44 GiB.
+- On the small fixture, verification costs about 54 ms per `check`/`land` vs about 33 ms pre-change, and `land` persistence about 25 ms vs about 1 ms.
+- Regressions and gaps: rs0 `sync` (#486), the structural gate before verification on the 400-file slices (#487), CLI/daemon lock contention (#453) and full-Kibana `status` (#454).
+
 The reports are observational baselines only. They do not propose new limits. Limits need a reviewed v1 contract change (see `../resources/README.md`).
 
 ## Tracing

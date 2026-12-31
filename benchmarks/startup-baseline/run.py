@@ -508,9 +508,16 @@ def run_timed_command(
         trace_summary["counters"]["surviving_daemons"] = surv_daemons
         trace_summary["counters"]["surviving_workers"] = surv_workers
 
+    error_line = None
+    if proc.returncode != 0:
+        error_line = next(
+            (ln.strip()[:240] for ln in stderr.splitlines() if ln.startswith("ket error")),
+            None,
+        )
     return {
         "wall_ms": wall_ms,
         "returncode": proc.returncode,
+        **({"error": error_line} if error_line else {}),
         "rss_samples": sample_count,
         "memory": {
             "total_peak_mib": round(peak["total_bytes"] / 2**20, 3),
