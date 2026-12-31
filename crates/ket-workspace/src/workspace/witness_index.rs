@@ -43,6 +43,12 @@ impl DiscoveredWitnessIndex {
         &self.inner
     }
 
+    /// Return the total number of discovered witness suites in `O(1)` without materializing a
+    /// file-backed witness index.
+    pub fn suite_count(&self) -> usize {
+        self.inner.suite_count()
+    }
+
     pub(crate) fn witnesses_for_node_meta_owned(
         &self,
         graph: &SemanticGraph,

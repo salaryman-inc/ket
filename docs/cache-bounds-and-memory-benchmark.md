@@ -23,7 +23,7 @@ All telemetry is strictly structural and numeric (cache names, byte totals, entr
 | `auditLogAndDagBytes` | Authoritative signed audit log entries and causal DAG metadata. |
 | `workspaceStateBytes` | Core workspace config, access policy, track/proposal metadata, and pending state. |
 
-> **Metadata-streaming invariant:** `ket_status` and daemon `Snapshot::status_json` stream compact metadata through `SemanticGraph::visit_all_node_metas()` rather than iterating `graph.nodes.values()`, preventing status queries from forcing `.kpack` source-body materialization.
+> **Bounded status & metadata-streaming invariant:** `ket_status`, `ket://status`, and daemon `Snapshot::status_json` default to bounded summary metadata above 256 nodes (`summaryOnly: true`, O(1)/index-only counts without calling `visit_all_node_metas()` or expanding all `testWitnesses`), inline nodes/witnesses only on small workspaces (`<= 256` nodes) for backwards compatibility, and paginate nodes in `O(limit)` via module indexes (`limit`/`cursor`/`includeNodes`) without forcing `.kpack` source-body materialization.
 
 ### Evictable Caches & Configurable Byte Budgets
 
