@@ -2279,7 +2279,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
         let auth = format!("Bearer {}", daemon.token());
         let session = init_mcp_session(&client, &url, &auth);
 
-        // 1) ket_explore.goals bounded + prioritized + paginated + ACL-filtered
         let (explore_summary, explore_bytes) = http_mcp_tool(
             &client,
             &url,
@@ -2339,7 +2338,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
             explore_goal_page2["goals"][0]["goalId"]
         );
 
-        // 2) ket://goals bounded + URI-query paginated + ACL-filtered
         let (goals_res, goals_bytes) =
             http_mcp_resource(&client, &url, &auth, &session, 20, "ket://goals", None);
         goals_res_sizes.push(goals_bytes);
@@ -2392,7 +2390,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
             assert_eq!(g["affectedModules"], json!(["mod_000"]));
         }
 
-        // 3) ket://tracks bounded + section pagination + includeDetails
         let (tracks_res, tracks_bytes) =
             http_mcp_resource(&client, &url, &auth, &session, 30, "ket://tracks", None);
         tracks_res_sizes.push(tracks_bytes);
@@ -2465,7 +2462,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
             history_items
         );
 
-        // 4) ket://superpositions bounded + paginated + ACL-filtered
         let (sups_res, sups_bytes) = http_mcp_resource(
             &client,
             &url,
@@ -2532,7 +2528,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
         }
         assert_eq!(seen_conflict_patches.len(), history_items);
 
-        // 5) ket://releases & ket_releases bounded + paginated + single-label lookup
         let (rel_res, rel_bytes) =
             http_mcp_resource(&client, &url, &auth, &session, 50, "ket://releases", None);
         releases_res_sizes.push(rel_bytes);
@@ -2581,7 +2576,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
         );
         assert_eq!(single_rel["label"], "v0.001.0");
 
-        // Invalid query params fail closed with -32602
         for bad_uri in [
             "ket://goals?limit=0",
             "ket://tracks?section=invalid",
@@ -2605,7 +2599,6 @@ fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_a
         daemon.stop();
     }
 
-    // Small-history compatibility: <= 10 goals on ket://goals stays a legacy JSON array
     {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("small-goals");
