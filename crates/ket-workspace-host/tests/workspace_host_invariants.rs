@@ -148,18 +148,17 @@ fn alias_paths_resolve_to_one_canonical_identity_without_scanning() {
     );
     let options = LocalOpenOptions::default();
 
-    let mut alias_paths: Vec<PathBuf> = vec![
+    let alias_paths: Vec<PathBuf> = vec![
         repo_a.clone(),
         repo_a.join("src").join("nested").join(".."),
         repo_a.join("src").join("nested").join("mod.py"),
         repo_a.join(".ket").join("config.json"),
         detached_lens,
+        #[cfg(unix)]
+        link_root,
+        #[cfg(unix)]
+        link_sub,
     ];
-    #[cfg(unix)]
-    {
-        alias_paths.push(link_root);
-        alias_paths.push(link_sub);
-    }
 
     let mut canonical_ids = Vec::new();
     let mut workspace_ids = Vec::new();
