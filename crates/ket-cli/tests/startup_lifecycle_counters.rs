@@ -312,8 +312,8 @@ fn absent_service_standalone_counters_across_all_six_commands() {
         assert_eq!(c.cli_command_work, 1);
         assert_eq!(c.daemon_owner_checks, 1);
         assert_eq!(c.daemon_spawns, 0, "standalone sync must not spawn daemon when absent");
-        assert_eq!(c.cli_workspace_loads, 2, "bare sync opens workspace twice in CLI (origin check + sync)");
-        assert_eq!(c.graph_hydrations, 2);
+        assert_eq!(c.cli_workspace_loads, 1, "bare sync reuses the origin-check workspace open");
+        assert_eq!(c.graph_hydrations, 1);
         assert_eq!(c.daemon_workspace_loads, 0);
         assert!(!c.daemon_alive_after, "standalone sync must not leave surviving daemon");
     }
@@ -360,7 +360,7 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         let (_, c) = repo.run_traced(&["sync"]);
         assert_eq!(c.daemon_spawns, 0, "warm daemon must be reused");
         assert_eq!(c.daemon_wakes, 0, "warm daemon must not wake");
-        assert_eq!(c.cli_workspace_loads, 2);
+        assert_eq!(c.cli_workspace_loads, 0, "daemon owner serves sync without a CLI open");
         assert_eq!(c.daemon_workspace_loads, 0);
         assert!(c.daemon_alive_after);
     }
@@ -373,11 +373,9 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         let (_, c) = repo.run_traced(&["land", "-m", "warm-edit", "--unsafe-unsandboxed-witnesses"]);
         assert_eq!(c.daemon_spawns, 0);
         assert_eq!(c.daemon_wakes, 0);
-        assert_eq!(c.cli_workspace_loads, 1);
+        assert_eq!(c.cli_workspace_loads, 0, "daemon owner serves land without a CLI open");
         assert_eq!(c.daemon_workspace_loads, 0);
-        assert!(c.sign_ops >= 1);
-        assert!(c.verify_ops >= 1);
-        assert!(c.persist_ops >= 1);
+        assert_eq!((c.sign_ops, c.verify_ops, c.persist_ops), (1, 1, 2));
         assert!(c.daemon_alive_after);
     }
 
@@ -388,7 +386,7 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         assert_eq!(c.daemon_spawns, 0);
         assert_eq!(c.daemon_wakes, 1, "sync must wake dormant daemon");
         assert_eq!(c.daemon_workspace_loads, 1, "dormant wake reopens daemon workspace");
-        assert_eq!(c.cli_workspace_loads, 2);
+        assert_eq!(c.cli_workspace_loads, 0, "daemon owner serves sync without a CLI open");
         assert!(c.daemon_alive_after);
     }
 
@@ -404,10 +402,8 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         assert_eq!(c.daemon_spawns, 0);
         assert_eq!(c.daemon_wakes, 1, "land must wake dormant daemon");
         assert_eq!(c.daemon_workspace_loads, 1);
-        assert_eq!(c.cli_workspace_loads, 1);
-        assert!(c.sign_ops >= 1);
-        assert!(c.verify_ops >= 1);
-        assert!(c.persist_ops >= 1);
+        assert_eq!(c.cli_workspace_loads, 0);
+        assert_eq!((c.sign_ops, c.verify_ops, c.persist_ops), (1, 1, 2));
         assert!(c.daemon_alive_after);
     }
 
@@ -420,9 +416,8 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         assert_eq!(c.daemon_spawns, 0);
         assert_eq!(c.daemon_wakes, 1, "lens spawn refreshes active dormant daemon via sync");
         assert_eq!(c.daemon_workspace_loads, 1);
-        assert_eq!(c.cli_workspace_loads, 1);
-        assert!(c.sign_ops >= 1);
-        assert!(c.persist_ops >= 1);
+        assert_eq!(c.cli_workspace_loads, 0);
+        assert_eq!((c.sign_ops, c.persist_ops), (1, 1));
         assert!(c.daemon_alive_after);
     }
 }
@@ -434,7 +429,10 @@ fn cold_service_and_sync_local_open_counters() {
     let (_, local_c) = repo.run_traced(&["sync", "--local"]);
     assert_eq!(local_c.daemon_spawns, 0);
     assert_eq!(local_c.daemon_wakes, 0);
-    assert_eq!(local_c.cli_workspace_loads, 1, "sync --local opens workspace once in CLI");
+    assert_eq!(
+        local_c.cli_workspace_loads, 0,
+        "sync --local is served by the active daemon owner without a CLI open"
+    );
     assert_eq!(local_c.daemon_workspace_loads, 0);
 
     let (_, check_c) = repo.run_traced(&["check", "--unsafe-unsandboxed-witnesses"]);

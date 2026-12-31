@@ -2548,8 +2548,6 @@ impl KetWorkspaceServer {
 
     /// Open without resuming checks, scheduling background probes, or spawning webhook workers.
     pub fn open_for_review(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
-        let _load_guard =
-            ket_core::startup_profile_guard("workspace.load", || "mode=review".to_owned());
         if !source_dir.is_dir() {
             return Err(format!(
                 "Workspace source directory {} is unavailable (missing path or disconnected drive)",
@@ -2702,8 +2700,6 @@ impl KetWorkspaceServer {
         profile: McpProfile,
         key_home: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let _load_guard =
-            ket_core::startup_profile_guard("workspace.load", || "mode=full".to_owned());
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
