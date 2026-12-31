@@ -206,15 +206,15 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
         Err(TryLockError::Error(e)) => return Err(e.to_string()),
     }
     Transaction::recover(&dir)?;
-    let mut ws =
-        KetWorkspaceServer::load_locked(
-            source.into(),
-            store.into(),
-            McpProfile::Full,
-            None,
-            &lock,
-            false,
-        )?;
+    let mut ws = KetWorkspaceServer::load_locked(
+        source.into(),
+        store.into(),
+        McpProfile::Full,
+        None,
+        &lock,
+        false,
+        super::WorkspaceLoadReason::Initial,
+    )?;
     drop(lock);
     loop {
         let lock = ws.lock_current()?;
