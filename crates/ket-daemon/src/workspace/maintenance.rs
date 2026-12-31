@@ -3,12 +3,20 @@
 mod history;
 mod legacy;
 mod objects;
+mod portability;
 
 pub use legacy::{
     apply_legacy_recovery_entry, inspect_legacy_history, prepare_legacy_recovery,
     LegacyEntryReport, LegacyEntryStatus, LegacyInspectionReport, RecoveryBundle,
     RecoveryCandidate,
 };
+pub use portability::{
+    backup_workspace, classify_ket_rel_path, restore_workspace, storage_inventory, verify_backup,
+    BackupExcludedCounts, BackupFileEntry, BackupManifest, BackupOptions, BackupReport,
+    BackupVerifyReport, RestoreOptions, RestoreReport, StorageInventoryEntry,
+    StorageInventoryReport, StoreEntryClass, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE,
+};
+pub(super) use portability::is_temp_artifact_name;
 
 use super::{KetWorkspaceServer, LocalLensManifest, PersistedKetConfig, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore};
@@ -58,11 +66,40 @@ struct Change {
     replacement: Vec<u8>,
 }
 
-#[derive(Default)]
 struct Plan {
     migrate: bool,
     repair: bool,
+    require_derived_packs: bool,
+    capture_latest_graph: bool,
     changes: Vec<Change>,
+    removals: Vec<PathBuf>,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            migrate: false,
+            repair: false,
+            require_derived_packs: true,
+            capture_latest_graph: false,
+            changes: Vec::new(),
+            removals: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct VerifiedStoreSummary {
+    pub(super) objects: usize,
+    pub(super) checkpoints: usize,
+    pub(super) workspace_id: String,
+    pub(super) frontier_id: String,
+    pub(super) frontier_index: usize,
+    pub(super) merkle_root_hex: String,
+    pub(super) log_entry_count: usize,
+    pub(super) log_tip_hash: String,
+    pub(super) attested: bool,
+    pub(super) latest_graph: Option<ket_core::SemanticGraph>,
+    pub(super) publish_note: String,
 }
 
 impl Plan {
@@ -116,13 +153,21 @@ impl Plan {
         Ok(records)
     }
 
+    fn remove(&mut self, path: PathBuf) {
+        self.removals.push(path);
+    }
+
     /// Only metadata being replaced needs backup. Secret files are never staged.
     fn publish(&self, root: &Path) -> Result<String> {
-        if self.changes.is_empty() {
+        if self.changes.is_empty() && self.removals.is_empty() {
             return Ok("No changes needed".into());
         }
-        let mut message = format!("Updated {} file(s)", self.changes.len());
-        if self.migrate {
+        let mut message = if self.changes.is_empty() {
+            format!("Removed {} temp artifact(s)", self.removals.len())
+        } else {
+            format!("Updated {} file(s)", self.changes.len())
+        };
+        if self.migrate && !self.changes.is_empty() {
             let backup = tempfile::Builder::new()
                 .prefix("migration-backup-")
                 .tempdir_in(root.join(".ket"))
@@ -157,6 +202,17 @@ impl Plan {
                     ));
                 }
                 return Err(format!("{e}. Changes rolled back"));
+            }
+        }
+        for path in &self.removals {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !meta.is_symlink() {
+                    let _ = if meta.is_dir() {
+                        fs::remove_dir_all(path)
+                    } else {
+                        fs::remove_file(path)
+                    };
+                }
             }
         }
         Ok(message)
@@ -194,6 +250,48 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
     }
     exists(&dir.join("lock"))?;
     let _lock = WorkspaceLock::acquire(&dir)?;
+    let summary = inspect_locked(root, &mut plan, tip)?;
+    let tip_status = if summary.attested {
+        "verified"
+    } else {
+        "not supplied"
+    };
+    let (cache_note, index_note) = if plan.migrate {
+        (String::new(), String::new())
+    } else {
+        let cache_report = ket_lang::inspect_cache_dir(&dir.join("cache"), plan.repair);
+        let cache_note = if cache_report.present {
+            if cache_report.pruned_entries > 0 {
+                format!(
+                    " Verification cache: {} valid, {} corrupt ({} pruned; non-authoritative).",
+                    cache_report.valid_entries,
+                    cache_report.corrupt_entries,
+                    cache_report.pruned_entries
+                )
+            } else {
+                format!(
+                    " Verification cache: {} valid, {} corrupt (non-authoritative).",
+                    cache_report.valid_entries, cache_report.corrupt_entries
+                )
+            }
+        } else {
+            String::new()
+        };
+        let index_report = portability::inspect_derived_indexes(root, plan.repair)?;
+        (cache_note, index_report.format_note())
+    };
+    Ok(format!(
+        "OK. Objects {}, checkpoints {}, signed entries {}. Tip attestation {tip_status}.{cache_note}{index_note} {}",
+        summary.objects, summary.checkpoints, summary.log_entry_count, summary.publish_note
+    ))
+}
+
+fn inspect_locked(
+    root: &Path,
+    plan: &mut Plan,
+    tip: Option<&Path>,
+) -> Result<VerifiedStoreSummary> {
+    let dir = root.join(".ket");
     if exists(&dir.join("transaction.json"))? {
         let _: crate::transaction::Transaction = schema::read(&dir.join("transaction.json"))?;
         return Err("Pending transaction. Back up the store, run ket status to finish recovery, then retry.".into());
@@ -258,7 +356,19 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
                 schema::decode::<LmsReleaseKeyPair>(&read(&path)?)?;
             }
             "daemon.json" => {
-                schema::current(&read(&path)?).map_err(io)?;
+                let bytes = read(&path)?;
+                match schema::current(&bytes) {
+                    Err(e) if e.is_data() && e.to_string().contains("schemaVersion") => {
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                    Err(e) if plan.migrate => {
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                    Ok(_) | Err(_) => {
+                        // Valid or corrupt machine-local daemon descriptor; non-authoritative
+                        // and handled by derived/runtime inspection after authoritative checks.
+                    }
+                }
             }
             "webhook_outbox.json" => {
                 schema::decode::<super::WebhookOutbox>(&read(&path)?)?;
@@ -287,39 +397,26 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
             }
         }
     }
-    let (objects, checkpoints, workspace_id) =
-        objects::inspect(root, &mut plan, &log, state.as_ref(), &keys, &registry)?;
+    let (objects, checkpoints, workspace_id, frontier_index, final_graph) =
+        objects::inspect(root, plan, &log, state.as_ref(), &keys, &registry)?;
     if keyring_workspace.is_some_and(|id| id != workspace_id) {
         return Err("Keyring workspace mismatch".into());
     }
-    let result = plan.publish(root)?;
-    let tip_status = if attested { "verified" } else { "not supplied" };
-    let cache_note = if plan.migrate {
-        String::new()
-    } else {
-        let cache_report = ket_lang::inspect_cache_dir(&dir.join("cache"), plan.repair);
-        if cache_report.present {
-            if cache_report.pruned_entries > 0 {
-                format!(
-                    " Verification cache: {} valid, {} corrupt ({} pruned; non-authoritative).",
-                    cache_report.valid_entries,
-                    cache_report.corrupt_entries,
-                    cache_report.pruned_entries
-                )
-            } else {
-                format!(
-                    " Verification cache: {} valid, {} corrupt (non-authoritative).",
-                    cache_report.valid_entries, cache_report.corrupt_entries
-                )
-            }
-        } else {
-            String::new()
-        }
-    };
-    Ok(format!(
-        "OK. Objects {objects}, checkpoints {checkpoints}, signed entries {}. Tip attestation {tip_status}.{cache_note} {result}",
-        log.entries.len()
-    ))
+    let publish_note = plan.publish(root)?;
+    let merkle_root_hex = final_graph.merkle_root_hex();
+    Ok(VerifiedStoreSummary {
+        objects,
+        checkpoints,
+        workspace_id,
+        frontier_id: format!("F{frontier_index}"),
+        frontier_index,
+        merkle_root_hex,
+        log_entry_count: log.entries.len(),
+        log_tip_hash: log.tip_hash(),
+        attested,
+        latest_graph: plan.capture_latest_graph.then_some(final_graph),
+        publish_note,
+    })
 }
 
 fn verify_tip(log: &PatchLogStore, keys: &KeyRegistry, tip: &LogTipAttestation) -> Result<()> {

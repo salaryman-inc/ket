@@ -14,7 +14,7 @@ pub(super) fn check(
     registry: &LanguageRegistry,
     genesis: SemanticGraph,
     manifests: &[(String, FrontierCheckpoint)],
-) -> Result<()> {
+) -> Result<(usize, SemanticGraph)> {
     let expected_workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
     let mut roots = BTreeMap::from([(0, (0, genesis.merkle_root_hex()))]);
     let mut committed = BTreeSet::new();
@@ -60,7 +60,7 @@ pub(super) fn check(
     }
     let empty = BTreeSet::new();
     let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
-    if let Some(s) = state {
+    let (final_index, final_graph) = if let Some(s) = state {
         if s.log_tip
             .as_ref()
             .is_some_and(|tip| tip != &log.tip_hash() || s.log_entry_count != log.entries.len())
@@ -120,7 +120,10 @@ pub(super) fn check(
         {
             return Err("Inconsistent state.json frontier boundaries".into());
         }
-    }
+        (index, graph)
+    } else {
+        (0, genesis)
+    };
     for (name, cp) in manifests {
         let hash = KetWorkspaceServer::prefix_hash(log, cp.log_entry_count, excised);
         if cp
@@ -140,7 +143,7 @@ pub(super) fn check(
             return Err(format!("Checkpoint {name} disagrees with signed replay"));
         }
     }
-    Ok(())
+    Ok((final_index, final_graph))
 }
 
 fn verify_catalog_patch(patch: &CausalPatch, keys: &KeyRegistry) -> Result<()> {

@@ -2097,6 +2097,12 @@ impl KetWorkspaceServer {
 
     /// Open without resuming checks or scheduling background probes.
     pub fn open_for_review(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
+        if !source_dir.is_dir() {
+            return Err(format!(
+                "Workspace source directory {} is unavailable (missing path or disconnected drive)",
+                source_dir.display()
+            ));
+        }
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
@@ -2112,6 +2118,12 @@ impl KetWorkspaceServer {
         key_home: Option<PathBuf>,
     ) -> Result<Self, String> {
         let source_dir = source_dir.as_ref().to_path_buf();
+        if !source_dir.is_dir() {
+            return Err(format!(
+                "Workspace source directory {} is unavailable (missing path or disconnected drive)",
+                source_dir.display()
+            ));
+        }
         let store_root = store_root.unwrap_or_else(|| source_dir.clone());
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;

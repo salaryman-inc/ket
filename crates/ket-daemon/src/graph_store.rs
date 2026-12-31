@@ -405,6 +405,61 @@ pub(crate) fn graph_index_path(store_root: &Path, pack_id: &str) -> PathBuf {
     graph_index_dir(store_root).join(format!("{pack_id}.kgraph"))
 }
 
+/// Validate the preamble, header SHA-512, and paired `.kpack` presence of a derived `.kgraph` file.
+pub(crate) fn verify_kgraph_file(path: &Path, packs_dir: &Path) -> Result<(), String> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Invalid graph index filename {}", path.display()))?;
+    if !is_valid_sha384_hex(stem) {
+        return Err(format!("Invalid graph index pack id {}", path.display()));
+    }
+    if !packs_dir.join(format!("{stem}.kpack")).is_file() {
+        return Err(format!("Orphan graph index {}", path.display()));
+    }
+    let file = PositionalFile::open(path)?;
+    if file.len() < KGRAPH_PREAMBLE_LEN as u64 {
+        return Err(format!("Truncated graph index {}", path.display()));
+    }
+    let mut preamble = [0u8; KGRAPH_PREAMBLE_LEN];
+    file.read_exact_at(0, &mut preamble)?;
+    if &preamble[0..8] != KGRAPH_MAGIC {
+        return Err(format!("Invalid graph index magic {}", path.display()));
+    }
+    let version = u32::from_le_bytes(preamble[8..12].try_into().unwrap());
+    if version != KGRAPH_SCHEMA_VERSION {
+        return Err(format!(
+            "Unsupported graph index version {version} in {}",
+            path.display()
+        ));
+    }
+    let flags = u32::from_le_bytes(preamble[12..16].try_into().unwrap());
+    if (flags & !KGRAPH_FLAG_ZSTD) != 0 {
+        return Err(format!("Unsupported graph index flags in {}", path.display()));
+    }
+    let header_comp_len = u32::from_le_bytes(preamble[20..24].try_into().unwrap()) as usize;
+    let header_uncomp_len = u32::from_le_bytes(preamble[24..28].try_into().unwrap()) as usize;
+    let reserved = u32::from_le_bytes(preamble[28..32].try_into().unwrap());
+    let declared_len = u64::from_le_bytes(preamble[32..40].try_into().unwrap());
+    if reserved != 0
+        || declared_len != file.len()
+        || header_comp_len > MAX_KGRAPH_HEADER_COMP_BYTES
+        || header_uncomp_len > MAX_KGRAPH_HEADER_UNCOMP_BYTES
+    {
+        return Err(format!("Corrupt graph index preamble {}", path.display()));
+    }
+    let expected_hdr_sha: [u8; 64] = preamble[40..104].try_into().unwrap();
+    let header_comp = file.read_vec_at(KGRAPH_PREAMBLE_LEN as u64, header_comp_len)?;
+    let mut hasher = Sha512::new();
+    hasher.update(&preamble[0..40]);
+    hasher.update(&header_comp);
+    let actual_hdr_sha: [u8; 64] = hasher.finalize().into();
+    if actual_hdr_sha != expected_hdr_sha {
+        return Err(format!("Corrupt graph index header SHA-512 {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Verify the full streaming SHA-384 digest of an open `.kpack` file against `expected_pack_id`
 /// using a fixed 256 KiB buffer (zero retained heap).
 fn verify_kpack_streaming_sha384(
