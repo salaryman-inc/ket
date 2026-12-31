@@ -4120,8 +4120,9 @@ mod win_impl {
         let setup_elapsed = setup_start.elapsed();
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut wait_error = None;
         loop {
-            if is_cancelled() {
+            if super::is_cancelled() {
                 cancelled = true;
                 break;
             }
@@ -4131,13 +4132,21 @@ mod win_impl {
                 break;
             }
             let slice = remaining.min(Duration::from_millis(25));
-            match proc.wait(Some(slice))? {
-                WaitOutcome::Exited => break,
-                WaitOutcome::TimedOut => {}
+            match proc.wait(Some(slice)) {
+                Ok(WaitOutcome::Signaled) => break,
+                Ok(WaitOutcome::TimedOut) => {}
+                Ok(WaitOutcome::Abandoned) => {
+                    wait_error = Some("Wait for sandboxed child was abandoned".to_owned());
+                    break;
+                }
+                Err(error) => {
+                    wait_error = Some(format!("Wait for sandboxed child: {error}"));
+                    break;
+                }
             }
         }
         let wait_elapsed = start.elapsed();
-        let exit_code = if timed_out || cancelled {
+        let exit_code = if timed_out || cancelled || wait_error.is_some() {
             if let Some(ref j) = job {
                 let _ = j.terminate(1);
             } else {
@@ -4159,13 +4168,17 @@ mod win_impl {
         if let Some(writer) = in_writer {
             writer.finish(STDIN_JOIN_TIMEOUT);
         }
-        let drain_timeout = if timed_out || cancelled {
+        let drain_timeout = if timed_out || cancelled || wait_error.is_some() {
             PIPE_DRAIN_AFTER_KILL_TIMEOUT
         } else {
             PIPE_DRAIN_AFTER_EXIT_TIMEOUT
         };
         let out_cap = out_reader.finish(drain_timeout);
         let err_cap = err_reader.finish(drain_timeout);
+
+        if let Some(error) = wait_error {
+            return Err(io::Error::other(error));
+        }
 
         let backend = if use_app_container {
             SandboxBackend::WindowsAppContainerJob
