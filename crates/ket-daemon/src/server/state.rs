@@ -2966,6 +2966,7 @@ impl Dispatcher {
         self: &Arc<Self>,
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
         let _write_guard = self.enter_write();
         for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
@@ -2980,14 +2981,18 @@ impl Dispatcher {
                 if recovered {
                     active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                 }
-                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
+                Ok(ws.prepare_speculative_lens_locked_with_options(
+                    &patch_for_prep,
+                    cert_for_prep.as_ref(),
+                    fresh,
+                ))
             })
             .await
             .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
 
             let Some(job) = maybe_job else {
                 return self
-                    .write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+                    .write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
                     .await;
             };
 
@@ -3012,7 +3017,11 @@ impl Dispatcher {
                     }
                     drop(lock);
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
+                        ws.land_signed_lens_with_options(
+                            patch_for_commit,
+                            cert_for_commit.as_ref(),
+                            fresh,
+                        )
                     });
                     let _lock = ws.lock_current()?;
                     active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
@@ -3025,7 +3034,7 @@ impl Dispatcher {
                 return Ok(outcome);
             }
         }
-        self.write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+        self.write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
             .await
     }
 

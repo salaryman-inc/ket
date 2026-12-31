@@ -206,6 +206,8 @@ enum LensLandPayload {
         patch: Box<CausalPatch>,
         #[serde(default)]
         cert: Option<Box<ket_crypto::ShortLivedCert>>,
+        #[serde(default)]
+        fresh: bool,
     },
     Patch(Box<CausalPatch>),
 }
@@ -214,11 +216,11 @@ async fn land(
     State(state): State<Shared>,
     Json(payload): Json<LensLandPayload>,
 ) -> Json<Result<LensPatchOutcome, String>> {
-    let (patch, cert) = match payload {
-        LensLandPayload::WithCert { patch, cert } => (*patch, cert.map(|c| *c)),
-        LensLandPayload::Patch(patch) => (*patch, None),
+    let (patch, cert, fresh) = match payload {
+        LensLandPayload::WithCert { patch, cert, fresh } => (*patch, cert.map(|c| *c), fresh),
+        LensLandPayload::Patch(patch) => (*patch, None, false),
     };
-    Json(state.land_lens(patch, cert).await)
+    Json(state.land_lens(patch, cert, fresh).await)
 }
 
 async fn check_edit(

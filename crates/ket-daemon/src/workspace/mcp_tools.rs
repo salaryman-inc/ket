@@ -258,6 +258,22 @@ fn check_schema() -> Value {
             "typecheckOnly": { "type": "boolean", "description": "On-demand mode: when true, run typechecking without executing witnesses or project test suites" },
             "language": { "type": "string", "description": "Language identifier for new nodes in edit mode (defaults to ts)" },
             "intent": { "type": "string", "description": "Optional description of the proposed edit" },
+            "sessionId": { "type": "string", "description": "Opaque principal session identifier (edit mode)" },
+            "metadata": metadata_schema(),
+            "goalId": { "type": "string", "description": "Optional goal identifier evaluated during policy preflight (edit mode)" },
+            "baseFrontier": { "type": "string", "description": "Optional base Frontier ID in edit mode (defaults to tracked read frontier or active Frontier)" },
+            "parents": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional explicit causal parent patch IDs in edit mode"
+            },
+            "solveMode": {
+                "type": "string",
+                "enum": ["immediate", "queue"],
+                "description": "Target landing mode to preflight in edit mode (defaults to immediate)"
+            },
+            "solve": { "type": "boolean", "description": "Legacy shorthand for solveMode in edit mode" },
+            "fresh": { "type": "boolean", "description": "When true, bypass cached verification results and rerun all required checks from scratch" },
             "targetTrack": { "type": "string", "description": "Target track to check against (defaults to configured tracks.defaultLanding)" },
             "witnesses": {
                 "type": "array",
@@ -329,6 +345,7 @@ fn edit_schema() -> Value {
                 "description": "Whether to solve immediately (default) or enqueue the patch"
             },
             "solve": { "type": "boolean", "description": "Legacy shorthand for solveMode (false queues instead of solving immediately)" },
+            "fresh": { "type": "boolean", "description": "When true, bypass cached verification results and rerun all required checks from scratch" },
             "targetTrack": { "type": "string", "description": "Target track name (defaults to configured tracks.defaultLanding)" },
             "witnesses": {
                 "type": "array",

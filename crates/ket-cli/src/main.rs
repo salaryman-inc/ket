@@ -23,7 +23,10 @@ mod witness;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cli_contract::{CliError, ErrorCode, OutputMode};
 use ket_daemon::server::DaemonClient;
-use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_options, LensLandOptions};
+use ket_daemon::workspace::{
+    dry_check_human_lens_with_options, land_human_lens_with_options, CandidateScopeMode,
+    LensCheckOptions, LensLandOptions,
+};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
     register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
@@ -163,6 +166,9 @@ struct LandArgs {
     /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
     #[arg(long)]
     cert_file: Option<PathBuf>,
+    /// Bypass cached verification results and rerun all required checks from scratch
+    #[arg(long)]
+    fresh: bool,
     /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
@@ -202,12 +208,29 @@ struct CheckArgs {
     src: Option<PathBuf>,
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Dry-solve local lens edits against the live Frontier (default inside an initialized lens)
-    #[arg(long, conflicts_with = "no_against_frontier")]
+    /// Verify the reconciled candidate against the live Frontier (default inside an initialized lens; compatibility flag)
+    #[arg(long, conflicts_with_all = ["local", "no_against_frontier"])]
     against_frontier: bool,
-    /// Skip live-Frontier conflict dry-solving and run local verification only
+    /// Skip live-Frontier reconciliation and verify local working files only
+    #[arg(long, conflicts_with = "against_frontier")]
+    local: bool,
+    /// Compatibility alias for `--local`: skip live-Frontier reconciliation and verify local files only
     #[arg(long, conflicts_with = "against_frontier")]
     no_against_frontier: bool,
+    /// Bypass cached verification results and rerun all required checks from scratch
+    #[arg(long)]
+    fresh: bool,
+    /// Actor ID to evaluate authority and policy preflight under (defaults to lens/key actor)
+    #[arg(long)]
+    actor: Option<String>,
+    #[command(flatten)]
+    correlation: CorrelationArgs,
+    /// Optional explicit ML-DSA-87 key file used only to identify the actor for preflight (never signs)
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// Optional explicit short-lived certificate file for authority and policy preflight
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
     /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
@@ -318,7 +341,7 @@ enum Commands {
     Ingest { dir: PathBuf },
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
-    /// Typecheck the projected project and dry-solve local lens edits against the live Frontier
+    /// Dry-run candidate verification: check reconciled edits, conflicts, and policy against the live Frontier
     Check(Box<CheckArgs>),
     /// Export unified `SemanticGraph` to disk
     Export { src_dir: PathBuf, out_dir: PathBuf },
@@ -783,6 +806,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 correlation,
                 key_file,
                 cert_file,
+                fresh,
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let as_json = cli_contract::is_json();
@@ -844,6 +868,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     metadata: correlation.metadata,
                     signer: Some(signer_key),
                     cert,
+                    target_track: None,
+                    fresh,
                 };
                 let report = land_human_lens_with_options(
                     &effective_work_dir,
@@ -1148,12 +1174,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 src,
                 store,
                 against_frontier,
+                local,
                 no_against_frontier,
+                fresh,
+                actor,
+                correlation,
+                key_file,
+                cert_file,
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let as_json = cli_contract::is_json();
             let allow_unsandboxed =
                 unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
+            let local_only = local || no_against_frontier;
+            let parsed_correlation = correlation.parse()?;
             let discovered_lens = daily::discover_lens_from(&dir)?;
             let effective_store = store.or_else(|| {
                 discovered_lens
@@ -1179,7 +1213,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     &dir
                 };
                 let has_lens = lens_dir.join(".ket-lens/manifest.json").is_file();
-                let run_against_frontier = if no_against_frontier {
+                let run_against_frontier = if local_only {
                     false
                 } else if against_frontier {
                     true
@@ -1188,15 +1222,45 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let mut ws = KetWorkspaceServer::new(&root, effective_store, McpProfile::Full)?
                     .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
-                let actor = discovered_lens
+                let loaded_manifest = discovered_lens
                     .as_ref()
-                    .and_then(|l| l.manifest.actor_id.clone())
-                    .or_else(|| daily::signer(&ws).ok().map(|kp| kp.actor_id));
+                    .map(|l| l.manifest.clone())
+                    .or_else(|| {
+                        has_lens
+                            .then(|| ket_daemon::LocalLensManifest::load(lens_dir).ok())
+                            .flatten()
+                    });
+                let (effective_actor, effective_cert) = daily::resolve_check_identity(
+                    &ws,
+                    has_lens.then_some(lens_dir),
+                    loaded_manifest.as_ref(),
+                    actor.as_deref(),
+                    key_file.as_deref(),
+                    cert_file.as_deref(),
+                )?;
+                let check_options = LensCheckOptions {
+                    scope: if run_against_frontier {
+                        CandidateScopeMode::Frontier
+                    } else {
+                        CandidateScopeMode::LocalOnly
+                    },
+                    fresh,
+                    actor_id: effective_actor,
+                    cert: effective_cert,
+                    goal_id: parsed_correlation.goal_id,
+                    session_id: parsed_correlation.session_id,
+                    metadata: parsed_correlation.metadata,
+                    target_track: None,
+                };
                 let report = ws.with_snapshot(|ws| {
-                    dry_check_human_lens(lens_dir, ws, actor.as_deref(), run_against_frontier)
+                    dry_check_human_lens_with_options(lens_dir, ws, &check_options)
                 })?;
                 let failure_code = if report.ok {
                     None
+                } else if report.policy_denial.is_some()
+                    || report.status.as_deref() == Some("security_rejected")
+                {
+                    Some(ErrorCode::PermissionDenied)
                 } else if report.status.as_deref() == Some("deps_changed") {
                     Some(ErrorCode::MissingDependency)
                 } else if report.has_conflicts() {
@@ -1213,6 +1277,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let next_steps: Vec<String> = match failure_code {
                     None => Vec::new(),
+                    Some(ErrorCode::PermissionDenied) => vec![
+                        "Verify actor credentials, certificate scope, and workspace capability policy, then re-run `ket check`.".into(),
+                    ],
                     Some(ErrorCode::MissingDependency) => vec![
                         "Run `ket deps sync` to update local dependencies, then re-run `ket check`.".into(),
                     ],
@@ -1251,7 +1318,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 if !report.ok {
-                    let mut errors = report.verification.type_errors.clone();
+                    let mut errors = Vec::new();
+                    if let Some(ref denial) = report.policy_denial {
+                        errors.push(denial.clone());
+                    }
+                    errors.extend(report.verification.type_errors.iter().cloned());
                     errors.extend(
                         report
                             .verification
@@ -1302,8 +1373,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 &project.graph,
                 registry.resource_registry().map(AsRef::as_ref),
             )?;
-            let policy =
-                SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed);
+            let policy = SandboxPolicy::default()
+                .with_unsafe_allow_unsandboxed(allow_unsandboxed)
+                .with_bypass_verification_cache(fresh);
             let result =
                 registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
             if as_json {
@@ -1311,6 +1383,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "ok": result.ok,
                     "dryRun": true,
                     "checkedAgainstFrontier": false,
+                    "fresh": fresh,
                     "verification": result,
                 });
                 if !result.ok {

@@ -180,13 +180,17 @@ impl DaemonClient {
             .map_err(|e| format!("Daemon request failed ({path}): {e}"))?
     }
 
-    pub(crate) fn land_with_cert(
+    pub(crate) fn land_with_options(
         &self,
         patch: &CausalPatch,
         cert: Option<&ShortLivedCert>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
-        if let Some(c) = cert {
-            self.post("/api/lens/land", json!({ "patch": patch, "cert": c }))
+        if cert.is_some() || fresh {
+            self.post(
+                "/api/lens/land",
+                json!({ "patch": patch, "cert": cert, "fresh": fresh }),
+            )
         } else {
             self.post("/api/lens/land", patch)
         }
