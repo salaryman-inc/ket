@@ -530,12 +530,6 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             abs_dir.display()
         ));
     }
-    if abs_dir.join(".ket-lens/manifest.json").is_file() {
-        return Err(format!(
-            "Directory '{}' already contains an active ket lens. Close it first or choose a new path",
-            abs_dir.display()
-        ));
-    }
     fs::create_dir_all(&abs_dir)
         .map_err(|e| format!("Create lens directory {}: {e}", abs_dir.display()))?;
     let canon_lens = abs_dir.canonicalize().map_err(|e| e.to_string())?;
@@ -547,6 +541,13 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         return Err(format!(
             "Refusing to spawn lens at '{}': target overlaps backing workspace",
             canon_lens.display()
+        ));
+    }
+
+    if canon_lens.join(".ket-lens/manifest.json").is_file() {
+        return Err(format!(
+            "Directory '{}' already contains an active ket lens. Close it first or choose a new path",
+            abs_dir.display()
         ));
     }
 

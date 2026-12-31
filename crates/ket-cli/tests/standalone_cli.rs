@@ -282,6 +282,18 @@ fn standalone_errors_never_start_daemon_or_corrupt_store() {
     assert!(overlap_err.contains("overlaps"), "{overlap_err}");
     repo.assert_no_daemon_artifacts();
 
+    #[cfg(unix)]
+    {
+        let alias = repo.root.parent().unwrap().join("repo-alias");
+        std::os::unix::fs::symlink(&repo.root, &alias).unwrap();
+        let err = repo.fails(
+            &repo.root,
+            &["lens", "spawn", "bad-alias", alias.to_str().unwrap()],
+        );
+        assert!(err.contains("overlaps"), "{err}");
+        repo.assert_no_daemon_artifacts();
+    }
+
     let empty_dir = repo.root.parent().unwrap().join("uninitialized");
     fs::create_dir_all(&empty_dir).unwrap();
     let watch_err = repo.fails(&empty_dir, &["watch", "--once"]);
