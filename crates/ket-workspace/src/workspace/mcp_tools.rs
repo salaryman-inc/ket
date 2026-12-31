@@ -79,9 +79,15 @@ fn status_like_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "summaryOnly": { "type": "boolean", "description": "When true, return bounded summary counts and workspace metadata without node or witness lists. Workspaces with more than 256 nodes default to summaryOnly: true unless includeNodes, limit, or cursor is requested." },
+            "summaryOnly": { "type": "boolean", "description": "When true, return bounded summary counts, recent-N history slices (default 10, omitting secret lifecycle signatures), and workspace metadata without node or witness lists. Workspaces with more than 256 nodes default to summaryOnly: true unless includeNodes, section, limit, or cursor is requested." },
             "includeNodes": { "type": "boolean", "description": "When true, include a bounded page of semantic nodes (default limit 100, max 1000) with deterministic nextCursor pagination. When false, omit nodes like summaryOnly: true." },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of semantic nodes to return per page for deterministic pagination (matching ket_explore)" },
+            "includeDetails": { "type": "boolean", "description": "When true, return untruncated history-scaled sections (finality, counterexamples, pendingPatches, quarantinedPatches, activeSuperpositions, activeCausalConflicts, registeredWitnesses, and full secretAudit including ML-DSA lifecycle signatures) instead of bounded recent-N slices." },
+            "section": {
+                "type": "string",
+                "enum": ["nodes", "finality", "counterexamples", "pendingPatches", "quarantinedPatches", "activeSuperpositions", "activeCausalConflicts", "registeredWitnesses", "testWitnesses", "secretAudit", "secretLifecycle"],
+                "description": "Optional status section to paginate deterministically with limit and cursor (offset:<n>); defaults to nodes when limit or cursor is supplied without section"
+            },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of items to return per page for deterministic node or section pagination (matching ket_explore)" },
             "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_status call" },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered status" },
@@ -100,9 +106,10 @@ fn explore_schema() -> Value {
             "file": { "type": "string", "description": "Optional workspace-relative file path, directory prefix, or glob filter (e.g. 'src/pricing.ts', 'src/*.ts')" },
             "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'type', 'const', 'test', 'resource', 'secret'; comma-separated allowed)" },
             "query": { "type": "string", "description": "Optional case-insensitive substring match against symbol name, signature, module, or file path" },
-            "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of nodes to return per page for deterministic pagination" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of nodes to return per page for deterministic pagination (large workspaces with >256 nodes default to a bounded 100-node page when limit is omitted)" },
             "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_explore call" },
             "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts per module/kind, and active conflict counts without dumping every node" },
+            "includeDetails": { "type": "boolean", "description": "When true, return untruncated history-scaled collections (finality, counterexamples, pendingPatches, quarantinedPatches, activeSuperpositions, activeCausalConflicts, registeredWitnesses, and full secretAudit including ML-DSA lifecycle signatures) instead of bounded recent-N slices" },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered exploration" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
@@ -585,7 +592,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         goal_tool("revert"),
         json!({
             "name": "ket_status",
-            "description": "Inspect Frontier, node/module/asset counts, superpositions, pending patches, finality & SHA-512 log integrity (bounded summary by default above 256 nodes; supports limit/cursor pagination and small-workspace inline nodes)",
+            "description": "Inspect Frontier, node/module/asset counts, bounded recent-N history slices (superpositions, conflicts, pending/quarantined patches, finality, counterexamples, witnesses, secret audit) & SHA-512 log integrity; supports section and node pagination (limit/cursor) and includeDetails",
             "inputSchema": status_like_schema()
         }),
         json!({
