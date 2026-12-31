@@ -182,7 +182,7 @@ pub use sandbox::{
     aggregate_sandbox_telemetry, is_cancelled, merge_sandbox_telemetry, probe_sandbox_capabilities,
     probe_sandbox_capabilities_uncached, request_cancel, run_sandboxed_stdio_with_policy,
     run_sandboxed_witness, run_sandboxed_witness_with_policy, safe_cargo_mount_paths,
-    spawn_sandboxed_interactive, unsafe_unsandboxed_env_enabled, SandboxBackend,
+    spawn_sandboxed_interactive, unsafe_unsandboxed_env_enabled, CancelFlag, SandboxBackend,
     SandboxCapabilities, SandboxPolicy, SandboxSpawnError, SandboxedChild, WitnessExecOutput,
     DEFAULT_CARGO_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
     DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES,

@@ -1277,3 +1277,57 @@ fn portable_ci_example_executes_check_and_land_across_supported_os() {
     env.assert_no_daemon_artifacts();
     env.assert_clean_temp_dir();
 }
+
+#[test]
+fn background_configured_probe_finishes_before_standalone_publication() {
+    let env = CiRunnerEnv::new_initialized(&[("value.py", "def value():\n    return 1\n")]);
+    let path = env.root.join(".ket/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    cfg["tests"] = json!({"behavioralProbes": [{
+        "id": "positive-value",
+        "kind": "command",
+        "command": [python_bin(), "-c",
+            "import json, sys; from value import value; ok = value() > 0; print(json.dumps({'passed': ok})); sys.exit(0 if ok else 1)"],
+        "runAsBackgroundProbe": true,
+        "timeoutMs": 30000
+    }]});
+    fs::write(path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    for (value, code, entries) in [(0, 3, 0), (2, 0, 1)] {
+        fs::write(
+            env.root.join("value.py"),
+            format!("def value():\n    return {value}\n"),
+        )
+        .unwrap();
+        let out = env.run_with_env(
+            &env.root,
+            &["land", "--fresh", "--json", "--unsafe-unsandboxed-witnesses"],
+            &[("KET_TRUST_PROJECT_RUNNERS", "1")],
+        );
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if code != 0 {
+            assert_eq!(report["errorCode"], "E_VERIFICATION_FAILED");
+            let witness = &report["verificationFailures"][0]["witnessResults"][0];
+            assert_eq!(witness["witnessId"], "probe:positive-value");
+            assert_eq!(witness["passed"], false);
+        }
+        #[cfg(target_os = "linux")]
+        for process in fs::read_dir("/proc").unwrap().flatten() {
+            if process.file_name().to_string_lossy().parse::<u32>().is_err() {
+                continue;
+            }
+            let Ok(cmd) = fs::read(process.path().join("cmdline")) else {
+                continue;
+            };
+            if cmd.split(|b| *b == 0).any(|arg| arg == b"probe-worker") {
+                assert!(!String::from_utf8_lossy(&cmd).contains(env.root.to_str().unwrap()));
+                assert_ne!(fs::read_link(process.path().join("cwd")).ok().as_ref(), Some(&env.root));
+            }
+        }
+        let ws = env.server();
+        assert_eq!(ws.repo.frontier_id(), format!("F{entries}"));
+        assert_eq!(ws.log.entries.len(), entries);
+        env.assert_no_daemon_artifacts();
+        env.assert_clean_temp_dir();
+    }
+}

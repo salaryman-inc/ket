@@ -12,20 +12,20 @@ use super::lifecycle::{
 };
 use super::mcp::Sessions;
 use crate::workspace::{
-    build_explore_direct, build_explore_response, build_next_lens_patch, check_lens_edit_offline,
-    check_tool_profile, compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
-    ensure_in_place_lens, evaluate_lens_check_edit, execute_search_with_index,
-    build_explore_base_status, build_status_response, format_superpositions_for_mcp, has_explore_options,
-    human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
-    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
+    build_explore_direct, build_explore_unfiltered, build_next_lens_patch, build_status_response,
+    check_lens_edit_offline, check_tool_profile, compute_node_provenance, compute_remote_freshness,
+    derive_snapshot_index, ensure_in_place_lens, evaluate_lens_check_edit,
+    execute_search_with_index, format_superpositions_for_mcp, has_explore_options,
+    has_status_options, human_lens_status, open_lens_for_actor, prepare_clean_resolution,
+    prepare_lens_land, reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
     render_safe_node_code, replay_frontier_graph_readonly, sync_human_lens, unix_now_secs,
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
-    DaemonLandReconcileResponse, DirectExploreInput, DiscoveredWitnessIndex, KetWorkspaceServer,
-    LensCheckEditReport, LensCheckEditRequest, LensLock, LensPatchOutcome, McpProfile,
-    NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck, ReadAuthoritySnapshot,
-    ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache, WorkspaceDirFingerprint,
-    WorkspaceOpenSpec, DirectStatusInput, has_status_options, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+    DaemonLandReconcileResponse, DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex,
+    KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensLock, LensPatchOutcome,
+    McpProfile, NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck,
+    ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache,
+    WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
     event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
@@ -837,14 +837,39 @@ impl Snapshot {
         policy: Option<&ket_crypto::CapabilityPolicy>,
         args: &Value,
     ) -> Result<Value, String> {
-        self.with_status_input(|input| build_status_response(input, policy, args))
+        let mut status = self.with_status_input(|input| build_status_response(input, policy, args))?;
+        if policy.is_none() {
+            self.append_blocked_counterexamples(&mut status);
+        }
+        Ok(status)
     }
 
-    fn explore_base_status(
+    fn append_blocked_counterexamples(&self, status: &mut Value) {
+        let Some(counterexamples) = status["counterexamples"].as_object_mut() else {
+            return;
+        };
+        if let Ok(raw) = std::fs::read(self.store_root.join(".ket/recovery/blocked-landings.json")) {
+            if let Ok(blocked) =
+                serde_json::from_slice::<Vec<crate::workspace::BlockedLandingRecord>>(&raw)
+            {
+                for rec in blocked {
+                    if self.finality.records.contains_key(&rec.patch_id) {
+                        continue;
+                    }
+                    if let Some(ce) = rec.counterexamples.into_iter().next() {
+                        counterexamples.entry(rec.patch_id).or_insert_with(|| json!(ce));
+                    }
+                }
+            }
+        }
+    }
+
+    fn explore_unfiltered(
         &self,
         policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
     ) -> Result<Value, String> {
-        self.with_status_input(|input| build_explore_base_status(input, policy))
+        self.with_status_input(|input| build_explore_unfiltered(input, policy, args))
     }
 
     pub(super) fn status_json_for_args(
@@ -1621,15 +1646,7 @@ impl Snapshot {
                     crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
                     return Ok(result);
                 }
-                let base_status = self.explore_base_status(policy.as_ref())?;
-                let mut result = build_explore_response(
-                    &base_status,
-                    &self.graph,
-                    &self.active_superpositions,
-                    &self.finality,
-                    policy.as_ref(),
-                    args,
-                )?;
+                let mut result = self.explore_unfiltered(policy.as_ref(), args)?;
                 crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
                 Ok(result)
             }
@@ -2916,6 +2933,12 @@ impl Dispatcher {
         match prepared {
             PreparedCheck::Immediate(val) => Ok((val, timings)),
             PreparedCheck::NeedsVerification(job) => {
+                let job = match cancel.as_ref() {
+                    Some(flag) => {
+                        job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag)))
+                    }
+                    None => *job,
+                };
                 let ver_start = Instant::now();
                 let res = tokio::task::spawn_blocking(move || job.execute())
                     .await
@@ -3348,7 +3371,12 @@ impl Dispatcher {
                         return Ok((None, ws.repo.frontier_id()));
                     }
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens_with_lock(lock, patch_for_commit, cert_for_commit.as_ref(), fresh)
+                        ws.land_signed_lens_with_lock(
+                            lock,
+                            patch_for_commit,
+                            cert_for_commit.as_ref(),
+                            fresh,
+                        )
                     });
                     let _lock = ws.lock_current()?;
                     let frontier = ws.repo.frontier_id();
@@ -3474,6 +3502,10 @@ impl Dispatcher {
                 return Ok((resp, timings));
             };
 
+            let job = match cancel.as_ref() {
+                Some(flag) => job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag))),
+                None => job,
+            };
             let ver_start = Instant::now();
             let preverified = tokio::task::spawn_blocking(move || job.execute())
                 .await

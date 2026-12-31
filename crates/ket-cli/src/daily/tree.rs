@@ -649,6 +649,49 @@ pub(super) fn inspect(
             ket_core::FinalityState::Settled => {}
         }
     }
+    let blocked_landings = ws.load_blocked_landings();
+    if !blocked_landings.is_empty() {
+        for rec in &blocked_landings {
+            if rec.counterexamples.is_empty() {
+                continue;
+            }
+            println!(
+                "Blocked landing {} (not published): {}",
+                rec.patch_id, rec.reason
+            );
+            for ce in &rec.counterexamples {
+                println!(
+                    "  Counterexample ({}, shrunk={}):{}",
+                    ce.runner_kind,
+                    ce.shrunk,
+                    ce.property_name
+                        .as_deref()
+                        .map_or_default(|p| format!(" {p}"))
+                );
+                if let Some(ref inv) = ce.invariant_violated {
+                    println!("    invariant: {inv}");
+                }
+                if let Some(ref input) = ce.minimal_input {
+                    println!("    input: {input}");
+                }
+                for step in &ce.steps {
+                    match &step.action {
+                        Some(act) => {
+                            println!("    step {} [{}]: {}", step.step, act, step.state);
+                        }
+                        None => println!("    step {}: {}", step.step, step.state),
+                    }
+                }
+                if let Some(ref seed) = ce.seed {
+                    println!("    seed: {seed}");
+                }
+                println!(
+                    "  Pin as Layer-1 regression: ket witness pin-counterexample {}",
+                    rec.patch_id
+                );
+            }
+        }
+    }
     if let Ok(audit) = ws.audit_secrets() {
         for item in &audit.needs_rotation {
             println!(

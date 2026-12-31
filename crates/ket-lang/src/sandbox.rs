@@ -339,6 +339,48 @@ impl SandboxCapabilities {
     }
 }
 
+/// Cooperative cancellation flag shared across parallel verification and probe processes.
+#[derive(Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    /// Create a new non-cancelled cooperative cancellation flag.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Wrap an existing shared cancellation flag.
+    pub const fn from_atomic(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// Signal cancellation to any verification or probe process observing this flag.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when cancellation has been signaled.
+    pub fn is_cancelled(&self) -> bool {
+        is_cancelled() || self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl fmt::Debug for CancelFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelFlag")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl PartialEq for CancelFlag {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CancelFlag {}
+
 /// Execution policy governing OS-level containment for a witness or project test invocation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
@@ -362,6 +404,8 @@ pub struct SandboxPolicy {
     pub secret_redaction_values: Vec<Vec<u8>>,
     /// Known `OpaqueScope` / private-lens identifiers to scrub from compiler/witness diagnostics.
     pub opaque_redaction_identifiers: Vec<String>,
+    /// Optional cooperative cancellation flag checked before spawn and while waiting on child processes.
+    pub cancel: Option<CancelFlag>,
 }
 
 impl fmt::Debug for SandboxPolicy {
@@ -389,6 +433,7 @@ impl fmt::Debug for SandboxPolicy {
                 "opaque_redaction_identifiers_count",
                 &self.opaque_redaction_identifiers.len(),
             )
+            .field("cancel", &self.cancel)
             .finish()
     }
 }
@@ -420,6 +465,7 @@ impl SandboxPolicy {
             bypass_verification_cache: false,
             secret_redaction_values: Vec::new(),
             opaque_redaction_identifiers: Vec::new(),
+            cancel: None,
         };
         match std::env::var("KET_SYNTHETIC_CANARY") {
             Ok(token) if token.len() >= 16 => policy.with_secret_env("KET_WITNESS_CANARY", token),
@@ -493,6 +539,17 @@ impl SandboxPolicy {
     pub const fn with_bypass_verification_cache(mut self, bypass: bool) -> Self {
         self.bypass_verification_cache = bypass;
         self
+    }
+
+    /// Return a copy of this policy with an attached cooperative cancellation flag.
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns `true` when cooperative cancellation has been requested on this policy.
+    pub fn is_cancelled(&self) -> bool {
+        is_cancelled() || self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
     }
 
     /// Return a copy of this policy with additional secret byte sequences to scrub from diagnostics.
@@ -604,6 +661,7 @@ pub struct WitnessExecOutput {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub status_desc: String,
     pub stdout: String,
     pub stderr: String,
@@ -688,6 +746,33 @@ fn run_sandboxed_inner(
     stdin_bytes: Option<&[u8]>,
     policy: &SandboxPolicy,
 ) -> std::io::Result<WitnessExecOutput> {
+    if policy.is_cancelled() {
+        let msg = format!("Verification cancelled before running {program}");
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            status_desc: msg.clone(),
+            stdout: String::new(),
+            stderr: msg.clone(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            telemetry: SandboxTelemetry {
+                backend: "cancelled".to_string(),
+                enforced: false,
+                network_isolated: false,
+                filesystem_isolated: false,
+                resource_limited: false,
+                allow_network: policy.allow_network,
+                unsafe_unsandboxed: policy.unsafe_allow_unsandboxed,
+                violations: Vec::new(),
+                detail: Some(msg),
+            },
+        });
+    }
     let caps = if policy.force_unavailable_for_test {
         SandboxCapabilities::unavailable("OS sandbox forced unavailable by test policy")
     } else {
@@ -714,6 +799,7 @@ fn run_sandboxed_inner(
             success: false,
             exit_code: None,
             timed_out: false,
+            cancelled: false,
             status_desc: msg.clone(),
             stdout: String::new(),
             stderr: msg.clone(),
@@ -1695,6 +1781,7 @@ fn macos_pgid_rss_bytes(pgid: u32) -> u64 {
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn run_command_with_limits(
     cmd: &mut Command,
     stdin_bytes: Option<&[u8]>,
@@ -1702,9 +1789,26 @@ fn run_command_with_limits(
     max_output_bytes: usize,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     max_memory_bytes: Option<u64>,
+    cancel: Option<&CancelFlag>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     mut telemetry: SandboxTelemetry,
 ) -> std::io::Result<WitnessExecOutput> {
+    if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            status_desc: "Verification cancelled".to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            telemetry,
+        });
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -1742,7 +1846,7 @@ fn run_command_with_limits(
         if let Some(st) = child.try_wait()? {
             break Some(st);
         }
-        if is_cancelled() {
+        if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
             cancelled = true;
             #[cfg(unix)]
             unix_kill_process_group(child_pid);
@@ -1833,6 +1937,7 @@ fn run_command_with_limits(
             success: false,
             exit_code: Some(137),
             timed_out: false,
+            cancelled: false,
             status_desc: format!("Witness exceeded memory limit ({limit} bytes)"),
             stdout: out_cap.text,
             stderr: err_cap.text,
@@ -1849,7 +1954,8 @@ fn run_command_with_limits(
             success: false,
             exit_code: None,
             timed_out: false,
-            status_desc: "Command cancelled by signal".to_string(),
+            cancelled: true,
+            status_desc: "Verification cancelled".to_string(),
             stdout: out_cap.text,
             stderr: err_cap.text,
             stdout_truncated: out_cap.truncated,
@@ -1865,6 +1971,7 @@ fn run_command_with_limits(
             success: false,
             exit_code: None,
             timed_out: true,
+            cancelled: false,
             status_desc: format!("Witness timed out after {}ms", timeout.as_millis()),
             stdout: out_cap.text,
             stderr: err_cap.text,
@@ -1888,6 +1995,7 @@ fn run_command_with_limits(
         success: st.success(),
         exit_code: st.code(),
         timed_out: false,
+        cancelled: false,
         status_desc: format!("Witness exited with status {st}"),
         stdout: out_cap.text,
         stderr: err_cap.text,
@@ -1941,6 +2049,7 @@ fn execute_unsandboxed_command(
         policy.timeout,
         policy.max_output_bytes,
         None,
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -2621,6 +2730,7 @@ fn execute_linux(
         policy.timeout,
         policy.max_output_bytes,
         Some(policy.max_memory_bytes),
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -3014,6 +3124,7 @@ fn execute_macos(
         policy.timeout,
         policy.max_output_bytes,
         mem_cap,
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -4210,6 +4321,7 @@ mod win_impl {
                     success: false,
                     exit_code: None,
                     timed_out: false,
+                    cancelled: false,
                     status_desc: reason.clone(),
                     stdout: String::new(),
                     stderr: reason.clone(),
@@ -4311,7 +4423,7 @@ mod win_impl {
         let mut cancelled = false;
         let mut wait_error = None;
         loop {
-            if super::is_cancelled() {
+            if policy.is_cancelled() {
                 cancelled = true;
                 break;
             }
@@ -4402,7 +4514,8 @@ mod win_impl {
                 success: false,
                 exit_code: None,
                 timed_out: false,
-                status_desc: "Command cancelled by signal".to_string(),
+                cancelled: true,
+                status_desc: "Verification cancelled".to_string(),
                 stdout: out_cap.text,
                 stderr: err_cap.text,
                 stdout_truncated: out_cap.truncated,
@@ -4427,6 +4540,7 @@ mod win_impl {
                 success: false,
                 exit_code: None,
                 timed_out: true,
+                cancelled: false,
                 status_desc: format!(
                     "Witness timed out after {}ms (elapsed {}ms)",
                     policy.timeout.as_millis(),
@@ -4451,6 +4565,7 @@ mod win_impl {
             success,
             exit_code,
             timed_out: false,
+            cancelled: false,
             status_desc,
             stdout: out_cap.text,
             stderr: err_cap.text,
@@ -4593,7 +4708,7 @@ impl ManagedChild {
         cancel: Option<&AtomicBool>,
     ) -> Result<ManagedChildOutput, String> {
         loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if is_cancelled() || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 self.terminate_and_reap();
                 return Err("Genesis worker cancelled".into());
             }

@@ -102,6 +102,6 @@ Automation should assert on deterministic contract fields and ignore wall-clock 
 
 See [`examples/ci-standalone/`](../examples/ci-standalone/README.md) for a zero-dependency cross-platform Python 3 automation script (`check_and_land.py`) and CI workflow recipes (Linux, macOS, Windows) that consume `#426` structured JSON results.
 
-## 8. Coordination with Verified Local Landing (#403)
+## 8. Behavioral probes during landing
 
-Synchronous verification (typechecks, witnesses, project test suites, derived checks, and foreground checks) already completes before `ket check` and `ket land` return. Final end-to-end validation that background-configured behavioral probes (`runAsBackgroundProbe`) also run synchronously inside isolated candidate verification before advancing the authoritative frontier—without spawning background `probe-worker` processes—completes when #403 lands and integrates with this suite.
+Standalone `ket land` waits for required behavioral probes before publishing, including probes configured with `runAsBackgroundProbe: true`. A failed probe returns exit code 3 and `E_VERIFICATION_FAILED`. The signed log and frontier stay unchanged, and the working files retain the edit for correction. No separate `probe-worker` is needed.

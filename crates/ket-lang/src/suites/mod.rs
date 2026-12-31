@@ -25,7 +25,8 @@ use crate::cache::{
     VerificationCache, VerificationCacheKey,
 };
 use crate::probes::{
-    execute_behavioral_probe, BehavioralProbeConfig, ProbeFailure,
+    execute_behavioral_probe, execute_behavioral_probe_for_landing, BehavioralProbeConfig,
+    ProbeFailure,
 };
 use crate::{
     aggregate_sandbox_telemetry, asset_bytes, run_sandboxed_witness_with_policy,
@@ -73,13 +74,24 @@ pub struct TestPolicy {
 }
 
 impl TestPolicy {
-    /// Returns `true` if any legacy raw probe or Loop-2 background behavioral probe is configured.
+    /// Returns `true` if any legacy raw probe or local-landing behavioral probe is configured.
     pub fn has_background_probes(&self) -> bool {
+        self.has_local_landing_probes()
+    }
+
+    /// Returns `true` if any configured raw or behavioral probe runs on local landings.
+    pub fn has_local_landing_probes(&self) -> bool {
         !self.probes.is_empty()
             || self
                 .behavioral_probes
                 .iter()
                 .any(|probe| probe.run_as_background_probe)
+    }
+
+    /// Returns `true` if any probe must execute before local landing onto `target_track`.
+    pub fn has_any_landing_probes(&self, target_track: Option<&str>) -> bool {
+        self.has_local_landing_probes()
+            || target_track.is_some_and(|track| self.has_integration_probes(track))
     }
 
     /// Returns `true` if any behavioral probe is required synchronously when integrating into `track`.
@@ -399,10 +411,16 @@ fn execute(
     selector: Option<&str>,
     policy: &SandboxPolicy,
 ) -> Result<crate::WitnessExecOutput, String> {
+    if policy.is_cancelled() {
+        return Err("Verification cancelled".into());
+    }
     let (program, args) = command.split_first().ok_or("Missing test command")?;
     let args: Vec<_> = args.iter().map(String::as_str).chain(selector).collect();
     let out = run_sandboxed_witness_with_policy(program, &args, root, policy)
         .map_err(|e| format!("Cannot run {program}: {e}"))?;
+    if out.cancelled {
+        return Err(format!("{program}: Verification cancelled"));
+    }
     if out.timed_out || out.exit_code.is_none() {
         return Err(format!("{program}: {}", out.status_desc));
     }
@@ -1370,6 +1388,275 @@ impl TestPolicy {
             }
         }
         Ok(None)
+    }
+
+    /// Execute all configured local-landing raw and behavioral probes (plus any integration probes
+    /// targeting `target_track`) synchronously before publication, running independent probes in
+    /// parallel in isolated workspaces and failing closed on failure, timeout, cancellation,
+    /// missing runners, or untrusted runner policy.
+    pub fn verify_landing_probes_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        target_track: Option<&str>,
+        cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        enum LandingProbeTask<'a> {
+            Raw {
+                index: usize,
+                command: &'a [String],
+            },
+            Behavioral(&'a BehavioralProbeConfig),
+        }
+
+        let mut tasks: Vec<LandingProbeTask<'_>> = Vec::new();
+        for (index, command) in self.probes.iter().enumerate() {
+            tasks.push(LandingProbeTask::Raw { index, command });
+        }
+        for probe in &self.behavioral_probes {
+            if probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track))
+            {
+                tasks.push(LandingProbeTask::Behavioral(probe));
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        self.require_trust()?;
+        if policy.is_cancelled() {
+            return Err("Verification cancelled before executing probes".into());
+        }
+
+        let start = Instant::now();
+        let fallback_timeout = self.timeout();
+
+        let run_task = |task: &LandingProbeTask<'_>| -> (WitnessResult, bool, bool) {
+            if policy.is_cancelled() {
+                let (id, desc) = match task {
+                    LandingProbeTask::Raw { index, .. } => (
+                        format!("probe:probe-{}", index + 1),
+                        format!("probe {}", index + 1),
+                    ),
+                    LandingProbeTask::Behavioral(probe) => (
+                        format!("probe:{}", probe.id),
+                        format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    ),
+                };
+                return (
+                    WitnessResult {
+                        witness_id: id,
+                        description: desc,
+                        passed: false,
+                        error: Some("Verification cancelled before executing probe".into()),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                    false,
+                );
+            }
+            let workspace = match projected(registry, graph) {
+                Ok(ws) => ws,
+                Err(err) => {
+                    let (id, desc) = match task {
+                        LandingProbeTask::Raw { index, .. } => (
+                            format!("probe:probe-{}", index + 1),
+                            format!("probe {}", index + 1),
+                        ),
+                        LandingProbeTask::Behavioral(probe) => (
+                            format!("probe:{}", probe.id),
+                            format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        ),
+                    };
+                    return (
+                        WitnessResult {
+                            witness_id: id,
+                            description: desc,
+                            passed: false,
+                            error: Some(format!("Failed to project probe workspace: {err}")),
+                            sandbox: None,
+                            counterexample: None,
+                        },
+                        false,
+                        false,
+                    );
+                }
+            };
+            match task {
+                LandingProbeTask::Raw { index, command } => {
+                    let probe_id = format!("probe:probe-{}", index + 1);
+                    let description = format!("probe {}", index + 1);
+                    let Some((program, rest_args)) = command.split_first() else {
+                        return (
+                            WitnessResult {
+                                witness_id: probe_id,
+                                description,
+                                passed: false,
+                                error: Some(format!("Probe {} has an empty command", index + 1)),
+                                sandbox: None,
+                                counterexample: None,
+                            },
+                            false,
+                            false,
+                        );
+                    };
+                    let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
+                    let probe_policy = workspace
+                        .policy_with_deps(policy)
+                        .with_timeout(fallback_timeout);
+                    let check = match run_sandboxed_witness_with_policy(
+                        program,
+                        &arg_refs,
+                        &workspace.root,
+                        &probe_policy,
+                    ) {
+                        Ok(output) if output.cancelled => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!("Probe {} cancelled", index + 1)),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.timed_out => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} timed out: {}",
+                                index + 1,
+                                output.status_desc
+                            )),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.exit_code.is_none() => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} did not complete cleanly: {}",
+                                index + 1,
+                                output.status_desc
+                            )),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.success => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: true,
+                            error: None,
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) => {
+                            let detail = if !output.stderr.trim().is_empty() {
+                                format!(
+                                    "Probe {} failed ({}): {}",
+                                    index + 1,
+                                    output.status_desc,
+                                    output.stderr.trim()
+                                )
+                            } else if !output.stdout.trim().is_empty() {
+                                format!(
+                                    "Probe {} failed ({}): {}",
+                                    index + 1,
+                                    output.status_desc,
+                                    output.stdout.trim()
+                                )
+                            } else {
+                                format!("Probe {} failed: {}", index + 1, output.status_desc)
+                            };
+                            WitnessResult {
+                                witness_id: probe_id,
+                                description,
+                                passed: false,
+                                error: Some(detail),
+                                sandbox: Some(output.telemetry),
+                                counterexample: None,
+                            }
+                        }
+                        Err(err) => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} runner unavailable (Cannot run {program}: {err})",
+                                index + 1
+                            )),
+                            sandbox: None,
+                            counterexample: None,
+                        },
+                    };
+                    (check, false, false)
+                }
+                LandingProbeTask::Behavioral(probe) => {
+                    let dep_policy = workspace.policy_with_deps(policy);
+                    let (check, cache_hit) = execute_behavioral_probe_for_landing(
+                        &workspace.root,
+                        graph,
+                        probe,
+                        &dep_policy,
+                        fallback_timeout,
+                        cache,
+                    );
+                    let cache_eligible = cache.is_some() && probe.allow_cache && probe.seed.is_some();
+                    (check, cache_hit, cache_eligible)
+                }
+            }
+        };
+
+        let outcomes: Vec<(WitnessResult, bool, bool)> = if tasks.len() == 1 {
+            vec![run_task(&tasks[0])]
+        } else {
+            let max_workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get().clamp(2, 8))
+                .min(tasks.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: std::sync::Mutex<Vec<Option<(WitnessResult, bool, bool)>>> =
+                std::sync::Mutex::new((0..tasks.len()).map(|_| None).collect());
+            std::thread::scope(|scope| {
+                for _ in 0..max_workers {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let outcome = run_task(&tasks[idx]);
+                        let mut guard = slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard[idx] = Some(outcome);
+                    });
+                }
+            });
+            slots
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        for (check, cache_hit, cache_eligible) in outcomes {
+            if cache_hit {
+                result.timings.cache_hits += 1;
+            } else if cache_eligible {
+                result.timings.cache_misses += 1;
+            }
+            result.ok &= check.passed;
+            result.witness_results.push(check);
+        }
+
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        result.timings.witnesses_ms += ms;
+        result.timings.total_ms += ms;
+        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
+        Ok(())
     }
 
     /// Synchronously execute behavioral probes configured with `requireOnIntegrateTracks` matching
