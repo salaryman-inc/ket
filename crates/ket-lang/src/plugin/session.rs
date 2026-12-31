@@ -236,11 +236,14 @@ impl Session {
         {
             return Ok(old);
         }
-        let _spawn_guard = ket_core::startup_profile_guard("worker.spawn", || {
-            format!("lang={}", adapter.pin.id)
-        });
+        let t_spawn = Instant::now();
         let (scratch, staged_entry, program, args) = adapter.stage()?;
         let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
+        ket_core::startup_profile_span(
+            "worker.spawn",
+            t_spawn,
+            &format!("lang={}", adapter.pin.id),
+        );
         #[cfg(target_os = "linux")]
         let staged_launch = (std::path::Path::new(&program) == staged_entry.as_path()).then_some(
             StagedLaunch {
@@ -340,60 +343,12 @@ impl Session {
         let mut request =
             json!({"jsonrpc":"2.0","id":worker.sequence,"method":method,"params":params});
         if let Some(graph) = graph {
-            let context = &mut request["params"];
-            let visible = |n: &ket_core::SemanticNode| {
-                (n.language == adapter.pin.id || n.kind.is_polyglot_resource())
-                    && !n.kind.is_secret()
-                    && !n.is_opaque_scope()
-            };
-            let tombstone_visible = |id: &str| {
-                let Some((prefix, suffix)) = id.rsplit_once('_') else {
-                    return false;
-                };
-                !prefix.is_empty()
-                    && !id.starts_with("secret_")
-                    && suffix.len() == 12
-                    && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            };
-            if let Some(prev) = &worker.bind_graph {
-                let changed = prev.diff_node_ids(graph);
-                let mut updated = Vec::new();
-                let mut removed = Vec::new();
-                for id in changed {
-                    if let Some(n) = graph.get_node(&id).filter(|n| visible(n)) {
-                        updated.push(n);
-                    } else if prev.get_node(&id).is_some_and(visible) {
-                        removed.push(id);
-                    }
-                }
-                context["upsert"] = json!(updated);
-                context["remove"] = json!(removed);
-                let (mut added_tombstones, mut removed_tombstones) = prev.diff_tombstones(graph);
-                added_tombstones.retain(|id| tombstone_visible(id));
-                removed_tombstones.retain(|id| tombstone_visible(id));
-                if !added_tombstones.is_empty() {
-                    context["addTombstones"] = json!(added_tombstones);
-                }
-                if !removed_tombstones.is_empty() {
-                    context["removeTombstones"] = json!(removed_tombstones);
-                }
-            } else {
-                context["nodes"] = json!(graph
-                    .nodes
-                    .values()
-                    .filter(|n| visible(n))
-                    .collect::<Vec<_>>());
-                if graph.has_tombstones() {
-                    let tombstones: Vec<String> = graph
-                        .tombstone_ids()
-                        .into_iter()
-                        .filter(|id| tombstone_visible(id))
-                        .collect();
-                    if !tombstones.is_empty() {
-                        context["tombstones"] = json!(tombstones);
-                    }
-                }
-            }
+            populate_bind_graph_params(
+                &mut request["params"],
+                &adapter.pin.id,
+                worker.bind_graph.as_ref(),
+                graph,
+            );
             worker.bind_graph = Some(graph.clone());
         }
         let start = Instant::now();
@@ -780,6 +735,64 @@ impl Session {
         let telemetry = worker.child.telemetry().clone();
         drop(worker);
         Ok(telemetry)
+    }
+}
+
+pub(super) fn is_visible_tombstone_id(id: &str) -> bool {
+    let Some((prefix, suffix)) = id.rsplit_once('_') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !id.starts_with("secret_")
+        && suffix.len() == 12
+        && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn populate_bind_graph_params(
+    context: &mut Value,
+    lang_id: &str,
+    prev: Option<&ket_core::SemanticGraph>,
+    graph: &ket_core::SemanticGraph,
+) {
+    let visible = |n: &ket_core::SemanticNode| super::is_visible_bind_node(n, lang_id);
+    if let Some(prev) = prev {
+        let changed = prev.diff_node_ids(graph);
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        for id in changed {
+            if let Some(n) = graph.get_node(&id).filter(|n| visible(n)) {
+                updated.push(n);
+            } else if prev.get_node(&id).is_some_and(visible) {
+                removed.push(id);
+            }
+        }
+        context["upsert"] = json!(updated);
+        context["remove"] = json!(removed);
+        let (mut added_tombstones, mut removed_tombstones) = prev.diff_tombstones(graph);
+        added_tombstones.retain(|id| is_visible_tombstone_id(id));
+        removed_tombstones.retain(|id| is_visible_tombstone_id(id));
+        if !added_tombstones.is_empty() {
+            context["addTombstones"] = json!(added_tombstones);
+        }
+        if !removed_tombstones.is_empty() {
+            context["removeTombstones"] = json!(removed_tombstones);
+        }
+    } else {
+        context["nodes"] = json!(graph
+            .nodes
+            .values()
+            .filter(|n| visible(n))
+            .collect::<Vec<_>>());
+        if graph.has_tombstones() {
+            let tombstones: Vec<String> = graph
+                .tombstone_ids()
+                .into_iter()
+                .filter(|id| is_visible_tombstone_id(id))
+                .collect();
+            if !tombstones.is_empty() {
+                context["tombstones"] = json!(tombstones);
+            }
+        }
     }
 }
 

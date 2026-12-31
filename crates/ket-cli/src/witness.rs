@@ -94,6 +94,32 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                             }
                         }
                     }
+                    let blocked = ws.load_blocked_landings();
+                    let blocked_traces: Vec<_> = blocked
+                        .iter()
+                        .flat_map(|rec| rec.counterexamples.iter().map(move |ce| (rec, ce)))
+                        .collect();
+                    if !blocked_traces.is_empty() {
+                        println!(
+                            "Captured blocked-landing counterexamples ({}):",
+                            blocked_traces.len()
+                        );
+                        for (rec, ce) in blocked_traces {
+                            println!(
+                                "  {} (blocked, runner={}, shrunk={})",
+                                rec.patch_id, ce.runner_kind, ce.shrunk
+                            );
+                            if let Some(ref inv) = ce.invariant_violated {
+                                println!("    invariant: {inv}");
+                            }
+                            if let Some(ref input) = ce.minimal_input {
+                                println!("    counterexample: {input}");
+                            }
+                            if let Some(ref seed) = ce.seed {
+                                println!("    seed: {seed}");
+                            }
+                        }
+                    }
                     Ok(())
                 }
                 WitnessAction::PinCounterexample {

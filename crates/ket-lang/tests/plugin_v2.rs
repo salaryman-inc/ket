@@ -384,3 +384,336 @@ for line in sys.stdin:
     assert!(err.contains("Oversized plugin response"), "unexpected: {err}");
     assert!(err.contains("streamed limit"), "unexpected: {err}");
 }
+
+#[test]
+fn bind_edit_reserves_colliding_opaque_ids_without_leaking_metadata_or_excessive_payloads() {
+    use ket_core::{
+        ConfidentialityEnvelope, ConfidentialityMode, Contract, EncryptedEnvValue, GraphOp,
+        NodeKind, SemanticNode, SharedStr, OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE,
+        SECRET_ENVELOPE_ALGORITHM,
+    };
+    use ket_lang::LanguageAdapter;
+
+    let script_dir = tempfile::tempdir().unwrap();
+    let script_path = script_dir.path().join("spy_source_v2.py");
+    let script = r#"import hashlib, json, struct, sys
+
+FORBIDDEN = [
+    "TOP_SECRET_NAME",
+    "TOP_SECRET_BODY",
+    "TOP_SECRET_CONTRACT",
+    "TOP_SECRET_MODULE",
+    "TOP_SECRET_PATH",
+    "TOP_SECRET_CIPHERTEXT",
+    "scope-vault-alpha",
+    "opaque_",
+    "__opaque__",
+]
+
+nodes = {}
+tombstones = set()
+
+def det_id(prefix, module, name):
+    attempt = 0
+    while True:
+        h = hashlib.sha384()
+        h.update(prefix.encode("utf-8"))
+        h.update(b"::")
+        h.update(module.encode("utf-8"))
+        h.update(b"::")
+        h.update(name.encode("utf-8"))
+        h.update(b"::")
+        h.update(struct.pack(">Q", attempt))
+        cand = f"{prefix}_{h.hexdigest()[:12]}"
+        if cand not in nodes and cand not in tombstones:
+            return cand
+        attempt += 1
+
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req["method"]
+    p = req["params"]
+    if m == "plugin/capabilities":
+        res = {
+            "protocol": "ket.plugin/v2",
+            "id": "ts",
+            "extensions": [".ts"],
+            "spanIndexed": True,
+            "sourceModel": "ket.source/v1",
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+        continue
+    if m == "plugin/bind_edit":
+        raw_params = json.dumps(p)
+        leaked = [tok for tok in FORBIDDEN if tok in raw_params]
+        if leaked:
+            print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": f"leaked confidential tokens: {leaked}"}}), flush=True)
+            continue
+        if isinstance(p.get("nodes"), list):
+            if len(p["nodes"]) > 12:
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": f"excessive nodes payload: {len(p['nodes'])}"}}), flush=True)
+                continue
+            nodes = {n["id"]: n for n in p["nodes"]}
+            tombstones = set(p.get("tombstones", []))
+            if len(tombstones) > 4:
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": f"excessive tombstones payload: {len(tombstones)}"}}), flush=True)
+                continue
+        else:
+            for rid in p.get("remove", []):
+                nodes.pop(rid, None)
+            for n in p.get("upsert", []):
+                nodes[n["id"]] = n
+            for tid in p.get("removeTombstones", []):
+                tombstones.discard(tid)
+            added_t = p.get("addTombstones", [])
+            if len(added_t) > 4:
+                print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": f"excessive addTombstones payload: {len(added_t)}"}}), flush=True)
+                continue
+            for tid in added_t:
+                tombstones.add(tid)
+        code = p["code"].strip()
+        module = p["module"]
+        if code.startswith("synth "):
+            sym_name = "impl_" + code.split()[1]
+        else:
+            sym_name = code.split()[1]
+        new_id = det_id("fn", module, sym_name)
+        node = {
+            "id": new_id,
+            "module": module,
+            "kind": "function",
+            "name": sym_name,
+            "language": "ts",
+            "filePath": f"{module}.ts",
+            "exported": True,
+            "isDefaultExport": False,
+            "contract": {"signature": f"fn {sym_name}()", "behaviorTags": [], "signatureSpans": []},
+            "body": code,
+            "edges": [],
+            "externalImports": [],
+            "symbolSpans": [],
+            "spanIndexed": True,
+            "assumptions": [],
+        }
+        res = {"ops": [{"kind": "AddNode", "node": node}], "assumes": [], "boundSymbols": []}
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {}}), flush=True)
+"#;
+    fs::write(&script_path, script).unwrap();
+    let pin = ExternalLanguagePluginPin {
+        id: "ts".into(),
+        extensions: vec![".ts".into()],
+        entry_path: script_path.display().to_string(),
+        expected_sha512: ket_lang::sha512_hex(script.as_bytes()),
+    };
+
+    let make_visible = |id: &str, name: &str| SemanticNode {
+        id: id.to_owned(),
+        module: SharedStr::new("m"),
+        kind: NodeKind::Function,
+        name: name.to_owned(),
+        language: SharedStr::new("ts"),
+        file_path: Some(SharedStr::new("m.ts")),
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: Vec::new(),
+        exported: true,
+        is_default_export: false,
+        contract: Contract {
+            signature: format!("fn {name}()"),
+            behavior_tags: Vec::new(),
+            signature_spans: Vec::new(),
+        },
+        body: format!("fn {name}"),
+        edges: Vec::new(),
+        external_imports: ket_core::SharedExternalImports::default(),
+        symbol_spans: Vec::new(),
+        span_indexed: true,
+        assumptions: Vec::new(),
+        blob_ref: None,
+        secret_metadata: None,
+        confidentiality: None,
+        source_layout: None,
+    };
+
+    let make_opaque = |id: &str, module: &str, name: &str, lang: &str| {
+        let envelope = EncryptedEnvValue {
+            version: 1,
+            algorithm: SECRET_ENVELOPE_ALGORITHM.to_owned(),
+            workspace_id: "ws-spy".to_owned(),
+            node_id: id.to_owned(),
+            patch_id: "p_1_alice".to_owned(),
+            scope_id: "scope-vault-alpha".to_owned(),
+            dek_epoch: 1,
+            contract_hash: "TOP_SECRET_CONTRACT_HASH".to_owned(),
+            author: "alice".to_owned(),
+            nonce_b64: "AAAAAAAAAAAAAAAA".to_owned(),
+            ciphertext_b64: "TOP_SECRET_CIPHERTEXT".to_owned(),
+            envelope_sha512: "cafebabe".repeat(16),
+            signature: None,
+            updated_at_unix: 1,
+        };
+        let conf = ConfidentialityEnvelope {
+            mode: ConfidentialityMode::OpaqueScope,
+            scope_id: "scope-vault-alpha".to_owned(),
+            envelope,
+        };
+        SemanticNode {
+            id: id.to_owned(),
+            module: SharedStr::new(module),
+            kind: NodeKind::Statement,
+            name: name.to_owned(),
+            language: SharedStr::new(lang),
+            file_path: Some(SharedStr::new("TOP_SECRET_PATH.ts")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "TOP_SECRET_CONTRACT".to_owned(),
+                behavior_tags: vec!["opaque_scope".to_owned()],
+                signature_spans: Vec::new(),
+            },
+            body: "TOP_SECRET_BODY".to_owned(),
+            edges: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: Some(Box::new(conf)),
+            source_layout: None,
+        }
+    };
+
+    let g_id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 0);
+    let g_id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 1);
+    let g_id2 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 2);
+    let synth_id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "impl_Foo", 0);
+    let synth_id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "impl_Foo", 1);
+    let synth_id2 = SemanticGraph::deterministic_id_candidate("fn", "m", "impl_Foo", 2);
+
+    let build_graph = |visible_count: usize| -> SemanticGraph {
+        let mut nodes = Vec::new();
+        for i in 0..visible_count {
+            nodes.push(make_visible(&format!("fn_000_vis_{i:03}"), &format!("vis_{i:03}")));
+        }
+        nodes.push(make_opaque(
+            &g_id0,
+            OPAQUE_SCOPE_MODULE,
+            "TOP_SECRET_NAME_G0",
+            OPAQUE_SCOPE_LANGUAGE,
+        ));
+        nodes.push(make_opaque(
+            &g_id1,
+            "TOP_SECRET_MODULE",
+            "TOP_SECRET_NAME_G1",
+            "ts",
+        ));
+        nodes.push(make_opaque(
+            &synth_id0,
+            OPAQUE_SCOPE_MODULE,
+            "TOP_SECRET_NAME_S0",
+            OPAQUE_SCOPE_LANGUAGE,
+        ));
+        nodes.push(make_opaque(
+            &synth_id1,
+            "TOP_SECRET_MODULE",
+            "TOP_SECRET_NAME_S1",
+            "ts",
+        ));
+        for i in 0..40 {
+            let un_det = SemanticGraph::deterministic_id_candidate(
+                "fn",
+                "m",
+                &format!("hidden_other_{i}"),
+                0,
+            );
+            nodes.push(make_opaque(
+                &un_det,
+                OPAQUE_SCOPE_MODULE,
+                &format!("TOP_SECRET_NAME_OTHER_D_{i}"),
+                OPAQUE_SCOPE_LANGUAGE,
+            ));
+            nodes.push(make_opaque(
+                &format!("opaque_{i:024x}"),
+                OPAQUE_SCOPE_MODULE,
+                &format!("TOP_SECRET_NAME_OTHER_O_{i}"),
+                OPAQUE_SCOPE_LANGUAGE,
+            ));
+        }
+        SemanticGraph::new(nodes)
+    };
+
+    let clean_graph = SemanticGraph::new([make_visible("fn_000_vis_000", "vis_000")]);
+    let req_g = LanguageBindRequest {
+        module: "m".into(),
+        code: "fn g".into(),
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+    };
+    let req_synth = LanguageBindRequest {
+        module: "m".into(),
+        code: "synth Foo".into(),
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+    };
+    let req_k = LanguageBindRequest {
+        module: "m".into(),
+        code: "fn k".into(),
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+    };
+
+    for (label, visible_count, expect_minimal) in [("full", 5usize, false), ("minimal", 270usize, true)] {
+        let adapter = ket_lang::ExternalPluginAdapter::new(
+            pin.clone(),
+            SandboxPolicy::for_timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let mut graph = build_graph(visible_count);
+        assert_eq!(graph.nodes.len() > 256, expect_minimal, "{label}");
+
+        let bound_g = adapter.bind_edit(&graph, &req_g).unwrap();
+        let added_g = match &bound_g.ops[0] {
+            GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{label}: expected AddNode, got {other:?}"),
+        };
+        assert_eq!(added_g, g_id2, "{label}: must skip both colliding opaque attempts");
+        for op in &bound_g.ops {
+            graph.apply_op(op).unwrap();
+        }
+        assert!(graph.get_node(&g_id0).unwrap().is_opaque_scope());
+        assert!(graph.get_node(&g_id1).unwrap().is_opaque_scope());
+
+        let bound_synth = adapter.bind_edit(&graph, &req_synth).unwrap();
+        let added_synth = match &bound_synth.ops[0] {
+            GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{label}: expected AddNode, got {other:?}"),
+        };
+        assert_eq!(
+            added_synth, synth_id2,
+            "{label}: safety net must skip both colliding opaque attempts on synthesized name"
+        );
+        for op in &bound_synth.ops {
+            graph.apply_op(op).unwrap();
+        }
+
+        let _ = adapter.bind_edit(&graph, &req_k).unwrap();
+
+        let bound_clean_g = adapter.bind_edit(&clean_graph, &req_g).unwrap();
+        let clean_g_id = match &bound_clean_g.ops[0] {
+            GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{label}: expected AddNode, got {other:?}"),
+        };
+        assert_eq!(
+            clean_g_id, g_id0,
+            "{label}: warm worker switching to clean graph must clear transient opaque reservations"
+        );
+    }
+}

@@ -1459,6 +1459,7 @@ fn build_status_section_response(
     section: StatusSection,
     offset: usize,
     page_limit: usize,
+    blocked: &BTreeMap<String, CounterexampleTrace>,
     raw_superpositions: bool,
 ) -> Value {
     let mut acl_filtered = false;
@@ -1488,8 +1489,12 @@ fn build_status_section_response(
             out["finality"] = Value::Object(map);
         }
         StatusSection::Counterexamples => {
-            let (sorted, ce_filtered) =
+            let (mut sorted, ce_filtered) =
                 sorted_visible_counterexamples(input.finality, input.graph, policy);
+            if policy.is_none() && !blocked.is_empty() {
+                sorted.extend(blocked);
+                sorted.sort_by(|(a, _), (b, _)| cmp_patch_recency_desc(a, b));
+            }
             acl_filtered |= ce_filtered;
             let total = sorted.len();
             let (slice, truncated, next_cursor) = paginate_slice(&sorted, offset, page_limit);
@@ -1695,6 +1700,15 @@ pub fn build_status_response(
     policy: Option<&CapabilityPolicy>,
     args: &Value,
 ) -> Result<Value, String> {
+    build_status_with_blocked(input, policy, args, &BTreeMap::new())
+}
+
+pub(super) fn build_status_with_blocked(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+    blocked: &BTreeMap<String, CounterexampleTrace>,
+) -> Result<Value, String> {
     let resolved = resolve_status_args(input.graph.nodes.len(), args)?;
     if let StatusMode::Section {
         section,
@@ -1708,6 +1722,7 @@ pub fn build_status_response(
             section,
             offset,
             page_limit,
+            blocked,
             resolved.raw_superpositions,
         ));
     }
