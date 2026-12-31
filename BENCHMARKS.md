@@ -174,6 +174,27 @@ python3 benchmarks/managed-lifecycle/run.py \
   --out target/bench-351/results.json
 ```
 
+## Suite Fresh Retention (Foreground MCP & Persistent Host Fresh Ingestion Isolation, `#378`)
+
+[Fresh ingestion memory release study](docs/fresh-ingestion-retention.md) and [fresh-retention runner docs](benchmarks/fresh-retention/README.md) measure fresh vs. reopened foreground MCP (`ket serve`) retention after 15 s idle (main RSS, Linux PSS/Private_Dirty/Anonymous, live attributed allocations, process-tree peak) alongside standalone CLI natural exit (`ket ingest`) on disposable disk-backed copies of pinned `rust-lang/rust` and `elastic/kibana` archives:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib workspace::genesis_worker::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test fresh_ingestion_isolation
+
+# Manual / nightly fresh vs. reopened foreground MCP benchmark
+python3 benchmarks/fresh-retention/run.py \
+  --binary target/release/ket \
+  --scratch-dir target/scratch-378 \
+  --rust-src /path/to/rust-archive \
+  --kibana-src /path/to/kibana-archive \
+  --profile full --idle-secs 15 \
+  --out target/fresh-retention-after.json
+```
+
 ## Suite A
 
 An agent is an independent edit from a common base. This models concurrency by history, without scheduling agent processes or timing an LLM. Git and jj receive the same projected Rust definitions through Git fast-import. In the swarm queue Git uses `cherry-pick --no-commit` and jj uses `rebase` to replay each one-commit sibling in agent order. The stale caller and combined proposals use merge commits. jj invokes `jj resolve --tool mergiraf` on conflicts. Ket submits a batch to the in-process solver. These are whole local workflows with different process, storage and batching costs. They exclude authentication, network and deployment.

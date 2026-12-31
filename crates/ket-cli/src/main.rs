@@ -341,6 +341,8 @@ enum Commands {
     Ingest { dir: PathBuf },
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
+    #[command(hide = true)]
+    GenesisWorker { source: PathBuf, store: PathBuf },
     /// Dry-run candidate verification: check reconciled edits, conflicts, and policy against the live Frontier
     Check(Box<CheckArgs>),
     /// Export unified `SemanticGraph` to disk
@@ -520,6 +522,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Sync(_) => "sync",
         Commands::Ingest { .. } => "ingest",
         Commands::ProbeWorker { .. } => "probe-worker",
+        Commands::GenesisWorker { .. } => "genesis-worker",
         Commands::Check(_) => "check",
         Commands::Export { .. } => "export",
         Commands::GitExport(_) => "git-export",
@@ -684,6 +687,7 @@ fn run(cli: Cli) -> Result<(), String> {
             | Commands::Daemon(_)
             | Commands::Config(_)
             | Commands::ProbeWorker { .. }
+            | Commands::GenesisWorker { .. }
             | Commands::Scan { .. }
     ) {
         ket_daemon::workspace::use_probe_process()?;
@@ -707,6 +711,9 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::ProbeWorker { source, store } => {
             return ket_daemon::workspace::run_probe_worker(&source, &store)
+        }
+        Commands::GenesisWorker { source, store } => {
+            return ket_daemon::workspace::run_genesis_worker_for_exit(&source, &store)
         }
         Commands::Access(command) => access::run(*command)?,
         Commands::Bridge(command) => bridge::run(*command)?,

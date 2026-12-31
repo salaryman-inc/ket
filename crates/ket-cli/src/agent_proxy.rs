@@ -571,6 +571,8 @@ fn open_foreground_workspace(
         .value("sandbox.allowUnsandboxed")
         .and_then(ket_core::ConfigValue::as_bool)
         .unwrap_or(false);
+    ket_daemon::workspace::use_genesis_worker_process()?;
+    ket_daemon::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
     let mut ws = KetWorkspaceServer::new(src, store, parse_profile(effective_profile))?
         .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
     ws.set_config_flag_overrides(flag_overrides);
