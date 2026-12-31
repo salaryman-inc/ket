@@ -14,6 +14,7 @@ const RESOURCES: &[(&str, &str)] = &[
     ("ket://superpositions", "Active superpositions"),
     ("ket://releases", "Signed releases"),
     ("ket://tracks", "Tracks and proposals"),
+    ("ket://drafts", "Recoverable session drafts"),
 ];
 
 pub(super) type Subscriptions = BTreeSet<String>;
@@ -434,6 +435,14 @@ fn dispatch(
             "activeSuperpositions": view.formatted_superpositions(),
             "activeCausalConflicts": view.active_causal_conflicts
         }),
+        "ket://drafts" => {
+            let caller_actor_id = params["actorId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            super::drafts::read_drafts_payload(view, caller_actor_id, policy.as_ref())
+                .map_err(|e| (-32603, e))?
+        }
         _ => {
             let nid = node_id.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
             read_node_payload(view, nid, policy.as_ref(), cursor_ref)?
@@ -492,6 +501,13 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
             || event.starts_with("superposition.")
             || event == ket_core::event_types::SUPERPOSITION_ESCALATED
             || event.starts_with("proposal.");
+    }
+    if uri == "ket://drafts" {
+        return event.starts_with("draft.")
+            || event == "frontier"
+            || event.starts_with("frontier.")
+            || event == "superposition"
+            || event.starts_with("superposition.");
     }
     match event {
         "frontier" => uri != "ket://superpositions",

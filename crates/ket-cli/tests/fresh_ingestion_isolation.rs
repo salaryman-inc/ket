@@ -118,6 +118,27 @@ impl Drop for StdioMcpClient {
 }
 
 #[test]
+fn embedded_serve_runs_one_genesis_worker_only_on_first_open() {
+    let repo = FreshRepo::new_python();
+    for expected_workers in [1, 0] {
+        let output = repo
+            .ket_cmd()
+            .args(["serve", ".", "--backend", "embedded"])
+            .env("KET_PROFILE_STARTUP", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("workspace.genesis_child_total").count(),
+            expected_workers,
+            "{stderr}"
+        );
+        assert!(genesis_already_published(&repo.root));
+    }
+}
+
+#[test]
 fn fresh_foreground_serve_publishes_atomically_without_listeners_or_held_locks() {
     let repo = FreshRepo::new_python();
     assert!(!genesis_already_published(&repo.root));

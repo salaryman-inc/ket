@@ -1,5 +1,6 @@
 mod changes;
 mod descriptor;
+mod drafts;
 mod freshness;
 mod http;
 mod lifecycle;
@@ -8,10 +9,15 @@ mod prompts;
 mod resource_review;
 mod resources;
 mod state;
+mod stdio;
 mod ui;
 mod upstream;
 
 pub use descriptor::DaemonClient;
+pub use drafts::{
+    list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, McpDraftRecord,
+    McpDraftStatus, McpDraftView, MCP_DRAFTS_SCHEMA_VERSION,
+};
 pub use http::KetHttpDaemon;
 pub use lifecycle::{
     LifecycleClock, LifecycleEvaluation, ManualClock, MemoryPressureSignal, SystemClock,
@@ -21,6 +27,7 @@ pub use lifecycle::{
     DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
     DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
 };
+pub use stdio::ForegroundMcpSession;
 
 /// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
 pub fn set_bench_timings_enabled(enabled: bool) {

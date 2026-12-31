@@ -16,7 +16,7 @@ Even after `drop(graph)` finished and all language workers exited (`descendants 
 ### Separating Standalone CLI Exit from Long-Lived Hosts
 
 - **Standalone short-lived CLI commands** (`ket init`, `ket status`, `ket check`, `ket land`, `ket sync`, `ket ingest`, `ket export`, etc.) exit naturally when their command completes; the OS reclaims 100% of their address space immediately (`0.00 MiB` residue). They do **not** opt into genesis child spawning and pay zero extra process/reopen overhead.
-- **Long-lived workspace hosts** (`ket serve` foreground stdio MCP, `ket daemon start --managed` / `--foreground`, and future persistent hosts such as `#407`) call `ket_workspace::workspace::use_genesis_worker_process()` before opening a workspace.
+- **Long-lived workspace hosts** (`ket serve` and `ket agent-proxy` with an embedded foreground workspace, `ket daemon start --managed` / `--foreground`, and future persistent hosts such as `#407`) call `ket_workspace::workspace::use_genesis_worker_process()` before opening a workspace.
   - **Reopened workspaces (fast path):** `genesis_already_published(store_root)` checks `.ket/checkpoints/genesis.json` and `.ket/checkpoints/genesis.pack` before spawning anything. Already-initialized workspaces spawn **zero** helper processes and pay zero reopen overhead.
   - **Fresh workspaces:** Before acquiring `.ket/lock`, binding any listener, or allocating workspace state, the host spawns a hidden internal short-lived child (`ket genesis-worker -- <source> <store>`), waits for atomic publication and child exit/reap, and then opens the published file-backed state via the standard reopen path.
 
