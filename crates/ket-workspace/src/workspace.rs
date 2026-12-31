@@ -2,6 +2,8 @@ mod attest;
 mod binding;
 pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
+mod candidate;
+pub use candidate::{CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
 mod check;
 mod config_inspect;
 pub use config_inspect::{
@@ -1335,7 +1337,7 @@ pub struct DetachedEditCheckJob {
     repo: KetRepo,
     candidate_graph: SemanticGraph,
     targeted_witnesses: Vec<Witness>,
-    dry_patch: CausalPatch,
+    patches: Vec<CausalPatch>,
     target_track: Option<String>,
     op_count: usize,
     bound_symbols: Vec<ket_lang::BoundSymbol>,
@@ -1347,6 +1349,11 @@ pub struct DetachedEditCheckJob {
     actor_policy: Option<CapabilityPolicy>,
     finality: FinalityController,
     raw_superpositions: bool,
+    candidate: CandidateFingerprint,
+    base_frontier: FrontierId,
+    live_frontier: FrontierId,
+    fresh: bool,
+    _preview_dir: Option<tempfile::TempDir>,
 }
 
 #[derive(Debug)]
@@ -1357,6 +1364,7 @@ pub struct DetachedOnDemandCheckJob {
     target_track: Option<String>,
     tests_only: bool,
     typecheck_only: bool,
+    fresh: bool,
     scope: check::OnDemandScope,
     selection: check::OnDemandWitnessSelection,
     actor_policy: Option<CapabilityPolicy>,
@@ -1390,7 +1398,7 @@ impl DetachedEditCheckJob {
             &self.repo,
             &self.candidate_graph,
             &self.targeted_witnesses,
-            &[self.dry_patch],
+            &self.patches,
             self.target_track.as_deref(),
         );
         let ok = verification.ok;
@@ -1414,6 +1422,10 @@ impl DetachedEditCheckJob {
         json!({
             "ok": ok,
             "dryRun": true,
+            "fresh": self.fresh,
+            "frontier": self.live_frontier,
+            "baseFrontier": self.base_frontier,
+            "candidate": self.candidate,
             "opCount": self.op_count,
             "boundSymbols": self.bound_symbols,
             "authDecision": self.auth_decision,
@@ -1479,6 +1491,7 @@ impl DetachedOnDemandCheckJob {
             "dryRun": true,
             "mode": "on_demand",
             "frontier": self.frontier,
+            "fresh": self.fresh,
             "testsOnly": self.tests_only,
             "typecheckOnly": self.typecheck_only,
             "selectedWitnesses": self.selection.selected_witness_ids,
@@ -1543,7 +1556,7 @@ struct Checks<'a> {
     custom_fp: &'a str,
     tests: &'a TestPolicy,
     deps: &'a deps::Dependencies,
-    local: Option<(&'a KetWorkspaceServer, Option<&'a str>)>,
+    local: Option<(&'a KetWorkspaceServer, Option<&'a str>, Option<&'a ShortLivedCert>)>,
     policies: &'a BTreeMap<String, CapabilityPolicy>,
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
@@ -1646,8 +1659,8 @@ impl Checks<'_> {
             return deps::failure(reason);
         }
         let authorized = || {
-            if let Some((server, actor)) = self.local {
-                return server.local_deps_allowed(actor);
+            if let Some((server, actor, cert)) = self.local {
+                return server.local_deps_allowed_with_cert(actor, cert);
             }
             self.override_allow_network.unwrap_or_else(|| {
                 !patches.is_empty()
@@ -3334,6 +3347,7 @@ impl KetWorkspaceServer {
             .as_ref()
             .is_some_and(|p| p.allow_new_network_effect);
         let mut verifier = self.detached_verifier("repo", Some(allowed), None);
+        verifier.bypass_cache = opts.fresh;
         verifier.deps.signed = self.signed_dependency_check(&actor_id, args);
         Ok(PreparedCheck::NeedsVerification(Box::new(
             DetachedCheckJob::OnDemand(Box::new(DetachedOnDemandCheckJob {
@@ -3343,6 +3357,7 @@ impl KetWorkspaceServer {
                 target_track: Some(target_track),
                 tests_only: opts.tests_only,
                 typecheck_only: opts.typecheck_only,
+                fresh: opts.fresh,
                 scope,
                 selection,
                 actor_policy,
@@ -3355,213 +3370,95 @@ impl KetWorkspaceServer {
     /// Prepare a dry-run `ket_check` under the workspace lock, returning either an immediate
     /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
     pub fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        self.prepare_candidate_check_locked(args, false)
+    }
+
+    /// Preview a web review resolution using the same unsigned patch as the signing endpoint.
+    pub fn prepare_ui_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        let resolving = args["nodeId"].as_str().is_some_and(|id| {
+            self.repo.active_superpositions.iter().any(|sup| sup.node_id == id)
+        });
+        self.prepare_candidate_check_locked(args, resolving)
+    }
+
+    fn prepare_candidate_check_locked(&mut self, args: &Value, resolving: bool) -> Result<PreparedCheck, String> {
         if !check::has_edit_payload(args) {
             return self.prepare_on_demand_check_locked(args);
         }
         check::reject_on_demand_flags_in_edit_mode(args)?;
-        let actor_id = args["actorId"].as_str().unwrap_or("agent").to_string();
-        let specs = ket_lang::surgical::parse_change_specs(args, "ket_check")?;
-        let default_track = self.default_landing_track();
-        let track = args["targetTrack"]
-            .as_str()
-            .unwrap_or(default_track.as_str());
-        let (_, policy) = match self.actor_credentials(&actor_id, args) {
-            Ok(credentials) => credentials,
-            Err(mut rejection) => {
-                let reason = rejection["reason"]
-                    .as_str()
-                    .unwrap_or("security_rejected")
-                    .to_string();
-                rejection["dryRun"] = json!(true);
-                rejection["summary"] =
-                    json!(diagnostics::format_rejection_summary(&reason, None));
+        let mut prepared = match self.prepare_mcp_edit_candidate(
+            "ket_check",
+            args,
+            candidate::McpEditPlanMode::Check,
+        )? {
+            candidate::McpEditPlanOutcome::Rejected(rejection) => {
                 return Ok(PreparedCheck::Immediate(rejection));
             }
+            candidate::McpEditPlanOutcome::Ready(prepared) => *prepared,
         };
-        if args["injectSecrets"].as_bool() == Some(true)
-            && policy.policy.allowed_secret_scopes.is_empty()
-        {
-            let mut rejection = reject_read("secret_injection_denied", None);
-            rejection["dryRun"] = json!(true);
-            rejection["summary"] = json!(diagnostics::format_rejection_summary(
-                "secret_injection_denied",
-                None
-            ));
-            return Ok(PreparedCheck::Immediate(rejection));
-        }
-        if let Err(reason) =
-            edit::precheck_change_specs_policy(&self.repo.graph, &specs, &policy.policy, &actor_id)
-        {
-            self.metrics.record("security_rejected", None, &actor_id);
-            self.security.send(
-                Kind::CapabilityDenial,
-                &actor_id,
-                &self.security_context(&actor_id),
-                "check_denied",
-            );
-            let mut rejection = reject_read(&reason, None);
-            rejection["dryRun"] = json!(true);
-            rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
-            return Ok(PreparedCheck::Immediate(rejection));
-        }
-        let compiled = ket_lang::surgical::compile_change_specs(
-            &self.registry,
-            &self.repo.graph,
-            &specs,
-            Some(self.object_store.chunk_store()),
-        )?;
-        if let Err(reason) = edit::postcheck_ops_policy(
-            &self.repo.graph,
-            &self.repo.graph,
-            &compiled.ops,
-            &policy.policy,
-            &actor_id,
-        ) {
-            self.metrics.record("security_rejected", None, &actor_id);
-            self.security.send(
-                Kind::CapabilityDenial,
-                &actor_id,
-                &self.security_context(&actor_id),
-                "check_denied",
-            );
-            let mut rejection = reject_read(&reason, None);
-            rejection["dryRun"] = json!(true);
-            rejection["summary"] = json!(diagnostics::format_rejection_summary(&reason, None));
-            return Ok(PreparedCheck::Immediate(rejection));
-        }
-        let extra_witnesses = parse_witnesses_arg(args)?;
-        let removed_witnesses: Vec<String> =
-            if let Some(arr) = args["removedWitnesses"].as_array() {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let mut dry_patch = CausalPatch {
-            metadata: std::collections::BTreeMap::new(),
-            id: "__ket_check_dry_run__".to_string(),
-            author: actor_id.clone(),
-            intent: args["intent"]
-                .as_str()
-                .unwrap_or("dry_run_check")
-                .to_string(),
-            goal_id: args["goalId"].as_str().map(String::from),
-            base_frontier: self.repo.frontier_id(),
-            parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
-            assumes: compiled.assumes,
-            mutates: compiled.ops.clone(),
-            witnesses: extra_witnesses,
-            principal: Some(Principal {
-                actor_id: actor_id.clone(),
-                actor_type: if self.human_actors.contains(&actor_id) {
-                    ActorType::Human
-                } else {
-                    ActorType::Agent
-                },
-                delegated_by: "ket-operator".to_string(),
-                session_id: None,
-            }),
-            signature: None,
-            read_deps: vec![],
-            removed_witnesses,
-            co_signed: false,
-            authorization: None,
-        };
-        self.validate_patch_paths(&dry_patch)?;
-        self.inspect_effects(&dry_patch, policy.cert.as_ref())?;
-        if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &dry_patch) {
-            let red = self.redaction_snapshot();
-            let redacted_detail = red.redact_text(&detail);
-            self.metrics
-                .record_redacted("security_rejected", None, &actor_id, &red);
-            return Ok(PreparedCheck::Immediate(json!({
-                "ok": false,
-                "dryRun": true,
-                "status": "security_rejected",
-                "reason": "information_flow_violation",
-                "detail": redacted_detail,
-                "summary": diagnostics::format_rejection_summary(
-                    "information_flow_violation",
-                    Some(&redacted_detail),
-                ),
-            })));
-        }
-        if let Err(reason) = self.bind_landing_authorization(
-            &policy,
-            &mut dry_patch,
-            track,
-            "immediate",
-            args,
-            false,
-        ) {
-            return Ok(PreparedCheck::Immediate(json!({
-                "ok": false,
-                "dryRun": true,
-                "reason": reason,
-                "summary": diagnostics::format_rejection_summary(&reason, None),
-            })));
-        }
-
-        let auth_decision = Some(policy.authorize(self, &dry_patch, track));
-        if let Some(ref dec) = auth_decision {
-            if *dec != AuthDecision::Allowed {
-                self.security.send(
-                    if matches!(dec, AuthDecision::DeniedProtectedWitness { .. }) {
-                        Kind::ProtectedWitnessAttempt
-                    } else {
-                        Kind::CapabilityDenial
-                    },
-                    &actor_id,
-                    &self
-                        .security_context(&actor_id)
-                        .certificate(policy.cert.as_ref()),
-                    "check_denied",
-                );
-                let reason = format!("{dec:?}");
-                return Ok(PreparedCheck::Immediate(json!({
-                    "ok": false,
-                    "dryRun": true,
-                    "opCount": compiled.ops.len(),
-                    "boundSymbols": compiled.bound_symbols,
-                    "authDecision": dec,
-                    "summary": diagnostics::format_rejection_summary("authorization_denied", Some(&reason)),
-                })));
+        let live_frontier = self.repo.frontier_id();
+        if resolving {
+            let mut request = args.clone();
+            request["prepareOnly"] = json!(true);
+            let mut resolution = self.call_tool_locked("ket_resolve", &request)?;
+            if resolution["ok"] != true {
+                resolution["dryRun"] = json!(true);
+                return Ok(PreparedCheck::Immediate(resolution));
             }
+            prepared.patch = serde_json::from_value(resolution["unsignedPatch"].take())
+                .map_err(|e| format!("Invalid resolution preview: {e}"))?;
+            resolution["targetTrack"].as_str()
+                .ok_or("Missing resolution track")?.clone_into(&mut prepared.target_track);
         }
-        if !self.tracks.tracks.contains_key(track) {
-            return Err(format!("Unknown track: {track}"));
-        }
-        let mut dry_res = apply_patch_set(&self.repo.graph, std::slice::from_ref(&dry_patch));
-        let touched_ids: BTreeSet<NodeId> = dry_patch
-            .mutates
-            .iter()
-            .map(|op| op.target_node_id().to_string())
-            .collect();
-        let resource_relink = self
-            .registry
-            .relink_incremental(&mut dry_res.graph, &touched_ids)?;
-        let stale_conflicts = dry_res
-            .graph
-            .collect_stale_assumption_conflicts(std::slice::from_ref(&dry_patch.id));
-        dry_res.causal_conflicts.extend(stale_conflicts);
-        let has_conflicts = !dry_res.structural_conflicts.is_empty()
-            || !dry_res.superpositions.is_empty()
-            || !dry_res.causal_conflicts.is_empty();
         let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
-        if has_conflicts {
+        let mut dry_repo = self.clone_speculative_repo_without_stale_pending();
+        if prepared.patch.base_frontier != live_frontier {
+            dry_repo
+                .frontier_snapshots
+                .entry(prepared.patch.base_frontier.clone())
+                .or_insert_with(|| prepared.bind_graph.clone());
+        }
+        let dry_patch_id = prepared.patch.id.clone();
+        let op_count = prepared.patch.mutates.len();
+        let base_frontier = prepared.patch.base_frontier.clone();
+        dry_repo.submit_patch(prepared.patch.clone());
+        let solve_report = dry_repo.solve(None);
+        let component = solve_report
+            .components
+            .iter()
+            .find(|c| c.patch_ids.contains(&dry_patch_id));
+        let advanced = solve_report
+            .advanced_patch_ids
+            .iter()
+            .any(|id| id == &dry_patch_id);
+        let auth_decision = Some(AuthDecision::Allowed);
+        if !advanced {
+            let structural_conflicts = component
+                .map_or_default(|c| c.structural_conflicts.clone());
+            let superpositions = component
+                .filter(|c| !c.superpositions.is_empty())
+                .map_or_else(
+                    || solve_report.active_superpositions.clone(),
+                    |c| c.superpositions.clone(),
+                );
+            let causal_conflicts = component
+                .filter(|c| !c.causal_conflicts.is_empty())
+                .map_or_else(
+                    || solve_report.active_causal_conflicts.clone(),
+                    |c| c.causal_conflicts.clone(),
+                );
             let summary = diagnostics::format_verification_summary(
                 false,
                 None,
-                &dry_res.structural_conflicts,
-                &dry_res.superpositions,
-                &dry_res.causal_conflicts,
+                &structural_conflicts,
+                &superpositions,
+                &causal_conflicts,
                 diagnostics::SummaryOptions::default(),
             );
             let rendered_superpositions = superposition::format_superpositions_for_mcp(
-                &dry_res.superpositions,
+                &superpositions,
                 &self.repo.graph,
-                Some(&policy.policy),
+                Some(&prepared.effective_policy.policy),
                 None,
                 Some(&self.finality),
                 raw_superpositions,
@@ -3569,44 +3466,131 @@ impl KetWorkspaceServer {
             return Ok(PreparedCheck::Immediate(json!({
                 "ok": false,
                 "dryRun": true,
-                "opCount": compiled.ops.len(),
-                "boundSymbols": compiled.bound_symbols,
+                "fresh": prepared.fresh,
+                "frontier": live_frontier,
+                "baseFrontier": base_frontier,
+                "opCount": op_count,
+                "boundSymbols": prepared.bound_symbols,
                 "authDecision": auth_decision,
-                "structuralConflicts": dry_res.structural_conflicts,
+                "structuralConflicts": structural_conflicts,
                 "superpositions": rendered_superpositions,
-                "causalConflicts": dry_res.causal_conflicts,
+                "causalConflicts": causal_conflicts,
+                "resourceRelink": IncrementalRelinkReport::default(),
+                "verification": Value::Null,
+                "summary": summary,
+            })));
+        }
+
+        let advanced_ids: Vec<PatchId> = component
+            .map(|c| c.advanced_patch_ids.clone())
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| vec![dry_patch_id.clone()]);
+        let mut component_patches: Vec<CausalPatch> = Vec::with_capacity(advanced_ids.len());
+        for pid in &advanced_ids {
+            if pid == &dry_patch_id {
+                component_patches.push(prepared.patch.clone());
+            } else if let Some(existing) = dry_repo
+                .landed_patches
+                .iter()
+                .rfind(|p| p.id == *pid)
+                .cloned()
+            {
+                component_patches.push(existing);
+            }
+        }
+        let mut candidate_graph = dry_repo.graph.clone();
+        if let Some(ref preview_dir) = prepared.preview_dir {
+            candidate::attach_preview_store_if_needed(
+                &mut candidate_graph,
+                self.object_store.chunk_store(),
+                preview_dir.path(),
+            )?;
+        }
+        let touched_ids: BTreeSet<NodeId> = component_patches
+            .iter()
+            .flat_map(|p| p.mutates.iter())
+            .map(|op| op.target_node_id().to_string())
+            .collect();
+        let resource_relink = self
+            .registry
+            .relink_incremental(&mut candidate_graph, &touched_ids)?;
+        let stale_conflicts = candidate_graph.collect_stale_assumption_conflicts(&advanced_ids);
+        if !stale_conflicts.is_empty() {
+            let summary = diagnostics::format_verification_summary(
+                false,
+                None,
+                &[],
+                &[],
+                &stale_conflicts,
+                diagnostics::SummaryOptions::default(),
+            );
+            return Ok(PreparedCheck::Immediate(json!({
+                "ok": false,
+                "dryRun": true,
+                "fresh": prepared.fresh,
+                "frontier": live_frontier,
+                "baseFrontier": base_frontier,
+                "opCount": op_count,
+                "boundSymbols": prepared.bound_symbols,
+                "authDecision": auth_decision,
+                "structuralConflicts": Vec::<ket_core::StructuralConflict>::new(),
+                "superpositions": Vec::<Value>::new(),
+                "causalConflicts": stale_conflicts,
                 "resourceRelink": resource_relink,
                 "verification": Value::Null,
                 "summary": summary,
             })));
         }
+
         let targeted_witnesses = self
             .repo
-            .select_witnesses_for_patches(&dry_res.graph, std::slice::from_ref(&dry_patch));
+            .select_witnesses_for_patches(&candidate_graph, &component_patches);
+        let candidate_fp = self.candidate_fingerprint(
+            base_frontier.clone(),
+            live_frontier.clone(),
+            prepared.target_track.clone(),
+            prepared.actor_id.clone(),
+            &candidate_graph,
+            &component_patches,
+            prepared.fresh,
+        )?;
+        let extra_pending_cert = prepared.effective_policy.cert.clone().map(|c| {
+            (
+                dry_patch_id,
+                c,
+                prepared.target_track.clone(),
+            )
+        });
         let mut verifier = self.detached_verifier(
             "repo",
-            Some(policy.policy.allow_new_network_effect),
-            None,
+            Some(prepared.effective_policy.policy.allow_new_network_effect),
+            extra_pending_cert,
         );
-        verifier.deps.signed = self.signed_dependency_check(&actor_id, args);
+        verifier.bypass_cache = prepared.fresh;
+        verifier.deps.signed = self.signed_dependency_check(&prepared.actor_id, args);
         Ok(PreparedCheck::NeedsVerification(Box::new(
             DetachedCheckJob::Edit(Box::new(DetachedEditCheckJob {
                 verifier,
                 repo: self.repo.clone(),
-                candidate_graph: dry_res.graph,
+                candidate_graph,
                 targeted_witnesses,
-                dry_patch,
-                target_track: Some(track.to_string()),
-                op_count: compiled.ops.len(),
-                bound_symbols: compiled.bound_symbols,
+                patches: component_patches,
+                target_track: Some(prepared.target_track),
+                op_count,
+                bound_symbols: prepared.bound_symbols,
                 auth_decision,
-                structural_conflicts: dry_res.structural_conflicts,
-                superpositions: dry_res.superpositions,
-                causal_conflicts: dry_res.causal_conflicts,
+                structural_conflicts: Vec::new(),
+                superpositions: Vec::new(),
+                causal_conflicts: Vec::new(),
                 resource_relink,
-                actor_policy: Some(policy.policy),
+                actor_policy: Some(prepared.effective_policy.policy),
                 finality: self.finality.clone(),
                 raw_superpositions,
+                candidate: candidate_fp,
+                base_frontier,
+                live_frontier,
+                fresh: prepared.fresh,
+                _preview_dir: prepared.preview_dir,
             })),
         )))
     }
@@ -3785,13 +3769,16 @@ impl KetWorkspaceServer {
                     .cert
                     .clone()
                     .map(|c| (patch_id, c, target_track.to_string()));
+                let fresh = args["fresh"].as_bool().unwrap_or(false);
+                let mut verifier = self.detached_verifier("repo", None, extra_cert);
+                verifier.bypass_cache = fresh;
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(patch);
                 Some(SpeculativeSolveJob {
                     base_revision,
                     base_frontier: self.repo.frontier_id(),
                     base_patch_counter: self.patch_counter,
-                    verifier: self.detached_verifier("repo", None, extra_cert),
+                    verifier,
                     repo: speculative_repo,
                 })
             }
@@ -4011,27 +3998,31 @@ impl KetWorkspaceServer {
     }
 
     /// Build a speculative solve job for `/api/lens/land` so lens verification runs without locks.
-    pub fn prepare_speculative_lens_locked(
+    pub fn prepare_speculative_lens_locked_with_options(
         &self,
         patch: &CausalPatch,
         cert: Option<&ShortLivedCert>,
+        fresh: bool,
     ) -> Option<SpeculativeSolveJob> {
         let base_revision = self.disk_revision.get()?;
         if patch.mutates.is_empty() {
             return None;
         }
-        let cert_val = match cert {
-            Some(c) => serde_json::to_value(c).ok()?,
-            None => Value::Null,
-        };
+        let default_track = self.default_landing_track();
+        let patch_track = patch
+            .authorization
+            .as_ref()
+            .map_or(default_track.as_str(), |a| a.target_track.as_str());
+        let bind_graph = self
+            .repo
+            .graph_at_frontier(&patch.base_frontier)
+            .cloned()
+            .unwrap_or_else(|| self.repo.graph.clone());
         let (key, eff) = self
-            .resolve_actor_authority(&patch.author, &cert_val)
+            .preflight_lens_patch(patch, cert, patch_track, &bind_graph, &self.repo)
             .ok()?;
-        if !eff.policy.can_land_lens {
-            return None;
-        }
         let mut expected = self
-            .lens_patch(
+            .lens_patch_for_track(
                 &patch.author,
                 &patch.intent,
                 patch.correlation(),
@@ -4039,6 +4030,7 @@ impl KetWorkspaceServer {
                 patch.assumes.clone(),
                 patch.mutates.clone(),
                 patch.read_deps.clone(),
+                Some(patch_track),
             )
             .ok()?;
         if patch.id != expected.id
@@ -4048,30 +4040,21 @@ impl KetWorkspaceServer {
             return None;
         }
         expected.signature.clone_from(&patch.signature);
-        let default_track = self.default_landing_track();
-        let patch_track = patch
-            .authorization
-            .as_ref()
-            .map_or(default_track.as_str(), |a| a.target_track.as_str());
-        if expected != *patch
-            || self.validate_patch_paths(patch).is_err()
-            || self.validate_causal_parents(patch).is_err()
-            || self.verify_lens_effect_edges(patch).is_err()
-            || self.check_pending_authorization(patch).is_err()
-            || eff.authorize(self, patch, patch_track) != AuthDecision::Allowed
-        {
+        if expected != *patch {
             return None;
         }
         let extra_cert = eff
             .cert
-            .map(|c| (patch.id.clone(), c, "dev".to_string()));
+            .map(|c| (patch.id.clone(), c, patch_track.to_string()));
+        let mut verifier = self.detached_verifier("repo", None, extra_cert);
+        verifier.bypass_cache = fresh;
         let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
         speculative_repo.submit_patch(patch.clone());
         Some(SpeculativeSolveJob {
             base_revision,
             base_frontier: self.repo.frontier_id(),
             base_patch_counter: self.patch_counter,
-            verifier: self.detached_verifier("repo", None, extra_cert),
+            verifier,
             repo: speculative_repo,
         })
     }
@@ -4145,18 +4128,20 @@ impl KetWorkspaceServer {
                 return Err(audit.errors.join(", "));
             }
         }
-        Ok(self.verify_with_options(&candidate, &witnesses, false, Some((self, None))))
+        Ok(self.verify_with_options(&candidate, &witnesses, false, Some((self, None, None))))
     }
 
     /// Check without publishing chunks or verification results. An opted-in sync may cache dependencies.
     pub fn check_dir_readonly(&self, dir: &Path) -> Result<VerificationResult, String> {
-        self.check_dir_for_actor(dir, None)
+        self.check_dir_for_actor_with_options(dir, None, None, true)
     }
 
-    fn check_dir_for_actor(
+    pub(crate) fn check_dir_for_actor_with_options(
         &self,
         dir: &Path,
         actor: Option<&str>,
+        cert: Option<&ShortLivedCert>,
+        bypass_cache: bool,
     ) -> Result<VerificationResult, String> {
         let codecs = StorageCodecRegistry::default();
         let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -4181,7 +4166,56 @@ impl KetWorkspaceServer {
                 return Err(audit.errors.join(", "));
             }
         }
-        Ok(self.verify_with_options(&candidate, &witnesses, true, Some((self, actor))))
+        Ok(self.verify_with_options(
+            &candidate,
+            &witnesses,
+            bypass_cache,
+            Some((self, actor, cert)),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_lens_candidate_graph(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+        actor: Option<&str>,
+        cert: Option<&ShortLivedCert>,
+        target_track: &str,
+        bypass_cache: bool,
+    ) -> VerificationResult {
+        let redaction = self.redaction_snapshot();
+        let mut pending_certs = self.pending_certs.clone();
+        if let Some(c) = cert {
+            for patch in patches {
+                pending_certs.insert(patch.id.clone(), (c.clone(), target_track.to_string()));
+            }
+        }
+        let deps = self.deps_for_patches(&pending_certs);
+        Checks {
+            security: &self.security,
+            registry: &self.registry,
+            warm: &self.warm_verifiers,
+            cache: &self.verification_cache,
+            verified_clean_roots: &self.verified_clean_roots,
+            scope: "repo",
+            custom: self.custom_verifier.as_ref(),
+            custom_fp: &self.custom_verifier_fingerprint,
+            tests: &self.tests,
+            deps: &deps,
+            local: Some((self, actor, cert)),
+            policies: &self.policies,
+            pending_certs: &pending_certs,
+            override_allow_network: None,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
+            bypass_cache,
+            injected_secrets: None,
+            redaction: Some(&redaction),
+        }
+        .verify_for_track(repo, graph, witnesses, patches, Some(target_track))
     }
 
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
@@ -4193,7 +4227,7 @@ impl KetWorkspaceServer {
         graph: &SemanticGraph,
         witnesses: &[Witness],
         bypass_cache: bool,
-        local: Option<(&Self, Option<&str>)>,
+        local: Option<(&Self, Option<&str>, Option<&ShortLivedCert>)>,
     ) -> VerificationResult {
         let redaction = self.redaction_snapshot();
         Checks {
@@ -4649,16 +4683,19 @@ impl KetWorkspaceServer {
         newly_quarantined
     }
 
-    fn solve_repo_after_quarantine(&mut self) -> Result<SolveReport, String> {
+    fn solve_repo_after_quarantine_with_options(
+        &mut self,
+        bypass_cache: bool,
+    ) -> Result<SolveReport, String> {
         let (held, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.repo.pending_patches)
             .into_iter()
             .partition(|patch| self.paused(patch));
         self.repo.pending_patches = ready;
-        let result = self.solve_unheld();
+        let result = self.solve_unheld_with_options(bypass_cache);
         self.repo.pending_patches.extend(held);
         result
     }
-    fn solve_unheld(&mut self) -> Result<SolveReport, String> {
+    fn solve_unheld_with_options(&mut self, bypass_cache: bool) -> Result<SolveReport, String> {
         for patch in &self.repo.pending_patches {
             if self.has_committed_patch(&patch.id) {
                 return Err(format!("Duplicate committed patch ID {}", patch.id));
@@ -4684,7 +4721,7 @@ impl KetWorkspaceServer {
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
-            bypass_cache: false,
+            bypass_cache,
             injected_secrets: None,
             redaction: Some(&redaction),
         };
@@ -4716,10 +4753,27 @@ impl KetWorkspaceServer {
         trigger_env: Option<&str>,
         remote: bool,
     ) -> Result<(SolveReport, Vec<QuarantinedPatch>), String> {
+        self.solve_and_commit_repo_with_options(
+            default_env,
+            trigger_patch_id,
+            trigger_env,
+            remote,
+            false,
+        )
+    }
+
+    fn solve_and_commit_repo_with_options(
+        &mut self,
+        default_env: &str,
+        trigger_patch_id: Option<&str>,
+        trigger_env: Option<&str>,
+        remote: bool,
+        bypass_cache: bool,
+    ) -> Result<(SolveReport, Vec<QuarantinedPatch>), String> {
         let quarantined = self.quarantine_stale_pending_patches();
         let repo_before = self.repo.clone();
         let migrations_before = self.migrations.clone();
-        let mut report = match self.solve_repo_after_quarantine() {
+        let mut report = match self.solve_repo_after_quarantine_with_options(bypass_cache) {
             Ok(report) => report,
             Err(err) => {
                 self.repo = repo_before;
@@ -5048,6 +5102,8 @@ impl KetWorkspaceServer {
             Vec::new(),
             local_signer,
             None,
+            None,
+            false,
         )
     }
 
@@ -5063,13 +5119,15 @@ impl KetWorkspaceServer {
         read_deps: Vec<NodeId>,
         local_signer: Option<&ActorKeyPair>,
         cert: Option<&ShortLivedCert>,
+        target_track: Option<&str>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
         if mutates.is_empty() {
             return Ok(LensPatchOutcome::NoOp {
                 frontier: self.repo.frontier_id(),
             });
         }
-        let mut patch = self.lens_patch(
+        let mut patch = self.lens_patch_for_track(
             actor_id,
             intent,
             correlation,
@@ -5077,6 +5135,7 @@ impl KetWorkspaceServer {
             assumes,
             mutates,
             read_deps,
+            target_track,
         )?;
         let signer = local_signer
             .or_else(|| self.keys.get(actor_id))
@@ -5087,7 +5146,7 @@ impl KetWorkspaceServer {
             ));
         }
         sign_patch(&mut patch, signer)?;
-        self.submit_lens_patch(patch, cert)
+        self.submit_lens_patch_with_options(patch, cert, fresh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5101,8 +5160,34 @@ impl KetWorkspaceServer {
         mutates: Vec<GraphOp>,
         read_deps: Vec<NodeId>,
     ) -> Result<CausalPatch, String> {
+        self.lens_patch_for_track(
+            actor_id,
+            intent,
+            correlation,
+            base_frontier,
+            assumes,
+            mutates,
+            read_deps,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lens_patch_for_track(
+        &self,
+        actor_id: &str,
+        intent: &str,
+        correlation: ket_core::PatchCorrelation,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        read_deps: Vec<NodeId>,
+        target_track: Option<&str>,
+    ) -> Result<CausalPatch, String> {
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
         let parents = self.repo.tip_patch_ids_at(&base_frontier);
+        let track = target_track
+            .map_or_else(|| self.default_landing_track(), str::to_owned);
 
         let mut patch = CausalPatch {
             metadata: correlation.metadata,
@@ -5135,7 +5220,7 @@ impl KetWorkspaceServer {
             version: 1,
             patch_digest_sha512: patch_digest_sha512(&patch)?,
             workspace_id: self.workspace_id(),
-            target_track: self.default_landing_track(),
+            target_track: track,
             solve_mode: "immediate".to_string(),
             cosigner_id: None,
             cosignature: None,
@@ -5343,10 +5428,11 @@ impl KetWorkspaceServer {
     /// Rebuild all server-controlled fields, including the next patch ID and
     /// parents, before verifying a locally signed lens edit. Reject stale IDs
     /// and re-derive semantic effect edges server-side before authorization.
-    pub fn land_signed_lens(
+    pub fn land_signed_lens_with_options(
         &mut self,
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
         self.mutate(true, |ws| {
             if patch.mutates.is_empty() {
@@ -5369,7 +5455,11 @@ impl KetWorkspaceServer {
             if !eff.policy.can_land_lens {
                 return Err("Expected a signed lens edit from an authorized principal".into());
             }
-            let mut expected = ws.lens_patch(
+            let target_track = patch
+                .authorization
+                .as_ref()
+                .map(|a| a.target_track.as_str());
+            let mut expected = ws.lens_patch_for_track(
                 &patch.author,
                 &patch.intent,
                 patch.correlation(),
@@ -5377,6 +5467,7 @@ impl KetWorkspaceServer {
                 patch.assumes.clone(),
                 patch.mutates.clone(),
                 patch.read_deps.clone(),
+                target_track,
             )?;
             if patch.id != expected.id || patch.parents != expected.parents {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
@@ -5388,7 +5479,7 @@ impl KetWorkspaceServer {
             if expected != patch {
                 return Err("Stale or invalid lens patch. Sync and retry.".into());
             }
-            ws.submit_lens_patch(patch, cert)
+            ws.submit_lens_patch_with_options(patch, cert, fresh)
         })
     }
 
@@ -5397,54 +5488,38 @@ impl KetWorkspaceServer {
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
-        let actor_id = &patch.author;
-        let cert_val = match cert {
-            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
-            None => Value::Null,
-        };
-        let (key, eff) = self
-            .resolve_actor_authority(actor_id, &cert_val)
-            .map_err(|(reason, decision)| match (reason.as_str(), decision) {
-                (_, Some(d)) => format!("Certificate rejected: {}", d.as_oracle_str()),
-                ("actor_revoked", _) => format!("Actor {actor_id} is revoked"),
-                ("certificate_required", _) => "Actor revoked or requires a certificate".to_string(),
-                ("cert_actor_mismatch", _) => {
-                    format!("Certificate does not match actor {actor_id}")
-                }
-                _ => format!("Unknown actor {actor_id}: actor is not registered"),
-            })?;
-        if !verify_patch_signature(&patch, &key) {
-            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
-        }
-        if !eff.policy.can_land_lens {
-            return Err(format!(
-                "Actor {actor_id} lacks local lens landing capability (canLandLens)"
-            ));
-        }
+        self.submit_lens_patch_with_options(patch, cert, false)
+    }
+
+    fn submit_lens_patch_with_options(
+        &mut self,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchOutcome, String> {
         let patch_id = patch.id.clone();
         self.ensure_frontier_snapshot(&patch.base_frontier)?;
-        self.validate_patch_paths(&patch)?;
-        self.validate_causal_parents(&patch)?;
-        if let Err(detail) = self.validate_patch_info_flow_against(&self.repo.graph, &patch) {
-            let red = self.redaction_snapshot();
-            self.metrics
-                .record_redacted("security_rejected", None, &patch_id, &red);
-            return Err(format!(
-                "Information-flow violation rejected patch: {}",
-                red.redact_text(&detail)
-            ));
-        }
-        self.verify_lens_effect_edges(&patch)?;
-        self.check_pending_authorization(&patch)?;
         let default_track = self.default_landing_track();
         let target_track = patch
             .authorization
             .as_ref()
             .map_or_else(|| default_track.clone(), |a| a.target_track.clone());
-        let decision = eff.authorize(self, &patch, &target_track);
-        if decision != AuthDecision::Allowed {
-            self.metrics.record("security_rejected", None, &patch_id);
-            return Err(format!("Security policy rejected lens patch: {decision:?}"));
+        let bind_graph = self
+            .repo
+            .graph_at_frontier(&patch.base_frontier)
+            .cloned()
+            .unwrap_or_else(|| self.repo.graph.clone());
+        let (key, eff) = match self.preflight_lens_patch(&patch, cert, &target_track, &bind_graph, &self.repo) {
+            Ok(ok) => ok,
+            Err(denial) => {
+                let red = self.redaction_snapshot();
+                self.metrics
+                    .record_redacted("security_rejected", None, &patch_id, &red);
+                return Err(denial.message);
+            }
+        };
+        if !verify_patch_signature(&patch, &key) {
+            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
         }
 
         let repo_before = self.repo.clone();
@@ -5454,11 +5529,12 @@ impl KetWorkspaceServer {
         self.patch_counter += 1;
         self.tracks.record_patch(patch.clone());
         self.repo.submit_patch(patch);
-        let (report, _) = self.solve_and_commit_repo(
+        let (report, _) = self.solve_and_commit_repo_with_options(
             &default_track,
             Some(patch_id.as_str()),
             Some(&target_track),
             false,
+            fresh,
         )?;
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
         if matches!(
@@ -5488,6 +5564,10 @@ impl KetWorkspaceServer {
     }
 
     fn validate_causal_parents(&self, patch: &CausalPatch) -> Result<(), String> {
+        self.validate_causal_parents_in(patch, &self.repo)
+    }
+
+    fn validate_causal_parents_in(&self, patch: &CausalPatch, candidate: &KetRepo) -> Result<(), String> {
         let mut seen = BTreeSet::new();
         for parent in &patch.parents {
             if parent.is_empty() {
@@ -5508,7 +5588,7 @@ impl KetWorkspaceServer {
                     patch.id
                 ));
             }
-            if self.has_committed_patch(parent) {
+            if self.has_committed_patch(parent) || candidate.dag.parents_by_patch.contains_key(parent) {
                 continue;
             }
             let permitted_superseded = patch.mutates.iter().any(|op| {
@@ -8735,27 +8815,6 @@ impl KetWorkspaceServer {
                 PreparedCheck::NeedsVerification(job) => Ok(job.execute()),
             },
             "ket_edit" | "ket_land" => {
-                let Some(actor_id) = args["actorId"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(String::from)
-                else {
-                    return Ok(self.reject("", "actorId is required"));
-                };
-
-                let access_start = Instant::now();
-                let (key, effective_policy) = match self.actor_credentials(&actor_id, args) {
-                    Ok(credentials) => credentials,
-                    Err(rejection) => {
-                        self.last_phase_timings.access_check_us +=
-                            ket_core::PhaseTimings::elapsed_us(access_start);
-                        return Ok(rejection);
-                    }
-                };
-                self.last_phase_timings.access_check_us +=
-                    ket_core::PhaseTimings::elapsed_us(access_start);
-
                 let expected_patch_id = args["expectedPatchId"]
                     .as_str()
                     .map(str::trim)
@@ -8772,32 +8831,51 @@ impl KetWorkspaceServer {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if args["reconcileOnly"].as_bool() == Some(true) {
-                    return match self.reconcile_submission_locked(
-                        &actor_id,
-                        expected_patch_id,
-                        expected_patch_digest,
-                        client_sig,
-                        operation_id,
-                        false,
-                    ) {
-                        Ok(Some(reconciled)) => Ok(reconciled),
-                        Ok(None) => Ok(json!({
-                            "ok": true,
-                            "reconciled": false,
-                            "found": false,
-                            "safeToRetry": true,
-                            "frontier": self.repo.frontier_id(),
-                        })),
-                        Err(conflict) => Ok(conflict),
-                    };
-                }
-                if args["prepareOnly"].as_bool() != Some(true)
-                    && (operation_id.is_some()
-                        || (expected_patch_id.is_some()
-                            && expected_patch_digest.is_some()
-                            && client_sig.is_some()))
+                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
+
+                if args["reconcileOnly"].as_bool() == Some(true)
+                    || (!prepare_only
+                        && (operation_id.is_some()
+                            || (expected_patch_id.is_some()
+                                && expected_patch_digest.is_some()
+                                && client_sig.is_some())))
                 {
+                    let Some(actor_id) = args["actorId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(String::from)
+                    else {
+                        return Ok(self.reject("", "actorId is required"));
+                    };
+                    let access_start = Instant::now();
+                    if let Err(rejection) = self.actor_credentials(&actor_id, args) {
+                        self.last_phase_timings.access_check_us +=
+                            ket_core::PhaseTimings::elapsed_us(access_start);
+                        return Ok(rejection);
+                    }
+                    self.last_phase_timings.access_check_us +=
+                        ket_core::PhaseTimings::elapsed_us(access_start);
+                    if args["reconcileOnly"].as_bool() == Some(true) {
+                        return match self.reconcile_submission_locked(
+                            &actor_id,
+                            expected_patch_id,
+                            expected_patch_digest,
+                            client_sig,
+                            operation_id,
+                            false,
+                        ) {
+                            Ok(Some(reconciled)) => Ok(reconciled),
+                            Ok(None) => Ok(json!({
+                                "ok": true,
+                                "reconciled": false,
+                                "found": false,
+                                "safeToRetry": true,
+                                "frontier": self.repo.frontier_id(),
+                            })),
+                            Err(conflict) => Ok(conflict),
+                        };
+                    }
                     match self.reconcile_submission_locked(
                         &actor_id,
                         expected_patch_id,
@@ -8812,205 +8890,30 @@ impl KetWorkspaceServer {
                     }
                 }
 
-                let specs = ket_lang::surgical::parse_change_specs(args, name)?;
-                let intent = args["intent"]
-                    .as_str()
-                    .unwrap_or("Semantic edit")
-                    .to_string();
-                let solve_mode = args["solveMode"].as_str().unwrap_or_else(|| {
-                    if args["solve"].as_bool() == Some(false) {
-                        "queue"
-                    } else {
-                        "immediate"
-                    }
-                });
-                if !matches!(solve_mode, "immediate" | "queue") {
-                    return Err(format!(
-                        "Unsupported solveMode '{solve_mode}': expected 'immediate' or 'queue'"
-                    ));
-                }
-                let default_track = self.default_landing_track();
-                let target_track = args["targetTrack"]
-                    .as_str()
-                    .unwrap_or(default_track.as_str());
-                let prepare_only = args["prepareOnly"].as_bool() == Some(true);
-
-                let actor_reads = self.read_tracking.for_actor(&actor_id);
-                let effective_base_frontier = edit::resolve_batch_base_frontier(
-                    &self.repo,
-                    &specs,
-                    &actor_reads,
-                    args["baseFrontier"].as_str(),
-                );
-                let bind_graph = self
-                    .repo
-                    .graph_at_frontier(&effective_base_frontier)
-                    .unwrap_or(&self.repo.graph)
-                    .clone();
-                if let Err(reason) = edit::precheck_change_specs_policy(
-                    &self.repo.graph,
-                    &specs,
-                    &effective_policy.policy,
-                    &actor_id,
-                )
-                .and_then(|()| {
-                    edit::precheck_change_specs_policy(
-                        &bind_graph,
-                        &specs,
-                        &effective_policy.policy,
-                        &actor_id,
-                    )
-                }) {
-                    return Ok(self.reject(&actor_id, &reason));
-                }
-                let parents = match parse_explicit_parents(args)? {
-                    Some(explicit) => explicit,
-                    None => self.repo.tip_patch_ids_at(&effective_base_frontier),
+                let plan_mode = if prepare_only {
+                    candidate::McpEditPlanMode::PrepareOnly
+                } else {
+                    candidate::McpEditPlanMode::Land
                 };
-
-                let compile_start = Instant::now();
-                let compiled = ket_lang::surgical::compile_change_specs(
-                    &self.registry,
-                    &bind_graph,
-                    &specs,
-                    Some(self.object_store.chunk_store()),
-                )?;
-                self.last_phase_timings.preparation_us +=
-                    ket_core::PhaseTimings::elapsed_us(compile_start);
-                if let Err(reason) = edit::postcheck_ops_policy(
-                    &bind_graph,
-                    &self.repo.graph,
-                    &compiled.ops,
-                    &effective_policy.policy,
-                    &actor_id,
-                ) {
-                    return Ok(self.reject(&actor_id, &reason));
-                }
-
-                let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
-                let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
-                let removed_witnesses: Vec<String> =
-                    if let Some(arr) = args["removedWitnesses"].as_array() {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-
-                let correlation = ket_core::PatchCorrelation::from_args(args)?;
-                let mut patch = CausalPatch {
-                    metadata: correlation.metadata,
-                    id: patch_id.clone(),
-                    author: actor_id.clone(),
-                    intent,
-                    goal_id: correlation.goal_id,
-                    base_frontier: effective_base_frontier,
-                    parents,
-                    assumes: compiled.assumes,
-                    mutates: compiled.ops,
-                    witnesses: parse_witnesses_arg(args)?,
-                    principal: Some(Principal {
-                        actor_id: actor_id.clone(),
-                        actor_type: if self.human_actors.contains(&actor_id) {
-                            ActorType::Human
-                        } else {
-                            ActorType::Agent
-                        },
-                        delegated_by: "ket-operator".to_string(),
-                        session_id: correlation.session_id,
-                    }),
-                    signature: args["clientSignature"].as_str().map(String::from),
-                    read_deps,
-                    removed_witnesses,
-                    co_signed: false,
-                    authorization: None,
+                let prepared = match self.prepare_mcp_edit_candidate(name, args, plan_mode)? {
+                    candidate::McpEditPlanOutcome::Rejected(rejection) => return Ok(rejection),
+                    candidate::McpEditPlanOutcome::Ready(prepared) => *prepared,
                 };
-
-                self.validate_patch_paths(&patch)?;
-                self.validate_causal_parents(&patch)?;
-                if !prepare_only {
-                    self.inspect_effects(&patch, effective_policy.cert.as_ref())?;
-                }
-                if let Err(detail) = self
-                    .validate_patch_info_flow_against(&bind_graph, &patch)
-                    .and_then(|()| self.validate_patch_info_flow_against(&self.repo.graph, &patch))
-                {
-                    let red = self.redaction_snapshot();
-                    self.metrics
-                        .record_redacted("security_rejected", None, &patch_id, &red);
-                    return Ok(json!({
-                        "ok": false,
-                        "status": "security_rejected",
-                        "patchId": patch_id,
-                        "reason": "information_flow_violation",
-                        "detail": red.redact_text(&detail),
-                    }));
-                }
-
-                let (auth, cosigner_grant) = match self.bind_landing_authorization(
-                    &effective_policy,
-                    &mut patch,
-                    target_track,
-                    solve_mode,
-                    args,
-                    prepare_only,
-                ) {
-                    Ok(res) => res,
-                    Err(reason) => {
-                        self.metrics.record("security_rejected", None, &actor_id);
-                        return Ok(json!({
-                            "ok": false,
-                            "status": "security_rejected",
-                            "reason": reason,
-                        }));
-                    }
-                };
-
-                if self
-                    .tracks
-                    .tracks
-                    .get(target_track)
-                    .is_some_and(|t| t.require_approval)
-                    && !patch.co_signed
-                {
-                    self.metrics.record("security_rejected", None, &actor_id);
-                    return Ok(json!({
-                        "ok": false,
-                        "status": "security_rejected",
-                        "reason": format!(
-                            "Direct landing into {target_track} requires independent approval"
-                        ),
-                    }));
-                }
-
-                let decision = effective_policy.authorize(self, &patch, target_track);
-                if decision != AuthDecision::Allowed {
-                    let mut ctx = self
-                        .security_context(&actor_id)
-                        .certificate(effective_policy.cert.as_ref());
-                    ctx.patch_id = Some(patch_id.clone());
-                    self.security.send(
-                        if matches!(decision, AuthDecision::DeniedProtectedWitness { .. }) {
-                            Kind::ProtectedWitnessAttempt
-                        } else {
-                            Kind::CapabilityDenial
-                        },
-                        &actor_id,
-                        &ctx,
-                        "patch_denied",
-                    );
-                    self.metrics.record("security_rejected", None, &patch_id);
-                    return Ok(json!({
-                        "ok": false,
-                        "status": "security_rejected",
-                        "patchId": patch_id,
-                        "decision": decision,
-                    }));
-                }
-                if !self.tracks.tracks.contains_key(target_track) {
-                    return Err(format!("Unknown track: {target_track}"));
-                }
+                let actor_id = prepared.actor_id;
+                let key = prepared.key;
+                let effective_policy = prepared.effective_policy;
+                let target_track = prepared.target_track;
+                let default_track = prepared.default_track;
+                let solve_mode = prepared.solve_mode;
+                let bind_graph = prepared.bind_graph;
+                let mut patch = prepared.patch;
+                let patch_id = patch.id.clone();
+                let bound_symbols = prepared.bound_symbols;
+                let touched_base_node_ids = prepared.touched_base_node_ids;
+                let rendered_codes = prepared.rendered_codes;
+                let auth = prepared.auth;
+                let cosigner_grant = prepared.cosigner_grant;
+                let fresh = prepared.fresh;
 
                 if prepare_only {
                     patch.signature = None;
@@ -9024,11 +8927,11 @@ impl KetWorkspaceServer {
                             &actor_id,
                             effective_policy.cert.as_ref().map(|c| c.cert_id.as_str()),
                             &effective_policy.policy,
-                            &compiled.touched_base_node_ids,
+                            &touched_base_node_ids,
                             &patch.mutates,
                             &patch.assumes,
-                            &compiled.bound_symbols,
-                            &compiled.rendered_codes,
+                            &bound_symbols,
+                            &rendered_codes,
                             args,
                         )?;
                         self.last_phase_timings.cache_hits = self
@@ -9089,7 +8992,7 @@ impl KetWorkspaceServer {
                     }
                 }
                 let actor_policy = effective_policy.policy.clone();
-                effective_policy.record_cert(self, &patch_id, target_track);
+                effective_policy.record_cert(self, &patch_id, &target_track);
                 let submitted_digest = auth.patch_digest_sha512;
                 let submitted_sig = patch.signature.clone();
                 self.tracks.record_patch(patch.clone());
@@ -9104,7 +9007,7 @@ impl KetWorkspaceServer {
                         "status": "queued",
                         "patchId": patch_id,
                         "frontier": self.repo.frontier_id(),
-                        "boundSymbols": compiled.bound_symbols,
+                        "boundSymbols": bound_symbols,
                     });
                     self.record_submission_outcome(
                         &actor_id,
@@ -9119,11 +9022,12 @@ impl KetWorkspaceServer {
 
                 self.repo.submit_patch(patch);
                 let solve_start = Instant::now();
-                let (report, quarantined) = self.solve_and_commit_repo(
+                let (report, quarantined) = self.solve_and_commit_repo_with_options(
                     &default_track,
                     Some(patch_id.as_str()),
-                    Some(target_track),
+                    Some(&target_track),
                     false,
+                    fresh,
                 )?;
                 let solve_us = solve_start.elapsed().as_secs_f64() * 1e6;
                 let landed = report.advanced_patch_ids.contains(&patch_id);
@@ -9175,7 +9079,7 @@ impl KetWorkspaceServer {
                     "patchId": patch_id,
                     "frontier": report.new_frontier,
                     "finality": self.finality.records.get(&patch_id),
-                    "boundSymbols": compiled.bound_symbols,
+                    "boundSymbols": bound_symbols,
                     "verification": verification,
                     "summary": summary,
                     "activeSuperpositions": rendered_superpositions,
@@ -12625,6 +12529,7 @@ pub mod private_lens;
 pub use lens::{
     compute_lens_drift, compute_remote_freshness,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
+    dry_check_human_lens_with_options,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
     load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,

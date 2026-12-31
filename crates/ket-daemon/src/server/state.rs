@@ -2865,10 +2865,10 @@ impl Dispatcher {
     /// Execute dry-run `ket_check` with compiler/witness verification completely outside
     /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
     pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
-        self.check_timed(args).await.map(|(val, _)| val)
+        self.check_timed(args, true).await.map(|(val, _)| val)
     }
 
-    async fn check_timed(self: &Arc<Self>, args: Value) -> Result<(Value, PhaseTimings), String> {
+    async fn check_timed(self: &Arc<Self>, args: Value, ui_preview: bool) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
         let active = self.ensure_active().await?;
         let mut timings = PhaseTimings::default();
@@ -2887,7 +2887,11 @@ impl Dispatcher {
                 t.storage_us += pub_us;
             }
             let p_start = Instant::now();
-            let prep = ws.prepare_check_locked(&args)?;
+            let prep = if ui_preview {
+                ws.prepare_ui_check_locked(&args)?
+            } else {
+                ws.prepare_check_locked(&args)?
+            };
             t.preparation_us += PhaseTimings::elapsed_us(p_start);
             Ok::<_, String>((prep, t))
         })
@@ -2966,6 +2970,7 @@ impl Dispatcher {
         self: &Arc<Self>,
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
         let _write_guard = self.enter_write();
         for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
@@ -2980,14 +2985,18 @@ impl Dispatcher {
                 if recovered {
                     active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                 }
-                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
+                Ok(ws.prepare_speculative_lens_locked_with_options(
+                    &patch_for_prep,
+                    cert_for_prep.as_ref(),
+                    fresh,
+                ))
             })
             .await
             .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
 
             let Some(job) = maybe_job else {
                 return self
-                    .write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+                    .write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
                     .await;
             };
 
@@ -3012,7 +3021,11 @@ impl Dispatcher {
                     }
                     drop(lock);
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
+                        ws.land_signed_lens_with_options(
+                            patch_for_commit,
+                            cert_for_commit.as_ref(),
+                            fresh,
+                        )
                     });
                     let _lock = ws.lock_current()?;
                     active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
@@ -3025,7 +3038,7 @@ impl Dispatcher {
                 return Ok(outcome);
             }
         }
-        self.write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+        self.write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
             .await
     }
 
@@ -3422,7 +3435,7 @@ impl Dispatcher {
                 ));
             }
             let args = req["params"]["arguments"].clone();
-            let (check_result, mut timings) = match self.check_timed(args).await {
+            let (check_result, mut timings) = match self.check_timed(args, false).await {
                 Ok((val, t)) => (Ok(val), t),
                 Err(err) => (Err(err), PhaseTimings::default()),
             };
