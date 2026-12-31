@@ -645,11 +645,17 @@ fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
 fn main() {
     ket_core::startup_profile_mark_epoch();
     let startup_start = std::time::Instant::now();
+    cli_contract::install_cancel_handler();
+    let is_daemon_cmd = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let is_daemon_cmd_flag = std::sync::Arc::clone(&is_daemon_cmd);
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || match parse_cli() {
             Ok(cli) => {
+                if matches!(cli.command, Commands::Daemon(_)) {
+                    is_daemon_cmd_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let (mode, explicit_jsonl) = apply_configured_output_preferences(&cli);
                 if explicit_jsonl && mode == OutputMode::Jsonl && !supports_jsonl(&cli.command) {
                     return Err(Some(cli_contract::unsupported_jsonl(command_label(
@@ -674,6 +680,20 @@ fn main() {
                 )))
             })
         });
+    let _ = ket_lang::official::retire_idle_workers();
+    if cli_contract::is_cancelled()
+        && !is_daemon_cmd.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        let err = match result {
+            Err(Some(e)) if e.code == ErrorCode::Cancelled => e,
+            _ => CliError::cancelled("Command cancelled by signal")
+                .with_next_step(
+                    "Run `ket status` or `ket fsck` to confirm workspace state before retrying.",
+                ),
+        };
+        err.emit_stderr();
+        std::process::exit(err.exit_code());
+    }
     match result {
         Ok(()) => {}
         Err(None) => std::process::exit(cli_contract::ExitCategory::Success.exit_code()),
@@ -1408,7 +1428,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
             );
             if report.is_fatal() {
-                return Err(CliError::verification_failed("offline scan failed").into_tagged_string());
+                return Err(CliError::new(ErrorCode::VerificationFailed, "offline scan failed").into_tagged_string());
             }
         }
         Commands::SuperpositionPolicy(args) => {
@@ -1699,8 +1719,6 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     )?
                 } else {
                     let cancel_flag = ket_lang::CancelFlag::new();
-                    let cancel_for_signal = cancel_flag.clone();
-                    let _ = ctrlc::set_handler(move || cancel_for_signal.cancel());
                     let mut ws =
                         KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
                             .with_unsafe_unsandboxed_witnesses(effective_unsandboxed)
@@ -1754,25 +1772,66 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             })();
             match land_result {
                 Ok(report) => {
-                    let failure_code = report.error_code().map(ErrorCode::from);
-                    let next_steps = match report.status {
-                        LensLandStatus::Landed => Vec::new(),
-                        LensLandStatus::Superposition => vec![
-                            "Inspect competing variants with `ket diff` and resolve with `ket resolve <target> --from-lens` or `--take <N>`.".into(),
-                        ],
-                        LensLandStatus::CausalConflict | LensLandStatus::StructuralConflict => vec![
+                    let failure_code = match report.error_code().map(ErrorCode::from) {
+                        Some(ErrorCode::VerificationFailed) => {
+                            let msgs = report.verification_failures.iter().flat_map(|vf| {
+                                vf.type_errors
+                                    .iter()
+                                    .map(String::as_str)
+                                    .chain(
+                                        vf.witness_results
+                                            .iter()
+                                            .filter(|w| !w.passed)
+                                            .filter_map(|w| w.error.as_deref()),
+                                    )
+                                    .chain(vf.detail.as_deref())
+                            });
+                            Some(cli_contract::classify_verification_messages(msgs))
+                        }
+                        other => other,
+                    };
+                    let next_steps = match failure_code {
+                        None => Vec::new(),
+                        Some(ErrorCode::Conflict)
+                            if report.status == LensLandStatus::Superposition =>
+                        {
+                            vec![
+                                "Inspect competing variants with `ket diff` and resolve with `ket resolve <target> --from-lens` or `--take <N>`.".into(),
+                            ]
+                        }
+                        Some(ErrorCode::Conflict) => vec![
                             "Run `ket diff` and `ket sync` to inspect and reconcile concurrent changes, then retry `ket land`.".into(),
                         ],
-                        LensLandStatus::Contention => vec![
+                        Some(ErrorCode::StaleState) => vec![
                             "Concurrent writers advanced the frontier during verification; retry `ket land` (or raise `--max-retries`).".into(),
                         ],
-                        LensLandStatus::VerificationFailed => vec![
+                        Some(ErrorCode::MissingDependency)
+                            if report.status == LensLandStatus::DepsChanged =>
+                        {
+                            vec![
+                                "Run `ket deps sync` to synchronize local dependencies, then retry `ket land`.".into(),
+                            ]
+                        }
+                        Some(ErrorCode::MissingDependency) => vec![
+                            "Run `ket doctor` to diagnose missing external tools or sandbox prerequisites, then retry `ket land`.".into(),
+                        ],
+                        Some(ErrorCode::ResourceLimit) => vec![
+                            "Reduce asset size or update configured limits, then retry `ket land`.".into(),
+                        ],
+                        Some(ErrorCode::Cancelled) => vec![
+                            "Command was cancelled by signal; run `ket status` or `ket fsck` before retrying.".into(),
+                        ],
+                        Some(_) => vec![
                             "Fix the verification errors and re-run `ket check` before `ket land`.".into(),
                         ],
-                        LensLandStatus::DepsChanged => vec![
-                            "Run `ket deps sync` to synchronize local dependencies, then retry `ket land`.".into(),
-                        ],
                     };
+                    if failure_code == Some(ErrorCode::Cancelled) || cli_contract::is_cancelled() {
+                        return Err(CliError::cancelled("Command cancelled by signal")
+                            .with_next_step(
+                                "Run `ket status` or `ket fsck` to confirm workspace state before retrying.",
+                            )
+                            .into_tagged_string());
+                    }
                     if as_json {
                         let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                         if !report.ok {
@@ -1911,8 +1970,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 } else {
                     has_lens && configured_against_frontier
                 };
-                let mut ws = KetWorkspaceServer::new(&root, effective_store, McpProfile::Full)?
-                    .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
+                let _active_daemon =
+                    daemon::active_owner(effective_store.as_deref().unwrap_or(&root))?;
+                let mut ws =
+                    KetWorkspaceServer::open_for_inspection(root.clone(), effective_store)?
+                        .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
                 let report = {
                     let _work_guard = ket_core::startup_profile_guard("cli.command_work", || {
                         "cmd=check".to_owned()
@@ -1951,14 +2013,46 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         dry_check_human_lens_with_options(lens_dir, ws, &check_options)
                     })?
                 };
-                let failure_code = report.error_code().map(ErrorCode::from);
+                let typed_code = report.error_code().map(ErrorCode::from);
+                let failure_code = if typed_code == Some(ErrorCode::VerificationFailed) {
+                    let msgs = report
+                        .verification
+                        .type_errors
+                        .iter()
+                        .map(String::as_str)
+                        .chain(
+                            report
+                                .verification
+                                .witness_results
+                                .iter()
+                                .filter(|w| !w.passed)
+                                .filter_map(|w| w.error.as_deref()),
+                        )
+                        .chain(
+                            report
+                                .verification
+                                .sandbox
+                                .as_ref()
+                                .and_then(|s| s.detail.as_deref()),
+                        );
+                    Some(cli_contract::classify_verification_messages(msgs))
+                } else {
+                    typed_code
+                };
                 let next_steps: Vec<String> = match failure_code {
                     None => Vec::new(),
                     Some(ErrorCode::PermissionDenied) => vec![
                         "Verify actor credentials, certificate scope, and workspace capability policy, then re-run `ket check`.".into(),
                     ],
+                    Some(ErrorCode::MissingDependency)
+                        if report.status.as_deref() == Some("deps_changed") =>
+                    {
+                        vec![
+                            "Run `ket deps sync` to update local dependencies, then re-run `ket check`.".into(),
+                        ]
+                    }
                     Some(ErrorCode::MissingDependency) => vec![
-                        "Run `ket deps sync` to update local dependencies, then re-run `ket check`.".into(),
+                        "Run `ket doctor` to diagnose missing external tools or sandbox prerequisites, then re-run `ket check`.".into(),
                     ],
                     Some(ErrorCode::Conflict) => vec![
                         "Inspect conflicts with `ket diff` and sync with `ket sync`, then re-run `ket check`.".into(),
@@ -1966,10 +2060,20 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     Some(ErrorCode::ResourceLimit) => vec![
                         "Reduce asset size or update `ket.assets` size budgets, then re-run `ket check`.".into(),
                     ],
+                    Some(ErrorCode::Cancelled) => vec![
+                        "Command was cancelled by signal; run `ket status` or `ket fsck` before retrying.".into(),
+                    ],
                     Some(_) => vec![
                         "Fix the reported type or witness failures, then re-run `ket check` before `ket land`.".into(),
                     ],
                 };
+                if failure_code == Some(ErrorCode::Cancelled) || cli_contract::is_cancelled() {
+                    return Err(CliError::cancelled("Command cancelled by signal")
+                        .with_next_step(
+                            "Run `ket status` or `ket fsck` to confirm workspace state before retrying.",
+                        )
+                        .into_tagged_string());
+                }
                 if as_json {
                     let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                     if !report.ok {
@@ -2056,6 +2160,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             ).with_bypass_verification_cache(fresh);
             let result =
                 registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
+            if cli_contract::is_cancelled() {
+                return Err(CliError::cancelled("Command cancelled by signal")
+                    .with_next_step("Re-run `ket check` when ready.")
+                    .into_tagged_string());
+            }
             if as_json {
                 let mut val = json!({
                     "ok": result.ok,
@@ -2065,16 +2174,33 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     "verification": result,
                 });
                 if !result.ok {
-                    let next_steps = vec![
-                        "Fix the reported type or witness failures, then re-run `ket check`.".into(),
-                    ];
-                    cli_contract::enrich_negative_json_report(
-                        &mut val,
-                        ErrorCode::VerificationFailed,
-                        &next_steps,
-                    );
+                    let msgs = result
+                        .type_errors
+                        .iter()
+                        .map(String::as_str)
+                        .chain(
+                            result
+                                .witness_results
+                                .iter()
+                                .filter(|w| !w.passed)
+                                .filter_map(|w| w.error.as_deref()),
+                        )
+                        .chain(result.sandbox.as_ref().and_then(|s| s.detail.as_deref()));
+                    let code = cli_contract::classify_verification_messages(msgs);
+                    let next_steps = match code {
+                        ErrorCode::MissingDependency => vec![
+                            "Run `ket doctor` to diagnose missing external tools or sandbox prerequisites, then re-run `ket check`.".into(),
+                        ],
+                        ErrorCode::Cancelled => vec![
+                            "Command was cancelled by signal; re-run `ket check` when ready.".into(),
+                        ],
+                        _ => vec![
+                            "Fix the reported type or witness failures, then re-run `ket check`.".into(),
+                        ],
+                    };
+                    cli_contract::enrich_negative_json_report(&mut val, code, &next_steps);
                     cli_contract::emit_json_value(&val)?;
-                    return Err(CliError::verification_failed("ket check failed")
+                    return Err(CliError::new(code, "ket check failed")
                         .mark_stdout_emitted()
                         .into_tagged_string());
                 }
@@ -2091,12 +2217,34 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 }
             }
             if !result.ok {
+                let code = {
+                    let msgs = result
+                        .type_errors
+                        .iter()
+                        .map(String::as_str)
+                        .chain(
+                            result
+                                .witness_results
+                                .iter()
+                                .filter(|w| !w.passed)
+                                .filter_map(|w| w.error.as_deref()),
+                        )
+                        .chain(result.sandbox.as_ref().and_then(|s| s.detail.as_deref()));
+                    cli_contract::classify_verification_messages(msgs)
+                };
                 let mut errors = result.type_errors;
                 errors.extend(result.witness_results.into_iter().filter_map(|w| w.error));
-                return Err(CliError::verification_failed(errors.join("\n"))
-                    .with_next_step(
-                        "Fix the reported type or witness failures, then re-run `ket check`.",
-                    )
+                let next = match code {
+                    ErrorCode::MissingDependency => {
+                        "Run `ket doctor` to diagnose missing external tools or sandbox prerequisites, then re-run `ket check`."
+                    }
+                    ErrorCode::Cancelled => {
+                        "Command was cancelled by signal; re-run `ket check` when ready."
+                    }
+                    _ => "Fix the reported type or witness failures, then re-run `ket check`.",
+                };
+                return Err(CliError::new(code, errors.join("\n"))
+                    .with_next_step(next)
                     .into_tagged_string());
             }
             if !cli_contract::is_quiet() {

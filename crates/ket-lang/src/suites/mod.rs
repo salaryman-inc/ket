@@ -144,6 +144,15 @@ impl TestPolicy {
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_seconds.unwrap_or(60).clamp(1, 3600))
     }
+
+    fn effective_timeout(&self, policy: &SandboxPolicy) -> Duration {
+        let configured = self.timeout();
+        if policy.timeout < crate::DEFAULT_WITNESS_TIMEOUT {
+            policy.timeout.min(configured)
+        } else {
+            configured
+        }
+    }
 }
 
 pub(super) fn python_file(path: &str) -> bool {
@@ -899,6 +908,7 @@ impl TestPolicy {
     ) -> Result<(), String> {
         let _workers = crate::official::Scope::enter(registry, candidate)?;
         self.require_trust()?;
+        let suite_timeout = self.effective_timeout(policy);
         if result.ok {
             plugins::verify(
                 registry,
@@ -906,14 +916,14 @@ impl TestPolicy {
                 self.red_to_green.then_some(red_base),
                 None,
                 (&self.behavioral_probes, cache),
-                &policy.clone().with_timeout(self.timeout()),
+                &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
-        let suite_policy = policy.clone().with_timeout(self.timeout());
+        let suite_policy = policy.clone().with_timeout(suite_timeout);
         let start = Instant::now();
         let changed = base.diff_node_ids(candidate);
         let previous = discover_witnesses(base)?;
@@ -1029,6 +1039,7 @@ impl TestPolicy {
     ) -> Result<(), String> {
         let _workers = crate::official::Scope::enter(registry, graph)?;
         self.require_trust()?;
+        let suite_timeout = self.effective_timeout(policy);
         if result.ok {
             plugins::verify(
                 registry,
@@ -1036,14 +1047,14 @@ impl TestPolicy {
                 None,
                 suite_ids,
                 (&self.behavioral_probes, cache),
-                &policy.clone().with_timeout(self.timeout()),
+                &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
-        let suite_policy = policy.clone().with_timeout(self.timeout());
+        let suite_policy = policy.clone().with_timeout(suite_timeout);
         let start = Instant::now();
         let suites = discover(graph)?;
         let mut green = None;

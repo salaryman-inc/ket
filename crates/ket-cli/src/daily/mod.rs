@@ -556,17 +556,22 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         });
         resolve_workspace_context(None, None)?
     };
-    let inert = match &command {
-        Command::Inventory { .. } => true,
-        Command::Diff(args) => args.is_range(),
+    let inspection = match &command {
+        Command::Diff(_)
+        | Command::Inventory { .. }
+        | Command::Log
+        | Command::Show { .. }
+        | Command::Checkout(_) => true,
         Command::Proposal { action } => action.inert(),
         Command::Track { action } => {
             matches!(action.as_deref(),Some(track::Action::Proposal{action}) if action.inert())
         }
         _ => false,
     };
-    let mut ws = if inert {
-        KetWorkspaceServer::open_for_review(src, store)?
+    let mut ws = if matches!(command, Command::Status) {
+        KetWorkspaceServer::open_or_readonly(src, store, McpProfile::Full)?
+    } else if inspection {
+        KetWorkspaceServer::open_for_inspection(src, store)?
     } else {
         KetWorkspaceServer::new(src, store, McpProfile::Full)?
     };

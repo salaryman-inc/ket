@@ -268,6 +268,10 @@ impl KetWorkspaceServer {
     }
 
     pub fn refresh_superpositions(&mut self) -> Result<(), String> {
+        if self.read_only {
+            self.refresh_ownership(None, false);
+            return Ok(());
+        }
         let _lock = self.lock_current()?;
         if self.refresh_ownership(None, false) {
             self.persist_metadata()?;

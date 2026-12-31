@@ -781,7 +781,6 @@ impl Drop for PyWarmWorker {
 }
 
 struct TsWarmState {
-    _temp: tempfile::TempDir,
     root: PathBuf,
     sources: PathBuf,
     original: Option<PathBuf>,
@@ -801,6 +800,8 @@ struct TsWarmState {
     pending_added: Vec<PathBuf>,
     pending_removed: Vec<PathBuf>,
     pending_reload: bool,
+    /// Drop workers first so Windows releases their working directories before cleanup.
+    _temp: tempfile::TempDir,
 }
 
 impl std::fmt::Debug for TsWarmState {
@@ -1853,7 +1854,6 @@ impl RustWarmState {
 }
 
 struct PyWarmState {
-    _temp: tempfile::TempDir,
     root: PathBuf,
     sources: PathBuf,
     original: Option<PathBuf>,
@@ -1864,6 +1864,8 @@ struct PyWarmState {
     failing_modules: BTreeSet<ModuleName>,
     pending_check_mods: BTreeSet<ModuleName>,
     workers: BTreeMap<String, PyWarmWorker>,
+    /// Drop workers first so Windows releases their working directories before cleanup.
+    _temp: tempfile::TempDir,
 }
 
 impl std::fmt::Debug for PyWarmState {
@@ -4329,12 +4331,15 @@ mod tests {
         assert!(cold_del.is_err() || !cold_del.as_ref().unwrap().ok);
 
         let session = pool.session("py");
-        let guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let py_state = guard.python.as_ref().unwrap();
         assert!(
             !py_state.sources.join("_ket_witness_0.py").exists(),
             "temporary witness harness must be cleaned up"
         );
+        let scratch = py_state.root.clone();
+        guard.reset();
+        assert!(!scratch.try_exists().unwrap(), "worker scratch leaked: {scratch:?}");
     }
 
     #[test]
@@ -4629,12 +4634,15 @@ mod tests {
         assert!(warm_del.is_err() || !warm_del.as_ref().unwrap().ok);
 
         let session = pool.session("ts");
-        let guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let ts_state = guard.ts.as_ref().unwrap();
         assert!(
             !ts_state.sources.join("__ket_witness_0.mts").exists(),
             "temporary TS witness harness must be cleaned up"
         );
+        let scratch = ts_state.root.clone();
+        guard.reset();
+        assert!(!scratch.try_exists().unwrap(), "worker scratch leaked: {scratch:?}");
     }
 
     #[test]

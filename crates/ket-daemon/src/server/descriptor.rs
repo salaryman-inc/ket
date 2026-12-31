@@ -325,14 +325,11 @@ impl DaemonClient {
 
     fn discover_inner(root: &Path) -> WorkspaceResult<Option<Self>> {
         let dir = root.join(".ket");
-        if !dir
-            .join("daemon.lock")
-            .try_exists()
-            .map_err(|e| WorkspaceError::from_io_error("Check daemon.lock", &e))?
-        {
-            return Ok(None);
-        }
-        let lock = open_lock(&dir).map_err(WorkspaceError::service_unavailable)?;
+        let lock = match File::open(dir.join("daemon.lock")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(WorkspaceError::from_io_error("Open daemon.lock", &e)),
+        };
         let deadline = std::time::Instant::now() + Duration::from_millis(250);
         let bytes = loop {
             match lock.try_lock_shared() {
