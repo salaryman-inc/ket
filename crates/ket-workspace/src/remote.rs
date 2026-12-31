@@ -15,10 +15,11 @@ use ket_core::{
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
-    canonical_rpc_action_payload, patch_digest_sha512, persistence::sync_directory,
-    sign_cert_pop_request, sign_patch, verify_cert_chain_with_crl, verify_crl_offline,
-    verify_landing_approval, ActorKeyPair, AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry,
-    PatchLogStore, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
+    canonical_cert_pop_payload, canonical_rpc_action_payload, patch_digest_sha512,
+    persistence::sync_directory, sign_cert_pop_request, sign_patch, verify_cert_chain_with_crl,
+    verify_crl_offline, verify_landing_approval, verify_patch_signature, ActorKeyPair,
+    AuthDecision, CapabilityPolicy, KeyRegistry, LogEntry, PatchLogStore, ShortLivedCert,
+    SignedCrl, SlsaProvenanceBundle,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -28,7 +29,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Environment variable that explicitly opts into plaintext `http://` for non-loopback remote/CRL URLs
@@ -195,6 +196,123 @@ pub struct MissingChunksResponse {
     pub missing_chunks: Vec<String>,
     #[serde(default)]
     pub missing_manifests: Vec<String>,
+}
+
+/// Client-side signing callback for remote sync operations so private keys
+/// never cross daemon IPC boundaries.
+pub trait RemoteSyncSigner: Send + Sync {
+    /// Public-only actor keypair corresponding to the client-held private key.
+    fn public_key(&self) -> &ActorKeyPair;
+
+    /// Sign an `X-Ket-Cert` HTTP proof-of-possession challenge client-side.
+    fn sign_http_pop(
+        &self,
+        cert: &ShortLivedCert,
+        method: &str,
+        path_and_query: &str,
+        body_sha384: &str,
+        timestamp: u64,
+        nonce: &str,
+    ) -> Result<String>;
+
+    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest client-side.
+    fn sign_sync_head(&self, manifest: &str) -> Result<String>;
+
+    /// Sign an algebraically reconciled [`CausalPatch`] client-side during diverged pull.
+    fn sign_reconciled_patch(&self, patch: &CausalPatch) -> Result<String>;
+}
+
+/// Controls whether remote sync uses local workspace private keys (standalone mode)
+/// or strictly delegates every signature to an external client-side callback (daemon mode).
+#[derive(Clone, Default)]
+pub enum SyncSigningMode {
+    /// Standalone execution: may read local signing keys and `RemoteAuth::cert_key`.
+    #[default]
+    Local,
+    /// Service execution: never reads private keys from disk or `RemoteAuth::cert_key`.
+    ExternalOnly(Option<Arc<dyn RemoteSyncSigner>>),
+}
+
+impl std::fmt::Debug for SyncSigningMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local => f.write_str("SyncSigningMode::Local"),
+            Self::ExternalOnly(Some(signer)) => f
+                .debug_tuple("SyncSigningMode::ExternalOnly")
+                .field(&signer.public_key().actor_id)
+                .finish(),
+            Self::ExternalOnly(None) => f.write_str("SyncSigningMode::ExternalOnly(None)"),
+        }
+    }
+}
+
+impl SyncSigningMode {
+    fn external_signer(&self) -> Option<Arc<dyn RemoteSyncSigner>> {
+        match self {
+            Self::Local => None,
+            Self::ExternalOnly(signer) => signer.clone(),
+        }
+    }
+
+    const fn is_external_only(&self) -> bool {
+        matches!(self, Self::ExternalOnly(_))
+    }
+}
+
+enum ActiveRemoteSigner {
+    Local(ActorKeyPair),
+    External(Arc<dyn RemoteSyncSigner>),
+}
+
+impl ActiveRemoteSigner {
+    fn actor_id(&self) -> &str {
+        match self {
+            Self::Local(kp) => &kp.actor_id,
+            Self::External(s) => &s.public_key().actor_id,
+        }
+    }
+
+    fn public_key_b64(&self) -> &str {
+        match self {
+            Self::Local(kp) => &kp.public_key_b64,
+            Self::External(s) => &s.public_key().public_key_b64,
+        }
+    }
+
+    fn public_key(&self) -> &ActorKeyPair {
+        match self {
+            Self::Local(kp) => kp,
+            Self::External(s) => s.public_key(),
+        }
+    }
+
+    fn sign_sync_head(&self, manifest: &str) -> Result<String> {
+        let payload = format!("ket-sync-v1:{manifest}");
+        let signature = match self {
+            Self::Local(kp) => kp.sign_bytes(payload.as_bytes())?,
+            Self::External(s) => s.sign_sync_head(manifest)?,
+        };
+        if !self.public_key().verify_bytes(payload.as_bytes(), &signature) {
+            return Err("invalid local signing key".into());
+        }
+        Ok(signature)
+    }
+
+    fn sign_reconciled_patch(&self, patch: &mut CausalPatch) -> Result<()> {
+        match self {
+            Self::Local(kp) => {
+                sign_patch(patch, kp)?;
+            }
+            Self::External(s) => {
+                let sig = s.sign_reconciled_patch(patch)?;
+                patch.signature = Some(sig);
+                if !verify_patch_signature(patch, s.public_key()) {
+                    return Err("Invalid client-side signature on reconciled patch".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Optional authentication credentials presented to a hosted `ket-server` remote.
@@ -886,16 +1004,84 @@ struct HttpStore {
     packs: std::sync::atomic::AtomicBool,
     base_url: String,
     auth: RemoteAuth,
+    pop_signer: Option<Arc<dyn RemoteSyncSigner>>,
+    external_only: bool,
     agent: ureq::Agent,
 }
 
 impl HttpStore {
+    fn apply_auth<B>(
+        &self,
+        method: &str,
+        url: &str,
+        body: &[u8],
+        mut req: ureq::RequestBuilder<B>,
+    ) -> Result<ureq::RequestBuilder<B>> {
+        if !self.external_only {
+            return self.auth.apply_headers(method, url, body, req);
+        }
+        if let Some(ref token) = self.auth.bearer_token {
+            req = req.header("Authorization", &format!("Bearer {token}"));
+        }
+        if let Some(ref cert) = self.auth.cert {
+            let signer = self.pop_signer.as_ref().ok_or_else(|| {
+                "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                    .to_string()
+            })?;
+            if signer.public_key().public_key_b64 != cert.subject_public_key_b64 {
+                return Err(
+                    "Signing key public key does not match X-Ket-Cert subjectPublicKeyB64".into(),
+                );
+            }
+            let encoded = B64.encode(serde_json::to_vec(cert).map_err(err)?);
+            req = req.header("X-Ket-Cert", &encoded);
+            if !self.auth.cert_chain.is_empty() {
+                let encoded_chain =
+                    B64.encode(serde_json::to_vec(&self.auth.cert_chain).map_err(err)?);
+                req = req.header("X-Ket-Cert-Chain", &encoded_chain);
+            }
+            let path_and_query = extract_path_and_query(url)?;
+            let timestamp = unix_now();
+            let mut nonce_bytes = [0u8; 16];
+            rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut nonce_bytes)
+                .map_err(err)?;
+            let nonce = hex::encode(nonce_bytes);
+            let body_sha384 = digest(body);
+            let signature = signer.sign_http_pop(
+                cert,
+                method,
+                &path_and_query,
+                &body_sha384,
+                timestamp,
+                &nonce,
+            )?;
+            let expected_payload = canonical_cert_pop_payload(
+                method,
+                &path_and_query,
+                &body_sha384,
+                &cert.cert_id,
+                timestamp,
+                &nonce,
+            )?;
+            if !signer
+                .public_key()
+                .verify_bytes(&expected_payload, &signature)
+            {
+                return Err("Client-side X-Ket-Cert proof-of-possession signature failed verification".into());
+            }
+            req = req
+                .header("X-Ket-Cert-Timestamp", &timestamp.to_string())
+                .header("X-Ket-Cert-Nonce", &nonce)
+                .header("X-Ket-Cert-Signature", &signature);
+        }
+        Ok(req)
+    }
+
     fn direct_request(&self, hash: &str, request: &serde_json::Value) -> Result<serde_json::Value> {
         let url = format!("{}/sync/chunks/{hash}/direct", self.base_url);
         let payload = encode(request)?;
         let mut resp = self
-            .auth
-            .apply_headers("POST", &url, &payload, self.agent.post(&url))?
+            .apply_auth("POST", &url, &payload, self.agent.post(&url))?
             .send(&payload[..])
             .map_err(|_| "direct negotiation failed")?;
         Self::check_status(&mut resp, "direct chunk negotiation")?;
@@ -921,9 +1107,10 @@ impl HttpStore {
         Ok(url)
     }
 
-    fn new_with_timeouts(
+    fn new_with_timeouts_and_signer(
         remote_url: &str,
         auth: Option<&RemoteAuth>,
+        signing_mode: &SyncSigningMode,
         allow_insecure_http: bool,
         connect_timeout: Duration,
         request_timeout: Duration,
@@ -931,12 +1118,35 @@ impl HttpStore {
         validate_remote_http_url(remote_url, allow_insecure_http)?;
         let trimmed = remote_url.trim().trim_end_matches('/');
         let base_url = trimmed.strip_suffix("/sync").unwrap_or(trimmed).to_string();
+        let mut effective_auth = auth.cloned().unwrap_or_default();
+        if signing_mode.is_external_only() {
+            effective_auth.cert_key = None;
+        }
         Ok(Self {
             base_url,
             packs: std::sync::atomic::AtomicBool::new(false),
-            auth: auth.cloned().unwrap_or_default(),
+            auth: effective_auth,
+            pop_signer: signing_mode.external_signer(),
+            external_only: signing_mode.is_external_only(),
             agent: build_remote_http_agent(connect_timeout, request_timeout),
         })
+    }
+
+    fn new_with_timeouts(
+        remote_url: &str,
+        auth: Option<&RemoteAuth>,
+        allow_insecure_http: bool,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Self> {
+        Self::new_with_timeouts_and_signer(
+            remote_url,
+            auth,
+            &SyncSigningMode::Local,
+            allow_insecure_http,
+            connect_timeout,
+            request_timeout,
+        )
     }
 
     fn check_status(resp: &mut ureq::http::Response<ureq::Body>, ctx: &str) -> Result<()> {
@@ -953,9 +1163,7 @@ impl HttpStore {
 
     fn fetch_refs(&self) -> Result<SyncRefsResponse> {
         let url = format!("{}/sync/refs", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+        let req = self.apply_auth("GET", &url, &[], self.agent.get(&url))?;
         let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
         Self::check_status(&mut resp, "GET sync/refs")?;
         resp.body_mut()
@@ -967,8 +1175,7 @@ impl HttpStore {
         let url = format!("{}/sync/pull", self.base_url);
         let body = b"{}".to_vec();
         let req = self
-            .auth
-            .apply_headers("POST", &url, &body, self.agent.post(&url))?
+            .apply_auth("POST", &url, &body, self.agent.post(&url))?
             .header("Content-Type", "application/json");
         let mut resp = req
             .send(&body[..])
@@ -983,8 +1190,7 @@ impl HttpStore {
         let url = format!("{}/sync/push", self.base_url);
         let body = encode(payload)?;
         let req = self
-            .auth
-            .apply_headers("POST", &url, &body, self.agent.post(&url))?
+            .apply_auth("POST", &url, &body, self.agent.post(&url))?
             .header("Content-Type", "application/json");
         let mut resp = req
             .send(&body[..])
@@ -1003,9 +1209,7 @@ impl RemoteStore for HttpStore {
     fn upload_pack(&self, chunks: &[(String, Vec<u8>)], stats: &mut Transfer) -> Result<()> {
         let bytes = pack::encode(chunks)?;
         let url = format!("{}/sync/packs", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("POST", &url, &bytes, self.agent.post(&url))?;
+        let req = self.apply_auth("POST", &url, &bytes, self.agent.post(&url))?;
         let mut resp = req.send(&bytes[..]).map_err(|e| e.to_string())?;
         Self::check_status(&mut resp, "POST chunk pack")?;
         stats.uploaded_chunks += chunks.len();
@@ -1020,9 +1224,7 @@ impl RemoteStore for HttpStore {
     fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
         validate(hash)?;
         let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+        let req = self.apply_auth("GET", &url, &[], self.agent.get(&url))?;
         let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("GET object {hash}"))?;
         let bytes = resp
@@ -1039,8 +1241,7 @@ impl RemoteStore for HttpStore {
         validate(hash)?;
         let url = format!("{}/sync/objects/{hash}?ext={ext}", self.base_url);
         let req = self
-            .auth
-            .apply_headers("POST", &url, data, self.agent.post(&url))?
+            .apply_auth("POST", &url, data, self.agent.post(&url))?
             .header("Content-Type", "application/octet-stream");
         let mut resp = req.send(data).map_err(|e| format!("POST {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("POST object {hash}"))?;
@@ -1084,8 +1285,7 @@ impl RemoteStore for HttpStore {
                 manifests: manifest_slice,
             })?;
             let req = self
-                .auth
-                .apply_headers("POST", &url, &payload, self.agent.post(&url))?
+                .apply_auth("POST", &url, &payload, self.agent.post(&url))?
                 .header("Content-Type", "application/json");
             let mut resp = req
                 .send(&payload[..])
@@ -1111,9 +1311,7 @@ impl RemoteStore for HttpStore {
     fn has_chunk(&self, sha512: &str) -> Result<bool> {
         ket_lang::validate_sha512_hex(sha512)?;
         let url = format!("{}/sync/chunks/{sha512}", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("HEAD", &url, &[], self.agent.head(&url))?;
+        let req = self.apply_auth("HEAD", &url, &[], self.agent.head(&url))?;
         let resp = req.call().map_err(|e| format!("HEAD {url}: {e}"))?;
         let status = resp.status().as_u16();
         if status == 200 {
@@ -1153,9 +1351,7 @@ impl RemoteStore for HttpStore {
             response
         } else {
             let url = format!("{}/sync/chunks/{sha512}", self.base_url);
-            let req = self
-                .auth
-                .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+            let req = self.apply_auth("GET", &url, &[], self.agent.get(&url))?;
             let mut response = req.call().map_err(|e| format!("GET {url}: {e}"))?;
             Self::check_status(&mut response, &format!("GET chunk {sha512}"))?;
             response
@@ -1206,8 +1402,7 @@ impl RemoteStore for HttpStore {
         } else {
             let url = format!("{}/sync/chunks/{sha512}", self.base_url);
             let req = self
-                .auth
-                .apply_headers("PUT", &url, data, self.agent.put(&url))?
+                .apply_auth("PUT", &url, data, self.agent.put(&url))?
                 .header("Content-Type", "application/octet-stream");
             let mut resp = req.send(data).map_err(|e| format!("PUT {url}: {e}"))?;
             Self::check_status(&mut resp, &format!("PUT chunk {sha512}"))?;
@@ -1238,9 +1433,7 @@ impl RemoteStore for HttpStore {
     fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>> {
         ket_lang::validate_sha512_hex(manifest_sha512)?;
         let url = format!("{}/sync/manifests/{manifest_sha512}", self.base_url);
-        let req = self
-            .auth
-            .apply_headers("GET", &url, &[], self.agent.get(&url))?;
+        let req = self.apply_auth("GET", &url, &[], self.agent.get(&url))?;
         let mut resp = req.call().map_err(|e| format!("GET {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("GET manifest {manifest_sha512}"))?;
         let bytes = resp
@@ -1262,8 +1455,7 @@ impl RemoteStore for HttpStore {
         ket_lang::validate_sha512_hex(manifest_sha512)?;
         let url = format!("{}/sync/manifests/{manifest_sha512}", self.base_url);
         let req = self
-            .auth
-            .apply_headers("PUT", &url, raw, self.agent.put(&url))?
+            .apply_auth("PUT", &url, raw, self.agent.put(&url))?
             .header("Content-Type", "application/json");
         let mut resp = req.send(raw).map_err(|e| format!("PUT {url}: {e}"))?;
         Self::check_status(&mut resp, &format!("PUT manifest {manifest_sha512}"))?;
@@ -1870,36 +2062,64 @@ fn ready(ws: &KetWorkspaceServer) -> Result<()> {
 fn authorized_push_signer(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
-) -> Result<ActorKeyPair> {
+    signing_mode: &SyncSigningMode,
+) -> Result<ActiveRemoteSigner> {
     ensure_settled_for_sync(ws)?;
-    let (signer, cert_val) = if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
-        let key = if let Some(cert_key) = auth.and_then(|a| a.cert_key.as_ref()) {
-            cert_key.clone()
-        } else {
-            ws.local_signer()?
-        };
-        (key, serde_json::to_value(cert).map_err(err)?)
-    } else {
-        (ws.local_signer()?, serde_json::Value::Null)
+    let (signer, cert_val) = match signing_mode {
+        SyncSigningMode::Local => {
+            if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
+                let key = if let Some(cert_key) = auth.and_then(|a| a.cert_key.as_ref()) {
+                    cert_key.clone()
+                } else {
+                    ws.local_signer()?
+                };
+                (
+                    ActiveRemoteSigner::Local(key),
+                    serde_json::to_value(cert).map_err(err)?,
+                )
+            } else {
+                (
+                    ActiveRemoteSigner::Local(ws.local_signer()?),
+                    serde_json::Value::Null,
+                )
+            }
+        }
+        SyncSigningMode::ExternalOnly(ext) => {
+            let ext_signer = ext.as_ref().ok_or_else(|| {
+                "Client-side signing key is required for remote sync push".to_string()
+            })?;
+            let cert_val = if let Some(cert) = auth.and_then(|a| a.cert.as_ref()) {
+                if ext_signer.public_key().public_key_b64 != cert.subject_public_key_b64 {
+                    return Err(
+                        "Signing key public key does not match X-Ket-Cert subjectPublicKeyB64"
+                            .into(),
+                    );
+                }
+                serde_json::to_value(cert).map_err(err)?
+            } else {
+                serde_json::Value::Null
+            };
+            (ActiveRemoteSigner::External(Arc::clone(ext_signer)), cert_val)
+        }
     };
     let (kp, eff) = ws
-        .resolve_actor_authority(&signer.actor_id, &cert_val)
+        .resolve_actor_authority(signer.actor_id(), &cert_val)
         .map_err(|(reason, _)| {
             format!(
                 "Actor '{}' is not authorized for remote sync ({reason})",
-                signer.actor_id
+                signer.actor_id()
             )
         })?;
-    if kp.public_key_b64 != signer.public_key_b64 {
+    if kp.public_key_b64 != signer.public_key_b64() {
         return Err(format!(
             "Signing key mismatch for remote sync actor '{}'",
-            signer.actor_id
+            signer.actor_id()
         ));
     }
     if !eff.policy.can_sync_remote {
         return Err(format!(
             "Actor '{}' lacks remote sync capability (canSyncRemote)",
-            signer.actor_id
+            signer.actor_id()
         ));
     }
     Ok(signer)
@@ -1908,7 +2128,7 @@ fn authorized_push_signer(
 fn build_push_bundle(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
-    signer: ActorKeyPair,
+    signer: &ActiveRemoteSigner,
     previous: &[ShortLivedCert],
 ) -> Result<(
     FrontierCheckpoint,
@@ -1937,7 +2157,7 @@ fn build_push_bundle(
     let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous
         .iter()
         .filter(|cert| {
-            cert.actor_id != signer.actor_id
+            cert.actor_id != signer.actor_id()
                 && ws
                     .keys
                     .get(&cert.actor_id)
@@ -1998,6 +2218,15 @@ fn build_push_bundle(
         .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
         .collect();
     let contract = crate::plugins::Contract::read(&ws.repo.graph)?;
+    let mut public_keys: BTreeMap<String, String> = ws
+        .keys
+        .keys
+        .iter()
+        .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
+        .collect();
+    public_keys
+        .entry(signer.actor_id().to_owned())
+        .or_insert_with(|| signer.public_key_b64().to_owned());
     let inventory = SyncInventory {
         goals: ws.goals.clone(),
         releases: ws.releases.clone(),
@@ -2006,12 +2235,7 @@ fn build_push_bundle(
         latest: digest(&encode(&checkpoint)?),
         audit,
         frontier_tips: ws.repo.frontier_tips.clone(),
-        public_keys: ws
-            .keys
-            .keys
-            .iter()
-            .map(|(id, k)| (id.clone(), k.public_key_b64.clone()))
-            .collect(),
+        public_keys,
         certs: certs_by_id.into_values().collect(),
         excision_epoch,
         excision_records: ws.excision_records.clone(),
@@ -2032,14 +2256,10 @@ fn build_push_bundle(
             .collect(),
     };
     let manifest = digest(&encode(&inventory)?);
-    let payload = format!("ket-sync-v1:{manifest}");
-    let signature = signer.sign_bytes(payload.as_bytes())?;
-    if !signer.verify_bytes(payload.as_bytes(), &signature) {
-        return Err("invalid local signing key".into());
-    }
+    let signature = signer.sign_sync_head(&manifest)?;
     let head = SyncHead {
         manifest,
-        signer: signer.actor_id,
+        signer: signer.actor_id().to_owned(),
         signature,
     };
     Ok((initial, checkpoint, inventory, head))
@@ -2057,10 +2277,19 @@ pub fn push_with_lock_ttl(
     remote: &Path,
     lock_lease_ttl_secs: u64,
 ) -> Result<Transfer> {
+    push_with_lock_ttl_and_signing_mode(ws, remote, lock_lease_ttl_secs, &SyncSigningMode::Local)
+}
+
+fn push_with_lock_ttl_and_signing_mode(
+    ws: &KetWorkspaceServer,
+    remote: &Path,
+    lock_lease_ttl_secs: u64,
+    signing_mode: &SyncSigningMode,
+) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let signer = authorized_push_signer(ws, None)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, signer, &[])?;
+    let signer = authorized_push_signer(ws, None, signing_mode)?;
+    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, &signer, &[])?;
     if !inventory.excision_records.is_empty() || inventory.excision_epoch > 0 {
         let entries = ws.log.entries.try_as_slice()?;
         let verified_excised = verify_excision_sync_records(
@@ -2178,22 +2407,45 @@ pub fn push_url_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Transfer> {
+    push_url_with_timeouts_and_signing_mode(
+        ws,
+        remote_url,
+        auth,
+        &SyncSigningMode::Local,
+        connect_timeout,
+        request_timeout,
+    )
+}
+
+fn push_url_with_timeouts_and_signing_mode(
+    ws: &KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    signing_mode: &SyncSigningMode,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
         ));
     }
-    let resolved_auth = resolve_auth_with_workspace(ws, auth);
-    let store = HttpStore::new_with_timeouts(
+    let resolved_auth = if signing_mode.is_external_only() {
+        auth.cloned()
+    } else {
+        resolve_auth_with_workspace(ws, auth)
+    };
+    let store = HttpStore::new_with_timeouts_and_signer(
         remote_url,
         resolved_auth.as_ref(),
+        signing_mode,
         allow_insecure_http_from_env(),
         connect_timeout,
         request_timeout,
     )?;
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
-    let signer = authorized_push_signer(ws, resolved_auth.as_ref())?;
+    let signer = authorized_push_signer(ws, resolved_auth.as_ref(), signing_mode)?;
     let refs = store.fetch_refs()?;
     let previous = refs
         .head
@@ -2207,7 +2459,7 @@ pub fn push_url_with_timeouts(
         .as_ref()
         .map_or(&[][..], |inv| inv.certs.as_slice());
     let (initial, checkpoint, inventory, head) =
-        build_push_bundle(ws, resolved_auth.as_ref(), signer, previous_certs)?;
+        build_push_bundle(ws, resolved_auth.as_ref(), &signer, previous_certs)?;
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
@@ -2292,6 +2544,14 @@ pub fn push_target(
 /// diverged local patches. No private keys, policies, webhooks, track configuration,
 /// or working files are accepted.
 pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
+    pull_with_signing_mode(ws, remote, &SyncSigningMode::Local)
+}
+
+fn pull_with_signing_mode(
+    ws: &mut KetWorkspaceServer,
+    remote: &Path,
+    signing_mode: &SyncSigningMode,
+) -> Result<Transfer> {
     let remote_key = remote_anchor_key_path(remote);
     ws.mutate(true, |ws| {
         ready(ws)?;
@@ -2305,6 +2565,7 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
             &keys,
             &verified_certs,
             None,
+            signing_mode,
         )
     })
 }
@@ -2334,6 +2595,24 @@ pub fn pull_url_with_timeouts(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Transfer> {
+    pull_url_with_timeouts_and_signing_mode(
+        ws,
+        remote_url,
+        auth,
+        &SyncSigningMode::Local,
+        connect_timeout,
+        request_timeout,
+    )
+}
+
+fn pull_url_with_timeouts_and_signing_mode(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    signing_mode: &SyncSigningMode,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
@@ -2343,10 +2622,15 @@ pub fn pull_url_with_timeouts(
     let remote_key = remote_anchor_key_url(remote_url);
     ws.mutate(true, |ws| {
         ready(ws)?;
-        let resolved_auth = resolve_auth_with_workspace(ws, auth);
-        let store = HttpStore::new_with_timeouts(
+        let resolved_auth = if signing_mode.is_external_only() {
+            auth.cloned()
+        } else {
+            resolve_auth_with_workspace(ws, auth)
+        };
+        let store = HttpStore::new_with_timeouts_and_signer(
             remote_url,
             resolved_auth.as_ref(),
+            signing_mode,
             allow_insecure_http_from_env(),
             connect_timeout,
             request_timeout,
@@ -2373,6 +2657,7 @@ pub fn pull_url_with_timeouts(
             &keys,
             &verified_certs,
             refs.crl.as_ref(),
+            signing_mode,
         )
     })
 }
@@ -2467,6 +2752,15 @@ pub fn sync_with_retries(
     remote: &Path,
     max_retries: usize,
 ) -> Result<Transfer> {
+    sync_with_retries_and_signing_mode(ws, remote, max_retries, &SyncSigningMode::Local)
+}
+
+fn sync_with_retries_and_signing_mode(
+    ws: &mut KetWorkspaceServer,
+    remote: &Path,
+    max_retries: usize,
+    signing_mode: &SyncSigningMode,
+) -> Result<Transfer> {
     let retries = max_retries.max(1);
     let remote_key = remote_anchor_key_path(remote);
     let mut total = Transfer::default();
@@ -2475,7 +2769,12 @@ pub fn sync_with_retries(
         drop(ws.lock_current()?);
         let head_exists = remote.join("HEAD").try_exists().map_err(err)?;
         if !head_exists {
-            match push(ws, remote) {
+            match push_with_lock_ttl_and_signing_mode(
+                ws,
+                remote,
+                DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS,
+                signing_mode,
+            ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
                     total.frontier = pushed.frontier;
@@ -2522,7 +2821,12 @@ pub fn sync_with_retries(
         if local_ahead_only
             && crate::releases::merge(&ws.releases, &remote_inv.releases)? == ws.releases
         {
-            match push(ws, remote) {
+            match push_with_lock_ttl_and_signing_mode(
+                ws,
+                remote,
+                DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS,
+                signing_mode,
+            ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
                     total.frontier = pushed.frontier;
@@ -2540,7 +2844,7 @@ pub fn sync_with_retries(
             }
         }
 
-        let pulled = pull(ws, remote)?;
+        let pulled = pull_with_signing_mode(ws, remote, signing_mode)?;
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
@@ -2593,6 +2897,26 @@ pub fn sync_url_with_options(
     request_timeout: Duration,
     max_retries: usize,
 ) -> Result<Transfer> {
+    sync_url_with_options_and_signing_mode(
+        ws,
+        remote_url,
+        auth,
+        &SyncSigningMode::Local,
+        connect_timeout,
+        request_timeout,
+        max_retries,
+    )
+}
+
+fn sync_url_with_options_and_signing_mode(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    signing_mode: &SyncSigningMode,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_retries: usize,
+) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
@@ -2605,17 +2929,29 @@ pub fn sync_url_with_options(
 
     for attempt in 0..retries {
         drop(ws.lock_current()?);
-        let resolved_auth = resolve_auth_with_workspace(ws, auth);
-        let store = HttpStore::new_with_timeouts(
+        let resolved_auth = if signing_mode.is_external_only() {
+            auth.cloned()
+        } else {
+            resolve_auth_with_workspace(ws, auth)
+        };
+        let store = HttpStore::new_with_timeouts_and_signer(
             remote_url,
             resolved_auth.as_ref(),
+            signing_mode,
             allow_insecure_http_from_env(),
             connect_timeout,
             request_timeout,
         )?;
         let refs = store.fetch_refs()?;
         let Some((prev_head, prev_inv)) = refs.head.zip(refs.inventory) else {
-            match push_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout) {
+            match push_url_with_timeouts_and_signing_mode(
+                ws,
+                remote_url,
+                auth,
+                signing_mode,
+                connect_timeout,
+                request_timeout,
+            ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
                     total.frontier = pushed.frontier;
@@ -2662,7 +2998,14 @@ pub fn sync_url_with_options(
         if local_ahead_only
             && crate::releases::merge(&ws.releases, &remote_inv.releases)? == ws.releases
         {
-            match push_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout) {
+            match push_url_with_timeouts_and_signing_mode(
+                ws,
+                remote_url,
+                auth,
+                signing_mode,
+                connect_timeout,
+                request_timeout,
+            ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
                     total.frontier = pushed.frontier;
@@ -2680,8 +3023,14 @@ pub fn sync_url_with_options(
             }
         }
 
-        let pulled =
-            pull_url_with_timeouts(ws, remote_url, auth, connect_timeout, request_timeout)?;
+        let pulled = pull_url_with_timeouts_and_signing_mode(
+            ws,
+            remote_url,
+            auth,
+            signing_mode,
+            connect_timeout,
+            request_timeout,
+        )?;
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
@@ -2716,17 +3065,30 @@ pub fn sync_target(
     auth: Option<&RemoteAuth>,
     max_retries: usize,
 ) -> Result<Transfer> {
+    sync_target_with_signing_mode(ws, remote, auth, &SyncSigningMode::Local, max_retries)
+}
+
+/// Sync with an explicit [`SyncSigningMode`] so daemon service requests delegate all
+/// cryptographic signatures strictly to a client-side callback without touching private keys.
+pub fn sync_target_with_signing_mode(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+    signing_mode: &SyncSigningMode,
+    max_retries: usize,
+) -> Result<Transfer> {
     if is_http_remote(remote) {
-        sync_url_with_options(
+        sync_url_with_options_and_signing_mode(
             ws,
             remote,
             auth,
+            signing_mode,
             DEFAULT_REMOTE_CONNECT_TIMEOUT,
             DEFAULT_REMOTE_REQUEST_TIMEOUT,
             max_retries,
         )
     } else {
-        sync_with_retries(ws, Path::new(remote), max_retries)
+        sync_with_retries_and_signing_mode(ws, Path::new(remote), max_retries, signing_mode)
     }
 }
 
@@ -2953,22 +3315,40 @@ fn authorize_pulled_patch(
 fn resolve_reconciliation_signer(
     ws: &KetWorkspaceServer,
     orig: &CausalPatch,
-) -> Result<(ActorKeyPair, bool)> {
-    if let Some(kp) = ws
-        .keys
-        .get(&orig.author)
-        .filter(|kp| kp.private_key_b64.is_some())
-    {
-        return Ok((kp.clone(), true));
+    signing_mode: &SyncSigningMode,
+) -> Result<(ActiveRemoteSigner, bool)> {
+    match signing_mode {
+        SyncSigningMode::Local => {
+            if let Some(kp) = ws
+                .keys
+                .get(&orig.author)
+                .filter(|kp| kp.private_key_b64.is_some())
+            {
+                return Ok((ActiveRemoteSigner::Local(kp.clone()), true));
+            }
+            if let Ok(local) = ws.local_signer() {
+                let same_author = local.actor_id == orig.author;
+                return Ok((ActiveRemoteSigner::Local(local), same_author));
+            }
+            Err(format!(
+                "cannot reconcile diverged local patch '{}' without a local ML-DSA-87 signing key",
+                orig.id
+            ))
+        }
+        SyncSigningMode::ExternalOnly(ext) => {
+            let ext_signer = ext.as_ref().ok_or_else(|| {
+                format!(
+                    "cannot reconcile diverged local patch '{}' without a client-side ML-DSA-87 signing key",
+                    orig.id
+                )
+            })?;
+            let same_author = ext_signer.public_key().actor_id == orig.author;
+            Ok((
+                ActiveRemoteSigner::External(Arc::clone(ext_signer)),
+                same_author,
+            ))
+        }
     }
-    if let Ok(local) = ws.local_signer() {
-        let same_author = local.actor_id == orig.author;
-        return Ok((local, same_author));
-    }
-    Err(format!(
-        "cannot reconcile diverged local patch '{}' without a local ML-DSA-87 signing key",
-        orig.id
-    ))
 }
 
 fn diverged_patch_commutes_with_remote(repo: &KetRepo, probe: &CausalPatch) -> bool {
@@ -3029,12 +3409,13 @@ fn diverged_patch_commutes_with_remote(repo: &KetRepo, probe: &CausalPatch) -> b
 fn build_reconciled_patch(
     ws: &mut KetWorkspaceServer,
     orig: &CausalPatch,
-    signer: &ActorKeyPair,
+    signer: &ActiveRemoteSigner,
     same_author: bool,
     base_frontier: String,
     parents: Vec<String>,
 ) -> Result<CausalPatch> {
-    let new_id = ws.allocate_next_patch_id(&signer.actor_id);
+    let signer_actor_id = signer.actor_id();
+    let new_id = ws.allocate_next_patch_id(signer_actor_id);
     let intent = if same_author {
         orig.intent.clone()
     } else {
@@ -3051,8 +3432,8 @@ fn build_reconciled_patch(
     let principal = if same_author {
         orig.principal.clone().or_else(|| {
             Some(Principal {
-                actor_id: signer.actor_id.clone(),
-                actor_type: if ws.human_actors.contains(&signer.actor_id) {
+                actor_id: signer_actor_id.to_owned(),
+                actor_type: if ws.human_actors.contains(signer_actor_id) {
                     ActorType::Human
                 } else {
                     ActorType::Agent
@@ -3063,8 +3444,8 @@ fn build_reconciled_patch(
         })
     } else {
         Some(Principal {
-            actor_id: signer.actor_id.clone(),
-            actor_type: if ws.human_actors.contains(&signer.actor_id) {
+            actor_id: signer_actor_id.to_owned(),
+            actor_type: if ws.human_actors.contains(signer_actor_id) {
                 ActorType::Human
             } else {
                 ActorType::Agent
@@ -3077,7 +3458,7 @@ fn build_reconciled_patch(
     let mut patch = CausalPatch {
         metadata: orig.metadata.clone(),
         id: new_id,
-        author: signer.actor_id.clone(),
+        author: signer_actor_id.to_owned(),
         intent,
         goal_id: orig.goal_id.clone(),
         base_frontier,
@@ -3101,10 +3482,11 @@ fn build_reconciled_patch(
         cosigner_id: None,
         cosignature: None,
     });
-    sign_patch(&mut patch, signer)?;
+    signer.sign_reconciled_patch(&mut patch)?;
     Ok(patch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pull_from_store_locked(
     ws: &mut KetWorkspaceServer,
     store: &impl RemoteStore,
@@ -3113,6 +3495,7 @@ fn pull_from_store_locked(
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
     crl: Option<&SignedCrl>,
+    signing_mode: &SyncSigningMode,
 ) -> Result<Transfer> {
     ws.check_remote_sync_anchor(remote_key, inventory)?;
     let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
@@ -3243,7 +3626,7 @@ fn pull_from_store_locked(
 
     if is_diverged {
         for orig in &local_diverged {
-            resolve_reconciliation_signer(ws, orig)?;
+            resolve_reconciliation_signer(ws, orig, signing_mode)?;
         }
     }
 
@@ -3595,11 +3978,11 @@ fn pull_from_store_locked(
         let mut blocked_local_ids: BTreeSet<String> = BTreeSet::new();
 
         for orig in local_diverged {
-            let (signer, same_author) = resolve_reconciliation_signer(ws, &orig)?;
+            let (signer, same_author) = resolve_reconciliation_signer(ws, &orig, signing_mode)?;
             if !same_author {
                 let signer_policy = ws
                     .policies
-                    .get(&signer.actor_id)
+                    .get(signer.actor_id())
                     .cloned()
                     .unwrap_or_default();
                 let extra_protected = ws.tests.configured_spec_files();
@@ -3609,7 +3992,8 @@ fn pull_from_store_locked(
                 if decision != AuthDecision::Allowed {
                     return Err(format!(
                         "Local reconciliation signer '{}' lacks capability to rebase patch '{}': {decision:?}",
-                        signer.actor_id, orig.id
+                        signer.actor_id(),
+                        orig.id
                     ));
                 }
             }

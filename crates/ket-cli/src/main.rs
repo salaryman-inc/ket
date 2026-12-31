@@ -15,6 +15,7 @@ mod plugin;
 mod private_lens;
 mod provenance;
 mod release;
+mod remote_signer;
 mod remotes;
 mod runner;
 mod secret;
@@ -24,7 +25,8 @@ mod witness;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cli_contract::{CliError, ErrorCode, OutputMode};
 use ket_daemon::server::{
-    DaemonClient, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest,
+    DaemonClient, DaemonRemoteAuth, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest,
+    DaemonWorkspaceContext,
 };
 use ket_daemon::workspace::{
     dry_check_human_lens_with_options, land_human_lens_with_options, CandidateScopeMode,
@@ -994,6 +996,60 @@ fn land_via_active_daemon(
     })
 }
 
+fn prepare_warm_remote_sync_credentials(
+    ctx: &DaemonWorkspaceContext,
+    resolved_remote: &str,
+    raw_auth: Option<ket_daemon::remote::RemoteAuth>,
+) -> Result<(Option<DaemonRemoteAuth>, Option<ket_crypto::ActorKeyPair>), String> {
+    let Some(raw) = raw_auth else {
+        let signer = if std::env::var_os("KET_SIGNING_KEY").is_some() {
+            Some(daily::local_signer_from_context(ctx)?)
+        } else {
+            daily::local_signer_from_context(ctx).ok()
+        };
+        return Ok((None, signer));
+    };
+    let daemon_auth = DaemonRemoteAuth {
+        bearer_token: raw.bearer_token,
+        cert: raw.cert.clone(),
+        cert_chain: raw.cert_chain,
+    };
+    let signer = if let Some(ref cert) = raw.cert {
+        if let Some(cert_key) = raw.cert_key {
+            if cert_key.private_key_b64.is_none() {
+                return Err(
+                    "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                        .into(),
+                );
+            }
+            cert_key.validate_public()?;
+            if cert_key.public_key_b64 != cert.subject_public_key_b64 {
+                return Err(
+                    "Signing key public key does not match X-Ket-Cert subjectPublicKeyB64".into(),
+                );
+            }
+            Some(cert_key)
+        } else if ket_daemon::remote::is_http_remote(resolved_remote) {
+            match daily::local_signer_from_context(ctx) {
+                Ok(local) if local.public_key_b64 == cert.subject_public_key_b64 => Some(local),
+                _ => {
+                    return Err(
+                        "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            Some(daily::local_signer_from_context(ctx)?)
+        }
+    } else if std::env::var_os("KET_SIGNING_KEY").is_some() {
+        Some(daily::local_signer_from_context(ctx)?)
+    } else {
+        daily::local_signer_from_context(ctx).ok()
+    };
+    Ok((Some(daemon_auth), signer))
+}
+
 fn run_sync(args: SyncArgs) -> Result<(), String> {
     let SyncArgs {
         src_dir,
@@ -1033,6 +1089,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         !local && effective_remote.is_none() && effective_src.is_none() && work_dir.is_none();
     let mut standalone_ws: Option<Box<KetWorkspaceServer>> = None;
     let mut prechecked_client: Option<(PathBuf, Option<DaemonClient>)> = None;
+    let mut prechecked_ctx: Option<DaemonWorkspaceContext> = None;
     let mut prechecked_revision: Option<String> = None;
 
     if bare_sync {
@@ -1044,7 +1101,8 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             if let Some(origin_url) = ctx.remotes.get("origin") {
                 effective_remote = Some(origin_url.clone());
             }
-            prechecked_revision = Some(ctx.revision);
+            prechecked_revision = Some(ctx.revision.clone());
+            prechecked_ctx = Some(ctx);
         } else {
             let ws = KetWorkspaceServer::new(&src, st, McpProfile::Full)?;
             if let Some(configured) = ws.remotes.get("origin") {
@@ -1075,30 +1133,51 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             (daily::work_dir(effective_src)?, store, work_dir)
         };
         let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
-        let client = match prechecked_client {
-            Some((ref prev_root, client)) if prev_root == store_root => client,
-            _ => daemon::active_owner(store_root)?,
+        let (client, cached_ctx) = match prechecked_client {
+            Some((ref prev_root, client)) if prev_root == store_root => (client, prechecked_ctx),
+            _ => (daemon::active_owner(store_root)?, None),
         };
         let (stats, lens_sync) = if let Some(ref client) = client {
             let (parsed_keys, parsed_cas) =
                 bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
+            let ctx = match cached_ctx {
+                Some(ctx) => ctx,
+                None => client.workspace_context()?,
+            };
             let resolved_remote = if ket_daemon::remote::is_http_remote(&remote_target) {
                 remote_target
             } else {
-                let ctx = client.workspace_context()?;
                 ctx.remotes
                     .get(&remote_target)
                     .cloned()
                     .unwrap_or(remote_target)
             };
-            let auth = auth.resolve_for(&resolved_remote)?.map(Into::into);
+            let raw_auth = auth.resolve_for(&resolved_remote)?;
+            let (daemon_auth, client_signer_key) =
+                prepare_warm_remote_sync_credentials(&ctx, &resolved_remote, raw_auth)?;
+            let (signer_public_key, signer_callback, _callback_guard) =
+                if let Some(signer_key) = client_signer_key {
+                    let pub_key = signer_key.public_only();
+                    let server = remote_signer::RemoteSyncCallbackServer::start(
+                        signer_key,
+                        daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
+                        &resolved_remote,
+                        ctx.workspace_id,
+                    )?;
+                    let desc = server.descriptor();
+                    (Some(pub_key), Some(desc), Some(server))
+                } else {
+                    (None, None, None)
+                };
             let resp = client.remote_sync(&DaemonRemoteSyncRequest {
                 remote: resolved_remote,
                 max_retries,
                 work_dir: resolved_lens,
                 trusted_keys: parsed_keys,
                 trusted_cas: parsed_cas,
-                auth,
+                auth: daemon_auth,
+                signer_public_key,
+                signer_callback,
             })?;
             (resp.stats, resp.updated_files.zip(resp.preserved_files))
         } else {

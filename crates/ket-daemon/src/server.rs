@@ -15,8 +15,9 @@ mod upstream;
 
 pub use descriptor::{
     DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
-    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest,
-    DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSignerCallback,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    RemoteSignRequest, RemoteSignResponse,
 };
 pub use drafts::{
     list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, McpDraftRecord,
