@@ -72,6 +72,7 @@ pub use workspace::{
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
     SetSecretRequest, ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail,
     SubmissionState, SuperpositionDetail, SuperpositionVariantSummary, TracksConfig,
+    CandidateScopeMode, LensCheckOptions, dry_check_human_lens_with_options, CandidateFingerprint,
     VerificationFailureDetail, WebhookConfig, WebhookFlushReport, WebhookOutbox,
     WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceDirFingerprint,
     DEFAULT_COMMIT_INITIAL_BACKOFF_MS, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,

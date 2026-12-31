@@ -81,6 +81,7 @@ pub use ket_workspace::{
     HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding, LensCheckEditReport,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
     LensLandOptions, LensLandReport, LensLandStatus, LensLock, LensMaterializationMode,
+    CandidateScopeMode, LensCheckOptions, dry_check_human_lens_with_options, CandidateFingerprint,
     LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
     LensRegistryEntry, LocalLensManifest, McpProfile, NodeChangeProvenance, NodeHeader,
     PendingLensBatch, PendingLensSubmission, PersistedKetConfig, PreservedBase,

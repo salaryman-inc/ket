@@ -29,7 +29,7 @@ pub use drift::{
     ObservedUpstreamFrontier, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
 };
 pub use land::{
-    dry_check_human_lens, land_human_lens, land_human_lens_detailed,
+    dry_check_human_lens, dry_check_human_lens_with_options, land_human_lens, land_human_lens_detailed,
     land_human_lens_with_transport, reconcile_lens_submission, CausalConflictDetail,
     LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus, LensPatchOutcome,
     StructuralConflictDetail,

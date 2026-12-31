@@ -13,16 +13,21 @@ use super::{
     compute_lens_drift, digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
     LensDriftReport, LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
-use ket_core::{
-    extract_contract_refs, extract_span_refs, ActorId, ActorType, Assumption, CausalConflict,
-    CausalPatch, ComponentOutcome, GraphOp, NodeId, PatchId, Principal, SemanticNode, SolveReport,
-    StructuralConflict, StructuralConflictKind, SuperpositionNode, VerificationResult,
-    WitnessResult,
+use crate::workspace::candidate::{
+    attach_preview_store_if_needed, open_preview_chunk_store, CandidateFingerprint,
+    CandidateScopeMode, LensCheckOptions,
 };
-use ket_crypto::{ActorKeyPair, ShortLivedCert};
+use ket_core::{
+    apply_patch_set, extract_contract_refs, extract_span_refs, ActorId, ActorType, Assumption,
+    CausalConflict, CausalPatch, ComponentOutcome, GraphOp, NodeId, PatchId, Principal,
+    SemanticNode, SolveReport, StructuralConflict, StructuralConflictKind, SuperpositionNode,
+    VerificationResult, VerificationTimings, WitnessResult,
+};
+use ket_crypto::{ActorKeyPair, AuthDecision, ShortLivedCert};
 use ket_lang::{
-    try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
-    LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
+    relink_advanced_frontier_on_repo, try_asset_node, try_asset_node_from_file,
+    try_asset_node_with_store, ChunkStore, LanguageBindRequest, LanguageRegistry,
+    StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -540,6 +545,8 @@ pub struct LensLandReport {
     pub structural_conflicts: Vec<StructuralConflictDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verification_failures: Vec<VerificationFailureDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateFingerprint>,
 }
 
 fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
@@ -717,6 +724,14 @@ pub struct LensCheckReport {
     pub active_causal_conflicts: Vec<CausalConflictDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub structural_conflicts: Vec<StructuralConflictDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_denial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_decision: Option<AuthDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateFingerprint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fresh: bool,
 }
 
 impl LensCheckReport {
@@ -1923,6 +1938,160 @@ pub struct LensLandOptions {
     pub cert: Option<ShortLivedCert>,
     pub operation_id: Option<String>,
     pub retry_policy: Option<CommitRetryPolicy>,
+    pub target_track: Option<String>,
+    pub fresh: bool,
+}
+
+struct PlannedLensCandidate {
+    manifest: LocalLensManifest,
+    correlation: ket_core::PatchCorrelation,
+    frontier_graphs: BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: SemanticGraph,
+    live_frontier: FrontierId,
+    current: bool,
+    processed: Vec<String>,
+    accepted: Hashes,
+    submitted: Hashes,
+    edits_ops: Vec<GraphOp>,
+    edits_assumes: Vec<Assumption>,
+    batches: Vec<PlannedBatch>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_lens_candidate(
+    work_dir: &Path,
+    server: &KetWorkspaceServer,
+    correlation_overrides: ket_core::PatchCorrelation,
+    frontier_graphs: BTreeMap<FrontierId, SemanticGraph>,
+    chunk_store: Option<&ChunkStore>,
+    reads_log: Option<&LensReadsLog>,
+    manifest: LocalLensManifest,
+    changed_paths: &BTreeMap<String, Option<String>>,
+) -> Result<PlannedLensCandidate, String> {
+    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    if manifest.metadata.contains_key("privateRevision") {
+        return Err("Use ket private-lens checkpoint or integrate for private work".into());
+    }
+    let correlation = manifest.patch_correlation(correlation_overrides)?;
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
+    let codecs = StorageCodecRegistry::default();
+    let mut edits = Vec::new();
+    let mut processed = Vec::new();
+    let mut accepted = Hashes::new();
+    let mut submitted = Hashes::new();
+    let live_frontier = server.repo.frontier_id();
+    let current = manifest.base_frontier == live_frontier;
+    for (rel, file_hash) in changed_paths {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            &planning_graph,
+            &server.repo.graph,
+            &manifest,
+            work_dir,
+            rel,
+            file_hash.is_some(),
+            chunk_store,
+            &codecs,
+        )?;
+        if !edit.ops.is_empty() {
+            if let Some(hash) = file_hash {
+                submitted.insert(rel.clone(), hash.clone());
+            }
+            if current && !manifest.has_preserved_for(rel) {
+                if let Some(hash) = file_hash {
+                    accepted.insert(rel.clone(), hash.clone());
+                }
+            }
+            processed.push(rel.clone());
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, &planning_graph);
+    let edits_ops: Vec<GraphOp> = edits.iter().flat_map(|e| e.ops.iter().cloned()).collect();
+    let edits_assumes: Vec<Assumption> =
+        edits.iter().flat_map(|e| e.assumes.iter().cloned()).collect();
+    let combine_clean = !server.tests.runners.is_empty()
+        || processed.iter().any(|path| {
+            path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+        });
+    let batches = build_planned_batches(
+        work_dir,
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &planning_graph,
+        &server.repo.graph,
+        &live_frontier,
+        reads_log,
+        combine_clean,
+    )?;
+    Ok(PlannedLensCandidate {
+        manifest,
+        correlation,
+        frontier_graphs,
+        planning_graph,
+        live_frontier,
+        current,
+        processed,
+        accepted,
+        submitted,
+        edits_ops,
+        edits_assumes,
+        batches,
+    })
+}
+
+fn empty_verification_result() -> VerificationResult {
+    VerificationResult {
+        ok: true,
+        type_errors: Vec::new(),
+        witness_results: Vec::new(),
+        timings: VerificationTimings::default(),
+        sandbox: None,
+    }
+}
+
+fn merge_verification_result(acc: &mut VerificationResult, next: VerificationResult) {
+    acc.ok = acc.ok && next.ok;
+    for err in next.type_errors {
+        if !acc.type_errors.contains(&err) {
+            acc.type_errors.push(err);
+        }
+    }
+    for wr in next.witness_results {
+        if let Some(existing) = acc
+            .witness_results
+            .iter_mut()
+            .find(|e| e.witness_id == wr.witness_id)
+        {
+            *existing = wr;
+        } else {
+            acc.witness_results.push(wr);
+        }
+    }
+    acc.timings.projection_ms += next.timings.projection_ms;
+    acc.timings.typecheck_ms += next.timings.typecheck_ms;
+    acc.timings.witnesses_ms += next.timings.witnesses_ms;
+    acc.timings.total_ms += next.timings.total_ms;
+    acc.timings.cache_hits = acc.timings.cache_hits.saturating_add(next.timings.cache_hits);
+    acc.timings.cache_misses = acc
+        .timings
+        .cache_misses
+        .saturating_add(next.timings.cache_misses);
+    if next.sandbox.is_some() {
+        acc.sandbox = next.sandbox;
+    }
 }
 
 fn load_key_pair_file(path: &Path) -> Result<ActorKeyPair, String> {
@@ -1990,23 +2159,13 @@ fn resolve_land_signer(
     }
 }
 
-struct SnapshotPlan {
-    frontier_graphs: BTreeMap<FrontierId, SemanticGraph>,
-    planning_graph: SemanticGraph,
-    processed: Vec<String>,
-    accepted: Hashes,
-    submitted: Hashes,
-    current: bool,
-    batches: Vec<PlannedBatch>,
-}
-
 fn plan_lens_snapshot_locked(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
     manifest: &LocalLensManifest,
     reads_log: Option<&LensReadsLog>,
     changed_paths: &BTreeMap<String, Option<String>>,
-) -> Result<SnapshotPlan, String> {
+) -> Result<PlannedLensCandidate, String> {
     let mut referenced_frontiers = manifest.referenced_base_frontiers();
     if let Some(reads) = reads_log {
         for entry in &reads.entries {
@@ -2019,74 +2178,16 @@ fn plan_lens_snapshot_locked(
             frontier_graphs.insert(fid, graph);
         }
     }
-    let mut planning_graph = frontier_graphs
-        .get(&manifest.base_frontier)
-        .cloned()
-        .unwrap_or_else(|| server.repo.graph.clone());
-    for (node_id, pb) in &manifest.preserved_node_bases {
-        if let Some(pb_node) = frontier_graphs
-            .get(&pb.base_frontier)
-            .and_then(|g| g.get_node(node_id))
-        {
-            planning_graph.upsert_node(pb_node.clone());
-        }
-    }
-    let codecs = StorageCodecRegistry::default();
-    let mut edits = Vec::new();
-    let mut processed = Vec::new();
-    let mut accepted = Hashes::new();
-    let mut submitted = Hashes::new();
-    let live_frontier = server.repo.frontier_id();
-    let current = manifest.base_frontier == live_frontier;
-    for (rel, file_hash) in changed_paths {
-        let edit = plan_lens_path_streaming(
-            &server.registry,
-            &planning_graph,
-            &server.repo.graph,
-            manifest,
-            work_dir,
-            rel,
-            file_hash.is_some(),
-            Some(server.object_store.chunk_store()),
-            &codecs,
-        )?;
-        if !edit.ops.is_empty() {
-            if let Some(hash) = file_hash {
-                submitted.insert(rel.clone(), hash.clone());
-            }
-            if current && !manifest.has_preserved_for(rel) {
-                if let Some(hash) = file_hash {
-                    accepted.insert(rel.clone(), hash.clone());
-                }
-            }
-            processed.push(rel.clone());
-            edits.push(edit);
-        }
-    }
-    detect_moves(&mut edits, &planning_graph);
-    let batches = build_planned_batches(
+    plan_lens_candidate(
         work_dir,
-        edits,
-        manifest,
-        &frontier_graphs,
-        &planning_graph,
-        &server.repo.graph,
-        &live_frontier,
-        reads_log,
-        !server.tests.runners.is_empty()
-            || processed.iter().any(|path| {
-                path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
-            }),
-    )?;
-    Ok(SnapshotPlan {
+        server,
+        ket_core::PatchCorrelation::default(),
         frontier_graphs,
-        planning_graph,
-        processed,
-        accepted,
-        submitted,
-        current,
-        batches,
-    })
+        Some(server.object_store.chunk_store()),
+        reads_log,
+        manifest.clone(),
+        changed_paths,
+    )
 }
 
 /// Land local lens edits directly against `.ket/` or through a [`crate::engine::WorkspaceSubmissionTransport`].
@@ -2180,7 +2281,19 @@ pub fn land_human_lens_with_transport(
             reads_log.as_ref(),
             &changed_paths,
         )?;
+        let mut submitted_patches = Vec::new();
         let total_batches = plan.batches.len();
+        let fingerprint = |ws: &KetWorkspaceServer, patches: &[CausalPatch]| {
+            ws.candidate_fingerprint(
+                manifest.base_frontier.clone(),
+                plan.live_frontier.clone(),
+                options.target_track.clone().unwrap_or_else(|| ws.default_landing_track()),
+                actor_id.to_owned(),
+                &ws.repo.graph,
+                patches,
+                options.fresh,
+            ).ok()
+        };
 
         if total_batches == 0 {
             let frontier = server.repo.frontier_id();
@@ -2202,6 +2315,7 @@ pub fn land_human_lens_with_transport(
             }
             clear_pending_lens_submission(work_dir)?;
             return Ok(LensLandReport {
+                candidate: fingerprint(server, &[]),
                 correlation,
                 ok: true,
                 status: LensLandStatus::Landed,
@@ -2299,7 +2413,7 @@ pub fn land_human_lens_with_transport(
             let mut batch_correlation = correlation.clone();
             attach_operation_id_metadata(&mut batch_correlation.metadata, &batch_op_id)?;
 
-            let mut patch = server.lens_patch(
+            let mut patch = server.lens_patch_for_track(
                 actor_id,
                 intent,
                 batch_correlation.clone(),
@@ -2307,7 +2421,9 @@ pub fn land_human_lens_with_transport(
                 batch.assumes,
                 batch.ops,
                 batch.read_deps,
+                options.target_track.as_deref(),
             )?;
+            submitted_patches.push(patch.clone());
             let semantic_digest = semantic_patch_payload_digest(&patch)?;
 
             let pre_reconcile = match server.inspect_submission_locked(
@@ -2356,7 +2472,7 @@ pub fn land_human_lens_with_transport(
                     .ok_or("A local signing key is required for transport landing")?;
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
                 drop(lock);
-                let res = client.land_signed_patch(&patch, cert.as_ref());
+                let res = client.land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh);
                 lock = server.lock_current()?;
                 res
             } else {
@@ -2371,7 +2487,7 @@ pub fn land_human_lens_with_transport(
                 }
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
 
-                if let Some(job) = server.prepare_speculative_lens_locked(&patch, cert.as_ref()) {
+                if let Some(job) = server.prepare_speculative_lens_locked_with_options(&patch, cert.as_ref(), options.fresh) {
                     drop(lock);
                     let preverified = job.execute();
 
@@ -2422,7 +2538,7 @@ pub fn land_human_lens_with_transport(
                             server.disk_revision.set(None);
                             let commit_res =
                                 server.with_preverified_results(preverified.results, |ws| {
-                                    ws.submit_lens_patch(patch, cert.as_ref())
+                                    ws.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
                                 });
                             if matches!(
                                 &commit_res,
@@ -2443,7 +2559,7 @@ pub fn land_human_lens_with_transport(
                     }
                 } else {
                     server.disk_revision.set(None);
-                    let res = server.submit_lens_patch(patch, cert.as_ref());
+                    let res = server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh);
                     if matches!(
                         &res,
                         Ok(outcome)
@@ -2623,6 +2739,7 @@ pub fn land_human_lens_with_transport(
                 reason: "Concurrent workspace updates invalidated pre-verified lens snapshot before commit".to_owned(),
             };
             return Ok(LensLandReport {
+                candidate: None,
                 correlation,
                 ok: false,
                 status: LensLandStatus::Contention,
@@ -2673,7 +2790,9 @@ pub fn land_human_lens_with_transport(
         }
         clear_pending_lens_submission(work_dir)?;
 
+        let candidate = fingerprint(server, &submitted_patches);
         return Ok(LensLandReport {
+            candidate,
             correlation,
             ok,
             status: unresolved_status.unwrap_or(LensLandStatus::Landed),
@@ -2697,19 +2816,89 @@ pub fn land_human_lens_with_transport(
 }
 
 /// Bind local lens edits (respecting preserved per-symbol base frontiers) and run a
-/// non-mutating `KetRepo` dry-solve plus local verification. Authorized dependency sync may populate the local cache.
+/// non-mutating `KetRepo` dry-solve plus verification on the exact reconciled candidate.
 pub fn dry_check_human_lens(
     work_dir: &Path,
     server: &KetWorkspaceServer,
     actor_id: Option<&str>,
     against_frontier: bool,
 ) -> Result<LensCheckReport, String> {
+    dry_check_human_lens_with_options(
+        work_dir,
+        server,
+        &LensCheckOptions {
+            scope: if against_frontier {
+                CandidateScopeMode::Frontier
+            } else {
+                CandidateScopeMode::LocalOnly
+            },
+            actor_id: actor_id.map(str::to_owned),
+            ..LensCheckOptions::default()
+        },
+    )
+}
+
+/// Prepare and verify a lens candidate without mutating workspace or working state.
+///
+/// Reconciles against the live Frontier by default, or checks local working files only when
+/// [`CandidateScopeMode::LocalOnly`] is selected, without signing or publishing.
+pub fn dry_check_human_lens_with_options(
+    work_dir: &Path,
+    server: &KetWorkspaceServer,
+    options: &LensCheckOptions,
+) -> Result<LensCheckReport, String> {
+    let against_frontier = options.scope == CandidateScopeMode::Frontier;
     let manifest_path = work_dir.join(".ket-lens/manifest.json");
     let has_manifest = manifest_path.try_exists().map_err(|e| e.to_string())?;
-    let verification = server.check_dir_for_actor(work_dir, actor_id)?;
-    let status = super::super::deps::diagnostic(&verification.type_errors);
     let frontier = server.repo.frontier_id();
-    if !against_frontier || !has_manifest {
+    let target_track = options
+        .target_track
+        .clone()
+        .unwrap_or_else(|| server.default_landing_track());
+
+    if !has_manifest {
+        let mut policy_denial = None;
+        let mut auth_decision = None;
+        if against_frontier {
+            if let Some(actor) = options.actor_id.as_deref() {
+                if let Err(denial) =
+                    server.preflight_lens_actor(actor, options.cert.as_ref(), &target_track)
+                {
+                    policy_denial = Some(denial.message);
+                    auth_decision = denial.auth_decision;
+                }
+            }
+        }
+        if policy_denial.is_some() {
+            return Ok(LensCheckReport {
+                drift: None,
+                ok: false,
+                status: Some("security_rejected".to_string()),
+                dry_run: true,
+                checked_against_frontier: against_frontier,
+                frontier,
+                working_base: None,
+                clean: true,
+                files: Vec::new(),
+                verification: empty_verification_result(),
+                prospective_superpositions: Vec::new(),
+                active_superpositions: Vec::new(),
+                prospective_causal_conflicts: Vec::new(),
+                active_causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                policy_denial,
+                auth_decision,
+                candidate: None,
+                fresh: options.fresh,
+            });
+        }
+        let verification = server.check_dir_for_actor_with_options(
+            work_dir,
+            options.actor_id.as_deref(),
+            options.cert.as_ref(),
+            options.fresh,
+        )?;
+        let status = super::super::deps::diagnostic(&verification.type_errors);
         let active_superpositions: Vec<SuperpositionDetail> = if against_frontier {
             server
                 .repo
@@ -2749,6 +2938,10 @@ pub fn dry_check_human_lens(
             prospective_causal_conflicts: Vec::new(),
             active_causal_conflicts,
             structural_conflicts: Vec::new(),
+            policy_denial: None,
+            auth_decision: None,
+            candidate: None,
+            fresh: options.fresh,
         });
     }
 
@@ -2756,6 +2949,16 @@ pub fn dry_check_human_lens(
     let drift = Some(compute_lens_drift(&manifest, &frontier, false));
     let reads_log = load_lens_reads(work_dir)?;
     let working_base = Some(manifest.base_frontier.clone());
+    let effective_actor = options
+        .actor_id
+        .clone()
+        .or_else(|| manifest.actor_id.clone());
+    let effective_cert = match (&options.cert, &manifest.cert_file) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(cf)) => Some(load_cert_file(cf)?),
+        (None, None) => None,
+    };
+
     let mut referenced_frontiers = manifest.referenced_base_frontiers();
     if let Some(ref reads) = reads_log {
         for entry in &reads.entries {
@@ -2768,57 +2971,197 @@ pub fn dry_check_human_lens(
             frontier_graphs.insert(fid, graph);
         }
     }
-    let mut planning_graph = frontier_graphs
-        .get(&manifest.base_frontier)
-        .cloned()
-        .unwrap_or_else(|| server.repo.graph.clone());
-    for (node_id, pb) in &manifest.preserved_node_bases {
-        if let Some(pb_node) = frontier_graphs
-            .get(&pb.base_frontier)
-            .and_then(|g| g.get_node(node_id))
-        {
-            planning_graph.upsert_node(pb_node.clone());
-        }
-    }
-    let codecs = StorageCodecRegistry::default();
-    let mut edits = Vec::new();
+
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let preview = server.object_store.chunk_store().preview(scratch.path());
-    let mut processed = Vec::new();
-    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
-        let edit = plan_lens_path_streaming(
-            &server.registry,
-            &planning_graph,
-            &server.repo.graph,
-            &manifest,
-            work_dir,
-            &rel,
-            file_hash.is_some(),
-            Some(&preview),
-            &codecs,
-        )?;
-        if !edit.ops.is_empty() {
-            processed.push(rel);
-            edits.push(edit);
+    let preview = open_preview_chunk_store(server.object_store.chunk_store(), scratch.path());
+    let planned = plan_lens_candidate(
+        work_dir,
+        server,
+        ket_core::PatchCorrelation {
+            goal_id: options.goal_id.clone(),
+            session_id: options.session_id.clone(),
+            metadata: options.metadata.clone(),
+        },
+        frontier_graphs,
+        Some(&preview),
+        reads_log.as_ref(),
+        manifest.clone(),
+        &manifest.changed_paths(work_dir)?,
+    )?;
+    let PlannedLensCandidate {
+        manifest,
+        correlation,
+        frontier_graphs,
+        planning_graph,
+        live_frontier,
+        processed,
+        edits_ops,
+        edits_assumes,
+        batches,
+        ..
+    } = planned;
+
+    if !against_frontier {
+        if !frontier_graphs.contains_key(&manifest.base_frontier) {
+            let verification = server.check_dir_for_actor_with_options(
+                work_dir,
+                effective_actor.as_deref(),
+                effective_cert.as_ref(),
+                true,
+            )?;
+            let status = super::super::deps::diagnostic(&verification.type_errors);
+            return Ok(LensCheckReport {
+                drift,
+                ok: verification.ok,
+                status,
+                dry_run: true,
+                checked_against_frontier: false,
+                frontier: live_frontier,
+                working_base,
+                clean: processed.is_empty(),
+                files: processed,
+                verification,
+                prospective_superpositions: Vec::new(),
+                active_superpositions: Vec::new(),
+                prospective_causal_conflicts: Vec::new(),
+                active_causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                policy_denial: None,
+                auth_decision: None,
+                candidate: None,
+                fresh: options.fresh,
+            });
+        }
+        let mut local_graph = planning_graph.clone();
+        let mut local_patches = Vec::new();
+        if !edits_ops.is_empty() {
+            let dry_actor = effective_actor.as_deref().unwrap_or("local-lens");
+            let local_patch = CausalPatch {
+                metadata: correlation.metadata.clone(),
+                id: "__ket_check_local__".to_string(),
+                author: dry_actor.to_owned(),
+                intent: "Local lens check".to_owned(),
+                goal_id: correlation.goal_id.clone(),
+                base_frontier: manifest.base_frontier.clone(),
+                parents: Vec::new(),
+                assumes: edits_assumes,
+                mutates: edits_ops,
+                witnesses: Vec::new(),
+                principal: Some(Principal {
+                    actor_id: dry_actor.to_owned(),
+                    actor_type: ActorType::Human,
+                    delegated_by: "ket-operator".to_owned(),
+                    session_id: correlation.session_id,
+                }),
+                signature: None,
+                read_deps: Vec::new(),
+                removed_witnesses: Vec::new(),
+                co_signed: false,
+                authorization: None,
+            };
+            let touched_ids: BTreeSet<NodeId> = local_patch
+                .mutates
+                .iter()
+                .map(|op| op.target_node_id().to_string())
+                .collect();
+            let applied = apply_patch_set(&planning_graph, std::slice::from_ref(&local_patch));
+            local_graph = applied.graph;
+            attach_preview_store_if_needed(
+                &mut local_graph,
+                server.object_store.chunk_store(),
+                scratch.path(),
+            )?;
+            let _ = server
+                .registry
+                .relink_incremental(&mut local_graph, &touched_ids)?;
+            local_patches.push(local_patch);
+        }
+        let mut base_repo = server.repo.clone();
+        base_repo.graph = planning_graph;
+        let witnesses: Vec<_> = if local_patches.is_empty() {
+            Vec::new()
+        } else {
+            base_repo.select_witnesses_for_patches(&local_graph, &local_patches)
+        };
+        if !witnesses.is_empty() {
+            let audit = server.log.verify_integrity(Some(&server.keys));
+            if !audit.ok {
+                return Err(audit.errors.join(", "));
+            }
+        }
+        let verification = server.verify_lens_candidate_graph(
+            &base_repo,
+            &local_graph,
+            &witnesses,
+            &local_patches,
+            effective_actor.as_deref(),
+            effective_cert.as_ref(),
+            &target_track,
+            true,
+        );
+        let status = super::super::deps::diagnostic(&verification.type_errors);
+        let candidate = server
+            .candidate_fingerprint(
+                manifest.base_frontier,
+                live_frontier.clone(),
+                target_track,
+                effective_actor.unwrap_or_else(|| "local-lens".to_string()),
+                &local_graph,
+                &local_patches,
+                options.fresh,
+            )
+            .ok();
+        return Ok(LensCheckReport {
+            drift,
+            ok: verification.ok,
+            status,
+            dry_run: true,
+            checked_against_frontier: false,
+            frontier: live_frontier,
+            working_base,
+            clean: processed.is_empty(),
+            files: processed,
+            verification,
+            prospective_superpositions: Vec::new(),
+            active_superpositions: Vec::new(),
+            prospective_causal_conflicts: Vec::new(),
+            active_causal_conflicts: Vec::new(),
+            structural_conflicts: Vec::new(),
+            policy_denial: None,
+            auth_decision: None,
+            candidate,
+            fresh: options.fresh,
+        });
+    }
+
+    if let Some(actor) = effective_actor.as_deref() {
+        if let Err(denial) =
+            server.preflight_lens_actor(actor, effective_cert.as_ref(), &target_track)
+        {
+            return Ok(LensCheckReport {
+                drift,
+                ok: false,
+                status: Some("security_rejected".to_string()),
+                dry_run: true,
+                checked_against_frontier: true,
+                frontier: live_frontier,
+                working_base,
+                clean: processed.is_empty(),
+                files: processed,
+                verification: empty_verification_result(),
+                prospective_superpositions: Vec::new(),
+                active_superpositions: Vec::new(),
+                prospective_causal_conflicts: Vec::new(),
+                active_causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                policy_denial: Some(denial.message),
+                auth_decision: denial.auth_decision,
+                candidate: None,
+                fresh: options.fresh,
+            });
         }
     }
-    detect_moves(&mut edits, &planning_graph);
-    let batches = build_planned_batches(
-        work_dir,
-        edits,
-        &manifest,
-        &frontier_graphs,
-        &planning_graph,
-        &server.repo.graph,
-        &frontier,
-        reads_log.as_ref(),
-        !server.tests.runners.is_empty()
-            || processed
-                .iter()
-                .any(|path| {
-                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
-                }),
-    )?;
+
     let active_superpositions: Vec<SuperpositionDetail> = server
         .repo
         .active_superpositions
@@ -2836,7 +3179,7 @@ pub fn dry_check_human_lens(
         .map(|s| s.node_id.clone())
         .collect();
 
-    let mut dry_repo = server.repo.clone();
+    let mut dry_repo = server.clone_speculative_repo_without_stale_pending();
     for (fid, g) in &frontier_graphs {
         dry_repo
             .frontier_snapshots
@@ -2844,46 +3187,168 @@ pub fn dry_check_human_lens(
             .or_insert_with(|| g.clone());
     }
 
-    let dry_actor = actor_id.unwrap_or("local-lens");
+    if batches.is_empty() {
+        let verification = server.verify_lens_candidate_graph(
+            &dry_repo,
+            &dry_repo.graph,
+            &[],
+            &[],
+            effective_actor.as_deref(),
+            effective_cert.as_ref(),
+            &target_track,
+            options.fresh,
+        );
+        let status = super::super::deps::diagnostic(&verification.type_errors);
+        let candidate = server
+            .candidate_fingerprint(
+                manifest.base_frontier,
+                live_frontier.clone(),
+                target_track,
+                effective_actor
+                    .clone()
+                    .unwrap_or_else(|| "local-lens".to_string()),
+                &dry_repo.graph,
+                &[],
+                options.fresh,
+            )
+            .ok();
+        let ok = verification.ok
+            && active_superpositions.is_empty()
+            && active_causal_conflicts.is_empty();
+        return Ok(LensCheckReport {
+            drift,
+            ok,
+            status,
+            dry_run: true,
+            checked_against_frontier: true,
+            frontier: live_frontier,
+            working_base,
+            clean: true,
+            files: processed,
+            verification,
+            prospective_superpositions: Vec::new(),
+            active_superpositions,
+            prospective_causal_conflicts: Vec::new(),
+            active_causal_conflicts,
+            structural_conflicts: Vec::new(),
+            policy_denial: None,
+            auth_decision: effective_actor.is_some().then_some(AuthDecision::Allowed),
+            candidate,
+            fresh: options.fresh,
+        });
+    }
+
+    let dry_actor = effective_actor.as_deref().unwrap_or("local-lens");
     let mut prospective_sups: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
     let mut prospective_causal: Vec<CausalConflictDetail> = Vec::new();
     let mut structural: Vec<StructuralConflictDetail> = Vec::new();
+    let mut combined_verification = empty_verification_result();
+    let mut verified_any = false;
+    let mut checked_patches: Vec<CausalPatch> = Vec::new();
 
     for (idx, batch) in batches.into_iter().enumerate() {
         let parent = batch
             .base_frontier
             .unwrap_or_else(|| dry_repo.frontier_id());
-        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
+        let batch_base_graph = frontier_graphs.get(&parent).unwrap_or(&planning_graph);
         let read_dep_only_nodes = batch.read_dep_only_nodes;
         let static_assumed_nodes = batch.static_assumed_nodes;
+        let mut dry_patch = server.lens_patch_for_track(
+            dry_actor,
+            "Local lens dry-run check",
+            correlation.clone(),
+            parent.clone(),
+            batch.assumes,
+            batch.ops,
+            batch.read_deps,
+            Some(&target_track),
+        )?;
         let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
-        let parents = dry_repo.tip_patch_ids_at(&parent);
-        let dry_patch = CausalPatch {
-            metadata: std::collections::BTreeMap::new(),
-            id: dry_patch_id.clone(),
-            author: dry_actor.to_owned(),
-            intent: "Local lens dry-run check".to_owned(),
-            goal_id: None,
-            base_frontier: parent,
-            parents,
-            assumes: batch.assumes,
-            mutates: batch.ops,
-            witnesses: vec![],
-            principal: Some(Principal {
-                actor_id: dry_actor.to_owned(),
-                actor_type: ActorType::Human,
-                delegated_by: "ket-operator".to_owned(),
-                session_id: None,
-            }),
-            signature: None,
-            read_deps: batch.read_deps,
-            removed_witnesses: vec![],
-            co_signed: false,
-            authorization: None,
-        };
-        dry_repo.submit_patch(dry_patch);
-        let report = dry_repo.solve(None);
+        dry_patch.id.clone_from(&dry_patch_id);
+        dry_patch.parents = dry_repo.tip_patch_ids_at(&parent);
+        let patch_digest = ket_crypto::patch_digest_sha512(&dry_patch)?;
+        if let Some(ref mut auth) = dry_patch.authorization {
+            auth.patch_digest_sha512 = patch_digest;
+        }
+
+        if effective_actor.is_some() {
+            if let Err(denial) = server.preflight_lens_patch(
+                &dry_patch,
+                effective_cert.as_ref(),
+                &target_track,
+                batch_base_graph,
+                &dry_repo,
+            ) {
+                return Ok(LensCheckReport {
+                    drift,
+                    ok: false,
+                    status: Some("security_rejected".to_string()),
+                    dry_run: true,
+                    checked_against_frontier: true,
+                    frontier: live_frontier,
+                    working_base,
+                    clean: processed.is_empty(),
+                    files: processed,
+                    verification: empty_verification_result(),
+                    prospective_superpositions: Vec::new(),
+                    active_superpositions,
+                    prospective_causal_conflicts: Vec::new(),
+                    active_causal_conflicts,
+                    structural_conflicts: Vec::new(),
+                    policy_denial: Some(denial.message),
+                    auth_decision: denial.auth_decision,
+                    candidate: None,
+                    fresh: options.fresh,
+                });
+            }
+        }
+
+        checked_patches.push(dry_patch.clone());
+        let repo_before = dry_repo.clone();
+        dry_repo.submit_patch(dry_patch.clone());
+        let report = dry_repo.solve_with_context(Some(&|repo, graph, witnesses, patches| {
+            let mut candidate_graph = graph.clone();
+            if let Err(err) = attach_preview_store_if_needed(
+                &mut candidate_graph,
+                server.object_store.chunk_store(),
+                scratch.path(),
+            ) {
+                return VerificationResult {
+                    ok: false,
+                    type_errors: vec![err],
+                    witness_results: Vec::new(),
+                    timings: VerificationTimings::default(),
+                    sandbox: None,
+                };
+            }
+            server.verify_lens_candidate_graph(
+                repo,
+                &candidate_graph,
+                witnesses,
+                patches,
+                effective_actor.as_deref(),
+                effective_cert.as_ref(),
+                &target_track,
+                options.fresh,
+            )
+        }));
+        let batch_ver = report
+            .components
+            .iter()
+            .find(|c| c.patch_ids.iter().any(|id| id == &dry_patch_id))
+            .and_then(|c| c.verification.clone());
+        if let Some(ver) = batch_ver {
+            verified_any = true;
+            merge_verification_result(&mut combined_verification, ver);
+        }
         match LensPatchOutcome::from_solve_report(&dry_patch_id, &report, &dry_repo.graph) {
+            LensPatchOutcome::Landed { .. } => {
+                let _ = relink_advanced_frontier_on_repo(
+                    &server.registry,
+                    &mut dry_repo,
+                    std::slice::from_ref(&dry_patch),
+                )?;
+            }
             LensPatchOutcome::Superposition { superpositions, .. } => {
                 for sup in superpositions {
                     if !existing_sup_nodes.contains(&sup.node_id)
@@ -2901,12 +3366,17 @@ pub fn dry_check_human_lens(
                     &mut causal_conflicts,
                     &read_dep_only_nodes,
                     &static_assumed_nodes,
-                    batch_base_graph,
+                    Some(batch_base_graph),
                 );
                 for cc in causal_conflicts {
                     if cc.patch_id == dry_patch_id {
                         prospective_causal.push(cc);
                     }
+                }
+                if report.advanced_patch_ids.is_empty() {
+                    dry_repo = repo_before;
+                } else {
+                    dry_repo.withdraw_patch(&dry_patch_id);
                 }
             }
             LensPatchOutcome::StructuralConflict {
@@ -2914,10 +3384,35 @@ pub fn dry_check_human_lens(
                 ..
             } => {
                 structural.extend(structural_conflicts);
+                if report.advanced_patch_ids.is_empty() {
+                    dry_repo = repo_before;
+                } else {
+                    dry_repo.withdraw_patch(&dry_patch_id);
+                }
             }
-            LensPatchOutcome::Landed { .. }
-            | LensPatchOutcome::NoOp { .. }
-            | LensPatchOutcome::VerificationFailed { .. } => {}
+            LensPatchOutcome::VerificationFailed {
+                type_errors,
+                witness_results,
+                detail,
+                ..
+            } => {
+                combined_verification.ok = false;
+                if !verified_any {
+                    combined_verification.type_errors.extend(type_errors);
+                    combined_verification.witness_results.extend(witness_results);
+                    if combined_verification.type_errors.is_empty() {
+                        if let Some(d) = detail {
+                            combined_verification.type_errors.push(d);
+                        }
+                    }
+                }
+                if report.advanced_patch_ids.is_empty() {
+                    dry_repo = repo_before;
+                } else {
+                    dry_repo.withdraw_patch(&dry_patch_id);
+                }
+            }
+            LensPatchOutcome::NoOp { .. } => {}
         }
     }
 
@@ -2935,7 +3430,19 @@ pub fn dry_check_human_lens(
 
     let prospective_superpositions: Vec<SuperpositionDetail> =
         prospective_sups.into_values().collect();
-    let ok = verification.ok
+    let status = super::super::deps::diagnostic(&combined_verification.type_errors);
+    let candidate = server
+        .candidate_fingerprint(
+            manifest.base_frontier,
+            live_frontier.clone(),
+            target_track,
+            dry_actor.to_owned(),
+            &dry_repo.graph,
+            &checked_patches,
+            options.fresh,
+        )
+        .ok();
+    let ok = combined_verification.ok
         && prospective_superpositions.is_empty()
         && active_superpositions.is_empty()
         && prospective_causal.is_empty()
@@ -2947,16 +3454,20 @@ pub fn dry_check_human_lens(
         status,
         dry_run: true,
         checked_against_frontier: true,
-        frontier,
+        frontier: live_frontier,
         working_base,
         drift,
         clean: processed.is_empty(),
         files: processed,
-        verification,
+        verification: combined_verification,
         prospective_superpositions,
         active_superpositions,
         prospective_causal_conflicts: prospective_causal,
         active_causal_conflicts,
         structural_conflicts: structural,
+        policy_denial: None,
+        auth_decision: effective_actor.is_some().then_some(AuthDecision::Allowed),
+        candidate,
+        fresh: options.fresh,
     })
 }
