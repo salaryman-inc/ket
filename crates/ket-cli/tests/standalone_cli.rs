@@ -386,7 +386,7 @@ fn existing_stores_after_daemon_stop_and_stale_crash_metadata_run_standalone() {
 }
 
 #[test]
-fn active_and_dormant_daemon_owners_are_respected_by_all_commands() {
+fn active_daemon_owner_is_respected_by_all_commands() {
     let repo = IsolatedRepo::new();
     let fs_remote = repo.root.parent().unwrap().join("active-remote");
     repo.ok(
@@ -448,7 +448,7 @@ fn active_and_dormant_daemon_owners_are_respected_by_all_commands() {
             "daemon",
             "start",
             "--workspace-unload-secs",
-            "1",
+            "0",
             "--idle-timeout-secs",
             "120",
         ],
@@ -556,10 +556,28 @@ fn active_and_dormant_daemon_owners_are_respected_by_all_commands() {
     let watch_sync = repo.ok(&agent_lens, &["watch", "--once", "--sync"]);
     assert!(watch_sync.contains("Synced F3"), "{watch_sync}");
     assert_eq!(repo.descriptor()["pid"], pid);
+}
 
-    let dormant_deadline = Instant::now() + Duration::from_secs(10);
-    let mut dormant = false;
-    while Instant::now() < dormant_deadline {
+#[test]
+fn landing_wakes_the_same_dormant_daemon() {
+    let repo = IsolatedRepo::new();
+    repo.ok(
+        &repo.root,
+        &[
+            "daemon",
+            "start",
+            "--workspace-unload-secs",
+            "1",
+            "--idle-timeout-secs",
+            "120",
+        ],
+    );
+    let desc = repo.descriptor();
+    let pid = desc["pid"].clone();
+    let addr = desc["addr"].as_str().unwrap().to_owned();
+    let token = desc["token"].as_str().unwrap().to_owned();
+
+    let lifecycle = || {
         let metrics: Value = ureq::get(format!("{addr}/api/metrics"))
             .header("Authorization", format!("Bearer {token}"))
             .call()
@@ -567,7 +585,12 @@ fn active_and_dormant_daemon_owners_are_respected_by_all_commands() {
             .body_mut()
             .read_json()
             .unwrap();
-        if metrics["workspaceLifecycle"]["state"] == "dormant" {
+        metrics["workspaceLifecycle"].clone()
+    };
+    let dormant_deadline = Instant::now() + Duration::from_secs(10);
+    let mut dormant = false;
+    while Instant::now() < dormant_deadline {
+        if lifecycle()["state"] == "dormant" {
             dormant = true;
             break;
         }
@@ -580,8 +603,9 @@ fn active_and_dormant_daemon_owners_are_respected_by_all_commands() {
         "def price(x):\n    return x + 13\n",
     )
     .unwrap();
-    assert!(repo.ok(&repo.root, &["land"]).contains("-> F4"));
+    assert!(repo.ok(&repo.root, &["land"]).contains("-> F1"));
     assert_eq!(repo.descriptor()["pid"], pid);
+    assert_eq!(lifecycle()["wakeCount"], 1);
 }
 
 fn spawn_503_ping_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
