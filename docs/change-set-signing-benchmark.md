@@ -2,7 +2,13 @@
 
 This document accompanies issue [#388](https://github.com/salaryman-inc/ket/issues/388) ("Measure change-set signing savings across agent workflows and update history budgets"). It defines the isolated measurement harness (`ket bench --suite change-set-signing` and `benchmarks/change-set-signing/`), aligns exact wire/compacted encoding to `#387` (`ket-change-set-v1`, commit `d6848f3:docs/change-sets/spec-v1.md` and `docs/change-sets/vectors/v1/vectors.json`), explicitly accounts for **Base64 wire/JSONL vs raw-signature `KETL2` compacted storage**, separates **measured** from **modeled** outputs and **representative fixtures** from **opt-in dogfooding**, and evaluates `#377`'s successor budgets without editing the frozen `v1.json` contract.
 
-> **Measurement Status:** This commit delivers the `#387`-aligned runnable isolated harness, deterministic PR CI accounting/correctness/vector-parity tests, and budget evaluation framework. Isolated release measurements on an idle host are intentionally deferred to a dedicated measurement run (no timed measurements were recorded under concurrent builds, and no `#377` limits are modified in this change).
+## Release results
+
+The [report](../benchmarks/change-set-signing/results/report.md), [raw measurements](../benchmarks/change-set-signing/results/bench.json) and [budget checks](../benchmarks/change-set-signing/results/eval.json) cover ten landings per patch count and five rounds per workflow on Linux with a pinned release worker. The run used synthetic repositories and no concurrent builds. Timing comes from one run and should be treated as indicative.
+
+Compacted storage increased by 5.7% for singletons and fell by 77.9%, 88.5%, 93.8% and 98.0% at 5, 10, 20 and 100 patches respectively. Five was the smallest tested group with savings. The break-even estimate for smaller groups is modeled. The compacted single-author envelope averaged 4,883–4,885 bytes across each set of ten landings. The Base64 append format averaged 7,532–7,538 bytes per envelope and exceeded the 6 KiB ceiling. Keep the current budgets until the storage representation and rollout gates are reviewed.
+
+The mixed workflow reopens the workspace and syncs the human lens after each MCP edit. A resident workspace produced a second-round conflict tracked in [#507](https://github.com/salaryman-inc/ket/issues/507). The service comparison uses the existing managed daemon. Its transport omits evidence counts ([#506](https://github.com/salaryman-inc/ket/issues/506)), so the wall-clock difference cannot establish reuse. Standalone and foreground MCP both reported reuse. The service results do not measure the proposed per-user runtime.
 
 ## 1. Design Principles & Non-Goals
 
