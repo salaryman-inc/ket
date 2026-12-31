@@ -47,6 +47,10 @@ pub fn deserialize_metadata<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(MetadataVisitor)
 }
 
+/// Canonical `CausalPatch.metadata` key binding a patch to a client operation ID
+/// for cross-process idempotency and uncertain-submission reconciliation.
+pub const OPERATION_ID_METADATA_KEY: &str = "ket.operationId";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchCorrelation {
@@ -64,7 +68,41 @@ pub struct PatchCorrelation {
 
 impl PatchCorrelation {
     pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
-        Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))
+        let mut corr =
+            Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))?;
+        if let Some(op_id) = args["operationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            corr.attach_operation_id(op_id)?;
+        }
+        Ok(corr)
+    }
+
+    pub fn attach_operation_id(&mut self, operation_id: &str) -> Result<(), String> {
+        let trimmed = operation_id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 200
+            || trimmed.chars().any(char::is_control)
+            || trimmed != operation_id
+        {
+            return Err(
+                "operationId must be 1–200 characters without leading/trailing whitespace or control characters"
+                    .into(),
+            );
+        }
+        if let Some(existing) = self.metadata.get(OPERATION_ID_METADATA_KEY) {
+            if existing != operation_id {
+                return Err(format!(
+                    "Conflicting operationId: metadata has '{existing}', argument has '{operation_id}'"
+                ));
+            }
+            return Ok(());
+        }
+        self.metadata
+            .insert(OPERATION_ID_METADATA_KEY.to_owned(), operation_id.to_owned());
+        validate_metadata(&self.metadata)
     }
 }
 

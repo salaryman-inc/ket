@@ -243,7 +243,7 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
     let push_res = remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
     assert!(push_res.new_entries > 0);
 
-    let private = ws.create_private_lens(
+    let create_draft = |ws: &mut KetWorkspaceServer| ws.create_private_lens(
         "ket-tenant-v1:acme/vault",
         &alice_kp,
         &[alice_enc.public_only()],
@@ -253,7 +253,15 @@ fn ket_server_enforces_read_filtering_on_sync_mcp_and_sse() {
             intent: "confidential-rationale".into(),
             changes: vec![json!({"file":"public_api.ts","code":"export function publicGreet(): string { return 'private-replacement'; }"})],
         },
-    ).unwrap();
+    );
+    let Err(denial) = create_draft(&mut ws) else {
+        panic!("opaque reads must prevent public edits");
+    };
+    assert!(denial.contains("information_flow_violation"), "{denial}");
+    assert!(!denial.contains(&opaque_node_id));
+    drop(ws);
+    let mut ws = open_workspace(ws_dir.path());
+    let private = create_draft(&mut ws).unwrap();
     remote::sync_private_lenses(&repo_url, &alice_auth, Some(&private)).unwrap();
     let assert_private_absent = |wire: &str| {
         for marker in [

@@ -430,13 +430,19 @@ impl KetWorkspaceServer {
     }
 
     pub(super) fn local_deps_allowed(&self, actor: Option<&str>) -> bool {
+        self.local_deps_allowed_with_cert(actor, None)
+    }
+
+    pub(super) fn local_deps_allowed_with_cert(
+        &self,
+        actor: Option<&str>,
+        cert: Option<&ket_crypto::ShortLivedCert>,
+    ) -> bool {
+        let cert_val = cert.map_or(Value::Null, |c| json!(c));
         self.local_signer()
             .ok()
             .filter(|key| actor.is_none_or(|id| id == key.actor_id))
-            .and_then(|key| {
-                self.resolve_actor_authority(&key.actor_id, &Value::Null)
-                    .ok()
-            })
+            .and_then(|key| self.resolve_actor_authority(&key.actor_id, &cert_val).ok())
             .is_some_and(|(_, p)| p.policy.allow_new_network_effect)
     }
 

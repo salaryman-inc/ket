@@ -454,3 +454,94 @@ fn sandboxed_rust_large_batch_stays_within_tight_memory_limit() {
         "cross-chunk Rust reference from final file to first file must resolve"
     );
 }
+
+#[test]
+fn oversized_rust_projection_over_two_mib_streams_losslessly() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir(&src_dir).unwrap();
+
+    let payload = "rust_intrinsic_payload_\"quoted\"_日本語_".repeat(48);
+    let mut source = String::with_capacity(2_700_000);
+    for i in 0..1_350 {
+        let _ = writeln!(
+            source,
+            "pub fn intrinsic_{i:04}() -> &'static str {{ \"{payload}\" }}"
+        );
+    }
+    let _ = writeln!(
+        source,
+        "pub fn intrinsic_entry() -> &'static str {{ intrinsic_0000() }}"
+    );
+    assert!(
+        source.len() > ket_lang::DEFAULT_MAX_OUTPUT_BYTES + 256 * 1024,
+        "fixture must exceed 2 MiB default plugin response limit ({} bytes)",
+        source.len()
+    );
+    std::fs::write(src_dir.join("large_generated.rs"), &source).unwrap();
+
+    let rs = official_adapter_with_policy("rs", "rust", &[".rs"], SandboxPolicy::default());
+    let graph = rs.ingest(dir.path()).unwrap().graph;
+
+    let projected_first = rs.project(&graph).unwrap();
+    let projected_second = rs.project(&graph).unwrap();
+    assert_eq!(
+        projected_first, projected_second,
+        "streamed >2 MiB Rust projection must be deterministic"
+    );
+    assert_eq!(projected_first.len(), 1);
+    assert_eq!(
+        projected_first[0].file_path.as_deref(),
+        Some("src/large_generated.rs")
+    );
+    assert!(
+        projected_first[0].code.len() > ket_lang::DEFAULT_MAX_OUTPUT_BYTES,
+        "projected Rust source must remain >2 MiB"
+    );
+    assert_eq!(projected_first[0].code, source);
+}
+
+#[test]
+fn oversized_projection_paginates_and_chunks_within_tight_output_limit() {
+    let policy = SandboxPolicy::default().with_max_output_bytes(16 * 1024);
+
+    let rs_dir = tempfile::tempdir().unwrap();
+    let mut large_rust_source = String::new();
+    let pad = "r".repeat(2_000);
+    for i in 0..30 {
+        let _ = writeln!(
+            large_rust_source,
+            "pub fn big_{i:02}() -> &'static str {{ \"{pad}\" }}"
+        );
+    }
+    std::fs::write(rs_dir.path().join("big.rs"), &large_rust_source).unwrap();
+    for i in 0..6 {
+        let small = format!("pub fn small_{i}() -> &'static str {{ \"{}\" }}\n", "s".repeat(5_000));
+        std::fs::write(rs_dir.path().join(format!("small_{i}.rs")), small).unwrap();
+    }
+    let rs = official_adapter_with_policy("rs", "rust", &[".rs"], policy.clone());
+    let rs_graph = rs.ingest(rs_dir.path()).unwrap().graph;
+    let rs_proj = rs.project(&rs_graph).unwrap();
+    assert_eq!(rs_proj.len(), 7);
+    let projected_big = rs_proj
+        .iter()
+        .find(|m| m.file_path.as_deref() == Some("big.rs"))
+        .unwrap();
+    assert_eq!(projected_big.code, large_rust_source);
+
+    let ts_dir = tempfile::tempdir().unwrap();
+    let mut large_ts_source = String::new();
+    let ts_pad = "t".repeat(2_000);
+    for i in 0..25 {
+        let _ = writeln!(
+            large_ts_source,
+            "export function bigTs{i:02}() {{ return '{ts_pad}'; }}"
+        );
+    }
+    std::fs::write(ts_dir.path().join("big.ts"), &large_ts_source).unwrap();
+    let ts = official_adapter_with_policy("ts", "ts", &[".ts"], policy);
+    let ts_graph = ts.ingest(ts_dir.path()).unwrap().graph;
+    let ts_proj = ts.project(&ts_graph).unwrap();
+    assert_eq!(ts_proj.len(), 1);
+    assert_eq!(ts_proj[0].code, large_ts_source);
+}

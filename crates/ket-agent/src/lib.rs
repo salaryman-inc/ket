@@ -754,6 +754,42 @@ impl AgentSigner {
             }
             return Ok((response, timings));
         }
+        if request["method"] == "resources/read"
+            && request.pointer("/params/uri").and_then(Value::as_str) == Some("ket://drafts")
+        {
+            let mut force_full_cert = false;
+            for fallback_attempt in 0..=1 {
+                let (resp, used_ref, used_cert) = {
+                    let cred_start = Instant::now();
+                    let (active_cert, _gate) = self.credentials.pin_for_request()?;
+                    let params = &mut request["params"];
+                    if params.is_object() {
+                        params["actorId"] = json!(active_cert.actor_id);
+                        let used_ref =
+                            self.apply_credential_args(params, &active_cert, force_full_cert);
+                        timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                        let resp = timed_send(&request, &mut timings)?;
+                        (resp, used_ref, active_cert)
+                    } else {
+                        let resp = timed_send(&request, &mut timings)?;
+                        return Ok((resp, timings));
+                    }
+                };
+                if used_ref && fallback_attempt == 0 && response_needs_full_cert_fallback(&resp) {
+                    self.invalidate_confirmed_cert_ref();
+                    force_full_cert = true;
+                    timings.retries = timings.retries.saturating_add(1);
+                    continue;
+                }
+                if response_indicates_revocation(&resp) {
+                    self.clear_cache();
+                } else {
+                    self.confirm_cert_accepted(&used_cert, &resp);
+                }
+                return Ok((resp, timings));
+            }
+            return Err("Credential fallback exhausted".into());
+        }
         if request["method"] != "tools/call" {
             let resp = timed_send(&request, &mut timings)?;
             return Ok((resp, timings));

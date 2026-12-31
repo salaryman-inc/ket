@@ -171,7 +171,12 @@ Use `--webhook-url` (and optional `--webhook-secret` or `KET_WEBHOOK_SECRET`) to
 
 ### Check a project
 
-Run `ket check <project-dir>` from a trusted checkout after installing its dependencies. The command checks a fresh projection of the directory. The daemon uses the same verifiers for proposed changes in `ket_check` and `ket_land`. Project build scripts and toolchains can execute code with your permissions.
+`ket check` is the sole dry-run command (`ket land` has no dry-run alias). Inside an initialized lens, `ket check [dir]` plans only changed paths, runs the exact same authority/policy preflight, conflict solver, and required verifiers on the reconciled candidate that `ket land` would submit at the same Frontier under the same actor and options (`--actor`, `--cert-file`, `--key-file`, `--goal`, `--session`, `--meta`), without signing or mutating history, Frontier, lens metadata, or working files.
+
+- Pass `--local` (or the legacy compatibility alias `--no-against-frontier`) to verify local working files without Frontier reconciliation.
+- `--against-frontier` remains supported as a compatibility flag and is the default inside an initialized lens.
+- Pass `--fresh` to `ket check` or `ket land` (or `fresh: true` in MCP `ket_check` / `ket_land`) to bypass cached verification results and rerun all required checks from scratch.
+- Outside an initialized Ket workspace, `ket check <project-dir>` verifies a fresh projection of the directory from a trusted checkout after installing its dependencies. The engine uses the same verifiers for CLI `ket check`/`ket land` and MCP `ket_check`/`ket_land`. Project build scripts and toolchains can execute code with your permissions.
 
 - TypeScript and Svelte scripts use the project's `tsconfig.json` and linked `node_modules`. ket prefers the installed TypeScript compiler. Set `KET_TSC_CMD` to override it.
 - Rust projects run `cargo check --workspace` with `--locked` when a lockfile exists. Standalone Rust fixtures still use `rustc`.
@@ -360,7 +365,7 @@ Ket syncs sibling temporary files before replacing state and syncs parent direct
 ## Working with ket
 
 - **Run a swarm.** The [pure MCP example](examples/pure-agent-swarm/) runs parallel agents, resolves a collision and verifies automatic Proposal integration with `examples/pure-agent-swarm/run --mock`.
-- **Connect an agent.** Use `ket serve <src-dir> --profile agent` over stdio or connect to the daemon at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers resource subscriptions, local signing with `ket agent-proxy`, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_read`, `ket_check`, `ket_land`, and `ket_resolve`.
+- **Connect an agent.** Use `ket agent-proxy --profile agent --cert <cert> --key <key>` or `ket serve <src-dir> --profile agent` over foreground stdio with no background HTTP daemon, or connect to an explicitly started daemon at `/mcp` with Streamable HTTP. [The agent guide](AGENTS-MCP.md) covers foreground stdio sessions, recoverable drafts (`ket://drafts`), cancellation, resource subscriptions, local signing, and the Rust and TypeScript clients. The agent profile lists `ket_explore`, `ket_search`, `ket_read`, `ket_changes`, `ket_check`, `ket_land`, and `ket_resolve`.
 - **Polyglot & Tauri-aware.** ket unifies TypeScript/TSX (Next.js App Router directives, `tsconfig.json` paths, opaque assets), Rust (`#[tauri::command]` + `rustc` witness runner), Svelte SFC (lossless markup & `<style>` CST), and Python into one semantic graph — catching cross-language Rust ↔ Svelte IPC breaks before `cargo tauri build`.
 - **Review changes together.** Auto-rebasing Proposals (`proposal:<slug>`) request integration into a destination Track, refresh automatically when that Track advances, emit vendor-neutral lifecycle webhooks (`--webhook-url`) and versioned `KetEvent` SSE updates (`proposal.*`, including `proposal.integrated`), and integrate cleanly once approved and verified.
 - **Manage access.** [Keys and certificates](ACCESS.md) covers user-scoped private keys, actor enrollment, short-lived agent certificates, revocation and policy gates.

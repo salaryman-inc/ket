@@ -25,6 +25,12 @@ fn idle_timeout() -> Duration {
 /// cannot exhaust host memory across `plugin/parse_next` pages.
 pub(crate) const MAX_STREAMED_NODE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Hard ceiling for reassembling streamed projection pages so a misbehaving plugin
+/// cannot exhaust host memory across `plugin/project_next` pages.
+pub(crate) const MAX_STREAMED_PROJECTED_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_STREAMED_PROJECT_PAGES: usize = 4096;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StagedFilePayload<'a> {
@@ -332,16 +338,43 @@ impl Session {
                     .collect::<Vec<_>>()
             })
         });
-        let mut result = worker.reply(&request, policy, start).map_err(|err| {
-            if let Some(paths) = file_paths.as_deref() {
-                annotate_file_error(err, paths)
+        let project_targets = (method == "plugin/project_files").then(|| {
+            if let Some(arr) = params["modules"].as_array() {
+                arr.iter()
+                    .map(|m| m.as_str().unwrap_or("<unknown>").to_owned())
+                    .collect::<Vec<_>>()
+            } else if let Some(arr) = params["files"].as_array() {
+                arr.iter()
+                    .map(|f| {
+                        f["filePath"]
+                            .as_str()
+                            .or_else(|| f["module"].as_str())
+                            .unwrap_or("<unknown>")
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>()
             } else {
-                err
+                Vec::new()
             }
-        })?;
+        });
+        let (mut result, first_len) =
+            worker.reply_with_len(&request, policy, start).map_err(|err| {
+                if let Some(paths) = file_paths.as_deref() {
+                    annotate_file_error(err, paths)
+                } else if let Some(targets) = project_targets.as_deref() {
+                    annotate_project_error(err, targets)
+                } else {
+                    err
+                }
+            })?;
         if method == "plugin/parse_files" && needs_parse_reassembly(&result) {
             let paths = file_paths.as_deref().ok_or("Missing input files")?;
             let files = collect_parse_pages(&mut worker, result, paths, policy)?;
+            result = json!({"files": files});
+        } else if method == "plugin/project_files" && needs_project_reassembly(&result) {
+            let targets = project_targets.as_deref().unwrap_or(&[]);
+            let files =
+                collect_project_pages(&mut worker, result, first_len, targets, policy, start)?;
             result = json!({"files": files});
         }
         worker.last = Instant::now();
@@ -692,6 +725,202 @@ fn annotate_file_error(err: String, paths: &[String]) -> String {
         }
         _ => err,
     }
+}
+
+fn annotate_project_error(err: String, targets: &[String]) -> String {
+    match targets {
+        [only] if !err.contains(only.as_str()) => format!("{err} (module '{only}')"),
+        [first, .., last] if !err.contains(first.as_str()) => format!(
+            "{err} (batch of {} modules: '{first}' .. '{last}')",
+            targets.len()
+        ),
+        _ => err,
+    }
+}
+
+fn needs_project_reassembly(result: &Value) -> bool {
+    result.get("fileChunk").is_some_and(|v| !v.is_null())
+        || result
+            .get("more")
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+fn collect_project_pages(
+    worker: &mut Worker,
+    mut result: Value,
+    mut page_raw_len: usize,
+    targets: &[String],
+    policy: &SandboxPolicy,
+    start: Instant,
+) -> Result<Vec<Value>, String> {
+    let max_files = targets.len();
+    let mut files = Vec::new();
+    let mut active_file: Option<Vec<u8>> = None;
+    let mut total_streamed_bytes = 0usize;
+    let mut pages = 0usize;
+
+    loop {
+        pages += 1;
+        if pages > MAX_STREAMED_PROJECT_PAGES {
+            return Err(annotate_project_error(
+                format!(
+                    "Oversized plugin response: projection exceeded {MAX_STREAMED_PROJECT_PAGES} continuation pages"
+                ),
+                targets,
+            ));
+        }
+        let more = match result.get("more") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(annotate_project_error(
+                    "Invalid projection page: non-boolean more flag".into(),
+                    targets,
+                ));
+            }
+        };
+
+        if let Some(chunk) = result.get("fileChunk").filter(|v| !v.is_null()) {
+            if result
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return Err(annotate_project_error(
+                    "Invalid projection page: mixed fileChunk and files".into(),
+                    targets,
+                ));
+            }
+            if files.len() >= max_files {
+                return Err(annotate_project_error(
+                    "Invalid projection page: too many projected files".into(),
+                    targets,
+                ));
+            }
+            if chunk["encoding"].as_str() != Some("base64") {
+                return Err(annotate_project_error(
+                    "Invalid projection page: unsupported fileChunk encoding".into(),
+                    targets,
+                ));
+            }
+            let data = chunk["data"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    annotate_project_error("Invalid projection page: empty fileChunk".into(), targets)
+                })?;
+            let done = chunk["done"].as_bool().ok_or_else(|| {
+                annotate_project_error(
+                    "Invalid projection page: missing fileChunk done flag".into(),
+                    targets,
+                )
+            })?;
+            let decoded = BASE64_STANDARD.decode(data).map_err(|e| {
+                annotate_project_error(
+                    format!("Invalid projection page: malformed base64 fileChunk: {e}"),
+                    targets,
+                )
+            })?;
+            if decoded.is_empty() {
+                return Err(annotate_project_error(
+                    "Invalid projection page: empty decoded fileChunk".into(),
+                    targets,
+                ));
+            }
+            total_streamed_bytes = total_streamed_bytes.saturating_add(decoded.len());
+            if total_streamed_bytes > MAX_STREAMED_PROJECTED_BYTES {
+                return Err(annotate_project_error(
+                    format!(
+                        "Oversized plugin response: projected output exceeded {MAX_STREAMED_PROJECTED_BYTES}-byte streamed limit"
+                    ),
+                    targets,
+                ));
+            }
+            let buf = active_file.get_or_insert_with(Vec::new);
+            buf.extend_from_slice(&decoded);
+            if done {
+                let raw = active_file.take().expect("active file present");
+                let file: Value = serde_json::from_slice(&raw).map_err(|e| {
+                    annotate_project_error(
+                        format!("Invalid projection page: malformed streamed projection JSON: {e}"),
+                        targets,
+                    )
+                })?;
+                if !file.is_object() {
+                    return Err(annotate_project_error(
+                        "Invalid projection page: streamed projection entry must be an object"
+                            .into(),
+                        targets,
+                    ));
+                }
+                files.push(file);
+            } else if !more {
+                return Err(annotate_project_error(
+                    "Invalid projection page: truncated streamed projection".into(),
+                    targets,
+                ));
+            }
+        } else {
+            if active_file.is_some() {
+                return Err(annotate_project_error(
+                    "Invalid projection page: expected fileChunk continuation".into(),
+                    targets,
+                ));
+            }
+            let page = result["files"].as_array_mut().ok_or_else(|| {
+                annotate_project_error("Invalid projection page".into(), targets)
+            })?;
+            if page.is_empty() {
+                if files.is_empty() && !more {
+                    break;
+                }
+                return Err(annotate_project_error(
+                    "Invalid projection page: no forward progress".into(),
+                    targets,
+                ));
+            }
+            if files.len().saturating_add(page.len()) > max_files {
+                return Err(annotate_project_error(
+                    "Invalid projection page: too many projected files".into(),
+                    targets,
+                ));
+            }
+            total_streamed_bytes = total_streamed_bytes.saturating_add(page_raw_len);
+            if total_streamed_bytes > MAX_STREAMED_PROJECTED_BYTES {
+                return Err(annotate_project_error(
+                    format!(
+                        "Oversized plugin response: projected output exceeded {MAX_STREAMED_PROJECTED_BYTES}-byte streamed limit"
+                    ),
+                    targets,
+                ));
+            }
+            files.append(page);
+        }
+
+        if !more {
+            break;
+        }
+        worker.sequence += 1;
+        let next = json!({
+            "jsonrpc": "2.0",
+            "id": worker.sequence,
+            "method": "plugin/project_next",
+            "params": {}
+        });
+        let (next_val, next_len) = worker
+            .reply_with_len(&next, policy, start)
+            .map_err(|err| annotate_project_error(err, targets))?;
+        result = next_val;
+        page_raw_len = next_len;
+    }
+
+    if active_file.is_some() {
+        return Err(annotate_project_error(
+            "Invalid projection page: truncated streamed projection".into(),
+            targets,
+        ));
+    }
+    Ok(files)
 }
 
 fn needs_parse_reassembly(result: &Value) -> bool {
@@ -1194,6 +1423,16 @@ impl Worker {
         policy: &SandboxPolicy,
         start: Instant,
     ) -> Result<Value, String> {
+        self.reply_with_len(request, policy, start)
+            .map(|(value, _)| value)
+    }
+
+    fn reply_with_len(
+        &mut self,
+        request: &Value,
+        policy: &SandboxPolicy,
+        start: Instant,
+    ) -> Result<(Value, usize), String> {
         let line = request.to_string();
         let response = self
             .child
@@ -1205,10 +1444,10 @@ impl Worker {
                     err
                 }
             })?;
-        if response.len() > policy.max_output_bytes {
+        let response_len = response.len();
+        if response_len > policy.max_output_bytes {
             return Err(format!(
-                "Oversized plugin response ({} bytes > {} byte limit)",
-                response.len(),
+                "Oversized plugin response ({response_len} bytes > {} byte limit)",
                 policy.max_output_bytes
             ));
         }
@@ -1234,10 +1473,11 @@ impl Worker {
                 "Invalid or rejected plugin response for {method}: {detail}"
             ));
         }
-        envelope
+        let result = envelope
             .get_mut("result")
             .map(Value::take)
-            .ok_or_else(|| "Missing plugin result".into())
+            .ok_or_else(|| "Missing plugin result".to_string())?;
+        Ok((result, response_len))
     }
 }
 

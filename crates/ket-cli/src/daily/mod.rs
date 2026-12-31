@@ -193,6 +193,16 @@ pub(crate) fn discover_lens_cwd() -> Result<Option<DiscoveredLens>, String> {
     discover_lens_from(&cwd)
 }
 
+fn ensure_bound_store_available(path: &Path) -> Result<(), String> {
+    if !path.is_dir() || !is_ket_store_dir(path) {
+        return Err(format!(
+            "Backing .ket store at {} is unavailable (moved directory or disconnected drive). Reconnect the volume or pass --src/--store <path>.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the backing workspace `(source_dir, store_opt)` and active lens directory from
 /// explicit overrides, an enclosing `.ket-lens/manifest.json`, or an enclosing `.ket/` store.
 pub(crate) fn resolve_workspace_context(
@@ -221,6 +231,7 @@ pub(crate) fn resolve_workspace_context(
                     lens.lens_root.display()
                 )
             })?;
+        ensure_bound_store_available(store.as_deref().unwrap_or(&src))?;
         return Ok((src, store, lens.lens_root, Some(lens.manifest)));
     }
     if let Some(store) = explicit_store {
@@ -242,9 +253,79 @@ pub(crate) fn load_key_pair_from_file(path: &Path) -> Result<ActorKeyPair, Strin
     Ok(key)
 }
 
+pub(crate) fn load_actor_id_from_key_file(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
+    Ok(key.actor_id)
+}
+
 pub(crate) fn load_cert_from_file(path: &Path) -> Result<ShortLivedCert, String> {
     let raw = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
     serde_json::from_slice(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))
+}
+
+/// Resolve actor identity and optional certificate for non-signing `ket check` preflight
+/// using the same override priority as [`resolve_lens_credentials`], without ever requiring
+/// private signing key material.
+pub(crate) fn resolve_check_identity(
+    ws: &KetWorkspaceServer,
+    lens_root: Option<&Path>,
+    manifest: Option<&LocalLensManifest>,
+    explicit_actor: Option<&str>,
+    explicit_key_file: Option<&Path>,
+    explicit_cert_file: Option<&Path>,
+) -> Result<(Option<String>, Option<ShortLivedCert>), String> {
+    let mut key_actor: Option<String> = None;
+    let mut key_overridden = false;
+    if let Some(kp_path) = explicit_key_file {
+        if let Some(lr) = lens_root {
+            validate_external_key_path(kp_path, lr, &[&ws.source_dir, &ws.store_root])?;
+        }
+        key_actor = Some(load_actor_id_from_key_file(kp_path)?);
+        key_overridden = true;
+    } else if let Some(env_key) = std::env::var_os("KET_SIGNING_KEY") {
+        let kp_path = PathBuf::from(env_key);
+        key_actor = Some(load_actor_id_from_key_file(&kp_path)?);
+        key_overridden = true;
+    } else if let (Some(lr), Some(m)) = (lens_root, manifest) {
+        if let Some(ref kp_path) = m.key_file {
+            m.validate_bindings(lr, &[&ws.source_dir, &ws.store_root])?;
+            let id = load_actor_id_from_key_file(kp_path)?;
+            if let Some(ref bound_actor) = m.actor_id {
+                if bound_actor != &id {
+                    return Err(format!(
+                        "Lens manifest actorId '{bound_actor}' does not match keyFile actor '{id}'"
+                    ));
+                }
+            }
+            key_actor = Some(id);
+        }
+    }
+
+    let cert = if let Some(cp) = explicit_cert_file {
+        Some(load_cert_from_file(cp)?)
+    } else if !key_overridden {
+        manifest
+            .and_then(|m| m.cert_file.as_deref())
+            .map(load_cert_from_file)
+            .transpose()?
+    } else {
+        None
+    };
+
+    let actor_id = if let Some(actor) = explicit_actor {
+        Some(actor.to_owned())
+    } else if key_overridden {
+        key_actor
+    } else {
+        manifest
+            .and_then(|m| m.actor_id.clone())
+            .or(key_actor)
+            .or_else(|| cert.as_ref().map(|c| c.actor_id.clone()))
+            .or_else(|| signer(ws).ok().map(|kp| kp.actor_id))
+    };
+
+    Ok((actor_id, cert))
 }
 
 /// Resolve client signing key and optional certificate with override priority:
@@ -309,6 +390,7 @@ pub(super) fn work_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     if let Some(lens) = discover_lens_from(&cwd)? {
         if let Some(root) = lens.manifest.source_dir.or(lens.manifest.store_root) {
+            ensure_bound_store_available(&root)?;
             return Ok(root);
         }
     }

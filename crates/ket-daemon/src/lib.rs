@@ -75,6 +75,8 @@ pub use ket_workspace::{
     DecryptedGraphView, FileMetadataStamp, FrontierCheckpoint, GcCategory, GcCategoryBreakdown,
     GcCategorySummary, GcOptions, GcReport, GitExportOptions, GrantScopeReport,
     HostedWorkspaceEngine, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding,
+    CandidateScopeMode, LensCheckOptions, dry_check_human_lens_with_options,
+    CandidateFingerprint,
     LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
@@ -96,12 +98,15 @@ pub use ket_workspace::{
 #[allow(deprecated)]
 pub use ket_workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use server::{
-    serve_stdio, KetHttpDaemon, LifecycleClock, LifecycleEvaluation, ManualClock,
-    MemoryPressureSignal, SystemClock, WorkspaceLifecyclePolicy, WorkspaceLifecycleReport,
-    WorkspaceResidencyState, WorkspaceWakeHook, DEFAULT_MANAGED_IDLE_EXIT_SECS,
-    DEFAULT_MANAGED_PRESSURE_IDLE_SECS, DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS,
-    DEFAULT_MAX_UNLOAD_BACKOFF_SECS, DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
+    list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, serve_stdio,
+    ForegroundMcpSession, KetHttpDaemon, LifecycleClock, LifecycleEvaluation, ManualClock,
+    McpDraftRecord, McpDraftStatus, McpDraftView, MemoryPressureSignal, SystemClock,
+    WorkspaceLifecyclePolicy, WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
+    DEFAULT_MANAGED_IDLE_EXIT_SECS, DEFAULT_MANAGED_PRESSURE_IDLE_SECS,
+    DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS, DEFAULT_MAX_UNLOAD_BACKOFF_SECS,
+    DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
     DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
+    MCP_DRAFTS_SCHEMA_VERSION,
 };
 pub use workspace::{land_human_lens_with_daemon, land_human_lens_with_options};
 

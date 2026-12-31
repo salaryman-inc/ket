@@ -29,10 +29,11 @@ pub use drift::{
     ObservedUpstreamFrontier, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
 };
 pub use land::{
-    dry_check_human_lens, land_human_lens, land_human_lens_detailed,
-    land_human_lens_with_transport, CausalConflictDetail, LensCheckReport, LensLandOptions,
-    LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
+    dry_check_human_lens, dry_check_human_lens_with_options, land_human_lens,
+    land_human_lens_detailed, land_human_lens_with_transport,
+    CausalConflictDetail, LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus,
+    LensPatchOutcome, StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail,
 };
 pub use reads::{
     clear_lens_reads, load_lens_reads, record_lens_file_read, save_lens_reads, LensReadEntry,

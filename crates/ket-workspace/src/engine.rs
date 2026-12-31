@@ -70,6 +70,19 @@ pub trait WorkspaceSubmissionTransport {
         cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String>;
 
+    /// Submit a signed patch, rejecting unsupported fresh verification requests.
+    fn land_signed_patch_with_options(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchOutcome, String> {
+        if fresh {
+            return Err("This transport does not support fresh verification".into());
+        }
+        self.land_signed_patch(patch, cert)
+    }
+
     /// Invoke a workspace MCP tool by name with JSON arguments.
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String>;
 
@@ -296,7 +309,7 @@ impl WorkspaceReconciliationApi for KetWorkspaceServer {
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
-        self.land_signed_lens(patch, cert)
+        self.land_signed_lens_with_options(patch, cert, false)
     }
 
     fn refresh_active_superpositions(&mut self) -> Result<(), String> {

@@ -140,14 +140,6 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> 
     Ok(Some(client))
 }
 
-pub(super) fn local() -> Result<DaemonClient, String> {
-    let (src, root) = context()?;
-    if !root.join(".ket/config.json").is_file() {
-        return active_owner(&root)?.ok_or_else(|| "Run ket init first".into());
-    }
-    background(&src, &root, None)
-}
-
 /// Windows must inherit only the log and null handles. Inheriting the caller's
 /// capture pipes keeps CLI clients waiting for EOF until the daemon exits.
 fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<DaemonClient, String> {
