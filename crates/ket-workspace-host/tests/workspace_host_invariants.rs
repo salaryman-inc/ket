@@ -711,15 +711,12 @@ fn teardown_races_never_evict_active_lease_or_hand_out_unloaded_handle() {
     let options = LocalOpenOptions::default();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let active_workers = Arc::new(AtomicUsize::new(0));
-    let illegal_eviction = Arc::new(AtomicBool::new(false));
 
     let mut worker_threads = Vec::new();
     for worker_idx in 0..4 {
         let host = Arc::clone(&host);
         let store_id = store_id.clone();
         let options = options.clone();
-        let active_workers = Arc::clone(&active_workers);
         worker_threads.push(thread::spawn(move || {
             for iter in 0..35 {
                 let kind = match (worker_idx + iter) % 3 {
@@ -730,7 +727,6 @@ fn teardown_races_never_evict_active_lease_or_hand_out_unloaded_handle() {
                 let leased = host
                     .acquire_lease(&store_id, &options, kind, format!("w-{worker_idx}-{iter}"))
                     .expect("acquire lease during teardown race");
-                active_workers.fetch_add(1, Ordering::SeqCst);
                 let frontier = leased
                     .runtime()
                     .with_workspace(|ws| Ok(ws.repo.frontier_id()))
@@ -738,7 +734,8 @@ fn teardown_races_never_evict_active_lease_or_hand_out_unloaded_handle() {
                 assert_eq!(frontier, "F0");
                 assert!(host.is_resident(&store_id));
                 thread::yield_now();
-                active_workers.fetch_sub(1, Ordering::SeqCst);
+                assert!(host.unregister(&store_id).is_err());
+                assert!(host.is_resident(&store_id));
                 leased.release();
             }
         }));
@@ -749,23 +746,12 @@ fn teardown_races_never_evict_active_lease_or_hand_out_unloaded_handle() {
         let host = Arc::clone(&host);
         let store_id = store_id.clone();
         let stop = Arc::clone(&stop);
-        let active_workers = Arc::clone(&active_workers);
-        let illegal_eviction = Arc::clone(&illegal_eviction);
         let clock = Arc::clone(&clock);
         evictor_threads.push(thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 clock.advance(Duration::from_secs(2));
-                if host.try_unload(&store_id).is_ok()
-                    && !host.is_resident(&store_id)
-                    && active_workers.load(Ordering::SeqCst) > 0
-                    && host
-                        .telemetry_report()
-                        .slots
-                        .iter()
-                        .any(|s| s.store_id == store_id && s.leases.total > 0)
-                {
-                    illegal_eviction.store(true, Ordering::SeqCst);
-                }
+                let _ = host.try_unload(&store_id);
+                let _ = host.unregister(&store_id);
                 let _ = host.sweep_idle();
                 thread::yield_now();
             }
@@ -780,9 +766,7 @@ fn teardown_races_never_evict_active_lease_or_hand_out_unloaded_handle() {
         e.join().expect("evictor join");
     }
 
-    assert!(!illegal_eviction.load(Ordering::SeqCst));
-    host.try_unload(&store_id)
-        .expect("final unload succeeds once all workers release");
+    host.unregister(&store_id).expect("final unregister");
     assert_eq!(host.resident_count(), 0);
 }
 
