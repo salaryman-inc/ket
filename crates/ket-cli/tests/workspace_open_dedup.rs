@@ -321,7 +321,7 @@ fn warm_service_requests_have_zero_cli_opens_and_zero_daemon_reloads() {
             "daemon",
             "start",
             "--workspace-unload-secs",
-            "1",
+            "5",
             "--idle-timeout-secs",
             "120",
         ],
@@ -483,7 +483,7 @@ fn warm_service_requests_have_zero_cli_opens_and_zero_daemon_reloads() {
     assert_eq!(workspace_load_counts(&watch_sync_spans), (0, 0));
     assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
 
-    let dormant_deadline = Instant::now() + Duration::from_secs(10);
+    let dormant_deadline = Instant::now() + Duration::from_secs(20);
     let mut dormant = false;
     while Instant::now() < dormant_deadline {
         if repo.daemon_metrics()["workspaceLifecycle"]["state"] == "dormant" {

@@ -48,8 +48,11 @@ mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub use access::{policy_fingerprint, EffectivePolicy, ReadAuthoritySnapshot};
 pub use discovery::{
-    build_explore_direct, build_explore_response, effective_file_path, execute_search_with_index,
-    has_explore_options, node_kind_str, DirectExploreInput,
+    build_explore_base_status, build_explore_direct, build_explore_response,
+    build_status_response, effective_file_path, execute_search_with_index, has_explore_options,
+    has_status_options, node_kind_str,
+    DirectExploreInput, DirectStatusInput, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+    DEFAULT_STATUS_NODE_LIMIT, MAX_STATUS_NODE_LIMIT,
 };
 pub use search_index::SearchIndexCache;
 pub use read::{
@@ -9018,7 +9021,7 @@ impl KetWorkspaceServer {
 
     pub fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
-            "ket_status" | "ket_explore" => {
+            "ket_status" => {
                 let actor_policy = if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
@@ -9034,7 +9037,51 @@ impl KetWorkspaceServer {
                 } else {
                     None
                 };
-                if name == "ket_explore" && discovery::has_explore_options(args) {
+                let frontier = self.repo.frontier_id();
+                let pending_patch_ids: Vec<String> = self
+                    .repo
+                    .pending_patches
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                let quarantined_patches = json!(self.quarantined_patches);
+                let log_integrity = json!(self.log.verify_integrity(Some(&self.keys)));
+                let secret_audit = self.audit_secrets().ok().map(|a| json!(a));
+                let discovered = self.discovered_witnesses_cached()?;
+                let input = discovery::DirectStatusInput {
+                    frontier: &frontier,
+                    graph: &self.repo.graph,
+                    pending_patch_ids: &pending_patch_ids,
+                    quarantined_patches: &quarantined_patches,
+                    active_superpositions: &self.repo.active_superpositions,
+                    active_causal_conflicts: &self.repo.active_causal_conflicts,
+                    log_integrity: &log_integrity,
+                    finality: &self.finality,
+                    secret_audit: secret_audit.as_ref(),
+                    registered_witnesses: RegisteredWitnesses::Index(
+                        &self.repo.registered_witnesses,
+                    ),
+                    discovered_witnesses: Some(discovered.as_ref()),
+                };
+                discovery::build_status_response(&input, actor_policy.as_ref(), args)
+            }
+            "ket_explore" => {
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                if discovery::has_explore_options(args) {
                     let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
                     let discovered = if summary_only {
                         Some(self.discovered_witnesses_cached()?)
@@ -9151,27 +9198,21 @@ impl KetWorkspaceServer {
                     "testWitnesses": self.discovered_witnesses_cached()?
                         .expand_status_json(&self.repo.graph),
                 });
-                if name == "ket_explore" {
-                    let mut result = discovery::build_explore_response(
-                        &raw,
-                        &self.repo.graph,
-                        &self.repo.active_superpositions,
-                        &self.finality,
-                        actor_policy.as_ref(),
-                        args,
-                    )?;
-                    add_goals(
-                        &mut result,
-                        &json!(self.goal_views(None, None)),
-                        actor_policy.as_ref(),
-                        args,
-                    );
-                    return Ok(result);
-                }
-                Ok(match actor_policy {
-                    Some(ref pol) => filter_status_payload_for_policy(&raw, &self.repo.graph, pol),
-                    None => raw,
-                })
+                let mut result = discovery::build_explore_response(
+                    &raw,
+                    &self.repo.graph,
+                    &self.repo.active_superpositions,
+                    &self.finality,
+                    actor_policy.as_ref(),
+                    args,
+                )?;
+                add_goals(
+                    &mut result,
+                    &json!(self.goal_views(None, None)),
+                    actor_policy.as_ref(),
+                    args,
+                );
+                Ok(result)
             }
             "ket_search" => {
                 let access_start = Instant::now();

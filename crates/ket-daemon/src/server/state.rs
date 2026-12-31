@@ -15,7 +15,7 @@ use crate::workspace::{
     build_explore_direct, build_explore_response, build_next_lens_patch, check_lens_edit_offline,
     check_tool_profile, compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
     ensure_in_place_lens, evaluate_lens_check_edit, execute_search_with_index,
-    filter_status_payload_for_policy, format_superpositions_for_mcp, has_explore_options,
+    build_explore_base_status, build_status_response, format_superpositions_for_mcp, has_explore_options,
     human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
     reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
     render_safe_node_code, replay_frontier_graph_readonly, sync_human_lens, unix_now_secs,
@@ -25,7 +25,7 @@ use crate::workspace::{
     LensCheckEditReport, LensCheckEditRequest, LensLock, LensPatchOutcome, McpProfile,
     NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck, ReadAuthoritySnapshot,
     ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache, WorkspaceDirFingerprint,
-    WorkspaceOpenSpec,
+    WorkspaceOpenSpec, DirectStatusInput, has_status_options, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
     event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
@@ -333,7 +333,6 @@ pub(super) struct Snapshot {
     quarantined_patches: Value,
     log_integrity: Value,
     secret_audit: Value,
-    registered_witnesses: Value,
     registry: Arc<LanguageRegistry>,
     historical_witnesses: Mutex<BoundedArcLru<String, DiscoveredWitnessIndex>>,
     pub(super) releases: crate::releases::Releases,
@@ -722,12 +721,6 @@ impl Snapshot {
         let quarantined_patches = json!(ws.quarantined_patches);
         let log_integrity = json!(ws.log.verify_integrity(Some(&ws.keys)));
         let secret_audit = json!(ws.audit_secrets().ok());
-        let registered_witnesses = json!(ws
-            .repo
-            .registered_witnesses
-            .iter()
-            .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
-            .collect::<Vec<_>>());
         let budgets = ws.cache_budgets();
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
@@ -738,7 +731,6 @@ impl Snapshot {
             quarantined_patches,
             log_integrity,
             secret_audit,
-            registered_witnesses,
             registry: Arc::clone(&ws.registry),
             historical_witnesses: Mutex::new(BoundedArcLru::new(budgets.witness_snapshot_bytes)),
             releases: ws.releases.clone(),
@@ -820,6 +812,52 @@ impl Snapshot {
             .set_max_bytes(budgets.witness_snapshot_bytes);
     }
 
+    fn with_status_input<R>(&self, f: impl FnOnce(&DirectStatusInput<'_>) -> R) -> R {
+        let discovered = self.discovered_witnesses().ok();
+        let input = DirectStatusInput {
+            frontier: &self.frontier,
+            graph: &self.graph,
+            pending_patch_ids: &self.pending_patch_ids,
+            quarantined_patches: &self.quarantined_patches,
+            active_superpositions: &self.active_superpositions,
+            active_causal_conflicts: &self.active_causal_conflicts,
+            log_integrity: &self.log_integrity,
+            finality: &self.finality,
+            secret_audit: (!self.secret_audit.is_null()).then_some(&self.secret_audit),
+            registered_witnesses: RegisteredWitnesses::Summaries(
+                &self.read_context.registered_witnesses,
+            ),
+            discovered_witnesses: discovered.as_deref(),
+        };
+        f(&input)
+    }
+
+    fn build_status_for_args_uncached(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        self.with_status_input(|input| build_status_response(input, policy, args))
+    }
+
+    fn explore_base_status(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+    ) -> Result<Value, String> {
+        self.with_status_input(|input| build_explore_base_status(input, policy))
+    }
+
+    pub(super) fn status_json_for_args(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if policy.is_none() && !has_status_options(args) {
+            return Ok((*self.status_json()).clone());
+        }
+        self.build_status_for_args_uncached(policy, args)
+    }
+
     pub(super) fn status_json(&self) -> Arc<Value> {
         {
             let mut cache = self
@@ -831,63 +869,9 @@ impl Snapshot {
             }
         }
         let t0 = Instant::now();
-        let mut nodes: Vec<Value> = Vec::new();
-        self.graph.visit_all_node_metas(|n| {
-            if n.is_opaque_scope() {
-                return;
-            }
-            let file_path = n
-                .effective_file_path()
-                .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
-            let mut item = json!({
-                "id": n.id,
-                "symbol": format!("{}::{}", n.module, n.name),
-                "module": n.module,
-                "name": n.name,
-                "kind": n.kind,
-                "language": n.language,
-                "filePath": file_path,
-                "signature": n.contract.signature,
-            });
-            if n.is_confidential() {
-                item["redacted"] = json!(true);
-                item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
-            }
-            nodes.push(item);
-        });
-        let counterexamples: BTreeMap<String, &ket_core::CounterexampleTrace> = self
-            .finality
-            .records
-            .iter()
-            .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.clone(), ce)))
-            .collect();
-        let formatted_superpositions = format_superpositions_for_mcp(
-            &self.active_superpositions,
-            &self.graph,
-            None,
-            None,
-            Some(&self.finality),
-            false,
-        );
-        let test_witnesses = self
-            .discovered_witnesses()
-            .map_or_default(|idx| idx.expand_status_json(&self.graph));
-        let built = json!({
-            "ok": true,
-            "frontier": self.frontier,
-            "nodeCount": nodes.len(),
-            "nodes": nodes,
-            "pendingPatches": self.pending_patch_ids,
-            "quarantinedPatches": self.quarantined_patches,
-            "activeSuperpositions": formatted_superpositions,
-            "activeCausalConflicts": self.active_causal_conflicts,
-            "logIntegrity": self.log_integrity,
-            "finality": self.finality.records,
-            "counterexamples": counterexamples,
-            "secretAudit": self.secret_audit,
-            "registeredWitnesses": self.registered_witnesses,
-            "testWitnesses": test_witnesses,
-        });
+        let built = self
+            .build_status_for_args_uncached(None, &Value::Null)
+            .unwrap_or_else(|err| json!({ "ok": false, "error": err }));
         let approx_bytes = approx_json_bytes(&built);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(built);
@@ -901,7 +885,9 @@ impl Snapshot {
     }
 
     pub(super) fn status_json_with_opaque(&self) -> Value {
-        if !self.graph.has_restricted_nodes() {
+        if !self.graph.has_restricted_nodes()
+            || self.graph.nodes.len() > DEFAULT_STATUS_INLINE_NODE_THRESHOLD
+        {
             return (*self.status_json()).clone();
         }
         let mut out = (*self.status_json()).clone();
@@ -1537,8 +1523,7 @@ impl Snapshot {
     fn read(&self, name: &str, args: &Value, timings: &mut PhaseTimings) -> Result<Value, String> {
         match name {
             "ket_status" => {
-                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
-                if let Some(actor_id) = args["actorId"]
+                let policy = if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1547,7 +1532,7 @@ impl Snapshot {
                     let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
                     timings.credential_us += PhaseTimings::elapsed_us(cred_start);
                     match res {
-                        Ok((_, policy, hit)) => {
+                        Ok((_, pol, hit)) => {
                             if !args["cert"].is_null() || !args["certRef"].is_null() {
                                 if hit {
                                     timings.cache_hits = timings.cache_hits.saturating_add(1);
@@ -1555,39 +1540,16 @@ impl Snapshot {
                                     timings.cache_misses = timings.cache_misses.saturating_add(1);
                                 }
                             }
-                            let base_status = self.status_json_with_opaque();
-                            let mut out = filter_status_payload_for_policy(
-                                &base_status,
-                                &self.graph,
-                                &policy,
-                            );
-                            out["activeSuperpositions"] =
-                                Value::Array(format_superpositions_for_mcp(
-                                    &self.active_superpositions,
-                                    &self.graph,
-                                    Some(&policy),
-                                    None,
-                                    Some(&self.finality),
-                                    raw_superpositions,
-                                ));
-                            Ok(out)
+                            Some(pol)
                         }
-                        Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
                     }
-                } else if raw_superpositions {
-                    let mut out = (*self.status_json()).clone();
-                    out["activeSuperpositions"] = Value::Array(format_superpositions_for_mcp(
-                        &self.active_superpositions,
-                        &self.graph,
-                        None,
-                        None,
-                        Some(&self.finality),
-                        true,
-                    ));
-                    Ok(out)
                 } else {
-                    Ok((*self.status_json()).clone())
-                }
+                    None
+                };
+                self.status_json_for_args(policy.as_ref(), args)
             }
             "ket_explore" => {
                 let policy = if let Some(actor_id) = args["actorId"]
@@ -1625,7 +1587,7 @@ impl Snapshot {
                     };
                     let secret_audit_filtered = policy.as_ref().is_some_and(|pol| {
                         self.secret_audit.as_object().is_some_and(|audit| {
-                            ["scopes", "secrets", "needsRotation"].iter().any(|key| {
+                            ["scopes", "secrets", "needsRotation", "lifecycle"].iter().any(|key| {
                                 audit
                                     .get(*key)
                                     .and_then(Value::as_array)
@@ -1659,11 +1621,7 @@ impl Snapshot {
                     crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
                     return Ok(result);
                 }
-                let base_status = if policy.is_some() {
-                    self.status_json_with_opaque()
-                } else {
-                    (*self.status_json()).clone()
-                };
+                let base_status = self.explore_base_status(policy.as_ref())?;
                 let mut result = build_explore_response(
                     &base_status,
                     &self.graph,
