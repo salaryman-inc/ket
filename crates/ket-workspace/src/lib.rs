@@ -1,6 +1,7 @@
 pub mod advisory;
 pub(crate) mod checkpoint_codec;
 pub mod engine;
+pub mod error;
 pub mod gc;
 pub mod git;
 pub(crate) mod graph_store;
@@ -17,10 +18,16 @@ pub mod verifier;
 pub mod workspace;
 
 pub use engine::{
-    has_pending_transaction, recover_workspace_transaction, workspace_id_for_genesis,
-    workspace_revision, workspace_revision_id, HostedWorkspaceEngine, ProposalReviewContext,
-    WorkspaceAuthorizationApi, WorkspaceHistoryApi, WorkspaceReconciliationApi,
-    WorkspaceSubmissionTransport, WorkspaceTransactionApi, WorkspaceVerificationApi,
+    has_pending_transaction, recover_workspace_transaction, recover_workspace_transaction_typed,
+    workspace_id_for_genesis, workspace_revision, workspace_revision_id, HostedWorkspaceEngine,
+    ProposalReviewContext, WorkspaceAuthorizationApi, WorkspaceHistoryApi,
+    WorkspaceReconciliationApi, WorkspaceSubmissionTransport, WorkspaceTransactionApi,
+    WorkspaceVerificationApi,
+};
+pub use error::{
+    classify_legacy_message, IpcErrorPayload, IpcResultEnvelope, WorkspaceError,
+    WorkspaceErrorCategory, WorkspaceErrorCode, WorkspaceResult, IPC_ERROR_CATEGORY_HEADER,
+    IPC_ERROR_CODE_HEADER, IPC_ERROR_PAYLOAD_HEADER,
 };
 pub use gc::{
     acquire_upload_lease, list_upload_leases, pin_provenance_bundle_for_gc,
@@ -30,7 +37,7 @@ pub use gc::{
     ScopeCiphertextRefs, UploadLease, UploadLeaseGuard, DEFAULT_GC_GRACE_SECS,
     DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
-pub use git::{GitExportOptions, GIT_BLOB_MANIFEST_FILE};
+pub use git::{export_with_options_typed, GitExportOptions, GIT_BLOB_MANIFEST_FILE};
 pub use ket_crypto::persistence::write_atomic;
 pub use object_store::{
     CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
@@ -75,6 +82,7 @@ pub use workspace::{
     PendingLensBatch, PendingLensSubmission, PersistedKetConfig, PreparedLandBatch, PreservedBase,
     QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RemoteEndpointFreshness, RemoteFreshnessReport,
     RemoteFreshnessState, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
+    BlockedLandingRecord,
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
     SetSecretRequest, ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail,
     SubmissionState, SuperpositionDetail, SuperpositionVariantSummary, TracksConfig,

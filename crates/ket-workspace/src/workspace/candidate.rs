@@ -3,18 +3,138 @@
 
 use super::{
     access, diagnostics, edit, parse_explicit_parents, parse_witnesses_arg, reject_read,
-    KetWorkspaceServer, Kind,
+    unix_now_secs, KetWorkspaceServer, Kind,
 };
 use ket_core::{
-    ActorType, CausalPatch, FrontierId, LandingAuthorization, NodeId, Principal, SemanticGraph,
+    ActorId, ActorType, CausalPatch, CounterexampleTrace, FrontierId, LandingAuthorization, NodeId,
+    PatchId, Principal, RedactionRegistry, SemanticGraph, VerificationResult,
 };
 use ket_crypto::{patch_digest_sha512, ActorKeyPair, AuthDecision, ShortLivedCert};
-use ket_lang::ChunkStore;
+use ket_lang::{suites::TestPolicy, ChunkStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+const MAX_BLOCKED_LANDING_RECORDS: usize = 32;
+const BLOCKED_LANDINGS_REL_PATH: &str = ".ket/recovery/blocked-landings.json";
+
+/// Non-authoritative local recovery record for a blocked local landing.
+///
+/// Stored under `.ket/recovery/blocked-landings.json` completely outside `log.jsonl`,
+/// `state.json`, and `disk_revision` so failed/cancelled/timed-out candidates never pollute
+/// consensus or `fsck`, while still preserving non-confidential patch payloads and captured
+/// [`CounterexampleTrace`]s for recovery and `ket witness pin-counterexample`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedLandingRecord {
+    pub patch_id: PatchId,
+    pub actor_id: ActorId,
+    pub base_frontier: FrontierId,
+    pub target_track: String,
+    pub reason: String,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<CausalPatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterexamples: Vec<CounterexampleTrace>,
+}
+
+/// Stable fingerprint of the active [`TestPolicy`] for commit-time revalidation.
+pub(crate) fn tests_policy_fingerprint(tests: &TestPolicy) -> String {
+    let encoded = serde_json::to_vec(tests).unwrap_or_default();
+    hex::encode(Sha256::digest(encoded))
+}
+
+fn blocked_landings_path(store_root: &Path) -> PathBuf {
+    store_root.join(BLOCKED_LANDINGS_REL_PATH)
+}
+
+fn redact_counterexample(
+    trace: &CounterexampleTrace,
+    redaction: &RedactionRegistry,
+) -> CounterexampleTrace {
+    CounterexampleTrace {
+        runner_kind: trace.runner_kind.clone(),
+        probe_id: trace.probe_id.clone(),
+        property_name: trace.property_name.clone(),
+        seed: trace.seed.clone(),
+        minimal_input: trace
+            .minimal_input
+            .as_deref()
+            .map(|s| redaction.redact_text(s)),
+        steps: trace
+            .steps
+            .iter()
+            .map(|step| ket_core::CounterexampleStep {
+                step: step.step,
+                action: step.action.as_deref().map(|s| redaction.redact_text(s)),
+                state: redaction.redact_text(&step.state),
+            })
+            .collect(),
+        shrunk: trace.shrunk,
+        invariant_violated: trace
+            .invariant_violated
+            .as_deref()
+            .map(|s| redaction.redact_text(s)),
+        spec_file: trace.spec_file.clone(),
+        target_nodes: trace.target_nodes.clone(),
+        replay_code: trace
+            .replay_code
+            .as_deref()
+            .map(|s| redaction.redact_text(s)),
+        raw_excerpt: trace
+            .raw_excerpt
+            .as_deref()
+            .map(|s| redaction.redact_text(s)),
+    }
+}
+
+fn patch_touches_confidential(
+    patch: &CausalPatch,
+    bind_graph: Option<&SemanticGraph>,
+    live_graph: &SemanticGraph,
+) -> bool {
+    patch.mutates.iter().any(|op| {
+        let id = op.target_node_id();
+        let added_conf = matches!(op, ket_core::GraphOp::AddNode { node } if node.is_confidential());
+        let bind_conf = bind_graph
+            .and_then(|g| g.get_node(id))
+            .is_some_and(ket_core::SemanticNode::is_confidential);
+        let live_conf = live_graph
+            .get_node(id)
+            .is_some_and(ket_core::SemanticNode::is_confidential);
+        added_conf || bind_conf || live_conf
+    })
+}
+
+fn format_blocked_verification_reason(verification: &VerificationResult) -> String {
+    let mut parts = verification.type_errors.clone();
+    for wr in verification.witness_results.iter().filter(|w| !w.passed) {
+        parts.push(format!(
+            "{}: {}",
+            wr.witness_id,
+            wr.error.as_deref().unwrap_or("failed")
+        ));
+    }
+    if parts.is_empty() {
+        if let Some(detail) = verification
+            .sandbox
+            .as_ref()
+            .and_then(|s| s.detail.as_deref())
+        {
+            parts.push(detail.to_string());
+        }
+    }
+    if parts.is_empty() {
+        "Candidate verification failed".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
 
 /// Execution scope for candidate preparation and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -187,6 +307,80 @@ pub(crate) fn attach_preview_store_if_needed(
 }
 
 impl KetWorkspaceServer {
+    /// Load non-authoritative blocked-landing recovery records (newest last).
+    ///
+    /// Returns an empty list if no recovery file exists or if it is unreadable/corrupt so
+    /// non-authoritative recovery state can never break workspace startup or consensus.
+    /// Records whose patch ID belongs to a published patch are dropped so recovery never
+    /// attributes a blocked candidate to an authoritative patch.
+    pub fn load_blocked_landings(&self) -> Vec<BlockedLandingRecord> {
+        let path = blocked_landings_path(&self.store_root);
+        let Ok(raw) = fs::read(&path) else {
+            return Vec::new();
+        };
+        let mut records: Vec<BlockedLandingRecord> =
+            serde_json::from_slice(&raw).unwrap_or_default();
+        records.retain(|rec| {
+            !self.has_committed_patch(&rec.patch_id)
+                && !self.finality.records.contains_key(&rec.patch_id)
+        });
+        records
+    }
+
+    /// Persist a redacted, non-authoritative recovery record when a local landing is blocked
+    /// before publication (e.g. probe failure, timeout, cancellation, or missing runner).
+    ///
+    /// Never modifies `.ket/state.json`, `.ket/log.jsonl`, or `disk_revision`, and omits
+    /// patch payloads whenever any mutated node is confidential.
+    pub(crate) fn record_blocked_landing(
+        &self,
+        patch: &CausalPatch,
+        target_track: &str,
+        verification: &VerificationResult,
+    ) {
+        let ket_dir = self.store_root.join(".ket");
+        if !ket_dir.is_dir() {
+            return;
+        }
+        let redaction = self.redaction_snapshot();
+        let reason = redaction.redact_text(&format_blocked_verification_reason(verification));
+        let counterexamples: Vec<CounterexampleTrace> = verification
+            .witness_results
+            .iter()
+            .filter_map(|w| w.counterexample.as_ref())
+            .map(|ce| redact_counterexample(ce, &redaction))
+            .collect();
+        let bind_graph = self.repo.graph_at_frontier(&patch.base_frontier);
+        let preserved_patch = (!patch_touches_confidential(patch, bind_graph, &self.repo.graph))
+            .then(|| patch.clone());
+        let record = BlockedLandingRecord {
+            patch_id: patch.id.clone(),
+            actor_id: patch.author.clone(),
+            base_frontier: patch.base_frontier.clone(),
+            target_track: target_track.to_string(),
+            reason,
+            created_at: unix_now_secs(),
+            patch: preserved_patch,
+            counterexamples,
+        };
+        let mut records = self.load_blocked_landings();
+        records.retain(|existing| existing.patch_id != record.patch_id);
+        records.push(record);
+        if records.len() > MAX_BLOCKED_LANDING_RECORDS {
+            let drain = records.len() - MAX_BLOCKED_LANDING_RECORDS;
+            records.drain(0..drain);
+        }
+        let recovery_file = blocked_landings_path(&self.store_root);
+        if let Some(parent) = recovery_file.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        if let Ok(encoded) = serde_json::to_vec_pretty(&records) {
+            let _ = crate::write_atomic(&recovery_file, &encoded);
+        }
+    }
+
     /// Format a lens authority lookup error identically for `ket check` and `ket land`.
     pub(crate) fn format_lens_authority_error(
         actor_id: &str,

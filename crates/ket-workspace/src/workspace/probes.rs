@@ -1,18 +1,19 @@
-//! Loop 2. The signed log and durable tentative records are the work queue.
-//! Workers never hold the daemon mutex or workspace lock during a probe.
+//! Legacy tentative record resolution on upgrade and finality event diffing.
+//!
+//! New local landings run all required checks and configured behavioral probes in
+//! isolation before advancing the authoritative frontier and settle immediately on
+//! publication. This module preserves safe, synchronous upgrade resolution for any
+//! legacy `FinalityState::Tentative` records created by older Ket versions, without
+//! spawning detached background probe workers.
 use super::{KetWorkspaceServer, McpProfile, Transaction, WorkspaceLock};
 use ket_core::{apply_patch_set, FinalityController, FinalityState, KetRepo};
 use ket_lang::{replay_frontier_batch_on_repo, ProbeFailure};
 use std::fs::{File, TryLockError};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::path::Path;
 
-static WORKER_EXE: OnceLock<PathBuf> = OnceLock::new();
-
-/// Short-lived CLI clients use a child that can outlive the invoking process.
-pub fn use_probe_process() -> Result<(), String> {
-    let _ = WORKER_EXE.set(std::env::current_exe().map_err(|e| e.to_string())?);
+/// Compatibility no-op retained for CLI callers; local landings verify synchronously
+/// before publication and no longer spawn detached background probe processes.
+pub const fn use_probe_process() -> Result<(), String> {
     Ok(())
 }
 
@@ -42,47 +43,201 @@ impl KetWorkspaceServer {
             && !self.excised_patch_ids.contains(id)
     }
 
-    /// Run only after transaction publication. Disable Windows handle
-    /// inheritance so captured CLI pipes reach EOF as soon as land returns.
-    pub(super) fn schedule_probes(&self) {
-        if !self.tests.has_background_probes()
-            || self.tests.require_trust().is_err()
-            || !self.finality.records.keys().any(|id| self.tentative(id))
-        {
-            return;
+    /// Returns patch IDs of any unresolved legacy `FinalityState::Tentative` records.
+    pub fn unresolved_legacy_tentative_ids(&self) -> Vec<String> {
+        self.log
+            .entries
+            .iter()
+            .filter(|entry| self.tentative(&entry.patch.id))
+            .map(|entry| entry.patch.id.clone())
+            .collect()
+    }
+
+    /// Safely resolve legacy `FinalityState::Tentative` records on upgrade.
+    ///
+    /// - If no probes are configured, settles legacy tentative records cleanly under `.ket/lock`.
+    /// - If probes are configured and trusted (`KET_TRUST_PROJECT_RUNNERS=1`), evaluates each
+    ///   legacy tentative patch in log order outside `.ket/lock`, revalidates prefix and policy
+    ///   under `.ket/lock`, and settles passing patches or rolls back failing ones while
+    ///   preserving all `Settled` and independent patches.
+    /// - If probes are untrusted or a runner errors/times out, keeps legacy tentative records
+    ///   intact with an actionable reason (never silently settling or falsely rolling back).
+    pub fn resolve_legacy_tentative_records(&mut self) -> Result<(), String> {
+        let dir = self.store_root.join(".ket");
+        if !dir.is_dir() {
+            return Ok(());
         }
-        let source = self.source_dir.clone();
-        let store = self.store_root.clone();
-        if let Some(exe) = WORKER_EXE.get() {
-            let mut worker = Command::new(exe);
-            #[cfg(windows)]
-            std::os::windows::process::CommandExt::inherit_handles(&mut worker, false);
-            if self.unsafe_unsandboxed_witnesses {
-                worker.env(ket_lang::UNSAFE_UNSANDBOXED_ENV, "1");
-            }
-            let spawn = worker
-                .args(["probe-worker", "--"])
-                .arg(&source)
-                .arg(&store)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            match spawn {
-                Ok(mut process) => {
-                    std::thread::spawn(move || {
-                        let _ = process.wait();
-                    });
-                }
-                Err(e) => eprintln!("Cannot start Loop-2 worker: {e}"),
-            }
-        } else {
-            std::thread::spawn(move || {
-                if let Err(e) = run_probe_worker(&source, &store) {
-                    eprintln!("Loop-2 worker: {e}");
-                }
-            });
+        let lock = self.lock_current()?;
+        if !self.finality.records.keys().any(|id| self.tentative(id)) {
+            return Ok(());
         }
+        if !self.tests.has_local_landing_probes() {
+            let ids = self.unresolved_legacy_tentative_ids();
+            for id in ids {
+                self.finality.settle_with_reason(
+                    &id,
+                    "Settled legacy tentative record on upgrade (no probes configured)",
+                );
+            }
+            let job = self.reconcile(false)?;
+            self.publish_locked()?;
+            drop(lock);
+            self.run_decisions(job)?;
+            return Ok(());
+        }
+        if let Err(untrusted) = self.tests.require_trust() {
+            let ids = self.unresolved_legacy_tentative_ids();
+            let reason = format!("Legacy tentative record awaiting trusted upgrade resolution: {untrusted}");
+            let mut changed = false;
+            for id in ids {
+                if let Some(rec) = self.finality.records.get_mut(&id) {
+                    if rec.reason.as_deref() != Some(reason.as_str()) {
+                        rec.reason = Some(reason.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.disk_revision.set(None);
+                self.persist_metadata()?;
+            }
+            return Ok(());
+        }
+        let worker = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("probes.lock"))
+            .map_err(|e| e.to_string())?;
+        match worker.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(()),
+            Err(TryLockError::Error(e)) => return Err(e.to_string()),
+        }
+        drop(lock);
+
+        loop {
+            let lock = self.lock_current()?;
+            let job = self.log.entries.iter().find(|e| self.tentative(&e.patch.id));
+            let Some(entry) = job else {
+                drop(worker);
+                return Ok(());
+            };
+            if !self.tests.has_local_landing_probes() {
+                let ids = self.unresolved_legacy_tentative_ids();
+                for id in ids {
+                    self.finality.settle_with_reason(
+                        &id,
+                        "Settled legacy tentative record on upgrade (no probes configured)",
+                    );
+                }
+                let decision_job = self.reconcile(false)?;
+                self.publish_locked()?;
+                drop(lock);
+                self.run_decisions(decision_job)?;
+                drop(worker);
+                return Ok(());
+            }
+            let index = entry.index;
+            let id = entry.patch.id.clone();
+            let history = self.history_hash(index + 1);
+            let tests = self.tests.clone();
+            let audit = self.log.verify_integrity(Some(&self.keys));
+            if !audit.ok {
+                return Err(audit.errors.join(", "));
+            }
+            let mut prefix = KetRepo::new(self.genesis_graph.clone(), vec![]);
+            let mut prefix_entries = self.log.entries[..=index]
+                .iter()
+                .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
+                .peekable();
+            while prefix_entries.peek().is_some() {
+                let next = format!("F{}", prefix.frontier_index + 1);
+                let tips = self.repo.tip_patch_ids_at(&next);
+                let mut batch = Vec::new();
+                if tips.is_empty() {
+                    if let Some(entry) = prefix_entries.next() {
+                        batch.push(entry.patch.clone());
+                    }
+                } else {
+                    for pid in &tips {
+                        let Some(entry) = prefix_entries.peek().copied() else {
+                            break;
+                        };
+                        if entry.patch.id != *pid {
+                            return Err(format!("Inconsistent frontier {next} during probe replay"));
+                        }
+                        batch.push(prefix_entries.next().unwrap().patch.clone());
+                    }
+                    if batch.is_empty() {
+                        if let Some(entry) = prefix_entries.next() {
+                            batch.push(entry.patch.clone());
+                        }
+                    }
+                }
+                replay_frontier_batch_on_repo(&self.registry, &mut prefix, &batch)?;
+            }
+            let mut probe_policy = self.sandbox_caps.apply_to_policy(
+                ket_lang::SandboxPolicy::default()
+                    .with_unsafe_allow_unsandboxed(self.unsafe_unsandboxed_witnesses),
+            );
+            if let Some(ref cancel) = self.verification_cancel {
+                probe_policy = probe_policy.with_cancel(cancel.clone());
+            }
+            drop(lock);
+            let outcome = tests.probe_with_sandbox_detailed(&self.registry, &prefix.graph, &probe_policy);
+            let decision_lock = self.lock_current()?;
+            if !self.tentative(&id)
+                || self.tests != tests
+                || self.log.entries.len() <= index
+                || self.history_hash(index + 1) != history
+            {
+                continue;
+            }
+            self.disk_revision.set(None);
+            match outcome {
+                Ok(None) => self.finality.settle_with_reason(
+                    &id,
+                    "Settled legacy tentative record on upgrade after probes passed",
+                ),
+                Ok(Some(failure)) => self.rollback_probe(&id, &failure)?,
+                Err(error) => {
+                    if let Some(record) = self.finality.records.get_mut(&id) {
+                        record.reason = Some(error);
+                    }
+                    self.persist_metadata()?;
+                    drop(decision_lock);
+                    drop(worker);
+                    return Ok(());
+                }
+            }
+            let decision_job = self.reconcile(false)?;
+            self.publish_locked()?;
+            drop(decision_lock);
+            self.run_decisions(decision_job)?;
+        }
+    }
+
+    /// Ensure no legacy `Tentative` records remain unresolved before advancing the frontier.
+    pub fn ensure_legacy_tentative_resolved_before_land(&mut self) -> Result<(), String> {
+        if self.unresolved_legacy_tentative_ids().is_empty() {
+            return Ok(());
+        }
+        self.resolve_legacy_tentative_records()?;
+        let remaining = self.unresolved_legacy_tentative_ids();
+        if !remaining.is_empty() {
+            let detail = remaining
+                .first()
+                .and_then(|id| self.finality.records.get(id))
+                .and_then(|rec| rec.reason.as_deref())
+                .unwrap_or("legacy tentative verification did not complete");
+            return Err(format!(
+                "Cannot advance authoritative frontier while legacy tentative patch(es) remain unresolved ({}): {detail}",
+                remaining.join(", ")
+            ));
+        }
+        Ok(())
     }
 
     /// Rebuild the current view from the latest log, never from a saved copy
@@ -184,27 +339,13 @@ impl KetWorkspaceServer {
     }
 }
 
-/// Drain tentative patches in log order.
+/// Synchronously resolve any legacy `FinalityState::Tentative` records in `store`.
 ///
-/// A single worker lease spans the
-/// unlocked probes. Before committing each result, recheck the prefix and
-/// policy under the workspace lock. Release the lease under the same lock
-/// when idle so a concurrent producer cannot miss a wake-up.
+/// Retained as the backing implementation for the hidden `ket probe-worker` upgrade
+/// compatibility command.
 pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
     let dir = store.join(".ket");
     let lock = WorkspaceLock::acquire(&dir)?;
-    let worker = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("probes.lock"))
-        .map_err(|e| e.to_string())?;
-    match worker.try_lock() {
-        Ok(()) => (),
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(e)) => return Err(e.to_string()),
-    }
     Transaction::recover(&dir)?;
     let mut ws = KetWorkspaceServer::load_locked(
         source.into(),
@@ -216,85 +357,7 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
         super::WorkspaceLoadReason::Initial,
     )?;
     drop(lock);
-    loop {
-        let lock = ws.lock_current()?;
-        let job = ws.log.entries.iter().find(|e| ws.tentative(&e.patch.id));
-        let Some(entry) = job.filter(|_| ws.tests.has_background_probes()) else {
-            drop(worker);
-            return Ok(());
-        };
-        let index = entry.index;
-        let id = entry.patch.id.clone();
-        let history = ws.history_hash(index + 1);
-        let tests = ws.tests.clone();
-        drop(lock);
-        tests.require_trust()?;
-        let audit = ws.log.verify_integrity(Some(&ws.keys));
-        if !audit.ok {
-            return Err(audit.errors.join(", "));
-        }
-        let mut prefix = KetRepo::new(ws.genesis_graph.clone(), vec![]);
-        let mut prefix_entries = ws.log.entries[..=index]
-            .iter()
-            .filter(|entry| !ws.excised_patch_ids.contains(&entry.patch.id))
-            .peekable();
-        while prefix_entries.peek().is_some() {
-            let next = format!("F{}", prefix.frontier_index + 1);
-            let tips = ws.repo.tip_patch_ids_at(&next);
-            let mut batch = Vec::new();
-            if tips.is_empty() {
-                if let Some(entry) = prefix_entries.next() {
-                    batch.push(entry.patch.clone());
-                }
-            } else {
-                for pid in &tips {
-                    let Some(entry) = prefix_entries.peek().copied() else {
-                        break;
-                    };
-                    if entry.patch.id != *pid {
-                        return Err(format!("Inconsistent frontier {next} during probe replay"));
-                    }
-                    batch.push(prefix_entries.next().unwrap().patch.clone());
-                }
-                if batch.is_empty() {
-                    if let Some(entry) = prefix_entries.next() {
-                        batch.push(entry.patch.clone());
-                    }
-                }
-            }
-            replay_frontier_batch_on_repo(&ws.registry, &mut prefix, &batch)?;
-        }
-        let probe_policy = ws.sandbox_caps.apply_to_policy(
-            ket_lang::SandboxPolicy::default()
-                .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses),
-        );
-        let outcome =
-            tests.probe_with_sandbox_detailed(&ws.registry, &prefix.graph, &probe_policy);
-        let decision_lock = ws.lock_current()?;
-        if !ws.tentative(&id)
-            || ws.tests != tests
-            || ws.log.entries.len() <= index
-            || ws.history_hash(index + 1) != history
-        {
-            continue;
-        }
-        ws.disk_revision.set(None);
-        match outcome {
-            Ok(None) => ws.finality.settle(&id),
-            Ok(Some(failure)) => ws.rollback_probe(&id, &failure)?,
-            Err(error) => {
-                if let Some(record) = ws.finality.records.get_mut(&id) {
-                    record.reason = Some(error.clone());
-                }
-                ws.persist_metadata()?;
-                return Err(error);
-            }
-        }
-        let job = ws.reconcile(false)?;
-        ws.publish_locked()?;
-        drop(decision_lock);
-        ws.run_decisions(job)?;
-    }
+    ws.resolve_legacy_tentative_records()
 }
 
 #[cfg(test)]

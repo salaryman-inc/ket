@@ -198,6 +198,641 @@ pub struct MissingChunksResponse {
     pub missing_manifests: Vec<String>,
 }
 
+/// Signed remote head, its content-addressed inventory, and optional CRL observed on a remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedRemoteSnapshot {
+    pub head: SyncHead,
+    pub inventory: SyncInventory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crl: Option<SignedCrl>,
+}
+
+/// Request context passed to client-side `SyncHead` signing so the client can validate
+/// the manifest and inventory against trusted local workspace state before signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHeadSignContext {
+    pub manifest: String,
+    pub inventory: Box<SyncInventory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_remote: Option<Box<VerifiedRemoteSnapshot>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_entries: Vec<LogEntry>,
+}
+
+/// Request context passed to client-side reconciled patch signing so the client can bind
+/// every proposed change to an authentic local diverged patch and verified remote history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconciledPatchSignContext {
+    pub patch: Box<CausalPatch>,
+    pub source_patch_id: String,
+    pub remote: Box<VerifiedRemoteSnapshot>,
+}
+
+/// Compute the canonical `SHA-384` manifest digest for a [`SyncInventory`].
+pub fn inventory_manifest_digest(inventory: &SyncInventory) -> Result<String> {
+    Ok(digest(&encode(inventory)?))
+}
+
+/// Compute the canonical `SHA-384` object address for a [`LogEntry`].
+pub fn log_entry_digest(entry: &LogEntry) -> Result<String> {
+    Ok(digest(&encode(entry)?))
+}
+
+/// Compute the canonical `SHA-384` object address for a normalized [`FrontierCheckpoint`].
+pub fn checkpoint_digest(checkpoint: &FrontierCheckpoint) -> Result<String> {
+    let mut normalized = checkpoint.clone();
+    normalized.base_checkpoint = None;
+    normalized.delta_packs.clear();
+    normalized.removed_node_ids.clear();
+    Ok(digest(&encode(&normalized)?))
+}
+
+/// Strictly read-only, pre-sync client trust context loaded directly from `.ket/` on disk
+/// without opening a duplicate [`KetWorkspaceServer`], acquiring `.ket/lock`, or hydrating
+/// semantic node bodies.
+#[derive(Debug, Clone)]
+pub struct RemoteSyncTrustContext {
+    pub store_root: PathBuf,
+    pub workspace_id: String,
+    pub key_id: Option<String>,
+    pub genesis_digest: String,
+    pub genesis_checkpoint: FrontierCheckpoint,
+    pub latest_checkpoint: Option<FrontierCheckpoint>,
+    pub latest_checkpoint_digest: Option<String>,
+    pub remotes: BTreeMap<String, String>,
+    pub local_public_keys: BTreeMap<String, String>,
+    pub trusted_keys: BTreeMap<String, String>,
+    pub trusted_cas: BTreeMap<String, ActorKeyPair>,
+    pub enrolled_actors: BTreeSet<String>,
+    pub revoked_actors: BTreeSet<String>,
+    pub revoked_cert_ids: Vec<String>,
+    pub signed_crls: Vec<SignedCrl>,
+    pub default_landing_track: String,
+    pub local_audit_entries: Vec<LogEntry>,
+    pub local_audit_hashes: Vec<String>,
+    pub local_frontier_tips: BTreeMap<String, Vec<String>>,
+    pub local_track_heads: BTreeMap<String, Vec<String>>,
+    pub local_excised_patch_ids: BTreeSet<String>,
+    pub local_excision_records: Vec<ExcisionSyncRecord>,
+    pub local_goals: crate::workspace::GoalRegistry,
+    pub local_releases: crate::releases::Releases,
+    pub local_opaque_path_hashes: BTreeSet<String>,
+    pub local_external_plugins: BTreeMap<String, String>,
+    pub remote_sync_anchors: BTreeMap<String, crate::workspace::RemoteSyncAnchor>,
+}
+
+impl RemoteSyncTrustContext {
+    /// Load trusted local workspace metadata, authenticated trust anchors, checkpoints,
+    /// and audit entries strictly read-only from `store_root/.ket/` without opening a
+    /// [`KetWorkspaceServer`].
+    pub fn load_readonly(
+        store_root: &Path,
+        extra_trusted_keys: &[ActorKeyPair],
+        extra_trusted_cas: &[ActorKeyPair],
+    ) -> Result<Self> {
+        Self::load_readonly_with_key_home(store_root, None, extra_trusted_keys, extra_trusted_cas)
+    }
+
+    pub(crate) fn load_readonly_with_key_home(
+        store_root: &Path,
+        key_home: Option<&Path>,
+        extra_trusted_keys: &[ActorKeyPair],
+        extra_trusted_cas: &[ActorKeyPair],
+    ) -> Result<Self> {
+        const MAX_ATTEMPTS: usize = 3;
+        const RETRY_DELAY: Duration = Duration::from_millis(15);
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let before = crate::workspace::WorkspaceDirFingerprint::capture(store_root);
+            match Self::load_once(store_root, key_home, extra_trusted_keys, extra_trusted_cas) {
+                Ok(ctx) => {
+                    let after = crate::workspace::WorkspaceDirFingerprint::capture(store_root);
+                    if before == after || attempt + 1 == MAX_ATTEMPTS {
+                        return Ok(ctx);
+                    }
+                    std::thread::sleep(RETRY_DELAY);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 == MAX_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(RETRY_DELAY);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "Failed to load trusted local remote sync context".into()))
+    }
+
+    fn load_once(
+        store_root: &Path,
+        key_home: Option<&Path>,
+        extra_trusted_keys: &[ActorKeyPair],
+        extra_trusted_cas: &[ActorKeyPair],
+    ) -> Result<Self> {
+        let ket_dir = store_root.join(".ket");
+        let config_path = ket_dir.join("config.json");
+        let parsed_config = if let Some(raw) = crate::workspace::read_optional_bytes(&config_path)?
+        {
+            let cfg: crate::workspace::PersistedKetConfig = ket_crypto::schema::decode(&raw)
+                .map_err(|e| format!("{}: {e}", config_path.display()))?;
+            cfg.validate_version()?;
+            if let Some(ref id) = cfg.key_id {
+                if !crate::workspace::identity::is_valid_key_id(id) {
+                    return Err("Invalid keyId in .ket/config.json".into());
+                }
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let state_path = ket_dir.join("state.json");
+        let parsed_state = if let Some(raw) = crate::workspace::read_optional_bytes(&state_path)? {
+            let st: crate::workspace::WorkspaceState = serde_json::from_slice(&raw)
+                .map_err(|e| format!("{}: {e}", state_path.display()))?;
+            Some(st)
+        } else {
+            None
+        };
+
+        if let Some(ref cfg) = parsed_config {
+            crate::workspace::identity::verify_trust_anchors(
+                store_root,
+                key_home,
+                cfg,
+                parsed_state.as_ref(),
+            )?;
+        }
+
+        let local_audit_entries = crate::log_pack::read_combined_log_entries_readonly(&ket_dir)?;
+        let mut expected_prev = PatchLogStore::genesis_hash();
+        let mut local_audit_hashes = Vec::with_capacity(local_audit_entries.len());
+        for (idx, entry) in local_audit_entries.iter().enumerate() {
+            if entry.index != idx {
+                return Err(format!(
+                    "Corrupt local audit log: expected index {idx}, got {}",
+                    entry.index
+                ));
+            }
+            if entry.prev_hash != expected_prev {
+                return Err(format!(
+                    "Corrupt local audit log: prev_hash mismatch at index {idx}"
+                ));
+            }
+            let computed = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch)?;
+            if entry.entry_hash != computed {
+                return Err(format!(
+                    "Corrupt local audit log: entry_hash mismatch at index {idx}"
+                ));
+            }
+            expected_prev.clone_from(&entry.entry_hash);
+            local_audit_hashes.push(digest(&encode(entry)?));
+        }
+
+        if let Some(ref st) = parsed_state {
+            if (st.log_entry_count > 0 || !local_audit_entries.is_empty())
+                && local_audit_entries.len() != st.log_entry_count
+            {
+                return Err(format!(
+                    "Local audit log length ({}) disagrees with state.json ({})",
+                    local_audit_entries.len(),
+                    st.log_entry_count
+                ));
+            }
+            if let Some(ref expected_tip) = st.log_tip {
+                if &expected_prev != expected_tip {
+                    return Err(
+                        "Local audit log tip hash disagrees with authenticated state.json".into(),
+                    );
+                }
+            }
+        }
+
+        let object_store = ContentObjectStore::open_readonly(store_root)?;
+        let mut genesis_checkpoint = object_store
+            .load_named_checkpoint("genesis")?
+            .ok_or_else(|| "Missing genesis checkpoint in local workspace".to_string())?;
+        genesis_checkpoint.base_checkpoint = None;
+        genesis_checkpoint.delta_packs.clear();
+        genesis_checkpoint.removed_node_ids.clear();
+        let workspace_id = format!("ket-ws-v1:{}", genesis_checkpoint.merkle_root_hex);
+        let genesis_digest = digest(&encode(&genesis_checkpoint)?);
+
+        let latest_checkpoint = object_store.load_latest_checkpoint()?.map(|mut cp| {
+            cp.base_checkpoint = None;
+            cp.delta_packs.clear();
+            cp.removed_node_ids.clear();
+            cp
+        });
+        let latest_checkpoint_digest = latest_checkpoint
+            .as_ref()
+            .map(|cp| encode(cp).map(|raw| digest(&raw)))
+            .transpose()?;
+
+        let mut remotes = BTreeMap::new();
+        let mut local_public_keys = BTreeMap::new();
+        let mut trusted_cas = BTreeMap::new();
+        let mut enrolled_actors = BTreeSet::new();
+        let mut revoked_actors = BTreeSet::new();
+        let mut revoked_cert_ids = Vec::new();
+        let mut signed_crls = Vec::new();
+        let mut local_opaque_path_hashes = BTreeSet::new();
+        let mut local_external_plugins = BTreeMap::new();
+        let mut key_id = None;
+        let tracks_cfg = if let Some(cfg) = parsed_config {
+            key_id = cfg.key_id;
+            remotes = cfg
+                .remotes
+                .into_iter()
+                .map(|(name, remote)| (name, remote.url))
+                .collect();
+            local_public_keys = cfg.public_keys;
+            for (id, pk) in cfg.trusted_ca_keys {
+                let kp = ActorKeyPair {
+                    actor_id: id.clone(),
+                    algorithm: "ML-DSA-87".to_string(),
+                    public_key_b64: pk,
+                    private_key_b64: None,
+                };
+                kp.validate_public()?;
+                trusted_cas.insert(id, kp);
+            }
+            enrolled_actors = cfg.policies.keys().cloned().collect();
+            revoked_actors = cfg.access.revoked_actors.keys().cloned().collect();
+            revoked_cert_ids = cfg.revoked_cert_ids;
+            signed_crls = cfg.signed_crls;
+            local_opaque_path_hashes = cfg
+                .superposition
+                .opaque_paths
+                .iter()
+                .map(|p| ket_lang::sha512_hex(p.as_bytes()))
+                .collect();
+            local_external_plugins = cfg
+                .external_plugins
+                .into_iter()
+                .map(|pin| (pin.id, pin.expected_sha512))
+                .collect();
+            cfg.tracks
+        } else {
+            None
+        };
+
+        let mut trusted_keys = local_public_keys.clone();
+        for kp in extra_trusted_keys {
+            if kp.private_key_b64.is_some() {
+                return Err("Trusted key input must not contain private key material".into());
+            }
+            kp.validate_public()?;
+            if let Some(existing) = trusted_keys.get(&kp.actor_id) {
+                if existing != &kp.public_key_b64 {
+                    return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+                }
+            } else {
+                trusted_keys.insert(kp.actor_id.clone(), kp.public_key_b64.clone());
+            }
+        }
+        for ca in extra_trusted_cas {
+            if ca.private_key_b64.is_some() {
+                return Err("Trusted CA input must not contain private key material".into());
+            }
+            ca.validate_public()?;
+            if let Some(existing) = trusted_cas.get(&ca.actor_id) {
+                if existing.public_key_b64 != ca.public_key_b64 {
+                    return Err(format!("Trusted CA mismatch for '{}'", ca.actor_id));
+                }
+            } else {
+                trusted_cas.insert(ca.actor_id.clone(), ca.public_only());
+            }
+        }
+
+        let mut tracks = TrackManager::new(SemanticGraph::new(Vec::new()));
+        let (
+            local_frontier_tips,
+            local_excised_patch_ids,
+            local_excision_records,
+            local_goals,
+            local_releases,
+            remote_sync_anchors,
+        ) = if let Some(st) = parsed_state {
+            let excised = st.track.excised_patch_ids.clone();
+            tracks.restore_persisted_state(st.track);
+            (
+                st.frontier_tips,
+                excised,
+                st.excision_records,
+                st.goals,
+                st.releases,
+                st.remote_sync_anchors,
+            )
+        } else {
+            (
+                BTreeMap::new(),
+                BTreeSet::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        };
+        if let Some(ref tc) = tracks_cfg {
+            tracks.apply_config(tc)?;
+        }
+        let default_landing_track = tracks.default_landing(
+            tracks_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.default_landing.as_deref()),
+        );
+        let local_track_heads = tracks
+            .tracks
+            .iter()
+            .map(|(name, state)| (name.clone(), state.patch_ids.clone()))
+            .collect();
+
+        Ok(Self {
+            store_root: store_root.to_path_buf(),
+            workspace_id,
+            key_id,
+            genesis_digest,
+            genesis_checkpoint,
+            latest_checkpoint,
+            latest_checkpoint_digest,
+            remotes,
+            local_public_keys,
+            trusted_keys,
+            trusted_cas,
+            enrolled_actors,
+            revoked_actors,
+            revoked_cert_ids,
+            signed_crls,
+            default_landing_track,
+            local_audit_entries,
+            local_audit_hashes,
+            local_frontier_tips,
+            local_track_heads,
+            local_excised_patch_ids,
+            local_excision_records,
+            local_goals,
+            local_releases,
+            local_opaque_path_hashes,
+            local_external_plugins,
+            remote_sync_anchors,
+        })
+    }
+
+    /// Resolve a configured remote name using the authenticated local `.ket/config.json`.
+    pub fn resolve_remote(&self, target: &str) -> String {
+        if is_http_remote(target) {
+            target.to_owned()
+        } else {
+            self.remotes
+                .get(target)
+                .cloned()
+                .unwrap_or_else(|| target.to_owned())
+        }
+    }
+
+    /// Resolve the default local ML-DSA-87 signing key using authenticated local workspace config.
+    pub fn local_signer(&self) -> Result<ActorKeyPair> {
+        crate::workspace::resolve_local_signer(
+            &self.store_root,
+            self.key_id.as_deref(),
+            None,
+            &self.revoked_actors,
+            &self.enrolled_actors,
+            &self.local_public_keys,
+        )
+    }
+
+    /// Return the local workspace's last recorded excision epoch.
+    pub fn local_excision_epoch(&self) -> u64 {
+        self.local_excision_records.last().map_or(0, |r| r.epoch)
+    }
+
+    /// Look up the last verified remote sync anchor for `remote_target`, if any.
+    pub fn remote_sync_anchor(
+        &self,
+        remote_target: &str,
+    ) -> Option<&crate::workspace::RemoteSyncAnchor> {
+        let key = remote_anchor_key(remote_target);
+        self.remote_sync_anchors.get(&key)
+    }
+
+    /// Verify a remote [`VerifiedRemoteSnapshot`] against this client's trusted keys, CAs,
+    /// CRLs, genesis workspace identity, local excision history, and remote sync anchor.
+    pub fn verify_remote_snapshot(
+        &self,
+        remote_target: &str,
+        snapshot: &VerifiedRemoteSnapshot,
+    ) -> Result<(KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
+        let (registry, verified_certs) = verify_head_and_inventory_with_trust(
+            &self.trusted_keys,
+            &self.trusted_cas,
+            &self.revoked_actors,
+            &self.revoked_cert_ids,
+            &self.signed_crls,
+            &snapshot.head,
+            &snapshot.inventory,
+            snapshot.crl.as_ref(),
+        )?;
+        if snapshot.inventory.genesis != self.genesis_digest {
+            return Err(
+                "Remote inventory genesis does not match this local workspace".into(),
+            );
+        }
+        if snapshot.inventory.excision_epoch < self.local_excision_epoch()
+            || !snapshot
+                .inventory
+                .excision_records
+                .starts_with(&self.local_excision_records)
+        {
+            return Err("Remote inventory would roll back local signed excision history".into());
+        }
+        if let Some(anchor) = self.remote_sync_anchor(remote_target) {
+            let authorized_excision = snapshot.inventory.excision_epoch > anchor.excision_epoch
+                && snapshot
+                    .inventory
+                    .excision_records
+                    .starts_with(&self.local_excision_records);
+            if snapshot.inventory.excision_epoch < anchor.excision_epoch {
+                return Err("Remote inventory would roll back anchored excision epoch".into());
+            }
+            if !snapshot.inventory.audit.starts_with(&anchor.audit) {
+                return Err(
+                    "Remote inventory rewrote anchored sync history without authorized excision"
+                        .into(),
+                );
+            }
+            if snapshot.inventory.audit == anchor.audit
+                && snapshot.inventory.latest != anchor.latest
+                && !authorized_excision
+            {
+                return Err(
+                    "Remote inventory rewrote anchored Frontier checkpoint without authorized excision"
+                        .into(),
+                );
+            }
+        }
+        Ok((registry, verified_certs))
+    }
+
+    /// Validate that every public key and certificate listed in an outgoing [`SyncInventory`]
+    /// is trusted by this client (enrolled locally, supplied via `--trusted-key`, is the active
+    /// signer, or chains cleanly to a trusted CA without revocation or key mismatch).
+    pub fn verify_outgoing_inventory_keys(
+        &self,
+        inventory: &SyncInventory,
+        signer_key: &ActorKeyPair,
+        signer_cert: Option<&ShortLivedCert>,
+        extra_certs: &[ShortLivedCert],
+        extra_crl: Option<&SignedCrl>,
+    ) -> Result<()> {
+        let mut combined_crls = self.signed_crls.clone();
+        if let Some(c) = extra_crl {
+            if self.trusted_cas.contains_key(&c.issuer_id) {
+                verify_crl_offline(&self.trusted_cas, c)?;
+            }
+            combined_crls.push(c.clone());
+        }
+
+        let mut all_certs = inventory.certs.clone();
+        for c in extra_certs {
+            if !all_certs.iter().any(|existing| existing.cert_id == c.cert_id) {
+                all_certs.push(c.clone());
+            }
+        }
+
+        if let Some(cert) = signer_cert {
+            if !inventory.certs.iter().any(|c| c.cert_id == cert.cert_id) {
+                return Err("SyncInventory is missing the client-configured signer certificate".into());
+            }
+        }
+
+        let now = unix_now();
+        let mut trusted = self.trusted_keys.clone();
+        if let Some(existing) = trusted.get(&signer_key.actor_id) {
+            if existing != &signer_key.public_key_b64 {
+                return Err(format!(
+                    "Signer public key mismatch for actor '{}'",
+                    signer_key.actor_id
+                ));
+            }
+        } else {
+            trusted.insert(
+                signer_key.actor_id.clone(),
+                signer_key.public_key_b64.clone(),
+            );
+        }
+
+        for cert in &all_certs {
+            let subject_check = ActorKeyPair {
+                actor_id: cert.actor_id.clone(),
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: cert.subject_public_key_b64.clone(),
+                private_key_b64: None,
+            };
+            if subject_check.validate_public().is_err() {
+                return Err(format!(
+                    "Invalid certificate subject public key for '{}'",
+                    cert.actor_id
+                ));
+            }
+            if let Some(existing) = trusted.get(&cert.actor_id) {
+                if existing != &cert.subject_public_key_b64 {
+                    return Err(format!(
+                        "Certificate public key mismatch for actor '{}'",
+                        cert.actor_id
+                    ));
+                }
+            } else if !self.trusted_cas.is_empty()
+                && !cert_chain_has_revoked_actor(&self.revoked_actors, cert, &all_certs)
+                && verify_cert_chain_with_crl(
+                    &self.trusted_cas,
+                    &self.revoked_cert_ids,
+                    &combined_crls,
+                    now,
+                    cert,
+                    &all_certs,
+                )
+                .is_ok()
+            {
+                trusted.insert(cert.actor_id.clone(), cert.subject_public_key_b64.clone());
+            }
+        }
+
+        if inventory.public_keys.get(&signer_key.actor_id) != Some(&signer_key.public_key_b64) {
+            return Err("SyncInventory public_keys does not match client signing key".into());
+        }
+        for (id, pk) in &inventory.public_keys {
+            let check = ActorKeyPair {
+                actor_id: id.clone(),
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: pk.clone(),
+                private_key_b64: None,
+            };
+            check
+                .validate_public()
+                .map_err(|e| format!("Invalid public key for '{id}' in SyncInventory: {e}"))?;
+            let Some(expected_pk) = trusted.get(id) else {
+                return Err(format!(
+                    "Untrusted actor '{id}' in SyncInventory public_keys"
+                ));
+            };
+            if expected_pk != pk {
+                return Err(format!("Public key mismatch for '{id}' in SyncInventory"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that a pure-push `SyncInventory::latest` checkpoint digest matches the
+    /// pre-sync trusted workspace checkpoint without trusting arbitrary daemon rewrites.
+    pub fn verify_latest_checkpoint_digest(&self, actual_digest: &str) -> Result<()> {
+        validate(actual_digest)?;
+        if self.latest_checkpoint_digest.as_deref() == Some(actual_digest) {
+            return Ok(());
+        }
+        if self.latest_checkpoint.is_none()
+            && self.local_audit_entries.is_empty()
+            && actual_digest == self.genesis_digest
+        {
+            return Ok(());
+        }
+        if let Ok(store) = ContentObjectStore::open_readonly(&self.store_root) {
+            if let Ok(Some(mut disk_latest)) = store.load_latest_checkpoint() {
+                disk_latest.base_checkpoint = None;
+                disk_latest.delta_packs.clear();
+                disk_latest.removed_node_ids.clear();
+                if digest(&encode(&disk_latest)?) == actual_digest {
+                    let semantic_match = if let Some(ref expected) = self.latest_checkpoint {
+                        disk_latest.frontier_id == expected.frontier_id
+                            && disk_latest.frontier_index == expected.frontier_index
+                            && disk_latest.merkle_root_hex == expected.merkle_root_hex
+                            && disk_latest.log_entry_count == expected.log_entry_count
+                            && disk_latest.history_hash == expected.history_hash
+                            && disk_latest.node_headers == expected.node_headers
+                    } else {
+                        self.local_audit_entries.is_empty()
+                            && disk_latest.frontier_id == "F0"
+                            && disk_latest.frontier_index == 0
+                            && disk_latest.merkle_root_hex
+                                == self.genesis_checkpoint.merkle_root_hex
+                            && disk_latest.log_entry_count == 0
+                            && disk_latest.node_headers == self.genesis_checkpoint.node_headers
+                    };
+                    if semantic_match {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("SyncHead latest checkpoint digest does not match trusted local workspace state".into())
+    }
+}
+
 /// Client-side signing callback for remote sync operations so private keys
 /// never cross daemon IPC boundaries.
 pub trait RemoteSyncSigner: Send + Sync {
@@ -215,11 +850,13 @@ pub trait RemoteSyncSigner: Send + Sync {
         nonce: &str,
     ) -> Result<String>;
 
-    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest client-side.
-    fn sign_sync_head(&self, manifest: &str) -> Result<String>;
+    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest client-side after verifying
+    /// the accompanying inventory and sync provenance context.
+    fn sign_sync_head(&self, ctx: &SyncHeadSignContext) -> Result<String>;
 
-    /// Sign an algebraically reconciled [`CausalPatch`] client-side during diverged pull.
-    fn sign_reconciled_patch(&self, patch: &CausalPatch) -> Result<String>;
+    /// Sign an algebraically reconciled [`CausalPatch`] client-side during diverged pull
+    /// after verifying its source local patch and verified remote snapshot.
+    fn sign_reconciled_patch(&self, ctx: &ReconciledPatchSignContext) -> Result<String>;
 }
 
 /// Controls whether remote sync uses local workspace private keys (standalone mode)
@@ -286,11 +923,22 @@ impl ActiveRemoteSigner {
         }
     }
 
-    fn sign_sync_head(&self, manifest: &str) -> Result<String> {
+    fn sign_sync_head(
+        &self,
+        manifest: &str,
+        inventory: &SyncInventory,
+        previous_remote: Option<&VerifiedRemoteSnapshot>,
+        reconciled_entries: &[LogEntry],
+    ) -> Result<String> {
         let payload = format!("ket-sync-v1:{manifest}");
         let signature = match self {
             Self::Local(kp) => kp.sign_bytes(payload.as_bytes())?,
-            Self::External(s) => s.sign_sync_head(manifest)?,
+            Self::External(s) => s.sign_sync_head(&SyncHeadSignContext {
+                manifest: manifest.to_owned(),
+                inventory: Box::new(inventory.clone()),
+                previous_remote: previous_remote.cloned().map(Box::new),
+                reconciled_entries: reconciled_entries.to_vec(),
+            })?,
         };
         if !self.public_key().verify_bytes(payload.as_bytes(), &signature) {
             return Err("invalid local signing key".into());
@@ -298,13 +946,22 @@ impl ActiveRemoteSigner {
         Ok(signature)
     }
 
-    fn sign_reconciled_patch(&self, patch: &mut CausalPatch) -> Result<()> {
+    fn sign_reconciled_patch(
+        &self,
+        patch: &mut CausalPatch,
+        source_patch_id: &str,
+        remote: &VerifiedRemoteSnapshot,
+    ) -> Result<()> {
         match self {
             Self::Local(kp) => {
                 sign_patch(patch, kp)?;
             }
             Self::External(s) => {
-                let sig = s.sign_reconciled_patch(patch)?;
+                let sig = s.sign_reconciled_patch(&ReconciledPatchSignContext {
+                    patch: Box::new(patch.clone()),
+                    source_patch_id: source_patch_id.to_owned(),
+                    remote: Box::new(remote.clone()),
+                })?;
                 patch.signature = Some(sig);
                 if !verify_patch_signature(patch, s.public_key()) {
                     return Err("Invalid client-side signature on reconciled patch".into());
@@ -921,10 +1578,24 @@ impl FsStore<'_> {
         &self,
         ws: &KetWorkspaceServer,
     ) -> Result<(SyncInventory, KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
+        let (_, inventory, keys, certs) = self.read_head_with_raw(ws)?;
+        Ok((inventory, keys, certs))
+    }
+
+    fn read_head_with_raw(
+        &self,
+        ws: &KetWorkspaceServer,
+    ) -> Result<(
+        SyncHead,
+        SyncInventory,
+        KeyRegistry,
+        BTreeMap<String, ShortLivedCert>,
+    )> {
         let head: SyncHead =
             serde_json::from_slice(&fs::read(self.0.join("HEAD")).map_err(err)?).map_err(err)?;
         let inventory: SyncInventory = self.get_json(&head.manifest)?;
-        verify_head_and_inventory(ws, &head, &inventory, None)
+        let (verified, keys, certs) = verify_head_and_inventory(ws, &head, &inventory, None)?;
+        Ok((head, verified, keys, certs))
     }
 }
 
@@ -1522,6 +2193,19 @@ fn policy_from_sync_cert(
     pol
 }
 
+fn is_actor_revoked_with_sets(
+    revoked_actors: &BTreeSet<String>,
+    combined_crls: &[SignedCrl],
+    actor: &str,
+) -> bool {
+    revoked_actors.contains(actor)
+        || combined_crls.iter().any(|c| {
+            c.entries
+                .iter()
+                .any(|e| e.excise_history && e.actor_id.as_deref() == Some(actor))
+        })
+}
+
 fn is_actor_revoked_for_pull(
     ws: &KetWorkspaceServer,
     combined_crls: &[SignedCrl],
@@ -1535,8 +2219,8 @@ fn is_actor_revoked_for_pull(
         })
 }
 
-fn cert_chain_has_locally_revoked_actor(
-    ws: &KetWorkspaceServer,
+fn cert_chain_has_revoked_actor(
+    revoked_actors: &BTreeSet<String>,
     cert: &ShortLivedCert,
     all_certs: &[ShortLivedCert],
 ) -> bool {
@@ -1546,9 +2230,7 @@ fn cert_chain_has_locally_revoked_actor(
         if !visited.insert(c.cert_id.as_str()) {
             return true;
         }
-        if ws.access.revoked_actors.contains_key(&c.actor_id)
-            || ws.access.revoked_actors.contains_key(&c.issuer_id)
-        {
+        if revoked_actors.contains(&c.actor_id) || revoked_actors.contains(&c.issuer_id) {
             return true;
         }
         current = c
@@ -1559,12 +2241,17 @@ fn cert_chain_has_locally_revoked_actor(
     false
 }
 
-fn verify_head_and_inventory(
-    ws: &KetWorkspaceServer,
+#[allow(clippy::too_many_arguments)]
+fn verify_head_and_inventory_with_trust(
+    trusted_keys: &BTreeMap<String, String>,
+    trusted_cas: &BTreeMap<String, ActorKeyPair>,
+    revoked_actors: &BTreeSet<String>,
+    revoked_cert_ids: &[String],
+    local_crls: &[SignedCrl],
     head: &SyncHead,
     inventory: &SyncInventory,
     crl: Option<&SignedCrl>,
-) -> Result<(SyncInventory, KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
+) -> Result<(KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
     if inventory.version != 1 {
         return Err("unsupported Ket object protocol version".into());
     }
@@ -1572,23 +2259,23 @@ fn verify_head_and_inventory(
     if expected_manifest != head.manifest {
         return Err("remote inventory digest mismatch".into());
     }
-    if ws.keys.keys.is_empty() && ws.trusted_cas.is_empty() {
+    if trusted_keys.is_empty() && trusted_cas.is_empty() {
         return Err(
             "Refusing untrusted remote sync: no trusted public keys or CAs enrolled locally".into(),
         );
     }
 
-    let mut combined_crls = ws.signed_crls.clone();
+    let mut combined_crls = local_crls.to_vec();
     if let Some(c) = crl {
-        if ws.trusted_cas.contains_key(&c.issuer_id) {
-            verify_crl_offline(&ws.trusted_cas, c)?;
+        if trusted_cas.contains_key(&c.issuer_id) {
+            verify_crl_offline(trusted_cas, c)?;
         }
         combined_crls.push(c.clone());
     }
 
     let now = unix_now();
     let mut verified_certs: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
-    if !ws.trusted_cas.is_empty() && !inventory.certs.is_empty() {
+    if !trusted_cas.is_empty() && !inventory.certs.is_empty() {
         for cert in &inventory.certs {
             let subject_check = ActorKeyPair {
                 actor_id: cert.actor_id.clone(),
@@ -1599,19 +2286,18 @@ fn verify_head_and_inventory(
             if subject_check.validate_public().is_err() {
                 continue;
             }
-            if cert_chain_has_locally_revoked_actor(ws, cert, &inventory.certs) {
+            if cert_chain_has_revoked_actor(revoked_actors, cert, &inventory.certs) {
                 continue;
             }
-            if ws
-                .keys
+            if trusted_keys
                 .get(&cert.actor_id)
-                .is_some_and(|old| old.public_key_b64 != cert.subject_public_key_b64)
+                .is_some_and(|old| old != &cert.subject_public_key_b64)
             {
                 return Err(format!("key mismatch for {}", cert.actor_id));
             }
             if verify_cert_chain_with_crl(
-                &ws.trusted_cas,
-                &ws.revoked_cert_ids,
+                trusted_cas,
+                revoked_cert_ids,
                 &combined_crls,
                 now,
                 cert,
@@ -1625,8 +2311,8 @@ fn verify_head_and_inventory(
     }
 
     let mut registry = KeyRegistry::default();
-    for (id, kp) in &ws.keys.keys {
-        registry.register_public_key(id, &kp.public_key_b64);
+    for (id, pk) in trusted_keys {
+        registry.register_public_key(id, pk);
     }
     for (id, cert) in &verified_certs {
         registry.register_public_key(id, &cert.subject_public_key_b64);
@@ -1656,10 +2342,10 @@ fn verify_head_and_inventory(
     let signer = registry
         .get(&head.signer)
         .ok_or("untrusted Ket remote signature: missing manifest signer")?;
-    if is_actor_revoked_for_pull(ws, &combined_crls, &head.signer) {
+    if is_actor_revoked_with_sets(revoked_actors, &combined_crls, &head.signer) {
         return Err("untrusted Ket remote signature: signer is revoked".into());
     }
-    if ws.keys.get(&head.signer).is_none() {
+    if !trusted_keys.contains_key(&head.signer) {
         let Some(cert) = verified_certs.get(&head.signer) else {
             return Err("untrusted Ket remote signature".into());
         };
@@ -1676,6 +2362,32 @@ fn verify_head_and_inventory(
     ) {
         return Err("untrusted Ket remote signature".into());
     }
+    Ok((registry, verified_certs))
+}
+
+fn verify_head_and_inventory(
+    ws: &KetWorkspaceServer,
+    head: &SyncHead,
+    inventory: &SyncInventory,
+    crl: Option<&SignedCrl>,
+) -> Result<(SyncInventory, KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
+    let trusted_keys: BTreeMap<String, String> = ws
+        .keys
+        .keys
+        .iter()
+        .map(|(id, kp)| (id.clone(), kp.public_key_b64.clone()))
+        .collect();
+    let revoked_actors: BTreeSet<String> = ws.access.revoked_actors.keys().cloned().collect();
+    let (registry, verified_certs) = verify_head_and_inventory_with_trust(
+        &trusted_keys,
+        &ws.trusted_cas,
+        &revoked_actors,
+        &ws.revoked_cert_ids,
+        &ws.signed_crls,
+        head,
+        inventory,
+        crl,
+    )?;
     Ok((inventory.clone(), registry, verified_certs))
 }
 
@@ -2129,7 +2841,9 @@ fn build_push_bundle(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
     signer: &ActiveRemoteSigner,
-    previous: &[ShortLivedCert],
+    previous_certs: &[ShortLivedCert],
+    previous_remote: Option<&VerifiedRemoteSnapshot>,
+    reconciled_in_sync: bool,
 ) -> Result<(
     FrontierCheckpoint,
     FrontierCheckpoint,
@@ -2148,13 +2862,13 @@ fn build_push_bundle(
     checkpoint.base_checkpoint = None;
     checkpoint.delta_packs.clear();
     checkpoint.removed_node_ids.clear();
-    let audit = ws
+    let audit: Vec<String> = ws
         .log
         .entries
         .iter()
         .map(|entry| encode(entry).map(|data| digest(&data)))
         .collect::<Result<_>>()?;
-    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous
+    let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous_certs
         .iter()
         .filter(|cert| {
             cert.actor_id != signer.actor_id()
@@ -2256,7 +2970,22 @@ fn build_push_bundle(
             .collect(),
     };
     let manifest = digest(&encode(&inventory)?);
-    let signature = signer.sign_sync_head(&manifest)?;
+    let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
+        previous_remote
+            .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
+            .map_or_else(Vec::new, |prev| {
+                ws.log
+                    .entries
+                    .iter()
+                    .skip(prev.inventory.audit.len())
+                    .cloned()
+                    .collect()
+            })
+    } else {
+        Vec::new()
+    };
+    let signature =
+        signer.sign_sync_head(&manifest, &inventory, previous_remote, &reconciled_entries)?;
     let head = SyncHead {
         manifest,
         signer: signer.actor_id().to_owned(),
@@ -2277,7 +3006,13 @@ pub fn push_with_lock_ttl(
     remote: &Path,
     lock_lease_ttl_secs: u64,
 ) -> Result<Transfer> {
-    push_with_lock_ttl_and_signing_mode(ws, remote, lock_lease_ttl_secs, &SyncSigningMode::Local)
+    push_with_lock_ttl_and_signing_mode(
+        ws,
+        remote,
+        lock_lease_ttl_secs,
+        &SyncSigningMode::Local,
+        false,
+    )
 }
 
 fn push_with_lock_ttl_and_signing_mode(
@@ -2285,18 +3020,19 @@ fn push_with_lock_ttl_and_signing_mode(
     remote: &Path,
     lock_lease_ttl_secs: u64,
     signing_mode: &SyncSigningMode,
+    reconciled_in_sync: bool,
 ) -> Result<Transfer> {
     let _lock = ws.lock_snapshot()?;
     ready(ws)?;
     let signer = authorized_push_signer(ws, None, signing_mode)?;
-    let (initial, checkpoint, inventory, head) = build_push_bundle(ws, None, &signer, &[])?;
-    if !inventory.excision_records.is_empty() || inventory.excision_epoch > 0 {
+    let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+    if !ws.excision_records.is_empty() || excision_epoch > 0 {
         let entries = ws.log.entries.try_as_slice()?;
         let verified_excised = verify_excision_sync_records(
             &ws.genesis_graph,
             entries,
-            inventory.excision_epoch,
-            &inventory.excision_records,
+            excision_epoch,
+            &ws.excision_records,
             &ws.keys,
             |signer_id| {
                 !ws.access.revoked_actors.contains_key(signer_id)
@@ -2312,13 +3048,30 @@ fn push_with_lock_ttl_and_signing_mode(
     }
     let _writer = FsRemoteLock::acquire(remote, lock_lease_ttl_secs)?;
     let store = FsStore(remote);
+    let path = remote.join("HEAD");
+    let previous_remote = if path.try_exists().map_err(err)? {
+        let (prev_head, prev_inv, _, _) = store.read_head_with_raw(ws)?;
+        Some(VerifiedRemoteSnapshot {
+            head: prev_head,
+            inventory: prev_inv,
+            crl: None,
+        })
+    } else {
+        None
+    };
+    let (initial, checkpoint, inventory, head) = build_push_bundle(
+        ws,
+        None,
+        &signer,
+        &[],
+        previous_remote.as_ref(),
+        reconciled_in_sync,
+    )?;
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
     };
-    let path = remote.join("HEAD");
-    let unchanged = if path.try_exists().map_err(err)? {
-        let (prev, _, _) = store.read_head(ws)?;
+    let unchanged = if let Some(prev) = previous_remote.map(|r| r.inventory) {
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
@@ -2412,6 +3165,7 @@ pub fn push_url_with_timeouts(
         remote_url,
         auth,
         &SyncSigningMode::Local,
+        false,
         connect_timeout,
         request_timeout,
     )
@@ -2422,6 +3176,7 @@ fn push_url_with_timeouts_and_signing_mode(
     remote_url: &str,
     auth: Option<&RemoteAuth>,
     signing_mode: &SyncSigningMode,
+    reconciled_in_sync: bool,
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<Transfer> {
@@ -2447,24 +3202,35 @@ fn push_url_with_timeouts_and_signing_mode(
     ready(ws)?;
     let signer = authorized_push_signer(ws, resolved_auth.as_ref(), signing_mode)?;
     let refs = store.fetch_refs()?;
-    let previous = refs
+    let previous_remote = refs
         .head
         .zip(refs.inventory)
         .map(|(head, inventory)| {
-            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())
-                .map(|(verified, _, _)| verified)
+            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref()).map(
+                |(verified, _, _)| VerifiedRemoteSnapshot {
+                    head,
+                    inventory: verified,
+                    crl: refs.crl.clone(),
+                },
+            )
         })
         .transpose()?;
-    let previous_certs = previous
+    let previous_certs = previous_remote
         .as_ref()
-        .map_or(&[][..], |inv| inv.certs.as_slice());
-    let (initial, checkpoint, inventory, head) =
-        build_push_bundle(ws, resolved_auth.as_ref(), &signer, previous_certs)?;
+        .map_or(&[][..], |r| r.inventory.certs.as_slice());
+    let (initial, checkpoint, inventory, head) = build_push_bundle(
+        ws,
+        resolved_auth.as_ref(),
+        &signer,
+        previous_certs,
+        previous_remote.as_ref(),
+        reconciled_in_sync,
+    )?;
     let mut stats = Transfer {
         frontier: ws.repo.frontier_id(),
         ..Transfer::default()
     };
-    let existing_audit_len = if let Some(prev) = previous {
+    let existing_audit_len = if let Some(prev) = previous_remote.map(|r| r.inventory) {
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
@@ -2556,15 +3322,19 @@ fn pull_with_signing_mode(
     ws.mutate(true, |ws| {
         ready(ws)?;
         let store = FsStore(remote);
-        let (inventory, keys, verified_certs) = store.read_head(ws)?;
+        let (head, inventory, keys, verified_certs) = store.read_head_with_raw(ws)?;
+        let remote_snapshot = VerifiedRemoteSnapshot {
+            head,
+            inventory,
+            crl: None,
+        };
         pull_from_store_locked(
             ws,
             &store,
             &remote_key,
-            &inventory,
+            &remote_snapshot,
             &keys,
             &verified_certs,
-            None,
             signing_mode,
         )
     })
@@ -2649,14 +3419,18 @@ fn pull_url_with_timeouts_and_signing_mode(
             .ok_or("remote repository missing inventory")?;
         let (inventory, keys, verified_certs) =
             verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
+        let remote_snapshot = VerifiedRemoteSnapshot {
+            head,
+            inventory,
+            crl: refs.crl,
+        };
         pull_from_store_locked(
             ws,
             &store,
             &remote_key,
-            &inventory,
+            &remote_snapshot,
             &keys,
             &verified_certs,
-            refs.crl.as_ref(),
             signing_mode,
         )
     })
@@ -2719,7 +3493,7 @@ fn record_pushed_anchor(ws: &mut KetWorkspaceServer, remote_key: &str) -> Result
         let latest = ws
             .object_store
             .load_latest_checkpoint()?
-            .map_or_default(|cp| digest(&encode(&cp).unwrap_or_default()));
+            .map_or_else(String::new, |cp| checkpoint_digest(&cp).unwrap_or_default());
         let frontier = Some(ws.repo.frontier_id());
         let synced_at = Some(unix_now());
         ws.record_remote_sync_anchor(
@@ -2764,6 +3538,7 @@ fn sync_with_retries_and_signing_mode(
     let retries = max_retries.max(1);
     let remote_key = remote_anchor_key_path(remote);
     let mut total = Transfer::default();
+    let mut reconciled_in_sync = false;
 
     for attempt in 0..retries {
         drop(ws.lock_current()?);
@@ -2774,6 +3549,7 @@ fn sync_with_retries_and_signing_mode(
                 remote,
                 DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS,
                 signing_mode,
+                reconciled_in_sync,
             ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
@@ -2826,6 +3602,7 @@ fn sync_with_retries_and_signing_mode(
                 remote,
                 DEFAULT_REMOTE_LOCK_LEASE_TTL_SECS,
                 signing_mode,
+                reconciled_in_sync,
             ) {
                 Ok(pushed) => {
                     record_pushed_anchor(ws, &remote_key)?;
@@ -2845,6 +3622,9 @@ fn sync_with_retries_and_signing_mode(
         }
 
         let pulled = pull_with_signing_mode(ws, remote, signing_mode)?;
+        if pulled.rebased_patches > 0 {
+            reconciled_in_sync = true;
+        }
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
@@ -2926,6 +3706,7 @@ fn sync_url_with_options_and_signing_mode(
     let retries = max_retries.max(1);
     let remote_key = remote_anchor_key_url(remote_url);
     let mut total = Transfer::default();
+    let mut reconciled_in_sync = false;
 
     for attempt in 0..retries {
         drop(ws.lock_current()?);
@@ -2949,6 +3730,7 @@ fn sync_url_with_options_and_signing_mode(
                 remote_url,
                 auth,
                 signing_mode,
+                reconciled_in_sync,
                 connect_timeout,
                 request_timeout,
             ) {
@@ -3003,6 +3785,7 @@ fn sync_url_with_options_and_signing_mode(
                 remote_url,
                 auth,
                 signing_mode,
+                reconciled_in_sync,
                 connect_timeout,
                 request_timeout,
             ) {
@@ -3031,6 +3814,9 @@ fn sync_url_with_options_and_signing_mode(
             connect_timeout,
             request_timeout,
         )?;
+        if pulled.rebased_patches > 0 {
+            reconciled_in_sync = true;
+        }
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
@@ -3406,6 +4192,7 @@ fn diverged_patch_commutes_with_remote(repo: &KetRepo, probe: &CausalPatch) -> b
         && res.causal_conflicts.is_empty()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reconciled_patch(
     ws: &mut KetWorkspaceServer,
     orig: &CausalPatch,
@@ -3413,6 +4200,7 @@ fn build_reconciled_patch(
     same_author: bool,
     base_frontier: String,
     parents: Vec<String>,
+    remote_snapshot: &VerifiedRemoteSnapshot,
 ) -> Result<CausalPatch> {
     let signer_actor_id = signer.actor_id();
     let new_id = ws.allocate_next_patch_id(signer_actor_id);
@@ -3482,7 +4270,7 @@ fn build_reconciled_patch(
         cosigner_id: None,
         cosignature: None,
     });
-    signer.sign_reconciled_patch(&mut patch)?;
+    signer.sign_reconciled_patch(&mut patch, &orig.id, remote_snapshot)?;
     Ok(patch)
 }
 
@@ -3491,12 +4279,13 @@ fn pull_from_store_locked(
     ws: &mut KetWorkspaceServer,
     store: &impl RemoteStore,
     remote_key: &str,
-    inventory: &SyncInventory,
+    remote_snapshot: &VerifiedRemoteSnapshot,
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
-    crl: Option<&SignedCrl>,
     signing_mode: &SyncSigningMode,
 ) -> Result<Transfer> {
+    let inventory = &remote_snapshot.inventory;
+    let crl = remote_snapshot.crl.as_ref();
     ws.check_remote_sync_anchor(remote_key, inventory)?;
     let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
     for (id, digest) in &inventory.required_plugins {
@@ -4025,6 +4814,7 @@ fn pull_from_store_locked(
                     same_author,
                     current_frontier,
                     current_tips,
+                    remote_snapshot,
                 )?;
                 let new_id = rebased.id.clone();
                 let solve_report = ws.solve_and_commit_rebased_patch(rebased)?;
@@ -4050,6 +4840,7 @@ fn pull_from_store_locked(
                     same_author,
                     common_frontier_id.clone(),
                     collision_parents,
+                    remote_snapshot,
                 )?;
                 let new_id = rebased.id.clone();
                 ws.solve_and_commit_rebased_patch(rebased)?;
@@ -4331,5 +5122,91 @@ mod tests {
 
         stall_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = stall_srv.join();
+    }
+
+    #[test]
+    fn remote_sync_trust_context_loads_readonly_and_fails_closed_on_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("repo");
+        let ket_home = dir.path().join("ket-home");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("notes.txt"), "hello\n").unwrap();
+
+        let _ = crate::workspace::init_ket_workspace_with_options(
+            &src,
+            Some("alice"),
+            Some(&ket_home),
+            &crate::workspace::InitKeyMode::Default,
+            None,
+        )
+        .unwrap();
+        let ws = KetWorkspaceServer::new_with_key_home(
+            &src,
+            None,
+            crate::workspace::McpProfile::Full,
+            Some(ket_home.clone()),
+        )
+        .unwrap();
+        let expected_ws_id = ws.workspace_id();
+        ws.persist_all().unwrap();
+        drop(ws);
+
+        let extra_bob = ActorKeyPair::generate("bob").unwrap();
+        let err_priv = RemoteSyncTrustContext::load_readonly(
+            &src,
+            std::slice::from_ref(&extra_bob),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_priv.contains("private key material"),
+            "must reject private key in extra_trusted_keys: {err_priv}"
+        );
+
+        let wrong_alice = ActorKeyPair::generate("alice").unwrap().public_only();
+        let err_mismatch = RemoteSyncTrustContext::load_readonly(
+            &src,
+            &[wrong_alice],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_mismatch.contains("Trusted key mismatch"),
+            "must reject conflicting public key for enrolled actor: {err_mismatch}"
+        );
+
+        let ctx = RemoteSyncTrustContext::load_readonly(
+            &src,
+            &[extra_bob.public_only()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ctx.workspace_id, expected_ws_id);
+        assert!(ctx.trusted_keys.contains_key("alice"));
+        assert!(ctx.trusted_keys.contains_key("bob"));
+        assert!(ctx.local_audit_entries.is_empty());
+
+        let log_path = src.join(".ket/log.jsonl");
+        fs::write(&log_path, "{invalid json\n").unwrap();
+        let err_log = RemoteSyncTrustContext::load_readonly(&src, &[], &[]).unwrap_err();
+        assert!(!err_log.is_empty());
+        let _ = fs::remove_file(&log_path);
+
+        let cfg_path = src.join(".ket/config.json");
+        let mut cfg_val: serde_json::Value =
+            serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        cfg_val["trustAnchorMac"] = serde_json::Value::String("0".repeat(128));
+        fs::write(&cfg_path, serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        let err_mac = RemoteSyncTrustContext::load_readonly_with_key_home(
+            &src,
+            Some(&ket_home),
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            err_mac.contains("Trust anchor authentication failed"),
+            "tampered config.json trustAnchorMac must fail closed: {err_mac}"
+        );
     }
 }

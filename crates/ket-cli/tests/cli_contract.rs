@@ -820,3 +820,64 @@ sys.exit(proc.returncode if proc.returncode is not None else 124)
     );
     assert!(h.server().excised_patch_ids.contains("p_1_bob"));
 }
+
+#[test]
+fn daemon_unavailable_on_ports_45401_and_40312_returns_service_unavailable() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::thread;
+
+    for port in [45401u16, 40312u16] {
+        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+        let h = Harness::new();
+        let ket_dir = h.root.join(".ket");
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(ket_dir.join("daemon.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let addr = format!("http://127.0.0.1:{port}");
+        fs::write(
+            ket_dir.join("daemon.json"),
+            json!({
+                "schemaVersion": 1,
+                "addr": addr,
+                "token": "test-token",
+                "pid": std::process::id(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let out = h.run_null_stdin(&h.root, &["sync", "--local", "--json"]);
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        let err = parse_stderr_error_json(&out);
+        assert_eq!(err["error"]["code"], "E_SERVICE_UNAVAILABLE");
+        assert_eq!(err["error"]["category"], "service_unavailable");
+        assert_eq!(err["error"]["exitCode"], 7);
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("http://127.0.0.1:{port}")),
+            "expected daemon address in error message: {err}"
+        );
+        drop(lock);
+        handle.join().unwrap();
+    }
+}

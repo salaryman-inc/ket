@@ -16,7 +16,7 @@ Ordinary `ket` commands **never wait on unexpected stdin**.
 | Plugin activation on init | `ket init --interactive` | `ket init --auto-install-plugins` (after reviewing `ket.plugins`) |
 | Secret entry | `ket secret set <scope> <key> --interactive` | Pipe value on stdin (`printf '%s' "$SECRET" \| ket secret set <scope> <key>`) — never via argv |
 | Actor/goal excision | `ket excise <actor> --interactive`, `ket goal abort <slug> --interactive` | Preview with `--dry-run`, then authorize with `--plan <planId>` |
-| Irreversible DEK crypto-shredding | `ket gc --shred-scope <scope> --interactive` | Preview with `ket gc --shred-scope <scope> --dry-run`, then authorize with `--plan <planId>` |
+| Irreversible DEK crypto-shredding | `ket gc --shred-scope <scope> --interactive`, `ket server gc <org> <repo> --shred-scope <scope> --interactive` | Preview with `--dry-run`, then authorize with `--plan <planId>` |
 | Closing a dirty lens | `ket lens close <dir> --dry-run` (review) | `ket land`, `ket lens close <dir> --plan <planId>`, or `ket lens close <dir> --force` |
 
 ## 2. Output Modes, Stdout/Stderr Separation, and Pipe Behavior
@@ -100,9 +100,9 @@ Destructive commands never treat non-interactive mode as implicit consent:
 
 1. **Impact preview (`--dry-run`):** Computes the exact scope of the operation and emits a deterministic cryptographic plan identifier (`plan:<24-hex>` SHA-256 digest) bound to live workspace state (log tip/digest, frontier, target, affected patches/files/scopes/hashes).
 2. **Explicit authorization (`--plan <planId>`):** Re-computes the live plan digest immediately before execution.
-   - Missing authorization on irreversible operations (`ket excise`, `ket goal abort`, `ket gc --shred-scope`) fails with `E_CONFIRMATION_REQUIRED` (exit code `2`) and prints the preview + exact `--plan <planId>` command.
-   - A mismatched or outdated `--plan <planId>` fails with `E_STALE_PLAN` (exit code `5`) without mutating any state.
-3. **Additional plan-supported commands:** `ket gc` (all sweeps), `ket lens close` (bound to exact dirty file hashes, frontier, and revocation target), `ket track delete`, and `ket actor revoke` all support `--dry-run` + `--plan <planId>` with stale-plan rejection.
+   - Missing authorization on irreversible operations (`ket excise`, `ket goal abort`, `ket gc --shred-scope`, `ket server gc --shred-scope`) fails with `E_CONFIRMATION_REQUIRED` (exit code `2`) and prints the preview + exact `--plan <planId>` command.
+   - A mismatched or outdated `--plan <planId>` fails with `E_STALE_PLAN` (exit code `5`, HTTP `409` on `ket-server`) without mutating any state.
+3. **Additional plan-supported commands:** `ket gc` (all sweeps), `ket lens close` (bound to exact dirty file hashes, frontier, and revocation target), `ket track delete`, `ket actor revoke`, `ket server gc`, `ket server actor revoke`, `ket server token revoke`, and `ket server release-root revoke` all support `--dry-run` + `--plan <planId>` with atomic stale-plan rejection.
 
 ## 5. Compatibility Rules
 

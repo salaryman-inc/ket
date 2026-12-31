@@ -881,6 +881,22 @@ mod tests {
                 .to_string(),
         );
         rust_answers.push("p0|p3".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|true|true".to_string());
+        rust_answers.push("p0,p1|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|w_fail|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|timed_out|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|cancelled|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|missing_runner|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|false|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|true|false".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0|p_legacy|p1|passed|true|true".to_string());
+        rust_answers.push("p0|p_legacy".to_string());
 
         let mut child = Command::new(&oracle)
             .arg("batch-oracle")
