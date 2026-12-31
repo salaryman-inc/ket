@@ -280,7 +280,10 @@ fn global_npm_root() -> Option<&'static Path> {
     CACHE
         .get_or_init(|| {
             let cmd = if cfg!(windows) { "npm.cmd" } else { "npm" };
-            let out = Command::new(cmd).args(["root", "-g"]).output().ok()?;
+            let out = crate::sandbox::output_guarded_command(
+                Command::new(cmd).args(["root", "-g"]),
+            )
+            .ok()?;
             if !out.status.success() {
                 return None;
             }

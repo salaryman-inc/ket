@@ -287,6 +287,8 @@ pub struct RestoreReport {
     pub files_restored: usize,
     pub checked_out_files: usize,
     pub contains_secrets: bool,
+    #[serde(default)]
+    pub requires_trust_reapproval: bool,
     pub credential_recovery_hint: String,
 }
 
@@ -1067,6 +1069,13 @@ pub fn restore_workspace(
     sync_directory(staging.path())?;
     activate_staged_dir(staging, &parent, &resolved_target, existed_empty)?;
 
+    let requires_trust_reapproval = super::inspect_workspace_trust(&resolved_target, None)
+        .is_ok_and(|report| report.requires_reapproval);
+    let mut credential_recovery_hint = "Signing secrets are excluded from portable backups. To sign new commits, reconnect an enrolled key (`ket actor reconnect-key --key <path>` or `KET_SIGNING_KEY`) or enroll a new identity (`ket actor keygen` + `ket actor add`). Never restore stale LMS release key counters.".to_owned();
+    if requires_trust_reapproval {
+        credential_recovery_hint.push_str(" Restored configuration contains remotes or externalPlugins that remain unauthenticated on this host; review them with `ket trust inspect` and explicitly approve or drop them with `ket trust reanchor` before opening the live workspace.");
+    }
+
     Ok(RestoreReport {
         target_dir: resolved_target.display().to_string(),
         workspace_id: summary.workspace_id,
@@ -1078,7 +1087,8 @@ pub fn restore_workspace(
         files_restored: manifest.files.len(),
         checked_out_files,
         contains_secrets: false,
-        credential_recovery_hint: "Signing secrets are excluded from portable backups. To sign new commits, reconnect an enrolled key (`ket actor reconnect-key --key <path>` or `KET_SIGNING_KEY`) or enroll a new identity (`ket actor keygen` + `ket actor add`). Never restore stale LMS release key counters.".into(),
+        requires_trust_reapproval,
+        credential_recovery_hint,
     })
 }
 
