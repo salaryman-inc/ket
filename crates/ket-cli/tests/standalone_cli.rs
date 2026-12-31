@@ -618,6 +618,7 @@ fn spawn_503_ping_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) 
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
                     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                     let mut request = BufReader::new((&stream).take(8192));
                     let mut line = String::new();
