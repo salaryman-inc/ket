@@ -412,12 +412,29 @@ fn copy_dir_excluding_secrets(src: &Path, dst: &Path) -> Result<()> {
             "signer-key.json"
                 | "human-key.json"
                 | "lms-release-key.json"
+                | "trust-anchor.key"
+                | "agent.key"
+                | "agent.cert"
                 | "daemon.json"
+                | "daemon.lock"
+                | "daemon.start.lock"
+                | "daemon.land.lock"
+                | "daemon.log"
                 | "lock"
+                | "probes.lock"
+                | "lenses.json"
+                | "lenses.lock"
+                | "webhook_outbox.lock"
+                | "advisory.json"
+                | "preview-nonces.json"
                 | "cache"
                 | "graph"
+                | "search"
+                | "deps"
+                | "deps-state.json"
                 | "witness-index.bin"
-        ) {
+        ) || super::portability::is_temp_artifact_name(&lossy)
+        {
             continue;
         }
         let from = entry.path();

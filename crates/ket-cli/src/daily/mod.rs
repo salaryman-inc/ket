@@ -193,6 +193,16 @@ pub(crate) fn discover_lens_cwd() -> Result<Option<DiscoveredLens>, String> {
     discover_lens_from(&cwd)
 }
 
+fn ensure_bound_store_available(path: &Path) -> Result<(), String> {
+    if !path.is_dir() || !is_ket_store_dir(path) {
+        return Err(format!(
+            "Backing .ket store at {} is unavailable (moved directory or disconnected drive). Reconnect the volume or pass --src/--store <path>.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the backing workspace `(source_dir, store_opt)` and active lens directory from
 /// explicit overrides, an enclosing `.ket-lens/manifest.json`, or an enclosing `.ket/` store.
 pub(crate) fn resolve_workspace_context(
@@ -221,6 +231,7 @@ pub(crate) fn resolve_workspace_context(
                     lens.lens_root.display()
                 )
             })?;
+        ensure_bound_store_available(store.as_deref().unwrap_or(&src))?;
         return Ok((src, store, lens.lens_root, Some(lens.manifest)));
     }
     if let Some(store) = explicit_store {
@@ -309,6 +320,7 @@ pub(super) fn work_dir(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     }
     if let Some(lens) = discover_lens_from(&cwd)? {
         if let Some(root) = lens.manifest.source_dir.or(lens.manifest.store_root) {
+            ensure_bound_store_available(&root)?;
             return Ok(root);
         }
     }

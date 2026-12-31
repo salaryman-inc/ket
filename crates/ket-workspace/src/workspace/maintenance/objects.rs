@@ -27,7 +27,7 @@ pub(super) fn inspect(
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
     registry: &ket_lang::LanguageRegistry,
-) -> Result<(usize, usize, String)> {
+) -> Result<(usize, usize, String, usize, SemanticGraph)> {
     let dir = root.join(".ket");
     let blobs = dir.join("objects");
     let checkpoints = dir.join("checkpoints");
@@ -56,7 +56,7 @@ pub(super) fn inspect(
             continue;
         }
         if shard == packs_dir {
-            count += inspect_object_packs(&packs_dir)?;
+            count += inspect_object_packs(&packs_dir, plan)?;
             continue;
         }
         if !exists(&shard)? || !shard.is_dir() {
@@ -195,25 +195,27 @@ pub(super) fn inspect(
         }
     }
 
-    for (label, (path, cp)) in &raw_manifests {
-        let graph = &graphs[label];
-        let pack_path = path.with_extension("pack");
-        if let Some(base_label) = cp.base_checkpoint.as_deref() {
-            let prev_label = if cp.delta_packs.len() <= 1 {
-                base_label
+    if plan.require_derived_packs {
+        for (label, (path, cp)) in &raw_manifests {
+            let graph = &graphs[label];
+            let pack_path = path.with_extension("pack");
+            if let Some(base_label) = cp.base_checkpoint.as_deref() {
+                let prev_label = if cp.delta_packs.len() <= 1 {
+                    base_label
+                } else {
+                    &cp.delta_packs[cp.delta_packs.len() - 2]
+                };
+                let prev_graph = graphs.get(prev_label).ok_or_else(|| {
+                    format!(
+                        "{}: Missing predecessor checkpoint {prev_label}",
+                        path.display()
+                    )
+                })?;
+                let expected_delta = expected_delta_pack(prev_graph, graph);
+                check_delta_pack(plan, &pack_path, &expected_delta)?;
             } else {
-                &cp.delta_packs[cp.delta_packs.len() - 2]
-            };
-            let prev_graph = graphs.get(prev_label).ok_or_else(|| {
-                format!(
-                    "{}: Missing predecessor checkpoint {prev_label}",
-                    path.display()
-                )
-            })?;
-            let expected_delta = expected_delta_pack(prev_graph, graph);
-            check_delta_pack(plan, &pack_path, &expected_delta)?;
-        } else {
-            check_pack(plan, &store, &pack_path, graph, cp)?;
+                check_pack(plan, &store, &pack_path, graph, cp)?;
+            }
         }
     }
 
@@ -221,11 +223,20 @@ pub(super) fn inspect(
         .remove("genesis")
         .ok_or("Missing genesis checkpoint")?;
     let workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
-    history::check(log, state, keys, registry, genesis, &manifests)?;
-    if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
-        check_prefix_cache(plan, &checkpoints.join("latest.prefix"), log, state, latest)?;
+    let (frontier_index, final_graph) =
+        history::check(log, state, keys, registry, genesis, &manifests)?;
+    if plan.require_derived_packs {
+        if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
+            check_prefix_cache(plan, &checkpoints.join("latest.prefix"), log, state, latest)?;
+        }
     }
-    Ok((count, manifests.len(), workspace_id))
+    Ok((
+        count,
+        manifests.len(),
+        workspace_id,
+        frontier_index,
+        final_graph,
+    ))
 }
 
 fn check_prefix_cache(
@@ -242,7 +253,7 @@ fn check_prefix_cache(
     };
     if let Some(data) = original.as_ref() {
         if let Err(e) = schema::current(data) {
-            if e.is_data() {
+            if e.is_data() && e.to_string().contains("schemaVersion") {
                 return Err(format!("{}: {e}", path.display()));
             }
         }
@@ -369,7 +380,7 @@ fn check_prefix_cache(
     Ok(())
 }
 
-fn inspect_object_packs(packs_dir: &Path) -> Result<usize> {
+fn inspect_object_packs(packs_dir: &Path, plan: &mut Plan) -> Result<usize> {
     if !exists(packs_dir)? || !packs_dir.is_dir() {
         return Err(format!("Invalid object packs directory {}", packs_dir.display()));
     }
@@ -377,6 +388,23 @@ fn inspect_object_packs(packs_dir: &Path) -> Result<usize> {
     for path in children(packs_dir)? {
         if !exists(&path)? || !path.is_file() {
             return Err(format!("Invalid object pack entry {}", path.display()));
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if super::portability::is_temp_artifact_name(name) {
+            if plan.repair {
+                plan.remove(path);
+                continue;
+            }
+            if !plan.require_derived_packs {
+                continue;
+            }
+            return Err(format!(
+                "Interrupted object pack temp file {}. Run ket fsck --repair.",
+                path.display()
+            ));
         }
         if path.extension().and_then(|s| s.to_str()) != Some("kpack") {
             return Err(format!("Unexpected object pack file {}", path.display()));
@@ -437,7 +465,9 @@ fn check_pack(
     };
     if let Some(data) = original.as_ref() {
         match schema::current(data) {
-            Err(e) if e.is_data() => return Err(format!("{}: {e}", path.display())),
+            Err(e) if e.is_data() && e.to_string().contains("schemaVersion") => {
+                return Err(format!("{}: {e}", path.display()));
+            }
             Ok(current) => {
                 if let Ok(pack_ref) = serde_json::from_slice::<CheckpointPackRef>(data) {
                     if pack_ref.merkle_root_hex == cp.merkle_root_hex {
@@ -531,7 +561,9 @@ fn check_delta_pack(
     };
     if let Some(data) = original.as_ref() {
         match schema::current(data) {
-            Err(e) if e.is_data() => return Err(format!("{}: {e}", path.display())),
+            Err(e) if e.is_data() && e.to_string().contains("schemaVersion") => {
+                return Err(format!("{}: {e}", path.display()));
+            }
             Ok(current) => {
                 if serde_json::from_slice::<CheckpointDeltaPack>(data)
                     .is_ok_and(|pack| pack == *expected)
