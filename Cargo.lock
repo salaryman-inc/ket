@@ -1615,6 +1615,7 @@ dependencies = [
  "ket-workspace",
  "ket-workspace-host",
  "rand_core 0.6.4",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
