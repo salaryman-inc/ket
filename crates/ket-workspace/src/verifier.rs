@@ -17,7 +17,10 @@ pub struct Job {
 }
 
 /// Capture the same toolchain and dependency inputs as the verification cache.
-pub fn environment(graph: &SemanticGraph, toolchain: &str) -> String {
+///
+/// Fails closed when any language toolchain, adapter worker, or environment input cannot be
+/// fingerprinted, so hosted attestation never binds to a stable fallback identity.
+pub fn environment(graph: &SemanticGraph, toolchain: &str) -> Result<String, String> {
     let mut snapshot = toolchain.to_string();
     let languages = graph
         .nodes
@@ -25,19 +28,27 @@ pub fn environment(graph: &SemanticGraph, toolchain: &str) -> String {
         .map(|n| n.language.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     snapshot.push_str(&languages.len().to_string());
+    let policy = ket_lang::SandboxPolicy::default();
     for language in languages {
-        snapshot.push_str(&ket_lang::cache::verifier_fingerprint_for_lang(
+        let fp = ket_lang::cache::verifier_fingerprint_for_lang_checked(
             "typecheck",
             language,
             graph,
             ket_lang::DeterminismTier::DeterministicTypecheck,
             None,
-        ));
+            &policy,
+        )
+        .map_err(|reason| {
+            format!(
+                "Verification environment for language \"{language}\" is unknown ({reason:?}); refusing to attest"
+            )
+        })?;
+        snapshot.push_str(&fp);
     }
     for hash in crate::workspace::dependency_fingerprints(graph).into_values() {
         snapshot.push_str(&hash);
     }
-    ket_crypto::verification::fingerprint(graph, &snapshot)
+    Ok(ket_crypto::verification::fingerprint(graph, &snapshot))
 }
 
 impl Job {

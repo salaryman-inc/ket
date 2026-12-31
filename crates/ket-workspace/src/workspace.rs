@@ -121,13 +121,15 @@ use ket_crypto::{
     ReleaseTrustRootStatus, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
 use ket_lang::cache::{
-    config_and_asset_digest, expand_local_closure_with_completeness, hash_witness_batch,
-    sandbox_policy_is_cacheable, verifier_fingerprint_for_custom, witness_subgraph_nodes,
-    CachedVerificationPayload, DeterminismTier, VerificationCacheKey,
+    config_and_asset_digest_checked, environment_fingerprint_for_lang,
+    expand_local_closure_with_completeness, graph_nondeterminism_reason, hash_witness_batch,
+    sandbox_policy_bypass_reason, subgraph_nondeterminism_reason, verifier_fingerprint_for_custom,
+    witness_subgraph_nodes, CacheLookupResult, CachedVerificationPayload, DeterminismTier,
+    VerificationCacheKey,
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, is_graph_typecheck_cached_clean,
+    create_default_language_registry,
     relink_advanced_frontier_on_repo, replay_frontier_batch_on_repo, try_asset_node_with_store,
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy,
@@ -401,7 +403,7 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     release_trust_roots: Vec<ReleaseTrustRoot>,
     #[serde(default)]
-    key_id: Option<String>,
+    pub(crate) key_id: Option<String>,
     #[serde(default)]
     policy_model_version: u32,
     #[serde(default)]
@@ -856,18 +858,149 @@ const CUSTOM_CACHE_MARKERS: &[&str] = &[
     "pyproject.toml",
 ];
 
-fn record_verified_clean_root(roots: &RwLock<BTreeSet<String>>, root: String) {
-    roots
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(root);
+const MAX_VERIFIED_CLEAN_ROOTS: usize = 1_024;
+
+fn clean_root_cache_key(root: &str, policy_salt: &str, env_token: &str) -> String {
+    format!("{root}|{policy_salt}|{env_token}")
 }
 
-fn contains_verified_clean_root(roots: &RwLock<BTreeSet<String>>, root: &str) -> bool {
+fn record_verified_clean_root(
+    roots: &RwLock<BTreeSet<String>>,
+    root: &str,
+    policy_salt: &str,
+    env_token: Option<&str>,
+) {
+    let Some(env_token) = env_token else {
+        return;
+    };
+    let mut guard = roots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_VERIFIED_CLEAN_ROOTS {
+        guard.clear();
+    }
+    guard.insert(clean_root_cache_key(root, policy_salt, env_token));
+}
+
+fn contains_verified_clean_root(
+    roots: &RwLock<BTreeSet<String>>,
+    root: &str,
+    policy_salt: &str,
+    env_token: Option<&str>,
+) -> bool {
+    let Some(env_token) = env_token else {
+        return false;
+    };
     roots
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(root)
+        .contains(&clean_root_cache_key(root, policy_salt, env_token))
+}
+
+fn language_clean_root_token(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+    policy_salt: &str,
+) -> Option<String> {
+    let lang_token =
+        ket_lang::warm::graph_verification_environment_token(graph, policy, policy_salt).ok()?;
+    let adapters = registry.witness_registry_fingerprints().ok()?;
+    if adapters.values().any(|fp| fp == "uncacheable") {
+        return None;
+    }
+    let mut h = Sha512::new();
+    h.update(b"ket-lang-clean-root-v1:");
+    h.update(lang_token.as_bytes());
+    for (id, fp) in &adapters {
+        h.update([0u8]);
+        h.update(id.as_bytes());
+        h.update([0u8]);
+        h.update(fp.as_bytes());
+    }
+    Some(hex::encode(&h.finalize()[..32]))
+}
+
+fn custom_clean_root_token(custom_fp: &str, env_fp: &str, cfg_digest: &str) -> String {
+    let mut h = Sha512::new();
+    h.update(b"ket-custom-clean-root-v1:");
+    for part in [custom_fp, env_fp, cfg_digest] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    hex::encode(&h.finalize()[..32])
+}
+
+fn custom_clean_root_token_for(
+    custom_fp: &str,
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+) -> Option<String> {
+    if sandbox_policy_bypass_reason(policy).is_some()
+        || graph_nondeterminism_reason(graph).is_some()
+    {
+        return None;
+    }
+    let cfg = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None).ok()?;
+    let env = environment_fingerprint_for_lang("*", policy).ok()?;
+    Some(custom_clean_root_token(custom_fp, &env, &cfg))
+}
+
+fn compute_workspace_policy_salt(
+    tests: &TestPolicy,
+    deps_config: Option<&deps::DependencyConfig>,
+) -> String {
+    let mut h = Sha512::new();
+    h.update(b"ket-ws-verify-policy-v1:");
+    h.update([u8::from(tests.red_to_green)]);
+    h.update(tests.timeout_seconds.unwrap_or(0).to_be_bytes());
+    h.update(tests.non_determinism_policy.tag().as_bytes());
+    h.update([0u8]);
+    for (runner, argv) in &tests.runners {
+        h.update(format!("{runner:?}").as_bytes());
+        h.update([0u8]);
+        for arg in argv {
+            h.update(arg.as_bytes());
+            h.update([0u8]);
+        }
+    }
+    if let Some(cfg) = deps_config {
+        if let Ok(raw) = serde_json::to_vec(cfg) {
+            h.update([1u8]);
+            h.update(&raw);
+        }
+    } else {
+        h.update([0u8]);
+    }
+    hex::encode(&h.finalize()[..16])
+}
+
+fn is_custom_graph_cached_clean(
+    graph: &SemanticGraph,
+    custom_fp: &str,
+    cache: &VerificationCache,
+    policy: &SandboxPolicy,
+) -> bool {
+    if sandbox_policy_bypass_reason(policy).is_some()
+        || graph_nondeterminism_reason(graph).is_some()
+    {
+        return false;
+    }
+    let Ok(cfg_digest) = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None) else {
+        return false;
+    };
+    let Ok(env_fp) = environment_fingerprint_for_lang("*", policy) else {
+        return false;
+    };
+    let tier = DeterminismTier::DeterministicUnit;
+    let salt = format!("{}|env={env_fp}", cache.effective_salt_for_policy(policy));
+    let key = VerificationCacheKey {
+        verifier_fingerprint: verifier_fingerprint_for_custom(custom_fp, tier, Some(&salt)),
+        witness_or_suite_hash: hash_witness_batch("custom:full", &[]),
+        transitive_subgraph_digest: graph.merkle_root_hex(),
+        config_and_asset_digest: cfg_digest,
+    };
+    cache.has_positive_entry(&key, tier)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -884,16 +1017,41 @@ fn run_custom_verifier_cached(
 ) -> VerificationResult {
     let t0 = Instant::now();
     let tier = DeterminismTier::DeterministicUnit;
-    let salt = Some(cache.effective_salt_for_policy(policy));
-    let cfg_digest = config_and_asset_digest(graph, CUSTOM_CACHE_MARKERS, None);
-    let full_has_net = graph
-        .nodes
-        .values()
-        .any(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet));
+    let check_id = format!("custom:{custom_fp}");
+    let policy_salt = cache.effective_salt_for_policy(policy);
+    let policy_bypass = sandbox_policy_bypass_reason(policy);
 
+    let cfg_res = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None);
+    let env_res = environment_fingerprint_for_lang("*", policy);
+    let full_nondet = graph_nondeterminism_reason(graph);
     let changed = base.map_or_default(|b| b.diff_node_ids(graph));
     let all_targets_bounded = witnesses.iter().all(|w| !w.target_nodes.is_empty());
-    let fp = verifier_fingerprint_for_custom(custom_fp, tier, salt.as_deref());
+
+    let (cfg_digest, env_fp) = match (cfg_res, env_res) {
+        (Ok(c), Ok(e)) => (c, e),
+        (Err(reason), _) | (_, Err(reason)) => {
+            cache.record_bypass();
+            let mut res = (hook.0)(graph, witnesses);
+            if policy.has_redactions() {
+                let mut reg = policy.redaction_registry();
+                reg.register_graph_opaque_nodes(graph);
+                ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
+            }
+            res.timings.evidence.record(ket_core::EvidenceDecision {
+                check_id,
+                class: ket_core::CheckDeterminismClass::EnvironmentDependent,
+                outcome: ket_core::EvidenceOutcome::Bypassed,
+                reason,
+                actual_executed: true,
+                detail: None,
+            });
+            return res;
+        }
+    };
+    let effective_salt = format!("{policy_salt}|env={env_fp}");
+    let fp = verifier_fingerprint_for_custom(custom_fp, tier, Some(&effective_salt));
+    let clean_token = (policy_bypass.is_none() && full_nondet.is_none())
+        .then(|| custom_clean_root_token(custom_fp, &env_fp, &cfg_digest));
 
     let full_key = VerificationCacheKey {
         verifier_fingerprint: fp.clone(),
@@ -923,24 +1081,24 @@ fn run_custom_verifier_cached(
         if widened {
             return None;
         }
-        let cone_has_net = graph.has_effect_in_subgraph(&expanded, &EdgeKind::EffectNet);
+        let cone_nondet = subgraph_nondeterminism_reason(graph, &expanded);
         let cone_key = VerificationCacheKey {
             verifier_fingerprint: fp,
             witness_or_suite_hash: hash_witness_batch("custom:dirty_cone", witnesses),
             transitive_subgraph_digest: graph.subgraph_digest(&expanded),
             config_and_asset_digest: cfg_digest,
         };
-        Some((cone_key, cone_has_net))
+        Some((cone_key, cone_nondet))
     });
 
-    let bypass_net = if base_known_clean {
+    let effective_nondet = if base_known_clean {
         cone_info
             .as_ref()
-            .map_or(full_has_net, |(_, cone_net)| *cone_net)
+            .map_or(full_nondet, |(_, cone_nd)| *cone_nd)
     } else {
-        full_has_net
+        full_nondet
     };
-    if bypass_net || !sandbox_policy_is_cacheable(policy) {
+    if let Some((class, reason)) = effective_nondet.or(policy_bypass) {
         cache.record_bypass();
         let mut res = (hook.0)(graph, witnesses);
         if policy.has_redactions() {
@@ -948,51 +1106,62 @@ fn run_custom_verifier_cached(
             reg.register_graph_opaque_nodes(graph);
             ket_lang::scrub_verification_result_with_registry(&mut res, &reg);
         }
-        if res.ok && !policy.bypass_verification_cache && !policy.has_redactions() {
-            record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
+        if res.ok
+            && !policy.bypass_verification_cache
+            && !policy.has_redactions()
+            && effective_nondet.is_none()
+        {
+            record_verified_clean_root(
+                verified_clean_roots,
+                &graph.merkle_root_hex(),
+                &policy_salt,
+                clean_token.as_deref(),
+            );
         }
+        res.timings.evidence.record(ket_core::EvidenceDecision {
+            check_id,
+            class,
+            outcome: ket_core::EvidenceOutcome::Bypassed,
+            reason,
+            actual_executed: true,
+            detail: None,
+        });
         return res;
     }
 
-    if let Some(CachedVerificationPayload::FullVerification {
-        ok,
-        type_errors,
-        witness_results,
-        sandbox,
-    }) = cache.get(&full_key, tier)
-    {
-        let ok = ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
-        if ok {
-            record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
-        }
-        return VerificationResult {
-            ok,
-            type_errors,
-            witness_results,
-            timings: VerificationTimings {
-                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                cache_hits: 1,
-                cache_misses: 0,
-                ..VerificationTimings::default()
-            },
-            sandbox,
-        };
-    }
-
-    if base_known_clean {
-        if let Some((ref cone_key, false)) = cone_info {
-            if let Some(CachedVerificationPayload::FullVerification {
+    let mut miss_reason = ket_core::EvidenceReason::CacheMiss;
+    let mut cache_disabled = false;
+    match cache.get_detailed(&full_key, tier) {
+        CacheLookupResult::Hit(payload) => {
+            if let CachedVerificationPayload::FullVerification {
                 ok,
                 type_errors,
                 witness_results,
                 sandbox,
-            }) = cache.get(cone_key, tier)
+            } = *payload
             {
-                let ok =
-                    ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
+                let ok = ok && type_errors.is_empty() && witness_results.iter().all(|w| w.passed);
                 if ok {
-                    record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
+                    record_verified_clean_root(
+                        verified_clean_roots,
+                        &graph.merkle_root_hex(),
+                        &policy_salt,
+                        clean_token.as_deref(),
+                    );
                 }
+                let mut evidence = ket_core::VerificationEvidenceSummary::default();
+                evidence.record(ket_core::EvidenceDecision {
+                    check_id,
+                    class: ket_core::CheckDeterminismClass::Deterministic,
+                    outcome: ket_core::EvidenceOutcome::Reused,
+                    reason: if ok {
+                        ket_core::EvidenceReason::CacheHitFull
+                    } else {
+                        ket_core::EvidenceReason::CacheHitNegative
+                    },
+                    actual_executed: false,
+                    detail: None,
+                });
                 return VerificationResult {
                     ok,
                     type_errors,
@@ -1001,34 +1170,128 @@ fn run_custom_verifier_cached(
                         total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         cache_hits: 1,
                         cache_misses: 0,
+                        evidence,
                         ..VerificationTimings::default()
                     },
                     sandbox,
                 };
             }
         }
+        CacheLookupResult::Corrupt => {
+            miss_reason = ket_core::EvidenceReason::TamperedOrCorrupt;
+        }
+        CacheLookupResult::Expired => {
+            miss_reason = ket_core::EvidenceReason::ExpiredTtl;
+        }
+        CacheLookupResult::Bypassed(r) => {
+            miss_reason = r;
+            cache_disabled = true;
+        }
+        CacheLookupResult::Miss => {}
+    }
+
+    if !cache_disabled && base_known_clean {
+        if let Some((ref cone_key, None)) = cone_info {
+            match cache.get_detailed(cone_key, tier) {
+                CacheLookupResult::Hit(payload) => {
+                    if let CachedVerificationPayload::FullVerification {
+                        ok,
+                        type_errors,
+                        witness_results,
+                        sandbox,
+                    } = *payload
+                    {
+                        let ok = ok
+                            && type_errors.is_empty()
+                            && witness_results.iter().all(|w| w.passed);
+                        if ok {
+                            record_verified_clean_root(
+                                verified_clean_roots,
+                                &graph.merkle_root_hex(),
+                                &policy_salt,
+                                clean_token.as_deref(),
+                            );
+                        }
+                        let mut evidence = ket_core::VerificationEvidenceSummary::default();
+                        evidence.record(ket_core::EvidenceDecision {
+                            check_id,
+                            class: ket_core::CheckDeterminismClass::Deterministic,
+                            outcome: ket_core::EvidenceOutcome::Reused,
+                            reason: if ok {
+                                ket_core::EvidenceReason::CacheHitDirtyCone
+                            } else {
+                                ket_core::EvidenceReason::CacheHitNegative
+                            },
+                            actual_executed: false,
+                            detail: None,
+                        });
+                        return VerificationResult {
+                            ok,
+                            type_errors,
+                            witness_results,
+                            timings: VerificationTimings {
+                                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                cache_hits: 1,
+                                cache_misses: 0,
+                                evidence,
+                                ..VerificationTimings::default()
+                            },
+                            sandbox,
+                        };
+                    }
+                }
+                CacheLookupResult::Corrupt => {
+                    miss_reason = ket_core::EvidenceReason::TamperedOrCorrupt;
+                }
+                CacheLookupResult::Expired
+                    if miss_reason == ket_core::EvidenceReason::CacheMiss =>
+                {
+                    miss_reason = ket_core::EvidenceReason::ExpiredTtl;
+                }
+                _ => {}
+            }
+        }
     }
 
     let mut res = (hook.0)(graph, witnesses);
     res.ok = res.ok && res.type_errors.is_empty() && res.witness_results.iter().all(|w| w.passed);
-    res.timings.cache_misses += 1;
-    let payload = CachedVerificationPayload::FullVerification {
-        ok: res.ok,
-        type_errors: res.type_errors.clone(),
-        witness_results: res.witness_results.clone(),
-        sandbox: res.sandbox.clone(),
-    };
-    if !full_has_net {
-        cache.put(&full_key, tier, payload.clone());
-    }
-    if let Some((ref cone_key, false)) = cone_info {
-        if base_known_clean || res.ok {
-            cache.put(cone_key, tier, payload);
+    if !cache_disabled {
+        res.timings.cache_misses += 1;
+        let payload = CachedVerificationPayload::FullVerification {
+            ok: res.ok,
+            type_errors: res.type_errors.clone(),
+            witness_results: res.witness_results.clone(),
+            sandbox: res.sandbox.clone(),
+        };
+        if full_nondet.is_none() {
+            cache.put(&full_key, tier, payload.clone());
+        }
+        if let Some((ref cone_key, None)) = cone_info {
+            if base_known_clean || res.ok {
+                cache.put(cone_key, tier, payload);
+            }
         }
     }
     if res.ok {
-        record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
+        record_verified_clean_root(
+            verified_clean_roots,
+            &graph.merkle_root_hex(),
+            &policy_salt,
+            clean_token.as_deref(),
+        );
     }
+    res.timings.evidence.record(ket_core::EvidenceDecision {
+        check_id,
+        class: ket_core::CheckDeterminismClass::Deterministic,
+        outcome: if cache_disabled {
+            ket_core::EvidenceOutcome::Bypassed
+        } else {
+            ket_core::EvidenceOutcome::Recomputed
+        },
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
     res
 }
 
@@ -1145,7 +1408,17 @@ fn run_verifier_with_options(
                 && !policy.bypass_verification_cache
                 && !policy.has_redactions()
             {
-                record_verified_clean_root(verified_clean_roots, graph.merkle_root_hex());
+                let policy_salt = cache.effective_salt_for_policy(policy);
+                let token = (sandbox_policy_bypass_reason(policy).is_none()
+                    && graph_nondeterminism_reason(graph).is_none())
+                .then(|| language_clean_root_token(registry, graph, policy, &policy_salt))
+                .flatten();
+                record_verified_clean_root(
+                    verified_clean_roots,
+                    &graph.merkle_root_hex(),
+                    &policy_salt,
+                    token.as_deref(),
+                );
             }
             res
         }
@@ -1584,20 +1857,51 @@ impl Checks<'_> {
         self.injected_secrets.is_some_and(|m| !m.is_empty())
     }
 
-    fn is_clean(&self, graph: &SemanticGraph) -> bool {
+    fn sync_policy_to_cache(&self) {
+        let ws_salt = compute_workspace_policy_salt(self.tests, self.deps.config.as_ref());
+        self.cache.set_workspace_policy_salt(Some(ws_salt));
+        self.cache
+            .set_non_determinism_policy(self.tests.non_determinism_policy);
+    }
+
+    fn is_clean(&self, graph: &SemanticGraph, policy: &SandboxPolicy) -> bool {
         if self.bypass_cache
             || self.has_injected_secrets()
             || self.unsafe_unsandboxed
             || !self.sandbox_caps.require_isolation
+            || sandbox_policy_bypass_reason(policy).is_some()
         {
             return false;
         }
+        self.sync_policy_to_cache();
         let root = graph.merkle_root_hex();
-        if contains_verified_clean_root(self.verified_clean_roots, &root) {
+        let policy_salt = self.cache.effective_salt_for_policy(policy);
+        let token = if self.custom.is_some() {
+            custom_clean_root_token_for(self.custom_fp, graph, policy)
+        } else {
+            language_clean_root_token(self.registry, graph, policy, &policy_salt)
+        };
+        let Some(token) = token else {
+            return false;
+        };
+        if contains_verified_clean_root(self.verified_clean_roots, &root, &policy_salt, Some(&token))
+        {
             return true;
         }
-        if self.custom.is_none() && is_graph_typecheck_cached_clean(graph, self.cache) {
-            record_verified_clean_root(self.verified_clean_roots, root);
+        if self.custom.is_some() {
+            if is_custom_graph_cached_clean(graph, self.custom_fp, self.cache, policy) {
+                record_verified_clean_root(
+                    self.verified_clean_roots,
+                    &root,
+                    &policy_salt,
+                    Some(&token),
+                );
+                return true;
+            }
+            return false;
+        }
+        if ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(graph, self.cache, policy) {
+            record_verified_clean_root(self.verified_clean_roots, &root, &policy_salt, Some(&token));
             return true;
         }
         false
@@ -1649,6 +1953,7 @@ impl Checks<'_> {
         patches: &[CausalPatch],
         target_track: Option<&str>,
     ) -> VerificationResult {
+        self.sync_policy_to_cache();
         let mut policy = self.sandbox_policy(graph, patches);
         if bundles::external(patches)
             && (self.custom.is_some()
@@ -1709,7 +2014,7 @@ impl Checks<'_> {
                 }
             }
         };
-        let base_known_clean = portable.is_none() && self.is_clean(&repo.graph);
+        let base_known_clean = portable.is_none() && self.is_clean(&repo.graph, &policy);
         let mut result = run_verifier(
             registry,
             self.warm,
@@ -1833,6 +2138,7 @@ impl Checks<'_> {
         {
             return deps::failure(reason);
         }
+        self.sync_policy_to_cache();
         let mut policy = self.sandbox_policy(graph, &[]);
         let prepared = match self.deps.prepare(
             graph,
@@ -1860,11 +2166,13 @@ impl Checks<'_> {
             tests_only,
         );
         if run_suites {
-            let suite_cache = if self.bypass_cache || self.has_injected_secrets() {
-                None
-            } else {
-                Some(self.cache)
-            };
+            let suite_cache =
+                if self.bypass_cache || policy.bypass_verification_cache || self.has_injected_secrets()
+                {
+                    None
+                } else {
+                    Some(self.cache)
+                };
             if let Err(error) = self.tests.verify_selected_suites_cached_with_sandbox(
                 registry,
                 graph,
@@ -2156,7 +2464,7 @@ pub struct KetWorkspaceServer {
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
     hosted_mode: bool,
-    key_id: Option<String>,
+    pub key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub(crate) sandbox_caps: EffectiveSandboxCaps,
     pub last_phase_timings: ket_core::PhaseTimings,
@@ -2164,6 +2472,68 @@ pub struct KetWorkspaceServer {
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
     config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide deterministic workspace open and reload counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpenCounts {
+    pub initial_opens: u64,
+    pub review_opens: u64,
+    pub reloads: u64,
+    pub total_loads: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceLoadReason {
+    Initial,
+    Review,
+    Reload,
+}
+
+impl WorkspaceLoadReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Review => "review",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+static WORKSPACE_INITIAL_OPENS: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_REVIEW_OPENS: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_RELOADS: AtomicU64 = AtomicU64::new(0);
+
+fn record_workspace_load(reason: WorkspaceLoadReason) {
+    match reason {
+        WorkspaceLoadReason::Initial => {
+            WORKSPACE_INITIAL_OPENS.fetch_add(1, Ordering::Relaxed);
+        }
+        WorkspaceLoadReason::Review => {
+            WORKSPACE_REVIEW_OPENS.fetch_add(1, Ordering::Relaxed);
+        }
+        WorkspaceLoadReason::Reload => {
+            WORKSPACE_RELOADS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Snapshot of process-wide `KetWorkspaceServer` open and reload counters.
+pub fn workspace_open_counts() -> WorkspaceOpenCounts {
+    let initial_opens = WORKSPACE_INITIAL_OPENS.load(Ordering::Relaxed);
+    let review_opens = WORKSPACE_REVIEW_OPENS.load(Ordering::Relaxed);
+    let reloads = WORKSPACE_RELOADS.load(Ordering::Relaxed);
+    WorkspaceOpenCounts {
+        initial_opens,
+        review_opens,
+        reloads,
+        total_loads: initial_opens
+            .saturating_add(review_opens)
+            .saturating_add(reloads),
+    }
 }
 
 impl KetWorkspaceServer {
@@ -2186,7 +2556,15 @@ impl KetWorkspaceServer {
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
-        let mut ws = Self::load_locked(source_dir, store, McpProfile::Full, None, &lock, false)?;
+        let mut ws = Self::load_locked(
+            source_dir,
+            store,
+            McpProfile::Full,
+            None,
+            &lock,
+            false,
+            WorkspaceLoadReason::Review,
+        )?;
         ws.webhook_auto_dispatch = false;
         ws.search_index = SearchIndexCache::new(None);
         Ok(ws)
@@ -2227,7 +2605,15 @@ impl KetWorkspaceServer {
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
-        let mut ws = Self::load_locked(source_dir, store, profile, None, &lock, false)?;
+        let mut ws = Self::load_locked(
+            source_dir,
+            store,
+            profile,
+            None,
+            &lock,
+            false,
+            WorkspaceLoadReason::Review,
+        )?;
         ws.webhook_auto_dispatch = false;
         ws.search_index = SearchIndexCache::new(None);
         ws.enter_hosted_mode();
@@ -2316,8 +2702,15 @@ impl KetWorkspaceServer {
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
-        let mut server =
-            Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock, true)?;
+        let mut server = Self::load_locked(
+            source_dir,
+            store_root,
+            profile,
+            key_home.as_deref(),
+            &lock,
+            true,
+            WorkspaceLoadReason::Initial,
+        )?;
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
         server.schedule_probes();
@@ -2331,7 +2724,9 @@ impl KetWorkspaceServer {
         key_home: Option<&Path>,
         lock: &WorkspaceLock,
         start_background_workers: bool,
+        reason: WorkspaceLoadReason,
     ) -> Result<Self, String> {
+        record_workspace_load(reason);
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
@@ -2877,6 +3272,16 @@ impl KetWorkspaceServer {
         timings.suffix_replay_us = elapsed_us(replay_start);
         timings.total_us = elapsed_us(total_start);
         server.startup_timings = timings;
+        ket_core::startup_profile_span(
+            "workspace.load",
+            total_start,
+            &format!(
+                "reason={} frontier={} store={}",
+                reason.as_str(),
+                server.repo.frontier_id(),
+                server.store_root.display()
+            ),
+        );
         if start_background_workers
             && server.webhook_auto_dispatch
             && load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0)
@@ -4152,18 +4557,68 @@ impl KetWorkspaceServer {
         self.custom_verifier_fingerprint = fingerprint.into();
     }
 
-    fn is_graph_known_clean(&self, graph: &SemanticGraph) -> bool {
-        if self.unsafe_unsandboxed_witnesses || !self.sandbox_caps.require_isolation {
+    fn sync_verification_cache_policy(&self) {
+        let ws_salt = compute_workspace_policy_salt(&self.tests, self.deps.config.as_ref());
+        self.verification_cache
+            .set_workspace_policy_salt(Some(ws_salt));
+        self.verification_cache
+            .set_non_determinism_policy(self.tests.non_determinism_policy);
+    }
+
+    fn is_graph_known_clean(&self, graph: &SemanticGraph, policy: &SandboxPolicy) -> bool {
+        if self.unsafe_unsandboxed_witnesses
+            || !self.sandbox_caps.require_isolation
+            || sandbox_policy_bypass_reason(policy).is_some()
+        {
             return false;
         }
+        self.sync_verification_cache_policy();
         let root = graph.merkle_root_hex();
-        if contains_verified_clean_root(&self.verified_clean_roots, &root) {
+        let policy_salt = self.verification_cache.effective_salt_for_policy(policy);
+        let token = if self.custom_verifier.is_some() {
+            custom_clean_root_token_for(&self.custom_verifier_fingerprint, graph, policy)
+        } else {
+            language_clean_root_token(&self.registry, graph, policy, &policy_salt)
+        };
+        let Some(token) = token else {
+            return false;
+        };
+        if contains_verified_clean_root(
+            &self.verified_clean_roots,
+            &root,
+            &policy_salt,
+            Some(&token),
+        ) {
             return true;
         }
-        if self.custom_verifier.is_none()
-            && is_graph_typecheck_cached_clean(graph, &self.verification_cache)
-        {
-            record_verified_clean_root(&self.verified_clean_roots, root);
+        if self.custom_verifier.is_some() {
+            if is_custom_graph_cached_clean(
+                graph,
+                &self.custom_verifier_fingerprint,
+                &self.verification_cache,
+                policy,
+            ) {
+                record_verified_clean_root(
+                    &self.verified_clean_roots,
+                    &root,
+                    &policy_salt,
+                    Some(&token),
+                );
+                return true;
+            }
+            return false;
+        }
+        if ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(
+            graph,
+            &self.verification_cache,
+            policy,
+        ) {
+            record_verified_clean_root(
+                &self.verified_clean_roots,
+                &root,
+                &policy_salt,
+                Some(&token),
+            );
             return true;
         }
         false
@@ -4527,10 +4982,6 @@ impl KetWorkspaceServer {
             }
             by_id.into_values().collect()
         };
-        let base_known_clean = candidate_graph
-            .find_asset_by_path(crate::plugins::FILE)
-            .is_none()
-            && self.is_graph_known_clean(base_graph);
         let mut track_patches = Vec::with_capacity(merged_ids.len());
         for pid in merged_ids {
             if let Some(patch) = self.tracks.resolve_patch(pid)? {
@@ -4558,12 +5009,17 @@ impl KetWorkspaceServer {
                 self.sandbox_caps,
             )
         };
+        let base_known_clean = candidate_graph
+            .find_asset_by_path(crate::plugins::FILE)
+            .is_none()
+            && self.is_graph_known_clean(base_graph, &policy);
         schema_change::check_pin_edit(base_graph, candidate_graph, &track_patches)?;
         let portable = match crate::plugins::verification_registry(base_graph, candidate_graph) {
             Ok(value) => value,
             Err(reason) => return Ok((deps::failure(reason), true)),
         };
         let registry = portable.as_ref().unwrap_or(&self.registry);
+        self.sync_verification_cache_policy();
         let mut result = run_verifier(
             registry,
             &self.warm_verifiers,
@@ -4692,10 +5148,25 @@ impl KetWorkspaceServer {
                 result.witness_results.push(w);
             }
         }
-        if result.ok {
+        if result.ok
+            && sandbox_policy_bypass_reason(&policy).is_none()
+            && graph_nondeterminism_reason(candidate_graph).is_none()
+        {
+            let policy_salt = self.verification_cache.effective_salt_for_policy(&policy);
+            let token = if self.custom_verifier.is_some() {
+                custom_clean_root_token_for(
+                    &self.custom_verifier_fingerprint,
+                    candidate_graph,
+                    &policy,
+                )
+            } else {
+                language_clean_root_token(registry, candidate_graph, &policy, &policy_salt)
+            };
             record_verified_clean_root(
                 &self.verified_clean_roots,
-                candidate_graph.merkle_root_hex(),
+                &candidate_graph.merkle_root_hex(),
+                &policy_salt,
+                token.as_deref(),
             );
         }
         let mut redaction = self.redaction_snapshot();
@@ -5207,10 +5678,44 @@ impl KetWorkspaceServer {
         target_track: Option<&str>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
+        self.land_ops_locked_with_evidence(
+            actor_id,
+            intent,
+            correlation,
+            base_frontier,
+            assumes,
+            mutates,
+            read_deps,
+            local_signer,
+            cert,
+            target_track,
+            fresh,
+        )
+        .map(|(outcome, _)| outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn land_ops_locked_with_evidence(
+        &mut self,
+        actor_id: &str,
+        intent: &str,
+        correlation: ket_core::PatchCorrelation,
+        base_frontier: FrontierId,
+        assumes: Vec<Assumption>,
+        mutates: Vec<GraphOp>,
+        read_deps: Vec<NodeId>,
+        local_signer: Option<&ActorKeyPair>,
+        cert: Option<&ShortLivedCert>,
+        target_track: Option<&str>,
+        fresh: bool,
+    ) -> Result<(LensPatchOutcome, Option<ket_core::VerificationEvidenceSummary>), String> {
         if mutates.is_empty() {
-            return Ok(LensPatchOutcome::NoOp {
-                frontier: self.repo.frontier_id(),
-            });
+            return Ok((
+                LensPatchOutcome::NoOp {
+                    frontier: self.repo.frontier_id(),
+                },
+                None,
+            ));
         }
         let mut patch = self.lens_patch_for_track(
             actor_id,
@@ -5231,7 +5736,7 @@ impl KetWorkspaceServer {
             ));
         }
         sign_patch(&mut patch, signer)?;
-        self.submit_lens_patch_with_options(patch, cert, fresh)
+        self.submit_lens_patch_with_evidence(patch, cert, fresh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5646,6 +6151,16 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
+        self.submit_lens_patch_with_evidence(patch, cert, fresh)
+            .map(|(outcome, _)| outcome)
+    }
+
+    fn submit_lens_patch_with_evidence(
+        &mut self,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<(LensPatchOutcome, Option<ket_core::VerificationEvidenceSummary>), String> {
         let patch_id = patch.id.clone();
         self.ensure_frontier_snapshot(&patch.base_frontier)?;
         let default_track = self.default_landing_track();
@@ -5685,6 +6200,13 @@ impl KetWorkspaceServer {
             false,
             fresh,
         )?;
+        let evidence = report
+            .components
+            .iter()
+            .find(|c| c.patch_ids.iter().any(|id| id == &patch_id))
+            .and_then(|c| c.verification.as_ref())
+            .map(|v| v.timings.evidence.clone())
+            .filter(|ev| !ev.is_empty());
         let outcome = LensPatchOutcome::from_solve_report(&patch_id, &report, &self.repo.graph);
         if matches!(
             outcome,
@@ -5703,7 +6225,7 @@ impl KetWorkspaceServer {
                 self.repo.withdraw_patch(&patch_id);
             }
         }
-        Ok(outcome)
+        Ok((outcome, evidence))
     }
 
     fn has_committed_patch(&self, id: &str) -> bool {
@@ -6265,6 +6787,7 @@ impl KetWorkspaceServer {
                 self.key_home_override.as_deref(),
                 &lock,
                 self.webhook_auto_dispatch,
+                WorkspaceLoadReason::Reload,
             )?;
             for (id, key) in &self.keys.keys {
                 if let Some(public) = fresh.keys.keys.get_mut(id) {
@@ -6335,6 +6858,12 @@ impl KetWorkspaceServer {
             *self = fresh;
         }
         Ok(lock)
+    }
+
+    /// Refresh this server in place if another process advanced `.ket/` on disk.
+    pub fn refresh_if_stale(&mut self) -> Result<(), String> {
+        let _lock = self.lock_current()?;
+        Ok(())
     }
 
     /// Hold the workspace lock across an operation on a current immutable
@@ -13083,27 +13612,32 @@ pub mod maintenance;
 mod access;
 pub use access::{AccessControl, ActorRole};
 pub(crate) mod identity;
-pub use identity::InitKeyMode;
+pub use identity::{resolve_local_signer, InitKeyMode};
 pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
-    compute_lens_drift, compute_remote_freshness,
-    check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
-    dry_check_human_lens_with_options,
+    build_next_lens_patch, check_lens_edit_offline, clear_lens_reads, compute_lens_drift,
+    compute_node_provenance, compute_remote_freshness, dry_check_human_lens,
+    dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
     load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
     open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    open_raw_lens, reconcile_lens_submission, record_lens_file_read, refresh_lens_after_resolve,
-    refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,
-    sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
-    validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
-    ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
+    open_raw_lens, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land,
+    reconcile_lens_land_snapshot, reconcile_lens_submission, record_lens_file_read,
+    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, save_lens_reads,
+    sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, verify_and_sign_clean_resolution, CausalConflictDetail,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
+    DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
+    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
+    DaemonLandReconcileRequest, DaemonLandReconcileResponse, LensBinding, LensCheckEditReport,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
     LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
-    PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
+    PreparedLandBatch, PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport,
+    RemoteFreshnessState,
     StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
     VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
     LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,

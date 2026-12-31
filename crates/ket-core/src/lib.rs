@@ -1445,6 +1445,61 @@ mod tests {
     }
 
     #[test]
+    fn evict_node_and_tombstone_sync_helpers_preserve_exact_snapshot_state() {
+        let mut a = make_fn("fn_a", "m", "a", "1");
+        a.file_path = Some("m.ts".into());
+        a.source_layout = Some(Box::new(SourceLayout {
+            module: Some("m".into()),
+            file_path: Some("m.ts".into()),
+            file_header: Some("import x from 'y';".into()),
+            module_node_ids: vec!["fn_a".into(), "fn_b".into()],
+            ..SourceLayout::default()
+        }));
+        let mut b = make_fn("fn_b", "m", "b", "2");
+        b.file_path = Some("m.ts".into());
+        b.source_layout = Some(Box::new(SourceLayout::default()));
+        let mut graph = SemanticGraph::new([a, b]);
+        let det_id = graph.allocate_deterministic_id("fn", "m", "g");
+        graph.upsert_node(make_fn(&det_id, "m", "g", "3"));
+        assert_ne!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+
+        assert!(graph.evict_node(&det_id));
+        assert!(!graph.is_tombstoned(&det_id));
+        assert!(!graph.has_tombstones());
+        assert_eq!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+
+        assert!(graph.evict_node("fn_a"));
+        assert!(!graph.is_tombstoned("fn_a"));
+        assert!(graph
+            .get_node("fn_b")
+            .unwrap()
+            .source_layout
+            .as_ref()
+            .unwrap()
+            .file_header
+            .is_none());
+
+        let base = graph.clone();
+        assert_eq!(base.diff_tombstones(&graph), (vec![], vec![]));
+        graph.mark_tombstone(&det_id);
+        assert!(graph.has_tombstones());
+        assert!(graph.is_tombstoned(&det_id));
+        assert_ne!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+        assert_eq!(base.diff_tombstones(&graph), (vec![det_id.clone()], vec![]));
+        assert_eq!(graph.diff_tombstones(&base), (vec![], vec![det_id.clone()]));
+
+        let mut copied = SemanticGraph::default();
+        copied.copy_tombstones_from(&graph);
+        assert_eq!(graph.diff_tombstones(&copied), (vec![], vec![]));
+        assert!(copied.is_tombstoned(&det_id));
+
+        graph.clear_tombstone(&det_id);
+        assert!(!graph.is_tombstoned(&det_id));
+        assert!(!graph.has_tombstones());
+        assert_eq!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+    }
+
+    #[test]
     fn stale_base_write_forms_superposition_while_deliberate_f1_write_advances() {
         let base = SemanticGraph::new([
             make_fn("fn_a", "m", "a", "1"),

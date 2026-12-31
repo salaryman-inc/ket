@@ -131,6 +131,83 @@ fn javascript_extensions_and_changed_bind_context() {
 }
 
 #[test]
+fn pooled_worker_bind_delta_does_not_leak_phantom_tombstones_and_syncs_real_tombstones() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+    let adapter = official_adapter_with_policy("ts", "ts", &[".ts"], SandboxPolicy::default());
+    let base_graph = adapter.ingest(tmp.path()).unwrap().graph;
+
+    let add_g = LanguageBindRequest {
+        module: "m".into(),
+        target_node_id: None,
+        behavior_tags: vec![],
+        code: "export function g() { return 2; }".into(),
+    };
+    let expected_first = base_graph.allocate_deterministic_id("fn", "m", "g");
+
+    let first_bind = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let first_node = match &first_bind.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(first_node.id, expected_first);
+
+    let mut other_workspace_graph = base_graph.clone();
+    other_workspace_graph.upsert_node(first_node.clone());
+    let edit_other = LanguageBindRequest {
+        module: "m".into(),
+        target_node_id: Some(first_node.id.clone()),
+        behavior_tags: vec![],
+        code: "export function g() { return 9; }".into(),
+    };
+    assert!(!adapter
+        .bind_edit(&other_workspace_graph, &edit_other)
+        .unwrap()
+        .ops
+        .is_empty());
+
+    let second_bind = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let second_id = match &second_bind.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(
+        second_id, expected_first,
+        "evicting another graph's node during worker mirror delta must not tombstone its ID"
+    );
+
+    let mut tombstoned_graph = other_workspace_graph;
+    assert!(tombstoned_graph.remove_node(&first_node.id));
+    let expected_after_delete = tombstoned_graph.allocate_deterministic_id("fn", "m", "g");
+    assert_ne!(expected_after_delete, expected_first);
+
+    let warm_after_delete = adapter.bind_edit(&tombstoned_graph, &add_g).unwrap();
+    let warm_after_delete_id = match &warm_after_delete.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(warm_after_delete_id, expected_after_delete);
+
+    assert!(adapter.retire_idle_worker());
+    let cold_after_delete = adapter.bind_edit(&tombstoned_graph, &add_g).unwrap();
+    let cold_after_delete_id = match &cold_after_delete.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(cold_after_delete_id, expected_after_delete);
+
+    let back_to_clean = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let back_to_clean_id = match &back_to_clean.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(
+        back_to_clean_id, expected_first,
+        "switching back to a graph without the tombstone must clear it in the worker"
+    );
+}
+
+#[test]
 fn package_larger_than_the_response_limit_preserves_every_file() {
     let tmp = tempfile::tempdir().unwrap();
     let padding = "x".repeat(40_000);
@@ -544,4 +621,96 @@ fn oversized_projection_paginates_and_chunks_within_tight_output_limit() {
     let ts_proj = ts.project(&ts_graph).unwrap();
     assert_eq!(ts_proj.len(), 1);
     assert_eq!(ts_proj[0].code, large_ts_source);
+}
+
+#[test]
+fn parallel_native_worker_launches_avoid_etxtbsy() {
+    let workers: Vec<(&str, &str, &[&str], &str, &str)> = vec![
+        (
+            "ts",
+            "ts",
+            &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+            "price.ts",
+            "export function price(): number { return 42; }\n",
+        ),
+        (
+            "blood",
+            "blood",
+            &[".blood"],
+            "answer.blood",
+            "namespace demo\nfn answer() -> u64 { 42 }\n",
+        ),
+        ("py", "python", &[".py"], "cost.py", "def cost():\n    return 3\n"),
+        ("rs", "rust", &[".rs"], "lib.rs", "pub fn tax() -> i32 { 2 }\n"),
+        (
+            "svelte",
+            "svelte",
+            &[".svelte"],
+            "Page.svelte",
+            "<script lang=\"ts\">\nexport function count(): number { return 1; }\n</script>\n<p>{count()}</p>\n",
+        ),
+    ];
+    let fixture = tempfile::tempdir().unwrap();
+    for &(_, _, _, file, code) in &workers {
+        std::fs::write(fixture.path().join(file), code).unwrap();
+    }
+    let stop_spawner = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner_flag = std::sync::Arc::clone(&stop_spawner);
+    let external_spawner = std::thread::spawn(move || {
+        while !spawner_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            #[cfg(unix)]
+            let _ = std::process::Command::new("/bin/true").status();
+            #[cfg(windows)]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "exit 0"])
+                .status();
+        }
+    });
+
+    let rounds = 6usize;
+    let replicas = 2usize;
+    let total_threads = workers.len() * replicas;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(total_threads));
+    let root = fixture.path();
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for replica in 0..replicas {
+            for &(id, name, exts, _, _) in &workers {
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    let mut errs = Vec::new();
+                    for round in 0..rounds {
+                        let adapter = official_adapter_with_policy(
+                            id,
+                            name,
+                            exts,
+                            SandboxPolicy::default(),
+                        );
+                        barrier.wait();
+                        if let Err(err) = adapter.capabilities() {
+                            errs.push(format!("{id}#{replica} round {round} capabilities: {err}"));
+                            continue;
+                        }
+                        if round % 2 == 0 {
+                            if let Err(err) = adapter.ingest(root) {
+                                errs.push(format!("{id}#{replica} round {round} ingest: {err}"));
+                            }
+                        }
+                    }
+                    errs
+                }));
+            }
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    stop_spawner.store(true, std::sync::atomic::Ordering::Relaxed);
+    external_spawner.join().unwrap();
+    assert!(
+        errors.is_empty(),
+        "parallel native worker startup failed:\n{}",
+        errors.join("\n")
+    );
 }

@@ -440,3 +440,145 @@ fn cli_check_and_land_report_stale_dependencies_identically() {
     }
     assert!(!ws.root.join(".ket/deps-state.json").exists());
 }
+
+#[test]
+fn cli_check_and_land_reuse_evidence_across_processes_and_respect_fresh_and_tamper() {
+    let ws = CliWorkspace::new(&[
+        ("math_lib.py", "def add(a: int, b: int) -> int:\n    return a + b\n"),
+        (
+            "test_math_lib.py",
+            "from math_lib import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        ),
+    ]);
+    let runner_script = r#"import importlib.util, os, sys, xml.etree.ElementTree as ET
+junit = None
+target = None
+for arg in sys.argv[1:]:
+    if arg.startswith("--junitxml="):
+        junit = arg.split("=", 1)[1]
+    elif not arg.startswith("-"):
+        target = arg
+sys.path.insert(0, os.getcwd())
+spec = importlib.util.spec_from_file_location("test_mod", target)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+suite = ET.Element("testsuite", name="pytest")
+failures = 0
+for name in sorted(dir(mod)):
+    if not name.startswith("test_"):
+        continue
+    tc = ET.SubElement(suite, "testcase", classname="test_math", name=name)
+    try:
+        getattr(mod, name)()
+    except AssertionError as exc:
+        failures += 1
+        fail = ET.SubElement(tc, "failure", message=str(exc) or "failed")
+        fail.text = str(exc) or "failed"
+if junit:
+    ET.ElementTree(suite).write(junit, encoding="utf-8", xml_declaration=True)
+sys.exit(1 if failures else 0)
+"#;
+    let cfg_path = ws.root.join(".ket/config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["tests"] = serde_json::json!({
+        "runners": {
+            "pytest": ["python3", "-c", runner_script]
+        },
+        "redToGreen": false
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+
+    let lens = ws.open_lens("lens-reuse");
+    fs::write(
+        lens.join("math_lib.py"),
+        "def add(a: int, b: int) -> int:\n    return (a + b) * 1\n",
+    )
+    .unwrap();
+    let trust_env = [("KET_TRUST_PROJECT_RUNNERS", "1")];
+
+    let chk1 = ws.run_with_env(&lens, &["check", "--json"], &trust_env);
+    assert!(
+        chk1.status.success(),
+        "first ket check must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&chk1.stdout),
+        String::from_utf8_lossy(&chk1.stderr)
+    );
+    let chk1_json: Value = serde_json::from_slice(&chk1.stdout).unwrap();
+    assert!(
+        chk1_json["verification"]["timings"]["evidence"]["checksExecuted"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "first check must run both typecheck and pytest suite: {chk1_json}"
+    );
+    assert_eq!(
+        chk1_json["verification"]["timings"]["evidence"]["checksReused"],
+        0
+    );
+
+    let chk_fresh = ws.run_with_env(&lens, &["check", "--fresh", "--json"], &trust_env);
+    assert!(chk_fresh.status.success());
+    let fresh_json: Value = serde_json::from_slice(&chk_fresh.stdout).unwrap();
+    assert!(
+        fresh_json["verification"]["timings"]["evidence"]["checksExecuted"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "--fresh must rerun checks: {fresh_json}"
+    );
+    assert!(
+        fresh_json["verification"]["timings"]["evidence"]["checksBypassed"]
+            .as_u64()
+            .unwrap()
+            >= 2,
+        "--fresh must record bypasses: {fresh_json}"
+    );
+
+    let land_reused = ws.run_with_env(
+        &lens,
+        &["land", "-m", "Reuse check evidence across processes", "--json"],
+        &trust_env,
+    );
+    assert!(
+        land_reused.status.success(),
+        "ket land in fresh process must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&land_reused.stdout),
+        String::from_utf8_lossy(&land_reused.stderr)
+    );
+    let land_json: Value = serde_json::from_slice(&land_reused.stdout).unwrap();
+    assert_eq!(
+        land_json["evidence"]["checksExecuted"], 0,
+        "ket land after ket check must execute 0 real checks across process boundary: {land_json}"
+    );
+    assert!(
+        land_json["evidence"]["checksReused"].as_u64().unwrap() >= 2,
+        "ket land must reuse both typecheck and suite evidence: {land_json}"
+    );
+
+    let cache_v1 = ws.root.join(".ket/cache/v1");
+    let mut tampered_any = false;
+    if let Ok(shards) = fs::read_dir(&cache_v1) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    if f.path().extension().and_then(|e| e.to_str()) == Some("json") {
+                        fs::write(f.path(), b"{tampered").unwrap();
+                        tampered_any = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(tampered_any, "expected persisted .ket/cache entries to tamper");
+
+    let chk_after_tamper = ws.run_with_env(&lens, &["check", "--json"], &trust_env);
+    assert!(chk_after_tamper.status.success());
+    let tamper_json: Value = serde_json::from_slice(&chk_after_tamper.stdout).unwrap();
+    assert!(
+        tamper_json["verification"]["timings"]["evidence"]["checksExecuted"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "tampered disk cache must force real recomputation: {tamper_json}"
+    );
+}

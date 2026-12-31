@@ -820,6 +820,9 @@ pub(crate) fn from_clap_error(err: &clap::Error) -> CliError {
 
 fn classify_message(raw: &str) -> ErrorCode {
     let lower = raw.to_ascii_lowercase();
+    let auth_status = lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|token| matches!(token, "401" | "403"));
 
     if contains_any(
         &lower,
@@ -854,17 +857,12 @@ fn classify_message(raw: &str) -> ErrorCode {
             "integrity",
             "torn",
         ],
-    ) && !contains_any(
-        &lower,
-        &[
-            "no active superposition",
-            "approval",
-            "revoked",
-            "expired",
-            "401",
-            "403",
-        ],
-    ) {
+    ) && !auth_status
+        && !contains_any(
+            &lower,
+            &["no active superposition", "approval", "revoked", "expired"],
+        )
+    {
         return ErrorCode::IntegrityError;
     }
 
@@ -916,47 +914,47 @@ fn classify_message(raw: &str) -> ErrorCode {
         };
     }
 
-    if contains_any(
-        &lower,
-        &[
-            "401",
-            "403",
-            "unauthorized",
-            "forbidden",
-            "permission denied",
-            "security_rejected",
-            "security policy rejected",
-            "certificate rejected",
-            "lacks local lens landing capability",
-            "lacks read access",
-            "lacks confidentiality scope",
-            "lacks secret scope",
-            "unknown actor",
-            "information-flow violation",
-            "approval_required",
-            "requires approval",
-            "requires independent approval",
-            "cannot self-approve",
-            "cannot excise self",
-            "revoked",
-            "expired",
-            "unsafe identity permissions",
-            "protected content",
-            "authentication required",
-            "not allowed",
-            "missing capability",
-            "capability denied",
-            "access denied",
-            "cannot delete protected track",
-            "protected track",
-            "refusing self-referential trust-root",
-            "refusing to register a private",
-            "belongs to",
-            "outside allowed",
-            "scope violation",
-            "device authorization denied",
-        ],
-    ) {
+    if auth_status
+        || contains_any(
+            &lower,
+            &[
+                "unauthorized",
+                "forbidden",
+                "permission denied",
+                "security_rejected",
+                "security policy rejected",
+                "certificate rejected",
+                "lacks local lens landing capability",
+                "lacks read access",
+                "lacks confidentiality scope",
+                "lacks secret scope",
+                "unknown actor",
+                "information-flow violation",
+                "approval_required",
+                "requires approval",
+                "requires independent approval",
+                "cannot self-approve",
+                "cannot excise self",
+                "revoked",
+                "expired",
+                "unsafe identity permissions",
+                "protected content",
+                "authentication required",
+                "not allowed",
+                "missing capability",
+                "capability denied",
+                "access denied",
+                "cannot delete protected track",
+                "protected track",
+                "refusing self-referential trust-root",
+                "refusing to register a private",
+                "belongs to",
+                "outside allowed",
+                "scope violation",
+                "device authorization denied",
+            ],
+        )
+    {
         return ErrorCode::PermissionDenied;
     }
 
@@ -1202,6 +1200,20 @@ mod tests {
         assert_eq!(ErrorCode::MissingDependency.exit_code(), 8);
         assert_eq!(ErrorCode::IntegrityError.exit_code(), 9);
         assert_eq!(ErrorCode::ResourceLimit.exit_code(), 10);
+    }
+
+    #[test]
+    fn daemon_ports_are_not_http_status_codes() {
+        for port in [45401, 40312] {
+            let message = format!(
+                "Active workspace daemon at http://127.0.0.1:{port} is unavailable or transitioning"
+            );
+            assert_eq!(classify_message(&message), ErrorCode::ServiceUnavailable);
+        }
+        for status in [401, 403] {
+            let message = format!("Daemon unavailable (HTTP {status})");
+            assert_eq!(classify_message(&message), ErrorCode::PermissionDenied);
+        }
     }
 
     #[test]

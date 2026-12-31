@@ -1,13 +1,17 @@
 use crate::cli_contract::{self, CliError};
 use crate::daily;
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use ket_daemon::gc::{
     run_local_gc, GcOptions, GcReport, DEFAULT_GC_GRACE_SECS,
     DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
 };
-use ket_daemon::workspace::maintenance;
+use ket_daemon::workspace::maintenance::{
+    self, TrustInspectionReport, TrustReapprovalPlan, TrustReapprovalReport,
+    TrustReapprovalSelection,
+};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -84,6 +88,99 @@ pub(super) enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect or explicitly re-approve trust-anchored remotes and external plugins on this host
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum TrustAction {
+    /// Inspect local trust-anchor status, configured remotes, and external plugin pins read-only
+    Inspect { root: Option<PathBuf> },
+    /// Explicitly review, approve or drop configured remotes and external plugins, and re-seal trust anchors
+    Reanchor {
+        root: Option<PathBuf>,
+        /// Optional enrolled local signing key file (outside workspace) to reconnect atomically
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[command(flatten)]
+        args: TrustReanchorArgs,
+    },
+}
+
+#[derive(Args, Clone, Default)]
+pub(crate) struct TrustReanchorArgs {
+    /// Explicitly approve keeping a configured remote by name (repeatable)
+    #[arg(long = "approve-remote")]
+    pub(crate) approve_remotes: Vec<String>,
+    /// Explicitly drop a configured remote by name (repeatable)
+    #[arg(long = "drop-remote")]
+    pub(crate) drop_remotes: Vec<String>,
+    /// Explicitly approve keeping all configured remotes
+    #[arg(long, conflicts_with = "drop_all_remotes")]
+    pub(crate) approve_all_remotes: bool,
+    /// Explicitly drop all configured remotes
+    #[arg(long, conflicts_with = "approve_all_remotes")]
+    pub(crate) drop_all_remotes: bool,
+    /// Explicitly approve keeping a configured external plugin pin by ID (repeatable)
+    #[arg(long = "approve-plugin")]
+    pub(crate) approve_plugins: Vec<String>,
+    /// Explicitly drop a configured external plugin pin by ID (repeatable)
+    #[arg(long = "drop-plugin")]
+    pub(crate) drop_plugins: Vec<String>,
+    /// Explicitly approve keeping all configured external plugin pins
+    #[arg(long, conflicts_with = "drop_all_plugins")]
+    pub(crate) approve_all_plugins: bool,
+    /// Explicitly drop all configured external plugin pins
+    #[arg(long, conflicts_with = "approve_all_plugins")]
+    pub(crate) drop_all_plugins: bool,
+    /// Preview the exact post-reanchor configuration and emit a plan ID without mutating state
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Authorize re-anchoring only if live workspace config, state, and selections match the reviewed plan ID
+    #[arg(long, conflicts_with = "dry_run")]
+    pub(crate) plan: Option<String>,
+    /// Prompt on a verified TTY to review configured remotes and plugins and confirm the exact plan ID
+    #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
+    pub(crate) interactive: bool,
+}
+
+impl TrustReanchorArgs {
+    pub(crate) const fn has_any_trust_flag(&self) -> bool {
+        !self.approve_remotes.is_empty()
+            || !self.drop_remotes.is_empty()
+            || self.approve_all_remotes
+            || self.drop_all_remotes
+            || !self.approve_plugins.is_empty()
+            || !self.drop_plugins.is_empty()
+            || self.approve_all_plugins
+            || self.drop_all_plugins
+            || self.dry_run
+            || self.plan.is_some()
+            || self.interactive
+    }
+
+    fn to_selection(
+        &self,
+        key_path: Option<&Path>,
+        reconnect_from_ket_home: bool,
+    ) -> TrustReapprovalSelection {
+        TrustReapprovalSelection {
+            approve_remotes: self.approve_remotes.iter().cloned().collect::<BTreeSet<_>>(),
+            drop_remotes: self.drop_remotes.iter().cloned().collect::<BTreeSet<_>>(),
+            approve_all_remotes: self.approve_all_remotes,
+            drop_all_remotes: self.drop_all_remotes,
+            approve_plugins: self.approve_plugins.iter().cloned().collect::<BTreeSet<_>>(),
+            drop_plugins: self.drop_plugins.iter().cloned().collect::<BTreeSet<_>>(),
+            approve_all_plugins: self.approve_all_plugins,
+            drop_all_plugins: self.drop_all_plugins,
+            key_path: key_path.map(Path::to_path_buf),
+            reconnect_from_ket_home,
+            key_home_override: None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -431,9 +528,213 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 format_restore_report(&report)
             }
         }
+        Commands::Trust { action } => match action {
+            TrustAction::Inspect { root } => {
+                let root = daily::work_dir(root)?;
+                let report = maintenance::inspect_workspace_trust(&root, None)?;
+                if as_json {
+                    let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), json!(true));
+                    }
+                    cli_contract::emit_json_value(&val)?;
+                    return Ok(());
+                }
+                format_trust_inspection(&report)
+            }
+            TrustAction::Reanchor { root, key, args } => {
+                let root = daily::work_dir(root)?;
+                return run_trust_reanchor_flow(
+                    &root,
+                    key.as_deref(),
+                    false,
+                    &args,
+                    "trust reanchor",
+                );
+            }
+        },
     };
     if !quiet {
         println!("{report}");
+    }
+    Ok(())
+}
+
+fn trust_command_hint(
+    command_label: &str,
+    key_path: Option<&Path>,
+    args: &TrustReanchorArgs,
+    mode_flag: &str,
+) -> String {
+    let mut parts = vec!["ket".to_owned()];
+    for token in command_label.split_whitespace() {
+        parts.push(token.to_owned());
+    }
+    if let Some(path) = key_path {
+        parts.push("--key".to_owned());
+        parts.push(path.display().to_string());
+    }
+    if args.approve_all_remotes {
+        parts.push("--approve-all-remotes".to_owned());
+    } else if args.drop_all_remotes {
+        parts.push("--drop-all-remotes".to_owned());
+    } else {
+        for name in &args.approve_remotes {
+            parts.push("--approve-remote".to_owned());
+            parts.push(name.clone());
+        }
+        for name in &args.drop_remotes {
+            parts.push("--drop-remote".to_owned());
+            parts.push(name.clone());
+        }
+    }
+    if args.approve_all_plugins {
+        parts.push("--approve-all-plugins".to_owned());
+    } else if args.drop_all_plugins {
+        parts.push("--drop-all-plugins".to_owned());
+    } else {
+        for id in &args.approve_plugins {
+            parts.push("--approve-plugin".to_owned());
+            parts.push(id.clone());
+        }
+        for id in &args.drop_plugins {
+            parts.push("--drop-plugin".to_owned());
+            parts.push(id.clone());
+        }
+    }
+    parts.push(mode_flag.to_owned());
+    cli_contract::redact_cli_text(&parts.join(" "))
+}
+
+pub(crate) fn run_trust_reanchor_flow(
+    root: &Path,
+    key_path: Option<&Path>,
+    reconnect_from_ket_home: bool,
+    args: &TrustReanchorArgs,
+    command_label: &str,
+) -> Result<(), String> {
+    let as_json = cli_contract::is_json();
+    let quiet = cli_contract::is_quiet();
+    let selection = args.to_selection(key_path, reconnect_from_ket_home);
+
+    let plan = match maintenance::plan_trust_reapproval(root, &selection) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if err.starts_with("Refusing to re-anchor trust with undecided") {
+                let inspection = maintenance::inspect_workspace_trust(root, None)?;
+                let mut cli_err = CliError::confirmation_required(err)
+                    .with_next_step("Inspect configured remotes and external plugins: `ket trust inspect`")
+                    .with_next_step(format!(
+                        "Preview an explicit keep/drop plan: `ket {command_label} --approve-remote <name>|--drop-remote <name> --approve-plugin <id>|--drop-plugin <id> --dry-run`"
+                    ))
+                    .with_details(json!({
+                        "trustAnchorStatus": inspection.trust_anchor_status,
+                        "requiresReapproval": inspection.requires_reapproval,
+                        "remotes": inspection.remotes,
+                        "externalPlugins": inspection.external_plugins,
+                    }));
+                if !inspection.remotes.is_empty() || !inspection.external_plugins.is_empty() {
+                    let mut drop_flags = Vec::new();
+                    if !inspection.remotes.is_empty() {
+                        drop_flags.push("--drop-all-remotes");
+                    }
+                    if !inspection.external_plugins.is_empty() {
+                        drop_flags.push("--drop-all-plugins");
+                    }
+                    cli_err = cli_err.with_next_step(format!(
+                        "Or preview dropping all unauthenticated entries: `ket {command_label} {} --dry-run`",
+                        drop_flags.join(" ")
+                    ));
+                }
+                return Err(cli_err.into_tagged_string());
+            }
+            if err.starts_with("Conflicting selection")
+                || err.starts_with("Unknown ")
+                || err.starts_with("Cannot combine")
+            {
+                return Err(CliError::invalid_invocation(err).into_tagged_string());
+            }
+            return Err(err);
+        }
+    };
+
+    let preview_cmd = trust_command_hint(command_label, key_path, args, "--dry-run");
+    let apply_cmd = trust_command_hint(
+        command_label,
+        key_path,
+        args,
+        &format!("--plan {}", plan.plan_id),
+    );
+
+    if args.dry_run {
+        if as_json {
+            let mut val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+                obj.insert("dryRun".into(), json!(true));
+                obj.insert("nextSteps".into(), json!([apply_cmd]));
+            }
+            cli_contract::emit_json_value(&val)?;
+            return Ok(());
+        }
+        if !quiet {
+            println!("{}", format_trust_plan(&plan, &apply_cmd));
+        }
+        return Ok(());
+    }
+
+    let authorized_plan_id = if let Some(ref supplied) = args.plan {
+        cli_contract::verify_plan_digest(command_label, supplied, &plan.plan_id, &preview_cmd)?;
+        supplied.clone()
+    } else if args.interactive {
+        cli_contract::require_interactive_tty(command_label, &apply_cmd)?;
+        eprintln!("{}", format_trust_plan(&plan, &apply_cmd));
+        cli_contract::confirm_destructive_plan_tty(command_label, &plan.plan_id, &apply_cmd)?;
+        let fresh = maintenance::plan_trust_reapproval(root, &selection)?;
+        cli_contract::verify_plan_digest(command_label, &plan.plan_id, &fresh.plan_id, &preview_cmd)?;
+        plan.plan_id
+    } else {
+        return Err(CliError::confirmation_required(format!(
+            "Refusing to re-anchor workspace trust without explicit plan authorization (planId={})",
+            plan.plan_id
+        ))
+        .with_next_step(format!("Preview reviewed configuration: `{preview_cmd}`"))
+        .with_next_step(format!("Authorize exact reviewed plan: `{apply_cmd}`"))
+        .with_details(json!({
+            "planId": plan.plan_id,
+            "trustAnchorStatus": plan.inspection.trust_anchor_status,
+            "keptRemotes": plan.kept_remotes,
+            "droppedRemotes": plan.dropped_remotes,
+            "keptPlugins": plan.kept_plugins,
+            "droppedPlugins": plan.dropped_plugins,
+            "reconnectedActor": plan.reconnected_actor,
+        }))
+        .into_tagged_string());
+    };
+
+    let report = maintenance::apply_trust_reapproval(root, &selection, &authorized_plan_id)
+        .map_err(|err| {
+            if err.starts_with("Stale trust re-approval plan") {
+                CliError::stale_plan(err)
+                    .with_next_step(format!(
+                        "Re-run `{preview_cmd}` to review the updated configuration and obtain a fresh --plan digest."
+                    ))
+                    .into_tagged_string()
+            } else {
+                err
+            }
+        })?;
+
+    if as_json {
+        let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(true));
+        }
+        cli_contract::emit_json_value(&val)?;
+        return Ok(());
+    }
+    if !quiet {
+        println!("{}", format_trust_reapproval_report(&report));
     }
     Ok(())
 }
@@ -556,7 +857,7 @@ fn format_backup_verify_report(report: &maintenance::BackupVerifyReport) -> Stri
 }
 
 fn format_restore_report(report: &maintenance::RestoreReport) -> String {
-    format!(
+    let mut out = format!(
         "Restored and verified workspace at {}\n  workspace: {}\n  frontier: {} (merkle {})\n  signed entries: {} (tip {})\n  portable files restored: {}, checked out files: {}\n  contains secrets: {}\n  credentials: {}",
         report.target_dir,
         report.workspace_id,
@@ -568,7 +869,141 @@ fn format_restore_report(report: &maintenance::RestoreReport) -> String {
         report.checked_out_files,
         report.contains_secrets,
         report.credential_recovery_hint,
-    )
+    );
+    if report.requires_trust_reapproval {
+        out.push_str(
+            "\n  trust re-approval required: yes (run `ket trust inspect` then `ket trust reanchor`)",
+        );
+    }
+    out
+}
+
+fn format_trust_inspection(report: &TrustInspectionReport) -> String {
+    let mut out = format!(
+        "Workspace trust inspection (read-only)\n  store: {}\n  trust anchor status: {}\n  re-approval required: {}\n  config digest: {}\n",
+        report.store_root,
+        report.trust_anchor_status.as_str(),
+        report.requires_reapproval,
+        report.config_digest,
+    );
+    if let Some(ref err) = report.trust_anchor_error {
+        let _ = writeln!(out, "  trust anchor error: {err}");
+    }
+    let _ = writeln!(out, "  remotes ({}):", report.remotes.len());
+    for remote in &report.remotes {
+        let validity = if remote.url_valid { "valid" } else { "INVALID" };
+        let _ = writeln!(
+            out,
+            "    - {} -> {} [{}] (url_sha256={})",
+            remote.name, remote.url, validity, remote.url_sha256
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  externalPlugins ({}):",
+        report.external_plugins.len()
+    );
+    for plugin in &report.external_plugins {
+        let status = match (plugin.entry_exists, plugin.digest_matches) {
+            (true, Some(true)) => "digest_ok",
+            (true, Some(false)) => "DIGEST_MISMATCH",
+            _ => "MISSING_OR_UNREADABLE",
+        };
+        let _ = writeln!(
+            out,
+            "    - {} [{}] exts=[{}] entry={} expected_sha512={}",
+            plugin.id,
+            status,
+            plugin.extensions.join(","),
+            plugin.entry_path,
+            plugin.expected_sha512
+        );
+    }
+    if report.requires_reapproval {
+        out.push_str(
+            "Next: run `ket trust reanchor --approve-remote <name>|--drop-remote <name> --approve-plugin <id>|--drop-plugin <id> --dry-run` to review and obtain a plan ID.\n",
+        );
+    }
+    out
+}
+
+fn format_trust_plan(plan: &TrustReapprovalPlan, apply_cmd: &str) -> String {
+    let mut out = format!(
+        "Trust re-anchor preview (dry-run)\n  store: {}\n  trust anchor status: {}\n  planId: {}\n",
+        plan.inspection.store_root,
+        plan.inspection.trust_anchor_status.as_str(),
+        plan.plan_id,
+    );
+    if let Some(ref actor) = plan.reconnected_actor {
+        let _ = writeln!(
+            out,
+            "  reconnect signing key: actor={actor} publicFingerprint={}",
+            plan.reconnected_key_public_fingerprint
+                .as_deref()
+                .unwrap_or("unknown")
+        );
+    }
+    let _ = writeln!(out, "  kept remotes ({}):", plan.kept_remotes.len());
+    for remote in &plan.kept_remotes {
+        let _ = writeln!(out, "    + {} -> {}", remote.name, remote.url);
+    }
+    let _ = writeln!(out, "  dropped remotes ({}):", plan.dropped_remotes.len());
+    for remote in &plan.dropped_remotes {
+        let _ = writeln!(out, "    - {} -> {}", remote.name, remote.url);
+    }
+    let _ = writeln!(out, "  kept externalPlugins ({}):", plan.kept_plugins.len());
+    for plugin in &plan.kept_plugins {
+        let _ = writeln!(
+            out,
+            "    + {} exts=[{}] entry={} sha512={}",
+            plugin.id,
+            plugin.extensions.join(","),
+            plugin.entry_path,
+            plugin.expected_sha512
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  dropped externalPlugins ({}):",
+        plan.dropped_plugins.len()
+    );
+    for plugin in &plan.dropped_plugins {
+        let _ = writeln!(
+            out,
+            "    - {} exts=[{}] entry={} sha512={}",
+            plugin.id,
+            plugin.extensions.join(","),
+            plugin.entry_path,
+            plugin.expected_sha512
+        );
+    }
+    let _ = write!(
+        out,
+        "Next: run `{apply_cmd}` to authorize this exact configuration and re-seal .ket/config.json and .ket/state.json."
+    );
+    out
+}
+
+fn format_trust_reapproval_report(report: &TrustReapprovalReport) -> String {
+    let mut out = format!(
+        "Re-anchored workspace trust at {}\n  planId: {}\n  kept remotes: {}, dropped remotes: {}\n  kept externalPlugins: {}, dropped externalPlugins: {}\n  sealed config.json: {}, sealed state.json: {}, verified: {}",
+        report.store_root,
+        report.plan_id,
+        report.kept_remotes.len(),
+        report.dropped_remotes.len(),
+        report.kept_plugins.len(),
+        report.dropped_plugins.len(),
+        report.sealed_config,
+        report.sealed_state,
+        report.trust_anchor_verified,
+    );
+    if let (Some(ref actor), Some(ref path)) = (&report.reconnected_actor, &report.reconnected_key_path) {
+        let _ = write!(
+            out,
+            "\n  reconnected signing key: {actor} at {path}"
+        );
+    }
+    out
 }
 
 fn format_inventory_report(report: &maintenance::StorageInventoryReport) -> String {
