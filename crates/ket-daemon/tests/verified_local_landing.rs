@@ -223,6 +223,24 @@ fn identical_settled_finality_across_standalone_mcp_and_daemon_with_behavioral_p
     assert!(!daemon_bad.ok, "{daemon_bad:?}");
     assert_eq!(daemon_bad.status, LensLandStatus::VerificationFailed);
     assert_eq!(daemon_bad.frontier, "F2");
+    {
+        let mut server = shared_ws.lock().unwrap();
+        for tool in ["ket_status", "ket_explore"] {
+            let summary = server.call_tool(tool, &json!({})).unwrap();
+            assert_eq!(summary["counterexampleCount"], 2, "{tool}: {summary}");
+            assert_eq!(summary["counterexamples"].as_object().unwrap().len(), 2);
+        }
+        let mut args = json!({"section": "counterexamples", "limit": 1});
+        for id in ["p_4_dev", "p_3_dev"] {
+            let page = server.call_tool("ket_status", &args).unwrap();
+            assert_eq!(page["totalMatching"], 2, "{page}");
+            assert_eq!(page["counterexamples"].as_object().unwrap().len(), 1);
+            assert!(page["counterexamples"][id].is_object(), "{page}");
+            args["cursor"] = page["nextCursor"].clone();
+        }
+        assert!(args["cursor"].is_null());
+    }
+
 
     fs::write(lens_daemon.join("calc.py"), "def value():\n    return 4\n").unwrap();
     let daemon_ok = land_human_lens_with_daemon(

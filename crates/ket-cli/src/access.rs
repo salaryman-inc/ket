@@ -73,6 +73,8 @@ pub(super) enum Actor {
     ReconnectKey {
         #[arg(long)]
         key: Option<PathBuf>,
+        #[command(flatten)]
+        trust: crate::maintenance::TrustReanchorArgs,
     },
 }
 
@@ -526,9 +528,25 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     println!("Revoked {actor}");
                 }
             }
-            Actor::ReconnectKey { key } => {
-                let (actor, path) = workspace(store)?.reconnect_local_key(key.as_deref())?;
-                println!("Reconnected local signing key for {actor} at {}", path.display());
+            Actor::ReconnectKey { key, trust } => {
+                let root = super::daily::work_dir(store.clone())?;
+                if !root.join(".ket/config.json").is_file() {
+                    return Err("Run ket init first".into());
+                }
+                let inspection =
+                    ket_daemon::workspace::maintenance::inspect_workspace_trust(&root, None)?;
+                if inspection.requires_reapproval || trust.has_any_trust_flag() {
+                    crate::maintenance::run_trust_reanchor_flow(
+                        &root,
+                        key.as_deref(),
+                        key.is_none(),
+                        &trust,
+                        "actor reconnect-key",
+                    )?;
+                } else {
+                    let (actor, path) = workspace(store)?.reconnect_local_key(key.as_deref())?;
+                    println!("Reconnected local signing key for {actor} at {}", path.display());
+                }
             }
         },
         Commands::Cert { store, action } => match action {

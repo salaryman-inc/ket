@@ -2,14 +2,16 @@
 //! caller/callee traversal with read-capability enforcement.
 
 use super::read::{
-    classify_node_meta_read_access, filter_status_payload_for_policy, render_safe_code_for_meta,
-    render_safe_node_code_from_meta, NodeReadAccess, RegisteredWitnesses,
+    classify_node_meta_read_access, classify_node_read_access, filter_status_payload_for_policy,
+    render_safe_code_for_meta, render_safe_node_code_from_meta, NodeReadAccess,
+    RegisteredWitnesses,
 };
 use super::superposition::format_superpositions_for_mcp;
 use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
-    extract_contract_refs, CausalConflict, EdgeKind, FinalityController, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SemanticNodeMeta, SuperpositionNode,
+    extract_contract_refs, CausalConflict, CounterexampleTrace, EdgeKind, FinalityController,
+    FinalityRecord, FinalityState, NodeId, NodeKind, SemanticGraph, SemanticNode,
+    SemanticNodeMeta, SuperpositionNode,
 };
 use ket_crypto::CapabilityPolicy;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
@@ -20,13 +22,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const MAX_EXPLORE_LIMIT: usize = 1000;
-/// Maximum total graph node count for which a default `ket_status` call inlines the `nodes`
-/// and `testWitnesses` arrays for small-workspace backwards compatibility.
+/// Maximum total graph node count for which a default `ket_status` or `ket_explore` call inlines
+/// all `nodes` and `testWitnesses` for small-workspace backwards compatibility.
 pub const DEFAULT_STATUS_INLINE_NODE_THRESHOLD: usize = 256;
-/// Default page size used by `ket_status` when node pagination is requested without `limit`.
+/// Default page size used by `ket_status` and large-workspace `ket_explore` when pagination is
+/// active without an explicit `limit`.
 pub const DEFAULT_STATUS_NODE_LIMIT: usize = 100;
 /// Maximum page size allowed for paginated `ket_status` responses.
 pub const MAX_STATUS_NODE_LIMIT: usize = MAX_EXPLORE_LIMIT;
+/// Maximum number of recent items inlined per history-scaled section in default/summary
+/// `ket_status` and `ket_explore` responses unless `includeDetails: true` or `section` pagination
+/// is requested.
+pub const DEFAULT_STATUS_HISTORY_LIMIT: usize = 10;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_REGEX_PATTERN_LEN: usize = 1024;
@@ -649,11 +656,13 @@ fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
     }
 }
 
-/// Returns `true` when `args` specifies any `ket_status` mode, pagination, or rendering option
-/// that differs from the cached default anonymous status response.
+/// Returns `true` when `args` specifies any `ket_status` mode, section, detail, pagination, or
+/// rendering option that differs from the cached default anonymous status response.
 pub fn has_status_options(args: &Value) -> bool {
     !args["summaryOnly"].is_null()
         || !args["includeNodes"].is_null()
+        || !args["includeDetails"].is_null()
+        || !args["section"].is_null()
         || !args["limit"].is_null()
         || !args["cursor"].is_null()
         || args["raw"].as_bool().unwrap_or(false)
@@ -675,10 +684,83 @@ pub struct DirectStatusInput<'a> {
     pub discovered_witnesses: Option<&'a DiscoveredWitnessIndex>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusSection {
+    Nodes,
+    Finality,
+    Counterexamples,
+    PendingPatches,
+    QuarantinedPatches,
+    ActiveSuperpositions,
+    ActiveCausalConflicts,
+    RegisteredWitnesses,
+    TestWitnesses,
+    SecretAudit,
+    SecretLifecycle,
+}
+
+impl StatusSection {
+    fn parse_optional(args: &Value) -> Result<Option<Self>, String> {
+        match args.get("section") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Ok(None);
+                }
+                match trimmed {
+                    "nodes" => Ok(Some(Self::Nodes)),
+                    "finality" => Ok(Some(Self::Finality)),
+                    "counterexamples" => Ok(Some(Self::Counterexamples)),
+                    "pendingPatches" => Ok(Some(Self::PendingPatches)),
+                    "quarantinedPatches" => Ok(Some(Self::QuarantinedPatches)),
+                    "activeSuperpositions" => Ok(Some(Self::ActiveSuperpositions)),
+                    "activeCausalConflicts" => Ok(Some(Self::ActiveCausalConflicts)),
+                    "registeredWitnesses" => Ok(Some(Self::RegisteredWitnesses)),
+                    "testWitnesses" => Ok(Some(Self::TestWitnesses)),
+                    "secretAudit" => Ok(Some(Self::SecretAudit)),
+                    "secretLifecycle" => Ok(Some(Self::SecretLifecycle)),
+                    other => Err(format!(
+                        "Invalid ket_status section '{other}': expected one of nodes, finality, counterexamples, pendingPatches, quarantinedPatches, activeSuperpositions, activeCausalConflicts, registeredWitnesses, testWitnesses, secretAudit, secretLifecycle"
+                    )),
+                }
+            }
+            Some(_) => Err("section must be a string".to_string()),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nodes => "nodes",
+            Self::Finality => "finality",
+            Self::Counterexamples => "counterexamples",
+            Self::PendingPatches => "pendingPatches",
+            Self::QuarantinedPatches => "quarantinedPatches",
+            Self::ActiveSuperpositions => "activeSuperpositions",
+            Self::ActiveCausalConflicts => "activeCausalConflicts",
+            Self::RegisteredWitnesses => "registeredWitnesses",
+            Self::TestWitnesses => "testWitnesses",
+            Self::SecretAudit => "secretAudit",
+            Self::SecretLifecycle => "secretLifecycle",
+        }
+    }
+}
+
 enum StatusMode {
     Summary,
     Paginated { offset: usize, page_limit: usize },
     InlineSmall,
+    Section {
+        section: StatusSection,
+        offset: usize,
+        page_limit: usize,
+    },
+}
+
+struct ResolvedStatusArgs {
+    mode: StatusMode,
+    include_details: bool,
+    raw_superpositions: bool,
 }
 
 struct StatusVisibilitySummary {
@@ -700,41 +782,290 @@ fn parse_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> 
     }
 }
 
-fn resolve_status_mode(total_graph_nodes: usize, args: &Value) -> Result<StatusMode, String> {
+fn resolve_status_args(total_graph_nodes: usize, args: &Value) -> Result<ResolvedStatusArgs, String> {
     let summary_only = parse_optional_bool(args, "summaryOnly")?;
     let include_nodes = parse_optional_bool(args, "includeNodes")?;
+    let include_details = parse_optional_bool(args, "includeDetails")?;
+    let section = StatusSection::parse_optional(args)?;
     let limit = parse_positive_limit(args, MAX_STATUS_NODE_LIMIT)?;
     let cursor = parse_cursor(args)?;
+    let raw_superpositions = parse_optional_bool(args, "raw")?.unwrap_or(false);
 
     if summary_only == Some(true)
-        && (include_nodes == Some(true) || limit.is_some() || cursor.is_some())
+        && (include_nodes == Some(true)
+            || include_details == Some(true)
+            || section.is_some()
+            || limit.is_some()
+            || cursor.is_some())
     {
         return Err(
-            "summaryOnly: true cannot be combined with includeNodes, limit, or cursor".to_string(),
+            "summaryOnly: true cannot be combined with includeNodes, includeDetails, section, limit, or cursor"
+                .to_string(),
         );
     }
-    if include_nodes == Some(false) && (limit.is_some() || cursor.is_some()) {
-        return Err("includeNodes: false cannot be combined with limit or cursor".to_string());
+    if include_nodes == Some(false)
+        && (section == Some(StatusSection::Nodes)
+            || (section.is_none() && (limit.is_some() || cursor.is_some())))
+    {
+        return Err("includeNodes: false cannot be combined with node pagination".to_string());
+    }
+    if let Some(sec) = section {
+        if sec != StatusSection::Nodes && include_nodes == Some(true) {
+            return Err(format!(
+                "includeNodes: true cannot be combined with section '{}'",
+                sec.as_str()
+            ));
+        }
+        if sec != StatusSection::Nodes {
+            return Ok(ResolvedStatusArgs {
+                mode: StatusMode::Section {
+                    section: sec,
+                    offset: cursor.unwrap_or(0),
+                    page_limit: limit.unwrap_or(DEFAULT_STATUS_NODE_LIMIT),
+                },
+                include_details: include_details.unwrap_or(true),
+                raw_superpositions,
+            });
+        }
     }
 
-    if summary_only == Some(true) || include_nodes == Some(false) {
-        return Ok(StatusMode::Summary);
-    }
-    let explicit_nodes = include_nodes == Some(true)
+    let mode = if summary_only == Some(true) || include_nodes == Some(false) {
+        StatusMode::Summary
+    } else if section == Some(StatusSection::Nodes)
+        || include_nodes == Some(true)
         || limit.is_some()
         || cursor.is_some()
         || (summary_only == Some(false)
-            && total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD);
-    if explicit_nodes {
-        return Ok(StatusMode::Paginated {
+            && total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD)
+    {
+        StatusMode::Paginated {
             offset: cursor.unwrap_or(0),
             page_limit: limit.unwrap_or(DEFAULT_STATUS_NODE_LIMIT),
-        });
-    }
-    if total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD {
-        Ok(StatusMode::Summary)
+        }
+    } else if total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD {
+        StatusMode::Summary
     } else {
-        Ok(StatusMode::InlineSmall)
+        StatusMode::InlineSmall
+    };
+
+    Ok(ResolvedStatusArgs {
+        mode,
+        include_details: include_details.unwrap_or(false),
+        raw_superpositions,
+    })
+}
+
+fn parse_patch_seq(patch_id: &str) -> Option<u64> {
+    let rest = patch_id.strip_prefix("p_")?;
+    let digits = rest.split('_').next()?;
+    digits.parse::<u64>().ok()
+}
+
+fn cmp_patch_recency_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    parse_patch_seq(b)
+        .cmp(&parse_patch_seq(a))
+        .then_with(|| b.cmp(a))
+}
+
+fn tail_slice<T>(items: &[T], max: usize) -> (&[T], bool) {
+    if items.len() > max {
+        (&items[items.len() - max..], true)
+    } else {
+        (items, false)
+    }
+}
+
+fn head_slice<T>(items: &[T], max: usize) -> (&[T], bool) {
+    if items.len() > max {
+        (&items[..max], true)
+    } else {
+        (items, false)
+    }
+}
+
+fn paginate_slice<T>(items: &[T], offset: usize, page_limit: usize) -> (&[T], bool, Option<String>) {
+    let start = offset.min(items.len());
+    let end = start.saturating_add(page_limit).min(items.len());
+    let slice = &items[start..end];
+    let truncated = end < items.len();
+    let next_cursor = truncated.then(|| format!("offset:{end}"));
+    (slice, truncated, next_cursor)
+}
+
+fn counterexample_visible(
+    ce: &CounterexampleTrace,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> bool {
+    if ce.target_nodes.is_empty() || (policy.is_none() && !graph.has_restricted_nodes()) {
+        return true;
+    }
+    !ce.target_nodes.iter().any(|tid| {
+        graph.get_node_meta(tid).is_some_and(|n| {
+            classify_node_meta_read_access(&n, policy) == NodeReadAccess::Denied
+        })
+    })
+}
+
+fn superposition_visible(
+    sup: &SuperpositionNode,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> bool {
+    if policy.is_none() && !graph.has_restricted_nodes() && !sup.base.is_confidential() {
+        return true;
+    }
+    let access = match graph.get_node_meta(&sup.node_id) {
+        Some(meta) => classify_node_meta_read_access(&meta, policy),
+        None => classify_node_read_access(&sup.base, policy),
+    };
+    access != NodeReadAccess::Denied
+}
+
+fn sorted_finality_entries(
+    finality: &FinalityController,
+) -> (Vec<(&String, &FinalityRecord)>, Value) {
+    let mut tentative = 0usize;
+    let mut settled = 0usize;
+    let mut excised = 0usize;
+    let mut rolled_back = 0usize;
+    let mut entries: Vec<(&String, &FinalityRecord)> = finality.records.iter().collect();
+    for (_, rec) in &entries {
+        match rec.state {
+            FinalityState::Tentative => tentative += 1,
+            FinalityState::Settled => settled += 1,
+            FinalityState::Excised => excised += 1,
+            FinalityState::RolledBack => rolled_back += 1,
+        }
+    }
+    entries.sort_by(|(a_id, a_rec), (b_id, b_rec)| {
+        let a_tentative = a_rec.state == FinalityState::Tentative;
+        let b_tentative = b_rec.state == FinalityState::Tentative;
+        b_tentative
+            .cmp(&a_tentative)
+            .then_with(|| cmp_patch_recency_desc(a_id, b_id))
+    });
+    let by_state = json!({
+        "tentative": tentative,
+        "settled": settled,
+        "excised": excised,
+        "rolledBack": rolled_back,
+    });
+    (entries, by_state)
+}
+
+fn serialize_finality_record(
+    rec: &FinalityRecord,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    acl_filtered: &mut bool,
+) -> Value {
+    if let Some(ref ce) = rec.counterexample {
+        if !counterexample_visible(ce, graph, policy) {
+            if policy.is_some() {
+                *acl_filtered = true;
+            }
+            let mut stripped = rec.clone();
+            stripped.counterexample = None;
+            return json!(stripped);
+        }
+    }
+    json!(rec)
+}
+
+fn sorted_visible_counterexamples<'a>(
+    finality: &'a FinalityController,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> (Vec<(&'a String, &'a CounterexampleTrace)>, bool) {
+    let mut entries = Vec::new();
+    let mut acl_filtered = false;
+    for (pid, rec) in &finality.records {
+        if let Some(ref ce) = rec.counterexample {
+            if counterexample_visible(ce, graph, policy) {
+                entries.push((pid, ce));
+            } else if policy.is_some() {
+                acl_filtered = true;
+            }
+        }
+    }
+    entries.sort_by(|(a, _), (b, _)| cmp_patch_recency_desc(a, b));
+    (entries, acl_filtered)
+}
+
+fn compact_lifecycle_event(event: &Value) -> (Value, bool) {
+    let mut compact = event.clone();
+    let mut omitted = false;
+    if let Some(obj) = compact.as_object_mut() {
+        if let Some(sig) = obj.remove("signature") {
+            if sig.as_str().is_some_and(|s| !s.is_empty()) {
+                obj.insert("signatureOmitted".to_string(), json!(true));
+                omitted = true;
+            }
+        }
+    }
+    (compact, omitted)
+}
+
+/// Merge additional diagnostic counterexamples into a `ket_status` or `ket_explore` payload.
+///
+/// Supports blocked local landing traces (such as `.ket/recovery/blocked-landings.json`) without
+/// losing diagnostics or breaking default bounds. Newly merged entries are prioritized ahead of
+/// older finality counterexamples when trimming to [`DEFAULT_STATUS_HISTORY_LIMIT`].
+pub fn merge_status_counterexamples(
+    status: &mut Value,
+    extra: impl IntoIterator<Item = (String, CounterexampleTrace)>,
+    include_all: bool,
+) {
+    let is_section_call = status.get("section").is_some();
+    let Some(map) = status
+        .get_mut("counterexamples")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let mut new_ids: BTreeSet<String> = BTreeSet::new();
+    for (patch_id, trace) in extra {
+        if !map.contains_key(&patch_id) {
+            map.insert(patch_id.clone(), json!(trace));
+            new_ids.insert(patch_id);
+        }
+    }
+    if new_ids.is_empty() {
+        return;
+    }
+    let added = new_ids.len();
+    let trimmed = if !include_all && !is_section_call && map.len() > DEFAULT_STATUS_HISTORY_LIMIT {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort_by(|a, b| {
+            let a_new = new_ids.contains(a);
+            let b_new = new_ids.contains(b);
+            b_new
+                .cmp(&a_new)
+                .then_with(|| cmp_patch_recency_desc(a, b))
+        });
+        let keep_cap =
+            DEFAULT_STATUS_HISTORY_LIMIT.max(new_ids.len().min(DEFAULT_STATUS_HISTORY_LIMIT));
+        let keep: BTreeSet<String> = keys.into_iter().take(keep_cap).collect();
+        map.retain(|k, _| keep.contains(k));
+        true
+    } else {
+        false
+    };
+    let updated_len = map.len();
+    if let Some(obj) = status.as_object_mut() {
+        let prev_total = obj
+            .get("counterexampleCount")
+            .and_then(Value::as_u64)
+            .map_or_else(|| updated_len.saturating_sub(added), |n| n as usize);
+        let new_total = prev_total.saturating_add(added).max(updated_len);
+        obj.insert("counterexampleCount".to_string(), json!(new_total));
+        if trimmed || new_total > updated_len {
+            obj.insert("counterexamplesTruncated".to_string(), json!(true));
+            if !is_section_call {
+                obj.insert("historyTruncated".to_string(), json!(true));
+            }
+        }
     }
 }
 
@@ -957,6 +1288,69 @@ fn filter_secret_audit(
     (out, filtered)
 }
 
+fn filter_and_bound_secret_audit(
+    secret_audit: Option<&Value>,
+    policy: Option<&CapabilityPolicy>,
+    include_details: bool,
+) -> (Value, bool, bool) {
+    let (mut out, acl_filtered) = filter_secret_audit(secret_audit, policy);
+    let Some(audit) = out.as_object_mut() else {
+        return (out, acl_filtered, false);
+    };
+    let mut any_truncated = false;
+    for (array_key, count_key, trunc_key) in [
+        ("scopes", "scopeCount", "scopesTruncated"),
+        ("secrets", "secretCount", "secretsTruncated"),
+        ("needsRotation", "needsRotationCount", "needsRotationTruncated"),
+        ("errors", "errorCount", "errorsTruncated"),
+    ] {
+        let total = audit
+            .get(array_key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let mut truncated = false;
+        if !include_details {
+            if let Some(arr) = audit.get_mut(array_key).and_then(Value::as_array_mut) {
+                if arr.len() > DEFAULT_STATUS_HISTORY_LIMIT {
+                    arr.truncate(DEFAULT_STATUS_HISTORY_LIMIT);
+                    truncated = true;
+                }
+            }
+        }
+        audit.insert(count_key.to_string(), json!(total));
+        audit.insert(trunc_key.to_string(), json!(truncated));
+        any_truncated |= truncated;
+    }
+
+    let lifecycle_total = audit
+        .get("lifecycle")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut lifecycle_truncated = false;
+    let mut signatures_omitted = false;
+    if !include_details {
+        if let Some(arr) = audit.get("lifecycle").and_then(Value::as_array) {
+            let (slice, was_trunc) = tail_slice(arr, DEFAULT_STATUS_HISTORY_LIMIT);
+            lifecycle_truncated = was_trunc;
+            let mut compacted = Vec::with_capacity(slice.len());
+            for item in slice {
+                let (c, sig_omitted) = compact_lifecycle_event(item);
+                signatures_omitted |= sig_omitted;
+                compacted.push(c);
+            }
+            audit.insert("lifecycle".to_string(), Value::Array(compacted));
+        }
+    }
+    audit.insert("lifecycleCount".to_string(), json!(lifecycle_total));
+    audit.insert("lifecycleTruncated".to_string(), json!(lifecycle_truncated));
+    audit.insert(
+        "lifecycleSignaturesOmitted".to_string(),
+        json!(signatures_omitted),
+    );
+    any_truncated |= lifecycle_truncated || signatures_omitted;
+    (out, acl_filtered, any_truncated)
+}
+
 fn collect_visible_registered_witnesses(
     registered: RegisteredWitnesses<'_>,
     graph: &SemanticGraph,
@@ -1059,37 +1453,309 @@ fn count_visible_test_witnesses(
     (visible, denied_any && policy.is_some())
 }
 
+fn build_status_section_response(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    section: StatusSection,
+    offset: usize,
+    page_limit: usize,
+    blocked: &BTreeMap<String, CounterexampleTrace>,
+    raw_superpositions: bool,
+) -> Value {
+    let mut acl_filtered = false;
+    let mut out = json!({
+        "ok": true,
+        "frontier": input.frontier,
+        "section": section.as_str(),
+    });
+
+    match section {
+        StatusSection::Nodes => {}
+        StatusSection::Finality => {
+            let (sorted, by_state) = sorted_finality_entries(input.finality);
+            let total = sorted.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&sorted, offset, page_limit);
+            let mut map = serde_json::Map::with_capacity(slice.len());
+            for (pid, rec) in slice {
+                let val = serialize_finality_record(rec, input.graph, policy, &mut acl_filtered);
+                map.insert((*pid).clone(), val);
+            }
+            out["finalityCount"] = json!(total);
+            out["finalityByState"] = by_state;
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(map.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["finality"] = Value::Object(map);
+        }
+        StatusSection::Counterexamples => {
+            let (mut sorted, ce_filtered) =
+                sorted_visible_counterexamples(input.finality, input.graph, policy);
+            if policy.is_none() && !blocked.is_empty() {
+                sorted.extend(blocked);
+                sorted.sort_by(|(a, _), (b, _)| cmp_patch_recency_desc(a, b));
+            }
+            acl_filtered |= ce_filtered;
+            let total = sorted.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&sorted, offset, page_limit);
+            let mut map = serde_json::Map::with_capacity(slice.len());
+            for (pid, ce) in slice {
+                map.insert((*pid).clone(), json!(ce));
+            }
+            out["counterexampleCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(map.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["counterexamples"] = Value::Object(map);
+        }
+        StatusSection::PendingPatches => {
+            let total = input.pending_patch_ids.len();
+            let (slice, truncated, next_cursor) =
+                paginate_slice(input.pending_patch_ids, offset, page_limit);
+            out["pendingPatchCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["pendingPatches"] = json!(slice);
+        }
+        StatusSection::QuarantinedPatches => {
+            let all = input
+                .quarantined_patches
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let total = all.len();
+            let (slice, truncated, next_cursor) = paginate_slice(all, offset, page_limit);
+            out["quarantinedPatchCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["quarantinedPatches"] = json!(slice);
+        }
+        StatusSection::ActiveSuperpositions => {
+            let visible: Vec<&SuperpositionNode> = input
+                .active_superpositions
+                .iter()
+                .filter(|sup| superposition_visible(sup, input.graph, policy))
+                .collect();
+            if visible.len() < input.active_superpositions.len() && policy.is_some() {
+                acl_filtered = true;
+            }
+            let total = visible.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&visible, offset, page_limit);
+            let page_owned: Vec<SuperpositionNode> = slice.iter().map(|s| (*s).clone()).collect();
+            let formatted = format_superpositions_for_mcp(
+                &page_owned,
+                input.graph,
+                policy,
+                None,
+                Some(input.finality),
+                raw_superpositions,
+            );
+            out["activeSuperpositionCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(formatted.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["activeSuperpositions"] = Value::Array(formatted);
+        }
+        StatusSection::ActiveCausalConflicts => {
+            let visible: Vec<Value> = input
+                .active_causal_conflicts
+                .iter()
+                .filter(|c| {
+                    let allowed =
+                        policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
+                    if !allowed {
+                        acl_filtered = true;
+                    }
+                    allowed
+                })
+                .map(|c| json!(c))
+                .collect();
+            let total = visible.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&visible, offset, page_limit);
+            out["activeCausalConflictCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["activeCausalConflicts"] = json!(slice);
+        }
+        StatusSection::RegisteredWitnesses => {
+            let (visible, reg_filtered) = collect_visible_registered_witnesses(
+                input.registered_witnesses,
+                input.graph,
+                policy,
+            );
+            acl_filtered |= reg_filtered;
+            let total = visible.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&visible, offset, page_limit);
+            out["registeredWitnessCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["registeredWitnesses"] = json!(slice);
+        }
+        StatusSection::TestWitnesses => {
+            let (visible, test_filtered) = collect_visible_test_witnesses_inline(
+                input.discovered_witnesses,
+                input.graph,
+                policy,
+            );
+            acl_filtered |= test_filtered;
+            let total = visible.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&visible, offset, page_limit);
+            out["testWitnessCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["testWitnesses"] = json!(slice);
+        }
+        StatusSection::SecretAudit => {
+            let (mut full_audit, audit_filtered, _) =
+                filter_and_bound_secret_audit(input.secret_audit, policy, true);
+            acl_filtered |= audit_filtered;
+            let mut total_lifecycle = 0usize;
+            let mut returned_lifecycle = 0usize;
+            let mut truncated = false;
+            let mut next_cursor = None;
+            if let Some(audit) = full_audit.as_object_mut() {
+                if let Some(arr) = audit.get("lifecycle").and_then(Value::as_array) {
+                    total_lifecycle = arr.len();
+                    let (slice, was_trunc, cursor_next) =
+                        paginate_slice(arr, offset, page_limit);
+                    returned_lifecycle = slice.len();
+                    truncated = was_trunc;
+                    next_cursor = cursor_next;
+                    let page_vec = slice.to_vec();
+                    audit.insert("lifecycle".to_string(), Value::Array(page_vec));
+                    audit.insert("lifecycleTruncated".to_string(), json!(truncated));
+                }
+            }
+            out["totalMatching"] = json!(total_lifecycle);
+            out["returnedCount"] = json!(returned_lifecycle);
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["secretAudit"] = full_audit;
+        }
+        StatusSection::SecretLifecycle => {
+            let (full_audit, audit_filtered, _) =
+                filter_and_bound_secret_audit(input.secret_audit, policy, true);
+            acl_filtered |= audit_filtered;
+            let all_events: Vec<Value> = full_audit
+                .get("lifecycle")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = all_events.len();
+            let (slice, truncated, next_cursor) = paginate_slice(&all_events, offset, page_limit);
+            out["lifecycleCount"] = json!(total);
+            out["totalMatching"] = json!(total);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["secretLifecycle"] = json!(slice);
+            if let Some(audit) = full_audit.as_object() {
+                out["secretAuditSummary"] = json!({
+                    "ok": audit.get("ok").cloned().unwrap_or(Value::Null),
+                    "keyringPresent": audit.get("keyringPresent").cloned().unwrap_or(Value::Null),
+                    "keyringVerified": audit.get("keyringVerified").cloned().unwrap_or(Value::Null),
+                    "scopeCount": audit.get("scopeCount").cloned().unwrap_or_else(|| json!(0)),
+                    "secretCount": audit.get("secretCount").cloned().unwrap_or_else(|| json!(0)),
+                    "needsRotationCount": audit.get("needsRotationCount").cloned().unwrap_or_else(|| json!(0)),
+                    "lifecycleCount": total,
+                    "errorCount": audit.get("errorCount").cloned().unwrap_or_else(|| json!(0)),
+                });
+            }
+        }
+    }
+
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    out
+}
+
 /// Build a bounded, capability-filtered `ket_status` response.
 ///
 /// Workspaces with at most [`DEFAULT_STATUS_INLINE_NODE_THRESHOLD`] total nodes inline `nodes`
 /// and `testWitnesses` by default for small-workspace compatibility unless `summaryOnly: true` or
 /// `includeNodes: false` is supplied. Larger workspaces default to bounded summary mode without
-/// enumerating all node metadata, and support deterministic `limit`/`cursor` pagination matching
-/// `ket_explore`.
+/// enumerating all node metadata.
+///
+/// History-scaled sections (`finality`, `counterexamples`, `pendingPatches`, `quarantinedPatches`,
+/// `activeSuperpositions`, `activeCausalConflicts`, `registeredWitnesses`, and `secretAudit`)
+/// return exact capability-filtered counts plus at most [`DEFAULT_STATUS_HISTORY_LIMIT`] recent
+/// entries (with ML-DSA signatures omitted from `secretAudit.lifecycle`) unless
+/// `includeDetails: true` or explicit `section` pagination (`limit`/`cursor`) is requested.
+/// `counterexamples` is always serialized as a JSON object so blocked local landing diagnostics
+/// can be merged via [`merge_status_counterexamples`] without losing traces.
 pub fn build_status_response(
     input: &DirectStatusInput<'_>,
     policy: Option<&CapabilityPolicy>,
     args: &Value,
 ) -> Result<Value, String> {
-    let mode = resolve_status_mode(input.graph.nodes.len(), args)?;
-    let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+    build_status_with_blocked(input, policy, args, &BTreeMap::new())
+}
 
+pub(super) fn build_status_with_blocked(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+    blocked: &BTreeMap<String, CounterexampleTrace>,
+) -> Result<Value, String> {
+    let resolved = resolve_status_args(input.graph.nodes.len(), args)?;
+    if let StatusMode::Section {
+        section,
+        offset,
+        page_limit,
+    } = resolved.mode
+    {
+        return Ok(build_status_section_response(
+            input,
+            policy,
+            section,
+            offset,
+            page_limit,
+            blocked,
+            resolved.raw_superpositions,
+        ));
+    }
+
+    let include_details = resolved.include_details;
     let vis = compute_status_visibility_summary(input.graph, policy);
     let mut acl_filtered = vis.acl_filtered;
 
+    let visible_sups: Vec<&SuperpositionNode> = input
+        .active_superpositions
+        .iter()
+        .filter(|sup| superposition_visible(sup, input.graph, policy))
+        .collect();
+    if visible_sups.len() < input.active_superpositions.len() && policy.is_some() {
+        acl_filtered = true;
+    }
+    let active_superposition_count = visible_sups.len();
+    let (sup_slice, sups_truncated) = if include_details {
+        (visible_sups.as_slice(), false)
+    } else {
+        tail_slice(&visible_sups, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+    let sup_owned: Vec<SuperpositionNode> = sup_slice.iter().map(|s| (*s).clone()).collect();
     let formatted_superpositions = format_superpositions_for_mcp(
-        input.active_superpositions,
+        &sup_owned,
         input.graph,
         policy,
         None,
         Some(input.finality),
-        raw_superpositions,
+        resolved.raw_superpositions,
     );
-    if formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some() {
-        acl_filtered = true;
-    }
 
-    let active_causal_conflicts: Vec<Value> = input
+    let all_causal_conflicts: Vec<Value> = input
         .active_causal_conflicts
         .iter()
         .filter(|c| {
@@ -1101,52 +1767,120 @@ pub fn build_status_response(
         })
         .map(|c| json!(c))
         .collect();
+    let active_causal_conflict_count = all_causal_conflicts.len();
+    let (active_causal_conflicts, conflicts_truncated) = if include_details {
+        (all_causal_conflicts, false)
+    } else {
+        let (slice, trunc) = tail_slice(&all_causal_conflicts, DEFAULT_STATUS_HISTORY_LIMIT);
+        (slice.to_vec(), trunc)
+    };
 
-    let (secret_audit, audit_filtered) = filter_secret_audit(input.secret_audit, policy);
+    let (secret_audit, audit_filtered, secret_audit_truncated) =
+        filter_and_bound_secret_audit(input.secret_audit, policy, include_details);
     acl_filtered |= audit_filtered;
 
-    let (registered_witnesses, reg_filtered) =
+    let (all_registered_witnesses, reg_filtered) =
         collect_visible_registered_witnesses(input.registered_witnesses, input.graph, policy);
     acl_filtered |= reg_filtered;
+    let registered_witness_count = all_registered_witnesses.len();
+    let (registered_witnesses, reg_witnesses_truncated) = if include_details {
+        (all_registered_witnesses, false)
+    } else {
+        let (slice, trunc) = head_slice(&all_registered_witnesses, DEFAULT_STATUS_HISTORY_LIMIT);
+        (slice.to_vec(), trunc)
+    };
 
-    let counterexamples: BTreeMap<&str, &ket_core::CounterexampleTrace> = input
-        .finality
-        .records
-        .iter()
-        .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.as_str(), ce)))
-        .collect();
+    let (sorted_finality, finality_by_state) = sorted_finality_entries(input.finality);
+    let finality_count = sorted_finality.len();
+    let (finality_slice, finality_truncated) = if include_details {
+        (sorted_finality.as_slice(), false)
+    } else {
+        head_slice(&sorted_finality, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+    let mut finality_map = serde_json::Map::with_capacity(finality_slice.len());
+    for (pid, rec) in finality_slice {
+        let val = serialize_finality_record(rec, input.graph, policy, &mut acl_filtered);
+        finality_map.insert((*pid).clone(), val);
+    }
 
-    let quarantined_patch_count = input.quarantined_patches.as_array().map_or(0, Vec::len);
-    let active_superposition_count = formatted_superpositions.len();
-    let active_causal_conflict_count = active_causal_conflicts.len();
-    let registered_witness_count = registered_witnesses.len();
+    let (sorted_ces, ce_filtered) =
+        sorted_visible_counterexamples(input.finality, input.graph, policy);
+    acl_filtered |= ce_filtered;
+    let counterexample_count = sorted_ces.len();
+    let (ce_slice, counterexamples_truncated) = if include_details {
+        (sorted_ces.as_slice(), false)
+    } else {
+        head_slice(&sorted_ces, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+    let mut counterexamples_map = serde_json::Map::with_capacity(ce_slice.len());
+    for (pid, ce) in ce_slice {
+        counterexamples_map.insert((*pid).clone(), json!(ce));
+    }
+
+    let pending_patch_count = input.pending_patch_ids.len();
+    let (pending_patches, pending_truncated) = if include_details {
+        (input.pending_patch_ids, false)
+    } else {
+        tail_slice(input.pending_patch_ids, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+
+    let all_quarantined = input
+        .quarantined_patches
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let quarantined_patch_count = all_quarantined.len();
+    let (quarantined_slice, quarantined_truncated) = if include_details {
+        (all_quarantined, false)
+    } else {
+        tail_slice(all_quarantined, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+
+    let history_truncated = finality_truncated
+        || counterexamples_truncated
+        || pending_truncated
+        || quarantined_truncated
+        || sups_truncated
+        || conflicts_truncated
+        || reg_witnesses_truncated
+        || secret_audit_truncated;
 
     let mut out = json!({
         "ok": true,
         "frontier": input.frontier,
         "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+        "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+        "historyTruncated": history_truncated,
         "nodeCount": vis.visible_node_count,
         "moduleCount": vis.visible_module_count,
         "assetCount": vis.visible_asset_count,
-        "pendingPatchCount": input.pending_patch_ids.len(),
-        "pendingPatches": input.pending_patch_ids,
+        "pendingPatchCount": pending_patch_count,
+        "pendingPatches": pending_patches,
+        "pendingPatchesTruncated": pending_truncated,
         "quarantinedPatchCount": quarantined_patch_count,
-        "quarantinedPatches": input.quarantined_patches,
+        "quarantinedPatches": quarantined_slice,
+        "quarantinedPatchesTruncated": quarantined_truncated,
         "activeSuperpositionCount": active_superposition_count,
         "activeSuperpositions": formatted_superpositions,
+        "activeSuperpositionsTruncated": sups_truncated,
         "activeCausalConflictCount": active_causal_conflict_count,
         "activeCausalConflicts": active_causal_conflicts,
+        "activeCausalConflictsTruncated": conflicts_truncated,
         "totalConflictCount": active_superposition_count + active_causal_conflict_count,
         "logIntegrity": input.log_integrity,
-        "finalityCount": input.finality.records.len(),
-        "finality": input.finality.records,
-        "counterexamples": counterexamples,
+        "finalityCount": finality_count,
+        "finalityByState": finality_by_state,
+        "finality": Value::Object(finality_map),
+        "finalityTruncated": finality_truncated,
+        "counterexampleCount": counterexample_count,
+        "counterexamples": Value::Object(counterexamples_map),
+        "counterexamplesTruncated": counterexamples_truncated,
         "secretAudit": secret_audit,
         "registeredWitnessCount": registered_witness_count,
         "registeredWitnesses": registered_witnesses,
+        "registeredWitnessesTruncated": reg_witnesses_truncated,
     });
 
-    match mode {
+    match resolved.mode {
         StatusMode::Summary => {
             let (test_witness_count, test_filtered) = count_visible_test_witnesses(
                 input.discovered_witnesses,
@@ -1208,10 +1942,60 @@ pub fn build_status_response(
             out["witnessCount"] = json!(registered_witness_count + test_witness_count);
             out["testWitnesses"] = Value::Array(test_witnesses);
         }
+        StatusMode::Section { .. } => {}
     }
 
     if acl_filtered {
         out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Build the default unpaginated `ket_explore` response without scanning all node metadata on
+/// large workspaces.
+///
+/// Workspaces with at most [`DEFAULT_STATUS_INLINE_NODE_THRESHOLD`] total nodes preserve inline
+/// `nodes` and `testWitnesses` compatibility; larger workspaces default to a bounded
+/// [`DEFAULT_STATUS_NODE_LIMIT`] node page with `truncated: true`, `nextCursor`, and O(limit)
+/// metadata lookups. History-scaled sections follow the same [`DEFAULT_STATUS_HISTORY_LIMIT`]
+/// bounds as `ket_status` unless `includeDetails: true` is supplied.
+pub fn build_explore_unfiltered(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let summary_only = parse_optional_bool(args, "summaryOnly")?;
+    if summary_only == Some(true) {
+        return Err("summaryOnly: true must be routed through build_explore_direct".to_string());
+    }
+    let include_details = parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
+
+    let is_large = input.graph.nodes.len() > DEFAULT_STATUS_INLINE_NODE_THRESHOLD;
+    let status_args = if is_large {
+        json!({
+            "includeNodes": true,
+            "limit": DEFAULT_STATUS_NODE_LIMIT,
+            "cursor": "offset:0",
+            "includeDetails": include_details,
+            "raw": raw,
+        })
+    } else {
+        json!({
+            "includeDetails": include_details,
+            "raw": raw,
+        })
+    };
+
+    let mut out = build_status_response(input, policy, &status_args)?;
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("summaryOnly");
+        obj.remove("nodesOmitted");
+    }
+    if is_large {
+        let returned = out["returnedNodeCount"].as_u64().unwrap_or(0);
+        out["nodeCount"] = json!(returned);
+        out["defaultPaged"] = json!(true);
     }
     Ok(out)
 }
@@ -1367,26 +2151,118 @@ pub fn build_explore_direct(
         .map(str::to_ascii_lowercase);
     let limit = parse_positive_limit(args, MAX_EXPLORE_LIMIT)?;
     let cursor = parse_cursor(args)?;
-    let summary_only = args["summaryOnly"].as_bool().unwrap_or(false);
-    let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+    let summary_only = parse_optional_bool(args, "summaryOnly")?.unwrap_or(false);
+    let include_details = parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let raw_superpositions = parse_optional_bool(args, "raw")?.unwrap_or(false);
 
     let has_node_filters = module_filter.is_some()
         || file_filter.is_some()
         || kind_filter.is_some()
         || query_filter.is_some();
 
-    let formatted_superpositions = format_superpositions_for_mcp(
-        input.active_superpositions,
-        input.graph,
-        policy,
-        None,
-        Some(input.finality),
-        raw_superpositions,
-    );
+    let visible_sups: Vec<&SuperpositionNode> = input
+        .active_superpositions
+        .iter()
+        .filter(|sup| superposition_visible(sup, input.graph, policy))
+        .collect();
 
     let mut acl_filtered = input.secret_audit_filtered
-        || (formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some())
-        || policy.is_some_and(|pol| graph_has_any_denied_node(input.graph, pol));
+        || (visible_sups.len() < input.active_superpositions.len() && policy.is_some());
+
+    let all_causal_conflicts: Vec<Value> = input
+        .active_causal_conflicts
+        .iter()
+        .filter(|c| {
+            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
+            if !allowed {
+                acl_filtered = true;
+            }
+            allowed
+        })
+        .map(|c| json!(c))
+        .collect();
+
+    if !has_node_filters && !summary_only {
+        let vis = compute_status_visibility_summary(input.graph, policy);
+        acl_filtered |= vis.acl_filtered;
+        let total_matching = vis.visible_node_count;
+        let offset = cursor.unwrap_or(0);
+        let default_paged = limit.is_none() && total_matching > DEFAULT_STATUS_INLINE_NODE_THRESHOLD;
+        let page_limit = limit.unwrap_or_else(|| {
+            if default_paged {
+                DEFAULT_STATUS_NODE_LIMIT
+            } else {
+                total_matching.max(1)
+            }
+        });
+        let page_nodes =
+            collect_status_node_page(input.graph, policy, &vis, offset, page_limit);
+        let returned = page_nodes.len();
+        let truncated = offset.saturating_add(returned) < total_matching;
+        let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
+
+        let active_superposition_count = visible_sups.len();
+        let (sup_slice, sups_truncated) = if include_details {
+            (visible_sups.as_slice(), false)
+        } else {
+            tail_slice(&visible_sups, DEFAULT_STATUS_HISTORY_LIMIT)
+        };
+        let sup_owned: Vec<SuperpositionNode> = sup_slice.iter().map(|s| (*s).clone()).collect();
+        let active_superpositions = format_superpositions_for_mcp(
+            &sup_owned,
+            input.graph,
+            policy,
+            None,
+            Some(input.finality),
+            raw_superpositions,
+        );
+
+        let active_causal_conflict_count = all_causal_conflicts.len();
+        let (active_causal_conflicts, conflicts_truncated) = if include_details {
+            (all_causal_conflicts, false)
+        } else {
+            let (slice, trunc) = tail_slice(&all_causal_conflicts, DEFAULT_STATUS_HISTORY_LIMIT);
+            (slice.to_vec(), trunc)
+        };
+
+        let pending_patch_count = input.pending_patch_ids.len();
+        let (pending_patches, pending_truncated) = if include_details {
+            (input.pending_patch_ids, false)
+        } else {
+            tail_slice(input.pending_patch_ids, DEFAULT_STATUS_HISTORY_LIMIT)
+        };
+
+        let mut out = json!({
+            "ok": true,
+            "frontier": input.frontier,
+            "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+            "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+            "nodeCount": returned,
+            "returnedNodeCount": returned,
+            "totalMatching": total_matching,
+            "truncated": truncated,
+            "nextCursor": next_cursor,
+            "nodes": page_nodes,
+            "pendingPatchCount": pending_patch_count,
+            "pendingPatches": pending_patches,
+            "pendingPatchesTruncated": pending_truncated,
+            "activeSuperpositionCount": active_superposition_count,
+            "activeSuperpositions": active_superpositions,
+            "activeSuperpositionsTruncated": sups_truncated,
+            "activeCausalConflictCount": active_causal_conflict_count,
+            "activeCausalConflicts": active_causal_conflicts,
+            "activeCausalConflictsTruncated": conflicts_truncated,
+        });
+        if default_paged {
+            out["defaultPaged"] = json!(true);
+        }
+        if acl_filtered {
+            out["filtered"] = json!(true);
+        }
+        return Ok(out);
+    }
+
+    acl_filtered |= policy.is_some_and(|pol| graph_has_any_denied_node(input.graph, pol));
 
     let candidate_metas = collect_filtered_node_metas(input.graph, module_filter, file_filter);
     let mut matching: Vec<(Arc<SemanticNodeMeta>, NodeReadAccess)> = Vec::new();
@@ -1428,40 +2304,21 @@ pub fn build_explore_direct(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let active_superpositions: Vec<Value> = if has_node_filters {
+    let scoped_sups: Vec<&SuperpositionNode> = if has_node_filters {
         let matching_ids: BTreeSet<&str> = matching.iter().map(|(n, _)| n.id.as_str()).collect();
-        formatted_superpositions
+        visible_sups
             .into_iter()
-            .filter(|sup| {
-                sup["nodeId"]
-                    .as_str()
-                    .is_some_and(|nid| matching_ids.contains(nid))
-            })
+            .filter(|sup| matching_ids.contains(sup.node_id.as_str()))
             .collect()
     } else {
-        formatted_superpositions
+        visible_sups
     };
-
-    let active_causal_conflicts: Vec<Value> = input
-        .active_causal_conflicts
-        .iter()
-        .filter(|c| {
-            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
-            if !allowed {
-                acl_filtered = true;
-            }
-            allowed
-        })
-        .map(|c| json!(c))
-        .collect();
 
     if summary_only {
         let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
-        for sup in &active_superpositions {
-            if let Some(nid) = sup["nodeId"].as_str() {
-                if let Some(node) = input.graph.get_node_meta(nid) {
-                    *sup_by_module.entry(node.module.to_string()).or_default() += 1;
-                }
+        for sup in &scoped_sups {
+            if let Some(node) = input.graph.get_node_meta(&sup.node_id) {
+                *sup_by_module.entry(node.module.to_string()).or_default() += 1;
             }
         }
         let mut by_kind_total: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1559,9 +2416,9 @@ pub fn build_explore_direct(
             "moduleCount": modules.len(),
             "modules": modules,
             "byKind": by_kind_total,
-            "activeSuperpositionCount": active_superpositions.len(),
-            "activeCausalConflictCount": active_causal_conflicts.len(),
-            "totalConflictCount": active_superpositions.len() + active_causal_conflicts.len(),
+            "activeSuperpositionCount": scoped_sups.len(),
+            "activeCausalConflictCount": all_causal_conflicts.len(),
+            "totalConflictCount": scoped_sups.len() + all_causal_conflicts.len(),
             "pendingPatchCount": input.pending_patch_ids.len(),
             "quarantinedPatchCount": input.quarantined_patch_count,
             "witnessCount": registered_count + discovered_count,
@@ -1575,7 +2432,14 @@ pub fn build_explore_direct(
 
     let total_matching = matching.len();
     let offset = cursor.unwrap_or(0);
-    let page_limit = limit.unwrap_or_else(|| total_matching.max(1));
+    let default_paged = limit.is_none() && total_matching > DEFAULT_STATUS_INLINE_NODE_THRESHOLD;
+    let page_limit = limit.unwrap_or_else(|| {
+        if default_paged {
+            DEFAULT_STATUS_NODE_LIMIT
+        } else {
+            total_matching.max(1)
+        }
+    });
     let page_nodes: Vec<Value> = matching
         .iter()
         .skip(offset)
@@ -1586,18 +2450,61 @@ pub fn build_explore_direct(
     let truncated = offset.saturating_add(returned) < total_matching;
     let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
 
+    let active_superposition_count = scoped_sups.len();
+    let (sup_slice, sups_truncated) = if include_details {
+        (scoped_sups.as_slice(), false)
+    } else {
+        tail_slice(&scoped_sups, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+    let sup_owned: Vec<SuperpositionNode> = sup_slice.iter().map(|s| (*s).clone()).collect();
+    let active_superpositions = format_superpositions_for_mcp(
+        &sup_owned,
+        input.graph,
+        policy,
+        None,
+        Some(input.finality),
+        raw_superpositions,
+    );
+
+    let active_causal_conflict_count = all_causal_conflicts.len();
+    let (active_causal_conflicts, conflicts_truncated) = if include_details {
+        (all_causal_conflicts, false)
+    } else {
+        let (slice, trunc) = tail_slice(&all_causal_conflicts, DEFAULT_STATUS_HISTORY_LIMIT);
+        (slice.to_vec(), trunc)
+    };
+
+    let pending_patch_count = input.pending_patch_ids.len();
+    let (pending_patches, pending_truncated) = if include_details {
+        (input.pending_patch_ids, false)
+    } else {
+        tail_slice(input.pending_patch_ids, DEFAULT_STATUS_HISTORY_LIMIT)
+    };
+
     let mut out = json!({
         "ok": true,
         "frontier": input.frontier,
+        "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+        "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
         "nodeCount": returned,
+        "returnedNodeCount": returned,
         "totalMatching": total_matching,
         "truncated": truncated,
         "nextCursor": next_cursor,
         "nodes": page_nodes,
-        "pendingPatches": input.pending_patch_ids,
+        "pendingPatchCount": pending_patch_count,
+        "pendingPatches": pending_patches,
+        "pendingPatchesTruncated": pending_truncated,
+        "activeSuperpositionCount": active_superposition_count,
         "activeSuperpositions": active_superpositions,
+        "activeSuperpositionsTruncated": sups_truncated,
+        "activeCausalConflictCount": active_causal_conflict_count,
         "activeCausalConflicts": active_causal_conflicts,
+        "activeCausalConflictsTruncated": conflicts_truncated,
     });
+    if default_paged {
+        out["defaultPaged"] = json!(true);
+    }
     if acl_filtered {
         out["filtered"] = json!(true);
     }

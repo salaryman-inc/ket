@@ -4,6 +4,7 @@ mod history;
 mod legacy;
 mod objects;
 mod portability;
+mod trust_reapproval;
 
 pub use legacy::{
     apply_legacy_recovery_entry, inspect_legacy_history, prepare_legacy_recovery,
@@ -15,6 +16,11 @@ pub use portability::{
     BackupExcludedCounts, BackupFileEntry, BackupManifest, BackupOptions, BackupReport,
     BackupVerifyReport, RestoreOptions, RestoreReport, StorageInventoryEntry,
     StorageInventoryReport, StoreEntryClass, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE,
+};
+pub use trust_reapproval::{
+    apply_trust_reapproval, inspect_workspace_trust, plan_trust_reapproval, redact_remote_url,
+    ExternalPluginTrustEntry, RemoteTrustEntry, TrustAnchorStatus, TrustInspectionReport,
+    TrustReapprovalPlan, TrustReapprovalReport, TrustReapprovalSelection,
 };
 pub(super) use portability::is_temp_artifact_name;
 
@@ -337,12 +343,15 @@ fn inspect_locked(
     } else {
         None
     };
-    super::identity::verify_trust_anchors(root, None, &config, state.as_ref())?;
+    let trust_verified =
+        super::identity::verify_trust_anchors(root, None, &config, state.as_ref())?;
     let mut registry = ket_lang::create_default_language_registry();
-    for pin in &config.external_plugins {
-        let policy = ket_lang::SandboxPolicy::default()
-            .with_unsafe_allow_unsandboxed(ket_lang::unsafe_unsandboxed_env_enabled());
-        registry.register_external_plugin(pin.clone(), policy)?;
+    if trust_verified {
+        for pin in &config.external_plugins {
+            let policy = ket_lang::SandboxPolicy::default()
+                .with_unsafe_allow_unsandboxed(ket_lang::unsafe_unsandboxed_env_enabled());
+            registry.register_external_plugin(pin.clone(), policy)?;
+        }
     }
     plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
     let mut keyring_workspace = None;

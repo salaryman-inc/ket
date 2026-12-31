@@ -536,6 +536,30 @@ pub fn filter_status_payload_for_policy(
         }
     }
 
+    if let Some(ces) = out.get_mut("counterexamples").and_then(Value::as_object_mut) {
+        let before = ces.len();
+        ces.retain(|_, ce| {
+            let targets = ce["targetNodes"].as_array();
+            targets.is_none_or(|ts| {
+                !ts.iter().any(|tid| {
+                    tid.as_str().is_some_and(|nid| {
+                        graph.get_node_meta(nid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, Some(policy))
+                                == NodeReadAccess::Denied
+                        })
+                    })
+                })
+            })
+        });
+        let removed = before.saturating_sub(ces.len());
+        if removed > 0 {
+            filtered = true;
+            if let Some(count) = out.get("counterexampleCount").and_then(Value::as_u64) {
+                out["counterexampleCount"] = json!(count.saturating_sub(removed as u64));
+            }
+        }
+    }
+
     if filtered {
         out["filtered"] = json!(true);
     }

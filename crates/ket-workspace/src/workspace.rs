@@ -49,10 +49,11 @@ use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions}
 pub use access::{policy_fingerprint, EffectivePolicy, ReadAuthoritySnapshot};
 pub use discovery::{
     build_explore_base_status, build_explore_direct, build_explore_response,
-    build_status_response, effective_file_path, execute_search_with_index, has_explore_options,
-    has_status_options, node_kind_str,
-    DirectExploreInput, DirectStatusInput, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
-    DEFAULT_STATUS_NODE_LIMIT, MAX_STATUS_NODE_LIMIT,
+    build_explore_unfiltered, build_status_response, effective_file_path,
+    execute_search_with_index, has_explore_options, has_status_options,
+    merge_status_counterexamples, node_kind_str, DirectExploreInput, DirectStatusInput,
+    DEFAULT_STATUS_HISTORY_LIMIT, DEFAULT_STATUS_INLINE_NODE_THRESHOLD, DEFAULT_STATUS_NODE_LIMIT,
+    MAX_STATUS_NODE_LIMIT,
 };
 pub use search_index::SearchIndexCache;
 pub use read::{
@@ -9797,6 +9798,16 @@ impl KetWorkspaceServer {
         )
     }
 
+    fn blocked_traces(&self) -> BTreeMap<String, CounterexampleTrace> {
+        self.load_blocked_landings()
+            .into_iter()
+            .filter_map(|blocked| {
+                let trace = blocked.counterexamples.into_iter().next()?;
+                Some((blocked.patch_id, trace))
+            })
+            .collect()
+    }
+
     pub fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" => {
@@ -9841,15 +9852,20 @@ impl KetWorkspaceServer {
                     ),
                     discovered_witnesses: Some(discovered.as_ref()),
                 };
-                let mut status = discovery::build_status_response(&input, actor_policy.as_ref(), args)?;
-                if actor_policy.is_none() {
-                    if let Some(traces) = status["counterexamples"].as_object_mut() {
-                        for blocked in self.load_blocked_landings() {
-                            if let Some(trace) = blocked.counterexamples.into_iter().next() {
-                                traces.entry(blocked.patch_id).or_insert_with(|| json!(trace));
-                            }
-                        }
-                    }
+                let blocked = if actor_policy.is_none() {
+                    self.blocked_traces()
+                } else {
+                    BTreeMap::new()
+                };
+                let mut status = discovery::build_status_with_blocked(
+                    &input, actor_policy.as_ref(), args, &blocked,
+                )?;
+                if status.get("section").is_none() {
+                    discovery::merge_status_counterexamples(
+                        &mut status,
+                        blocked,
+                        args["includeDetails"].as_bool().unwrap_or(false),
+                    );
                 }
                 Ok(status)
             }
@@ -9890,6 +9906,10 @@ impl KetWorkspaceServer {
                                     .needs_rotation
                                     .iter()
                                     .any(|s| !pol.allows_secret_scope(&s.scope_id))
+                                || audit
+                                    .lifecycle
+                                    .iter()
+                                    .any(|e| !pol.allows_secret_scope(&e.scope_id))
                         })
                     });
                     let pending_patch_ids: Vec<String> = self
@@ -9923,84 +9943,41 @@ impl KetWorkspaceServer {
                     );
                     return Ok(result);
                 }
-                let integrity = self.log.verify_integrity(Some(&self.keys));
-                let mut nodes: Vec<Value> = Vec::new();
-                self.repo.graph.visit_all_node_metas(|n| {
-                    if n.is_opaque_scope() && actor_policy.is_none() {
-                        return;
-                    }
-                    let mut item = json!({
-                        "id": n.id,
-                        "symbol": format!("{}::{}", n.module, n.name),
-                        "module": n.module,
-                        "name": n.name,
-                        "kind": n.kind,
-                        "language": n.language,
-                        "filePath": discovery::effective_file_path_meta(n),
-                        "signature": n.contract.signature,
-                    });
-                    if n.is_confidential() {
-                        item["redacted"] = json!(true);
-                        item["confidentialityMode"] =
-                            json!(n.confidentiality_mode().as_str());
-                    }
-                    nodes.push(item);
-                });
-                let mut counterexamples: BTreeMap<String, CounterexampleTrace> = self
-                    .finality
-                    .records
+                let frontier = self.repo.frontier_id();
+                let pending_patch_ids: Vec<String> = self
+                    .repo
+                    .pending_patches
                     .iter()
-                    .filter_map(|(pid, rec)| {
-                        rec.counterexample
-                            .as_ref()
-                            .map(|ce| (pid.clone(), ce.clone()))
-                    })
+                    .map(|p| p.id.clone())
                     .collect();
-                for blocked in self.load_blocked_landings() {
-                    if let Some(ce) = blocked.counterexamples.into_iter().next() {
-                        counterexamples.entry(blocked.patch_id).or_insert(ce);
-                    }
+                let quarantined_patches = json!(self.quarantined_patches);
+                let log_integrity = json!(self.log.verify_integrity(Some(&self.keys)));
+                let secret_audit = self.audit_secrets().ok().map(|a| json!(a));
+                let discovered = self.discovered_witnesses_cached()?;
+                let input = discovery::DirectStatusInput {
+                    frontier: &frontier,
+                    graph: &self.repo.graph,
+                    pending_patch_ids: &pending_patch_ids,
+                    quarantined_patches: &quarantined_patches,
+                    active_superpositions: &self.repo.active_superpositions,
+                    active_causal_conflicts: &self.repo.active_causal_conflicts,
+                    log_integrity: &log_integrity,
+                    finality: &self.finality,
+                    secret_audit: secret_audit.as_ref(),
+                    registered_witnesses: RegisteredWitnesses::Index(
+                        &self.repo.registered_witnesses,
+                    ),
+                    discovered_witnesses: Some(discovered.as_ref()),
+                };
+                let mut result =
+                    discovery::build_explore_unfiltered(&input, actor_policy.as_ref(), args)?;
+                if actor_policy.is_none() {
+                    discovery::merge_status_counterexamples(
+                        &mut result,
+                        self.blocked_traces(),
+                        args["includeDetails"].as_bool().unwrap_or(false),
+                    );
                 }
-                let secret_audit = self.audit_secrets().ok();
-                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
-                let formatted_superpositions = superposition::format_superpositions_for_mcp(
-                    &self.repo.active_superpositions,
-                    &self.repo.graph,
-                    actor_policy.as_ref(),
-                    None,
-                    Some(&self.finality),
-                    raw_superpositions,
-                );
-                let raw = json!({
-                    "ok": true,
-                    "frontier": self.repo.frontier_id(),
-                    "nodeCount": nodes.len(),
-                    "nodes": nodes,
-                    "pendingPatches": self.repo.pending_patches.iter().map(|p| &p.id).collect::<Vec<_>>(),
-                    "quarantinedPatches": self.quarantined_patches,
-                    "activeSuperpositions": formatted_superpositions,
-                    "activeCausalConflicts": self.repo.active_causal_conflicts,
-                    "logIntegrity": integrity,
-                    "finality": self.finality.records,
-                    "counterexamples": counterexamples,
-                    "secretAudit": secret_audit,
-                    "registeredWitnesses": self
-                        .repo
-                        .registered_witnesses
-                        .iter()
-                        .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
-                        .collect::<Vec<_>>(),
-                    "testWitnesses": self.discovered_witnesses_cached()?
-                        .expand_status_json(&self.repo.graph),
-                });
-                let mut result = discovery::build_explore_response(
-                    &raw,
-                    &self.repo.graph,
-                    &self.repo.active_superpositions,
-                    &self.finality,
-                    actor_policy.as_ref(),
-                    args,
-                )?;
                 add_goals(
                     &mut result,
                     &json!(self.goal_views(None, None)),

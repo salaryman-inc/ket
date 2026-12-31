@@ -1709,7 +1709,7 @@ pub(crate) fn probe_tool_fingerprint_checked(
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        match cmd.args(version_args).output() {
+        match crate::sandbox::output_guarded_command(cmd.args(version_args)) {
             Ok(out) => {
                 let combined = format!(
                     "{}\n{}",
