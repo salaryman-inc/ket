@@ -547,6 +547,8 @@ pub struct LensLandReport {
     pub verification_failures: Vec<VerificationFailureDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ket_core::VerificationEvidenceSummary>,
 }
 
 fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
@@ -2803,6 +2805,7 @@ fn merge_verification_result(acc: &mut VerificationResult, next: VerificationRes
         .timings
         .cache_misses
         .saturating_add(next.timings.cache_misses);
+    acc.timings.evidence.merge(next.timings.evidence);
     if next.sandbox.is_some() {
         acc.sandbox = next.sandbox;
     }
@@ -3046,6 +3049,7 @@ pub fn land_human_lens_with_transport(
                 causal_conflicts: Vec::new(),
                 structural_conflicts: Vec::new(),
                 verification_failures: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -3107,6 +3111,7 @@ pub fn land_human_lens_with_transport(
         let mut unresolved_status: Option<LensLandStatus> = None;
         let mut reconciled_any = false;
         let mut retry_needed = false;
+        let mut combined_evidence = ket_core::VerificationEvidenceSummary::default();
 
         for (batch_idx, batch) in plan.batches.into_iter().enumerate() {
             let parent = batch
@@ -3148,7 +3153,7 @@ pub fn land_human_lens_with_transport(
             )? {
                 SubmissionState::Committed {
                     patch_id, frontier, ..
-                } => Some(Ok(LensPatchOutcome::Landed { patch_id, frontier })),
+                } => Some(Ok((LensPatchOutcome::Landed { patch_id, frontier }, None))),
                 SubmissionState::Superposition {
                     patch_id,
                     node_id,
@@ -3161,11 +3166,14 @@ pub fn land_human_lens_with_transport(
                         .filter(|s| s.node_id == node_id)
                         .map(SuperpositionDetail::from_node)
                         .collect();
-                    Some(Ok(LensPatchOutcome::Superposition {
-                        patch_id,
-                        frontier,
-                        superpositions: sups,
-                    }))
+                    Some(Ok((
+                        LensPatchOutcome::Superposition {
+                            patch_id,
+                            frontier,
+                            superpositions: sups,
+                        },
+                        None,
+                    )))
                 }
                 SubmissionState::Conflict { reason, .. } => {
                     Some(Err(format!("operation_id_conflict: {reason}")))
@@ -3186,7 +3194,9 @@ pub fn land_human_lens_with_transport(
                     .ok_or("A local signing key is required for transport landing")?;
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
                 drop(lock);
-                let res = client.land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh);
+                let res = client
+                    .land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh)
+                    .map(|outcome| (outcome, None));
                 lock = server.lock_current()?;
                 res
             } else {
@@ -3227,7 +3237,7 @@ pub fn land_human_lens_with_transport(
                         } => {
                             reconciled_any = true;
                             already_committed = true;
-                            Ok(LensPatchOutcome::Landed { patch_id, frontier })
+                            Ok((LensPatchOutcome::Landed { patch_id, frontier }, None))
                         }
                         SubmissionState::Superposition {
                             patch_id,
@@ -3243,11 +3253,14 @@ pub fn land_human_lens_with_transport(
                                 .filter(|s| s.node_id == node_id)
                                 .map(SuperpositionDetail::from_node)
                                 .collect();
-                            Ok(LensPatchOutcome::Superposition {
-                                patch_id,
-                                frontier,
-                                superpositions: sups,
-                            })
+                            Ok((
+                                LensPatchOutcome::Superposition {
+                                    patch_id,
+                                    frontier,
+                                    superpositions: sups,
+                                },
+                                None,
+                            ))
                         }
                         SubmissionState::Conflict { reason, .. } => {
                             Err(format!("operation_id_conflict: {reason}"))
@@ -3262,7 +3275,11 @@ pub fn land_human_lens_with_transport(
                             }
                             server.disk_revision.set(None);
                             server.with_preverified_results(preverified.results, |ws| {
-                                ws.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                                ws.submit_lens_patch_with_evidence(
+                                    patch,
+                                    cert.as_ref(),
+                                    options.fresh,
+                                )
                             })
                         }
                     }
@@ -3271,18 +3288,20 @@ pub fn land_human_lens_with_transport(
                         return Err("Command cancelled by signal".into());
                     }
                     server.disk_revision.set(None);
-                    server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                    server.submit_lens_patch_with_evidence(patch, cert.as_ref(), options.fresh)
                 };
-                if !already_committed && matches!(
-                    &submitted,
-                    Ok(outcome) if !matches!(
-                        outcome,
-                        LensPatchOutcome::NoOp { .. }
-                            | LensPatchOutcome::VerificationFailed { .. }
-                            | LensPatchOutcome::CausalConflict { .. }
-                            | LensPatchOutcome::StructuralConflict { .. }
+                if !already_committed
+                    && matches!(
+                        &submitted,
+                        Ok((outcome, _)) if !matches!(
+                            outcome,
+                            LensPatchOutcome::NoOp { .. }
+                                | LensPatchOutcome::VerificationFailed { .. }
+                                | LensPatchOutcome::CausalConflict { .. }
+                                | LensPatchOutcome::StructuralConflict { .. }
+                        )
                     )
-                ) {
+                {
                     let job = server.reconcile(false)?;
                     server.persist_metadata()?;
                     server.persist_checkpoint()?;
@@ -3296,7 +3315,10 @@ pub fn land_human_lens_with_transport(
             };
 
             match result {
-                Ok(mut outcome) => {
+                Ok((mut outcome, batch_evidence)) => {
+                    if let Some(ev) = batch_evidence {
+                        combined_evidence.merge(ev);
+                    }
                     if let Some((mut request, code)) =
                         server.clean_resolution(&mut outcome, actor_id, &correlation)
                     {
@@ -3473,6 +3495,7 @@ pub fn land_human_lens_with_transport(
                 causal_conflicts,
                 structural_conflicts,
                 verification_failures,
+                evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
             });
         }
 
@@ -3526,6 +3549,7 @@ pub fn land_human_lens_with_transport(
             causal_conflicts,
             structural_conflicts,
             verification_failures,
+            evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
         });
     }
 

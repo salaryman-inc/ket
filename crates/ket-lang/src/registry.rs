@@ -239,6 +239,15 @@ pub trait LanguageAdapter: Send + Sync {
     fn verifier_fingerprint_identity(&self) -> Option<String> {
         None
     }
+
+    /// Checked variant of [`Self::verifier_fingerprint_identity`] that fails closed with
+    /// [`ket_core::EvidenceReason::UnknownInput`] when the adapter's worker, runtime, or verifier
+    /// tool cannot be resolved, instead of yielding a stable fallback identity.
+    fn verifier_fingerprint_identity_checked(
+        &self,
+    ) -> Result<Option<String>, ket_core::EvidenceReason> {
+        Ok(self.verifier_fingerprint_identity())
+    }
 }
 
 /// Tier-2 External Language Plugin Pin (verified via SHA-512 before execution).
