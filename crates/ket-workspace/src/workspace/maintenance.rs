@@ -237,6 +237,15 @@ pub fn fsck(root: &Path, repair: bool, tip: Option<&Path>) -> Result<String> {
     )
 }
 
+/// Audit an existing store without startup recovery, returning a typed [`crate::WorkspaceError`].
+pub fn fsck_typed(
+    root: &Path,
+    repair: bool,
+    tip: Option<&Path>,
+) -> crate::WorkspaceResult<String> {
+    map_maintenance_result(root, fsck(root, repair, tip))
+}
+
 /// Upgrade legacy disk envelopes only after verifying the complete store.
 pub fn migrate(root: &Path) -> Result<String> {
     inspect(
@@ -247,6 +256,32 @@ pub fn migrate(root: &Path) -> Result<String> {
         },
         None,
     )
+}
+
+/// Upgrade legacy disk envelopes after verifying the complete store, returning a typed
+/// [`crate::WorkspaceError`].
+pub fn migrate_typed(root: &Path) -> crate::WorkspaceResult<String> {
+    map_maintenance_result(root, migrate(root))
+}
+
+fn map_maintenance_result(root: &Path, res: Result<String>) -> crate::WorkspaceResult<String> {
+    let dir = root.join(".ket");
+    res.map_err(|err| match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_symlink() => crate::WorkspaceError::integrity_error(err),
+        Ok(meta) if !meta.is_dir() => crate::WorkspaceError::missing_dependency(err),
+        Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            crate::WorkspaceError::missing_dependency(err)
+        }
+        Err(_) => crate::WorkspaceError::from_legacy_message(err),
+        Ok(_) => {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("lock") && (lower.contains("busy") || lower.contains("wouldblock")) {
+                crate::WorkspaceError::resource_limit(err)
+            } else {
+                crate::WorkspaceError::integrity_error(err)
+            }
+        }
+    })
 }
 
 fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {

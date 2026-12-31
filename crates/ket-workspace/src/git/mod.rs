@@ -193,32 +193,50 @@ fn project_public_surface(
     policy: &GitExportPolicy,
     enforce_blob_policy: bool,
 ) -> Result<BTreeMap<String, GitBlobContent>> {
+    project_public_surface_typed(ws, graph, policy, enforce_blob_policy)
+        .map_err(crate::error::WorkspaceError::into_message)
+}
+
+fn project_public_surface_typed(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    policy: &GitExportPolicy,
+    enforce_blob_policy: bool,
+) -> crate::error::WorkspaceResult<BTreeMap<String, GitBlobContent>> {
+    use crate::error::WorkspaceError;
+
     let graph = graph.clone().with_store_root(&ws.store_root);
     let (public_graph, blob_assets) = build_public_surface_graph(&graph, policy);
-    let dir = tempfile::tempdir().map_err(io)?;
+    let dir = tempfile::tempdir().map_err(|e| WorkspaceError::from_io_error("Create git export temp dir", &e))?;
     let mut files = BTreeMap::new();
 
     for node in public_graph.nodes.values() {
         if let Some(path) = &node.file_path {
-            check_path(path)?;
+            check_path(path).map_err(WorkspaceError::integrity_error)?;
         } else {
-            check_path(&node.module)?;
+            check_path(&node.module).map_err(WorkspaceError::integrity_error)?;
         }
     }
 
-    for file in ws.registry.export_polyglot_graph(&public_graph, dir.path())? {
+    for file in ws
+        .registry
+        .export_polyglot_graph(&public_graph, dir.path())
+        .map_err(WorkspaceError::from_legacy_message)?
+    {
         let path = Path::new(&file);
         let rel = path
             .strip_prefix(dir.path())
-            .map_err(io)?
+            .map_err(|e| WorkspaceError::integrity_error(e.to_string()))?
             .to_str()
-            .ok_or("invalid projection path")?
+            .ok_or_else(|| WorkspaceError::integrity_error("invalid projection path"))?
             .replace('\\', "/");
-        check_path(&rel)?;
+        check_path(&rel).map_err(WorkspaceError::integrity_error)?;
         if is_restricted_export_path(&rel) {
             continue;
         }
-        files.insert(rel, GitBlobContent::Bytes(fs::read(path).map_err(io)?));
+        let bytes = fs::read(path)
+            .map_err(|e| WorkspaceError::from_io_error("Read projected file", &e))?;
+        files.insert(rel, GitBlobContent::Bytes(bytes));
     }
 
     if let Some(redacted_env) = ket_lang::render_redacted_env_projection(&graph) {
@@ -233,27 +251,38 @@ fn project_public_surface(
     let mut skipped_entries = Vec::new();
 
     for (rel, blob_ref) in blob_assets {
-        check_path(&rel)?;
-        blob_ref.validate()?;
+        check_path(&rel).map_err(WorkspaceError::integrity_error)?;
+        blob_ref
+            .validate()
+            .map_err(WorkspaceError::integrity_error)?;
         if !enforce_blob_policy || blob_ref.byte_len <= policy.blob_policy.max_blob_bytes {
             if enforce_blob_policy {
                 let manifest_hash = blob_ref.chunk_manifest.as_deref().ok_or_else(|| {
-                    format!(
+                    WorkspaceError::integrity_error(format!(
                         "BlobRef asset '{rel}' ({}) missing chunk_manifest",
                         blob_ref.sha512
-                    )
+                    ))
                 })?;
-                let manifest = chunk_store.get_manifest_verified(manifest_hash)?;
-                manifest.verify_matches_blob_ref(manifest_hash, &blob_ref)?;
+                let manifest = chunk_store
+                    .get_manifest_verified(manifest_hash)
+                    .map_err(WorkspaceError::integrity_error)?;
+                manifest
+                    .verify_matches_blob_ref(manifest_hash, &blob_ref)
+                    .map_err(WorkspaceError::integrity_error)?;
             }
             files.insert(rel, GitBlobContent::StreamBlob(blob_ref));
         } else {
             match policy.blob_policy.oversized_mode {
                 OversizedBlobMode::FailClosed => {
-                    return Err(format!(
+                    return Err(WorkspaceError::resource_limit(format!(
                         "Git export rejected (fail-closed): BlobRef asset '{rel}' size {} bytes exceeds max_blob_bytes threshold of {} bytes",
                         blob_ref.byte_len, policy.blob_policy.max_blob_bytes
-                    ));
+                    ))
+                    .with_details(serde_json::json!({
+                        "path": rel,
+                        "byteLen": blob_ref.byte_len,
+                        "maxBlobBytes": policy.blob_policy.max_blob_bytes,
+                    })));
                 }
                 OversizedBlobMode::SkipWithManifest => {
                     skipped_entries.push(GitBlobManifestEntry {
@@ -265,8 +294,9 @@ fn project_public_surface(
                     });
                 }
                 OversizedBlobMode::GitLfsPointer => {
-                    let (sha256_hex, streamed_len) =
-                        chunk_store.compute_blob_sha256_streaming(&blob_ref, &codecs)?;
+                    let (sha256_hex, streamed_len) = chunk_store
+                        .compute_blob_sha256_streaming(&blob_ref, &codecs)
+                        .map_err(WorkspaceError::integrity_error)?;
                     let pointer = format_git_lfs_v1_pointer(&sha256_hex, streamed_len);
                     files.insert(rel, GitBlobContent::Bytes(pointer.into_bytes()));
                 }
@@ -282,7 +312,7 @@ fn project_public_surface(
             entries: skipped_entries,
         };
         let mut encoded = serde_json::to_string_pretty(&manifest)
-            .map_err(|e| format!("Serialize {GIT_BLOB_MANIFEST_FILE}: {e}"))?;
+            .map_err(|e| WorkspaceError::general(format!("Serialize {GIT_BLOB_MANIFEST_FILE}: {e}")))?;
         encoded.push('\n');
         files.insert(
             GIT_BLOB_MANIFEST_FILE.to_string(),
@@ -640,37 +670,65 @@ pub fn export_with_options(
     dir: &Path,
     options: &GitExportOptions,
 ) -> Result<(String, usize, bool)> {
-    let _lock = ws.lock_snapshot()?;
-    verify(ws)?;
+    export_with_options_typed(ws, dir, options).map_err(crate::error::WorkspaceError::into_message)
+}
 
-    let mut files = project_public_surface(ws, &ws.repo.graph, &options.policy, true)?;
-    run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)?;
+/// Export the verified public-surface Frontier to a Git commit with typed errors.
+///
+/// Maps resource limit, integrity, conflict, and stale-state failures directly to
+/// [`crate::error::WorkspaceError`].
+pub fn export_with_options_typed(
+    ws: &KetWorkspaceServer,
+    dir: &Path,
+    options: &GitExportOptions,
+) -> crate::error::WorkspaceResult<(String, usize, bool)> {
+    use crate::error::WorkspaceError;
 
-    fs::create_dir_all(dir).map_err(io)?;
+    let _lock = ws
+        .lock_snapshot()
+        .map_err(WorkspaceError::from_legacy_message)?;
+    verify(ws).map_err(WorkspaceError::integrity_error)?;
+
+    let mut files = project_public_surface_typed(ws, &ws.repo.graph, &options.policy, true)?;
+    run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)
+        .map_err(WorkspaceError::permission_denied)?;
+
+    fs::create_dir_all(dir)
+        .map_err(|e| WorkspaceError::from_io_error("Create Git export directory", &e))?;
     let git = Git(dir);
     if !dir.join(".git").exists() {
-        git.run(&["init"])?;
+        git.run(&["init"])
+            .map_err(WorkspaceError::from_legacy_message)?;
     }
     if !git
-        .run(&["status", "--porcelain", "--untracked-files=no"])?
+        .run(&["status", "--porcelain", "--untracked-files=no"])
+        .map_err(WorkspaceError::from_legacy_message)?
         .is_empty()
     {
-        return Err("Git index or tracked files are dirty".into());
+        return Err(WorkspaceError::conflict(
+            "Git index or tracked files are dirty",
+        ));
     }
     let parent = git.run(&["rev-parse", "--verify", "HEAD"]).ok();
-    let cursor = Cursor::read(ws, dir)?;
+    let cursor = Cursor::read(ws, dir).map_err(WorkspaceError::from_legacy_message)?;
     if parent
         .as_ref()
         .is_some_and(|sha| !cursor.sha.is_empty() && *sha != cursor.sha)
     {
-        return Err("Git HEAD moved; import before exporting".into());
+        return Err(WorkspaceError::stale_state(
+            "Git HEAD moved; import before exporting",
+        ));
     }
     let count = files.len();
-    let checkout = parent.as_deref().map(|sha| git.checkout(sha)).transpose()?;
+    let checkout = parent
+        .as_deref()
+        .map(|sha| git.checkout(sha))
+        .transpose()
+        .map_err(WorkspaceError::from_legacy_message)?;
     let mut before = if cursor.sha.is_empty() {
         BTreeMap::new()
     } else {
-        project_public_surface(ws, &cursor.graph, &options.policy, false)?
+        project_public_surface_typed(ws, &cursor.graph, &options.policy, false)?
     };
     if let Some(tree) = checkout
         .as_ref()
@@ -680,7 +738,9 @@ pub fn export_with_options(
             if let GitBlobContent::Bytes(bytes) = data {
                 if tree.modes.contains_key(path)
                     && crate::workspace::lens::language(&ws.registry, path).is_some()
-                    && fs::read(tree.dir.path().join(path)).map_err(io)? == *bytes
+                    && fs::read(tree.dir.path().join(path))
+                        .map_err(|e| WorkspaceError::from_io_error("Read Git checkout file", &e))?
+                        == *bytes
                 {
                     before.insert(path.clone(), data.clone());
                 }
@@ -688,14 +748,17 @@ pub fn export_with_options(
         }
     }
     let mut formatted = cursor.formatted;
-    format_changes(ws, &before, &mut files, &mut formatted)?;
+    format_changes(ws, &before, &mut files, &mut formatted)
+        .map_err(WorkspaceError::from_legacy_message)?;
     let mut modes = BTreeMap::new();
     if let Some(checkout) = checkout {
         modes = checkout.modes;
         for (path, (raw, styled)) in &formatted {
             if let Some(GitBlobContent::Bytes(bytes)) = files.get_mut(path) {
                 if modes.contains_key(path) && ket_lang::sha512_hex(bytes) == *raw {
-                    let existing = fs::read(checkout.dir.path().join(path)).map_err(io)?;
+                    let existing = fs::read(checkout.dir.path().join(path)).map_err(|e| {
+                        WorkspaceError::from_io_error("Read formatted Git file", &e)
+                    })?;
                     if ket_lang::sha512_hex(&existing) == *styled {
                         *bytes = existing;
                     }
@@ -704,7 +767,8 @@ pub fn export_with_options(
         }
     }
     if !formatted.is_empty() {
-        run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)?;
+        run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)
+            .map_err(WorkspaceError::permission_denied)?;
     }
     let mut changes = BTreeMap::new();
     for path in before.into_keys() {
@@ -715,17 +779,20 @@ pub fn export_with_options(
     for (path, data) in files {
         changes.insert(path, Some(data));
     }
-    let sha = git.commit(
-        parent.as_deref(),
-        &modes,
-        &changes,
-        Some(ws.object_store.chunk_store()),
-        &provenance(ws),
-    )?;
+    let sha = git
+        .commit(
+            parent.as_deref(),
+            &modes,
+            &changes,
+            Some(ws.object_store.chunk_store()),
+            &provenance(ws),
+        )
+        .map_err(WorkspaceError::from_legacy_message)?;
     if parent.as_ref() != Some(&sha) {
-        git.run(&["merge", "--ff-only", &sha])?;
+        git.run(&["merge", "--ff-only", &sha])
+            .map_err(WorkspaceError::from_legacy_message)?;
     }
-    save_export(ws, &git, &sha, formatted)?;
+    save_export(ws, &git, &sha, formatted).map_err(WorkspaceError::from_legacy_message)?;
     Ok((sha, count, true))
 }
 

@@ -34,7 +34,7 @@ use ket_daemon::workspace::{
 };
 use ket_daemon::{
     clear_pending_lens_submission, enrich_causal_conflicts_from_symbols,
-    export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
+    export_with_options_typed, init_ket_workspace_with_options, open_human_lens,
     register_lens, release_upload_lease, sync_human_lens, verify_and_sign_clean_resolution,
     CommitRetryPolicy, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandReconcileRequest, GitExportOptions, InitKeyMode,
@@ -714,7 +714,7 @@ fn land_via_active_daemon(
         max_retries: m,
         ..CommitRetryPolicy::default()
     });
-    let ctx = client.workspace_context()?;
+    let ctx = client.workspace_context_typed().map_err(cli_contract::map_workspace_err)?;
     if unsafe_unsandboxed_witnesses && !ctx.unsafe_unsandboxed_witnesses {
         return Err(
             "Active workspace daemon enforces sandboxed witnesses; stop the daemon or restart it with `ket daemon start --unsafe-unsandboxed-witnesses` instead of bypassing sandbox policy."
@@ -754,7 +754,7 @@ fn land_via_active_daemon(
         ));
     }
 
-    let prepared = client.prepare_lens_land(&DaemonLandPrepareRequest {
+    let prepared = client.prepare_lens_land_typed(&DaemonLandPrepareRequest {
         work_dir: effective_work_dir.to_path_buf(),
         actor_id: effective_actor.clone(),
         intent: message.to_owned(),
@@ -762,7 +762,7 @@ fn land_via_active_daemon(
         operation_id,
         target_track: None,
         fresh,
-    })?;
+    }).map_err(cli_contract::map_workspace_err)?;
     let _upload_lease = RemoteUploadLeaseDrop {
         store_root: ctx.store_root.clone(),
         lease_id: prepared.upload_lease_id,
@@ -795,7 +795,7 @@ fn land_via_active_daemon(
         } else {
             let mut patch = match (idx, batch.unsigned_patch) {
                 (0, Some(p)) => p,
-                _ => client.build_next_lens_patch(&DaemonLandPatchRequest {
+                _ => client.build_next_lens_patch_typed(&DaemonLandPatchRequest {
                     actor_id: effective_actor.clone(),
                     intent: message.to_owned(),
                     correlation: expected_correlation.clone(),
@@ -804,7 +804,7 @@ fn land_via_active_daemon(
                     ops: batch.ops.clone(),
                     read_deps: batch.read_deps.clone(),
                     target_track: None,
-                })?,
+                }).map_err(cli_contract::map_workspace_err)?,
             };
             if patch.author != effective_actor
                 || patch.intent != message
@@ -826,12 +826,12 @@ fn land_via_active_daemon(
             Ok(mut outcome) => {
                 if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
                     let clean_resp =
-                        client.prepare_clean_resolution(&DaemonCleanResolutionRequest {
+                        client.prepare_clean_resolution_typed(&DaemonCleanResolutionRequest {
                             outcome,
                             actor_id: effective_actor.clone(),
                             correlation: prepared.correlation.clone(),
                             cert: cert.clone(),
-                        })?;
+                        }).map_err(cli_contract::map_workspace_err)?;
                     outcome = clean_resp.outcome;
                     if let Some(candidate) = clean_resp.candidate {
                         if let Some((signed_req, resolved_patch_id)) =
@@ -954,24 +954,24 @@ fn land_via_active_daemon(
     let ok = unresolved_status.is_none();
     if ok {
         if !landed.is_empty() || !prepared.current || prepared.has_preserved_bases {
-            let rec = client.reconcile_lens_land(&DaemonLandReconcileRequest {
+            let rec = client.reconcile_lens_land_typed(&DaemonLandReconcileRequest {
                 work_dir: effective_work_dir.to_path_buf(),
                 processed: prepared.processed.clone(),
                 accepted,
                 landed_nodes,
                 clear_reads: !landed.is_empty(),
-            })?;
+            }).map_err(cli_contract::map_workspace_err)?;
             frontier = rec.frontier;
         }
         clear_pending_lens_submission(effective_work_dir)?;
     } else if !landed.is_empty() {
-        let rec = client.reconcile_lens_land(&DaemonLandReconcileRequest {
+        let rec = client.reconcile_lens_land_typed(&DaemonLandReconcileRequest {
             work_dir: effective_work_dir.to_path_buf(),
             processed: prepared.processed.clone(),
             accepted: std::collections::BTreeMap::new(),
             landed_nodes,
             clear_reads: false,
-        })?;
+        }).map_err(cli_contract::map_workspace_err)?;
         frontier = rec.frontier;
     }
 
@@ -1099,7 +1099,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         let store_root = st.as_deref().unwrap_or(&src).to_path_buf();
         let client = daemon::active_owner(&store_root)?;
         if let Some(ref c) = client {
-            let ctx = c.workspace_context()?;
+            let ctx = c.workspace_context_typed().map_err(cli_contract::map_workspace_err)?;
             if let Some(origin_url) = ctx.remotes.get("origin") {
                 bare_origin_daemon_url = Some(origin_url.clone());
                 effective_remote = Some("origin".to_string());
@@ -1150,7 +1150,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             )?;
             let ctx = match cached_ctx {
                 Some(ctx) => ctx,
-                None => client.workspace_context()?,
+                None => client.workspace_context_typed().map_err(cli_contract::map_workspace_err)?,
             };
             if ctx.workspace_id != trust_ctx.workspace_id {
                 return Err(format!(
@@ -1184,7 +1184,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 } else {
                     (None, None, None)
                 };
-            let resp = client.remote_sync(&DaemonRemoteSyncRequest {
+            let resp = client.remote_sync_typed(&DaemonRemoteSyncRequest {
                 remote: resolved_remote,
                 max_retries,
                 work_dir: resolved_lens,
@@ -1193,7 +1193,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 auth: daemon_auth,
                 signer_public_key,
                 signer_callback,
-            })?;
+            }).map_err(cli_contract::map_workspace_err)?;
             (resp.stats, resp.updated_files.zip(resp.preserved_files))
         } else {
             let mut ws = match standalone_ws {
@@ -1313,13 +1313,13 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             _ => daemon::active_owner(store_root)?,
         };
         let (frontier, updated, preserved) = if let Some(ref client) = client {
-            let resp = client.sync_worktree(&DaemonSyncWorktreeRequest {
+            let resp = client.sync_worktree_typed(&DaemonSyncWorktreeRequest {
                 work_dir: resolved_work.clone(),
                 expected_revision: prechecked_revision,
                 only_if_behind: false,
                 refresh_conflicts: false,
                 ensure_in_place: true,
-            })?;
+            }).map_err(cli_contract::map_workspace_err)?;
             (resp.frontier, resp.updated, resp.preserved)
         } else {
             let mut ws = match standalone_ws {
@@ -1388,7 +1388,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
             );
             if report.is_fatal() {
-                return Err("offline scan failed".into());
+                return Err(CliError::verification_failed("offline scan failed").into_tagged_string());
             }
         }
         Commands::SuperpositionPolicy(args) => {
@@ -1708,15 +1708,7 @@ fn run(cli: Cli) -> Result<(), String> {
             })();
             match land_result {
                 Ok(report) => {
-                    let failure_code = match report.status {
-                        LensLandStatus::Landed => None,
-                        LensLandStatus::Superposition
-                        | LensLandStatus::CausalConflict
-                        | LensLandStatus::StructuralConflict => Some(ErrorCode::Conflict),
-                        LensLandStatus::Contention => Some(ErrorCode::StaleState),
-                        LensLandStatus::VerificationFailed => Some(ErrorCode::VerificationFailed),
-                        LensLandStatus::DepsChanged => Some(ErrorCode::MissingDependency),
-                    };
+                    let failure_code = report.error_code().map(ErrorCode::from);
                     let next_steps = match report.status {
                         LensLandStatus::Landed => Vec::new(),
                         LensLandStatus::Superposition => vec![
@@ -1897,26 +1889,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let report = ws.with_snapshot(|ws| {
                     dry_check_human_lens_with_options(lens_dir, ws, &check_options)
                 })?;
-                let failure_code = if report.ok {
-                    None
-                } else if report.policy_denial.is_some()
-                    || report.status.as_deref() == Some("security_rejected")
-                {
-                    Some(ErrorCode::PermissionDenied)
-                } else if report.status.as_deref() == Some("deps_changed") {
-                    Some(ErrorCode::MissingDependency)
-                } else if report.has_conflicts() {
-                    Some(ErrorCode::Conflict)
-                } else if report
-                    .verification
-                    .type_errors
-                    .iter()
-                    .any(|e| e.to_ascii_lowercase().contains("max_bytes"))
-                {
-                    Some(ErrorCode::ResourceLimit)
-                } else {
-                    Some(ErrorCode::VerificationFailed)
-                };
+                let failure_code = report.error_code().map(ErrorCode::from);
                 let next_steps: Vec<String> = match failure_code {
                     None => Vec::new(),
                     Some(ErrorCode::PermissionDenied) => vec![
@@ -2161,7 +2134,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
             let options = GitExportOptions::from_policy(policy);
-            let (sha, files, ok) = export_frontier_to_git_with_options(&ws, &git_dir, &options)?;
+            let (sha, files, ok) = export_with_options_typed(&ws, &git_dir, &options)
+                .map_err(cli_contract::map_workspace_err)?;
             println!(
                 "Exported Frontier {} -> Git commit {} ({files} files, logVerified={ok})",
                 ws.repo.frontier_id(),
