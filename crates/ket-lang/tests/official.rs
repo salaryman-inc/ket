@@ -714,3 +714,361 @@ fn parallel_native_worker_launches_avoid_etxtbsy() {
         errors.join("\n")
     );
 }
+
+#[test]
+fn compacted_rust_and_ts_staged_workers_preserve_determinism_and_low_memory() {
+    use std::io::{BufRead as _, BufReader, BufWriter, Write as _};
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "linux")]
+    fn read_vm_hwm_kib(pid: u32) -> Option<u64> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    struct WorkerRunSummary {
+        total_nodes: usize,
+        sampled_edges: Vec<(String, Vec<String>)>,
+        peak_kib: Option<u64>,
+    }
+
+    fn run_staged_worker_workload(
+        worker_name: &str,
+        chunks: &[Vec<(String, String)>],
+    ) -> WorkerRunSummary {
+        let bin = worker_binary(worker_name);
+        let mut cmd = Command::new(&bin);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        cmd.env("MALLOC_ARENA_MAX", "2");
+        let mut child = cmd.spawn().expect("spawn language worker");
+        #[cfg(target_os = "linux")]
+        let pid = child.id();
+        let mut stdin = BufWriter::new(child.stdin.take().unwrap());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let mut seq = 1u64;
+        let mut rpc = |method: &str, params: &serde_json::Value| -> serde_json::Value {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": seq,
+                "method": method,
+                "params": params,
+            });
+            seq += 1;
+            serde_json::to_writer(&mut stdin, &req).unwrap();
+            stdin.write_all(b"\n").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = stdout.read_line(&mut line).unwrap();
+            assert!(n > 0, "worker {worker_name} exited early on {method}");
+            let resp: serde_json::Value = serde_json::from_str(&line).unwrap();
+            resp
+        };
+
+        let begin = rpc(
+            "plugin/parse_begin",
+            &serde_json::json!({
+                "config": null,
+                "maxOutputBytes": 2 * 1024 * 1024,
+            }),
+        );
+        assert!(begin["error"].is_null(), "parse_begin failed: {begin}");
+
+        let mut cached_ids = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let files: Vec<serde_json::Value> = chunk
+                .iter()
+                .map(|(path, src)| serde_json::json!({"filePath": path, "source": src}))
+                .collect();
+            let resp = rpc("plugin/parse_index", &serde_json::json!({ "files": files }));
+            assert!(resp["error"].is_null(), "parse_index failed: {resp}");
+            assert_eq!(resp["result"]["indexed"].as_u64(), Some(chunk.len() as u64));
+            cached_ids.push(resp["result"]["cachedChunk"].as_u64());
+        }
+
+        let mut total_nodes = 0usize;
+        let mut sampled_edges: Vec<(String, Vec<String>)> = Vec::new();
+        for (chunk_idx, (chunk, cached_id)) in chunks.iter().zip(cached_ids.iter()).enumerate() {
+            let params = if let Some(cid) = cached_id {
+                serde_json::json!({ "cachedChunk": cid })
+            } else {
+                let files: Vec<serde_json::Value> = chunk
+                    .iter()
+                    .map(|(path, src)| serde_json::json!({"filePath": path, "source": src}))
+                    .collect();
+                serde_json::json!({ "files": files })
+            };
+            let mut resp = rpc("plugin/parse_emit", &params);
+            assert!(resp["error"].is_null(), "parse_emit failed: {resp}");
+            if chunk_idx == 0 {
+                // After emit has started, late indexing must fail closed because Pass-1 state
+                // (`used_ids`) has already been released.
+                let late_index = rpc(
+                    "plugin/parse_index",
+                    &serde_json::json!({
+                        "files": [{"filePath": "late.rs", "source": ""}]
+                    }),
+                );
+                assert!(
+                    !late_index["error"].is_null(),
+                    "plugin/parse_index after plugin/parse_emit must return an RPC error"
+                );
+            }
+            loop {
+                if let Some(files) = resp["result"]["files"].as_array() {
+                    for file in files {
+                        if let Some(nodes) = file["nodes"].as_array() {
+                            for node in nodes {
+                                total_nodes += 1;
+                                let id = node["id"].as_str().unwrap_or_default();
+                                if id.ends_with("_entry_first")
+                                    || id.ends_with("_entry_last")
+                                    || id.contains("dup_mod")
+                                {
+                                    let edges: Vec<String> = node["edges"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|e| e["to"].as_str().map(str::to_owned))
+                                        .collect();
+                                    sampled_edges.push((id.to_owned(), edges));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !resp["result"]["more"].as_bool().unwrap_or(false) {
+                    break;
+                }
+                resp = rpc("plugin/parse_next", &serde_json::json!({}));
+                assert!(resp["error"].is_null(), "parse_next failed: {resp}");
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        let peak_kib = read_vm_hwm_kib(pid);
+        #[cfg(not(target_os = "linux"))]
+        let peak_kib: Option<u64> = None;
+
+        let finish = rpc("plugin/parse_finish", &serde_json::json!({}));
+        assert!(finish["error"].is_null(), "parse_finish failed: {finish}");
+
+        drop(stdin);
+        let status = child.wait().expect("wait worker");
+        assert!(status.success(), "worker {worker_name} exited with {status}");
+        sampled_edges.sort();
+        WorkerRunSummary {
+            total_nodes,
+            sampled_edges,
+            peak_kib,
+        }
+    }
+
+    // Build a 100,000+ declaration multi-chunk Rust workload in memory (zero disk bloat).
+    let num_files = 4_000usize;
+    let syms_per_file = 25usize;
+    let chunk_files = 250usize;
+    let mut rs_chunks: Vec<Vec<(String, String)>> = Vec::new();
+    let mut rust_chunk = Vec::with_capacity(chunk_files);
+    for i in 0..num_files {
+        let mut src = String::with_capacity(1024);
+        if i == 0 {
+            let _ = writeln!(src, "use crate::m3999::entry_last;");
+            let _ = writeln!(src, "pub fn entry_first() -> usize {{ entry_last() }}");
+            for j in 1..syms_per_file {
+                let _ = writeln!(src, "pub fn fn_{i:04}_{j:02}() -> usize {{ {j} }}");
+            }
+        } else if i == num_files - 1 {
+            let _ = writeln!(src, "use crate::m0000::entry_first;");
+            let _ = writeln!(src, "pub fn entry_last() -> usize {{ entry_first() }}");
+            for j in 1..syms_per_file {
+                let _ = writeln!(src, "pub fn fn_{i:04}_{j:02}() -> usize {{ {j} }}");
+            }
+        } else {
+            for j in 0..syms_per_file {
+                let _ = writeln!(src, "pub fn fn_{i:04}_{j:02}() -> usize {{ {j} }}");
+            }
+        }
+        rust_chunk.push((format!("src/m{i:04}.rs"), src));
+        if rust_chunk.len() == chunk_files {
+            rs_chunks.push(std::mem::take(&mut rust_chunk));
+        }
+    }
+    rs_chunks[0].push((
+        "src/dup-mod.rs".to_string(),
+        "pub fn main() -> usize { 1 }\n".to_string(),
+    ));
+    rs_chunks.last_mut().unwrap().push((
+        "src/dup_mod.rs".to_string(),
+        "pub fn main() -> usize { 2 }\n".to_string(),
+    ));
+
+    let rs_run_1 = run_staged_worker_workload("rust", &rs_chunks);
+    let rs_run_2 = run_staged_worker_workload("rust", &rs_chunks);
+    assert_eq!(rs_run_1.total_nodes, num_files * syms_per_file + 2);
+    assert_eq!(rs_run_1.total_nodes, rs_run_2.total_nodes);
+    assert_eq!(
+        rs_run_1.sampled_edges, rs_run_2.sampled_edges,
+        "compacted Rust staged worker must emit identical deterministic IDs and edges"
+    );
+    assert!(rs_run_1.sampled_edges.iter().any(|(id, edges)| {
+        id == "rs_fn_m0000_entry_first" && edges.iter().any(|e| e == "rs_fn_m3999_entry_last")
+    }));
+    assert!(rs_run_1.sampled_edges.iter().any(|(id, edges)| {
+        id == "rs_fn_m3999_entry_last" && edges.iter().any(|e| e == "rs_fn_m0000_entry_first")
+    }));
+    assert!(rs_run_1
+        .sampled_edges
+        .iter()
+        .any(|(id, _)| id == "rs_fn_dup_mod_main"));
+    assert!(rs_run_1
+        .sampled_edges
+        .iter()
+        .any(|(id, _)| id == "rs_fn_dup_mod_main__2"));
+    if let Some(hwm_kib) = rs_run_1.peak_kib {
+        // Baseline (uncompacted Pass-1 tables + retained used_ids) exceeded ~95 MiB VmHWM on 100k
+        // Rust symbols; compacted tables stay well under 75 MiB.
+        assert!(
+            hwm_kib < 75 * 1024,
+            "Rust 100k-symbol staged worker VmHWM regressed: {} MiB (expected < 75 MiB)",
+            hwm_kib / 1024
+        );
+    }
+
+    // Build a 100,000+ declaration multi-chunk TS workload in memory (zero disk bloat).
+    let mut ts_chunks: Vec<Vec<(String, String)>> = Vec::new();
+    let mut ts_chunk = Vec::with_capacity(chunk_files);
+    for i in 0..num_files {
+        let mut src = String::with_capacity(1024);
+        if i == 0 {
+            let _ = writeln!(src, "import {{ entry_last }} from './m3999';");
+            let _ = writeln!(src, "export function entry_first(): number {{ return entry_last(); }}");
+            for j in 1..syms_per_file {
+                let _ = writeln!(src, "export function fn_{i:04}_{j:02}(): number {{ return {j}; }}");
+            }
+        } else if i == num_files - 1 {
+            let _ = writeln!(src, "import {{ entry_first }} from './m0000';");
+            let _ = writeln!(src, "export function entry_last(): number {{ return entry_first(); }}");
+            for j in 1..syms_per_file {
+                let _ = writeln!(src, "export function fn_{i:04}_{j:02}(): number {{ return {j}; }}");
+            }
+        } else {
+            for j in 0..syms_per_file {
+                let _ = writeln!(src, "export function fn_{i:04}_{j:02}(): number {{ return {j}; }}");
+            }
+        }
+        ts_chunk.push((format!("src/m{i:04}.ts"), src));
+        if ts_chunk.len() == chunk_files {
+            ts_chunks.push(std::mem::take(&mut ts_chunk));
+        }
+    }
+    ts_chunks[0].push((
+        "src/dup.mod.ts".to_string(),
+        "export function main(): number { return 1; }\n".to_string(),
+    ));
+    ts_chunks.last_mut().unwrap().push((
+        "src/dup_mod.ts".to_string(),
+        "export function main(): number { return 2; }\n".to_string(),
+    ));
+
+    let ts_run_1 = run_staged_worker_workload("ts", &ts_chunks);
+    let ts_run_2 = run_staged_worker_workload("ts", &ts_chunks);
+    assert_eq!(ts_run_1.total_nodes, num_files * syms_per_file + 2);
+    assert_eq!(ts_run_1.total_nodes, ts_run_2.total_nodes);
+    assert_eq!(
+        ts_run_1.sampled_edges, ts_run_2.sampled_edges,
+        "compacted TS staged worker must emit identical deterministic IDs and edges"
+    );
+    assert!(ts_run_1.sampled_edges.iter().any(|(id, edges)| {
+        id == "fn_src__m0000_entry_first" && edges.iter().any(|e| e == "fn_src__m3999_entry_last")
+    }));
+    assert!(ts_run_1.sampled_edges.iter().any(|(id, edges)| {
+        id == "fn_src__m3999_entry_last" && edges.iter().any(|e| e == "fn_src__m0000_entry_first")
+    }));
+    assert!(ts_run_1
+        .sampled_edges
+        .iter()
+        .any(|(id, _)| id == "fn_src__dup_mod_main"));
+    assert!(ts_run_1
+        .sampled_edges
+        .iter()
+        .any(|(id, _)| id == "fn_src__dup_mod_main__2"));
+    if let Some(hwm_kib) = ts_run_1.peak_kib {
+        // Baseline (uncompacted Pass-1 tables + retained used_ids) exceeded ~80 MiB VmHWM on 100k
+        // TS symbols; compacted tables stay well under 70 MiB.
+        assert!(
+            hwm_kib < 70 * 1024,
+            "TS 100k-symbol staged worker VmHWM regressed: {} MiB (expected < 70 MiB)",
+            hwm_kib / 1024
+        );
+    }
+
+    // Also verify end-to-end sandboxed TS multi-chunk ingestion under a tight 256 MiB memory cap.
+    let ts_dir = tempfile::tempdir().unwrap();
+    let ts_src = ts_dir.path().join("src");
+    std::fs::create_dir(&ts_src).unwrap();
+    std::fs::write(
+        ts_dir.path().join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ts_src.join("m000.ts"),
+        "import { fn_m599_0 } from '@/m599';\nexport function entry_first(): number { return fn_m599_0(1); }\n",
+    )
+    .unwrap();
+    let pad = "t".repeat(320);
+    let mut total_ts_bytes = 0usize;
+    for i in 1..599 {
+        let mut content = String::new();
+        let fn_count = if i % 20 == 0 { 160 } else { 12 };
+        for j in 0..fn_count {
+            let _ = writeln!(
+                content,
+                "export function fn_m{i:03}_{j}(x: number, y: number): number {{ const tag = '{pad}'; return x + y + {i} + {j} + tag.length; }}"
+            );
+        }
+        total_ts_bytes += content.len();
+        std::fs::write(ts_src.join(format!("m{i:03}.ts")), content).unwrap();
+    }
+    assert!(
+        total_ts_bytes > 4 * 1024 * 1024,
+        "synthetic TS batch should exceed 4 MiB staged chunk cap ({total_ts_bytes} bytes)"
+    );
+    std::fs::write(
+        ts_src.join("m599.ts"),
+        "import { entry_first } from './m000';\nexport function fn_m599_0(x: number): number { return x + entry_first(); }\n",
+    )
+    .unwrap();
+
+    let tight_policy = SandboxPolicy::default().with_max_memory_bytes(256 * 1024 * 1024);
+    let ts_adapter = official_adapter_with_policy("ts", "ts", &[".ts"], tight_policy);
+    let ts_out1 = ts_adapter.ingest(&ts_src).unwrap();
+    let ts_out2 = ts_adapter.ingest(&ts_src).unwrap();
+    assert_eq!(ts_out1.files_ingested, 600);
+    assert_eq!(ts_out1.graph, ts_out2.graph);
+    let ts_first_id = ts_out1.graph.find_by_name("entry_first")[0].id.clone();
+    let ts_last_id = ts_out1.graph.find_by_name("fn_m599_0")[0].id.clone();
+    assert!(ts_out1
+        .graph
+        .get_node(&ts_first_id)
+        .unwrap()
+        .edges
+        .iter()
+        .any(|e| e.to == ts_last_id));
+    assert!(ts_out1
+        .graph
+        .get_node(&ts_last_id)
+        .unwrap()
+        .edges
+        .iter()
+        .any(|e| e.to == ts_first_id));
+}

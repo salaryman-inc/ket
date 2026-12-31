@@ -19,6 +19,7 @@ const SERIALIZE_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 trait StagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &Sources<'_>) -> Result<(), String>;
+    fn finish_indexing(&mut self) {}
     fn emit_files(
         &mut self,
         files: &[PathBuf],
@@ -506,6 +507,7 @@ struct ActiveStaged {
     session: Box<dyn StagedParse>,
     cached_chunks: Vec<Option<Vec<(PathBuf, String)>>>,
     cached_bytes: usize,
+    indexing_finished: bool,
 }
 
 #[derive(Deserialize)]
@@ -722,6 +724,9 @@ fn dispatch(
         }
         ("plugin/parse_index", IncomingParams::Batch(batch)) => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
+            if active.indexing_finished {
+                return Err("Cannot call plugin/parse_index after plugin/parse_emit has begun".into());
+            }
             let file_count = batch.files.len();
             let owned = decode_owned_batch(batch.files, &active.root)?;
             active.session.index_files_owned(&owned)?;
@@ -743,6 +748,10 @@ fn dispatch(
         }
         ("plugin/parse_emit", IncomingParams::Emit(emit)) => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
+            if !active.indexing_finished {
+                active.session.finish_indexing();
+                active.indexing_finished = true;
+            }
             let owned = if let Some(cid) = emit.cached_chunk {
                 let slot = active
                     .cached_chunks
@@ -827,11 +836,15 @@ fn dispatch_value(
                 session,
                 cached_chunks: Vec::new(),
                 cached_bytes: 0,
+                indexing_finished: false,
             });
             Ok(DispatchResult::Value(json!({"ok": true})))
         }
         "plugin/parse_index" => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
+            if active.indexing_finished {
+                return Err("Cannot call plugin/parse_index after plugin/parse_emit has begun".into());
+            }
             let files = p["files"].as_array().ok_or("Missing files")?;
             let (paths, sources) = decode_file_batch(files, &active.root)?;
             active.session.index_files(&paths, &sources)?;
@@ -842,6 +855,10 @@ fn dispatch_value(
         }
         "plugin/parse_emit" => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
+            if !active.indexing_finished {
+                active.session.finish_indexing();
+                active.indexing_finished = true;
+            }
             let files = p["files"].as_array().ok_or("Missing files")?;
             let (paths, sources) = decode_file_batch(files, &active.root)?;
             let per_file = active.session.emit_files(&paths, &sources)?;
