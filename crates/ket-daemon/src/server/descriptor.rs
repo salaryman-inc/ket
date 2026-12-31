@@ -1,16 +1,177 @@
+use crate::remote::{RemoteAuth, Transfer};
 use crate::workspace::{
-    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, ObservedUpstreamFrontier,
+    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
+    DaemonLandReconcileResponse, LensBinding, LensCheckEditReport, LensCheckEditRequest,
+    LensPatchOutcome, ObservedUpstreamFrontier, RemoteFreshnessReport,
 };
-use ket_core::CausalPatch;
+use ket_core::{CausalPatch, FrontierId};
 use ket_crypto::persistence::write_private;
-use ket_crypto::ShortLivedCert;
+use ket_crypto::{ActorKeyPair, ShortLivedCert};
 use rand_core::{OsRng, RngCore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Lightweight workspace context served by an active daemon so CLI commands
+/// can validate bindings, resolve local credentials, and choose execution paths
+/// without opening a duplicate `KetWorkspaceServer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonWorkspaceContext {
+    pub source_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub workspace_id: String,
+    pub frontier: FrontierId,
+    pub revision: String,
+    pub default_landing_track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    pub unsafe_unsandboxed_witnesses: bool,
+    #[serde(default)]
+    pub remotes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub revoked_actors: BTreeSet<String>,
+    #[serde(default)]
+    pub public_keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub enrolled_actors: BTreeSet<String>,
+    #[serde(default)]
+    pub active_certs: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_freshness: Option<RemoteFreshnessReport>,
+}
+
+/// Request payload for `POST /api/lens/sync-worktree`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSyncWorktreeRequest {
+    pub work_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(default)]
+    pub only_if_behind: bool,
+    #[serde(default)]
+    pub refresh_conflicts: bool,
+    #[serde(default)]
+    pub ensure_in_place: bool,
+}
+
+/// Response payload for `POST /api/lens/sync-worktree`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSyncWorktreeResponse {
+    pub frontier: FrontierId,
+    pub revision: String,
+    pub synced: bool,
+    pub updated: Vec<String>,
+    pub preserved: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_freshness: Option<RemoteFreshnessReport>,
+}
+
+/// Serializable loopback authentication parameters for `POST /api/remote/sync`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRemoteAuth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_key: Option<ActorKeyPair>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_chain: Vec<ShortLivedCert>,
+}
+
+impl std::fmt::Debug for DaemonRemoteAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonRemoteAuth")
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_cert", &self.cert.is_some())
+            .field("has_cert_key", &self.cert_key.is_some())
+            .field("cert_chain_len", &self.cert_chain.len())
+            .finish()
+    }
+}
+
+impl From<RemoteAuth> for DaemonRemoteAuth {
+    fn from(auth: RemoteAuth) -> Self {
+        Self {
+            bearer_token: auth.bearer_token,
+            cert: auth.cert,
+            cert_key: auth.cert_key,
+            cert_chain: auth.cert_chain,
+        }
+    }
+}
+
+impl From<DaemonRemoteAuth> for RemoteAuth {
+    fn from(auth: DaemonRemoteAuth) -> Self {
+        Self {
+            bearer_token: auth.bearer_token,
+            cert: auth.cert,
+            cert_key: auth.cert_key,
+            cert_chain: auth.cert_chain,
+        }
+    }
+}
+
+/// Request payload for `POST /api/remote/sync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRemoteSyncRequest {
+    pub remote: String,
+    pub max_retries: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub trusted_keys: Vec<ActorKeyPair>,
+    #[serde(default)]
+    pub trusted_cas: Vec<ActorKeyPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<DaemonRemoteAuth>,
+}
+
+/// Response payload for `POST /api/remote/sync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonRemoteSyncResponse {
+    pub stats: Transfer,
+    pub frontier: FrontierId,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_files: Option<Vec<String>>,
+}
+
+/// Request payload for `POST /api/lens/spawn` (contains public keys and signed cert only).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLensSpawnRequest {
+    pub work_dir: PathBuf,
+    pub cert: ShortLivedCert,
+    pub issuer_public_key: ActorKeyPair,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_cert: Option<ShortLivedCert>,
+    pub subject_public_key: ActorKeyPair,
+    pub ttl: u64,
+    pub binding: LensBinding,
+}
+
+/// Response payload for `POST /api/lens/spawn`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLensSpawnResponse {
+    pub base_frontier: FrontierId,
+    pub files: usize,
+    pub revision: String,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -179,6 +340,15 @@ impl DaemonClient {
             .into()
     }
 
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        Self::http_agent()
+            .get(format!("{}{path}", self.0.addr))
+            .header("Authorization", format!("Bearer {}", self.0.token))
+            .call()
+            .and_then(|mut r| r.body_mut().read_json::<Result<T, String>>())
+            .map_err(|e| format!("Daemon request failed ({path}): {e}"))?
+    }
+
     fn post<T: DeserializeOwned>(&self, path: &str, body: impl Serialize) -> Result<T, String> {
         Self::http_agent()
             .post(format!("{}{path}", self.0.addr))
@@ -188,7 +358,54 @@ impl DaemonClient {
             .map_err(|e| format!("Daemon request failed ({path}): {e}"))?
     }
 
-    pub(crate) fn land_with_options(
+    /// Fetch lightweight workspace metadata from the active daemon without opening a local workspace.
+    pub fn workspace_context(&self) -> Result<DaemonWorkspaceContext, String> {
+        self.get("/api/workspace/context")
+    }
+
+    /// Prepare unsigned lens landing batches on the authoritative daemon.
+    pub fn prepare_lens_land(
+        &self,
+        req: &DaemonLandPrepareRequest,
+    ) -> Result<DaemonLandPrepareResponse, String> {
+        self.post("/api/lens/land/prepare", req)
+    }
+
+    /// Build the next unsigned lens patch for multi-batch landings using current daemon state.
+    pub fn build_next_lens_patch(
+        &self,
+        req: &DaemonLandPatchRequest,
+    ) -> Result<CausalPatch, String> {
+        self.post("/api/lens/land/patch", req)
+    }
+
+    /// Prepare a clean auto-resolution candidate on the daemon for client verification and signing.
+    pub fn prepare_clean_resolution(
+        &self,
+        req: &DaemonCleanResolutionRequest,
+    ) -> Result<DaemonCleanResolutionResponse, String> {
+        self.post("/api/lens/land/clean-resolution", req)
+    }
+
+    /// Reconcile a local lens directory against the daemon's committed Frontier after landing.
+    pub fn reconcile_lens_land(
+        &self,
+        req: &DaemonLandReconcileRequest,
+    ) -> Result<DaemonLandReconcileResponse, String> {
+        self.post("/api/lens/land/reconcile", req)
+    }
+
+    /// Submit a client-signed lens patch and optional certificate to the active daemon.
+    pub fn land_with_cert(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
+        self.land_with_options(patch, cert, false)
+    }
+
+    /// Submit a client-signed lens patch, optional certificate, and fresh-verification option.
+    pub fn land_with_options(
         &self,
         patch: &CausalPatch,
         cert: Option<&ShortLivedCert>,
@@ -202,6 +419,30 @@ impl DaemonClient {
         } else {
             self.post("/api/lens/land", patch)
         }
+    }
+
+    /// Sync a local lens directory directly through the active daemon without opening a second workspace.
+    pub fn sync_worktree(
+        &self,
+        req: &DaemonSyncWorktreeRequest,
+    ) -> Result<DaemonSyncWorktreeResponse, String> {
+        self.post("/api/lens/sync-worktree", req)
+    }
+
+    /// Execute remote sync (and optional local lens projection) through the active daemon.
+    pub fn remote_sync(
+        &self,
+        req: &DaemonRemoteSyncRequest,
+    ) -> Result<DaemonRemoteSyncResponse, String> {
+        self.post("/api/remote/sync", req)
+    }
+
+    /// Register a client-signed agent certificate and materialize its scoped lens through the daemon.
+    pub fn spawn_lens(
+        &self,
+        req: &DaemonLensSpawnRequest,
+    ) -> Result<DaemonLensSpawnResponse, String> {
+        self.post("/api/lens/spawn", req)
     }
 
     fn fast_http_agent() -> ureq::Agent {

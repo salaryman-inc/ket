@@ -1,0 +1,815 @@
+use ket_daemon::server::{DaemonClient, DaemonSyncWorktreeRequest};
+use ket_daemon::{
+    DaemonLandPrepareRequest, KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct DisposableRepo {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    ket_home: PathBuf,
+    lenses_root: PathBuf,
+}
+
+impl DisposableRepo {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let ket_home = temp.path().join("ket-home");
+        let lenses_root = temp.path().join("lenses");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&lenses_root).unwrap();
+        fs::write(
+            root.join("pricing.py"),
+            "def price(x):\n    return x + 1\n",
+        )
+        .unwrap();
+        fs::write(root.join("notes.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+        let repo = Self {
+            _temp: temp,
+            root,
+            ket_home,
+            lenses_root,
+        };
+        let out = repo.run_profiled(&repo.root, &["init", "--actor", "alice"]);
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        repo
+    }
+
+    fn run_profiled(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_ket"))
+            .current_dir(cwd)
+            .env("KET_HOME", &self.ket_home)
+            .env("KET_PROFILE_STARTUP", "1")
+            .env_remove("KET_SIGNING_KEY")
+            .env_remove("KET_DAEMON_ADDR")
+            .env_remove("KET_DAEMON_TOKEN")
+            .env_remove("KET_REMOTE_TOKEN")
+            .env_remove("KET_REMOTE_CERT")
+            .env_remove("KET_REMOTE_KEY")
+            .env_remove("KET_REMOTE_CERT_CHAIN")
+            .env_remove("KET_UNSAFE_ALLOW_UNSANDBOXED_WITNESSES")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn ok_profiled(&self, cwd: &Path, args: &[&str]) -> (String, Vec<Value>) {
+        let out = self.run_profiled(cwd, args);
+        assert!(
+            out.status.success(),
+            "ket {args:?} in {} failed:\nstdout: {}\nstderr: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let spans = parse_profile_spans(&out.stderr);
+        (String::from_utf8(out.stdout).unwrap(), spans)
+    }
+
+    fn descriptor(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.root.join(".ket/daemon.json")).unwrap()).unwrap()
+    }
+
+    fn daemon_metrics(&self) -> Value {
+        let desc = self.descriptor();
+        let addr = desc["addr"].as_str().unwrap();
+        let token = desc["token"].as_str().unwrap();
+        ureq::get(format!("{addr}/api/metrics"))
+            .header("Authorization", format!("Bearer {token}"))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_json()
+            .unwrap()
+    }
+
+    fn server(&self) -> KetWorkspaceServer {
+        KetWorkspaceServer::new_with_key_home(
+            &self.root,
+            None,
+            McpProfile::Full,
+            Some(self.ket_home.clone()),
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for DisposableRepo {
+    fn drop(&mut self) {
+        let _ = self.run_profiled(&self.root, &["daemon", "stop"]);
+    }
+}
+
+fn parse_profile_spans(stderr: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix("KET_PROFILE "))
+        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+        .collect()
+}
+
+fn workspace_load_counts(spans: &[Value]) -> (usize, usize) {
+    let mut initial = 0usize;
+    let mut reload = 0usize;
+    for span in spans {
+        if span["phase"] == "workspace.load" {
+            let detail = span["detail"].as_str().unwrap_or_default();
+            if detail.contains("reason=reload") {
+                reload += 1;
+            } else {
+                initial += 1;
+            }
+        }
+    }
+    (initial, reload)
+}
+
+fn daemon_open_counts(metrics: &Value) -> (u64, u64, u64) {
+    let c = &metrics["workspaceOpenCounts"];
+    (
+        c["initialOpens"].as_u64().unwrap(),
+        c["reloads"].as_u64().unwrap(),
+        c["totalLoads"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn standalone_open_counts_are_single_load_for_all_paths() {
+    let repo = DisposableRepo::new();
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 2\n",
+    )
+    .unwrap();
+    let (land_out, land_spans) = repo.ok_profiled(&repo.root, &["land", "-m", "standalone edit"]);
+    assert!(land_out.contains("-> F1"), "{land_out}");
+    assert_eq!(
+        workspace_load_counts(&land_spans),
+        (1, 0),
+        "standalone ket land must load workspace exactly once: {land_spans:?}"
+    );
+
+    let (_, bare_local_spans) = repo.ok_profiled(&repo.root, &["sync"]);
+    assert_eq!(
+        workspace_load_counts(&bare_local_spans),
+        (1, 0),
+        "standalone bare ket sync (no origin) must load workspace once, not twice: {bare_local_spans:?}"
+    );
+
+    let (_, explicit_local_spans) = repo.ok_profiled(&repo.root, &["sync", "--local"]);
+    assert_eq!(
+        workspace_load_counts(&explicit_local_spans),
+        (1, 0),
+        "standalone ket sync --local must load workspace once: {explicit_local_spans:?}"
+    );
+
+    let agent_lens = repo.lenses_root.join("standalone-agent");
+    let (_, spawn_spans) = repo.ok_profiled(
+        &repo.root,
+        &[
+            "lens",
+            "spawn",
+            "standalone-agent",
+            agent_lens.to_str().unwrap(),
+            "--modules",
+            "pricing",
+        ],
+    );
+    assert_eq!(
+        workspace_load_counts(&spawn_spans),
+        (1, 0),
+        "standalone ket lens spawn must load workspace once: {spawn_spans:?}"
+    );
+
+    let (_, watch_once_spans) = repo.ok_profiled(&agent_lens, &["watch", "--once"]);
+    assert_eq!(
+        workspace_load_counts(&watch_once_spans),
+        (1, 0),
+        "standalone ket watch --once must load workspace once: {watch_once_spans:?}"
+    );
+
+    fs::write(
+        agent_lens.join("pricing.py"),
+        "def price(x):\n    return x + 3\n",
+    )
+    .unwrap();
+    let (_, agent_land_spans) =
+        repo.ok_profiled(&agent_lens, &["land", "-m", "agent standalone edit"]);
+    assert_eq!(workspace_load_counts(&agent_land_spans), (1, 0));
+
+    let (watch_sync_out, watch_sync_spans) =
+        repo.ok_profiled(&repo.root, &["watch", "--once", "--sync"]);
+    assert!(watch_sync_out.contains("Synced F2"), "{watch_sync_out}");
+    assert_eq!(
+        workspace_load_counts(&watch_sync_spans),
+        (1, 0),
+        "standalone ket watch --once --sync must load workspace once: {watch_sync_spans:?}"
+    );
+
+    let fs_remote = repo.root.parent().unwrap().join("standalone-remote");
+    repo.ok_profiled(
+        &repo.root,
+        &["remote", "add", "origin", fs_remote.to_str().unwrap()],
+    );
+
+    let (bare_remote_out, bare_remote_spans) =
+        repo.ok_profiled(&repo.root, &["sync", "--json"]);
+    let bare_remote_json: Value = serde_json::from_str(&bare_remote_out).unwrap();
+    assert_eq!(bare_remote_json["frontier"], "F2", "{bare_remote_json}");
+    assert_eq!(bare_remote_json["pushed_entries"], 2, "{bare_remote_json}");
+    assert_eq!(
+        workspace_load_counts(&bare_remote_spans),
+        (1, 0),
+        "standalone bare ket sync (with origin) must load workspace once, not twice: {bare_remote_spans:?}"
+    );
+
+    let (_, explicit_remote_spans) =
+        repo.ok_profiled(&agent_lens, &["sync", "--remote", "origin", "--json"]);
+    assert_eq!(
+        workspace_load_counts(&explicit_remote_spans),
+        (1, 0),
+        "standalone ket sync --remote must load workspace once: {explicit_remote_spans:?}"
+    );
+
+    assert!(!repo.root.join(".ket/daemon.json").exists());
+    assert!(!repo.root.join(".ket/daemon.lock").exists());
+}
+
+#[test]
+fn warm_service_requests_have_zero_cli_opens_and_zero_daemon_reloads() {
+    let repo = DisposableRepo::new();
+    let fs_remote = repo.root.parent().unwrap().join("warm-remote");
+    repo.ok_profiled(
+        &repo.root,
+        &["remote", "add", "origin", fs_remote.to_str().unwrap()],
+    );
+    repo.ok_profiled(&repo.root, &["sync"]);
+
+    let peer_dir = repo.root.parent().unwrap().join("peer-repo");
+    let peer_home = repo.root.parent().unwrap().join("peer-home");
+    let alice_pub = repo.root.parent().unwrap().join("alice.pub.json");
+    let ws_cfg: Value =
+        serde_json::from_slice(&fs::read(repo.root.join(".ket/config.json")).unwrap()).unwrap();
+    fs::write(
+        &alice_pub,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "actorId": "alice",
+            "algorithm": "ML-DSA-87",
+            "publicKeyB64": ws_cfg["publicKeys"]["alice"].as_str().unwrap(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let clone_out = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(repo.root.parent().unwrap())
+        .env("KET_HOME", &peer_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args([
+            "clone",
+            fs_remote.to_str().unwrap(),
+            peer_dir.to_str().unwrap(),
+            "--actor",
+            "bob",
+            "--trusted-key",
+            alice_pub.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "{clone_out:?}");
+
+    let bob_pub = repo.root.parent().unwrap().join("bob.pub.json");
+    let bob_cfg: Value =
+        serde_json::from_slice(&fs::read(peer_dir.join(".ket/config.json")).unwrap()).unwrap();
+    fs::write(
+        &bob_pub,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "actorId": "bob",
+            "algorithm": "ML-DSA-87",
+            "publicKeyB64": bob_cfg["publicKeys"]["bob"].as_str().unwrap(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    repo.ok_profiled(
+        &repo.root,
+        &[
+            "daemon",
+            "start",
+            "--workspace-unload-secs",
+            "1",
+            "--idle-timeout-secs",
+            "120",
+        ],
+    );
+    let baseline_counts = daemon_open_counts(&repo.daemon_metrics());
+    assert_eq!(baseline_counts, (1, 0, 1));
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 10\n",
+    )
+    .unwrap();
+    let (land_out, land_spans) = repo.ok_profiled(&repo.root, &["land", "-m", "warm human land"]);
+    assert!(land_out.contains("-> F1"), "{land_out}");
+    assert_eq!(
+        workspace_load_counts(&land_spans),
+        (0, 0),
+        "warm-service ket land must open 0 workspaces in CLI: {land_spans:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&repo.daemon_metrics()),
+        baseline_counts,
+        "warm-service ket land must trigger 0 daemon reloads"
+    );
+
+    let (sync_local_out, sync_local_spans) = repo.ok_profiled(&repo.root, &["sync", "--local"]);
+    assert!(sync_local_out.contains("-> F1"), "{sync_local_out}");
+    assert_eq!(workspace_load_counts(&sync_local_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    let agent_lens = repo.lenses_root.join("warm-agent");
+    let (spawn_out, spawn_spans) = repo.ok_profiled(
+        &repo.root,
+        &[
+            "lens",
+            "spawn",
+            "warm-agent",
+            agent_lens.to_str().unwrap(),
+            "--modules",
+            "pricing",
+            "--goal",
+            "goal-warm",
+            "--session",
+            "sess-warm",
+            "--json",
+        ],
+    );
+    let spawn_json: Value = serde_json::from_str(&spawn_out).unwrap();
+    assert_eq!(spawn_json["ok"], true);
+    assert_eq!(spawn_json["goalId"], "goal-warm");
+    assert_eq!(spawn_json["sessionId"], "sess-warm");
+    let agent_key_file = spawn_json["keyFile"].as_str().unwrap().to_owned();
+    let agent_cert_file = spawn_json["certFile"].as_str().unwrap().to_owned();
+    assert_eq!(
+        workspace_load_counts(&spawn_spans),
+        (0, 0),
+        "warm-service ket lens spawn must open 0 workspaces in CLI: {spawn_spans:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&repo.daemon_metrics()),
+        baseline_counts,
+        "warm-service ket lens spawn must trigger 0 daemon reloads"
+    );
+
+    fs::write(
+        agent_lens.join("pricing.py"),
+        "def price(x):\n    return x + 11\n",
+    )
+    .unwrap();
+    let (agent_land_out, agent_land_spans) =
+        repo.ok_profiled(&agent_lens, &["land", "-m", "warm agent land"]);
+    assert!(agent_land_out.contains("-> F2"), "{agent_land_out}");
+    assert_eq!(workspace_load_counts(&agent_land_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    fs::write(
+        agent_lens.join("pricing.py"),
+        "def price(x):\n    return x + 12\n",
+    )
+    .unwrap();
+    let (explicit_cred_out, explicit_cred_spans) = repo.ok_profiled(
+        &agent_lens,
+        &[
+            "land",
+            "-m",
+            "warm explicit cred land",
+            "--key-file",
+            &agent_key_file,
+            "--cert-file",
+            &agent_cert_file,
+        ],
+    );
+    assert!(explicit_cred_out.contains("-> F3"), "{explicit_cred_out}");
+    assert_eq!(workspace_load_counts(&explicit_cred_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    let (push_out, push_spans) = repo.ok_profiled(&repo.root, &["sync", "--json"]);
+    let push_json: Value = serde_json::from_str(&push_out).unwrap();
+    assert_eq!(push_json["frontier"], "F3", "{push_json}");
+    assert_eq!(push_json["pushed_entries"], 3, "{push_json}");
+    assert_eq!(
+        workspace_load_counts(&push_spans),
+        (0, 0),
+        "warm-service bare remote ket sync must open 0 workspaces in CLI: {push_spans:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&repo.daemon_metrics()),
+        baseline_counts,
+        "warm-service remote ket sync must trigger 0 daemon reloads"
+    );
+
+    fs::write(
+        peer_dir.join("peer_note.py"),
+        "def peer_fn():\n    return 42\n",
+    )
+    .unwrap();
+    assert!(Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&peer_dir)
+        .env("KET_HOME", &peer_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args(["land", "-m", "peer change"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&peer_dir)
+        .env("KET_HOME", &peer_home)
+        .env_remove("KET_SIGNING_KEY")
+        .args(["sync", "--trusted-ca", alice_pub.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let (pull_out, pull_spans) = repo.ok_profiled(
+        &repo.root,
+        &[
+            "sync",
+            "--remote",
+            "origin",
+            "--trusted-key",
+            bob_pub.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let pull_json: Value = serde_json::from_str(&pull_out).unwrap();
+    assert_eq!(pull_json["frontier"], "F4", "{pull_json}");
+    assert_eq!(pull_json["new_entries"], 1, "{pull_json}");
+    assert_eq!(workspace_load_counts(&pull_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    let (watch_once_out, watch_once_spans) = repo.ok_profiled(&agent_lens, &["watch", "--once"]);
+    assert!(watch_once_out.contains("Frontier F4"), "{watch_once_out}");
+    assert_eq!(workspace_load_counts(&watch_once_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    let (watch_sync_out, watch_sync_spans) =
+        repo.ok_profiled(&agent_lens, &["watch", "--once", "--sync"]);
+    assert!(watch_sync_out.contains("Synced F4"), "{watch_sync_out}");
+    assert_eq!(workspace_load_counts(&watch_sync_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), baseline_counts);
+
+    let dormant_deadline = Instant::now() + Duration::from_secs(10);
+    let mut dormant = false;
+    while Instant::now() < dormant_deadline {
+        if repo.daemon_metrics()["workspaceLifecycle"]["state"] == "dormant" {
+            dormant = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    assert!(dormant, "managed daemon should transition to dormant");
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 15\n",
+    )
+    .unwrap();
+    let (wake_land_out, wake_land_spans) =
+        repo.ok_profiled(&repo.root, &["land", "-m", "wake land"]);
+    assert!(wake_land_out.contains("-> F5"), "{wake_land_out}");
+    assert_eq!(
+        workspace_load_counts(&wake_land_spans),
+        (0, 0),
+        "dormant-wake ket land must open 0 workspaces in CLI: {wake_land_spans:?}"
+    );
+    let after_wake = repo.daemon_metrics();
+    assert_eq!(after_wake["workspaceLifecycle"]["wakeCount"], 1);
+    assert_eq!(
+        daemon_open_counts(&after_wake),
+        (2, 0, 2),
+        "dormant wake must perform exactly 1 daemon reopen and 0 disk-revision reloads"
+    );
+
+    let (_, post_wake_sync_spans) = repo.ok_profiled(&repo.root, &["sync", "--local"]);
+    assert_eq!(workspace_load_counts(&post_wake_sync_spans), (0, 0));
+    assert_eq!(daemon_open_counts(&repo.daemon_metrics()), (2, 0, 2));
+}
+
+#[test]
+fn warm_service_preserves_stale_revision_checks_and_sandbox_policy() {
+    let repo = DisposableRepo::new();
+    let shared = Arc::new(Mutex::new(repo.server()));
+    let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+
+    fs::write(
+        repo.root.join("pricing.py"),
+        "def price(x):\n    return x + 20\n",
+    )
+    .unwrap();
+    let sandbox_out = repo.run_profiled(
+        &repo.root,
+        &[
+            "land",
+            "--unsafe-unsandboxed-witnesses",
+            "-m",
+            "attempt sandbox bypass",
+        ],
+    );
+    assert!(
+        !sandbox_out.status.success(),
+        "explicit --unsafe-unsandboxed-witnesses must fail closed against a sandboxed daemon"
+    );
+    let stderr = String::from_utf8_lossy(&sandbox_out.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("sandboxed witnesses"),
+        "expected sandbox policy rejection, got: {stderr}"
+    );
+    assert_eq!(
+        workspace_load_counts(&parse_profile_spans(&sandbox_out.stderr)),
+        (0, 0),
+        "sandbox policy rejection must not open a local workspace"
+    );
+
+    let client = DaemonClient::discover(&repo.root).unwrap().unwrap();
+    let ctx_before = client.workspace_context().unwrap();
+    assert_eq!(ctx_before.frontier, "F0");
+
+    let prepared = client
+        .prepare_lens_land(&DaemonLandPrepareRequest {
+            work_dir: repo.root.clone(),
+            actor_id: "alice".into(),
+            intent: "prepared at F0".into(),
+            correlation: ket_core::PatchCorrelation::default(),
+        })
+        .unwrap();
+    let mut stale_patch = prepared.batches[0].unsigned_patch.clone().unwrap();
+    let signer = repo.server().local_signer().unwrap();
+    ket_crypto::sign_patch(&mut stale_patch, &signer).unwrap();
+
+    let (ok_land, ok_spans) = repo.ok_profiled(&repo.root, &["land", "-m", "advance to F1"]);
+    assert!(ok_land.contains("-> F1"), "{ok_land}");
+    assert_eq!(workspace_load_counts(&ok_spans), (0, 0));
+
+    let stale_land_err = client.land_with_cert(&stale_patch, None).unwrap_err();
+    assert!(
+        stale_land_err.contains("Stale or invalid lens patch"),
+        "stale patch must be rejected: {stale_land_err}"
+    );
+
+    let stale_sync_err = client
+        .sync_worktree(&DaemonSyncWorktreeRequest {
+            work_dir: repo.root.clone(),
+            expected_revision: Some(ctx_before.revision),
+            only_if_behind: false,
+            refresh_conflicts: false,
+            ensure_in_place: true,
+        })
+        .unwrap_err();
+    assert!(
+        stale_sync_err.contains("Workspace advanced during sync"),
+        "stale sync revision must be rejected: {stale_sync_err}"
+    );
+
+    daemon.stop();
+}
+
+#[test]
+fn active_owner_rpc_failure_never_replays_mutations_locally() {
+    let repo = DisposableRepo::new();
+    let fs_remote = repo.root.parent().unwrap().join("fault-remote");
+    repo.ok_profiled(
+        &repo.root,
+        &["remote", "add", "origin", fs_remote.to_str().unwrap()],
+    );
+
+    let real_ctx = {
+        let shared = Arc::new(Mutex::new(repo.server()));
+        let mut d = KetHttpDaemon::start(shared, 0).unwrap();
+        let c = DaemonClient::discover(&repo.root).unwrap().unwrap();
+        let ctx = c.workspace_context().unwrap();
+        fs::write(
+            repo.root.join("pricing.py"),
+            "def price(x):\n    return x + 88\n",
+        )
+        .unwrap();
+        let prepared = c
+            .prepare_lens_land(&DaemonLandPrepareRequest {
+                work_dir: repo.root.clone(),
+                actor_id: "alice".into(),
+                intent: "fault-injected land".into(),
+                correlation: ket_core::PatchCorrelation::default(),
+            })
+            .unwrap();
+        d.stop();
+        (ctx, prepared)
+    };
+    let (ctx_json, prepared_json) = (
+        serde_json::to_string(&Ok::<_, String>(real_ctx.0)).unwrap(),
+        serde_json::to_string(&Ok::<_, String>(real_ctx.1)).unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let fail_context = Arc::new(AtomicBool::new(false));
+    let fail_context_flag = Arc::clone(&fail_context);
+    let hit_counts: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let hit_counts_srv = Arc::clone(&hit_counts);
+    let land_hits = Arc::new(AtomicUsize::new(0));
+    let land_hits_srv = Arc::clone(&land_hits);
+
+    let handle = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 65536];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    *hit_counts_srv
+                        .lock()
+                        .unwrap()
+                        .entry(path.clone())
+                        .or_insert(0) += 1;
+                    let response = match path.as_str() {
+                        "/api/daemon/ping" => {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        }
+                        "/api/workspace/context" if !fail_context_flag.load(Ordering::Relaxed) => {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                ctx_json.len(),
+                                ctx_json
+                            )
+                        }
+                        "/api/lens/land/prepare" => {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                prepared_json.len(),
+                                prepared_json
+                            )
+                        }
+                        "/api/lens/land" => {
+                            land_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        }
+                        _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned(),
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let daemon_lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(repo.root.join(".ket/daemon.lock"))
+        .unwrap();
+    daemon_lock.lock().unwrap();
+    fs::write(
+        repo.root.join(".ket/daemon.json"),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "addr": addr,
+            "token": "fault-inject-token",
+            "pid": std::process::id(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let spawn_target = repo.lenses_root.join("fault-spawn");
+    for args in [
+        &["land", "-m", "fault-injected land"][..],
+        &["sync", "--local"][..],
+        &["sync", "--remote", "origin"][..],
+        &["lens", "spawn", "fault-agent", spawn_target.to_str().unwrap()][..],
+        &["watch", "--once", "--sync"][..],
+    ] {
+        let out = repo.run_profiled(&repo.root, args);
+        assert!(
+            !out.status.success(),
+            "ket {args:?} must fail when active daemon RPC fails"
+        );
+        let spans = parse_profile_spans(&out.stderr);
+        assert_eq!(
+            workspace_load_counts(&spans),
+            (0, 0),
+            "ket {args:?} must never fall back to opening KetWorkspaceServer on active daemon RPC failure: {spans:?}"
+        );
+    }
+
+    fail_context.store(true, Ordering::Relaxed);
+    let watch_out = repo.run_profiled(&repo.root, &["watch", "--once"]);
+    assert!(!watch_out.status.success());
+    assert_eq!(
+        workspace_load_counts(&parse_profile_spans(&watch_out.stderr)),
+        (0, 0),
+        "ket watch --once must never fall back to local open when active daemon context RPC fails"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    drop(daemon_lock);
+    let _ = fs::remove_file(repo.root.join(".ket/daemon.json"));
+
+    let hits = hit_counts.lock().unwrap();
+    assert_eq!(
+        land_hits.load(Ordering::SeqCst),
+        1,
+        "POST /api/lens/land must be attempted exactly once with no replay"
+    );
+    assert_eq!(hits.get("/api/lens/sync-worktree").copied().unwrap_or(0), 2);
+    assert_eq!(hits.get("/api/remote/sync").copied().unwrap_or(0), 1);
+    assert_eq!(hits.get("/api/lens/spawn").copied().unwrap_or(0), 1);
+
+    assert_eq!(repo.server().repo.frontier_id(), "F0");
+    assert!(!fs_remote.exists());
+    assert!(!spawn_target.exists());
+}
+
+#[test]
+fn warm_service_clean_auto_merge_land_uses_zero_cli_opens() {
+    let repo = DisposableRepo::new();
+    repo.ok_profiled(&repo.root, &["daemon", "start"]);
+
+    let lens_a = repo.lenses_root.join("merge-a");
+    let lens_b = repo.lenses_root.join("merge-b");
+    let (_, first_spawn_spans) = repo.ok_profiled(
+        &repo.root,
+        &["lens", "spawn", "agent-a", lens_a.to_str().unwrap()],
+    );
+    let (_, second_spawn_spans) = repo.ok_profiled(
+        &repo.root,
+        &["lens", "spawn", "agent-b", lens_b.to_str().unwrap()],
+    );
+    assert_eq!(workspace_load_counts(&first_spawn_spans), (0, 0));
+    assert_eq!(workspace_load_counts(&second_spawn_spans), (0, 0));
+
+    let before_counts = daemon_open_counts(&repo.daemon_metrics());
+    assert_eq!(before_counts, (1, 0, 1));
+
+    fs::write(
+        lens_a.join("notes.txt"),
+        "line1-from-a\nline2\nline3\nline4\n",
+    )
+    .unwrap();
+    let (land_a, spans_a) = repo.ok_profiled(&lens_a, &["land", "-m", "edit top line"]);
+    assert!(land_a.contains("-> F1"), "{land_a}");
+    assert_eq!(workspace_load_counts(&spans_a), (0, 0));
+
+    fs::write(
+        lens_b.join("notes.txt"),
+        "line1\nline2\nline3\nline4-from-b\n",
+    )
+    .unwrap();
+    let (land_b, spans_b) = repo.ok_profiled(&lens_b, &["land", "-m", "edit bottom line"]);
+    assert!(land_b.contains("-> F"), "{land_b}");
+    assert_eq!(
+        workspace_load_counts(&spans_b),
+        (0, 0),
+        "clean auto-merge land through warm daemon must open 0 workspaces in CLI: {spans_b:?}"
+    );
+    assert_eq!(
+        daemon_open_counts(&repo.daemon_metrics()),
+        before_counts,
+        "clean auto-merge land through warm daemon must trigger 0 daemon reloads"
+    );
+
+    let merged = fs::read_to_string(lens_b.join("notes.txt")).unwrap();
+    assert!(merged.contains("line1-from-a"), "{merged}");
+    assert!(merged.contains("line4-from-b"), "{merged}");
+    let manifest = LocalLensManifest::load(&lens_b).unwrap();
+    assert_ne!(manifest.base_frontier, "F0");
+}

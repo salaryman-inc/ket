@@ -8,6 +8,7 @@ use ket_crypto::{
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -468,6 +469,56 @@ pub(super) fn init_signer(
             Ok((canonical_key, key_id, key))
         }
     }
+}
+
+/// Resolve and validate the local ML-DSA-87 signing key for a workspace without
+/// constructing a full [`KetWorkspaceServer`].
+pub fn resolve_local_signer(
+    store_root: &Path,
+    key_id: Option<&str>,
+    key_home: Option<&Path>,
+    revoked_actors: &BTreeSet<String>,
+    enrolled_actors: &BTreeSet<String>,
+    public_keys: &BTreeMap<String, String>,
+) -> Result<ActorKeyPair, String> {
+    let path = if let Some(home) = key_home {
+        let dir = key_dir(store_root, key_id, Some(home), false)?;
+        if let Some(found) = find_bucket_key(&dir)? {
+            found
+        } else if let Some(legacy) = find_bucket_key(&store_root.join(".ket"))? {
+            legacy
+        } else {
+            dir.join(SIGNER_KEY_FILE)
+        }
+    } else if let Some(path) = env::var_os("KET_SIGNING_KEY") {
+        PathBuf::from(path)
+    } else {
+        let dir = key_dir(store_root, key_id, None, false)?;
+        if let Some(found) = find_bucket_key(&dir)? {
+            found
+        } else if let Some(legacy) = find_bucket_key(&store_root.join(".ket"))? {
+            legacy
+        } else {
+            dir.join(SIGNER_KEY_FILE)
+        }
+    };
+    let raw = fs::read(&path).map_err(|e| {
+        format!(
+            "Cannot read local signing key at {}. If this checkout was moved, run `ket actor reconnect-key` or set KET_SIGNING_KEY: {e}",
+            path.display()
+        )
+    })?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
+    if revoked_actors.contains(&key.actor_id)
+        || !enrolled_actors.contains(&key.actor_id)
+        || key.private_key_b64.is_none()
+        || public_keys
+            .get(&key.actor_id)
+            .is_none_or(|registered| registered != &key.public_key_b64)
+    {
+        return Err("Local key does not match an active enrolled principal".into());
+    }
+    Ok(key)
 }
 
 impl KetWorkspaceServer {
