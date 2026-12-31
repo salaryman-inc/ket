@@ -4495,12 +4495,15 @@ pub fn spawn_managed_child(
         let proc = launch.spawn_in_job(&job)?;
         drop(stdin_read);
         drop(stderr_write);
-        let stderr_reader = Some(BoundedPipeReader::spawn(stderr_read, max_stderr_bytes));
+        let stderr_reader = Some(BoundedPipeReader::spawn(
+            std::fs::File::from(stderr_read),
+            max_stderr_bytes,
+        ));
         Ok(ManagedChild {
             inner: ManagedChildInner::Windows {
                 proc,
                 job: Some(job),
-                stdin: Some(stdin_write),
+                stdin: Some(stdin_write.into()),
             },
             stderr_reader,
             reaped: false,
@@ -4571,7 +4574,11 @@ impl ManagedChild {
                                 stderr_truncated: captured.is_some_and(|c| c.truncated),
                             });
                         }
-                        Ok(win_custody::WaitOutcome::Timeout) => {}
+                        Ok(win_custody::WaitOutcome::TimedOut) => {}
+                        Ok(win_custody::WaitOutcome::Abandoned) => {
+                            self.terminate_and_reap();
+                            return Err("Wait for managed child was abandoned".into());
+                        }
                         Err(e) => {
                             self.terminate_and_reap();
                             return Err(format!("Wait for managed child: {e}"));
