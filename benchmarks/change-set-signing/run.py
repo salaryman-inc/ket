@@ -99,8 +99,11 @@ def main(argv: list[str] | None = None) -> int:
         bundle["environment"]["ket_bin_sha256"] = _sha256_file(ket_bin)
         bench_json_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
 
-        if args.require_release_pinned and bundle["environment"].get("debug assertions") == "true":
-            sys.stderr.write("Refusing debug build under --require-release-pinned\n")
+        if args.require_release_pinned and (
+            bundle["environment"].get("debug assertions") != "false"
+            or not bundle["environment"].get("pinned rust worker sha512")
+        ):
+            sys.stderr.write("Refusing debug or unpinned build under --require-release-pinned\n")
             return 1
 
         evaluation = validate_and_evaluate(bundle)

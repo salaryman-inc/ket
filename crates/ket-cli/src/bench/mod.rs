@@ -330,6 +330,9 @@ impl Options {
                     .map_or_else(|_| "unknown".into(), |n| n.get().to_string()),
             );
         }
+        if self.suite == Suite::ChangeSetSigning && !cfg!(debug_assertions) {
+            environment.insert("pinned rust worker sha512", ket_lang::official::bundled_digest("rs")?);
+        }
         if self.suite == Suite::Projection {
             environment.insert("workers pinned", (!cfg!(debug_assertions)).to_string());
             if let Ok(digest) = ket_lang::official::bundled_digest("rs") {

@@ -459,7 +459,7 @@ def render_markdown(bundle: dict[str, Any], evaluation: dict[str, Any] | None = 
             f"- **[MEASURED] Singleton (`k=1`) post-compaction bytes:** per-patch `{sbe['singleton_per_patch_post_compact_bytes']} B` vs change-set `{sbe['singleton_change_set_post_compact_bytes']} B` (`{sbe['singleton_overhead_bytes']:+d} B`, `{sbe['singleton_overhead_percent']:+.2f}%`)",
             f"- **[MEASURED] Singleton (`k=1`) latency delta:** signing `{sbe['singleton_signing_overhead_us']:+.1f} µs`, cold verify `{sbe['singleton_cold_verify_overhead_us']:+.1f} µs`",
             f"- **[MEASURED] Lowest tested `k` with net storage savings:** `{sbe['measured_break_even_patches_per_landing']}`",
-            f"- **[MODELED] Break-even formula (`{sbe['modeled_break_even_formula']}`):** `k* = {sbe['modeled_break_even_patches_exact']:.3f}` patches/landing (any landing with `k >= 2` patches wins)",
+            f"- **[MODELED] Break-even formula (`{sbe['modeled_break_even_formula']}`):** `k* = {sbe['modeled_break_even_patches_exact']:.3f}` patches/landing",
             f"- **[MODELED] Workload break-even multi-patch share:** `{sbe['modeled_break_even_multi_patch_share_at_k2'] * 100.0:.2f}%` when multi-patch landings average `k=2`; `{sbe['modeled_break_even_multi_patch_share_at_k5'] * 100.0:.2f}%` when multi-patch landings average `k=5`",
             "",
             "## [MEASURED] Agent Workflows (Privacy-Preserving Distributions, Representative Fixtures)",
@@ -491,7 +491,7 @@ def render_markdown(bundle: dict[str, Any], evaluation: dict[str, Any] | None = 
     if details["execution_modes"]:
         lines.extend(
             [
-                "| Mode | Patches emitted | Fresh land (ms) | Check (ms) | Reused land (ms) | `#402` evidence status | `#402` reuse delta (ms) | Signing PP vs CS (µs) | Signing delta (µs) | Storage delta (B) |",
+                "| Mode | Patches emitted | Fresh land (ms) | Check (ms) | Land after check (ms) | `#402` evidence status | Fresh minus checked land (ms) | Signing PP vs CS (µs) | Signing delta (µs) | Storage delta (B) |",
                 "| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |",
             ]
         )

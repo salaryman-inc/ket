@@ -187,16 +187,19 @@ impl EncodingAssumptions {
 /// in ascending lexicographic UTF-8/ASCII order and emits compact UTF-8 JSON without whitespace.
 pub(super) fn to_jcs_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let raw = serde_json::to_value(value).map_err(|e| format!("JCS value conversion failed: {e}"))?;
-    let sorted = sort_json_value(raw);
+    let sorted = sort_json_value(raw)?;
     serde_json::to_vec(&sorted).map_err(|e| format!("JCS serialization failed: {e}"))
 }
 
-fn sort_json_value(value: Value) -> Value {
-    match value {
+fn sort_json_value(value: Value) -> Result<Value, String> {
+    Ok(match value {
         Value::Object(map) => {
             let mut ordered = BTreeMap::new();
             for (k, v) in map {
-                ordered.insert(k, sort_json_value(v));
+                if !k.is_ascii() {
+                    return Err("JCS-Ket-v1 requires ASCII keys".into());
+                }
+                ordered.insert(k, sort_json_value(v)?);
             }
             let mut out = Map::with_capacity(ordered.len());
             for (k, v) in ordered {
@@ -204,9 +207,16 @@ fn sort_json_value(value: Value) -> Value {
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.into_iter().map(sort_json_value).collect()),
+        Value::Array(items) => Value::Array(
+            items.into_iter().map(sort_json_value).collect::<Result<_, _>>()?,
+        ),
+        Value::Number(ref n)
+            if n.as_i64().is_none_or(|i| i.unsigned_abs() > 9_007_199_254_740_991) =>
+        {
+            return Err("JCS-Ket-v1 requires safe integers".into());
+        }
         other => other,
-    }
+    })
 }
 
 fn domain_prefixed_jcs<T: Serialize>(domain_tag: &[u8], value: &T) -> Result<Vec<u8>, String> {
@@ -2097,4 +2107,14 @@ pub(super) fn verify_selective_revert_and_excision(
         tamper_fail_closed_ok: archive_tamper_rejected && env_tamper_rejected && proof_tamper_rejected,
         spec_v1_vectors_aligned_ok,
     })
+}
+
+#[test]
+fn jcs_enforces_protocol_numeric_bounds_in_nested_fields() {
+    for value in [9_007_199_254_740_992_i64, -9_007_199_254_740_992, i64::MIN] {
+        assert!(to_jcs_bytes(&serde_json::json!({"items": [value]})).is_err());
+    }
+    assert!(to_jcs_bytes(&u64::MAX).is_err());
+    assert!(to_jcs_bytes(&1.5).is_err());
+    assert!(to_jcs_bytes(&[-9_007_199_254_740_991_i64, 9_007_199_254_740_991]).is_ok());
 }
