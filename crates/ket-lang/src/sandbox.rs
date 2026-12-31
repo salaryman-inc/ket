@@ -4183,222 +4183,6 @@ mod win_impl {
 #[cfg(windows)]
 use win_impl::{execute_windows, probe_windows};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn closed_worker_input_reports_exit_status_and_stderr() {
-        let dir = tempfile::tempdir().unwrap();
-        let timeout = Duration::from_secs(5);
-        let mut policy = SandboxPolicy::for_timeout(timeout).with_unsafe_allow_unsandboxed(true);
-        policy.force_unavailable_for_test = true;
-        let mut worker = spawn_sandboxed_interactive(
-            "/bin/sh",
-            &["-c", "exec 0<&-; echo worker-failed >&2; exit 23"],
-            dir.path(),
-            &policy,
-        )
-        .unwrap();
-        let SandboxedChildInner::Unix { child, killed } = &mut worker.inner;
-        assert_eq!(child.wait().unwrap().code(), Some(23));
-        *killed = true;
-        let error = worker.exchange("request".into(), timeout).unwrap_err();
-        assert!(error.contains("exit code 23") && error.contains("worker-failed"), "{error}");
-    }
-
-    #[test]
-    fn missing_input_is_an_ordinary_failure() {
-        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/.tmpxIkMlp/signer-key.json'\n";
-        let lower = stderr.to_ascii_lowercase();
-        assert!(!is_network_blocked_error(&lower));
-        assert!(!is_filesystem_blocked_error(&lower));
-    }
-
-    #[test]
-    fn dns_enotfound_token_is_network_blocked() {
-        let node_err = "Error: getaddrinfo ENOTFOUND example.com".to_ascii_lowercase();
-        assert!(is_network_blocked_error(&node_err));
-        assert!(!is_filesystem_blocked_error(&node_err));
-
-        let code_err = "request failed with code: 'ENOTFOUND'".to_ascii_lowercase();
-        assert!(is_network_blocked_error(&code_err));
-        assert!(!is_filesystem_blocked_error(&code_err));
-    }
-
-    #[test]
-    fn safe_cargo_mount_paths_excludes_credentials_and_top_level_cargo_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cargo_home = tmp.path().join(".cargo");
-        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
-        std::fs::create_dir_all(cargo_home.join("registry")).unwrap();
-        std::fs::create_dir_all(cargo_home.join("git")).unwrap();
-        std::fs::write(cargo_home.join("credentials.toml"), "token = 'secret'").unwrap();
-        std::fs::write(cargo_home.join("credentials"), "token = 'secret'").unwrap();
-        std::fs::write(cargo_home.join("config.toml"), "[build]\n").unwrap();
-
-        let paths = safe_cargo_mount_paths(&cargo_home);
-        assert!(paths.contains(&cargo_home.join("bin")));
-        assert!(paths.contains(&cargo_home.join("registry")));
-        assert!(paths.contains(&cargo_home.join("git")));
-        assert!(!paths.contains(&cargo_home));
-        assert!(!paths.contains(&cargo_home.join("credentials.toml")));
-        assert!(!paths.contains(&cargo_home.join("credentials")));
-        assert!(!paths.contains(&cargo_home.join("config.toml")));
-    }
-
-    #[test]
-    fn safe_toolchain_root_never_returns_home_or_cargo_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join("bin")).unwrap();
-        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
-        std::fs::create_dir_all(home.join(".nvm/versions/node/bin")).unwrap();
-
-        let direct_in_home = home.join("mytool");
-        assert_eq!(safe_toolchain_root(&direct_in_home, Some(&home)), None);
-
-        let home_bin_tool = home.join("bin/mytool");
-        assert_eq!(
-            safe_toolchain_root(&home_bin_tool, Some(&home)),
-            Some(home.join("bin"))
-        );
-
-        let cargo_bin_rustc = home.join(".cargo/bin/rustc");
-        assert_eq!(
-            safe_toolchain_root(&cargo_bin_rustc, Some(&home)),
-            Some(home.join(".cargo/bin"))
-        );
-
-        let cargo_root_tool = home.join(".cargo/tool");
-        assert_eq!(safe_toolchain_root(&cargo_root_tool, Some(&home)), None);
-
-        let nvm_node = home.join(".nvm/versions/node/bin/node");
-        assert_eq!(
-            safe_toolchain_root(&nvm_node, Some(&home)),
-            Some(home.join(".nvm/versions/node"))
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_scrubbed_env_bounds_glibc_malloc_arenas_and_allows_override() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut default_cmd = Command::new("/bin/true");
-        apply_scrubbed_env(&mut default_cmd, "/bin/true", dir.path(), &[]);
-        let default_arena = default_cmd
-            .get_envs()
-            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
-            .and_then(|(_, v)| v)
-            .and_then(OsStr::to_str);
-        assert_eq!(default_arena, Some(DEFAULT_LINUX_MALLOC_ARENA_MAX));
-
-        let mut override_cmd = Command::new("/bin/true");
-        apply_scrubbed_env(
-            &mut override_cmd,
-            "/bin/true",
-            dir.path(),
-            &[("MALLOC_ARENA_MAX".to_string(), "4".to_string())],
-        );
-        let override_arena = override_cmd
-            .get_envs()
-            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
-            .and_then(|(_, v)| v)
-            .and_then(OsStr::to_str);
-        assert_eq!(override_arena, Some("4"));
-    }
-
-    #[test]
-    fn linux_inner_command_applies_prlimit_ulimit_or_passthrough_accurately() {
-        let policy = SandboxPolicy::for_timeout(Duration::from_secs(7))
-            .with_max_memory_bytes(128 * 1024 * 1024)
-            .with_max_processes(64)
-            .with_max_cpu_secs(15);
-
-        let prlimit_cmd = build_linux_inner_command(
-            LinuxResourceLimiter::Prlimit,
-            "python3",
-            &["-c", "print(1)"],
-            &policy,
-            false,
-        );
-        assert_eq!(prlimit_cmd[0], "prlimit");
-        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--data=")));
-        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--as=")));
-        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--nproc=")));
-        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--cpu=")));
-        assert_eq!(&prlimit_cmd[prlimit_cmd.len() - 3..], ["python3", "-c", "print(1)"]);
-
-        let ulimit_cmd = build_linux_inner_command(
-            LinuxResourceLimiter::Ulimit,
-            "python3",
-            &["-c", "print(1)"],
-            &policy,
-            false,
-        );
-        assert_eq!(ulimit_cmd[0], "/bin/sh");
-        assert_eq!(ulimit_cmd[1], "-c");
-        assert!(ulimit_cmd[2].contains("ulimit -d "));
-        assert!(ulimit_cmd[2].contains("ulimit -v "));
-        assert!(ulimit_cmd[2].contains("ulimit -t "));
-        assert!(ulimit_cmd[2].contains("ulimit -u "));
-        assert!(ulimit_cmd[2].contains("ulimit -p "));
-        assert!(ulimit_cmd[2].contains("exec \"$@\""));
-        assert_eq!(&ulimit_cmd[3..], ["--", "python3", "-c", "print(1)"]);
-
-        let none_cmd = build_linux_inner_command(
-            LinuxResourceLimiter::None,
-            "python3",
-            &["-c", "print(1)"],
-            &policy,
-            false,
-        );
-        assert_eq!(none_cmd, vec!["python3", "-c", "print(1)"]);
-    }
-
-    #[test]
-    fn windows_workspace_profile_name_is_scoped_per_workspace_and_network_mode() {
-        let dir_a = tempfile::tempdir().unwrap();
-        let dir_b = tempfile::tempdir().unwrap();
-
-        let nonet_a1 = windows_workspace_profile_name(dir_a.path(), false);
-        let nonet_a2 = windows_workspace_profile_name(dir_a.path(), false);
-        let net_a = windows_workspace_profile_name(dir_a.path(), true);
-        let nonet_b = windows_workspace_profile_name(dir_b.path(), false);
-
-        assert_eq!(nonet_a1, nonet_a2);
-        assert_ne!(nonet_a1, nonet_b, "distinct workspaces must use distinct AppContainer SIDs");
-        assert_ne!(nonet_a1, net_a, "network and non-network profiles must use distinct SIDs");
-        for name in [&nonet_a1, &net_a, &nonet_b] {
-            let utf16_len = name.encode_utf16().count();
-            assert!(
-                (1..=64).contains(&utf16_len),
-                "AppContainer profile name exceeds 64 UTF-16 code units: {name} ({utf16_len})"
-            );
-            assert!(name.starts_with("ket.ws.v2."));
-        }
-    }
-
-    #[test]
-    fn bounded_pipe_reader_caps_buffer_and_drains_excess_bytes() {
-        let payload = vec![b'A'; 512 * 1024];
-        let cursor = std::io::Cursor::new(payload.clone());
-        let reader = BoundedPipeReader::spawn(cursor, 16 * 1024);
-        let out = reader.finish(Duration::from_secs(2));
-        assert!(out.truncated);
-        assert_eq!(out.text.len(), 16 * 1024);
-        assert_eq!(out.total_bytes, payload.len() as u64);
-
-        let small = std::io::Cursor::new(b"hello world".to_vec());
-        let small_reader = BoundedPipeReader::spawn(small, 16 * 1024);
-        let small_out = small_reader.finish(Duration::from_secs(2));
-        assert!(!small_out.truncated);
-        assert_eq!(small_out.text, "hello world");
-        assert_eq!(small_out.total_bytes, 11);
-    }
-}
-
 /// Output captured from a short-lived managed child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedChildOutput {
@@ -4629,3 +4413,219 @@ impl Drop for ManagedChild {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod recipe;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_worker_input_reports_exit_status_and_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(5);
+        let mut policy = SandboxPolicy::for_timeout(timeout).with_unsafe_allow_unsandboxed(true);
+        policy.force_unavailable_for_test = true;
+        let mut worker = spawn_sandboxed_interactive(
+            "/bin/sh",
+            &["-c", "exec 0<&-; echo worker-failed >&2; exit 23"],
+            dir.path(),
+            &policy,
+        )
+        .unwrap();
+        let SandboxedChildInner::Unix { child, killed } = &mut worker.inner;
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        *killed = true;
+        let error = worker.exchange("request".into(), timeout).unwrap_err();
+        assert!(error.contains("exit code 23") && error.contains("worker-failed"), "{error}");
+    }
+
+    #[test]
+    fn missing_input_is_an_ordinary_failure() {
+        let stderr = "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/.tmpxIkMlp/signer-key.json'\n";
+        let lower = stderr.to_ascii_lowercase();
+        assert!(!is_network_blocked_error(&lower));
+        assert!(!is_filesystem_blocked_error(&lower));
+    }
+
+    #[test]
+    fn dns_enotfound_token_is_network_blocked() {
+        let node_err = "Error: getaddrinfo ENOTFOUND example.com".to_ascii_lowercase();
+        assert!(is_network_blocked_error(&node_err));
+        assert!(!is_filesystem_blocked_error(&node_err));
+
+        let code_err = "request failed with code: 'ENOTFOUND'".to_ascii_lowercase();
+        assert!(is_network_blocked_error(&code_err));
+        assert!(!is_filesystem_blocked_error(&code_err));
+    }
+
+    #[test]
+    fn safe_cargo_mount_paths_excludes_credentials_and_top_level_cargo_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join(".cargo");
+        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        std::fs::create_dir_all(cargo_home.join("registry")).unwrap();
+        std::fs::create_dir_all(cargo_home.join("git")).unwrap();
+        std::fs::write(cargo_home.join("credentials.toml"), "token = 'secret'").unwrap();
+        std::fs::write(cargo_home.join("credentials"), "token = 'secret'").unwrap();
+        std::fs::write(cargo_home.join("config.toml"), "[build]\n").unwrap();
+
+        let paths = safe_cargo_mount_paths(&cargo_home);
+        assert!(paths.contains(&cargo_home.join("bin")));
+        assert!(paths.contains(&cargo_home.join("registry")));
+        assert!(paths.contains(&cargo_home.join("git")));
+        assert!(!paths.contains(&cargo_home));
+        assert!(!paths.contains(&cargo_home.join("credentials.toml")));
+        assert!(!paths.contains(&cargo_home.join("credentials")));
+        assert!(!paths.contains(&cargo_home.join("config.toml")));
+    }
+
+    #[test]
+    fn safe_toolchain_root_never_returns_home_or_cargo_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::create_dir_all(home.join(".nvm/versions/node/bin")).unwrap();
+
+        let direct_in_home = home.join("mytool");
+        assert_eq!(safe_toolchain_root(&direct_in_home, Some(&home)), None);
+
+        let home_bin_tool = home.join("bin/mytool");
+        assert_eq!(
+            safe_toolchain_root(&home_bin_tool, Some(&home)),
+            Some(home.join("bin"))
+        );
+
+        let cargo_bin_rustc = home.join(".cargo/bin/rustc");
+        assert_eq!(
+            safe_toolchain_root(&cargo_bin_rustc, Some(&home)),
+            Some(home.join(".cargo/bin"))
+        );
+
+        let cargo_root_tool = home.join(".cargo/tool");
+        assert_eq!(safe_toolchain_root(&cargo_root_tool, Some(&home)), None);
+
+        let nvm_node = home.join(".nvm/versions/node/bin/node");
+        assert_eq!(
+            safe_toolchain_root(&nvm_node, Some(&home)),
+            Some(home.join(".nvm/versions/node"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_scrubbed_env_bounds_glibc_malloc_arenas_and_allows_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut default_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(&mut default_cmd, "/bin/true", dir.path(), &[]);
+        let default_arena = default_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(default_arena, Some(DEFAULT_LINUX_MALLOC_ARENA_MAX));
+
+        let mut override_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(
+            &mut override_cmd,
+            "/bin/true",
+            dir.path(),
+            &[("MALLOC_ARENA_MAX".to_string(), "4".to_string())],
+        );
+        let override_arena = override_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(override_arena, Some("4"));
+    }
+
+    #[test]
+    fn linux_inner_command_applies_prlimit_ulimit_or_passthrough_accurately() {
+        let policy = SandboxPolicy::for_timeout(Duration::from_secs(7))
+            .with_max_memory_bytes(128 * 1024 * 1024)
+            .with_max_processes(64)
+            .with_max_cpu_secs(15);
+
+        let prlimit_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::Prlimit,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(prlimit_cmd[0], "prlimit");
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--data=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--as=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--nproc=")));
+        assert!(prlimit_cmd.iter().any(|a| a.starts_with("--cpu=")));
+        assert_eq!(&prlimit_cmd[prlimit_cmd.len() - 3..], ["python3", "-c", "print(1)"]);
+
+        let ulimit_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::Ulimit,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(ulimit_cmd[0], "/bin/sh");
+        assert_eq!(ulimit_cmd[1], "-c");
+        assert!(ulimit_cmd[2].contains("ulimit -d "));
+        assert!(ulimit_cmd[2].contains("ulimit -v "));
+        assert!(ulimit_cmd[2].contains("ulimit -t "));
+        assert!(ulimit_cmd[2].contains("ulimit -u "));
+        assert!(ulimit_cmd[2].contains("ulimit -p "));
+        assert!(ulimit_cmd[2].contains("exec \"$@\""));
+        assert_eq!(&ulimit_cmd[3..], ["--", "python3", "-c", "print(1)"]);
+
+        let none_cmd = build_linux_inner_command(
+            LinuxResourceLimiter::None,
+            "python3",
+            &["-c", "print(1)"],
+            &policy,
+            false,
+        );
+        assert_eq!(none_cmd, vec!["python3", "-c", "print(1)"]);
+    }
+
+    #[test]
+    fn windows_workspace_profile_name_is_scoped_per_workspace_and_network_mode() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let nonet_a1 = windows_workspace_profile_name(dir_a.path(), false);
+        let nonet_a2 = windows_workspace_profile_name(dir_a.path(), false);
+        let net_a = windows_workspace_profile_name(dir_a.path(), true);
+        let nonet_b = windows_workspace_profile_name(dir_b.path(), false);
+
+        assert_eq!(nonet_a1, nonet_a2);
+        assert_ne!(nonet_a1, nonet_b, "distinct workspaces must use distinct AppContainer SIDs");
+        assert_ne!(nonet_a1, net_a, "network and non-network profiles must use distinct SIDs");
+        for name in [&nonet_a1, &net_a, &nonet_b] {
+            let utf16_len = name.encode_utf16().count();
+            assert!(
+                (1..=64).contains(&utf16_len),
+                "AppContainer profile name exceeds 64 UTF-16 code units: {name} ({utf16_len})"
+            );
+            assert!(name.starts_with("ket.ws.v2."));
+        }
+    }
+
+    #[test]
+    fn bounded_pipe_reader_caps_buffer_and_drains_excess_bytes() {
+        let payload = vec![b'A'; 512 * 1024];
+        let cursor = std::io::Cursor::new(payload.clone());
+        let reader = BoundedPipeReader::spawn(cursor, 16 * 1024);
+        let out = reader.finish(Duration::from_secs(2));
+        assert!(out.truncated);
+        assert_eq!(out.text.len(), 16 * 1024);
+        assert_eq!(out.total_bytes, payload.len() as u64);
+
+        let small = std::io::Cursor::new(b"hello world".to_vec());
+        let small_reader = BoundedPipeReader::spawn(small, 16 * 1024);
+        let small_out = small_reader.finish(Duration::from_secs(2));
+        assert!(!small_out.truncated);
+        assert_eq!(small_out.text, "hello world");
+        assert_eq!(small_out.total_bytes, 11);
+    }
+}
