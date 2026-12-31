@@ -48,28 +48,30 @@ def reject_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def assert_no_floats(value: Any) -> None:
+def validate_json_numbers(value: Any) -> None:
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return
     if isinstance(value, float):
         raise ValidationError("NON_CANONICAL_ENCODING", "Floating-point numbers are forbidden")
     if isinstance(value, int):
+        if abs(value) >= 2**53:
+            raise ValidationError("NON_CANONICAL_ENCODING", "Integer outside the safe JSON range")
         return
     if isinstance(value, list):
         for item in value:
-            assert_no_floats(item)
+            validate_json_numbers(item)
         return
     if isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str):
                 raise ValidationError("NON_CANONICAL_ENCODING", "Object keys must be strings")
-            assert_no_floats(v)
+            validate_json_numbers(v)
         return
     raise ValidationError("NON_CANONICAL_ENCODING", f"Unsupported JSON type: {type(value)}")
 
 
 def jcs_bytes(value: Any) -> bytes:
-    assert_no_floats(value)
+    validate_json_numbers(value)
     return json.dumps(
         value,
         sort_keys=True,
@@ -466,6 +468,14 @@ class ChangeSetV1VectorsTest(unittest.TestCase):
             VECTORS_PATH.read_text(encoding="utf-8"),
             object_pairs_hook=reject_duplicate_keys_hook,
         )
+
+    def test_safe_integer_boundaries(self) -> None:
+        for sign in (-1, 1):
+            bound = sign * (2**53 - 1)
+            self.assertEqual(validate_raw_canonical_json(f"[{bound}]"), [bound])
+            with self.assertRaises(ValidationError) as error:
+                validate_raw_canonical_json(f"[{bound + sign}]")
+            self.assertEqual(error.exception.code, "NON_CANONICAL_ENCODING")
 
     def test_schema_and_metadata(self) -> None:
         self.assertEqual(self.schema["$schema"], "https://json-schema.org/draft/2020-12/schema")

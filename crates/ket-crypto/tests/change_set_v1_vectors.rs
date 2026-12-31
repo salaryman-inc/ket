@@ -44,28 +44,28 @@ fn load_vectors_bundle() -> Value {
     serde_json::from_str(&raw).expect("parse vectors.json")
 }
 
-fn assert_no_floats(value: &Value) -> Result<(), ValidationFailure> {
+fn validate_json_numbers(value: &Value) -> Result<(), ValidationFailure> {
     match value {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() {
+            if n.as_i64().is_some_and(|i| i.unsigned_abs() < (1_u64 << 53)) {
                 Ok(())
             } else {
                 Err(ValidationFailure::new(
                     "NON_CANONICAL_ENCODING",
-                    "Floating-point numbers are forbidden in signed payloads",
+                    "Expected an integer in the safe JSON range",
                 ))
             }
         }
         Value::Array(items) => {
             for item in items {
-                assert_no_floats(item)?;
+                validate_json_numbers(item)?;
             }
             Ok(())
         }
         Value::Object(map) => {
             for v in map.values() {
-                assert_no_floats(v)?;
+                validate_json_numbers(v)?;
             }
             Ok(())
         }
@@ -73,7 +73,7 @@ fn assert_no_floats(value: &Value) -> Result<(), ValidationFailure> {
 }
 
 fn jcs_bytes(value: &Value) -> Result<Vec<u8>, ValidationFailure> {
-    assert_no_floats(value)?;
+    validate_json_numbers(value)?;
     serde_json::to_vec(value)
         .map_err(|e| ValidationFailure::new("NON_CANONICAL_ENCODING", e.to_string()))
 }
@@ -89,6 +89,18 @@ fn validate_raw_canonical_json(raw: &str) -> Result<Value, ValidationFailure> {
         ));
     }
     Ok(parsed)
+}
+
+#[test]
+fn enforces_safe_integer_boundaries() {
+    for sign in [-1_i64, 1] {
+        let bound = sign * ((1_i64 << 53) - 1);
+        let valid = format!("[{bound}]");
+        assert!(validate_raw_canonical_json(&valid).is_ok());
+        let invalid = format!("[{}]", bound + sign);
+        let error = validate_raw_canonical_json(&invalid).unwrap_err();
+        assert_eq!(error.code, "NON_CANONICAL_ENCODING");
+    }
 }
 
 fn domain_payload(tag: &[u8], value: &Value) -> Result<Vec<u8>, ValidationFailure> {
