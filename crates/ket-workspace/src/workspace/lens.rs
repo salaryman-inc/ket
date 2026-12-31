@@ -599,12 +599,19 @@ impl LocalLensManifest {
 
     /// Capture the filesystem clock after recording `file_stats` so racy same-tick edits
     /// always fall back to streaming `SHA-512` hashing.
+    #[cfg(unix)]
     pub fn finalize_file_stats(&mut self, root: &Path) {
         self.stats_recorded_at = if self.file_stats.is_empty() {
             None
         } else {
             probe_fs_clock(root)
         };
+    }
+
+    /// Disable stat reuse on platforms without a reliable change-time fingerprint.
+    #[cfg(not(unix))]
+    pub const fn finalize_file_stats(&mut self, _root: &Path) {
+        self.stats_recorded_at = None;
     }
 
     /// Populate cached stat fingerprints for all non-lazy files tracked in `file_hashes`
