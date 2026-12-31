@@ -26,7 +26,7 @@ Each run also records the exit code and the first `ket error` line of any comman
 ## Headline findings (observational, see the reports for caveats)
 
 - With no daemon running, every measured command on `main` finishes with no surviving daemon or worker. On `c57dd8f`, `land`, `sync`, `lens spawn` and `watch --once` spawned a daemon and left it running. On the small fixture, absent-state `land` peak tree memory fell from 90 MiB to 44 MiB.
-- Full Kibana `watch --once`: 59–73 s on `main` vs 88–150 s pre-change; CLI peak about 1.06 GiB vs about 1.44 GiB.
+- Full Kibana `watch --once` is faster: 59–73 s on `main` vs 88–150 s pre-change. CLI peak memory rose from 872 MiB to 1,056 MiB. The absent-state process tree peaked at 1,055 MiB vs 1,468 MiB, only because no daemon is spawned. In daemon-backed states the tree peak rose from about 1,470 MiB to about 1,655 MiB.
 - On the small fixture, verification costs about 54 ms per `check`/`land` vs about 33 ms pre-change, and `land` persistence about 25 ms vs about 1 ms.
 - Regressions and gaps: rs0 `sync` (#486), the structural gate before verification on the 400-file slices (#487), CLI/daemon lock contention (#453) and full-Kibana `status` (#454).
 
