@@ -54,6 +54,9 @@ Precedence alone is not enough: a repository must not dictate personal terminal 
    - Controls OS sandbox isolation, unsandboxed fallback, default network denial, sandbox resource limits, project runner trust, and plugin auto-install.
    - `repository` and `lens` can **never** enable `sandbox.allowUnsandboxed`, `sandbox.allowNetwork`, `trust.projectRunners`, or `plugins.autoInstall`, and cannot raise sandbox resource limits above defaults or machine caps.
    - When `machine` sets `sandbox.requireIsolation = true` or `sandbox.allowUnsandboxed = false`, neither `env` (`KET_UNSAFE_UNSANDBOXED_WITNESSES=1`) nor `flag` (`--unsafe-unsandboxed-witnesses`) can enable unsandboxed execution (`sandbox_restriction_violation`).
+   - Numeric sandbox ceilings (`sandbox.maxMemoryBytes`, `sandbox.maxProcesses`, `sandbox.maxCpuSecs`, `sandbox.maxOutputBytes`, `sandbox.timeoutSecs`) are propagated identically into standalone `ket check`, workspace `Checks` (`ket land`, MCP `ket_check`, daemon verification), and background probes.
+   - **Cache invalidation**: `VerificationCacheKey` incorporates `sandbox_policy_fingerprint(policy)` so tightening any sandbox ceiling automatically invalidates in-memory clean roots and persisted `.ket/cache` entries.
+   - **External bundle isolation**: External proposal bundles always enforce full OS isolation, no network, no cache, and a scrubbed environment, clamping numeric ceilings strictly to `min(default, configured)` so external verification can never be loosened.
 4. **`repository_required`** (**monotonic repository floor**)
    - Controls mandatory checks (`check.againstFrontier`, `repo.requireExplicitGoals`, `repo.requireTests`, `repo.requireFormatters`), track defaults, and Git-export confidentiality rules.
    - `user`, `lens`, `env`, and `flag` may tighten checks or limits, never weaken or disable repository requirements (`policy_weakening_rejected` / `policy_ceiling_exceeded`).

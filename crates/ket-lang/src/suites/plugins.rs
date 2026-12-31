@@ -52,13 +52,14 @@ fn report(
             if net {
                 return None;
             }
+            let salt = cache.effective_salt_for_policy(policy);
             let key = VerificationCacheKey {
                 verifier_fingerprint: cache::verifier_fingerprint_for_adapter(
                     "blood-case",
                     adapter,
                     graph,
                     tier,
-                    cache.fingerprint_salt().as_deref(),
+                    Some(salt.as_str()),
                 ),
                 witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
                 transitive_subgraph_digest: digest,

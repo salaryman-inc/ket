@@ -509,7 +509,7 @@ fn suite_cache_key_if_deterministic(
         return None;
     }
     let tier = DeterminismTier::DeterministicUnit;
-    let salt = cache.fingerprint_salt();
+    let salt = Some(cache.effective_salt_for_policy(policy));
     Some(VerificationCacheKey {
         verifier_fingerprint: verifier_fingerprint_for_suite(
             runner,

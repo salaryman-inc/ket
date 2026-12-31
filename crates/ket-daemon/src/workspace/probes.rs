@@ -263,8 +263,10 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
             }
             replay_frontier_batch_on_repo(&ws.registry, &mut prefix, &batch)?;
         }
-        let probe_policy = ket_lang::SandboxPolicy::default()
-            .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses);
+        let probe_policy = ws.sandbox_caps.apply_to_policy(
+            ket_lang::SandboxPolicy::default()
+                .with_unsafe_allow_unsandboxed(ws.unsafe_unsandboxed_witnesses),
+        );
         let outcome =
             tests.probe_with_sandbox_detailed(&ws.registry, &prefix.graph, &probe_policy);
         let decision_lock = ws.lock_current()?;

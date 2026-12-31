@@ -203,7 +203,7 @@ fn run_set(key: &str, value: &str, raw_scope: &str, ctx: &ContextArgs) -> Result
             }))
             .map_err(|e| e.to_string())?
         );
-    } else {
+    } else if !is_quiet(&paths) {
         println!(
             "Set {} in {} scope -> effective: {} (source: {})",
             explanation.key,
@@ -239,6 +239,8 @@ fn run_unset(key: &str, raw_scope: &str, ctx: &ContextArgs) -> Result<(), String
             }))
             .map_err(|e| e.to_string())?
         );
+    } else if is_quiet(&paths) {
+        return Ok(());
     } else if changed {
         println!(
             "Unset {} in {} scope -> effective: {} (source: {})",
@@ -287,6 +289,15 @@ fn run_explain(key: Option<&str>, ctx: &ContextArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_quiet(paths: &ConfigPaths) -> bool {
+    resolve_config(paths, &[]).is_ok_and(|report| {
+        report
+            .value("output.quiet")
+            .and_then(ket_core::ConfigValue::as_bool)
+            .unwrap_or(false)
+    })
 }
 
 fn print_list_human(report: &EffectiveConfigReport) {

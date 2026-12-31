@@ -134,6 +134,18 @@ fn cli_config_list_get_set_unset_explain_and_rejections() {
     assert_eq!(unset_json["changed"], true);
     assert_eq!(unset_json["setting"]["effectiveValue"], "human");
     assert_eq!(unset_json["setting"]["effectiveSource"], "default");
+
+    let quiet_set = ket_cmd(&home, &machine)
+        .current_dir(&work)
+        .env("KET_QUIET", "1")
+        .args(["config", "set", "output.verbosity", "compact"])
+        .output()
+        .unwrap();
+    assert!(quiet_set.status.success());
+    assert!(
+        quiet_set.stdout.is_empty(),
+        "output.quiet should suppress human set confirmation"
+    );
 }
 
 #[test]
