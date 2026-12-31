@@ -1,3 +1,6 @@
+mod config_policy;
+pub use config_policy::lifecycle_policy_from_report;
+pub use ket_workspace::{apply_sandbox_config, EffectiveSandboxCaps};
 pub use ket_workspace::{
     advisory, engine, gc, git, log_pack, object_store, plugins, range, releases, remote, security,
     verifier,
