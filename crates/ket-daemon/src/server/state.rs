@@ -3979,15 +3979,18 @@ impl crate::remote::RemoteSyncSigner for CallbackRemoteSyncSigner {
         })
     }
 
-    fn sign_sync_head(&self, manifest: &str) -> Result<String, String> {
+    fn sign_sync_head(&self, ctx: &crate::remote::SyncHeadSignContext) -> Result<String, String> {
         self.request_signature(&RemoteSignRequest::SyncHead {
-            manifest: manifest.to_owned(),
+            context: Box::new(ctx.clone()),
         })
     }
 
-    fn sign_reconciled_patch(&self, patch: &CausalPatch) -> Result<String, String> {
+    fn sign_reconciled_patch(
+        &self,
+        ctx: &crate::remote::ReconciledPatchSignContext,
+    ) -> Result<String, String> {
         self.request_signature(&RemoteSignRequest::ReconciledPatch {
-            patch: Box::new(patch.clone()),
+            context: Box::new(ctx.clone()),
         })
     }
 }

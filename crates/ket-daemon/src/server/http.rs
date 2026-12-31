@@ -1,7 +1,6 @@
 use super::descriptor::{
-    random_token, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteSyncRequest,
-    DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse,
-    DaemonWorkspaceContext, Registration,
+    random_token, DaemonLensSpawnRequest, DaemonRemoteSyncRequest,
+    DaemonSyncWorktreeRequest, Registration,
 };
 use super::lifecycle::{
     LifecycleClock, LifecycleEvaluation, SystemClock, WorkspaceLifecyclePolicy,
@@ -10,13 +9,16 @@ use super::lifecycle::{
 use super::mcp::Sessions;
 use super::state::Dispatcher;
 use crate::workspace::{
-    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
-    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
-    DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
+    DaemonCleanResolutionRequest, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandReconcileRequest,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
 };
-use crate::KetWorkspaceServer;
+use crate::{
+    KetWorkspaceServer, WorkspaceError, IPC_ERROR_CATEGORY_HEADER, IPC_ERROR_CODE_HEADER,
+    IPC_ERROR_PAYLOAD_HEADER,
+};
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{
     sse::{Event, KeepAlive},
@@ -128,23 +130,89 @@ fn is_public_ui_asset(method: &Method, path: &str) -> bool {
         && matches!(path, "/" | "/ui/app.js" | "/ui/style.css")
 }
 
+fn attach_ipc_error_headers(resp: &mut Response, err: &WorkspaceError) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static(IPC_ERROR_CODE_HEADER),
+        HeaderValue::from_static(err.code.as_str()),
+    );
+    headers.insert(
+        HeaderName::from_static(IPC_ERROR_CATEGORY_HEADER),
+        HeaderValue::from_static(err.category().as_str()),
+    );
+    if let Some(encoded) = err.encode_header_payload() {
+        if let Ok(value) = HeaderValue::from_str(&encoded) {
+            headers.insert(HeaderName::from_static(IPC_ERROR_PAYLOAD_HEADER), value);
+        }
+    }
+}
+
+fn ipc_result_response<T: serde::Serialize>(result: Result<T, String>) -> Response {
+    let typed_err = result
+        .as_ref()
+        .err()
+        .map(WorkspaceError::from_legacy_message);
+    let mut resp = Json(result).into_response();
+    if let Some(ref err) = typed_err {
+        attach_ipc_error_headers(&mut resp, err);
+    }
+    resp
+}
+
+fn ipc_json_error_response(
+    status: StatusCode,
+    err: &WorkspaceError,
+    include_ok: bool,
+) -> Response {
+    let mut body = json!({
+        "error": err.message(),
+        "errorCode": err.code,
+        "exitCategory": err.category(),
+        "exitCode": err.exit_code(),
+        "ketError": err,
+    });
+    if include_ok {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("ok".into(), json!(false));
+        }
+    }
+    let mut resp = (status, Json(body)).into_response();
+    attach_ipc_error_headers(&mut resp, err);
+    resp
+}
+
+fn status_with_ipc_error(status: StatusCode, err: &WorkspaceError) -> Response {
+    let mut resp = status.into_response();
+    attach_ipc_error_headers(&mut resp, err);
+    resp
+}
+
 type Shared = Arc<Dispatcher>;
 
 async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
     let headers = req.headers();
     let mut hosts = headers.get_all(header::HOST).iter();
     let Some(host_val) = hosts.next().and_then(|v| v.to_str().ok()) else {
-        return StatusCode::FORBIDDEN.into_response();
+        return status_with_ipc_error(
+            StatusCode::FORBIDDEN,
+            &WorkspaceError::permission_denied("Missing Host header for local daemon request"),
+        );
     };
     if hosts.next().is_some() || !access.is_allowed_host(host_val) {
-        return StatusCode::FORBIDDEN.into_response();
+        return status_with_ipc_error(
+            StatusCode::FORBIDDEN,
+            &WorkspaceError::permission_denied("Forbidden Host header for local daemon request"),
+        );
     }
     if headers.get_all(header::ORIGIN).iter().any(|v| {
         v.to_str().is_err_and(|_| true)
             || v.to_str()
                 .is_ok_and(|o| !access.is_allowed_origin(o, host_val))
     }) {
-        return StatusCode::FORBIDDEN.into_response();
+        return status_with_ipc_error(
+            StatusCode::FORBIDDEN,
+            &WorkspaceError::permission_denied("Forbidden Origin header for local daemon request"),
+        );
     }
     let path = req.uri().path();
     let is_ui_asset = is_public_ui_asset(req.method(), path);
@@ -155,11 +223,16 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
             .is_some_and(|v| bool::from(v.as_bytes().ct_eq(access.bearer.as_bytes())))
             || values.next().is_some()
         {
-            return (
+            let mut resp = (
                 StatusCode::UNAUTHORIZED,
                 [(header::WWW_AUTHENTICATE, "Bearer")],
             )
                 .into_response();
+            attach_ipc_error_headers(
+                &mut resp,
+                &WorkspaceError::permission_denied("Unauthorized local daemon request"),
+            );
+            return resp;
         }
     }
     let is_control_probe = matches!(
@@ -196,15 +269,23 @@ async fn authorize(State(access): State<Arc<Access>>, req: Request, next: Next) 
     response
 }
 
-async fn rpc(
-    State(state): State<Shared>,
-    Json(req): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
-    state
-        .rpc(req)
-        .await
-        .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+async fn rpc(State(state): State<Shared>, Json(req): Json<Value>) -> Response {
+    match state.rpc(req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(err) => {
+            let typed = if state.is_shutting_down() {
+                WorkspaceError::service_unavailable(err)
+            } else {
+                WorkspaceError::from_legacy_message(err)
+            };
+            let status = if state.is_shutting_down() {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            ipc_json_error_response(status, &typed, true)
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -222,83 +303,81 @@ enum LensLandPayload {
 
 async fn workspace_context(
     State(state): State<Shared>,
-) -> Json<Result<DaemonWorkspaceContext, String>> {
-    Json(state.workspace_context().await)
+) -> Response {
+    ipc_result_response(state.workspace_context().await)
 }
 
 async fn land_prepare(
     State(state): State<Shared>,
     Json(req): Json<DaemonLandPrepareRequest>,
-) -> Json<Result<DaemonLandPrepareResponse, String>> {
-    Json(state.prepare_lens_land(req).await)
+) -> Response {
+    ipc_result_response(state.prepare_lens_land(req).await)
 }
 
 async fn land_patch(
     State(state): State<Shared>,
     Json(req): Json<DaemonLandPatchRequest>,
-) -> Json<Result<CausalPatch, String>> {
-    Json(state.build_next_lens_patch(req).await)
+) -> Response {
+    ipc_result_response(state.build_next_lens_patch(req).await)
 }
 
 async fn land_clean_resolution(
     State(state): State<Shared>,
     Json(req): Json<DaemonCleanResolutionRequest>,
-) -> Json<Result<DaemonCleanResolutionResponse, String>> {
-    Json(state.prepare_clean_resolution(req).await)
+) -> Response {
+    ipc_result_response(state.prepare_clean_resolution(req).await)
 }
 
 async fn land_reconcile(
     State(state): State<Shared>,
     Json(req): Json<DaemonLandReconcileRequest>,
-) -> Json<Result<DaemonLandReconcileResponse, String>> {
-    Json(state.reconcile_lens_land(req).await)
+) -> Response {
+    ipc_result_response(state.reconcile_lens_land(req).await)
 }
 
 async fn sync_worktree(
     State(state): State<Shared>,
     Json(req): Json<DaemonSyncWorktreeRequest>,
-) -> Json<Result<DaemonSyncWorktreeResponse, String>> {
-    Json(state.sync_worktree(req).await)
+) -> Response {
+    ipc_result_response(state.sync_worktree(req).await)
 }
 
 async fn remote_sync(
     State(state): State<Shared>,
     Json(req): Json<DaemonRemoteSyncRequest>,
-) -> Json<Result<DaemonRemoteSyncResponse, String>> {
-    Json(state.remote_sync(req).await)
+) -> Response {
+    ipc_result_response(state.remote_sync(req).await)
 }
 
 async fn spawn_lens(
     State(state): State<Shared>,
     Json(req): Json<DaemonLensSpawnRequest>,
-) -> Json<Result<DaemonLensSpawnResponse, String>> {
-    Json(state.spawn_lens(req).await)
+) -> Response {
+    ipc_result_response(state.spawn_lens(req).await)
 }
 
-async fn land(
-    State(state): State<Shared>,
-    Json(payload): Json<LensLandPayload>,
-) -> Json<Result<LensPatchOutcome, String>> {
+async fn land(State(state): State<Shared>, Json(payload): Json<LensLandPayload>) -> Response {
     let (patch, cert, fresh) = match payload {
         LensLandPayload::WithCert { patch, cert, fresh } => (*patch, cert.map(|c| *c), fresh),
         LensLandPayload::Patch(patch) => (*patch, None, false),
     };
-    Json(state.land_lens(patch, cert, fresh).await)
+    let result: Result<LensPatchOutcome, String> = state.land_lens(patch, cert, fresh).await;
+    ipc_result_response(result)
 }
 
 async fn check_edit(
     State(state): State<Shared>,
     Json(req): Json<LensCheckEditRequest>,
-) -> Json<Result<LensCheckEditReport, String>> {
-    Json(state.check_edit(req).await)
+) -> Response {
+    let result: Result<LensCheckEditReport, String> = state.check_edit(req).await;
+    ipc_result_response(result)
 }
 
-async fn sync(State(state): State<Shared>) -> Json<Result<Option<String>, String>> {
-    Json(
-        state
-            .write(|ws| ws.with_snapshot(|ws| ws.revision_id().map(Some)))
-            .await,
-    )
+async fn sync(State(state): State<Shared>) -> Response {
+    let result: Result<Option<String>, String> = state
+        .write(|ws| ws.with_snapshot(|ws| ws.revision_id().map(Some)))
+        .await;
+    ipc_result_response(result)
 }
 
 async fn range_diff(
@@ -310,7 +389,10 @@ async fn range_diff(
         .await
     {
         Ok(diff) => Json(diff).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({"error":err}))).into_response(),
+        Err(err) => {
+            let typed = WorkspaceError::from_legacy_message(err);
+            ipc_json_error_response(StatusCode::BAD_REQUEST, &typed, false)
+        }
     }
 }
 
@@ -318,11 +400,8 @@ async fn snapshot(State(state): State<Shared>) -> Response {
     let view = match state.ensure_snapshot().await {
         Ok(view) => view,
         Err(err) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "ok": false, "error": err })),
-            )
-                .into_response();
+            let typed = WorkspaceError::service_unavailable(err);
+            return ipc_json_error_response(StatusCode::SERVICE_UNAVAILABLE, &typed, true);
         }
     };
     let status = view.status_json();
@@ -362,11 +441,10 @@ async fn effective_config(
         .await
     {
         Ok(report) => Json(report).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Err(err) => {
+            let typed = WorkspaceError::from_legacy_message(err);
+            ipc_json_error_response(StatusCode::BAD_REQUEST, &typed, true)
+        }
     }
 }
 
@@ -415,11 +493,10 @@ async fn metrics(
                 .into_response()
             }
         }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": err })),
-        )
-            .into_response(),
+        Err(err) => {
+            let typed = WorkspaceError::from_legacy_message(err);
+            ipc_json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &typed, true)
+        }
     }
 }
 
@@ -430,11 +507,8 @@ async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> Re
     let frontier = match state.ensure_snapshot().await {
         Ok(view) => view.frontier.clone(),
         Err(err) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "ok": false, "error": err })),
-            )
-                .into_response();
+            let typed = WorkspaceError::service_unavailable(err);
+            return ipc_json_error_response(StatusCode::SERVICE_UNAVAILABLE, &typed, true);
         }
     };
     let sub = state.events.subscribe_with_cursor(cursor, frontier);
@@ -493,9 +567,12 @@ fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router
                 let ping_state = Arc::clone(&ping_state);
                 async move {
                     if ping_state.is_shutting_down() {
-                        StatusCode::SERVICE_UNAVAILABLE
+                        status_with_ipc_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            &WorkspaceError::service_unavailable("Daemon is shutting down"),
+                        )
                     } else {
-                        StatusCode::NO_CONTENT
+                        StatusCode::NO_CONTENT.into_response()
                     }
                 }
             }),
