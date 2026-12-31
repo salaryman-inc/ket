@@ -8,8 +8,10 @@ use ket_daemon::service_ipc::{
     accept_handshake, build_handshake_request, compute_payload_digest_sha512,
     compute_subscription_scope_digest, connect_or_select_backend, discover_service_descriptor,
     negotiate_contract, plan_bound_cursor_resume, reject_private_key_material,
-    verify_handshake_response, wait_until_ready, AgentAccessRequest, AgentAuthorizer,
-    AgentCredentialPresentation, AgentOperation, AuthenticatedDispatchEnvelope,
+    sign_dispatch_agent_credential, sign_dispatch_human_credential,
+    sign_reconcile_agent_credential, sign_reconcile_human_credential, sign_resume_agent_credential,
+    sign_resume_human_credential, verify_handshake_response, wait_until_ready, AgentAccessRequest,
+    AgentAuthorizer, AgentCredentialPresentation, AgentOperation, AuthenticatedDispatchEnvelope,
     AuthenticatedRequestContext, BackendSelection, BeginMutationDecision, BoundServiceRequest,
     BoundSubscriptionCursor, BoundedWaitPolicy, CallerBinding, CallerCredential,
     CanonicalStoreIdentity, CursorResetReason, CursorResumeContext, CursorResumeDecision,
@@ -1416,32 +1418,35 @@ fn independent_agent_and_separate_human_auth_enforce_scope_expiry_anti_relabelin
     );
 
     let revoked_reconcile_payload = json!({});
-    let revoked_reconcile = ReconcileReceiptRequest {
-        request: BoundServiceRequest {
-            protocol_version: reconnected.session().contract.protocol_version,
-            service_epoch: reconnected.session().service_epoch,
-            request_id: "op_revoked_reconcile".to_owned(),
-            operation: "lens.land".to_owned(),
-            store: StoreRequestBinding::from(&store_primary),
-            caller: CallerBinding {
-                caller_id: "agent-alpha".to_owned(),
-                client_id: "agent-host-proc-2".to_owned(),
-            },
-            expected_frontier: None,
-            payload: revoked_reconcile_payload.clone(),
+    let revoked_reconcile_digest =
+        compute_payload_digest_sha512("lens.land", &json!({})).expect("digest");
+    let revoked_reconcile_bound = BoundServiceRequest {
+        protocol_version: reconnected.session().contract.protocol_version,
+        service_epoch: reconnected.session().service_epoch,
+        request_id: "op_revoked_reconcile".to_owned(),
+        operation: "lens.land".to_owned(),
+        store: StoreRequestBinding::from(&store_primary),
+        caller: CallerBinding {
+            caller_id: "agent-alpha".to_owned(),
+            client_id: "agent-host-proc-2".to_owned(),
         },
-        payload_digest_sha512: compute_payload_digest_sha512("lens.land", &json!({}))
-            .expect("digest"),
-        expected_patch_digest_sha512: None,
-        credential: sign_agent_cred(
+        expected_frontier: None,
+        payload: revoked_reconcile_payload,
+    };
+    let revoked_reconcile = ReconcileReceiptRequest {
+        credential: sign_reconcile_agent_credential(
             &alpha_kp,
             alpha_cert,
             &store_primary,
-            "lens.land",
-            "op_revoked_reconcile",
-            &revoked_reconcile_payload,
+            &revoked_reconcile_bound,
+            &revoked_reconcile_digest,
+            None,
             fresh_clock.as_ref(),
-        ),
+        )
+        .expect("sign reconcile agent cred"),
+        request: revoked_reconcile_bound,
+        payload_digest_sha512: revoked_reconcile_digest,
+        expected_patch_digest_sha512: None,
     };
     assert_eq!(
         reconnected
@@ -1618,30 +1623,32 @@ fn durable_receipts_block_duplicate_in_flight_require_journal_reconciliation_and
     .expect("connect");
 
     let empty_payload = json!({});
-    let reconcile_after = ReconcileReceiptRequest {
-        request: BoundServiceRequest {
-            protocol_version: client.session().contract.protocol_version,
-            service_epoch: client.session().service_epoch,
-            request_id: key_after.request_id.clone(),
-            operation: "lens.land".to_owned(),
-            store: StoreRequestBinding::from(&store),
-            caller: CallerBinding {
-                caller_id: admin.actor_id.clone(),
-                client_id: "cli-reconcile".to_owned(),
-            },
-            expected_frontier: None,
-            payload: empty_payload.clone(),
+    let reconcile_after_bound = BoundServiceRequest {
+        protocol_version: client.session().contract.protocol_version,
+        service_epoch: client.session().service_epoch,
+        request_id: key_after.request_id,
+        operation: "lens.land".to_owned(),
+        store: StoreRequestBinding::from(&store),
+        caller: CallerBinding {
+            caller_id: admin.actor_id.clone(),
+            client_id: "cli-reconcile".to_owned(),
         },
-        payload_digest_sha512: digest_after,
-        expected_patch_digest_sha512: None,
-        credential: sign_human_cred(
+        expected_frontier: None,
+        payload: empty_payload,
+    };
+    let reconcile_after = ReconcileReceiptRequest {
+        credential: sign_reconcile_human_credential(
             &admin,
             &store,
-            "lens.land",
-            &key_after.request_id,
-            &empty_payload,
+            &reconcile_after_bound,
+            &digest_after,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign reconcile cred"),
+        request: reconcile_after_bound,
+        payload_digest_sha512: digest_after,
+        expected_patch_digest_sha512: None,
     };
     let outcome_after = client
         .reconcile_receipt(&reconcile_after, clock.as_ref())
@@ -1658,15 +1665,16 @@ fn durable_receipts_block_duplicate_in_flight_require_journal_reconciliation_and
         compute_payload_digest_sha512("lens.land", &json!({ "file": "different.txt" }))
             .expect("conflicting digest");
     let conflict_req = ReconcileReceiptRequest {
-        payload_digest_sha512: conflicting_digest,
-        credential: sign_human_cred(
+        credential: sign_reconcile_human_credential(
             &admin,
             &store,
-            "lens.land",
-            &key_after.request_id,
-            &empty_payload,
+            &reconcile_after.request,
+            &conflicting_digest,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign conflict reconcile cred"),
+        payload_digest_sha512: conflicting_digest,
         ..reconcile_after
     };
     let conflict_outcome = client
@@ -1928,30 +1936,32 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
     let cursor_token = cursor_seq2.encode_token().expect("encode cursor");
 
     let empty_payload = json!({});
-    let resume_req = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            protocol_version: client_v1.session().contract.protocol_version,
-            service_epoch: client_v1.session().service_epoch,
-            request_id: "op_sub_resume_1".to_owned(),
-            operation: "events.resume".to_owned(),
-            store: StoreRequestBinding::from(&store_primary),
-            caller: CallerBinding {
-                caller_id: admin_primary.actor_id.clone(),
-                client_id: "sub-client".to_owned(),
-            },
-            expected_frontier: None,
-            payload: empty_payload.clone(),
+    let resume_bound = BoundServiceRequest {
+        protocol_version: client_v1.session().contract.protocol_version,
+        service_epoch: client_v1.session().service_epoch,
+        request_id: "op_sub_resume_1".to_owned(),
+        operation: "events.resume".to_owned(),
+        store: StoreRequestBinding::from(&store_primary),
+        caller: CallerBinding {
+            caller_id: admin_primary.actor_id.clone(),
+            client_id: "sub-client".to_owned(),
         },
-        cursor_token: cursor_token.clone(),
-        module_filter: None,
-        credential: sign_human_cred(
+        expected_frontier: None,
+        payload: empty_payload,
+    };
+    let resume_req = ResumeSubscriptionRequest {
+        credential: sign_resume_human_credential(
             &admin_primary,
             &store_primary,
-            "events.resume",
-            "op_sub_resume_1",
-            &empty_payload,
+            &resume_bound,
+            &cursor_token,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign resume cred"),
+        request: resume_bound,
+        cursor_token: cursor_token.clone(),
+        module_filter: None,
     };
     let resumed = client_v1
         .resume_subscription(&resume_req, clock.as_ref())
@@ -1972,22 +1982,24 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         }
     }
 
+    let wrong_ws_bound = BoundServiceRequest {
+        request_id: "op_sub_wrong_ws".to_owned(),
+        store: StoreRequestBinding::from(&store_secondary),
+        ..resume_req.request.clone()
+    };
     let wrong_ws_resume = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            request_id: "op_sub_wrong_ws".to_owned(),
-            store: StoreRequestBinding::from(&store_secondary),
-            ..resume_req.request.clone()
-        },
-        cursor_token: cursor_token.clone(),
-        module_filter: None,
-        credential: sign_human_cred(
+        credential: sign_resume_human_credential(
             &admin_secondary,
             &store_secondary,
-            "events.resume",
-            "op_sub_wrong_ws",
-            &empty_payload,
+            &wrong_ws_bound,
+            &cursor_token,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign wrong-ws resume cred"),
+        request: wrong_ws_bound,
+        cursor_token: cursor_token.clone(),
+        module_filter: None,
     };
     assert_eq!(
         client_v1
@@ -1999,21 +2011,24 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
 
     let mut tampered = cursor_seq2;
     tampered.seq = 1;
+    let tampered_token = tampered.encode_token().expect("encode tampered");
+    let tampered_bound = BoundServiceRequest {
+        request_id: "op_sub_tampered".to_owned(),
+        ..resume_req.request.clone()
+    };
     let tampered_req = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            request_id: "op_sub_tampered".to_owned(),
-            ..resume_req.request.clone()
-        },
-        cursor_token: tampered.encode_token().expect("encode tampered"),
-        module_filter: None,
-        credential: sign_human_cred(
+        credential: sign_resume_human_credential(
             &admin_primary,
             &store_primary,
-            "events.resume",
-            "op_sub_tampered",
-            &empty_payload,
+            &tampered_bound,
+            &tampered_token,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign tampered-cursor resume cred"),
+        request: tampered_bound,
+        cursor_token: tampered_token,
+        module_filter: None,
     };
     assert_eq!(
         client_v1
@@ -2099,23 +2114,25 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         "0.3.0"
     );
 
+    let upgrade_resume_bound = BoundServiceRequest {
+        protocol_version: client_v2.session().contract.protocol_version,
+        service_epoch: client_v2.session().service_epoch,
+        request_id: "op_sub_after_upgrade".to_owned(),
+        ..resume_req.request
+    };
     let upgrade_resume = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            protocol_version: client_v2.session().contract.protocol_version,
-            service_epoch: client_v2.session().service_epoch,
-            request_id: "op_sub_after_upgrade".to_owned(),
-            ..resume_req.request
-        },
-        cursor_token,
-        module_filter: None,
-        credential: sign_human_cred(
+        credential: sign_resume_human_credential(
             &admin_primary,
             &store_primary,
-            "events.resume",
-            "op_sub_after_upgrade",
-            &empty_payload,
+            &upgrade_resume_bound,
+            &cursor_token,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign post-upgrade resume cred"),
+        request: upgrade_resume_bound,
+        cursor_token,
+        module_filter: None,
     };
     let rollover = client_v2
         .resume_subscription(&upgrade_resume, clock.as_ref())
@@ -2406,30 +2423,33 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
     )
     .expect("issue seq1 cursor");
     let empty_payload = json!({});
-    let evicted_req = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            protocol_version: client.session().contract.protocol_version,
-            service_epoch: client.session().service_epoch,
-            request_id: "op_cursor_evicted".to_owned(),
-            operation: "events.resume".to_owned(),
-            store: StoreRequestBinding::from(&store_primary),
-            caller: CallerBinding {
-                caller_id: admin.actor_id.clone(),
-                client_id: "cursor-client".to_owned(),
-            },
-            expected_frontier: None,
-            payload: empty_payload.clone(),
+    let evicted_token = evicted_cursor.encode_token().expect("encode");
+    let evicted_bound = BoundServiceRequest {
+        protocol_version: client.session().contract.protocol_version,
+        service_epoch: client.session().service_epoch,
+        request_id: "op_cursor_evicted".to_owned(),
+        operation: "events.resume".to_owned(),
+        store: StoreRequestBinding::from(&store_primary),
+        caller: CallerBinding {
+            caller_id: admin.actor_id.clone(),
+            client_id: "cursor-client".to_owned(),
         },
-        cursor_token: evicted_cursor.encode_token().expect("encode"),
-        module_filter: None,
-        credential: sign_human_cred(
+        expected_frontier: None,
+        payload: empty_payload,
+    };
+    let evicted_req = ResumeSubscriptionRequest {
+        credential: sign_resume_human_credential(
             &admin,
             &store_primary,
-            "events.resume",
-            "op_cursor_evicted",
-            &empty_payload,
+            &evicted_bound,
+            &evicted_token,
+            None,
             clock.as_ref(),
-        ),
+        )
+        .expect("sign evicted resume cred"),
+        request: evicted_bound,
+        cursor_token: evicted_token,
+        module_filter: None,
     };
     let evicted_resp = client
         .resume_subscription(&evicted_req, clock.as_ref())
@@ -2453,21 +2473,24 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
         frontier,
     )
     .expect("issue recent cursor");
+    let recent_token = recent_cursor.encode_token().expect("encode");
+    let narrowed_bound = BoundServiceRequest {
+        request_id: "op_cursor_scope_changed".to_owned(),
+        ..evicted_req.request
+    };
     let narrowed_req = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            request_id: "op_cursor_scope_changed".to_owned(),
-            ..evicted_req.request
-        },
-        cursor_token: recent_cursor.encode_token().expect("encode"),
-        module_filter: Some("src/narrow/*".to_owned()),
-        credential: sign_human_cred(
+        credential: sign_resume_human_credential(
             &admin,
             &store_primary,
-            "events.resume",
-            "op_cursor_scope_changed",
-            &empty_payload,
+            &narrowed_bound,
+            &recent_token,
+            Some("src/narrow/*"),
             clock.as_ref(),
-        ),
+        )
+        .expect("sign narrowed resume cred"),
+        request: narrowed_bound,
+        cursor_token: recent_token,
+        module_filter: Some("src/narrow/*".to_owned()),
     };
     let narrowed_resp = client
         .resume_subscription(&narrowed_req, clock.as_ref())
@@ -2675,34 +2698,401 @@ fn rejects_forbidden_host_origin_headers_stale_epoch_and_revoked_agent_cursor_re
     )
     .expect("reconnect agent after upgrade");
 
-    let revoked_resume = ResumeSubscriptionRequest {
-        request: BoundServiceRequest {
-            protocol_version: agent_client_v2.session().contract.protocol_version,
-            service_epoch: agent_client_v2.session().service_epoch,
-            request_id: "op_revoked_cursor_resume".to_owned(),
-            operation: "events.resume".to_owned(),
-            store: StoreRequestBinding::from(&store_primary),
-            caller: CallerBinding {
-                caller_id: "agent-sub".to_owned(),
-                client_id: "agent-host-upgraded".to_owned(),
-            },
-            expected_frontier: None,
-            payload: empty_payload.clone(),
+    let revoked_resume_bound = BoundServiceRequest {
+        protocol_version: agent_client_v2.session().contract.protocol_version,
+        service_epoch: agent_client_v2.session().service_epoch,
+        request_id: "op_revoked_cursor_resume".to_owned(),
+        operation: "events.resume".to_owned(),
+        store: StoreRequestBinding::from(&store_primary),
+        caller: CallerBinding {
+            caller_id: "agent-sub".to_owned(),
+            client_id: "agent-host-upgraded".to_owned(),
         },
-        cursor_token,
-        module_filter: Some("src/app/*".to_owned()),
-        credential: sign_agent_cred(
+        expected_frontier: None,
+        payload: empty_payload,
+    };
+    let revoked_resume = ResumeSubscriptionRequest {
+        credential: sign_resume_agent_credential(
             &alpha_kp,
             alpha_cert,
             &store_primary,
-            "events.resume",
-            "op_revoked_cursor_resume",
-            &empty_payload,
+            &revoked_resume_bound,
+            &cursor_token,
+            Some("src/app/*"),
             clock.as_ref(),
-        ),
+        )
+        .expect("sign revoked resume cred"),
+        request: revoked_resume_bound,
+        cursor_token,
+        module_filter: Some("src/app/*".to_owned()),
     };
     let revoked_resume_err = agent_client_v2
         .resume_subscription(&revoked_resume, clock.as_ref())
         .expect_err("revoked agent must not resume cursor after #409 upgrade");
     assert_eq!(revoked_resume_err.code, WorkspaceErrorCode::PermissionDenied);
+}
+
+#[test]
+fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_under_fresh_session_mac()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("service-state");
+    let mut fixture = init_test_workspace(
+        &tmp.path().join("repo"),
+        "alpha.txt",
+        "route binding regression fixture\n",
+    );
+    let store = fixture.store.clone();
+    let admin = fixture.admin.clone();
+    let frontier = fixture.ws.repo.frontier_id();
+    let scope_alpha = CertScope {
+        allowed_modules: vec!["src/app/*".to_owned()],
+        allowed_read_modules: vec!["src/app/*".to_owned()],
+        allowed_repos: vec![store.workspace_id.clone()],
+        can_land_lens: true,
+        ..CertScope::default()
+    };
+    let (agent_kp, agent_cert) =
+        issue_scoped_agent_cert(&mut fixture.ws, &admin, "agent-bound", scope_alpha, 300);
+
+    let clock = Arc::new(ManualClock::new(now_unix()));
+    let harness = Arc::new(MultiStoreHarness::new());
+    harness.insert_store(
+        store.clone(),
+        fixture.ws,
+        &tmp.path().join("receipts"),
+        "stream-bound-1",
+    );
+    let _ = harness.push_event(&store.store_fingerprint, &json!("ev1"));
+    let _ = harness.push_event(&store.store_fingerprint, &json!("ev2"));
+
+    let server = ServiceIpcServer::start(
+        &state_dir,
+        0,
+        NegotiationOffer::default_v1(),
+        Arc::clone(&clock) as Arc<dyn LifecycleClock>,
+        Arc::clone(&harness) as Arc<dyn ServiceIpcHandler>,
+    )
+    .expect("start server");
+
+    let agent_client = ServiceIpcClient::connect(
+        server.descriptor(),
+        "agent-proc",
+        "agent-bound",
+        NegotiationOffer::default_v1(),
+        clock.as_ref(),
+        Some(Duration::from_secs(5)),
+    )
+    .expect("connect agent");
+    let human_client = ServiceIpcClient::connect(
+        server.descriptor(),
+        "human-proc",
+        &admin.actor_id,
+        NegotiationOffer::default_v1(),
+        clock.as_ref(),
+        Some(Duration::from_secs(5)),
+    )
+    .expect("connect human");
+
+    let digest_a =
+        compute_payload_digest_sha512("lens.land", &json!({ "file": "a.txt" })).expect("digest a");
+    let digest_b =
+        compute_payload_digest_sha512("lens.land", &json!({ "file": "b.txt" })).expect("digest b");
+
+    let cursor_one = BoundSubscriptionCursor::issue(
+        server.cursor_mac_key(),
+        &store.workspace_id,
+        server.descriptor().service_epoch,
+        "stream-bound-1",
+        "agent-bound",
+        compute_subscription_scope_digest(&store.workspace_id, "agent-bound", "fp", Some("src/app/*")),
+        1,
+        frontier.clone(),
+    )
+    .expect("cursor 1")
+    .encode_token()
+    .expect("encode cursor 1");
+    let cursor_two = BoundSubscriptionCursor::issue(
+        server.cursor_mac_key(),
+        &store.workspace_id,
+        server.descriptor().service_epoch,
+        "stream-bound-1",
+        "agent-bound",
+        compute_subscription_scope_digest(&store.workspace_id, "agent-bound", "fp", Some("src/app/*")),
+        2,
+        frontier.clone(),
+    )
+    .expect("cursor 2")
+    .encode_token()
+    .expect("encode cursor 2");
+
+    let base_agent_bound = BoundServiceRequest {
+        protocol_version: agent_client.session().contract.protocol_version,
+        service_epoch: agent_client.session().service_epoch,
+        request_id: "op_cross_route_1".to_owned(),
+        operation: "lens.land".to_owned(),
+        store: StoreRequestBinding::from(&store),
+        caller: CallerBinding {
+            caller_id: "agent-bound".to_owned(),
+            client_id: "agent-proc".to_owned(),
+        },
+        expected_frontier: None,
+        payload: json!({}),
+    };
+
+    let dispatch_cred = sign_dispatch_agent_credential(
+        &agent_kp,
+        agent_cert.clone(),
+        &store,
+        &base_agent_bound,
+        clock.as_ref(),
+    )
+    .expect("sign dispatch cred");
+    let dispatch_replayed_as_reconcile = ReconcileReceiptRequest {
+        request: base_agent_bound.clone(),
+        payload_digest_sha512: digest_a.clone(),
+        expected_patch_digest_sha512: None,
+        credential: dispatch_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .reconcile_receipt(&dispatch_replayed_as_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let dispatch_replayed_as_resume = ResumeSubscriptionRequest {
+        request: base_agent_bound.clone(),
+        cursor_token: cursor_one.clone(),
+        module_filter: Some("src/app/*".to_owned()),
+        credential: dispatch_cred,
+    };
+    assert_eq!(
+        agent_client
+            .resume_subscription(&dispatch_replayed_as_resume, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+
+    let reconcile_cred = sign_reconcile_agent_credential(
+        &agent_kp,
+        agent_cert.clone(),
+        &store,
+        &base_agent_bound,
+        &digest_a,
+        None,
+        clock.as_ref(),
+    )
+    .expect("sign reconcile cred");
+    let reconcile_replayed_as_dispatch = AuthenticatedDispatchEnvelope {
+        request: base_agent_bound.clone(),
+        credential: reconcile_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .dispatch(&reconcile_replayed_as_dispatch, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let reconcile_replayed_as_resume = ResumeSubscriptionRequest {
+        request: base_agent_bound.clone(),
+        cursor_token: cursor_one.clone(),
+        module_filter: Some("src/app/*".to_owned()),
+        credential: reconcile_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .resume_subscription(&reconcile_replayed_as_resume, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+
+    let tampered_digest_reconcile = ReconcileReceiptRequest {
+        request: base_agent_bound.clone(),
+        payload_digest_sha512: digest_b,
+        expected_patch_digest_sha512: None,
+        credential: reconcile_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .reconcile_receipt(&tampered_digest_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let tampered_patch_digest_reconcile = ReconcileReceiptRequest {
+        request: base_agent_bound.clone(),
+        payload_digest_sha512: digest_a.clone(),
+        expected_patch_digest_sha512: Some("aa".repeat(64)),
+        credential: reconcile_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .reconcile_receipt(&tampered_patch_digest_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let tampered_op_reconcile = ReconcileReceiptRequest {
+        request: BoundServiceRequest {
+            operation: "workspace.status".to_owned(),
+            ..base_agent_bound.clone()
+        },
+        payload_digest_sha512: digest_a.clone(),
+        expected_patch_digest_sha512: None,
+        credential: reconcile_cred,
+    };
+    assert_eq!(
+        agent_client
+            .reconcile_receipt(&tampered_op_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+
+    let resume_cred = sign_resume_agent_credential(
+        &agent_kp,
+        agent_cert.clone(),
+        &store,
+        &base_agent_bound,
+        &cursor_one,
+        Some("src/app/*"),
+        clock.as_ref(),
+    )
+    .expect("sign resume cred");
+    let resume_replayed_as_dispatch = AuthenticatedDispatchEnvelope {
+        request: base_agent_bound.clone(),
+        credential: resume_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .dispatch(&resume_replayed_as_dispatch, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let resume_replayed_as_reconcile = ReconcileReceiptRequest {
+        request: base_agent_bound.clone(),
+        payload_digest_sha512: digest_a.clone(),
+        expected_patch_digest_sha512: None,
+        credential: resume_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .reconcile_receipt(&resume_replayed_as_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let tampered_cursor_resume = ResumeSubscriptionRequest {
+        request: base_agent_bound.clone(),
+        cursor_token: cursor_two,
+        module_filter: Some("src/app/*".to_owned()),
+        credential: resume_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .resume_subscription(&tampered_cursor_resume, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let tampered_filter_resume = ResumeSubscriptionRequest {
+        request: base_agent_bound.clone(),
+        cursor_token: cursor_one.clone(),
+        module_filter: Some("src/app/sub/*".to_owned()),
+        credential: resume_cred,
+    };
+    assert_eq!(
+        agent_client
+            .resume_subscription(&tampered_filter_resume, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+
+    let frontier_bound = BoundServiceRequest {
+        request_id: "op_frontier_bound".to_owned(),
+        operation: "workspace.status".to_owned(),
+        expected_frontier: Some(frontier),
+        ..base_agent_bound
+    };
+    let frontier_dispatch_cred = sign_dispatch_agent_credential(
+        &agent_kp,
+        agent_cert,
+        &store,
+        &frontier_bound,
+        clock.as_ref(),
+    )
+    .expect("sign frontier-bound dispatch");
+    let tampered_frontier_dispatch = AuthenticatedDispatchEnvelope {
+        request: BoundServiceRequest {
+            expected_frontier: Some("F999".to_owned()),
+            ..frontier_bound.clone()
+        },
+        credential: frontier_dispatch_cred.clone(),
+    };
+    assert_eq!(
+        agent_client
+            .dispatch(&tampered_frontier_dispatch, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let ok_frontier_dispatch = AuthenticatedDispatchEnvelope {
+        request: frontier_bound,
+        credential: frontier_dispatch_cred,
+    };
+    assert_eq!(
+        agent_client
+            .dispatch(&ok_frontier_dispatch, clock.as_ref())
+            .expect("exact expectedFrontier dispatch succeeds")["ok"],
+        true
+    );
+
+    let human_bound = BoundServiceRequest {
+        protocol_version: human_client.session().contract.protocol_version,
+        service_epoch: human_client.session().service_epoch,
+        request_id: "op_human_cross_route".to_owned(),
+        operation: "workspace.status".to_owned(),
+        store: StoreRequestBinding::from(&store),
+        caller: CallerBinding {
+            caller_id: admin.actor_id.clone(),
+            client_id: "human-proc".to_owned(),
+        },
+        expected_frontier: None,
+        payload: json!({}),
+    };
+    let human_dispatch_cred =
+        sign_dispatch_human_credential(&admin, &store, &human_bound, clock.as_ref())
+            .expect("sign human dispatch");
+    let human_dispatch_as_reconcile = ReconcileReceiptRequest {
+        request: human_bound.clone(),
+        payload_digest_sha512: digest_a,
+        expected_patch_digest_sha512: None,
+        credential: human_dispatch_cred.clone(),
+    };
+    assert_eq!(
+        human_client
+            .reconcile_receipt(&human_dispatch_as_reconcile, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+    let human_dispatch_as_resume = ResumeSubscriptionRequest {
+        request: human_bound,
+        cursor_token: cursor_one,
+        module_filter: None,
+        credential: human_dispatch_cred,
+    };
+    assert_eq!(
+        human_client
+            .resume_subscription(&human_dispatch_as_resume, clock.as_ref())
+            .unwrap_err()
+            .code,
+        WorkspaceErrorCode::PermissionDenied
+    );
 }

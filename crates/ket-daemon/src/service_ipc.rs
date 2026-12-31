@@ -39,9 +39,12 @@ pub mod routing;
 pub mod transport;
 
 pub use agent_auth::{
+    canonical_reconcile_proof_body, canonical_resume_proof_body, sign_dispatch_agent_credential,
+    sign_dispatch_human_credential, sign_reconcile_agent_credential,
+    sign_reconcile_human_credential, sign_resume_agent_credential, sign_resume_human_credential,
     AgentAccessRequest, AgentAuthorizer, AgentCredentialPresentation, AgentOperation,
-    CallerCredential, HumanProofOfPossession, ServerOperationPolicy, VerifiedAgentAuthority,
-    VerifiedCallerAuthority, VerifiedHumanAuthority,
+    CallerCredential, CallerProofRoute, HumanProofOfPossession, ServerOperationPolicy,
+    VerifiedAgentAuthority, VerifiedCallerAuthority, VerifiedHumanAuthority,
 };
 pub use auth::{
     accept_handshake, build_handshake_request, discover_service_descriptor,

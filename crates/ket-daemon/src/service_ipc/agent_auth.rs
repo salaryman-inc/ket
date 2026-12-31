@@ -12,19 +12,123 @@
 //! [`ServerOperationPolicy`] rather than trusted from client flags.
 
 use super::auth::{random_hex, NonceReplayWindow};
-use super::routing::{validate_caller_id, validate_workspace_id, CanonicalStoreIdentity};
+use super::routing::{
+    validate_caller_id, validate_workspace_id, BoundServiceRequest, CanonicalStoreIdentity,
+};
 use crate::server::LifecycleClock;
 use crate::workspace::{policy_fingerprint, EffectivePolicy};
 use crate::{KetWorkspaceServer, WorkspaceError, WorkspaceResult};
+use ket_core::FrontierId;
 use ket_crypto::{
     allows_pattern, canonical_domain_payload, cert_digest_sha256, fast_sha384,
     sign_cert_pop_request, verify_cert_pop_request, ActorKeyPair, CapabilityPolicy, CertDecision,
     ShortLivedCert,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const HUMAN_POP_DOMAIN: &[u8] = b"ket-ipc-human-pop-v1:";
+const RECONCILE_PROOF_BODY_DOMAIN: &[u8] = b"ket-ipc-reconcile-proof-v1:";
+const RESUME_PROOF_BODY_DOMAIN: &[u8] = b"ket-ipc-resume-proof-v1:";
+
+/// Fixed service IPC endpoint route bound cryptographically into every caller `PoP` signature.
+///
+/// Prevents a valid proof minted for one route (for example `dispatch`) from being replayed on
+/// `reconcile_receipt` or `resume_subscription`, and vice versa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerProofRoute {
+    /// `POST /v1/request` multiplexed store operation dispatch.
+    Dispatch {
+        /// Logical operation name classified server-side.
+        operation: String,
+        /// Optional optimistic frontier precondition bound into the dispatch proof path.
+        expected_frontier: Option<FrontierId>,
+    },
+    /// `POST /v1/receipts/reconcile` uncertain mutation receipt reconciliation.
+    ReconcileReceipt,
+    /// `POST /v1/subscriptions/resume` bound subscription cursor resumption.
+    ResumeSubscription,
+}
+
+impl CallerProofRoute {
+    /// Build the unique canonical `PoP` path binding `(workspace_id, store_fingerprint, route, request_id)`.
+    pub fn canonical_pop_path(
+        &self,
+        workspace_id: &str,
+        store_fingerprint: &str,
+        request_id: &str,
+    ) -> String {
+        match self {
+            Self::Dispatch {
+                operation,
+                expected_frontier,
+            } => {
+                let mut path = format!(
+                    "/v1/stores/{workspace_id}/{store_fingerprint}/ops/{operation}?requestId={request_id}"
+                );
+                if let Some(frontier) = expected_frontier {
+                    path.push_str("&expectedFrontierHex=");
+                    path.push_str(&hex::encode(frontier.as_bytes()));
+                }
+                path
+            }
+            Self::ReconcileReceipt => format!(
+                "/v1/stores/{workspace_id}/{store_fingerprint}/receipts/reconcile?requestId={request_id}"
+            ),
+            Self::ResumeSubscription => format!(
+                "/v1/stores/{workspace_id}/{store_fingerprint}/subscriptions/resume?requestId={request_id}"
+            ),
+        }
+    }
+}
+
+/// Compute the domain-separated canonical proof body covering every semantic parameter of a
+/// `POST /v1/receipts/reconcile` request.
+pub fn canonical_reconcile_proof_body(
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    payload_digest_sha512: &str,
+    expected_patch_digest_sha512: Option<&str>,
+) -> WorkspaceResult<Vec<u8>> {
+    let body = json!({
+        "route": "reconcile_receipt",
+        "workspaceId": store.workspace_id,
+        "storeFingerprint": store.store_fingerprint,
+        "requestId": request.request_id,
+        "operation": request.operation,
+        "callerId": request.caller.caller_id,
+        "expectedFrontier": request.expected_frontier,
+        "payloadDigestSha512": payload_digest_sha512,
+        "expectedPatchDigestSha512": expected_patch_digest_sha512,
+        "payload": request.payload,
+    });
+    canonical_domain_payload(RECONCILE_PROOF_BODY_DOMAIN, &body)
+        .map_err(WorkspaceError::integrity_error)
+}
+
+/// Compute the domain-separated canonical proof body covering every semantic parameter of a
+/// `POST /v1/subscriptions/resume` request.
+pub fn canonical_resume_proof_body(
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+) -> WorkspaceResult<Vec<u8>> {
+    let body = json!({
+        "route": "resume_subscription",
+        "workspaceId": store.workspace_id,
+        "storeFingerprint": store.store_fingerprint,
+        "requestId": request.request_id,
+        "operation": request.operation,
+        "callerId": request.caller.caller_id,
+        "expectedFrontier": request.expected_frontier,
+        "cursorToken": cursor_token,
+        "moduleFilter": module_filter,
+        "payload": request.payload,
+    });
+    canonical_domain_payload(RESUME_PROOF_BODY_DOMAIN, &body)
+        .map_err(WorkspaceError::integrity_error)
+}
 
 /// Server-derived classification and authorization requirements for a single IPC operation.
 ///
@@ -79,7 +183,34 @@ pub struct HumanProofOfPossession {
 
 impl HumanProofOfPossession {
     /// Construct a domain-separated canonical signing payload binding the human proof to the
-    /// exact store, operation, request ID, and body digest.
+    /// exact store, fixed IPC route, request ID, and body digest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn canonical_payload_for_route(
+        method: &str,
+        workspace_id: &str,
+        store_fingerprint: &str,
+        route: &CallerProofRoute,
+        request_id: &str,
+        body: &[u8],
+        actor_id: &str,
+        timestamp: u64,
+        nonce: &str,
+    ) -> WorkspaceResult<Vec<u8>> {
+        let body_sha384 = hex::encode(fast_sha384(body));
+        let path = route.canonical_pop_path(workspace_id, store_fingerprint, request_id);
+        let obj = json!({
+            "method": method.to_ascii_uppercase(),
+            "path": path,
+            "bodySha384": body_sha384,
+            "actorId": actor_id,
+            "timestamp": timestamp,
+            "nonce": nonce,
+        });
+        canonical_domain_payload(HUMAN_POP_DOMAIN, &obj).map_err(WorkspaceError::integrity_error)
+    }
+
+    /// Construct a domain-separated canonical signing payload for a dispatch operation without an
+    /// `expected_frontier` precondition.
     #[allow(clippy::too_many_arguments)]
     pub fn canonical_payload(
         method: &str,
@@ -92,31 +223,30 @@ impl HumanProofOfPossession {
         timestamp: u64,
         nonce: &str,
     ) -> WorkspaceResult<Vec<u8>> {
-        let body_sha384 = hex::encode(fast_sha384(body));
-        let path = AgentCredentialPresentation::canonical_pop_path(
+        let route = CallerProofRoute::Dispatch {
+            operation: operation.to_owned(),
+            expected_frontier: None,
+        };
+        Self::canonical_payload_for_route(
+            method,
             workspace_id,
             store_fingerprint,
-            operation,
+            &route,
             request_id,
-        );
-        let obj = json!({
-            "method": method.to_ascii_uppercase(),
-            "path": path,
-            "bodySha384": body_sha384,
-            "actorId": actor_id,
-            "timestamp": timestamp,
-            "nonce": nonce,
-        });
-        canonical_domain_payload(HUMAN_POP_DOMAIN, &obj).map_err(WorkspaceError::integrity_error)
+            body,
+            actor_id,
+            timestamp,
+            nonce,
+        )
     }
 
-    /// Sign a client-side human proof-of-possession using `human_key`.
+    /// Sign a client-side human proof-of-possession bound to `route` using `human_key`.
     #[allow(clippy::too_many_arguments)]
-    pub fn sign_for_request(
+    pub fn sign_for_route(
         human_key: &ActorKeyPair,
         method: &str,
         store: &CanonicalStoreIdentity,
-        operation: &str,
+        route: &CallerProofRoute,
         request_id: &str,
         body: &[u8],
         clock: &dyn LifecycleClock,
@@ -125,11 +255,11 @@ impl HumanProofOfPossession {
         validate_workspace_id(&store.workspace_id)?;
         let pop_timestamp = clock.now_unix_secs();
         let pop_nonce = random_hex(16)?;
-        let payload = Self::canonical_payload(
+        let payload = Self::canonical_payload_for_route(
             method,
             &store.workspace_id,
             &store.store_fingerprint,
-            operation,
+            route,
             request_id,
             body,
             &human_key.actor_id,
@@ -145,6 +275,24 @@ impl HumanProofOfPossession {
             pop_nonce,
             pop_signature_b64,
         })
+    }
+
+    /// Sign a client-side human proof-of-possession for a dispatch operation using `human_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_for_request(
+        human_key: &ActorKeyPair,
+        method: &str,
+        store: &CanonicalStoreIdentity,
+        operation: &str,
+        request_id: &str,
+        body: &[u8],
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Self> {
+        let route = CallerProofRoute::Dispatch {
+            operation: operation.to_owned(),
+            expected_frontier: None,
+        };
+        Self::sign_for_route(human_key, method, store, &route, request_id, body, clock)
     }
 }
 
@@ -168,7 +316,7 @@ pub struct AgentCredentialPresentation {
 }
 
 impl AgentCredentialPresentation {
-    /// Construct a canonical proof-of-possession path binding
+    /// Construct a canonical dispatch proof-of-possession path binding
     /// `(workspace_id, store_fingerprint, operation, request_id)` so a proof generated for one
     /// canonical store clone or operation can never be replayed on another.
     pub fn canonical_pop_path(
@@ -177,21 +325,23 @@ impl AgentCredentialPresentation {
         operation: &str,
         request_id: &str,
     ) -> String {
-        format!(
-            "/v1/stores/{workspace_id}/{store_fingerprint}/ops/{operation}?requestId={request_id}"
-        )
+        CallerProofRoute::Dispatch {
+            operation: operation.to_owned(),
+            expected_frontier: None,
+        }
+        .canonical_pop_path(workspace_id, store_fingerprint, request_id)
     }
 
-    /// Sign a client-side proof-of-possession presentation using `subject_key`.
+    /// Sign a client-side proof-of-possession presentation bound to `route` using `subject_key`.
     ///
     /// The private key is used strictly in-process on the caller and never placed into the returned struct.
     #[allow(clippy::too_many_arguments)]
-    pub fn sign_for_request(
+    pub fn sign_for_route(
         subject_key: &ActorKeyPair,
         cert: ShortLivedCert,
         method: &str,
         store: &CanonicalStoreIdentity,
-        operation: &str,
+        route: &CallerProofRoute,
         request_id: &str,
         body: &[u8],
         clock: &dyn LifecycleClock,
@@ -206,12 +356,8 @@ impl AgentCredentialPresentation {
         }
         let pop_timestamp = clock.now_unix_secs();
         let pop_nonce = random_hex(16)?;
-        let path_and_query = Self::canonical_pop_path(
-            &store.workspace_id,
-            &store.store_fingerprint,
-            operation,
-            request_id,
-        );
+        let path_and_query =
+            route.canonical_pop_path(&store.workspace_id, &store.store_fingerprint, request_id);
         let pop_signature_b64 = sign_cert_pop_request(
             subject_key,
             &cert,
@@ -231,6 +377,196 @@ impl AgentCredentialPresentation {
             pop_signature_b64,
         })
     }
+
+    /// Sign a client-side proof-of-possession presentation for a dispatch operation using `subject_key`.
+    ///
+    /// The private key is used strictly in-process on the caller and never placed into the returned struct.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_for_request(
+        subject_key: &ActorKeyPair,
+        cert: ShortLivedCert,
+        method: &str,
+        store: &CanonicalStoreIdentity,
+        operation: &str,
+        request_id: &str,
+        body: &[u8],
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Self> {
+        let route = CallerProofRoute::Dispatch {
+            operation: operation.to_owned(),
+            expected_frontier: None,
+        };
+        Self::sign_for_route(
+            subject_key,
+            cert,
+            method,
+            store,
+            &route,
+            request_id,
+            body,
+            clock,
+        )
+    }
+}
+
+/// Sign a canonical human [`CallerCredential`] for `POST /v1/request` binding `operation`,
+/// `expected_frontier`, `request_id`, store identity, and `payload`.
+pub fn sign_dispatch_human_credential(
+    human_key: &ActorKeyPair,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = serde_json::to_vec(&request.payload)
+        .map_err(|e| WorkspaceError::invalid_invocation(format!("Encode dispatch payload: {e}")))?;
+    let route = CallerProofRoute::Dispatch {
+        operation: request.operation.clone(),
+        expected_frontier: request.expected_frontier.clone(),
+    };
+    HumanProofOfPossession::sign_for_route(
+        human_key,
+        "POST",
+        store,
+        &route,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(CallerCredential::Human)
+}
+
+/// Sign a canonical agent [`CallerCredential`] for `POST /v1/request` binding `operation`,
+/// `expected_frontier`, `request_id`, store identity, and `payload`.
+pub fn sign_dispatch_agent_credential(
+    subject_key: &ActorKeyPair,
+    cert: ShortLivedCert,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = serde_json::to_vec(&request.payload)
+        .map_err(|e| WorkspaceError::invalid_invocation(format!("Encode dispatch payload: {e}")))?;
+    let route = CallerProofRoute::Dispatch {
+        operation: request.operation.clone(),
+        expected_frontier: request.expected_frontier.clone(),
+    };
+    AgentCredentialPresentation::sign_for_route(
+        subject_key,
+        cert,
+        "POST",
+        store,
+        &route,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(|pres| CallerCredential::Agent(Box::new(pres)))
+}
+
+/// Sign a canonical human [`CallerCredential`] for `POST /v1/receipts/reconcile` binding the
+/// reconcile route and every semantic parameter including digests and `operation`.
+pub fn sign_reconcile_human_credential(
+    human_key: &ActorKeyPair,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    payload_digest_sha512: &str,
+    expected_patch_digest_sha512: Option<&str>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_reconcile_proof_body(
+        store,
+        request,
+        payload_digest_sha512,
+        expected_patch_digest_sha512,
+    )?;
+    HumanProofOfPossession::sign_for_route(
+        human_key,
+        "POST",
+        store,
+        &CallerProofRoute::ReconcileReceipt,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(CallerCredential::Human)
+}
+
+/// Sign a canonical agent [`CallerCredential`] for `POST /v1/receipts/reconcile` binding the
+/// reconcile route and every semantic parameter including digests and `operation`.
+pub fn sign_reconcile_agent_credential(
+    subject_key: &ActorKeyPair,
+    cert: ShortLivedCert,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    payload_digest_sha512: &str,
+    expected_patch_digest_sha512: Option<&str>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_reconcile_proof_body(
+        store,
+        request,
+        payload_digest_sha512,
+        expected_patch_digest_sha512,
+    )?;
+    AgentCredentialPresentation::sign_for_route(
+        subject_key,
+        cert,
+        "POST",
+        store,
+        &CallerProofRoute::ReconcileReceipt,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(|pres| CallerCredential::Agent(Box::new(pres)))
+}
+
+/// Sign a canonical human [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route and every semantic parameter including `cursor_token` and `module_filter`.
+pub fn sign_resume_human_credential(
+    human_key: &ActorKeyPair,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body(store, request, cursor_token, module_filter)?;
+    HumanProofOfPossession::sign_for_route(
+        human_key,
+        "POST",
+        store,
+        &CallerProofRoute::ResumeSubscription,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(CallerCredential::Human)
+}
+
+/// Sign a canonical agent [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route and every semantic parameter including `cursor_token` and `module_filter`.
+pub fn sign_resume_agent_credential(
+    subject_key: &ActorKeyPair,
+    cert: ShortLivedCert,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body(store, request, cursor_token, module_filter)?;
+    AgentCredentialPresentation::sign_for_route(
+        subject_key,
+        cert,
+        "POST",
+        store,
+        &CallerProofRoute::ResumeSubscription,
+        &request.request_id,
+        &body,
+        clock,
+    )
+    .map(|pres| CallerCredential::Agent(Box::new(pres)))
 }
 
 /// Specific scoped workspace operation enforced server-side against Ket authority.
@@ -277,7 +613,8 @@ pub enum AgentOperation {
     ManagePolicy,
 }
 
-/// Authorization request binding the claimed caller, canonical target store, and server-derived operation.
+/// Authorization request binding the claimed caller, canonical target store, fixed IPC route,
+/// and server-derived operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentAccessRequest {
     /// Caller identity declared in the IPC envelope and pinned to the session.
@@ -286,8 +623,8 @@ pub struct AgentAccessRequest {
     pub workspace_id: String,
     /// Optional server-derived logical repository name checked against `CertScope::allowed_repos`.
     pub repo_name: Option<String>,
-    /// Operation name used in the canonical `PoP` path binding.
-    pub operation_name: String,
+    /// Fixed IPC route bound into the canonical `PoP` path to prevent cross-endpoint replay.
+    pub route: CallerProofRoute,
     /// Durable request ID used in the canonical `PoP` path binding.
     pub request_id: String,
     /// Server-derived scoped capability check enforced against live Ket authority.
@@ -506,11 +843,11 @@ impl AgentAuthorizer {
                 )
             })?;
 
-        let canonical_payload = HumanProofOfPossession::canonical_payload(
+        let canonical_payload = HumanProofOfPossession::canonical_payload_for_route(
             method,
             &store.workspace_id,
             &store.store_fingerprint,
-            &access.operation_name,
+            &access.route,
             &access.request_id,
             body,
             &proof.actor_id,
@@ -690,10 +1027,9 @@ impl AgentAuthorizer {
             }
         }
 
-        let pop_path = AgentCredentialPresentation::canonical_pop_path(
+        let pop_path = access.route.canonical_pop_path(
             &store.workspace_id,
             &store.store_fingerprint,
-            &access.operation_name,
             &access.request_id,
         );
         if !verify_cert_pop_request(

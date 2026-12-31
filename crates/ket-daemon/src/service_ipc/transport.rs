@@ -5,7 +5,8 @@
 //! durable receipts, cursor binding, and bounded drain/handoff fencing.
 
 use super::agent_auth::{
-    AgentAccessRequest, AgentOperation, CallerCredential, ServerOperationPolicy,
+    canonical_reconcile_proof_body, canonical_resume_proof_body, AgentAccessRequest,
+    AgentOperation, CallerCredential, CallerProofRoute, ServerOperationPolicy,
     VerifiedCallerAuthority,
 };
 use super::auth::{
@@ -1016,7 +1017,10 @@ async fn handle_dispatch(
         claimed_actor_id: envelope.request.caller.caller_id.clone(),
         workspace_id: store.workspace_id.clone(),
         repo_name: operation_policy.canonical_repo_name.clone(),
-        operation_name: envelope.request.operation.clone(),
+        route: CallerProofRoute::Dispatch {
+            operation: envelope.request.operation.clone(),
+            expected_frontier: envelope.request.expected_frontier.clone(),
+        },
         request_id: envelope.request.request_id.clone(),
         operation: operation_policy.required_operation.clone(),
     };
@@ -1153,12 +1157,20 @@ async fn handle_reconcile(
         },
         canonical_repo_name: None,
     };
-    let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
+    let proof_body = match canonical_reconcile_proof_body(
+        &store,
+        &req.request,
+        &req.payload_digest_sha512,
+        req.expected_patch_digest_sha512.as_deref(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
     let access = AgentAccessRequest {
         claimed_actor_id: req.request.caller.caller_id.clone(),
         workspace_id: store.workspace_id.clone(),
         repo_name: None,
-        operation_name: req.request.operation.clone(),
+        route: CallerProofRoute::ReconcileReceipt,
         request_id: req.request.request_id.clone(),
         operation: operation_policy.required_operation.clone(),
     };
@@ -1167,7 +1179,7 @@ async fn handle_reconcile(
         &req.credential,
         &access,
         "POST",
-        &payload_bytes,
+        &proof_body,
         shared.clock.as_ref(),
         &shared.replay_window,
     ) {
@@ -1268,12 +1280,20 @@ async fn handle_resume(
         },
         canonical_repo_name: None,
     };
-    let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
+    let proof_body = match canonical_resume_proof_body(
+        &store,
+        &req.request,
+        &req.cursor_token,
+        req.module_filter.as_deref(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
     let access = AgentAccessRequest {
         claimed_actor_id: req.request.caller.caller_id.clone(),
         workspace_id: store.workspace_id.clone(),
         repo_name: None,
-        operation_name: req.request.operation.clone(),
+        route: CallerProofRoute::ResumeSubscription,
         request_id: req.request.request_id.clone(),
         operation: operation_policy.required_operation.clone(),
     };
@@ -1282,7 +1302,7 @@ async fn handle_resume(
         &req.credential,
         &access,
         "POST",
-        &payload_bytes,
+        &proof_body,
         shared.clock.as_ref(),
         &shared.replay_window,
     ) {
