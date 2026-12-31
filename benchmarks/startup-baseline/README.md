@@ -2,11 +2,13 @@
 
 [Issue 397](https://github.com/salaryman-inc/ket/issues/397) · [Sampling contract (#377)](../resources/README.md)
 
+The archived runs recorded wait duration for the daemon startup lock but always marked that lock as uncontended. Their contention counts may understate contention. New runs check whether the startup lock is already held.
+
 | Report | Code | Coverage |
 |---|---|---|
 | [PRE-CHANGE-c57dd8f.md](PRE-CHANGE-c57dd8f.md) | `c57dd8f`, before standalone-default execution (#399) | small, rs0, ts0 (24 pairs each), full Kibana `watch --once` |
 | [STANDALONE-4683ade.md](STANDALONE-4683ade.md) | `4683ade` + this suite, after #399, before single-owner execution (#400/#449) | small, rs0, ts0 (24 pairs each), full Kibana `watch --once` |
-| [BASELINE.md](BASELINE.md) | current branch head on `main` after #400/#449 | small (24 pairs); rs0 `status`, `sync`, `lens spawn`, `watch --once` |
+| [BASELINE.md](BASELINE.md) | `c278d44` after #400/#449 | small (24 pairs); rs0 `status`, `sync`, `lens spawn`, `watch --once` |
 
 All three were taken on the same shared Linux host. Timing is observational, and host load varied between runs. Each report's **Coverage & Gaps** section says what could not be compared.
 

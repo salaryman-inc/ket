@@ -152,19 +152,30 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> 
 fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<DaemonClient, String> {
     let dir = root.join(".ket");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let lock_start = Instant::now();
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("daemon.start.lock"))
         .map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
-    ket_core::startup_profile_span(
-        "daemon.lock_wait",
-        lock_start,
-        "contended=0 file=daemon.start.lock",
-    );
+    if ket_core::startup_profile_enabled() {
+        let lock_start = Instant::now();
+        let contended = match lock.try_lock() {
+            Ok(()) => 0,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                lock.lock().map_err(|e| e.to_string())?;
+                1
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        };
+        ket_core::startup_profile_span(
+            "daemon.lock_wait",
+            lock_start,
+            &format!("contended={contended} file=daemon.start.lock"),
+        );
+    } else {
+        lock.lock().map_err(|e| e.to_string())?;
+    }
     if let Some(client) = DaemonClient::discover_typed(root).map_err(cli_contract::map_workspace_err)? {
         client.ping_typed().map_err(cli_contract::map_workspace_err)?;
         if options.is_some() {
