@@ -3918,10 +3918,11 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
                 record.revoked_at = Some(revoked_at);
                 let json = serde_json::to_string(&record)
                     .map_err(|e| StorageError::Codec(e.to_string()))?;
-                ops.push(SqlWriteOp::Upsert {
+                ops.push(SqlWriteOp::CompareAndSwap {
                     table: "tenant_tokens".to_string(),
                     pk,
-                    payload_json: json,
+                    expected_payload_json: Some(raw),
+                    new_payload_json: json,
                 });
             }
         }

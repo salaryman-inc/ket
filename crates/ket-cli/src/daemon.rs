@@ -1,4 +1,5 @@
-use crate::{bridge, daily, parse_profile, DaemonClient, KetHttpDaemon, KetWorkspaceServer};
+use crate::{bridge, cli_contract, daily, parse_profile, DaemonClient, KetHttpDaemon, KetWorkspaceServer};
+use ket_daemon::WorkspaceError;
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -98,15 +99,18 @@ fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
-                    return Err(
-                        "Workspace daemon is starting up; wait for startup to finish or run `ket daemon status` and retry."
-                            .into(),
-                    );
+                    return Err(cli_contract::map_workspace_err(
+                        WorkspaceError::service_unavailable(
+                            "Workspace daemon is starting up; wait for startup to finish or run `ket daemon status` and retry.",
+                        ),
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
             Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("Check daemon startup lock: {e}"));
+                return Err(cli_contract::map_workspace_err(
+                    WorkspaceError::from_io_error("Check daemon startup lock", &e),
+                ));
             }
         }
     }
@@ -124,19 +128,21 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> 
         return Ok(None);
     }
     wait_for_start_lock(&dir)?;
-    let Some(client) = DaemonClient::discover(root).map_err(|err| {
-        format!(
+    let Some(client) = DaemonClient::discover_typed(root).map_err(|err| {
+        let message = format!(
             "Active workspace daemon registration is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry."
-        )
+        );
+        cli_contract::map_workspace_err(err.with_message(message))
     })?
     else {
         return Ok(None);
     };
-    client.ping().map_err(|err| {
-        format!(
+    client.ping_typed().map_err(|err| {
+        let message = format!(
             "Active workspace daemon at {} is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry.",
             client.addr()
-        )
+        );
+        cli_contract::map_workspace_err(err.with_message(message))
     })?;
     Ok(Some(client))
 }
@@ -159,10 +165,14 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         lock_start,
         "contended=0 file=daemon.start.lock",
     );
-    if let Some(client) = DaemonClient::discover(root)? {
-        client.ping()?;
+    if let Some(client) = DaemonClient::discover_typed(root).map_err(cli_contract::map_workspace_err)? {
+        client.ping_typed().map_err(cli_contract::map_workspace_err)?;
         if options.is_some() {
-            return Err("Daemon already running. Stop it before changing options".into());
+            return Err(cli_contract::map_workspace_err(
+                WorkspaceError::service_unavailable(
+                    "Daemon already running. Stop it before changing options",
+                ),
+            ));
         }
         return Ok(client);
     }
@@ -237,10 +247,12 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         #[cfg(not(windows))]
         let status = child.try_wait();
         if status.map_err(|e| e.to_string())?.is_some() {
-            return Err("Daemon startup failed. See ket daemon logs".into());
+            return Err(cli_contract::map_workspace_err(
+                WorkspaceError::service_unavailable("Daemon startup failed. See ket daemon logs"),
+            ));
         }
-        if let Ok(Some(client)) = DaemonClient::discover(root) {
-            if client.ping().is_ok() {
+        if let Ok(Some(client)) = DaemonClient::discover_typed(root) {
+            if client.ping_typed().is_ok() {
                 #[cfg(not(windows))]
                 std::thread::spawn(move || {
                     let _ = child.wait();
@@ -259,7 +271,11 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
                 let _ = child.terminate(1);
                 let _ = child.wait(Some(Duration::from_secs(2)));
             }
-            return Err("Timed out waiting for daemon. See ket daemon logs".into());
+            return Err(cli_contract::map_workspace_err(
+                WorkspaceError::service_unavailable(
+                    "Timed out waiting for daemon. See ket daemon logs",
+                ),
+            ));
         }
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -319,9 +335,11 @@ impl Options {
                     println!("{url}");
                 }
             }
-            Action::Status => match DaemonClient::discover(&root)? {
+            Action::Status => match DaemonClient::discover_typed(&root)
+                .map_err(cli_contract::map_workspace_err)?
+            {
                 Some(client) => {
-                    client.ping()?;
+                    client.ping_typed().map_err(cli_contract::map_workspace_err)?;
                     if crate::cli_contract::is_json() {
                         crate::cli_contract::emit_json_value(&serde_json::json!({
                             "ok": true,
@@ -346,9 +364,13 @@ impl Options {
             },
             Action::Stop => {
                 let mut was_running = false;
-                if let Some(client) = DaemonClient::discover(&root)? {
+                if let Some(client) = DaemonClient::discover_typed(&root)
+                    .map_err(cli_contract::map_workspace_err)?
+                {
                     was_running = true;
-                    client.shutdown()?;
+                    client
+                        .shutdown_typed()
+                        .map_err(cli_contract::map_workspace_err)?;
                     let deadline = Instant::now() + Duration::from_secs(10);
                     let lock = File::options()
                         .read(true)
@@ -362,7 +384,9 @@ impl Options {
                             Err(e) => return Err(format!("Check daemon shutdown: {e}")),
                         }
                         if Instant::now() >= deadline {
-                            return Err("Daemon shutdown timed out".into());
+                            return Err(cli_contract::map_workspace_err(
+                                WorkspaceError::service_unavailable("Daemon shutdown timed out"),
+                            ));
                         }
                         std::thread::sleep(Duration::from_millis(40));
                     }

@@ -23,7 +23,7 @@ pub enum InitKeyMode {
     RecoverKey(PathBuf),
 }
 
-pub(super) fn is_valid_key_id(id: &str) -> bool {
+pub(crate) fn is_valid_key_id(id: &str) -> bool {
     (16..=64).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

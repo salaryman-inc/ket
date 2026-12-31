@@ -546,14 +546,14 @@ struct WorkspaceStateWire {
 /// preventing silent unauthorized history rewrites on subsequent pulls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RemoteSyncAnchor {
-    pub(crate) audit: Vec<String>,
-    pub(crate) excision_epoch: u64,
-    pub(crate) latest: String,
+pub struct RemoteSyncAnchor {
+    pub audit: Vec<String>,
+    pub excision_epoch: u64,
+    pub latest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) frontier: Option<FrontierId>,
+    pub frontier: Option<FrontierId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) synced_at_unix: Option<u64>,
+    pub synced_at_unix: Option<u64>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -810,7 +810,7 @@ impl LastCheckpointState {
     }
 }
 
-fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -6534,7 +6534,12 @@ impl KetWorkspaceServer {
             actor = actor,
             reason = reason,
         );
-        json!({"ok": false, "status": "security_rejected", "reason": reason})
+        json!({
+            "ok": false,
+            "status": "security_rejected",
+            "errorCode": crate::error::WorkspaceErrorCode::PermissionDenied,
+            "reason": reason
+        })
     }
 
     /// Keep the public audit key without granting a certificate holder a permanent policy.

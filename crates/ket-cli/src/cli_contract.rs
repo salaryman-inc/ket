@@ -3,11 +3,15 @@
 //! plan-bound authorization digests for destructive operations.
 
 use ket_core::RedactionRegistry;
+use ket_daemon::{
+    classify_legacy_message, WorkspaceError, WorkspaceErrorCategory, WorkspaceErrorCode,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Schema version for structured CLI error envelopes and plan previews.
 pub(crate) const CLI_CONTRACT_SCHEMA_VERSION: u32 = 1;
@@ -34,6 +38,23 @@ static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
 static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
+static RUNTIME_SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Register a runtime secret (such as a CLI `--token`, `--token-file` value, or `--token-value`)
+/// so all subsequent CLI error diagnostics redact it automatically.
+pub(crate) fn register_runtime_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.len() < 4 {
+        return;
+    }
+    let store = RUNTIME_SECRETS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.iter().any(|existing| existing == trimmed) {
+        guard.push(trimmed.to_owned());
+    }
+}
 
 /// Configured terminal color preference resolved from `output.color` and `NO_COLOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -264,6 +285,23 @@ impl ExitCategory {
     }
 }
 
+impl From<WorkspaceErrorCategory> for ExitCategory {
+    fn from(category: WorkspaceErrorCategory) -> Self {
+        match category {
+            WorkspaceErrorCategory::GeneralError => Self::GeneralError,
+            WorkspaceErrorCategory::InvalidInvocation => Self::InvalidInvocation,
+            WorkspaceErrorCategory::VerificationFailed => Self::VerificationFailed,
+            WorkspaceErrorCategory::Conflict => Self::Conflict,
+            WorkspaceErrorCategory::StaleState => Self::StaleState,
+            WorkspaceErrorCategory::PermissionDenied => Self::PermissionDenied,
+            WorkspaceErrorCategory::ServiceUnavailable => Self::ServiceUnavailable,
+            WorkspaceErrorCategory::MissingDependency => Self::MissingDependency,
+            WorkspaceErrorCategory::IntegrityError => Self::IntegrityError,
+            WorkspaceErrorCategory::ResourceLimit => Self::ResourceLimit,
+        }
+    }
+}
+
 /// Stable machine-readable CLI error identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) enum ErrorCode {
@@ -339,6 +377,46 @@ impl ErrorCode {
     }
 }
 
+impl From<WorkspaceErrorCode> for ErrorCode {
+    fn from(code: WorkspaceErrorCode) -> Self {
+        match code {
+            WorkspaceErrorCode::General => Self::General,
+            WorkspaceErrorCode::InvalidInvocation => Self::InvalidInvocation,
+            WorkspaceErrorCode::InteractiveRequired => Self::InteractiveRequired,
+            WorkspaceErrorCode::ConfirmationRequired => Self::ConfirmationRequired,
+            WorkspaceErrorCode::VerificationFailed => Self::VerificationFailed,
+            WorkspaceErrorCode::Conflict => Self::Conflict,
+            WorkspaceErrorCode::StaleState => Self::StaleState,
+            WorkspaceErrorCode::StalePlan => Self::StalePlan,
+            WorkspaceErrorCode::PermissionDenied => Self::PermissionDenied,
+            WorkspaceErrorCode::ServiceUnavailable => Self::ServiceUnavailable,
+            WorkspaceErrorCode::MissingDependency => Self::MissingDependency,
+            WorkspaceErrorCode::IntegrityError => Self::IntegrityError,
+            WorkspaceErrorCode::ResourceLimit => Self::ResourceLimit,
+        }
+    }
+}
+
+impl From<ErrorCode> for WorkspaceErrorCode {
+    fn from(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::General => Self::General,
+            ErrorCode::InvalidInvocation => Self::InvalidInvocation,
+            ErrorCode::InteractiveRequired => Self::InteractiveRequired,
+            ErrorCode::ConfirmationRequired => Self::ConfirmationRequired,
+            ErrorCode::VerificationFailed => Self::VerificationFailed,
+            ErrorCode::Conflict => Self::Conflict,
+            ErrorCode::StaleState => Self::StaleState,
+            ErrorCode::StalePlan => Self::StalePlan,
+            ErrorCode::PermissionDenied => Self::PermissionDenied,
+            ErrorCode::ServiceUnavailable => Self::ServiceUnavailable,
+            ErrorCode::MissingDependency => Self::MissingDependency,
+            ErrorCode::IntegrityError => Self::IntegrityError,
+            ErrorCode::ResourceLimit => Self::ResourceLimit,
+        }
+    }
+}
+
 /// Structured CLI failure carrying a stable error code, exit category, redacted message,
 /// actionable next steps, and optional structured payload details.
 #[derive(Debug, Clone)]
@@ -411,14 +489,40 @@ impl CliError {
         Self::new(ErrorCode::MissingDependency, message)
     }
 
-    #[cfg(test)]
     pub(crate) fn permission_denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ServiceUnavailable, message)
+    }
+
+    pub(crate) fn resource_limit(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ResourceLimit, message)
     }
 
     /// Process exit code for this error.
     pub(crate) const fn exit_code(&self) -> i32 {
         self.code.exit_code()
+    }
+
+    /// Map a transport-independent [`WorkspaceError`] directly into a [`CliError`]
+    /// without inspecting error message wording.
+    pub(crate) fn from_workspace_error(err: WorkspaceError) -> Self {
+        let code = ErrorCode::from(err.code);
+        let mut cli_err = Self::new(code, err.message);
+        for step in err.next_steps {
+            cli_err = cli_err.with_next_step(step);
+        }
+        if let Some(details) = err.details {
+            cli_err = cli_err.with_details(details);
+        }
+        if cli_err.next_steps.is_empty() {
+            for step in default_next_steps(code, &cli_err.message) {
+                cli_err = cli_err.with_next_step(step);
+            }
+        }
+        cli_err
     }
 
     /// Classify an unstructured `String` error from lower layers into a stable [`CliError`]
@@ -516,6 +620,12 @@ impl CliError {
     }
 }
 
+/// Convert a typed [`WorkspaceError`] into a tagged CLI error string preserving its exact
+/// error code, next steps, and structured details.
+pub(crate) fn map_workspace_err(err: WorkspaceError) -> String {
+    CliError::from_workspace_error(err).into_tagged_string()
+}
+
 const TAGGED_ERROR_PREFIX: &str = "\x1eKET_CLI_ERROR:";
 
 fn decode_tagged_error(raw: &str) -> Option<CliError> {
@@ -577,6 +687,14 @@ pub(crate) fn build_cli_redaction_registry() -> RedactionRegistry {
             }
         }
     }
+    if let Some(store) = RUNTIME_SECRETS.get() {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for secret in guard.iter() {
+            reg.register_secret_str(secret);
+        }
+    }
     reg
 }
 
@@ -616,19 +734,27 @@ fn redact_bearer_in_json(value: &mut Value) {
 }
 
 fn redact_bearer_and_url_tokens(input: &str) -> String {
-    let mut out = replace_marker_value(input, "Bearer ", |b| {
+    let mut out = replace_marker_value(input, "Bearer ", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
-    out = replace_marker_value(&out, "bearer ", |b| {
+    out = replace_marker_value(&out, "bearer ", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
-    out = replace_marker_value(&out, "#token=", |b| {
+    out = replace_marker_value(&out, "#token=", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b'&' | b')' | b']' | b'}')
+    });
+    out = replace_marker_value(&out, "ket_tok_", true, |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
     out
 }
 
-fn replace_marker_value(input: &str, marker: &str, value_pred: fn(u8) -> bool) -> String {
+fn replace_marker_value(
+    input: &str,
+    marker: &str,
+    replace_marker: bool,
+    value_pred: fn(u8) -> bool,
+) -> String {
     if !input.contains(marker) {
         return input.to_owned();
     }
@@ -644,7 +770,8 @@ fn replace_marker_value(input: &str, marker: &str, value_pred: fn(u8) -> bool) -
             end += 1;
         }
         if end > val_start && &input[val_start..end] != ket_core::REDACTED_SECRET_MARKER {
-            out.push_str(&input[cursor..val_start]);
+            let cut = if replace_marker { start } else { val_start };
+            out.push_str(&input[cursor..cut]);
             out.push_str(ket_core::REDACTED_SECRET_MARKER);
             cursor = end;
             search_from = end;
@@ -819,294 +946,7 @@ pub(crate) fn from_clap_error(err: &clap::Error) -> CliError {
 }
 
 fn classify_message(raw: &str) -> ErrorCode {
-    let lower = raw.to_ascii_lowercase();
-    let auth_status = lower
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|token| matches!(token, "401" | "403"));
-
-    if contains_any(
-        &lower,
-        &[
-            "schemaversion",
-            "audit verification failed",
-            "signature",
-            "merkle",
-            "hash mismatch",
-            "tamper",
-            "corrupt",
-            "forged",
-            "unsafe output path",
-            "unsafe lens path",
-            "unsafe identity",
-            "unsafe agent key",
-            "symlink",
-            "attestation",
-            "fsck",
-            "ca public key mismatch",
-            "ca certificate key",
-            "does not match keyfile",
-            "prepared patch does not match",
-            "prepared content differs",
-            "missing audit boundary",
-            "cannot identify audit entries",
-            "cannot replay",
-            "pack",
-            "finality",
-            "digest mismatch",
-            "checksum",
-            "integrity",
-            "torn",
-        ],
-    ) && !auth_status
-        && !contains_any(
-            &lower,
-            &["no active superposition", "approval", "revoked", "expired"],
-        )
-    {
-        return ErrorCode::IntegrityError;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "byte budget",
-            "max_bytes",
-            "max_blob_bytes",
-            "oversized",
-            "quota",
-            "no space left",
-            "disk full",
-            "out of leaves",
-            "no leaves remaining",
-            "leaves exhausted",
-            "too many open files",
-            "lock busy",
-            "wouldblock",
-            "resource limit",
-            "memory limit",
-            "exceeds maximum",
-            "exceeded",
-        ],
-    ) {
-        return ErrorCode::ResourceLimit;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "stale plan",
-            "plan digest",
-            "plan mismatch",
-            "expectedrevision",
-            "expected revision",
-            "revision mismatch",
-            "stale",
-            "the conflict changed",
-            "workspace advanced during sync",
-            "changed since",
-            "predates excision",
-        ],
-    ) {
-        return if lower.contains("plan") {
-            ErrorCode::StalePlan
-        } else {
-            ErrorCode::StaleState
-        };
-    }
-
-    if auth_status
-        || contains_any(
-            &lower,
-            &[
-                "unauthorized",
-                "forbidden",
-                "permission denied",
-                "security_rejected",
-                "security policy rejected",
-                "certificate rejected",
-                "lacks local lens landing capability",
-                "lacks read access",
-                "lacks confidentiality scope",
-                "lacks secret scope",
-                "unknown actor",
-                "information-flow violation",
-                "approval_required",
-                "requires approval",
-                "requires independent approval",
-                "cannot self-approve",
-                "cannot excise self",
-                "revoked",
-                "expired",
-                "unsafe identity permissions",
-                "protected content",
-                "authentication required",
-                "not allowed",
-                "missing capability",
-                "capability denied",
-                "access denied",
-                "cannot delete protected track",
-                "protected track",
-                "refusing self-referential trust-root",
-                "refusing to register a private",
-                "belongs to",
-                "outside allowed",
-                "scope violation",
-                "device authorization denied",
-            ],
-        )
-    {
-        return ErrorCode::PermissionDenied;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "daemon startup failed",
-            "timed out waiting for daemon",
-            "daemon shutdown timed out",
-            "daemon already running",
-            "daemon unavailable",
-            "daemon shutting down",
-            "daemon is shutting down",
-            "daemon is starting up",
-            "is unavailable or transitioning",
-            "read active daemon.json",
-            "invalid local daemon",
-            "invalid daemon.json",
-            "connection refused",
-            "connection reset",
-            "broken pipe",
-            "timed out",
-            "timeout",
-            "sse connect failed",
-            "sse read error",
-            "sse stream ended",
-            "oidc discovery failed",
-            "oidc request failed",
-            "ca issue request failed",
-            "authentication request failed (http 5",
-            "http 500",
-            "http 502",
-            "http 503",
-            "http 504",
-            "service unavailable",
-            "runner verification unavailable",
-            "dns",
-            "failed to connect",
-            "unreachable",
-            "network",
-        ],
-    ) {
-        return ErrorCode::ServiceUnavailable;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "superposition",
-            "causal conflict",
-            "structural conflict",
-            "unlanded edit",
-            "overlapping changes",
-            "already initialized",
-            "already exists",
-            "already contains an active ket lens",
-            "resolve pending patches",
-            "break an assumption",
-            "cannot revert",
-            "choose a new output directory",
-            "file exists",
-            "conflicting key already exists",
-            "conflict",
-        ],
-    ) {
-        return ErrorCode::Conflict;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "verification failed",
-            "failed verification",
-            "witness",
-            "type error",
-            "typecheck",
-            "checks_failed",
-            "offline scan failed",
-            "derived",
-            "resolution rejected",
-        ],
-    ) {
-        return ErrorCode::VerificationFailed;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "no .ket workspace",
-            "no ket workspace",
-            "not initialized",
-            "run 'ket init'",
-            "run ket init",
-            "no .ket-lens",
-            "no .ket workspace bound",
-            "required plugin",
-            "plugins available",
-            "review ket.plugins",
-            "missing identity or session",
-            "no refresh token",
-            "set visual or editor",
-            "no such file or directory",
-            "cannot find",
-            "not found",
-            "does not exist",
-            "unknown frontier",
-            "unknown patch",
-            "unknown goal",
-            "unknown remote",
-            "unknown track",
-            "no patches by",
-            "missing preimage",
-            "missing <script>",
-            "deps_changed",
-            "no adapter",
-            "unsupported language",
-            "set ket_home",
-            "cannot locate",
-        ],
-    ) {
-        return ErrorCode::MissingDependency;
-    }
-
-    if contains_any(
-        &lower,
-        &[
-            "invalid",
-            "expected ",
-            "cannot be used with",
-            "requires ",
-            "supply --",
-            "provide --",
-            "specify ",
-            "duplicate --",
-            "ambiguous",
-            "use --",
-            "refusing to close",
-            "refusing to spawn",
-            "refusing to remove",
-            "not a ket lens directory",
-            "cannot --revoke",
-            "resolution cancelled",
-        ],
-    ) {
-        return ErrorCode::InvalidInvocation;
-    }
-
-    ErrorCode::General
-}
-
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
+    ErrorCode::from(classify_legacy_message(raw))
 }
 
 fn default_next_steps(code: ErrorCode, message: &str) -> Vec<String> {
@@ -1203,20 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_ports_are_not_http_status_codes() {
-        for port in [45401, 40312] {
-            let message = format!(
-                "Active workspace daemon at http://127.0.0.1:{port} is unavailable or transitioning"
-            );
-            assert_eq!(classify_message(&message), ErrorCode::ServiceUnavailable);
-        }
-        for status in [401, 403] {
-            let message = format!("Daemon unavailable (HTTP {status})");
-            assert_eq!(classify_message(&message), ErrorCode::PermissionDenied);
-        }
-    }
-
-    #[test]
     fn message_classifier_maps_all_error_categories() {
         assert_eq!(
             CliError::from_message("Invalid --meta format".into()).code,
@@ -1302,5 +1128,97 @@ mod tests {
         assert_eq!(decoded.exit_code(), 2);
         assert_eq!(decoded.next_steps, vec!["ket excise bot --plan plan:123"]);
         assert_eq!(decoded.details.unwrap()["planId"], "plan:123");
+    }
+
+    #[test]
+    fn daemon_ports_are_not_http_status_codes() {
+        for port in [45401, 40312] {
+            let message = format!(
+                "Active workspace daemon at http://127.0.0.1:{port} is unavailable or transitioning"
+            );
+            assert_eq!(classify_message(&message), ErrorCode::ServiceUnavailable);
+            assert_eq!(
+                CliError::from_message(message).exit_code(),
+                ExitCategory::ServiceUnavailable.exit_code()
+            );
+        }
+        for status in [401, 403] {
+            let message = format!("Daemon unavailable (HTTP {status})");
+            assert_eq!(classify_message(&message), ErrorCode::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn workspace_error_maps_directly_without_string_matching() {
+        let cases = [
+            (WorkspaceErrorCode::General, ErrorCode::General, 1),
+            (
+                WorkspaceErrorCode::InvalidInvocation,
+                ErrorCode::InvalidInvocation,
+                2,
+            ),
+            (
+                WorkspaceErrorCode::InteractiveRequired,
+                ErrorCode::InteractiveRequired,
+                2,
+            ),
+            (
+                WorkspaceErrorCode::ConfirmationRequired,
+                ErrorCode::ConfirmationRequired,
+                2,
+            ),
+            (
+                WorkspaceErrorCode::VerificationFailed,
+                ErrorCode::VerificationFailed,
+                3,
+            ),
+            (WorkspaceErrorCode::Conflict, ErrorCode::Conflict, 4),
+            (WorkspaceErrorCode::StaleState, ErrorCode::StaleState, 5),
+            (WorkspaceErrorCode::StalePlan, ErrorCode::StalePlan, 5),
+            (
+                WorkspaceErrorCode::PermissionDenied,
+                ErrorCode::PermissionDenied,
+                6,
+            ),
+            (
+                WorkspaceErrorCode::ServiceUnavailable,
+                ErrorCode::ServiceUnavailable,
+                7,
+            ),
+            (
+                WorkspaceErrorCode::MissingDependency,
+                ErrorCode::MissingDependency,
+                8,
+            ),
+            (
+                WorkspaceErrorCode::IntegrityError,
+                ErrorCode::IntegrityError,
+                9,
+            ),
+            (
+                WorkspaceErrorCode::ResourceLimit,
+                ErrorCode::ResourceLimit,
+                10,
+            ),
+        ];
+
+        for (ws_code, expected_code, expected_exit) in cases {
+            let ws_err = WorkspaceError::new(
+                ws_code,
+                "misleading wording: HTTP 401 http://127.0.0.1:45401 http://127.0.0.1:40312 corrupt quota",
+            )
+            .with_next_step("custom next step")
+            .with_details(json!({"source": "typed"}));
+            let cli_err = CliError::from_workspace_error(ws_err);
+            assert_eq!(cli_err.code, expected_code);
+            assert_eq!(cli_err.exit_code(), expected_exit);
+            assert_eq!(cli_err.next_steps, vec!["custom next step"]);
+            assert_eq!(cli_err.details.as_ref().unwrap()["source"], "typed");
+            assert_eq!(
+                ExitCategory::from(ws_code.category()),
+                expected_code.category()
+            );
+            assert_eq!(WorkspaceErrorCode::from(expected_code), ws_code);
+        }
     }
 }
