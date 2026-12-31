@@ -592,11 +592,20 @@ impl WorkspaceLock {
         }
         let file = options.open(path).map_err(err)?;
         let start = Instant::now();
+        let mut contended: u32 = 0;
         loop {
             match file.try_lock() {
                 Ok(()) => {
                     if private {
                         restrict_file_access(&file, path)?;
+                    }
+                    if ket_core::startup_profile_enabled() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
+                        ket_core::startup_profile_span(
+                            "workspace.lock_wait",
+                            start,
+                            &format!("contended={contended} file={name}"),
+                        );
                     }
                     return Ok(Self { file });
                 }
@@ -607,7 +616,10 @@ impl WorkspaceLock {
                         path.display()
                     ));
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::WouldBlock) => {
+                    contended = contended.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }

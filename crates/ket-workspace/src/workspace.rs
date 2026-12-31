@@ -2548,6 +2548,8 @@ impl KetWorkspaceServer {
 
     /// Open without resuming checks, scheduling background probes, or spawning webhook workers.
     pub fn open_for_review(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
+        let _load_guard =
+            ket_core::startup_profile_guard("workspace.load", || "mode=review".to_owned());
         if !source_dir.is_dir() {
             return Err(format!(
                 "Workspace source directory {} is unavailable (missing path or disconnected drive)",
@@ -2700,6 +2702,8 @@ impl KetWorkspaceServer {
         profile: McpProfile,
         key_home: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let _load_guard =
+            ket_core::startup_profile_guard("workspace.load", || "mode=full".to_owned());
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
@@ -4684,6 +4688,7 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         bypass_cache: bool,
     ) -> Result<VerificationResult, String> {
+        let _check_guard = ket_core::startup_profile_guard("verify.check_dir", String::new);
         let codecs = StorageCodecRegistry::default();
         let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
         let chunks = ket_lang::ChunkStore::open(scratch.path())?;
@@ -7061,6 +7066,8 @@ impl KetWorkspaceServer {
     }
 
     fn persist_metadata_with_lock(&self, plugin_lock: Option<String>) -> Result<(), String> {
+        let _persist_guard =
+            ket_core::startup_profile_guard("workspace.persist", || "part=metadata".to_owned());
         let ket_dir = self.store_root.join(".ket");
         let mut public_keys = BTreeMap::new();
         for (aid, kp) in &self.keys.keys {
@@ -7434,6 +7441,8 @@ impl KetWorkspaceServer {
     }
 
     fn persist_checkpoint(&self) -> Result<(), String> {
+        let _persist_guard =
+            ket_core::startup_profile_guard("workspace.persist", || "part=checkpoint".to_owned());
         let count = self.log.entries.len();
         let history_hash = self.history_hash(count);
         let sealed_count = self.log.sealed_len().min(count);

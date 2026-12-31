@@ -769,3 +769,60 @@ fn set_and_unset_validate_constraints_before_persisting() {
     .unwrap_err();
     assert!(trust_anchor_err.contains(".ket/config.json"));
 }
+
+#[test]
+fn large_lens_manifest_projects_identity_without_config_size_limit() {
+    let tmp = TempDir::new();
+    let lens = tmp.path().join("lens");
+    let file_hashes: serde_json::Map<String, serde_json::Value> = (0..12_000)
+        .map(|i| {
+            (
+                format!("compiler/rustc_mod_{i:05}/src/lib.rs"),
+                json!("a".repeat(128)),
+            )
+        })
+        .collect();
+    write_json(
+        &lens.join(".ket-lens/manifest.json"),
+        &json!({
+            "baseFrontier": "F1",
+            "fileHashes": file_hashes,
+            "actorId": "agent-large",
+            "goalId": "goal-397",
+            "sessionId": 42,
+        }),
+    );
+    let size = fs::metadata(lens.join(".ket-lens/manifest.json")).unwrap().len();
+    assert!(size > 1024 * 1024, "fixture must exceed the config file limit: {size}");
+
+    let paths = ConfigPaths {
+        machine_config: Some(tmp.path().join("no-machine.json")),
+        user_settings: Some(tmp.path().join("no-user.json")),
+        repository_root: None,
+        lens_root: Some(lens.clone()),
+    };
+    let env = BTreeMap::new();
+    let report = resolve_config_strict_with(&paths, env_lookup(&env), &[]).unwrap();
+    assert!(report.lens_detected);
+    assert_eq!(
+        report.value("lens.actorId"),
+        Some(&ConfigValue::String("agent-large".into()))
+    );
+    assert_eq!(
+        report.value("lens.goalId"),
+        Some(&ConfigValue::String("goal-397".into()))
+    );
+    assert_eq!(
+        report.value("lens.sessionId"),
+        Some(&ConfigValue::Null),
+        "non-string identity fields are ignored"
+    );
+
+    fs::write(lens.join(".ket-lens/manifest.json"), b"[\"actorId\"]").unwrap();
+    let err = resolve_config_with(&paths, env_lookup(&env), &[]).unwrap_err();
+    assert!(err.contains("expected a top-level JSON object"), "{err}");
+
+    fs::write(lens.join(".ket-lens/manifest.json"), b"{\"actorId\": ").unwrap();
+    let err = resolve_config_with(&paths, env_lookup(&env), &[]).unwrap_err();
+    assert!(err.contains("Malformed JSON"), "{err}");
+}

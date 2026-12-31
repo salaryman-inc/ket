@@ -298,6 +298,16 @@ impl DaemonClient {
     }
 
     pub fn discover(root: &Path) -> Result<Option<Self>, String> {
+        let start = std::time::Instant::now();
+        let res = Self::discover_inner(root);
+        if ket_core::startup_profile_enabled() {
+            let found = matches!(res, Ok(Some(_)));
+            ket_core::startup_profile_span("daemon.discover", start, &format!("found={found}"));
+        }
+        res
+    }
+
+    fn discover_inner(root: &Path) -> Result<Option<Self>, String> {
         let dir = root.join(".ket");
         if !dir
             .join("daemon.lock")
@@ -342,6 +352,7 @@ impl DaemonClient {
     }
 
     pub fn ping(&self) -> Result<(), String> {
+        let _ping_guard = ket_core::startup_profile_guard("daemon.ping", String::new);
         let response = Self::fast_http_agent()
             .get(format!("{}/api/daemon/ping", self.addr()))
             .header("Authorization", format!("Bearer {}", self.0.token))
@@ -451,6 +462,7 @@ impl DaemonClient {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
+        let _rpc_guard = ket_core::startup_profile_guard("daemon.rpc", || "op=land".to_owned());
         if cert.is_some() || fresh {
             self.post(
                 "/api/lens/land",
@@ -506,6 +518,8 @@ impl DaemonClient {
 
     /// Read the daemon's cached non-authoritative upstream Frontier notification, if any.
     pub fn observed_upstream(&self) -> Option<ObservedUpstreamFrontier> {
+        let _rpc_guard =
+            ket_core::startup_profile_guard("daemon.rpc", || "op=observed_upstream".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -533,6 +547,7 @@ impl DaemonClient {
 
     /// Refresh the daemon and return the committed revision for local projection.
     pub fn sync(&self) -> Result<String, String> {
+        let _rpc_guard = ket_core::startup_profile_guard("daemon.rpc", || "op=sync".to_owned());
         self.post::<Option<String>>("/api/lens/sync", ())?
             .ok_or_else(|| "Missing daemon revision".into())
     }

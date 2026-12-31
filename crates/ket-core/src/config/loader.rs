@@ -383,7 +383,7 @@ fn flatten_settings_object(
     Ok(())
 }
 
-fn read_bounded_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+fn inspect_regular_file(path: &Path, label: &str) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         sanitize_diagnostic_message(&format!("Failed to inspect {label} configuration file: {e}"))
     })?;
@@ -397,6 +397,11 @@ fn read_bounded_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, String
             "Invalid {label} configuration path: expected a regular file."
         ));
     }
+    Ok(meta)
+}
+
+fn read_bounded_regular_file(path: &Path, label: &str) -> Result<Vec<u8>, String> {
+    let meta = inspect_regular_file(path, label)?;
     if meta.len() > MAX_CONFIG_FILE_BYTES {
         return Err(format!(
             "{label} configuration file exceeds the {MAX_CONFIG_FILE_BYTES}-byte safety limit."
@@ -629,24 +634,61 @@ fn normalize_kebab(raw: &str) -> String {
 /// Project safe, non-sensitive identity correlation fields from `.ket-lens/manifest.json`.
 ///
 /// Restricted paths (`keyFile`, `certFile`, `storeRoot`, `sourceDir`) are intentionally omitted.
+///
+/// The manifest is workspace state that grows with the number of tracked files, so it is
+/// stream-parsed for the identity fields only instead of being held to the config file size limit.
 fn load_existing_lens_manifest(path: &Path, layers: &mut LoadedLayers) -> Result<(), String> {
-    let raw = read_bounded_regular_file(path, "lens .ket-lens/manifest.json")?;
-    let doc: Value = serde_json::from_slice(&raw).map_err(|e| {
+    #[derive(serde::Deserialize)]
+    struct LensIdentityFields {
+        #[serde(rename = "actorId")]
+        actor: Option<Value>,
+        #[serde(rename = "goalId")]
+        goal: Option<Value>,
+        #[serde(rename = "sessionId")]
+        session: Option<Value>,
+    }
+
+    struct LensIdentityVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for LensIdentityVisitor {
+        type Value = LensIdentityFields;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a top-level JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    inspect_regular_file(path, "lens .ket-lens/manifest.json")?;
+    let file = fs::File::open(path).map_err(|e| {
         sanitize_diagnostic_message(&format!(
-            "Malformed JSON in lens .ket-lens/manifest.json: {e}."
+            "Failed to read lens .ket-lens/manifest.json configuration file: {e}"
         ))
     })?;
-    let obj = doc.as_object().ok_or_else(|| {
-        "Malformed lens .ket-lens/manifest.json: expected a top-level JSON object.".to_string()
-    })?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+    let fields = serde::Deserializer::deserialize_map(&mut de, LensIdentityVisitor)
+        .and_then(|fields| de.end().map(|()| fields))
+        .map_err(|e| {
+            if e.is_data() {
+                "Malformed lens .ket-lens/manifest.json: expected a top-level JSON object."
+                    .to_string()
+            } else {
+                sanitize_diagnostic_message(&format!(
+                    "Malformed JSON in lens .ket-lens/manifest.json: {e}."
+                ))
+            }
+        })?;
     let src = "lens:.ket-lens/manifest.json";
 
-    for (manifest_field, setting_key) in [
-        ("actorId", "lens.actorId"),
-        ("goalId", "lens.goalId"),
-        ("sessionId", "lens.sessionId"),
+    for (field, setting_key) in [
+        (&fields.actor, "lens.actorId"),
+        (&fields.goal, "lens.goalId"),
+        (&fields.session, "lens.sessionId"),
     ] {
-        if let Some(val) = obj.get(manifest_field).and_then(Value::as_str) {
+        if let Some(val) = field.as_ref().and_then(Value::as_str) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 if let Some(desc) = find_descriptor(setting_key) {

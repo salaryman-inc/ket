@@ -118,6 +118,7 @@ fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
 /// an active owner holds `.ket/daemon.lock` and passes health checks, and an
 /// actionable error when a daemon is mid-startup, shutting down, or unhealthy.
 pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
+    let _owner_guard = ket_core::startup_profile_guard("daemon.active_owner", String::new);
     let dir = root.join(".ket");
     if !dir.is_dir() {
         return Ok(None);
@@ -145,6 +146,7 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> 
 fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<DaemonClient, String> {
     let dir = root.join(".ket");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock_start = Instant::now();
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -152,6 +154,11 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         .open(dir.join("daemon.start.lock"))
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
+    ket_core::startup_profile_span(
+        "daemon.lock_wait",
+        lock_start,
+        "contended=0 file=daemon.start.lock",
+    );
     if let Some(client) = DaemonClient::discover(root)? {
         client.ping()?;
         if options.is_some() {
@@ -159,6 +166,7 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         }
         return Ok(client);
     }
+    let _spawn_guard = ket_core::startup_profile_guard("daemon.spawn", String::new);
     let log = dir.join("daemon.log");
     ket_crypto::persistence::write_private(&log, &[], true)?;
     let out = File::options()

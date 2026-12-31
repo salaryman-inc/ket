@@ -123,9 +123,10 @@ pub use secrets::{
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{
-    startup_profile_enabled, startup_profile_mark_epoch, startup_profile_span, KetTelemetryLayer,
-    OtlpSpanRecord, PhaseTimings, SecurityDenialEvent, TelemetryCollector, TelemetrySnapshot,
-    TenantGcMetrics, TenantStorageMetrics, PHASE_TIMINGS_HEADER,
+    startup_profile_enabled, startup_profile_guard, startup_profile_mark_epoch,
+    startup_profile_span, KetTelemetryLayer, OtlpSpanRecord, PhaseTimings, SecurityDenialEvent,
+    StartupProfileSpan, TelemetryCollector, TelemetrySnapshot, TenantGcMetrics,
+    TenantStorageMetrics, PHASE_TIMINGS_HEADER,
 };
 pub use types::*;
 pub use witness::{WitnessIndex, WitnessSelection};

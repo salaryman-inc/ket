@@ -2114,6 +2114,13 @@ impl Dispatcher {
         .and_then(|r| r);
 
         let wake_us = wake_start.elapsed().as_micros() as u64;
+        if ket_core::startup_profile_enabled() {
+            ket_core::startup_profile_span(
+                "daemon.wake",
+                wake_start,
+                &format!("ok={}", reopened.is_ok()),
+            );
+        }
         let now = self.clock.now_monotonic();
 
         match reopened {

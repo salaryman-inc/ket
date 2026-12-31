@@ -236,6 +236,9 @@ impl Session {
         {
             return Ok(old);
         }
+        let _spawn_guard = ket_core::startup_profile_guard("worker.spawn", || {
+            format!("lang={}", adapter.pin.id)
+        });
         let (scratch, staged_entry, program, args) = adapter.stage()?;
         let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
         #[cfg(target_os = "linux")]
