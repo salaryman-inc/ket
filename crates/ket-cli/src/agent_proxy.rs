@@ -856,9 +856,11 @@ impl Options {
             timings_env: "KET_BENCH_PROXY_TIMINGS_LOG",
         }
         .build()?;
-        let (src, store, root) = self.resolve_workspace_paths()?;
-        let (backend, service_policy) =
-            resolve_backend(self.backend.as_deref(), McpBackend::Auto, Some(&root))?;
+        let (backend, service_policy) = resolve_backend(
+            self.backend.as_deref(),
+            McpBackend::Auto,
+            self.store.as_deref().or(self.src.as_deref()),
+        )?;
         if self.daemon.is_some() && backend == McpBackend::Embedded {
             return Err("--daemon cannot be combined with --backend embedded".into());
         }
@@ -915,6 +917,7 @@ impl Options {
             return run_delegated_daemon(&daemon_url, &token, signer, &dispatch_cfg);
         }
 
+        let (src, store, root) = self.resolve_workspace_paths()?;
         match backend {
             McpBackend::Embedded => {
                 let ws = open_foreground_workspace(
