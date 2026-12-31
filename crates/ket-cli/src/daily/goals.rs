@@ -25,13 +25,9 @@ pub(crate) enum Action {
         status: Option<String>,
         #[arg(long)]
         query: Option<String>,
-        #[arg(long)]
-        json: bool,
     },
     Show {
         slug: String,
-        #[arg(long)]
-        json: bool,
     },
     Switch {
         slug: String,
@@ -43,6 +39,12 @@ pub(crate) enum Action {
         slug: String,
         #[arg(long)]
         dry_run: bool,
+        /// Authorize goal abort bound to the exact plan ID from `--dry-run`
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
+        /// Prompt for interactive plan confirmation in a TTY
+        #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
+        interactive: bool,
     },
     Revert {
         slug: String,
@@ -54,14 +56,14 @@ pub(crate) enum Action {
 pub(super) fn run(ws: &mut KetWorkspaceServer, dir: &Path, action: Action) -> Result<(), String> {
     let (name, mut args) = match action {
         Action::Policy { mode } => return ws.set_goal_policy(mode == "explicit"),
-        Action::List { status, query, .. } => {
+        Action::List { status, query } => {
             println!(
                 "{}",
                 json!(ws.goal_views(status.as_deref(), query.as_deref()))
             );
             return Ok(());
         }
-        Action::Show { slug, .. } => {
+        Action::Show { slug } => {
             let view = ws
                 .goal_views(None, None)
                 .into_iter()
@@ -79,8 +81,23 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, dir: &Path, action: Action) -> Re
             manifest.goal_id = Some(slug);
             return manifest.save(dir);
         }
-        Action::Abort { slug, dry_run } => {
-            return track::excise(ws, None, Some(&slug), false, None, None, dry_run)
+        Action::Abort {
+            slug,
+            dry_run,
+            plan,
+            interactive,
+        } => {
+            return track::excise(
+                ws,
+                None,
+                Some(&slug),
+                false,
+                None,
+                None,
+                dry_run,
+                plan.as_deref(),
+                interactive,
+            )
         }
         Action::Revert { slug, track } => ("ket_goal_revert", json!({"goalId":slug,"track":track})),
         Action::Complete { slug } => ("ket_goal_complete", json!({"goalId":slug})),
