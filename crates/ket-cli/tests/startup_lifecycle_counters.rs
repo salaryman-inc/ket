@@ -28,6 +28,7 @@ struct Counters {
     daemon_workspace_loads: usize,
     graph_hydrations: usize,
     daemon_discovers: usize,
+    daemon_pings: usize,
     daemon_owner_checks: usize,
     daemon_spawns: usize,
     daemon_wakes: usize,
@@ -221,6 +222,7 @@ fn summarize(records: &[TraceRecord], cli_pid: u32) -> Counters {
             "workspace.load" => c.daemon_workspace_loads += 1,
             "workspace.hydrate_graph" => c.graph_hydrations += 1,
             "daemon.discover" if is_cli => c.daemon_discovers += 1,
+            "daemon.ping" if is_cli => c.daemon_pings += 1,
             "daemon.ensure" | "daemon.active_owner" if is_cli => c.daemon_owner_checks += 1,
             "daemon.spawn" if is_cli => c.daemon_spawns += 1,
             "daemon.wake" if !is_cli => c.daemon_wakes += 1,
@@ -436,7 +438,8 @@ fn cold_service_and_sync_local_open_counters() {
     assert_eq!(local_c.daemon_workspace_loads, 0);
 
     let (_, check_c) = repo.run_traced(&["check", "--unsafe-unsandboxed-witnesses"]);
-    assert_eq!(check_c.daemon_discovers, 0);
+    assert_eq!(check_c.daemon_discovers, 1, "check must discover the active owner once");
+    assert_eq!(check_c.daemon_pings, 1, "check must authenticate the active owner once");
     assert_eq!(check_c.daemon_spawns, 0);
     assert_eq!(check_c.daemon_wakes, 0);
     assert_eq!(check_c.cli_workspace_loads, 1);
