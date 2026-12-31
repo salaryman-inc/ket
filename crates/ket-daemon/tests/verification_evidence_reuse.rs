@@ -1211,6 +1211,7 @@ fn absolute_python() -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+#[cfg(unix)]
 fn write_python_tool(path: &Path, version: u32, python: &str) {
     fs::write(
         path,
@@ -1233,6 +1234,7 @@ fn py_typecheck_decision(res: &VerificationResult) -> ket_core::EvidenceDecision
         .unwrap_or_else(|| panic!("missing typecheck:py decision: {:?}", res.evidence()))
 }
 
+#[cfg(unix)]
 fn assert_py_group_reused(res: &VerificationResult, context: &str) {
     assert!(res.ok, "{context}: {res:?}");
     let d = py_typecheck_decision(res);
@@ -1240,6 +1242,7 @@ fn assert_py_group_reused(res: &VerificationResult, context: &str) {
     assert_eq!(d.outcome, EvidenceOutcome::Reused, "{context}: {d:?}");
 }
 
+#[cfg(unix)]
 fn assert_py_group_recomputed(res: &VerificationResult, context: &str) {
     let d = py_typecheck_decision(res);
     assert!(
