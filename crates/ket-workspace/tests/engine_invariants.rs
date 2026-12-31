@@ -132,7 +132,6 @@ fn hosted_engine_keeps_caller_signing_keys_outside_hosting_boundary() {
     let (_cfg, key_path, owner_key) =
         init_ket_workspace_in(repo.path(), "owner", Some(key_home.path())).unwrap();
 
-    // Embedded open has access to caller signing keys via key_home.
     let mut embedded = KetWorkspaceServer::new_with_key_home(
         repo.path(),
         None,
@@ -143,8 +142,6 @@ fn hosted_engine_keeps_caller_signing_keys_outside_hosting_boundary() {
     assert!(!embedded.is_hosted_mode());
     assert_eq!(embedded.local_signer().unwrap().actor_id, "owner");
 
-    // Hosted engine strips private key access and refuses local_signer() and signer_at(),
-    // even when given the trust-anchor key_home directory.
     let mut hosted = HostedWorkspaceEngine::open_with_key_home(
         repo.path(),
         None,
@@ -161,7 +158,6 @@ fn hosted_engine_keeps_caller_signing_keys_outside_hosting_boundary() {
     );
     assert!(hosted.workspace().signer_at(&key_path).is_err());
 
-    // Caller-signed mutations still succeed through the hosted engine.
     let landed = signed_call(
         hosted.workspace_mut(),
         "ket_land",
@@ -176,7 +172,6 @@ fn hosted_engine_keeps_caller_signing_keys_outside_hosting_boundary() {
     assert_eq!(hosted.frontier_id(), "F1");
     assert!(!hosted.has_caller_signing_keys());
 
-    // Out-of-process commit triggers disk reload in hosted engine; hosted isolation persists.
     let landed2 = signed_call(
         &mut embedded,
         "ket_land",
@@ -250,8 +245,6 @@ fn readonly_review_runs_without_disk_writes_locks_or_workers_and_matches_live_re
     assert_eq!(created["ok"], true, "{created}");
     let (bundle_bytes, _receipt) = src.signed_proposal("tax-update").unwrap();
 
-    // Seed a pending webhook outbox entry in destination `.ket/` to verify review opens
-    // do not start background webhook workers or mutate outbox state.
     let outbox_path = dst_dir.path().join(".ket").join("webhook_outbox.json");
     let outbox = WebhookOutbox {
         last_seq: 1,
@@ -273,7 +266,6 @@ fn readonly_review_runs_without_disk_writes_locks_or_workers_and_matches_live_re
     fs::write(&outbox_path, ket_crypto::schema::encode(&outbox).unwrap()).unwrap();
     let outbox_before = fs::read(&outbox_path).unwrap();
 
-    // Remove `.ket/lock` so we can assert `ReadOnlyWorkspaceSnapshot::load` never creates it.
     let lock_path = dst_dir.path().join(".ket").join("lock");
     let _ = fs::remove_file(&lock_path);
     let fp_before = WorkspaceDirFingerprint::capture(dst_dir.path());
@@ -306,7 +298,6 @@ fn readonly_review_runs_without_disk_writes_locks_or_workers_and_matches_live_re
         "ReadOnlyWorkspaceSnapshot must not mutate .ket/ files"
     );
 
-    // Every review surface must agree bit-for-bit on view, selected patches, and author keys.
     assert_eq!(ro_offer.view, live_offer.view);
     assert_eq!(ctx_offer.view, live_offer.view);
     assert_eq!(persisted_offer.view, live_offer.view);
@@ -315,7 +306,6 @@ fn readonly_review_runs_without_disk_writes_locks_or_workers_and_matches_live_re
     assert_eq!(ro_offer.keys, live_offer.keys);
     assert_eq!(persisted_offer.keys, live_offer.keys);
 
-    // Hosted review-only open must also hold zero signing keys and leave pending outbox untouched.
     let review_host =
         HostedWorkspaceEngine::open_review_only(dst_dir.path(), None, McpProfile::Full).unwrap();
     assert!(review_host.workspace().is_hosted_mode());
@@ -327,14 +317,12 @@ fn readonly_review_runs_without_disk_writes_locks_or_workers_and_matches_live_re
         .unwrap();
     assert_eq!(host_offer.view, live_offer.view);
 
-    // Give any accidental background thread a brief moment, then confirm outbox stayed pending.
     std::thread::sleep(std::time::Duration::from_millis(50));
     let outbox_after = load_webhook_outbox(&dst_dir.path().join(".ket")).unwrap();
     assert_eq!(outbox_after.pending_count(), 1);
     assert_eq!(outbox_after.entries[0].attempts, 0);
     assert_eq!(fs::read(&outbox_path).unwrap(), outbox_before);
 
-    // Restricted read policy rejects proposals touching hidden modules across all review paths.
     let mut restricted = CapabilityPolicy::operator_full();
     restricted.allowed_read_modules = vec!["secret_billing".into()];
     assert!(ro
@@ -367,7 +355,6 @@ fn transaction_failure_recovery_and_historical_replay_parity() {
     )
     .unwrap();
 
-    // Commit F1 and capture the pre-F2 durable files.
     let f1 = signed_call(
         &mut ws,
         "ket_land",
@@ -386,7 +373,6 @@ fn transaction_failure_recovery_and_historical_replay_parity() {
     let config_f1 = fs::read(ket_dir.join("config.json")).unwrap();
     let rev_f1 = workspace_revision_id(repo.path()).unwrap();
 
-    // Commit F2 and capture the F2 durable files.
     let f2 = signed_call(
         &mut ws,
         "ket_land",
@@ -409,8 +395,6 @@ fn transaction_failure_recovery_and_historical_replay_parity() {
     let state_f2 = fs::read_to_string(ket_dir.join("state.json")).unwrap();
     let config_f2 = fs::read_to_string(ket_dir.join("config.json")).unwrap();
 
-    // Simulate a crash mid-commit: roll back files to F1 with a torn trailing garbage tail
-    // in log.jsonl, while leaving an authoritative append-journal transaction.json for F2.
     let log_suffix = String::from_utf8(log_f2[log_f1.len()..].to_vec()).unwrap();
     let metrics_suffix = String::from_utf8(metrics_f2[metrics_f1.len()..].to_vec()).unwrap();
     let tx_json = json!({
@@ -447,7 +431,6 @@ fn transaction_failure_recovery_and_historical_replay_parity() {
     assert!(!has_pending_transaction(repo.path()));
     assert_ne!(workspace_revision_id(repo.path()).unwrap(), rev_f1);
 
-    // Check full replay & frontier parity across embedded, hosted, and read-only engines.
     let recovered_embedded = KetWorkspaceServer::new_with_key_home(
         repo.path(),
         None,
@@ -536,7 +519,6 @@ fn transaction_failure_recovery_and_historical_replay_parity() {
         assert_eq!(count, expected_entries.len(), "{label} log count mismatch");
     }
 
-    // Corrupt transaction prefix must fail closed without erasing committed log.jsonl.
     let bad_tx = json!({
         "schemaVersion": 1,
         "config": config_f2,
@@ -588,7 +570,6 @@ fn transport_independent_reconciliation_permissions_and_verification() {
     .unwrap();
     attach_fast_verifier(&mut embedded);
 
-    // Register a restricted agent + short-lived CA cert to verify WorkspaceAuthorizationApi.
     let ca = ActorKeyPair::generate("org-ca").unwrap();
     embedded.add_trusted_ca(&ca.public_only());
 
@@ -628,7 +609,6 @@ fn transport_independent_reconciliation_permissions_and_verification() {
     )
     .unwrap();
 
-    // Authorization checks via WorkspaceAuthorizationApi.
     assert!(embedded.authorize_tool("ket_read").is_ok());
     assert!(embedded.authorize_tool("ket_excise_actor").is_err());
 
@@ -657,7 +637,6 @@ fn transport_independent_reconciliation_permissions_and_verification() {
         .resolve_actor_policy("restricted-agent", &json!({ "cert": expired_cert }))
         .is_err());
 
-    // Read tool enforces the same module permissions.
     let read_allowed = embedded
         .call_tool(
             "ket_read",
@@ -679,7 +658,6 @@ fn transport_independent_reconciliation_permissions_and_verification() {
         .unwrap();
     assert_eq!(read_denied["ok"], false, "{read_denied}");
 
-    // Exercise WorkspaceReconciliationApi & custom WorkspaceSubmissionTransport -> HostedWorkspaceEngine.
     open_human_lens(&embedded.registry, &embedded.repo.graph, lens_dir.path(), "F0").unwrap();
     fs::write(
         lens_dir.path().join("pricing.py"),
@@ -723,7 +701,6 @@ fn transport_independent_reconciliation_permissions_and_verification() {
     assert_eq!(hosted.frontier_id(), "F1");
     assert!(!hosted.has_caller_signing_keys());
 
-    // Exercise check_lens_edit & WorkspaceVerificationApi on hosted engine.
     let check_edit = hosted
         .check_lens_edit(&LensCheckEditRequest {
             rel_path: "pricing.py".into(),

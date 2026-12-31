@@ -61,7 +61,6 @@ fn ket_server_proposal_review_matches_local_and_readonly_ket_workspace_review() 
         .create_repo("org", "app", RepoCapabilityOverride::default())
         .unwrap();
 
-    // Seed identical genesis in upstream and contributor workspaces.
     let up_dir = root.join("upstream");
     let up_home = root.join("up-home");
     let contrib_dir = root.join("contrib");
@@ -99,7 +98,6 @@ fn ket_server_proposal_review_matches_local_and_readonly_ket_workspace_review() 
     let up_token = manager.issue_tenant_token("org", "app", "up", true).unwrap();
     remote::push_url(&up_ws, &repo_url, Some(&RemoteAuth::bearer(up_token))).unwrap();
 
-    // Contributor lands a change and exports a signed Proposal bundle.
     let mut contrib_ws = KetWorkspaceServer::new_with_key_home(
         &contrib_dir,
         None,
@@ -134,7 +132,6 @@ fn ket_server_proposal_review_matches_local_and_readonly_ket_workspace_review() 
     let (bundle_bytes, _) = contrib_ws.signed_proposal("rate-bump").unwrap();
     let bundle_str = String::from_utf8(bundle_bytes.clone()).unwrap();
 
-    // Configure hosted intake grant and submit + inspect via ket-server HTTP API.
     let review_token = manager
         .issue_tenant_token_with_options("org", "app", "reviewer", true, true, 3600)
         .unwrap()
@@ -178,7 +175,6 @@ fn ket_server_proposal_review_matches_local_and_readonly_ket_workspace_review() 
     assert_eq!(insp_code, 200, "{insp_body}");
     let hosted_review = &insp_body["review"];
 
-    // Compare against local KetWorkspaceServer, ReadOnlyWorkspaceSnapshot, and pure ProposalReviewContext.
     let local_offer = up_ws.hosted_offer(&bundle_bytes, "prod", &policy).unwrap();
     let ro_snap = ReadOnlyWorkspaceSnapshot::load(&up_dir).unwrap();
     let ro_offer = ro_snap
@@ -197,7 +193,6 @@ fn ket_server_proposal_review_matches_local_and_readonly_ket_workspace_review() 
     assert_eq!(hosted_review, &ro_offer.view);
     assert_eq!(hosted_review, &mem_offer.view);
 
-    // Tampered bundle is rejected consistently by ket-server and local/read-only engines.
     let tampered = bundle_str.replacen("rate-bump", "rate-xump", 1);
     let (bad_code, _) = post(
         &contrib_token,

@@ -74,7 +74,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
     embedded.register_public_key_agent("reader", &restricted.public_key_b64, reader_policy);
     embedded.persist_all().unwrap();
 
-    // Start local loopback daemon hosting a hosted-mode engine (zero caller signing keys).
     let mut daemon_ws = HostedWorkspaceEngine::open_with_key_home(
         repo.path(),
         None,
@@ -91,7 +90,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
         .expect("live daemon descriptor must be discovered");
     assert_eq!(client.submission_lock_name(), Some("daemon.land.lock"));
 
-    // Land a lens edit through DaemonClient (implementing WorkspaceSubmissionTransport).
     open_human_lens(&embedded.registry, &embedded.repo.graph, lens_dir.path(), "F0").unwrap();
     fs::write(
         lens_dir.path().join("math.py"),
@@ -112,7 +110,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
     .unwrap();
     assert_eq!(report.landed_patches.len(), 1, "{report:?}");
 
-    // Also land a second patch via DaemonClient::call_tool (prepareOnly -> client sign -> land).
     let mut args = json!({
         "actorId": "owner",
         "symbol": "math::add_tax",
@@ -127,7 +124,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
     let rpc_land = client.call_tool("ket_land", &args).unwrap();
     assert_eq!(rpc_land["ok"], true, "{rpc_land}");
 
-    // Reload embedded + read-only snapshot and verify exact frontier & permission parity.
     drop(embedded.lock_current().unwrap());
     let ro = ReadOnlyWorkspaceSnapshot::load(repo.path()).unwrap();
 
@@ -146,7 +142,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
             .merkle_root_hex()
     );
 
-    // Verify wire read/permission parity between daemon HTTP RPC and direct engine.
     let allowed_args =
         sign_read_args(&restricted, json!({ "symbol": "math::add_tax" }), None).unwrap();
     let denied_args = sign_read_args(
@@ -168,7 +163,6 @@ fn daemon_http_adapter_and_embedded_engine_maintain_frontier_and_permission_pari
     assert_eq!(daemon_denied["ok"], false, "{daemon_denied}");
     assert_eq!(embedded_denied["ok"], false, "{embedded_denied}");
 
-    // Sanity check base64/B64 import unused check is avoided by verifying non-empty code.
     assert!(!B64.encode(daemon_allowed["code"].as_str().unwrap()).is_empty());
 
     drop(daemon);
