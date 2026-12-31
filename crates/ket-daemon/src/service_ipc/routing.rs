@@ -353,10 +353,13 @@ pub fn validate_bound_request<T: Serialize>(
     validate_operation_id(&request.request_id)
         .map_err(WorkspaceError::invalid_invocation)?;
     let op = request.operation.trim();
-    if op.is_empty() || op.len() > 128 || op != request.operation || op.chars().any(char::is_control)
+    if op.is_empty()
+        || op.len() > 128
+        || op != request.operation
+        || op.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '&'))
     {
         return Err(WorkspaceError::invalid_invocation(
-            "Request operation must be 1..=128 printable characters without outer whitespace",
+            "Request operation must be 1..=128 printable characters without whitespace or URI delimiters",
         ));
     }
     request.caller.verify_against_session(session)?;
