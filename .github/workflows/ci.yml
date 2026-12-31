@@ -50,6 +50,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s benchmarks/resources
           python3 -B -m unittest discover -s benchmarks/startup-baseline
+          python3 -B -m unittest discover -s benchmarks/change-set-signing
 
       - name: Detect whether non-documentation files changed
         id: changes
