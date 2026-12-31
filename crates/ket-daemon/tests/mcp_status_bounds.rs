@@ -1,18 +1,26 @@
-//! Deterministic PR regression tests verifying bounded MCP `ket_status`, `ket://status`, and
-//! `ket_explore` response sizes, bounded metadata work, bounded history-scaled sections,
-//! small-workspace compatibility, deterministic pagination, authorization/confidentiality
-//! enforcement, and blocked-landing counterexample merge coordination (#457, #464, #469).
+//! Deterministic PR regression tests verifying bounded MCP `ket_status`, `ket://status`,
+//! `ket_explore` (default, paginated, `summaryOnly`, and `goals`), `ket_list_nodes`, and
+//! history-scaled MCP resources (`ket://goals`, `ket://tracks`, `ket://superpositions`,
+//! `ket://releases`) response sizes, bounded metadata work, small-workspace compatibility,
+//! deterministic pagination, authorization/confidentiality enforcement, and blocked-landing
+//! counterexample merge coordination (#457, #464, #469, #479).
 
 use ket_core::{
     Assumption, CausalConflict, CausalPatch, ConfidentialityMode, Contract, CounterexampleTrace,
-    NodeKind, SecretValueKind, SemanticNode, SuperpositionNode, SuperpositionVariant, Witness,
+    NodeKind, Proposal, ProposalEvent, ProposalEventKind, SecretValueKind, SemanticNode,
+    SuperpositionNode, SuperpositionVariant, Witness,
 };
 use ket_crypto::{
     envelope::custody::KeyEvent, ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy,
+    LmsReleaseAttestation, LmsReleasePublicKey, ReleaseManifest,
+};
+use ket_daemon::releases::{
+    Details as ReleaseDetails, Proof as ReleaseProof, Release, Snapshot as ReleaseSnapshot,
 };
 use ket_daemon::workspace::{
-    merge_status_counterexamples, QuarantinedPatch, SetSecretRequest,
-    DEFAULT_STATUS_HISTORY_LIMIT, DEFAULT_STATUS_INLINE_NODE_THRESHOLD, DEFAULT_STATUS_NODE_LIMIT,
+    merge_status_counterexamples, GoalRecord, QuarantinedPatch, SetSecretRequest,
+    DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT, DEFAULT_STATUS_HISTORY_LIMIT,
+    DEFAULT_STATUS_INLINE_NODE_THRESHOLD, DEFAULT_STATUS_NODE_LIMIT,
 };
 use ket_daemon::{init_ket_workspace_in, KetHttpDaemon, KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
@@ -1570,4 +1578,1076 @@ fn blocked_landing_counterexample_merge_preserves_diagnostics_within_bounds() {
             .unwrap()
             .contains_key("p_600_dev")
     );
+}
+
+fn synthetic_goal_record(
+    goal_id: &str,
+    status: &str,
+    created_at: u64,
+    patch_count: usize,
+    affected_modules: &[&str],
+) -> GoalRecord {
+    let patch_ids: Vec<String> = (1..=patch_count)
+        .map(|i| format!("p_{goal_id}_{i}"))
+        .collect();
+    serde_json::from_value(json!({
+        "goalId": goal_id,
+        "title": format!("Goal {goal_id}"),
+        "description": format!("Description for {goal_id}"),
+        "metadata": null,
+        "status": status,
+        "createdBy": "alice",
+        "createdAt": created_at,
+        "targetTracks": ["dev"],
+        "patchIds": patch_ids,
+        "excised": [],
+        "repairRequired": false,
+        "authors": ["alice"],
+        "affectedModules": affected_modules,
+        "integrationHistory": [],
+        "version": 1
+    }))
+    .unwrap()
+}
+
+fn synthetic_release(label: &str, issued_at_unix: u64) -> Release {
+    Release {
+        snapshot: ReleaseSnapshot {
+            repository: "demo/repo".to_string(),
+            track: Some("dev".to_string()),
+            batches: vec![],
+            history_sha512: "0".repeat(128),
+            details: ReleaseDetails::default(),
+        },
+        proof: ReleaseProof {
+            issuer: "alice".to_string(),
+            public_key: LmsReleasePublicKey {
+                key_id: "release-key-1".to_string(),
+                algorithm: "HSS-LMS".to_string(),
+                levels: 2,
+                heights: vec![5, 5],
+                lms_types: vec!["LMS_SHA256_M32_H5".to_string(); 2],
+                lmots_types: vec!["LMOTS_SHA256_N32_W8".to_string(); 2],
+                total_capacity: 1024,
+                hss_public_key_hex: "aa".repeat(32),
+                root_hex: "cc".repeat(32),
+            },
+            attestation: LmsReleaseAttestation {
+                algorithm: "HSS-LMS".to_string(),
+                key_id: "release-key-1".to_string(),
+                leaf_index: 0,
+                hss_signature_hex: "bb".repeat(32),
+                manifest: ReleaseManifest {
+                    release_tag: label.to_string(),
+                    frontier_id: "dev@F0".to_string(),
+                    graph_sha512: "1".repeat(128),
+                    log_tip_sha512: "2".repeat(128),
+                    sha512_sums_sha512: None,
+                    issued_at_unix,
+                },
+            },
+            actor_signature: "sig".to_string(),
+        },
+        withdrawal: None,
+    }
+}
+
+fn http_mcp_resource_raw(
+    client: &ureq::Agent,
+    url: &str,
+    auth: &str,
+    session: &str,
+    id: u64,
+    params: &Value,
+) -> Value {
+    let resp = client
+        .post(url)
+        .header("Authorization", auth)
+        .header("mcp-session-id", session)
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "resources/read",
+            "params": params
+        }))
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.into_body().read_json().unwrap()
+}
+
+#[test]
+fn large_workspace_ket_list_nodes_and_explore_summary_only_bound_size_and_metadata_work() {
+    let mut summary_sizes = Vec::new();
+    let mut list_default_sizes = Vec::new();
+    let mut list_default_meta_lookups = Vec::new();
+    let mut list_page_meta_lookups = Vec::new();
+
+    for num_modules in [60usize, 120usize] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let home = tmp.path().join("ket-home");
+        create_packed_status_fixture(&root, num_modules, 40);
+
+        init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+        let mut ws =
+            KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))
+                .unwrap();
+        assert!(
+            ws.repo.graph.is_file_backed(),
+            "fixture with {num_modules} modules must be file-backed"
+        );
+        let expected_total_nodes = ws.repo.graph.nodes.len();
+        let expected_total_modules = ws.repo.graph.get_modules().len();
+        assert!(expected_total_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD);
+        assert!(expected_total_modules > DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT);
+
+        let before_summary = ws.repo.graph.read_telemetry();
+        let summary = ws
+            .call_tool("ket_explore", &json!({ "summaryOnly": true }))
+            .unwrap();
+        let summary_delta = ws.repo.graph.read_telemetry().delta_since(&before_summary);
+        let summary_bytes = serde_json::to_string(&summary).unwrap().len();
+        summary_sizes.push(summary_bytes);
+
+        assert_eq!(summary["ok"], true, "{summary}");
+        assert_eq!(summary["summaryOnly"], true);
+        assert_eq!(summary["summaryMode"], "module_index");
+        assert_eq!(summary["byKindOmitted"], true);
+        assert_eq!(summary["filesOmitted"], true);
+        assert_eq!(summary["defaultPaged"], true);
+        assert_eq!(summary["truncated"], true);
+        assert_eq!(summary["modulesTruncated"], true);
+        assert_eq!(summary["nodeCount"], json!(expected_total_nodes));
+        assert_eq!(summary["totalMatching"], json!(expected_total_nodes));
+        assert_eq!(summary["moduleCount"], json!(expected_total_modules));
+        assert_eq!(
+            summary["returnedModuleCount"],
+            json!(DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT)
+        );
+        assert_eq!(
+            summary["modules"].as_array().unwrap().len(),
+            DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT
+        );
+        assert_eq!(
+            summary["nextCursor"],
+            json!(format!("offset:{DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT}"))
+        );
+        assert!(summary.get("nodes").is_none());
+        assert_eq!(
+            summary_delta.meta_lookups, 0,
+            "large-workspace summaryOnly explore must not scan node metadata: {summary_delta:?}"
+        );
+        assert_eq!(
+            summary_delta.body_lookups, 0,
+            "large-workspace summaryOnly explore must not decode node bodies: {summary_delta:?}"
+        );
+        assert_eq!(summary_delta.full_materializations, 0);
+        assert!(
+            summary_bytes <= MAX_BOUNDED_SUMMARY_BYTES,
+            "summaryOnly explore exceeded {MAX_BOUNDED_SUMMARY_BYTES} bytes: {summary_bytes}"
+        );
+
+        let before_mod_pages = ws.repo.graph.read_telemetry();
+        let mut cursor: Option<String> = None;
+        let mut seen_modules = BTreeSet::new();
+        let mut sum_mod_nodes = 0usize;
+        loop {
+            let mut args = json!({ "summaryOnly": true, "limit": 35 });
+            if let Some(ref c) = cursor {
+                args["cursor"] = json!(c);
+            }
+            let page = ws.call_tool("ket_explore", &args).unwrap();
+            assert_eq!(page["ok"], true, "{page}");
+            for m in page["modules"].as_array().unwrap() {
+                let name = m["module"].as_str().unwrap().to_string();
+                assert!(seen_modules.insert(name), "duplicate module page entry");
+                sum_mod_nodes += m["nodeCount"].as_u64().unwrap() as usize;
+            }
+            if page["truncated"] == true {
+                cursor = page["nextCursor"].as_str().map(str::to_string);
+                assert!(cursor.is_some());
+            } else {
+                assert!(page["nextCursor"].is_null());
+                break;
+            }
+        }
+        let mod_pages_delta = ws.repo.graph.read_telemetry().delta_since(&before_mod_pages);
+        assert_eq!(seen_modules.len(), expected_total_modules);
+        assert_eq!(sum_mod_nodes, expected_total_nodes);
+        assert_eq!(
+            mod_pages_delta.meta_lookups, 0,
+            "paginating summaryOnly module index must not scan node metadata: {mod_pages_delta:?}"
+        );
+
+        let narrow_mod = ws
+            .call_tool(
+                "ket_explore",
+                &json!({ "module": "mod_000", "summaryOnly": true }),
+            )
+            .unwrap();
+        assert_eq!(narrow_mod["ok"], true, "{narrow_mod}");
+        assert_eq!(narrow_mod["moduleCount"], 1);
+        assert!(
+            narrow_mod["byKind"]["function"].as_u64().unwrap() >= 40,
+            "narrow small-scope module filter on large repo should keep rich byKind summary: {narrow_mod}"
+        );
+
+        let before_list = ws.repo.graph.read_telemetry();
+        let list_default = ws.call_tool("ket_list_nodes", &json!({})).unwrap();
+        let list_delta = ws.repo.graph.read_telemetry().delta_since(&before_list);
+        let list_bytes = serde_json::to_string(&list_default).unwrap().len();
+        list_default_sizes.push(list_bytes);
+        list_default_meta_lookups.push(list_delta.meta_lookups);
+
+        assert_eq!(list_default["ok"], true, "{list_default}");
+        assert_eq!(list_default["defaultPaged"], true);
+        assert_eq!(list_default["truncated"], true);
+        assert_eq!(list_default["nodeCount"], json!(DEFAULT_STATUS_NODE_LIMIT));
+        assert_eq!(
+            list_default["returnedNodeCount"],
+            json!(DEFAULT_STATUS_NODE_LIMIT)
+        );
+        assert_eq!(list_default["totalMatching"], json!(expected_total_nodes));
+        assert_eq!(
+            list_default["nextCursor"],
+            json!(format!("offset:{DEFAULT_STATUS_NODE_LIMIT}"))
+        );
+        assert_eq!(
+            list_default["nodes"].as_array().unwrap().len(),
+            DEFAULT_STATUS_NODE_LIMIT
+        );
+        assert_eq!(
+            list_delta.body_lookups, 0,
+            "ket_list_nodes must not decode heavy node bodies: {list_delta:?}"
+        );
+        assert_eq!(list_delta.full_materializations, 0);
+        assert!(
+            list_delta.meta_lookups <= DEFAULT_STATUS_NODE_LIMIT as u64 + 16,
+            "default ket_list_nodes must do O(limit) metadata reads, got {list_delta:?}"
+        );
+        assert!(
+            list_bytes <= MAX_BOUNDED_EXPLORE_PAGE_BYTES,
+            "default large-workspace ket_list_nodes exceeded {MAX_BOUNDED_EXPLORE_PAGE_BYTES} bytes: {list_bytes}"
+        );
+
+        let before_page = ws.repo.graph.read_telemetry();
+        let list_page = ws
+            .call_tool(
+                "ket_list_nodes",
+                &json!({ "limit": 25, "cursor": "offset:100" }),
+            )
+            .unwrap();
+        let page_delta = ws.repo.graph.read_telemetry().delta_since(&before_page);
+        list_page_meta_lookups.push(page_delta.meta_lookups);
+
+        assert_eq!(list_page["ok"], true, "{list_page}");
+        assert_eq!(list_page["nodeCount"], 25);
+        assert_eq!(list_page["returnedNodeCount"], 25);
+        assert_eq!(list_page["totalMatching"], json!(expected_total_nodes));
+        assert_eq!(list_page["truncated"], true);
+        assert_eq!(list_page["nextCursor"], "offset:125");
+        assert_eq!(page_delta.body_lookups, 0);
+        assert_eq!(page_delta.full_materializations, 0);
+        assert!(
+            page_delta.meta_lookups <= 40,
+            "paginated ket_list_nodes must do O(limit) metadata reads, got {page_delta:?}"
+        );
+
+        let page0_ids: BTreeSet<&str> = list_default["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["id"].as_str())
+            .collect();
+        let page1_ids: BTreeSet<&str> = list_page["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["id"].as_str())
+            .collect();
+        assert!(page0_ids.is_disjoint(&page1_ids));
+
+        assert!(ws
+            .call_tool("ket_list_nodes", &json!({ "limit": 0 }))
+            .is_err());
+        assert!(ws
+            .call_tool("ket_list_nodes", &json!({ "cursor": "offset:nope" }))
+            .is_err());
+
+        let shared = Arc::new(Mutex::new(ws));
+        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+        let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+        let url = format!("{}/mcp", daemon.addr);
+        let auth = format!("Bearer {}", daemon.token());
+        let session = init_mcp_session(&client, &url, &auth);
+
+        let (http_list, http_list_bytes) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            2,
+            "ket_list_nodes",
+            &json!({}),
+        );
+        assert_eq!(http_list["ok"], true);
+        assert_eq!(http_list["defaultPaged"], true);
+        assert_eq!(http_list["nodeCount"], json!(DEFAULT_STATUS_NODE_LIMIT));
+        assert_eq!(http_list["totalMatching"], json!(expected_total_nodes));
+        assert!(http_list_bytes <= MAX_BOUNDED_EXPLORE_PAGE_BYTES);
+
+        let (http_summary, http_summary_bytes) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            3,
+            "ket_explore",
+            &json!({ "summaryOnly": true }),
+        );
+        assert_eq!(http_summary["ok"], true);
+        assert_eq!(http_summary["summaryMode"], "module_index");
+        assert_eq!(http_summary["moduleCount"], json!(expected_total_modules));
+        assert_eq!(
+            http_summary["returnedModuleCount"],
+            json!(DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT)
+        );
+        assert!(http_summary_bytes <= MAX_BOUNDED_SUMMARY_BYTES);
+        daemon.stop();
+    }
+
+    assert!(
+        summary_sizes[0].abs_diff(summary_sizes[1]) <= 256,
+        "summaryOnly explore size must stay O(1) invariant as modules double ({} vs {} bytes)",
+        summary_sizes[0],
+        summary_sizes[1]
+    );
+    assert!(
+        list_default_sizes[0].abs_diff(list_default_sizes[1]) <= 1024,
+        "default ket_list_nodes size must stay O(1) invariant as graph doubles ({} vs {} bytes)",
+        list_default_sizes[0],
+        list_default_sizes[1]
+    );
+    assert_eq!(
+        list_default_meta_lookups[0], list_default_meta_lookups[1],
+        "default ket_list_nodes meta lookups must be O(limit) invariant: {list_default_meta_lookups:?}"
+    );
+    assert_eq!(
+        list_page_meta_lookups[0], list_page_meta_lookups[1],
+        "paginated ket_list_nodes meta lookups must be O(limit) invariant: {list_page_meta_lookups:?}"
+    );
+}
+
+#[test]
+fn small_workspace_ket_list_nodes_and_large_summary_preserve_compatibility_and_acl() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("small");
+    let store = tmp.path().join("small-store");
+    let home = tmp.path().join("ket-home");
+    create_packed_status_fixture(&root, 2, 4);
+
+    let (_, _, alice_kp) = init_ket_workspace_in(&store, "alice", Some(&home)).unwrap();
+    let alice_enc = ActorEncryptionKeyPair::generate_bound(&alice_kp).unwrap();
+    let mut ws =
+        KetWorkspaceServer::new_with_key_home(&root, Some(store), McpProfile::Full, Some(home))
+            .unwrap();
+    assert!(ws.repo.graph.nodes.len() <= DEFAULT_STATUS_INLINE_NODE_THRESHOLD);
+
+    let bob_kp = ActorKeyPair::generate("bob").unwrap();
+    ws.register_public_key_agent(
+        "bob",
+        &bob_kp.public_key_b64,
+        CapabilityPolicy {
+            allowed_read_modules: vec!["mod_000".to_string()],
+            allowed_secret_scopes: vec![],
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.add_confidential_node(
+        "code/stealth",
+        &opaque_stealth_node(),
+        ConfidentialityMode::OpaqueScope,
+        Some(&alice_kp),
+        Some(&alice_enc),
+    )
+    .unwrap();
+    ws.set_secret(
+        SetSecretRequest {
+            scope_id: "secrets/vault".to_string(),
+            key_name: "VAULT_API_KEY".to_string(),
+            env_name: "prod".to_string(),
+            value_kind: SecretValueKind::Secret,
+            required_envs: vec!["prod".to_string()],
+            rotation_ttl_secs: None,
+            default_value: None,
+            client_exposed: false,
+            description: Some("Vault key".to_string()),
+            plaintext_value: SECRET_VALUE_SENTINEL.as_bytes().to_vec(),
+        },
+        Some(&alice_kp),
+        Some(&alice_enc),
+    )
+    .unwrap();
+
+    let all_list = ws.call_tool("ket_list_nodes", &json!({})).unwrap();
+    assert_eq!(all_list["ok"], true, "{all_list}");
+    assert_eq!(all_list["truncated"], false);
+    assert!(all_list["nextCursor"].is_null());
+    assert!(all_list.get("defaultPaged").is_none());
+    let all_text = serde_json::to_string(&all_list).unwrap();
+    assert!(!all_text.contains(OPAQUE_SECRET_SENTINEL));
+    assert!(!all_text.contains(SECRET_VALUE_SENTINEL));
+
+    let bob_list = ws
+        .call_tool("ket_list_nodes", &json!({ "actorId": "bob" }))
+        .unwrap();
+    assert_eq!(bob_list["ok"], true, "{bob_list}");
+    assert_eq!(bob_list["filtered"], true);
+    assert_eq!(bob_list["truncated"], false);
+    let bob_nodes = bob_list["nodes"].as_array().unwrap();
+    assert!(!bob_nodes.is_empty());
+    assert!(bob_nodes
+        .iter()
+        .all(|n| n["module"].as_str() == Some("mod_000") && n["kind"] != "secret"));
+    let bob_text = serde_json::to_string(&bob_list).unwrap();
+    assert!(!bob_text.contains(OPAQUE_SECRET_SENTINEL));
+    assert!(!bob_text.contains(SECRET_VALUE_SENTINEL));
+
+    let bob_page1 = ws
+        .call_tool("ket_list_nodes", &json!({ "actorId": "bob", "limit": 2 }))
+        .unwrap();
+    assert_eq!(bob_page1["nodeCount"], 2);
+    assert_eq!(bob_page1["truncated"], true);
+    let bob_page2 = ws
+        .call_tool(
+            "ket_list_nodes",
+            &json!({ "actorId": "bob", "limit": 2, "cursor": bob_page1["nextCursor"] }),
+        )
+        .unwrap();
+    assert_eq!(bob_page2["ok"], true);
+    assert_ne!(bob_page1["nodes"][0]["id"], bob_page2["nodes"][0]["id"]);
+
+    let large_tmp = tempfile::tempdir().unwrap();
+    let large_root = large_tmp.path().join("large");
+    let large_store = large_tmp.path().join("large-store");
+    let large_home = large_tmp.path().join("large-home");
+    create_packed_status_fixture(&large_root, 60, 10);
+
+    let (_, _, l_alice_kp) = init_ket_workspace_in(&large_store, "alice", Some(&large_home)).unwrap();
+    let l_alice_enc = ActorEncryptionKeyPair::generate_bound(&l_alice_kp).unwrap();
+    let mut lws = KetWorkspaceServer::new_with_key_home(
+        &large_root,
+        Some(large_store),
+        McpProfile::Full,
+        Some(large_home),
+    )
+    .unwrap();
+    let l_bob_kp = ActorKeyPair::generate("bob").unwrap();
+    lws.register_public_key_agent(
+        "bob",
+        &l_bob_kp.public_key_b64,
+        CapabilityPolicy {
+            allowed_read_modules: vec!["mod_00*".to_string()],
+            allowed_secret_scopes: vec![],
+            ..CapabilityPolicy::default()
+        },
+    );
+    lws.add_confidential_node(
+        "code/stealth",
+        &opaque_stealth_node(),
+        ConfidentialityMode::OpaqueScope,
+        Some(&l_alice_kp),
+        Some(&l_alice_enc),
+    )
+    .unwrap();
+
+    let bob_large_summary = lws
+        .call_tool(
+            "ket_explore",
+            &json!({ "actorId": "bob", "summaryOnly": true, "limit": 5 }),
+        )
+        .unwrap();
+    assert_eq!(bob_large_summary["ok"], true, "{bob_large_summary}");
+    assert_eq!(bob_large_summary["filtered"], true);
+    assert_eq!(bob_large_summary["summaryMode"], "module_index");
+    assert_eq!(bob_large_summary["moduleCount"], 10);
+    assert_eq!(bob_large_summary["returnedModuleCount"], 5);
+    assert_eq!(bob_large_summary["modulesTruncated"], true);
+    let bob_large_text = serde_json::to_string(&bob_large_summary).unwrap();
+    assert!(!bob_large_text.contains("stealth"));
+    assert!(!bob_large_text.contains(OPAQUE_SECRET_SENTINEL));
+    assert!(!bob_large_text.contains("mod_050"));
+}
+
+#[test]
+fn history_scaled_mcp_resources_and_explore_goals_stay_bounded_paginatable_and_acl_filtered() {
+    let mut goals_res_sizes = Vec::new();
+    let mut tracks_res_sizes = Vec::new();
+    let mut sups_res_sizes = Vec::new();
+    let mut releases_res_sizes = Vec::new();
+    let mut explore_goals_sizes = Vec::new();
+
+    for history_items in [25usize, 75usize] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let store = tmp.path().join("store");
+        let home = tmp.path().join("ket-home");
+        create_packed_status_fixture(&root, 2, 4);
+
+        let (_, _, alice_kp) = init_ket_workspace_in(&store, "alice", Some(&home)).unwrap();
+        let alice_enc = ActorEncryptionKeyPair::generate_bound(&alice_kp).unwrap();
+        let mut ws =
+            KetWorkspaceServer::new_with_key_home(&root, Some(store), McpProfile::Full, Some(home))
+                .unwrap();
+
+        let bob_kp = ActorKeyPair::generate("bob").unwrap();
+        ws.register_public_key_agent(
+            "bob",
+            &bob_kp.public_key_b64,
+            CapabilityPolicy {
+                allowed_read_modules: vec!["mod_000".to_string()],
+                allowed_secret_scopes: vec![],
+                ..CapabilityPolicy::default()
+            },
+        );
+        let rep = ws
+            .add_confidential_node(
+                "code/stealth",
+                &opaque_stealth_node(),
+                ConfidentialityMode::OpaqueScope,
+                Some(&alice_kp),
+                Some(&alice_enc),
+            )
+            .unwrap();
+        let opaque_node_id = rep.encrypted_node_ids[0].clone();
+
+        for i in 1..=history_items {
+            let status = if i <= 3 {
+                "open"
+            } else if i <= 6 {
+                "degraded"
+            } else {
+                "complete"
+            };
+            let mods: &[&str] = if i % 5 == 0 {
+                &["mod_000"]
+            } else {
+                &["mod_001"]
+            };
+            let patch_count = if i == 1 { 30 } else { 2 };
+            let gid = format!("goal-{i:03}");
+            ws.goals.insert(
+                gid.clone(),
+                synthetic_goal_record(&gid, status, 1_700_000_000 + i as u64, patch_count, mods),
+            );
+        }
+
+        let base_node = ws
+            .repo
+            .graph
+            .get_nodes_by_module_arc("mod_000")
+            .into_iter()
+            .next()
+            .unwrap();
+        let stealth_base = ws
+            .repo
+            .graph
+            .get_node_arc(&opaque_node_id)
+            .unwrap();
+
+        for i in 1..=history_items {
+            ws.repo.active_superpositions.push(SuperpositionNode {
+                node_id: base_node.id.clone(),
+                base: (*base_node).clone(),
+                variants: vec![SuperpositionVariant {
+                    goal_id: None,
+                    session_id: None,
+                    metadata: BTreeMap::new(),
+                    patch_id: format!("p_sup_{i:03}_alice"),
+                    author: "alice".to_string(),
+                    intent: format!("variant {i}"),
+                    base_frontier: Some("F0".to_string()),
+                    contract: base_node.contract.clone(),
+                    body: format!("pub fn status_fn_0_0(value: i64) -> i64 {{ value + {i} }}"),
+                    edges: vec![],
+                    witnesses: vec![],
+                    symbol_spans: None,
+                    blob_ref: None,
+                }],
+                resolution: None,
+            });
+            ws.repo.active_causal_conflicts.push(CausalConflict {
+                patch_id: format!("p_conf_{i:03}_alice"),
+                caused_by_patch_ids: vec![format!("p_{i}_alice")],
+                assumption: Assumption::BehaviorTag {
+                    node_id: base_node.id.clone(),
+                    tag: format!("invariant_{i}"),
+                    expected_present: true,
+                },
+                reason: format!("conflict reason {i}"),
+                old_reality: "present".to_string(),
+                new_reality: "absent".to_string(),
+            });
+        }
+        ws.repo.active_superpositions.push(SuperpositionNode {
+            node_id: opaque_node_id.clone(),
+            base: (*stealth_base).clone(),
+            variants: vec![SuperpositionVariant {
+                goal_id: None,
+                session_id: None,
+                metadata: BTreeMap::new(),
+                patch_id: "p_sup_stealth".to_string(),
+                author: "alice".to_string(),
+                intent: OPAQUE_SECRET_SENTINEL.to_string(),
+                base_frontier: Some("F0".to_string()),
+                contract: stealth_base.contract.clone(),
+                body: OPAQUE_SECRET_SENTINEL.to_string(),
+                edges: vec![],
+                witnesses: vec![],
+                symbol_spans: None,
+                blob_ref: None,
+            }],
+            resolution: None,
+        });
+        ws.repo.active_causal_conflicts.push(CausalConflict {
+            patch_id: "p_conf_stealth".to_string(),
+            caused_by_patch_ids: vec!["p_stealth".to_string()],
+            assumption: Assumption::BehaviorTag {
+                node_id: opaque_node_id,
+                tag: "stealth_tag".to_string(),
+                expected_present: true,
+            },
+            reason: OPAQUE_SECRET_SENTINEL.to_string(),
+            old_reality: "present".to_string(),
+            new_reality: "absent".to_string(),
+        });
+
+        let default_track = ws.default_landing_track();
+        let existing_track_patches = ws
+            .tracks
+            .tracks
+            .get(&default_track)
+            .map_or(0, |t| t.patch_ids.len());
+        if let Some(track) = ws.tracks.tracks.get_mut(&default_track) {
+            for i in 1..=history_items {
+                track.patch_ids.push(format!("p_track_{i:03}_alice"));
+            }
+        }
+        for i in 1..=history_items {
+            let slug = format!("prop-{i:03}");
+            ws.tracks.proposals.insert(
+                slug.clone(),
+                Proposal {
+                    admission_digest: None,
+                    revision: Some(i as u64),
+                    slug: slug.clone(),
+                    author: "alice".to_string(),
+                    authors: vec!["alice".to_string()],
+                    base_track: default_track.clone(),
+                    base_frontier: format!("F{i}"),
+                    patch_ids: (1..=15).map(|j| format!("p_{slug}_{j}")).collect(),
+                    rebase_count: 0,
+                    approved_by: vec![],
+                    approvals: vec![],
+                    clean: true,
+                    conflict_count: 0,
+                },
+            );
+            ws.tracks.emitted_events.push(ProposalEvent {
+                kind: ProposalEventKind::Created,
+                slug,
+                base_track: default_track.clone(),
+                base_frontier: format!("F{i}"),
+                patch_ids: vec![format!("p_ev_{i:03}")],
+                rebase_count: 0,
+                git_ref: None,
+            });
+        }
+
+        for i in 1..=history_items {
+            let label = format!("v0.{i:03}.0");
+            ws.releases.insert(
+                label.clone(),
+                synthetic_release(&label, 1_700_000_000 + i as u64),
+            );
+        }
+
+        let shared = Arc::new(Mutex::new(ws));
+        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+        let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+        let url = format!("{}/mcp", daemon.addr);
+        let auth = format!("Bearer {}", daemon.token());
+        let session = init_mcp_session(&client, &url, &auth);
+
+        // 1) ket_explore.goals bounded + prioritized + paginated + ACL-filtered
+        let (explore_summary, explore_bytes) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            10,
+            "ket_explore",
+            &json!({ "summaryOnly": true }),
+        );
+        explore_goals_sizes.push(explore_bytes);
+        assert_eq!(explore_summary["goalCount"], json!(history_items));
+        assert_eq!(explore_summary["goalsTruncated"], true);
+        assert_eq!(
+            explore_summary["goalsNextCursor"],
+            json!(format!("offset:{DEFAULT_STATUS_HISTORY_LIMIT}"))
+        );
+        let explore_goals = explore_summary["goals"].as_array().unwrap();
+        assert_eq!(explore_goals.len(), DEFAULT_STATUS_HISTORY_LIMIT);
+        assert_eq!(explore_goals[0]["status"], "open");
+        let goal_001 = explore_goals
+            .iter()
+            .find(|g| g["goalId"] == "goal-001")
+            .expect("open goal-001 must be prioritized in first page");
+        assert_eq!(
+            goal_001["patchIds"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(goal_001["patchCount"], 30);
+        assert_eq!(goal_001["patchIdsTruncated"], true);
+
+        let (bob_explore, _) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            11,
+            "ket_explore",
+            &json!({ "actorId": "bob", "summaryOnly": true }),
+        );
+        assert!(
+            bob_explore.get("goals").is_none(),
+            "restricted actor must not receive unrestricted goals in ket_explore: {bob_explore}"
+        );
+
+        let (explore_goal_page2, _) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            12,
+            "ket_explore",
+            &json!({ "summaryOnly": true, "goalLimit": 10, "goalCursor": "offset:10" }),
+        );
+        assert_eq!(explore_goal_page2["goals"].as_array().unwrap().len(), 10);
+        assert_ne!(
+            explore_goals[0]["goalId"],
+            explore_goal_page2["goals"][0]["goalId"]
+        );
+
+        // 2) ket://goals bounded + URI-query paginated + ACL-filtered
+        let (goals_res, goals_bytes) =
+            http_mcp_resource(&client, &url, &auth, &session, 20, "ket://goals", None);
+        goals_res_sizes.push(goals_bytes);
+        assert_eq!(goals_res["goalCount"], json!(history_items));
+        assert_eq!(goals_res["returnedCount"], json!(DEFAULT_STATUS_HISTORY_LIMIT));
+        assert_eq!(goals_res["goalsTruncated"], true);
+        assert_eq!(goals_res["truncated"], true);
+        assert_eq!(
+            goals_res["nextCursor"],
+            json!(format!("offset:{DEFAULT_STATUS_HISTORY_LIMIT}"))
+        );
+        assert_eq!(
+            goals_res["goals"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert!(goals_bytes <= MAX_BOUNDED_HISTORY_SUMMARY_BYTES);
+
+        let mut seen_goal_ids = BTreeSet::new();
+        let mut g_cursor: Option<String> = None;
+        loop {
+            let uri = match g_cursor {
+                Some(ref c) => format!("ket://goals?limit=20&cursor={c}"),
+                None => "ket://goals?limit=20".to_string(),
+            };
+            let (page, _) = http_mcp_resource(&client, &url, &auth, &session, 21, &uri, None);
+            for g in page["goals"].as_array().unwrap() {
+                assert!(seen_goal_ids.insert(g["goalId"].as_str().unwrap().to_string()));
+            }
+            if page["truncated"] == true {
+                g_cursor = page["nextCursor"].as_str().map(str::to_string);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_goal_ids.len(), history_items);
+
+        let (bob_goals, _) = http_mcp_resource(
+            &client,
+            &url,
+            &auth,
+            &session,
+            22,
+            "ket://goals?limit=50",
+            Some("bob"),
+        );
+        assert_eq!(bob_goals["filtered"], true);
+        let expected_bob_goals = history_items / 5;
+        assert_eq!(bob_goals["goalCount"], json!(expected_bob_goals));
+        for g in bob_goals["goals"].as_array().unwrap() {
+            assert_eq!(g["affectedModules"], json!(["mod_000"]));
+        }
+
+        // 3) ket://tracks bounded + section pagination + includeDetails
+        let (tracks_res, tracks_bytes) =
+            http_mcp_resource(&client, &url, &auth, &session, 30, "ket://tracks", None);
+        tracks_res_sizes.push(tracks_bytes);
+        assert_eq!(tracks_res["historyTruncated"], true);
+        assert_eq!(tracks_res["truncated"], true);
+        assert_eq!(tracks_res["proposalCount"], json!(history_items));
+        assert_eq!(
+            tracks_res["proposals"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(tracks_res["proposalsTruncated"], true);
+        assert_eq!(tracks_res["emittedEventCount"], json!(history_items));
+        assert_eq!(
+            tracks_res["emittedEvents"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(tracks_res["emittedEventsTruncated"], true);
+        let dev_track = tracks_res["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == default_track)
+            .unwrap();
+        assert_eq!(
+            dev_track["patchIds"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(
+            dev_track["patchCount"],
+            json!(existing_track_patches + history_items)
+        );
+        assert_eq!(dev_track["patchIdsTruncated"], true);
+        assert!(tracks_bytes <= MAX_BOUNDED_HISTORY_SUMMARY_BYTES);
+
+        let mut seen_props = BTreeSet::new();
+        let mut p_cursor: Option<String> = None;
+        loop {
+            let uri = match p_cursor {
+                Some(ref c) => format!("ket://tracks?section=proposals&limit=20&cursor={c}"),
+                None => "ket://tracks?section=proposals&limit=20".to_string(),
+            };
+            let (page, _) = http_mcp_resource(&client, &url, &auth, &session, 31, &uri, None);
+            for p in page["proposals"].as_array().unwrap() {
+                assert!(seen_props.insert(p["slug"].as_str().unwrap().to_string()));
+            }
+            if page["truncated"] == true {
+                p_cursor = page["nextCursor"].as_str().map(str::to_string);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_props.len(), history_items);
+
+        let (tracks_full, _) = http_mcp_resource(
+            &client,
+            &url,
+            &auth,
+            &session,
+            32,
+            "ket://tracks?includeDetails=true",
+            None,
+        );
+        assert_eq!(tracks_full["historyTruncated"], false);
+        assert_eq!(
+            tracks_full["proposals"].as_array().unwrap().len(),
+            history_items
+        );
+        assert_eq!(
+            tracks_full["emittedEvents"].as_array().unwrap().len(),
+            history_items
+        );
+
+        // 4) ket://superpositions bounded + paginated + ACL-filtered
+        let (sups_res, sups_bytes) = http_mcp_resource(
+            &client,
+            &url,
+            &auth,
+            &session,
+            40,
+            "ket://superpositions",
+            None,
+        );
+        sups_res_sizes.push(sups_bytes);
+        assert_eq!(sups_res["activeSuperpositionCount"], json!(history_items));
+        assert_eq!(
+            sups_res["activeSuperpositions"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(sups_res["activeSuperpositionsTruncated"], true);
+        assert_eq!(sups_res["activeCausalConflictCount"], json!(history_items));
+        assert_eq!(
+            sups_res["activeCausalConflicts"].as_array().unwrap().len(),
+            DEFAULT_STATUS_HISTORY_LIMIT
+        );
+        assert_eq!(sups_res["activeCausalConflictsTruncated"], true);
+        assert_eq!(sups_res["truncated"], true);
+        assert!(sups_bytes <= MAX_BOUNDED_HISTORY_SUMMARY_BYTES);
+        let sups_text = serde_json::to_string(&sups_res).unwrap();
+        assert!(
+            !sups_text.contains(OPAQUE_SECRET_SENTINEL),
+            "opaque superposition/conflict leaked into anonymous ket://superpositions"
+        );
+
+        let (bob_sups, _) = http_mcp_resource(
+            &client,
+            &url,
+            &auth,
+            &session,
+            41,
+            "ket://superpositions?limit=20",
+            Some("bob"),
+        );
+        assert_eq!(bob_sups["filtered"], true);
+        assert_eq!(bob_sups["activeSuperpositionCount"], json!(history_items));
+        assert_eq!(bob_sups["activeCausalConflictCount"], json!(history_items));
+        let bob_sups_text = serde_json::to_string(&bob_sups).unwrap();
+        assert!(!bob_sups_text.contains(OPAQUE_SECRET_SENTINEL));
+
+        let mut seen_conflict_patches = BTreeSet::new();
+        let mut c_cursor: Option<String> = None;
+        loop {
+            let uri = match c_cursor {
+                Some(ref c) => {
+                    format!("ket://superpositions?section=activeCausalConflicts&limit=20&cursor={c}")
+                }
+                None => "ket://superpositions?section=activeCausalConflicts&limit=20".to_string(),
+            };
+            let (page, _) = http_mcp_resource(&client, &url, &auth, &session, 42, &uri, None);
+            for c in page["activeCausalConflicts"].as_array().unwrap() {
+                assert!(seen_conflict_patches.insert(c["patchId"].as_str().unwrap().to_string()));
+            }
+            if page["truncated"] == true {
+                c_cursor = page["nextCursor"].as_str().map(str::to_string);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_conflict_patches.len(), history_items);
+
+        // 5) ket://releases & ket_releases bounded + paginated + single-label lookup
+        let (rel_res, rel_bytes) =
+            http_mcp_resource(&client, &url, &auth, &session, 50, "ket://releases", None);
+        releases_res_sizes.push(rel_bytes);
+        assert_eq!(rel_res["releaseCount"], json!(history_items));
+        assert_eq!(
+            rel_res["returnedCount"],
+            json!(DEFAULT_STATUS_HISTORY_LIMIT)
+        );
+        assert_eq!(rel_res["releasesTruncated"], true);
+        assert_eq!(rel_res["truncated"], true);
+        assert_eq!(
+            rel_res["nextCursor"],
+            json!(format!("offset:{DEFAULT_STATUS_HISTORY_LIMIT}"))
+        );
+        let newest_label = format!("v0.{history_items:03}.0");
+        assert_eq!(rel_res["releases"][0]["label"], json!(newest_label));
+        assert!(rel_bytes <= MAX_BOUNDED_SUMMARY_BYTES);
+
+        let mut seen_releases = BTreeSet::new();
+        let mut r_cursor: Option<String> = None;
+        loop {
+            let uri = match r_cursor {
+                Some(ref c) => format!("ket://releases?limit=20&cursor={c}"),
+                None => "ket://releases?limit=20".to_string(),
+            };
+            let (page, _) = http_mcp_resource(&client, &url, &auth, &session, 51, &uri, None);
+            for r in page["releases"].as_array().unwrap() {
+                assert!(seen_releases.insert(r["label"].as_str().unwrap().to_string()));
+            }
+            if page["truncated"] == true {
+                r_cursor = page["nextCursor"].as_str().map(str::to_string);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(seen_releases.len(), history_items);
+
+        let (single_rel, _) = http_mcp_tool(
+            &client,
+            &url,
+            &auth,
+            &session,
+            52,
+            "ket_releases",
+            &json!({ "label": "v0.001.0" }),
+        );
+        assert_eq!(single_rel["label"], "v0.001.0");
+
+        // Invalid query params fail closed with -32602
+        for bad_uri in [
+            "ket://goals?limit=0",
+            "ket://tracks?section=invalid",
+            "ket://releases?unknownParam=1",
+            "ket://superpositions?includeDetails=maybe",
+        ] {
+            let err_resp = http_mcp_resource_raw(
+                &client,
+                &url,
+                &auth,
+                &session,
+                60,
+                &json!({ "uri": bad_uri }),
+            );
+            assert_eq!(
+                err_resp["error"]["code"], -32602,
+                "expected -32602 for {bad_uri}: {err_resp}"
+            );
+        }
+
+        daemon.stop();
+    }
+
+    // Small-history compatibility: <= 10 goals on ket://goals stays a legacy JSON array
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("small-goals");
+        let home = tmp.path().join("small-goals-home");
+        create_packed_status_fixture(&root, 1, 2);
+        init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+        let mut ws =
+            KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))
+                .unwrap();
+        ws.goals.insert(
+            "pricing".to_string(),
+            synthetic_goal_record("pricing", "open", 1_700_000_001, 2, &["mod_000"]),
+        );
+        let shared = Arc::new(Mutex::new(ws));
+        let mut daemon = KetHttpDaemon::start(shared, 0).unwrap();
+        let client: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+        let url = format!("{}/mcp", daemon.addr);
+        let auth = format!("Bearer {}", daemon.token());
+        let session = init_mcp_session(&client, &url, &auth);
+
+        let (small_goals, _) =
+            http_mcp_resource(&client, &url, &auth, &session, 2, "ket://goals", None);
+        assert!(
+            small_goals.is_array(),
+            "small-history ket://goals must remain a JSON array: {small_goals}"
+        );
+        assert_eq!(small_goals[0]["goalId"], "pricing");
+        daemon.stop();
+    }
+
+    for (name, sizes) in [
+        ("ket_explore.goals", &explore_goals_sizes),
+        ("ket://goals", &goals_res_sizes),
+        ("ket://tracks", &tracks_res_sizes),
+        ("ket://superpositions", &sups_res_sizes),
+        ("ket://releases", &releases_res_sizes),
+    ] {
+        assert!(
+            sizes[0].abs_diff(sizes[1]) <= 1024,
+            "{name} response size must stay O(1) invariant as history triples ({} vs {} bytes)",
+            sizes[0],
+            sizes[1]
+        );
+    }
 }

@@ -556,28 +556,324 @@ impl KetWorkspaceServer {
     }
 }
 
+fn goal_priority_rank(status: Option<&str>) -> u8 {
+    match status {
+        Some("open") => 0,
+        Some("degraded") => 1,
+        Some("complete") => 2,
+        Some("aborted") => 3,
+        _ => 4,
+    }
+}
+
+fn cmp_goal_recency(a: &Value, b: &Value) -> std::cmp::Ordering {
+    goal_priority_rank(a["status"].as_str())
+        .cmp(&goal_priority_rank(b["status"].as_str()))
+        .then_with(|| b["createdAt"].as_u64().cmp(&a["createdAt"].as_u64()))
+        .then_with(|| b["goalId"].as_str().cmp(&a["goalId"].as_str()))
+}
+
+fn compact_goal_view(goal: &Value, max_items: usize, include_details: bool) -> (Value, bool) {
+    if include_details {
+        return (goal.clone(), false);
+    }
+    let mut out = goal.clone();
+    let mut compacted = false;
+    let Some(obj) = out.as_object_mut() else {
+        return (out, false);
+    };
+    if let Some(arr) = obj.get("patchIds").and_then(Value::as_array) {
+        let total = arr.len();
+        if total > max_items {
+            let tail = arr[total - max_items..].to_vec();
+            obj.insert("patchIds".to_string(), Value::Array(tail));
+            obj.insert("patchCount".to_string(), json!(total));
+            obj.insert("patchIdsTruncated".to_string(), json!(true));
+            compacted = true;
+        }
+    }
+    if let Some(tracks_obj) = obj.get_mut("tracks").and_then(Value::as_object_mut) {
+        for track_val in tracks_obj.values_mut() {
+            if let Some(tobj) = track_val.as_object_mut() {
+                if let Some(arr) = tobj.get("patchIds").and_then(Value::as_array) {
+                    let total = arr.len();
+                    if total > max_items {
+                        let tail = arr[total - max_items..].to_vec();
+                        tobj.insert("patchIds".to_string(), Value::Array(tail));
+                        tobj.insert("patchCount".to_string(), json!(total));
+                        tobj.insert("patchIdsTruncated".to_string(), json!(true));
+                        compacted = true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(history) = obj.get("integrationHistory").and_then(Value::as_array) {
+        let total = history.len();
+        let slice = if total > max_items {
+            compacted = true;
+            &history[total - max_items..]
+        } else {
+            history.as_slice()
+        };
+        let mut bounded_history = Vec::with_capacity(slice.len());
+        for entry in slice {
+            let mut item = entry.clone();
+            if let Some(iobj) = item.as_object_mut() {
+                if let Some(pids) = iobj.get("patchIds").and_then(Value::as_array) {
+                    let ptotal = pids.len();
+                    if ptotal > max_items {
+                        let tail = pids[ptotal - max_items..].to_vec();
+                        iobj.insert("patchIds".to_string(), Value::Array(tail));
+                        iobj.insert("patchCount".to_string(), json!(ptotal));
+                        iobj.insert("patchIdsTruncated".to_string(), json!(true));
+                        compacted = true;
+                    }
+                }
+            }
+            bounded_history.push(item);
+        }
+        if total > max_items {
+            obj.insert(
+                "integrationHistory".to_string(),
+                Value::Array(bounded_history),
+            );
+            obj.insert("integrationHistoryCount".to_string(), json!(total));
+            obj.insert("integrationHistoryTruncated".to_string(), json!(true));
+        } else if compacted {
+            obj.insert(
+                "integrationHistory".to_string(),
+                Value::Array(bounded_history),
+            );
+        }
+    }
+    (out, compacted)
+}
+
+fn parse_goal_limit(args: &Value) -> Result<Option<usize>, String> {
+    match args.get("goalLimit") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "goalLimit must be a positive integer".to_string())?;
+            if n == 0 {
+                return Err("goalLimit must be at least 1".to_string());
+            }
+            Ok(Some((n as usize).min(super::discovery::MAX_STATUS_NODE_LIMIT)))
+        }
+    }
+}
+
+fn parse_goal_cursor(args: &Value) -> Result<Option<usize>, String> {
+    match args.get("goalCursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let num_str = trimmed.strip_prefix("offset:").unwrap_or(trimmed);
+            let parsed = num_str
+                .parse::<usize>()
+                .map_err(|_| format!("Invalid goalCursor '{trimmed}': expected 'offset:<n>'"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err("goalCursor must be a string".to_string()),
+    }
+}
+
+/// Attach bounded, capability-filtered Goal records onto a `ket_explore` payload.
+///
+/// Goals are omitted when `policy` restricts read modules. Matching goals are prioritized
+/// (`open`, `degraded`, `complete`, `aborted`, newest first) and bounded to
+/// [`super::discovery::DEFAULT_STATUS_HISTORY_LIMIT`] unless `includeDetails: true` or explicit
+/// `goalLimit` / `goalCursor` pagination is requested.
+pub fn add_goals_bounded(
+    result: &mut Value,
+    goals: &Value,
+    policy: Option<&super::CapabilityPolicy>,
+    args: &Value,
+) -> Result<(), String> {
+    if policy.is_some_and(|p| !p.allowed_read_modules.iter().any(|m| m == "*")) {
+        return Ok(());
+    }
+    let include_details = super::discovery::parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let goal_limit = parse_goal_limit(args)?;
+    let goal_cursor = parse_goal_cursor(args)?;
+    let query = args["goalQuery"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let status_filter = args["goalStatus"].as_str();
+
+    let mut matching: Vec<&Value> = goals
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| {
+            status_filter.is_none_or(|s| g["status"] == s)
+                && (query.is_empty() || g.to_string().to_lowercase().contains(&query))
+        })
+        .collect();
+    if matching.len() > 1 {
+        matching.sort_by(|a, b| cmp_goal_recency(a, b));
+    }
+    let total = matching.len();
+    let offset = goal_cursor.unwrap_or(0);
+    let page_limit = goal_limit.unwrap_or_else(|| {
+        if include_details {
+            total.max(1)
+        } else {
+            super::discovery::DEFAULT_STATUS_HISTORY_LIMIT
+        }
+    });
+    let (slice, list_truncated, next_cursor) =
+        super::discovery::paginate_slice(&matching, offset, page_limit);
+    let mut any_compacted = false;
+    let bounded: Vec<Value> = slice
+        .iter()
+        .map(|g| {
+            let (item, compacted) = compact_goal_view(
+                g,
+                super::discovery::DEFAULT_STATUS_HISTORY_LIMIT,
+                include_details,
+            );
+            any_compacted |= compacted;
+            item
+        })
+        .collect();
+    let goals_truncated = list_truncated || any_compacted;
+    result["goals"] = Value::Array(bounded);
+    result["goalCount"] = json!(total);
+    result["goalsTruncated"] = json!(goals_truncated);
+    if list_truncated || goal_cursor.is_some() || goal_limit.is_some() {
+        result["goalsNextCursor"] = json!(next_cursor);
+    }
+    if goals_truncated && result.get("historyTruncated").is_some() {
+        result["historyTruncated"] = json!(true);
+    }
+    Ok(())
+}
+
 pub fn add_goals(
     result: &mut Value,
     goals: &Value,
     policy: Option<&super::CapabilityPolicy>,
     args: &Value,
 ) {
-    if policy.is_some_and(|p| !p.allowed_read_modules.iter().any(|m| m == "*")) {
-        return;
-    }
-    let query = args["goalQuery"]
+    let _ = add_goals_bounded(result, goals, policy, args);
+}
+
+/// Build a bounded/paginated, capability-filtered `ket://goals` MCP resource payload.
+///
+/// Preserves the legacy JSON array shape on default reads when the number of visible goals fits
+/// within [`super::discovery::DEFAULT_STATUS_HISTORY_LIMIT`]. Larger histories or explicit
+/// `limit`/`cursor`/`includeDetails`/`status`/`query` requests return a bounded structured
+/// pagination envelope (`goals`, `goalCount`, `returnedCount`, `truncated`, `nextCursor`).
+pub fn build_goals_resource_response(
+    goals: &Value,
+    policy: Option<&super::CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let limit = super::discovery::parse_positive_limit(args, super::discovery::MAX_STATUS_NODE_LIMIT)?;
+    let cursor = super::discovery::parse_cursor(args)?;
+    let include_details = super::discovery::parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let status_filter = args["status"]
         .as_str()
-        .unwrap_or_default()
-        .to_lowercase();
-    result["goals"] = json!(goals
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(
-            |g| args["goalStatus"].as_str().is_none_or(|s| g["status"] == s)
-                && g.to_string().to_lowercase().contains(&query)
-        )
-        .collect::<Vec<_>>());
+        .or_else(|| args["goalStatus"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_filter = args["query"]
+        .as_str()
+        .or_else(|| args["goalQuery"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let restricted_modules =
+        policy.filter(|p| !p.allowed_read_modules.iter().any(|m| m == "*"));
+
+    let mut acl_filtered = false;
+    let mut matching: Vec<&Value> = Vec::new();
+    for g in goals.as_array().into_iter().flatten() {
+        if let Some(pol) = restricted_modules {
+            let allowed = g["affectedModules"].as_array().is_some_and(|mods| {
+                !mods.is_empty()
+                    && mods
+                        .iter()
+                        .all(|m| m.as_str().is_some_and(|s| pol.allows_read_module(s)))
+            });
+            if !allowed {
+                acl_filtered = true;
+                continue;
+            }
+        }
+        if let Some(st) = status_filter {
+            if g["status"].as_str() != Some(st) {
+                continue;
+            }
+        }
+        if let Some(ref q) = query_filter {
+            if !g.to_string().to_lowercase().contains(q) {
+                continue;
+            }
+        }
+        matching.push(g);
+    }
+
+    if matching.len() > 1 {
+        matching.sort_by(|a, b| cmp_goal_recency(a, b));
+    }
+    let total = matching.len();
+    let offset = cursor.unwrap_or(0);
+    let page_limit = limit.unwrap_or_else(|| {
+        if include_details {
+            total.max(1)
+        } else {
+            super::discovery::DEFAULT_STATUS_HISTORY_LIMIT
+        }
+    });
+    let (slice, list_truncated, next_cursor) =
+        super::discovery::paginate_slice(&matching, offset, page_limit);
+
+    let mut any_compacted = false;
+    let bounded: Vec<Value> = slice
+        .iter()
+        .map(|g| {
+            let (item, compacted) = compact_goal_view(
+                g,
+                super::discovery::DEFAULT_STATUS_HISTORY_LIMIT,
+                include_details,
+            );
+            any_compacted |= compacted;
+            item
+        })
+        .collect();
+
+    let explicit_envelope = limit.is_some()
+        || cursor.is_some()
+        || include_details
+        || status_filter.is_some()
+        || query_filter.is_some();
+
+    if !explicit_envelope && !list_truncated {
+        return Ok(Value::Array(bounded));
+    }
+
+    let mut out = json!({
+        "goals": bounded,
+        "goalCount": total,
+        "returnedCount": slice.len(),
+        "historyLimit": super::discovery::DEFAULT_STATUS_HISTORY_LIMIT,
+        "goalsTruncated": list_truncated || any_compacted,
+        "truncated": list_truncated,
+        "nextCursor": next_cursor,
+    });
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
 }
 
 impl GoalRecord {

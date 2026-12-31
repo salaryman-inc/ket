@@ -34,6 +34,9 @@ pub const MAX_STATUS_NODE_LIMIT: usize = MAX_EXPLORE_LIMIT;
 /// `ket_status` and `ket_explore` responses unless `includeDetails: true` or `section` pagination
 /// is requested.
 pub const DEFAULT_STATUS_HISTORY_LIMIT: usize = 10;
+/// Default page size for `modules` in `ket_explore({ summaryOnly: true })` responses when
+/// module summaries are bounded or paginated.
+pub const DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT: usize = 50;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_REGEX_PATTERN_LEN: usize = 1024;
@@ -623,7 +626,28 @@ fn node_explore_entry_meta(node: &SemanticNodeMeta, access: NodeReadAccess) -> V
     item
 }
 
-fn parse_positive_limit(args: &Value, max: usize) -> Result<Option<usize>, String> {
+fn node_list_entry_meta(node: &SemanticNodeMeta, access: NodeReadAccess) -> Value {
+    let mut item = json!({
+        "id": node.id,
+        "module": node.module,
+        "name": node.name,
+        "kind": node.kind,
+        "language": node.language,
+        "signature": node.contract.signature,
+    });
+    if access == NodeReadAccess::ContractStub {
+        item["redacted"] = json!(true);
+        item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+    } else if access == NodeReadAccess::RedactedSecret || node.is_confidential() {
+        item["redacted"] = json!(true);
+        if node.is_confidential() {
+            item["confidentialityMode"] = json!(node.confidentiality_mode().as_str());
+        }
+    }
+    item
+}
+
+pub(crate) fn parse_positive_limit(args: &Value, max: usize) -> Result<Option<usize>, String> {
     match args.get("limit") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
@@ -638,7 +662,7 @@ fn parse_positive_limit(args: &Value, max: usize) -> Result<Option<usize>, Strin
     }
 }
 
-fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
+pub(crate) fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
     match args.get("cursor") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => {
@@ -774,7 +798,7 @@ struct StatusVisibilitySummary {
     special_allowed_by_module: BTreeMap<String, Vec<Arc<SemanticNodeMeta>>>,
 }
 
-fn parse_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+pub(crate) fn parse_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -883,7 +907,11 @@ fn head_slice<T>(items: &[T], max: usize) -> (&[T], bool) {
     }
 }
 
-fn paginate_slice<T>(items: &[T], offset: usize, page_limit: usize) -> (&[T], bool, Option<String>) {
+pub(crate) fn paginate_slice<T>(
+    items: &[T],
+    offset: usize,
+    page_limit: usize,
+) -> (&[T], bool, Option<String>) {
     let start = offset.min(items.len());
     let end = start.saturating_add(page_limit).min(items.len());
     let slice = &items[start..end];
@@ -1187,13 +1215,17 @@ fn compute_status_visibility_summary(
     }
 }
 
-fn collect_status_node_page(
+fn collect_node_page_with<F>(
     graph: &SemanticGraph,
     policy: Option<&CapabilityPolicy>,
     vis: &StatusVisibilitySummary,
     offset: usize,
     page_limit: usize,
-) -> Vec<Value> {
+    format_entry: F,
+) -> Vec<Value>
+where
+    F: Fn(&SemanticNodeMeta, NodeReadAccess) -> Value,
+{
     if page_limit == 0 || offset >= vis.visible_node_count {
         return Vec::new();
     }
@@ -1229,7 +1261,7 @@ fn collect_status_node_page(
                 if let Some(meta) = graph.get_node_meta(&id) {
                     let access = classify_node_meta_read_access(&meta, policy);
                     if access != NodeReadAccess::Denied {
-                        out.push(node_explore_entry_meta(&meta, access));
+                        out.push(format_entry(&meta, access));
                         if out.len() >= page_limit {
                             break;
                         }
@@ -1247,7 +1279,7 @@ fn collect_status_node_page(
             for meta in allowed_metas.iter().skip(local_offset) {
                 let access = classify_node_meta_read_access(meta, policy);
                 if access != NodeReadAccess::Denied {
-                    out.push(node_explore_entry_meta(meta, access));
+                    out.push(format_entry(meta, access));
                     if out.len() >= page_limit {
                         break;
                     }
@@ -1256,6 +1288,413 @@ fn collect_status_node_page(
         }
     }
     out
+}
+
+fn collect_status_node_page(
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    vis: &StatusVisibilitySummary,
+    offset: usize,
+    page_limit: usize,
+) -> Vec<Value> {
+    collect_node_page_with(
+        graph,
+        policy,
+        vis,
+        offset,
+        page_limit,
+        node_explore_entry_meta,
+    )
+}
+
+/// Build a bounded, capability-filtered `ket_list_nodes` response using O(limit) module-indexed
+/// lightweight metadata lookups without decoding heavy node bodies.
+///
+/// Small workspaces (`<= DEFAULT_STATUS_INLINE_NODE_THRESHOLD` visible nodes) preserve inline
+/// full-list compatibility when `limit` is omitted; larger workspaces default to a bounded
+/// `DEFAULT_STATUS_NODE_LIMIT` page with `defaultPaged: true`, `truncated: true`, and `nextCursor`.
+pub fn build_list_nodes_response(
+    graph: &SemanticGraph,
+    frontier: &str,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let limit = parse_positive_limit(args, MAX_EXPLORE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+    let vis = compute_status_visibility_summary(graph, policy);
+    let total_matching = vis.visible_node_count;
+    let offset = cursor.unwrap_or(0);
+    let default_paged = limit.is_none() && total_matching > DEFAULT_STATUS_INLINE_NODE_THRESHOLD;
+    let page_limit = limit.unwrap_or_else(|| {
+        if default_paged {
+            DEFAULT_STATUS_NODE_LIMIT
+        } else {
+            total_matching.max(1)
+        }
+    });
+    let page_nodes =
+        collect_node_page_with(graph, policy, &vis, offset, page_limit, node_list_entry_meta);
+    let returned = page_nodes.len();
+    let truncated = offset.saturating_add(returned) < total_matching;
+    let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
+
+    let mut out = json!({
+        "ok": true,
+        "frontier": frontier,
+        "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+        "nodeCount": returned,
+        "returnedNodeCount": returned,
+        "totalMatching": total_matching,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+        "nodes": page_nodes,
+    });
+    if default_paged {
+        out["defaultPaged"] = json!(true);
+    }
+    if vis.acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Build a bounded, capability-filtered `ket://superpositions` MCP resource payload.
+///
+/// Filters active superpositions via lightweight metadata before formatting and filters active
+/// causal conflicts against `policy`. Returns at most [`DEFAULT_STATUS_HISTORY_LIMIT`] newest
+/// entries per section by default unless `includeDetails: true` or explicit `limit`/`cursor`
+/// pagination (optionally scoped by `section: "activeSuperpositions" | "activeCausalConflicts"`)
+/// is supplied.
+pub fn build_superpositions_resource_response(
+    frontier: &str,
+    graph: &SemanticGraph,
+    active_superpositions: &[SuperpositionNode],
+    active_causal_conflicts: &[CausalConflict],
+    finality: &FinalityController,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let limit = parse_positive_limit(args, MAX_STATUS_NODE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+    let include_details = parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let raw = parse_optional_bool(args, "raw")?.unwrap_or(false);
+    let section = match args.get("section") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim() {
+            "" => None,
+            "activeSuperpositions" => Some("activeSuperpositions"),
+            "activeCausalConflicts" => Some("activeCausalConflicts"),
+            other => {
+                return Err(format!(
+                    "Unknown section '{other}': expected 'activeSuperpositions' or 'activeCausalConflicts'"
+                ));
+            }
+        },
+        Some(_) => return Err("section must be a string".to_string()),
+    };
+
+    let mut visible_sups: Vec<&SuperpositionNode> = active_superpositions
+        .iter()
+        .filter(|sup| superposition_visible(sup, graph, policy))
+        .collect();
+    let mut acl_filtered = visible_sups.len() < active_superpositions.len() && policy.is_some();
+    visible_sups.reverse();
+
+    let mut visible_conflicts: Vec<Value> = active_causal_conflicts
+        .iter()
+        .filter(|c| {
+            let allowed = causal_conflict_allowed(c, graph, policy);
+            if !allowed && policy.is_some() {
+                acl_filtered = true;
+            }
+            allowed
+        })
+        .map(|c| json!(c))
+        .collect();
+    visible_conflicts.reverse();
+
+    let offset = cursor.unwrap_or(0);
+    let total_sups = visible_sups.len();
+    let total_conflicts = visible_conflicts.len();
+
+    if let Some(sec) = section {
+        let page_limit = limit.unwrap_or(DEFAULT_STATUS_NODE_LIMIT);
+        let mut out = json!({
+            "frontier": frontier,
+            "section": sec,
+            "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+        });
+        if sec == "activeSuperpositions" {
+            let (slice, truncated, next_cursor) = paginate_slice(&visible_sups, offset, page_limit);
+            let page_owned: Vec<SuperpositionNode> = slice.iter().map(|s| (*s).clone()).collect();
+            let formatted = format_superpositions_for_mcp(
+                &page_owned,
+                graph,
+                policy,
+                None,
+                Some(finality),
+                raw,
+            );
+            out["activeSuperpositionCount"] = json!(total_sups);
+            out["totalMatching"] = json!(total_sups);
+            out["returnedCount"] = json!(formatted.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["activeSuperpositions"] = Value::Array(formatted);
+        } else {
+            let (slice, truncated, next_cursor) =
+                paginate_slice(&visible_conflicts, offset, page_limit);
+            out["activeCausalConflictCount"] = json!(total_conflicts);
+            out["totalMatching"] = json!(total_conflicts);
+            out["returnedCount"] = json!(slice.len());
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["activeCausalConflicts"] = json!(slice);
+        }
+        if acl_filtered {
+            out["filtered"] = json!(true);
+        }
+        return Ok(out);
+    }
+
+    let max_len = total_sups.max(total_conflicts);
+    let page_limit = limit.unwrap_or_else(|| {
+        if include_details {
+            max_len.max(1)
+        } else {
+            DEFAULT_STATUS_HISTORY_LIMIT
+        }
+    });
+    let (sup_slice, sups_truncated, _) = paginate_slice(&visible_sups, offset, page_limit);
+    let sup_owned: Vec<SuperpositionNode> = sup_slice.iter().map(|s| (*s).clone()).collect();
+    let formatted_sups =
+        format_superpositions_for_mcp(&sup_owned, graph, policy, None, Some(finality), raw);
+
+    let (conflict_slice, conflicts_truncated, _) =
+        paginate_slice(&visible_conflicts, offset, page_limit);
+    let truncated = sups_truncated || conflicts_truncated;
+    let next_cursor = truncated.then(|| format!("offset:{}", offset.saturating_add(page_limit)));
+
+    let mut out = json!({
+        "frontier": frontier,
+        "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+        "activeSuperpositionCount": total_sups,
+        "activeSuperpositions": formatted_sups,
+        "activeSuperpositionsTruncated": sups_truncated,
+        "activeCausalConflictCount": total_conflicts,
+        "activeCausalConflicts": conflict_slice,
+        "activeCausalConflictsTruncated": conflicts_truncated,
+        "totalConflictCount": total_sups + total_conflicts,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+    });
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
+fn compact_patch_ids_field(item: &Value, max_items: usize, include_details: bool) -> (Value, bool) {
+    let mut out = item.clone();
+    let mut compacted = false;
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(arr) = obj.get("patchIds").and_then(Value::as_array) {
+            let total = arr.len();
+            if !include_details && total > max_items {
+                let tail = arr[total - max_items..].to_vec();
+                obj.insert("patchIds".to_string(), Value::Array(tail));
+                obj.insert("patchCount".to_string(), json!(total));
+                obj.insert("patchIdsTruncated".to_string(), json!(true));
+                compacted = true;
+            } else {
+                obj.insert("patchCount".to_string(), json!(total));
+                obj.insert("patchIdsTruncated".to_string(), json!(false));
+            }
+        }
+    }
+    (out, compacted)
+}
+
+/// Build a bounded/paginated view of a `ket_tracks` / `ket://tracks` payload.
+///
+/// Preserves small-history compatibility while bounding `tracks`, `proposals`, `emittedEvents`,
+/// and per-track/per-proposal `patchIds` to [`DEFAULT_STATUS_HISTORY_LIMIT`] recent items unless
+/// `includeDetails: true` or explicit `section` + `limit` / `cursor` pagination is requested.
+pub fn bound_tracks_response(raw_tracks: &Value, args: &Value) -> Result<Value, String> {
+    let limit = parse_positive_limit(args, MAX_STATUS_NODE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+    let include_details = parse_optional_bool(args, "includeDetails")?.unwrap_or(false);
+    let section = match args.get("section") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.trim() {
+            "" => None,
+            "tracks" => Some("tracks"),
+            "proposals" => Some("proposals"),
+            "emittedEvents" => Some("emittedEvents"),
+            other => {
+                return Err(format!(
+                    "Unknown section '{other}': expected 'tracks', 'proposals', or 'emittedEvents'"
+                ));
+            }
+        },
+        Some(_) => return Err("section must be a string".to_string()),
+    };
+
+    let all_tracks = raw_tracks["tracks"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut all_proposals: Vec<&Value> = raw_tracks["proposals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .collect();
+    let all_events = raw_tracks["emittedEvents"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+
+    let default_landing = raw_tracks["defaultLanding"].clone();
+    let default_proposal_base = raw_tracks["defaultProposalBase"].clone();
+    let offset = cursor.unwrap_or(0);
+
+    if let Some(sec) = section {
+        let page_limit = limit.unwrap_or(DEFAULT_STATUS_NODE_LIMIT);
+        let mut out = json!({
+            "ok": true,
+            "section": sec,
+            "defaultLanding": default_landing,
+            "defaultProposalBase": default_proposal_base,
+            "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+        });
+        match sec {
+            "tracks" => {
+                let total = all_tracks.len();
+                let (slice, truncated, next_cursor) =
+                    paginate_slice(all_tracks, offset, page_limit);
+                let items: Vec<Value> = slice
+                    .iter()
+                    .map(|t| {
+                        compact_patch_ids_field(t, DEFAULT_STATUS_HISTORY_LIMIT, include_details).0
+                    })
+                    .collect();
+                out["trackCount"] = json!(total);
+                out["totalMatching"] = json!(total);
+                out["returnedCount"] = json!(items.len());
+                out["truncated"] = json!(truncated);
+                out["nextCursor"] = json!(next_cursor);
+                out["tracks"] = Value::Array(items);
+            }
+            "proposals" => {
+                all_proposals.sort_by(|a, b| {
+                    b["revision"]
+                        .as_u64()
+                        .cmp(&a["revision"].as_u64())
+                        .then_with(|| b["slug"].as_str().cmp(&a["slug"].as_str()))
+                });
+                let total = all_proposals.len();
+                let (slice, truncated, next_cursor) =
+                    paginate_slice(&all_proposals, offset, page_limit);
+                let items: Vec<Value> = slice
+                    .iter()
+                    .map(|p| {
+                        compact_patch_ids_field(p, DEFAULT_STATUS_HISTORY_LIMIT, include_details).0
+                    })
+                    .collect();
+                out["proposalCount"] = json!(total);
+                out["totalMatching"] = json!(total);
+                out["returnedCount"] = json!(items.len());
+                out["truncated"] = json!(truncated);
+                out["nextCursor"] = json!(next_cursor);
+                out["proposals"] = Value::Array(items);
+            }
+            _ => {
+                let newest_events: Vec<&Value> = all_events.iter().rev().collect();
+                let total = newest_events.len();
+                let (slice, truncated, next_cursor) =
+                    paginate_slice(&newest_events, offset, page_limit);
+                let items: Vec<Value> = slice.iter().map(|e| (*e).clone()).collect();
+                out["emittedEventCount"] = json!(total);
+                out["totalMatching"] = json!(total);
+                out["returnedCount"] = json!(items.len());
+                out["truncated"] = json!(truncated);
+                out["nextCursor"] = json!(next_cursor);
+                out["emittedEvents"] = Value::Array(items);
+            }
+        }
+        return Ok(out);
+    }
+
+    let max_len = all_tracks.len().max(all_proposals.len()).max(all_events.len());
+    let page_limit = limit.unwrap_or_else(|| {
+        if include_details {
+            max_len.max(1)
+        } else {
+            DEFAULT_STATUS_HISTORY_LIMIT
+        }
+    });
+
+    let (track_slice, tracks_truncated, _) = paginate_slice(all_tracks, offset, page_limit);
+    let mut nested_truncated = false;
+    let tracks: Vec<Value> = track_slice
+        .iter()
+        .map(|t| {
+            let (item, compacted) =
+                compact_patch_ids_field(t, DEFAULT_STATUS_HISTORY_LIMIT, include_details);
+            nested_truncated |= compacted;
+            item
+        })
+        .collect();
+
+    if all_proposals.len() > page_limit || cursor.is_some() {
+        all_proposals.sort_by(|a, b| {
+            b["revision"]
+                .as_u64()
+                .cmp(&a["revision"].as_u64())
+                .then_with(|| b["slug"].as_str().cmp(&a["slug"].as_str()))
+        });
+    }
+    let (prop_slice, proposals_truncated, _) = paginate_slice(&all_proposals, offset, page_limit);
+    let proposals: Vec<Value> = prop_slice
+        .iter()
+        .map(|p| {
+            let (item, compacted) =
+                compact_patch_ids_field(p, DEFAULT_STATUS_HISTORY_LIMIT, include_details);
+            nested_truncated |= compacted;
+            item
+        })
+        .collect();
+
+    let (emitted_events, events_truncated): (Vec<Value>, bool) =
+        if all_events.len() > page_limit || cursor.is_some() {
+            let newest_events: Vec<&Value> = all_events.iter().rev().collect();
+            let (ev_slice, ev_trunc, _) = paginate_slice(&newest_events, offset, page_limit);
+            (ev_slice.iter().map(|e| (*e).clone()).collect(), ev_trunc)
+        } else {
+            (all_events.to_vec(), false)
+        };
+
+    let list_truncated = tracks_truncated || proposals_truncated || events_truncated;
+    let history_truncated = list_truncated || nested_truncated;
+    let next_cursor =
+        list_truncated.then(|| format!("offset:{}", offset.saturating_add(page_limit)));
+
+    Ok(json!({
+        "ok": true,
+        "defaultLanding": default_landing,
+        "defaultProposalBase": default_proposal_base,
+        "historyLimit": DEFAULT_STATUS_HISTORY_LIMIT,
+        "historyTruncated": history_truncated,
+        "truncated": list_truncated,
+        "nextCursor": next_cursor,
+        "trackCount": all_tracks.len(),
+        "tracks": tracks,
+        "tracksTruncated": tracks_truncated,
+        "proposalCount": all_proposals.len(),
+        "proposals": proposals,
+        "proposalsTruncated": proposals_truncated,
+        "emittedEventCount": all_events.len(),
+        "emittedEvents": emitted_events,
+        "emittedEventsTruncated": events_truncated,
+    }))
 }
 
 fn filter_secret_audit(
@@ -1561,9 +2000,8 @@ fn build_status_section_response(
                 .active_causal_conflicts
                 .iter()
                 .filter(|c| {
-                    let allowed =
-                        policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
-                    if !allowed {
+                    let allowed = causal_conflict_allowed(c, input.graph, policy);
+                    if !allowed && policy.is_some() {
                         acl_filtered = true;
                     }
                     allowed
@@ -1744,8 +2182,8 @@ pub fn build_status_response(
         .active_causal_conflicts
         .iter()
         .filter(|c| {
-            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
-            if !allowed {
+            let allowed = causal_conflict_allowed(c, input.graph, policy);
+            if !allowed && policy.is_some() {
                 acl_filtered = true;
             }
             allowed
@@ -2041,8 +2479,11 @@ pub struct DirectExploreInput<'a> {
 fn causal_conflict_allowed(
     conflict: &CausalConflict,
     graph: &SemanticGraph,
-    policy: &CapabilityPolicy,
+    policy: Option<&CapabilityPolicy>,
 ) -> bool {
+    if policy.is_none() && !graph.has_restricted_nodes() {
+        return true;
+    }
     let target_id = match &conflict.assumption {
         ket_core::Assumption::Contract { node_id, .. }
         | ket_core::Assumption::BehaviorTag { node_id, .. } => Some(node_id.as_str()),
@@ -2051,7 +2492,7 @@ fn causal_conflict_allowed(
     target_id.is_none_or(|nid| {
         graph
             .get_node_meta(nid)
-            .is_none_or(|n| classify_node_meta_read_access(&n, Some(policy)) != NodeReadAccess::Denied)
+            .is_none_or(|n| classify_node_meta_read_access(&n, policy) != NodeReadAccess::Denied)
     })
 }
 
@@ -2158,8 +2599,8 @@ pub fn build_explore_direct(
         .active_causal_conflicts
         .iter()
         .filter(|c| {
-            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
-            if !allowed {
+            let allowed = causal_conflict_allowed(c, input.graph, policy);
+            if !allowed && policy.is_some() {
                 acl_filtered = true;
             }
             allowed
@@ -2247,6 +2688,204 @@ pub fn build_explore_direct(
         return Ok(out);
     }
 
+    if summary_only
+        && file_filter.is_none()
+        && kind_filter.is_none()
+        && query_filter.is_none()
+    {
+        let vis = compute_status_visibility_summary(input.graph, policy);
+        let mut total_visible_modules = 0usize;
+        let mut matched_modules: Vec<(&str, usize)> = Vec::new();
+        let mut matched_node_count = 0usize;
+        for module in &vis.all_modules {
+            let visible_in_mod = if policy.is_none_or(|p| p.allows_read_module(module)) {
+                let denied_in_mod = vis
+                    .special_denied_by_module
+                    .get(module)
+                    .map_or(0, BTreeSet::len);
+                input
+                    .graph
+                    .module_node_count(module)
+                    .saturating_sub(denied_in_mod)
+            } else {
+                vis.special_allowed_by_module
+                    .get(module)
+                    .map_or(0, Vec::len)
+            };
+            if visible_in_mod == 0 {
+                continue;
+            }
+            total_visible_modules += 1;
+            if module_filter.is_none_or(|m| matches_module_filter(m, module)) {
+                matched_modules.push((module.as_str(), visible_in_mod));
+                matched_node_count += visible_in_mod;
+            }
+        }
+
+        let use_module_index_fast_path = matched_node_count > DEFAULT_STATUS_INLINE_NODE_THRESHOLD
+            || matched_modules.len() > DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT
+            || limit.is_some()
+            || cursor.is_some();
+
+        if use_module_index_fast_path {
+            acl_filtered |= vis.acl_filtered;
+
+            let mut sup_by_module: BTreeMap<String, usize> = BTreeMap::new();
+            let mut scoped_sup_count = 0usize;
+            for sup in &visible_sups {
+                let module_name = input
+                    .graph
+                    .get_node_meta(&sup.node_id)
+                    .map_or_else(|| sup.base.module.to_string(), |m| m.module.to_string());
+                if module_filter.is_some_and(|mf| !matches_module_filter(mf, &module_name)) {
+                    continue;
+                }
+                scoped_sup_count += 1;
+                *sup_by_module.entry(module_name).or_default() += 1;
+            }
+
+            let matched_module_set: Option<BTreeSet<&str>> = module_filter
+                .is_some()
+                .then(|| matched_modules.iter().map(|(m, _)| *m).collect());
+            let registered_targets = |targets: &[NodeId]| -> bool {
+                if let Some(pol) = policy {
+                    if targets.iter().any(|tid| {
+                        input.graph.get_node_meta(tid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, Some(pol)) == NodeReadAccess::Denied
+                        })
+                    }) {
+                        return false;
+                    }
+                }
+                if targets.is_empty() {
+                    module_filter.is_none()
+                } else if let Some(ref mods) = matched_module_set {
+                    targets.iter().any(|tid| {
+                        input.graph.get_node_meta(tid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, policy) != NodeReadAccess::Denied
+                                && mods.contains(n.module.as_str())
+                        })
+                    })
+                } else if !vis.any_node_denied {
+                    targets
+                        .iter()
+                        .any(|tid| input.graph.nodes.contains_key(tid))
+                } else {
+                    targets.iter().any(|tid| {
+                        input.graph.get_node_meta(tid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, policy) != NodeReadAccess::Denied
+                        })
+                    })
+                }
+            };
+            let registered_count = match input.registered_witnesses {
+                RegisteredWitnesses::Index(idx) => idx
+                    .iter()
+                    .filter(|w| registered_targets(&w.target_nodes))
+                    .count(),
+                RegisteredWitnesses::Summaries(s) => s
+                    .iter()
+                    .filter(|w| registered_targets(&w.target_nodes))
+                    .count(),
+            };
+            let discovered_count = if module_filter.is_none()
+                || matched_modules.len() == total_visible_modules
+            {
+                let (cnt, denied_any) = count_visible_test_witnesses(
+                    input.discovered_witnesses,
+                    input.graph,
+                    policy,
+                    vis.any_node_denied,
+                );
+                if denied_any {
+                    acl_filtered = true;
+                }
+                cnt
+            } else if let Some(disc) = input.discovered_witnesses {
+                if disc.suite_count() == 0 {
+                    0
+                } else {
+                    let (visible_suites, denied_any) = collect_visible_test_witnesses_inline(
+                        Some(disc),
+                        input.graph,
+                        policy,
+                    );
+                    if denied_any {
+                        acl_filtered = true;
+                    }
+                    let mods = matched_module_set.as_ref().expect("module_filter is Some");
+                    visible_suites
+                        .into_iter()
+                        .filter(|w| {
+                            w["targetNodes"].as_array().is_some_and(|ts| {
+                                ts.iter().filter_map(Value::as_str).any(|tid| {
+                                    input
+                                        .graph
+                                        .get_node_meta(tid)
+                                        .is_some_and(|n| mods.contains(n.module.as_str()))
+                                })
+                            })
+                        })
+                        .count()
+                }
+            } else {
+                0
+            };
+
+            let total_modules = matched_modules.len();
+            let offset = cursor.unwrap_or(0);
+            let default_paged =
+                limit.is_none() && total_modules > DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT;
+            let page_limit = limit.unwrap_or(DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT);
+            let (slice, modules_truncated, next_cursor) =
+                paginate_slice(&matched_modules, offset, page_limit);
+            let modules: Vec<Value> = slice
+                .iter()
+                .map(|(module, count)| {
+                    let sup_count = sup_by_module.get(*module).copied().unwrap_or(0);
+                    json!({
+                        "module": module,
+                        "nodeCount": count,
+                        "activeSuperpositions": sup_count,
+                    })
+                })
+                .collect();
+
+            let mut out = json!({
+                "ok": true,
+                "frontier": input.frontier,
+                "summaryOnly": true,
+                "summaryMode": "module_index",
+                "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+                "moduleLimit": DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT,
+                "nodeCount": matched_node_count,
+                "totalMatching": matched_node_count,
+                "moduleCount": total_modules,
+                "returnedModuleCount": modules.len(),
+                "modules": modules,
+                "modulesTruncated": modules_truncated,
+                "truncated": modules_truncated,
+                "nextCursor": next_cursor,
+                "byKindOmitted": true,
+                "filesOmitted": true,
+                "activeSuperpositionCount": scoped_sup_count,
+                "activeCausalConflictCount": all_causal_conflicts.len(),
+                "totalConflictCount": scoped_sup_count + all_causal_conflicts.len(),
+                "pendingPatchCount": input.pending_patch_ids.len(),
+                "quarantinedPatchCount": input.quarantined_patch_count,
+                "witnessCount": registered_count + discovered_count,
+                "finalityCount": input.finality.records.len(),
+            });
+            if default_paged {
+                out["defaultPaged"] = json!(true);
+            }
+            if acl_filtered {
+                out["filtered"] = json!(true);
+            }
+            return Ok(out);
+        }
+    }
+
     acl_filtered |= policy.is_some_and(|pol| graph_has_any_denied_node(input.graph, pol));
 
     let candidate_metas = collect_filtered_node_metas(input.graph, module_filter, file_filter);
@@ -2318,7 +2957,7 @@ pub fn build_explore_direct(
             entry.node_count += 1;
             *entry.by_kind.entry(k).or_default() += 1;
         }
-        let modules: Vec<Value> = modules_map
+        let all_modules: Vec<Value> = modules_map
             .into_iter()
             .map(|(module, bucket)| {
                 let sup_count = sup_by_module.get(&module).copied().unwrap_or(0);
@@ -2331,6 +2970,20 @@ pub fn build_explore_direct(
                 })
             })
             .collect();
+        let total_modules = all_modules.len();
+        let offset = cursor.unwrap_or(0);
+        let default_paged =
+            limit.is_none() && total_modules > DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT;
+        let page_limit = limit.unwrap_or_else(|| {
+            if default_paged {
+                DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT
+            } else {
+                total_modules.max(1)
+            }
+        });
+        let (mod_slice, modules_truncated, next_cursor) =
+            paginate_slice(&all_modules, offset, page_limit);
+        let modules: Vec<Value> = mod_slice.to_vec();
 
         let matching_ids: Option<BTreeSet<&str>> = has_node_filters
             .then(|| matching.iter().map(|(n, _)| n.id.as_str()).collect());
@@ -2396,10 +3049,15 @@ pub fn build_explore_direct(
             "ok": true,
             "frontier": input.frontier,
             "summaryOnly": true,
+            "moduleLimit": DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT,
             "nodeCount": matching.len(),
             "totalMatching": matching.len(),
-            "moduleCount": modules.len(),
+            "moduleCount": total_modules,
+            "returnedModuleCount": modules.len(),
             "modules": modules,
+            "modulesTruncated": modules_truncated,
+            "truncated": modules_truncated,
+            "nextCursor": next_cursor,
             "byKind": by_kind_total,
             "activeSuperpositionCount": scoped_sups.len(),
             "activeCausalConflictCount": all_causal_conflicts.len(),
@@ -2409,6 +3067,9 @@ pub fn build_explore_direct(
             "witnessCount": registered_count + discovered_count,
             "finalityCount": input.finality.records.len(),
         });
+        if default_paged {
+            out["defaultPaged"] = json!(true);
+        }
         if acl_filtered {
             out["filtered"] = json!(true);
         }
@@ -2655,7 +3316,7 @@ pub fn build_explore_response(
             entry.node_count += 1;
             *entry.by_kind.entry(k).or_default() += 1;
         }
-        let modules: Vec<Value> = modules_map
+        let all_modules: Vec<Value> = modules_map
             .into_iter()
             .map(|(module, bucket)| {
                 let sup_count = sup_by_module.get(&module).copied().unwrap_or(0);
@@ -2668,6 +3329,20 @@ pub fn build_explore_response(
                 })
             })
             .collect();
+        let total_modules = all_modules.len();
+        let offset = cursor.unwrap_or(0);
+        let default_paged =
+            limit.is_none() && total_modules > DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT;
+        let page_limit = limit.unwrap_or_else(|| {
+            if default_paged {
+                DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT
+            } else {
+                total_modules.max(1)
+            }
+        });
+        let (mod_slice, modules_truncated, next_cursor) =
+            paginate_slice(&all_modules, offset, page_limit);
+        let modules: Vec<Value> = mod_slice.to_vec();
         let pending_count = base_status["pendingPatches"].as_array().map_or(0, Vec::len);
         let quarantined_count = base_status["quarantinedPatches"]
             .as_array()
@@ -2697,10 +3372,15 @@ pub fn build_explore_response(
             "ok": true,
             "frontier": base_status["frontier"],
             "summaryOnly": true,
+            "moduleLimit": DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT,
             "nodeCount": matching.len(),
             "totalMatching": matching.len(),
-            "moduleCount": modules.len(),
+            "moduleCount": total_modules,
+            "returnedModuleCount": modules.len(),
             "modules": modules,
+            "modulesTruncated": modules_truncated,
+            "truncated": modules_truncated,
+            "nextCursor": next_cursor,
             "byKind": by_kind_total,
             "activeSuperpositionCount": active_superpositions.len(),
             "activeCausalConflictCount": active_causal_conflicts.len(),
@@ -2710,6 +3390,9 @@ pub fn build_explore_response(
             "witnessCount": witness_count,
             "finalityCount": finality_count,
         });
+        if default_paged {
+            out["defaultPaged"] = json!(true);
+        }
         if acl_filtered {
             out["filtered"] = json!(true);
         }

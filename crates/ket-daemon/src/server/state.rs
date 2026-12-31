@@ -12,11 +12,11 @@ use super::lifecycle::{
 };
 use super::mcp::Sessions;
 use crate::workspace::{
-    build_explore_direct, build_explore_unfiltered, build_next_lens_patch, build_status_response,
+    add_goals_bounded, bound_tracks_response, build_explore_direct, build_explore_unfiltered,
+    build_list_nodes_response, build_next_lens_patch, build_status_response,
     check_lens_edit_offline, check_tool_profile, compute_node_provenance, compute_remote_freshness,
     derive_snapshot_index, ensure_in_place_lens, evaluate_lens_check_edit,
-    execute_search_with_index, format_superpositions_for_mcp, has_explore_options,
-    has_status_options, human_lens_status, open_lens_for_actor, prepare_clean_resolution,
+    execute_search_with_index, has_explore_options, has_status_options, human_lens_status, open_lens_for_actor, prepare_clean_resolution,
     prepare_lens_land, reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
     render_safe_node_code, replay_frontier_graph_readonly, sync_human_lens, unix_now_secs,
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
@@ -666,8 +666,8 @@ fn build_ui_state(
 }
 
 impl Snapshot {
-    pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
-        let tracks = ws.call_tool_locked("ket_tracks", &Value::Null)?;
+    pub(super) fn capture(ws: &KetWorkspaceServer) -> Result<Self, String> {
+        let tracks = ws.tracks_full_snapshot_json();
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let read_context = ws.build_read_context_data();
@@ -919,16 +919,6 @@ impl Snapshot {
         out
     }
 
-    pub(super) fn formatted_superpositions(&self) -> Vec<Value> {
-        format_superpositions_for_mcp(
-            &self.active_superpositions,
-            &self.graph,
-            None,
-            None,
-            Some(&self.finality),
-            false,
-        )
-    }
     fn base_scope(&self, previous: &Self) -> EventScopeMetadata {
         EventScopeMetadata {
             frontier: self.frontier.clone(),
@@ -1620,12 +1610,41 @@ impl Snapshot {
                         secret_audit_filtered,
                     };
                     let mut result = build_explore_direct(&input, policy.as_ref(), args)?;
-                    crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                    add_goals_bounded(&mut result, &self.goals, policy.as_ref(), args)?;
                     return Ok(result);
                 }
                 let mut result = self.explore_unfiltered(policy.as_ref(), args)?;
-                crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                add_goals_bounded(&mut result, &self.goals, policy.as_ref(), args)?;
                 Ok(result)
+            }
+            "ket_list_nodes" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                build_list_nodes_response(&self.graph, &self.frontier, policy.as_ref(), args)
             }
             "ket_search" => {
                 let policy = if let Some(actor_id) = args["actorId"]
@@ -1669,7 +1688,7 @@ impl Snapshot {
                 )
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
-            "ket_tracks" => Ok(self.tracks.clone()),
+            "ket_tracks" => bound_tracks_response(&self.tracks, args),
             "ket_read" => {
                 let mut cred_us = 0.0;
                 let mut cert_hit = None;
@@ -1755,7 +1774,7 @@ impl ActiveWorkspace {
     fn publish_snapshot_if_needed(
         &self,
         events: &EventHub,
-        ws: &mut KetWorkspaceServer,
+        ws: &KetWorkspaceServer,
         force: bool,
     ) -> Result<(), String> {
         let previous = self.snapshot();
@@ -1940,7 +1959,7 @@ impl Dispatcher {
             };
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events.clone()));
-            let snap = Snapshot::capture(&mut ws)?;
+            let snap = Snapshot::capture(&ws)?;
             let tools = ws.get_tool_definitions();
             let profile = ws.profile;
             let spec = ws.capture_open_spec();
@@ -2106,7 +2125,7 @@ impl Dispatcher {
             ws.apply_open_spec(&spec);
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events));
-            let snap = Arc::new(Snapshot::capture(&mut ws)?);
+            let snap = Arc::new(Snapshot::capture(&ws)?);
             let initial_evictions = ws.memory_attribution().total_evictions;
             Ok::<_, String>((ws, snap, initial_evictions))
         })
@@ -2701,7 +2720,7 @@ impl Dispatcher {
                 let (mut ws, recovered) = active.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
                 if recovered {
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                    active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                 }
                 Ok::<_, String>(active.build_memory_report(&ws))
             })
@@ -2823,7 +2842,7 @@ impl Dispatcher {
             let _lock = ws.lock_current()?;
             let sync_queue_us = PhaseTimings::elapsed_us(lock_start);
             if recovered {
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
             }
             let result = operation(&mut ws);
             let mut timings = ws.last_phase_timings;
@@ -2845,7 +2864,7 @@ impl Dispatcher {
             let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
             if recovered {
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
             }
             operation(&mut ws)
         })
@@ -2884,7 +2903,7 @@ impl Dispatcher {
             t.queue_us += PhaseTimings::elapsed_us(q_start);
             if recovered {
                 let pub_start = Instant::now();
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                 let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                 t.snapshot_publish_us += pub_us;
                 t.storage_us += pub_us;
@@ -2953,7 +2972,7 @@ impl Dispatcher {
             timings.queue_us += async_queue_us + sync_queue_us;
             let _lock = ws.lock_current()?;
             let pub_start = Instant::now();
-            active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
+            active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
             let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
             timings.snapshot_publish_us += pub_us;
             timings.storage_us += pub_us;
@@ -3300,7 +3319,7 @@ impl Dispatcher {
                     let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
                     let _lock = ws.lock_current()?;
                     if recovered {
-                        active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &ws, true)?;
                     }
                     let policy = ws.commit_retry_policy();
                     let frontier = ws.repo.frontier_id();
@@ -3336,7 +3355,7 @@ impl Dispatcher {
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
                     if recovered {
-                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                     }
                     if !ws.matches_preverified(&preverified) {
                         return Ok((None, ws.repo.frontier_id()));
@@ -3346,7 +3365,7 @@ impl Dispatcher {
                     });
                     let _lock = ws.lock_current()?;
                     let frontier = ws.repo.frontier_id();
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
+                    active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
                     res.map(|outcome| (Some(outcome), frontier))
                 },
             )
@@ -3426,7 +3445,7 @@ impl Dispatcher {
                     t.queue_us += PhaseTimings::elapsed_us(q_start);
                     if recovered {
                         let pub_start = Instant::now();
-                        active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &ws, true)?;
                         let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                         t.snapshot_publish_us += pub_us;
                         t.storage_us += pub_us;
@@ -3499,7 +3518,7 @@ impl Dispatcher {
                     t.queue_us += async_q_us + PhaseTimings::elapsed_us(l_start);
                     if recovered {
                         let pub_start = Instant::now();
-                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                         let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                         t.snapshot_publish_us += pub_us;
                         t.storage_us += pub_us;
@@ -3538,7 +3557,7 @@ impl Dispatcher {
                     let _lock = ws.lock_current()?;
                     let frontier = ws.repo.frontier_id();
                     let pub_start = Instant::now();
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
+                    active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
                     let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                     t.snapshot_publish_us += pub_us;
                     t.storage_us += pub_us;
@@ -3646,6 +3665,7 @@ impl Dispatcher {
                 | "ket_changes"
                 | "ket_status"
                 | "ket_explore"
+                | "ket_list_nodes"
                 | "ket_search"
                 | "ket_tracks"
                 | "ket_releases"

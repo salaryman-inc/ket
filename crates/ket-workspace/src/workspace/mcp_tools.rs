@@ -101,15 +101,18 @@ fn explore_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "goalQuery":{"type":"string","description":"Search Goal records"},"goalStatus":{"type":"string","description":"Filter Goals by lifecycle status"},
+            "goalQuery":{"type":"string","description":"Search Goal records"},
+            "goalStatus":{"type":"string","description":"Filter Goals by lifecycle status"},
+            "goalLimit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum number of Goal records to include (defaults to 10 prioritized goals unless includeDetails: true)"},
+            "goalCursor":{"type":"string","description":"Pagination cursor returned in goalsNextCursor from a previous ket_explore call"},
             "module": { "type": "string", "description": "Optional module prefix or glob filter (e.g. 'pricing', 'src/*')" },
             "file": { "type": "string", "description": "Optional workspace-relative file path, directory prefix, or glob filter (e.g. 'src/pricing.ts', 'src/*.ts')" },
             "kind": { "type": "string", "description": "Optional node kind filter (e.g. 'function', 'struct', 'class', 'type', 'const', 'test', 'resource', 'secret'; comma-separated allowed)" },
             "query": { "type": "string", "description": "Optional case-insensitive substring match against symbol name, signature, module, or file path" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of nodes to return per page for deterministic pagination (large workspaces with >256 nodes default to a bounded 100-node page when limit is omitted)" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of nodes (or modules when summaryOnly: true) to return per page for deterministic pagination (large workspaces with >256 nodes default to a bounded 100-node page or 50-module index summary when limit is omitted)" },
             "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_explore call" },
-            "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts per module/kind, and active conflict counts without dumping every node" },
-            "includeDetails": { "type": "boolean", "description": "When true, return untruncated history-scaled collections (finality, counterexamples, pendingPatches, quarantinedPatches, activeSuperpositions, activeCausalConflicts, registeredWitnesses, and full secretAudit including ML-DSA lifecycle signatures) instead of bounded recent-N slices" },
+            "summaryOnly": { "type": "boolean", "description": "When true, return a compact module tree, node counts, and active conflict counts without dumping every node (uses bounded O(1)-meta module-index pagination on large workspaces >256 nodes or >50 modules)" },
+            "includeDetails": { "type": "boolean", "description": "When true, return untruncated history-scaled collections (goals, finality, counterexamples, pendingPatches, quarantinedPatches, activeSuperpositions, activeCausalConflicts, registeredWitnesses, and full secretAudit including ML-DSA lifecycle signatures) instead of bounded recent-N slices" },
             "raw": { "type": "boolean", "description": "When true, return raw SuperpositionNode AST structs instead of rendered code summaries" },
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered exploration" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
@@ -597,12 +600,15 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_list_nodes",
-            "description": "List semantic nodes in the active Frontier",
+            "description": "List semantic nodes in the active Frontier with O(limit) module-indexed pagination (inline up to 256 nodes, default 100-node page on larger workspaces)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of nodes to return per page (large workspaces with >256 visible nodes default to 100 when omitted)" },
+                    "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor from a previous ket_list_nodes call (offset:<n>)" },
                     "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered node listing" },
-                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "certRef": cert_ref_prop()
                 }
             }
         }),
@@ -699,15 +705,28 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name":"ket_releases",
-            "description":"List signed release summaries or inspect one label without private notes or metadata",
-            "inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Exact release label to inspect"}}}
+            "description":"List bounded/paginated signed release summaries (default recent 10) or inspect one label without private notes or metadata",
+            "inputSchema":{
+                "type":"object",
+                "properties":{
+                    "label":{"type":"string","description":"Exact release label to inspect"},
+                    "limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum number of release summaries per page (default 10)"},
+                    "cursor":{"type":"string","description":"Pagination cursor returned in nextCursor (offset:<n>)"},
+                    "includeDetails":{"type":"boolean","description":"When true, return all release summaries without default recent-10 truncation"}
+                }
+            }
         }),
         json!({
             "name": "ket_tracks",
-            "description": "List configured tracks, integration graph, gates, and active proposals",
+            "description": "List configured tracks, integration graph, gates, and bounded/paginated proposals & lifecycle events",
             "inputSchema": {
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "section": { "type": "string", "enum": ["tracks", "proposals", "emittedEvents"], "description": "Optional section to paginate deterministically with limit and cursor" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of items per section/page (default 10 when includeDetails is false)" },
+                    "cursor": { "type": "string", "description": "Pagination cursor returned in nextCursor (offset:<n>)" },
+                    "includeDetails": { "type": "boolean", "description": "When true, return untruncated tracks, proposals, emittedEvents, and per-track/per-proposal patchIds" }
+                }
             }
         }),
         json!({
