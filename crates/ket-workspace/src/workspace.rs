@@ -126,7 +126,7 @@ use ket_lang::cache::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    create_default_language_registry, is_graph_typecheck_cached_clean,
+    create_default_language_registry,
     relink_advanced_frontier_on_repo, replay_frontier_batch_on_repo, try_asset_node_with_store,
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy,
@@ -4465,18 +4465,20 @@ impl KetWorkspaceServer {
             .set_non_determinism_policy(self.tests.non_determinism_policy);
     }
 
-    fn is_graph_known_clean(&self, graph: &SemanticGraph) -> bool {
-        if self.unsafe_unsandboxed_witnesses || !self.sandbox_caps.require_isolation {
+    fn is_graph_known_clean(&self, graph: &SemanticGraph, policy: &SandboxPolicy) -> bool {
+        if self.unsafe_unsandboxed_witnesses
+            || !self.sandbox_caps.require_isolation
+            || sandbox_policy_bypass_reason(policy).is_some()
+        {
             return false;
         }
         self.sync_verification_cache_policy();
         let root = graph.merkle_root_hex();
-        let default_policy = SandboxPolicy::default();
-        let policy_salt = self.verification_cache.effective_salt_for_default_policy();
+        let policy_salt = self.verification_cache.effective_salt_for_policy(policy);
         let token = if self.custom_verifier.is_some() {
-            custom_clean_root_token_for(&self.custom_verifier_fingerprint, graph, &default_policy)
+            custom_clean_root_token_for(&self.custom_verifier_fingerprint, graph, policy)
         } else {
-            language_clean_root_token(&self.registry, graph, &default_policy, &policy_salt)
+            language_clean_root_token(&self.registry, graph, policy, &policy_salt)
         };
         let Some(token) = token else {
             return false;
@@ -4494,7 +4496,7 @@ impl KetWorkspaceServer {
                 graph,
                 &self.custom_verifier_fingerprint,
                 &self.verification_cache,
-                &default_policy,
+                policy,
             ) {
                 record_verified_clean_root(
                     &self.verified_clean_roots,
@@ -4506,7 +4508,11 @@ impl KetWorkspaceServer {
             }
             return false;
         }
-        if is_graph_typecheck_cached_clean(graph, &self.verification_cache) {
+        if ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(
+            graph,
+            &self.verification_cache,
+            policy,
+        ) {
             record_verified_clean_root(
                 &self.verified_clean_roots,
                 &root,
@@ -4876,10 +4882,6 @@ impl KetWorkspaceServer {
             }
             by_id.into_values().collect()
         };
-        let base_known_clean = candidate_graph
-            .find_asset_by_path(crate::plugins::FILE)
-            .is_none()
-            && self.is_graph_known_clean(base_graph);
         let mut track_patches = Vec::with_capacity(merged_ids.len());
         for pid in merged_ids {
             if let Some(patch) = self.tracks.resolve_patch(pid)? {
@@ -4907,6 +4909,10 @@ impl KetWorkspaceServer {
                 self.sandbox_caps,
             )
         };
+        let base_known_clean = candidate_graph
+            .find_asset_by_path(crate::plugins::FILE)
+            .is_none()
+            && self.is_graph_known_clean(base_graph, &policy);
         schema_change::check_pin_edit(base_graph, candidate_graph, &track_patches)?;
         let portable = match crate::plugins::verification_registry(base_graph, candidate_graph) {
             Ok(value) => value,
