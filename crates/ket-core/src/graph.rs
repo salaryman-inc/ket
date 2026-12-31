@@ -1227,6 +1227,11 @@ pub trait GraphIndexBacking: std::fmt::Debug + Send + Sync {
     fn all_modules(&self) -> Result<Vec<ModuleName>, String>;
     /// Return lightweight node metadata without decoding the full node body.
     fn get_node_meta(&self, node_id: &str) -> Result<Option<Arc<SemanticNodeMeta>>, String>;
+    /// Optionally return the backing metadata block index containing `node_id` without decoding
+    /// the block, enabling pre-load metadata-block traversal budgets.
+    fn meta_block_id(&self, _node_id: &str) -> Option<usize> {
+        None
+    }
     /// Return all base node IDs whose normalized effective file path equals `file_path`.
     fn file_node_ids(&self, file_path: &str) -> Result<Vec<NodeId>, String>;
     /// Return all normalized effective file paths in the immutable base graph.
@@ -2883,6 +2888,48 @@ impl SemanticGraph {
         out
     }
 
+    /// Return the backing metadata block index containing `id` when file-backed and not
+    /// overridden by an in-memory overlay entry, without decoding the block.
+    pub fn meta_block_id(&self, id: &str) -> Option<usize> {
+        if self.nodes.get_overlay_entry(id).is_some() {
+            return None;
+        }
+        self.index_backing
+            .as_ref()
+            .and_then(|backed| backed.backing.meta_block_id(id))
+    }
+
+    /// Return sorted node IDs whose normalized effective file path equals `file_path` without
+    /// decoding metadata blocks when file-backed.
+    pub fn get_node_ids_by_file(&self, file_path: &str) -> Vec<NodeId> {
+        let norm = crate::types::normalize_rel_path_str(file_path);
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.file_ids(&norm) {
+                return ids.into_iter().collect();
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(name_ids) = self.by_name_index().get(&norm) {
+            name_ids.visit_keys_sorted(|id| {
+                if let Some(node) = self.nodes.get(id) {
+                    if effective_file_path_for_node(node).as_deref() == Some(norm.as_str()) {
+                        out.push(node.id.clone());
+                    }
+                }
+            });
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        for node in self.nodes.values() {
+            if effective_file_path_for_node(node).as_deref() == Some(norm.as_str()) {
+                out.push(node.id.clone());
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Return lightweight metadata for all nodes whose normalized effective file path equals
     /// `file_path` without decoding heavy node bodies or materializing the full graph.
     pub fn get_node_metas_by_file(&self, file_path: &str) -> Vec<Arc<SemanticNodeMeta>> {
@@ -3012,6 +3059,18 @@ impl SemanticGraph {
         name: &str,
     ) -> Option<Arc<SemanticNodeMeta>> {
         if let Some(ref backed) = self.index_backing {
+            if module == "__assets__" {
+                if let Ok(name_ids) = backed.name_ids(name) {
+                    for id in name_ids {
+                        if let Some(m) = self.get_node_meta(&id) {
+                            if m.module == module && m.name == name {
+                                return Some(m);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
             if let Ok(mod_ids) = backed.module_ids(module) {
                 if mod_ids.len() <= 64 {
                     for id in mod_ids {
