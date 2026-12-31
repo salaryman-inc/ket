@@ -4214,12 +4214,12 @@ mod win_impl {
                     cancelled = true;
                     break;
                 }
-                let elapsed = start.elapsed();
-                if elapsed >= policy.timeout {
+                let remaining = policy.timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
                     timed_out = true;
                     break;
                 }
-                let step = (policy.timeout - elapsed).min(Duration::from_millis(25));
+                let step = remaining.min(Duration::from_millis(25));
                 if proc.wait(Some(step))? != WaitOutcome::TimedOut {
                     break;
                 }
