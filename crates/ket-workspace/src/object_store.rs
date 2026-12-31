@@ -3291,6 +3291,9 @@ impl ContentObjectStore {
         manifest_name: Option<&str>,
         checkpoint: &FrontierCheckpoint,
     ) -> Result<SemanticGraph, String> {
+        let _hydrate_guard = ket_core::startup_profile_guard("workspace.hydrate_graph", || {
+            format!("label={}", manifest_name.unwrap_or(&checkpoint.frontier_id))
+        });
         let expected_headers = (!checkpoint.node_headers.is_empty())
             .then_some(&checkpoint.node_headers);
         if checkpoint.base_checkpoint.is_none() {
@@ -3399,7 +3402,13 @@ impl ContentObjectStore {
         base_label: &str,
         base_graph: &SemanticGraph,
     ) -> Result<SemanticGraph, String> {
+        let start = std::time::Instant::now();
         if checkpoint.merkle_root_hex == base_graph.merkle_root_hex() {
+            ket_core::startup_profile_span(
+                "workspace.hydrate_graph",
+                start,
+                &format!("label={manifest_name} mode=shared_base"),
+            );
             return Ok(base_graph.clone().with_store_root(&self.store_root));
         }
         if checkpoint.base_checkpoint.as_deref() == Some(base_label)
@@ -3411,6 +3420,11 @@ impl ContentObjectStore {
                 &checkpoint.frontier_id,
                 &checkpoint.merkle_root_hex,
             )? {
+                ket_core::startup_profile_span(
+                    "workspace.hydrate_graph",
+                    start,
+                    &format!("label={manifest_name} mode=delta_shared"),
+                );
                 return Ok(shared);
             }
         }

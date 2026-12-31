@@ -531,20 +531,38 @@ impl Watch {
             )
             .into_tagged_string());
         }
-        let (src_dir, work_dir, store) = self.resolve_targets()?;
+        let (src_dir, work_dir, store) = {
+            let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
+                if self.once {
+                    "cmd=watch_once".to_owned()
+                } else {
+                    "cmd=watch".to_owned()
+                }
+            });
+            self.resolve_targets()?
+        };
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
         let active_daemon = crate::daemon::active_owner(&store_root)?;
         let mut state = WatchState::default();
 
-        self.refresh_and_report(
-            &src_dir,
-            &work_dir,
-            store.as_ref(),
-            &store_root,
-            active_daemon.as_ref(),
-            &mut state,
-            false,
-        )?;
+        {
+            let _work_guard = ket_core::startup_profile_guard("cli.command_work", || {
+                if self.once {
+                    "cmd=watch_once".to_owned()
+                } else {
+                    "cmd=watch".to_owned()
+                }
+            });
+            self.refresh_and_report(
+                &src_dir,
+                &work_dir,
+                store.as_ref(),
+                &store_root,
+                active_daemon.as_ref(),
+                &mut state,
+                false,
+            )?;
+        }
         if self.once {
             return Ok(());
         }

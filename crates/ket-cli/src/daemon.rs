@@ -122,6 +122,7 @@ fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
 /// an active owner holds `.ket/daemon.lock` and passes health checks, and an
 /// actionable error when a daemon is mid-startup, shutting down, or unhealthy.
 pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
+    let _owner_guard = ket_core::startup_profile_guard("daemon.active_owner", String::new);
     let dir = root.join(".ket");
     if !dir.is_dir() {
         return Ok(None);
@@ -157,7 +158,24 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         .write(true)
         .open(dir.join("daemon.start.lock"))
         .map_err(|e| e.to_string())?;
-    lock.lock().map_err(|e| e.to_string())?;
+    if ket_core::startup_profile_enabled() {
+        let lock_start = Instant::now();
+        let contended = match lock.try_lock() {
+            Ok(()) => 0,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                lock.lock().map_err(|e| e.to_string())?;
+                1
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
+        };
+        ket_core::startup_profile_span(
+            "daemon.lock_wait",
+            lock_start,
+            &format!("contended={contended} file=daemon.start.lock"),
+        );
+    } else {
+        lock.lock().map_err(|e| e.to_string())?;
+    }
     if let Some(client) = DaemonClient::discover_typed(root).map_err(cli_contract::map_workspace_err)? {
         client.ping_typed().map_err(cli_contract::map_workspace_err)?;
         if options.is_some() {
@@ -169,6 +187,7 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         }
         return Ok(client);
     }
+    let _spawn_guard = ket_core::startup_profile_guard("daemon.spawn", String::new);
     let log = dir.join("daemon.log");
     ket_crypto::persistence::write_private(&log, &[], true)?;
     let out = File::options()

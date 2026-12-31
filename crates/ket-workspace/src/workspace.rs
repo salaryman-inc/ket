@@ -5114,6 +5114,7 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         bypass_cache: bool,
     ) -> Result<VerificationResult, String> {
+        let _check_guard = ket_core::startup_profile_guard("verify.check_dir", String::new);
         let codecs = StorageCodecRegistry::default();
         let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
         let chunks = ket_lang::ChunkStore::open(scratch.path())?;
@@ -7623,6 +7624,8 @@ impl KetWorkspaceServer {
         if self.read_only {
             return Err("Workspace opened read-only; cannot persist metadata".into());
         }
+        let _persist_guard =
+            ket_core::startup_profile_guard("workspace.persist", || "part=metadata".to_owned());
         let ket_dir = self.store_root.join(".ket");
         let mut public_keys = BTreeMap::new();
         for (aid, kp) in &self.keys.keys {
@@ -7993,6 +7996,8 @@ impl KetWorkspaceServer {
     }
 
     fn persist_checkpoint(&self) -> Result<(), String> {
+        let _persist_guard =
+            ket_core::startup_profile_guard("workspace.persist", || "part=checkpoint".to_owned());
         let count = self.log.entries.len();
         let history_hash = self.history_hash(count);
         let sealed_count = self.log.sealed_len().min(count);

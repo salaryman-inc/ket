@@ -213,6 +213,9 @@ impl ActorKeyPair {
     }
 
     pub fn sign_bytes(&self, payload: &[u8]) -> Result<String, String> {
+        let _sign_guard = ket_core::startup_profile_guard("crypto.sign", || {
+            format!("actor={} bytes={}", self.actor_id, payload.len())
+        });
         let sk_b64 = self
             .private_key_b64
             .as_deref()

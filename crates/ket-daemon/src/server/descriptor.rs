@@ -314,6 +314,16 @@ impl DaemonClient {
     /// Discover an active loopback daemon from `.ket/daemon.lock` and `.ket/daemon.json`,
     /// returning a typed [`WorkspaceError`] on unreadable or malformed registration state.
     pub fn discover_typed(root: &Path) -> WorkspaceResult<Option<Self>> {
+        let start = std::time::Instant::now();
+        let res = Self::discover_inner(root);
+        if ket_core::startup_profile_enabled() {
+            let found = matches!(res, Ok(Some(_)));
+            ket_core::startup_profile_span("daemon.discover", start, &format!("found={found}"));
+        }
+        res
+    }
+
+    fn discover_inner(root: &Path) -> WorkspaceResult<Option<Self>> {
         let dir = root.join(".ket");
         let lock = match File::open(dir.join("daemon.lock")) {
             Ok(file) => file,
@@ -425,6 +435,7 @@ impl DaemonClient {
     /// Returns `E_PERMISSION_DENIED` on HTTP 401/403 and `E_SERVICE_UNAVAILABLE`
     /// on shutdown, transport, or unexpected status failures.
     pub fn ping_typed(&self) -> WorkspaceResult<()> {
+        let _ping_guard = ket_core::startup_profile_guard("daemon.ping", String::new);
         let mut response = Self::fast_http_agent()
             .get(format!("{}/api/daemon/ping", self.addr()))
             .header("Authorization", format!("Bearer {}", self.0.token))
@@ -631,6 +642,7 @@ impl DaemonClient {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> WorkspaceResult<LensPatchOutcome> {
+        let _rpc_guard = ket_core::startup_profile_guard("daemon.rpc", || "op=land".to_owned());
         if cert.is_some() || fresh {
             self.post(
                 "/api/lens/land",
@@ -712,6 +724,8 @@ impl DaemonClient {
 
     /// Read the daemon's cached non-authoritative upstream Frontier notification, if any.
     pub fn observed_upstream(&self) -> Option<ObservedUpstreamFrontier> {
+        let _rpc_guard =
+            ket_core::startup_profile_guard("daemon.rpc", || "op=observed_upstream".to_owned());
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -744,6 +758,7 @@ impl DaemonClient {
 
     /// Refresh the daemon and return the committed revision or a typed [`WorkspaceError`].
     pub fn sync_typed(&self) -> WorkspaceResult<String> {
+        let _rpc_guard = ket_core::startup_profile_guard("daemon.rpc", || "op=sync".to_owned());
         self.post::<Option<String>>("/api/lens/sync", ())?
             .ok_or_else(|| WorkspaceError::service_unavailable("Missing daemon revision"))
     }

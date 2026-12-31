@@ -545,7 +545,17 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
         return resolve::run(&mut ws, &args, lens_hint.as_ref());
     }
-    let (src, store, lens_dir, _manifest) = resolve_workspace_context(None, None)?;
+    let (src, store, lens_dir, _manifest) = {
+        let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
+            let cmd = if matches!(command, Command::Status) {
+                "status"
+            } else {
+                "daily"
+            };
+            format!("cmd={cmd}")
+        });
+        resolve_workspace_context(None, None)?
+    };
     let inspection = match &command {
         Command::Diff(_)
         | Command::Inventory { .. }
@@ -568,6 +578,8 @@ pub(super) fn run(command: Command) -> Result<(), String> {
     match command {
         Command::Goal { action } => goals::run(&mut ws, &lens_dir, *action),
         Command::Status => {
+            let _work_guard =
+                ket_core::startup_profile_guard("cli.command_work", || "cmd=status".to_owned());
             ws.refresh_superpositions()?;
             tree::inspect(&ws, &lens_dir, false, None, crate::cli_contract::is_json(), None)
         }

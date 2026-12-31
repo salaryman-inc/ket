@@ -589,15 +589,22 @@ fn resolve_spawn_issuer(
 fn spawn(args: SpawnArgs) -> Result<(), String> {
     let correlation = args.correlation.parse()?;
     validate_actor_name(&args.actor)?;
-    let cwd_lens = daily::discover_lens_cwd()?;
-    let (src_dir, store_opt, _, _) =
-        daily::resolve_workspace_context(args.src.clone(), args.store.clone())?;
+    let (cwd_lens, src_dir, store_opt) = {
+        let _disc_guard =
+            ket_core::startup_profile_guard("cli.discovery", || "cmd=lens_spawn".to_owned());
+        let cwd_lens = daily::discover_lens_cwd()?;
+        let (src_dir, store_opt, _, _) =
+            daily::resolve_workspace_context(args.src.clone(), args.store.clone())?;
+        (cwd_lens, src_dir, store_opt)
+    };
     let store_root = store_opt.as_deref().unwrap_or(&src_dir);
     if !store_root.join(".ket/config.json").is_file() {
         return Err("Workspace is not initialized. Run 'ket init' first".into());
     }
 
     let active_daemon = crate::daemon::active_owner(store_root)?;
+    let _work_guard =
+        ket_core::startup_profile_guard("cli.command_work", || "cmd=lens_spawn".to_owned());
     let abs_dir = absolutize(&args.dir)?;
 
     let (

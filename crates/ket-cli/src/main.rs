@@ -643,6 +643,8 @@ fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
 }
 
 fn main() {
+    ket_core::startup_profile_mark_epoch();
+    let startup_start = std::time::Instant::now();
     cli_contract::install_cancel_handler();
     let is_daemon_cmd = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let is_daemon_cmd_flag = std::sync::Arc::clone(&is_daemon_cmd);
@@ -660,7 +662,7 @@ fn main() {
                         &cli.command,
                     ))));
                 }
-                run(cli).map_err(|err| Some(CliError::from_message(err)))
+                run(cli, startup_start).map_err(|err| Some(CliError::from_message(err)))
             }
             Err(err) => Err(err),
         })
@@ -1115,7 +1117,12 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
     let mut bare_origin_daemon_url: Option<String> = None;
 
     if bare_sync {
-        let (src, st, _, _) = daily::resolve_workspace_context(None, store.clone())?;
+        let (src, st, _, _) = {
+            let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
+                "cmd=sync phase=origin_check".to_owned()
+            });
+            daily::resolve_workspace_context(None, store.clone())?
+        };
         let store_root = st.as_deref().unwrap_or(&src).to_path_buf();
         let client = daemon::active_owner(&store_root)?;
         if let Some(ref c) = client {
@@ -1137,6 +1144,8 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
     }
 
     if let Some(remote_target) = effective_remote {
+        let disc_guard =
+            ket_core::startup_profile_guard("cli.discovery", || "cmd=sync mode=remote".to_owned());
         let (resolved_src, resolved_store, resolved_lens) = if effective_src.is_none() {
             if let Some(lens) = daily::discover_lens_cwd()? {
                 let st = store.or(lens.manifest.store_root);
@@ -1155,11 +1164,14 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         } else {
             (daily::work_dir(effective_src)?, store, work_dir)
         };
+        drop(disc_guard);
         let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
         let (client, cached_ctx) = match prechecked_client {
             Some((ref prev_root, client)) if prev_root == store_root => (client, prechecked_ctx),
             _ => (daemon::active_owner(store_root)?, None),
         };
+        let work_guard =
+            ket_core::startup_profile_guard("cli.command_work", || "cmd=sync mode=remote".to_owned());
         let (stats, lens_sync) = if let Some(ref client) = client {
             let (parsed_keys, parsed_cas) =
                 bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
@@ -1251,6 +1263,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             };
             (stats, lens_sync)
         };
+        drop(work_guard);
         if cli_contract::is_json() {
             let mut val = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
             if let Some((updated, preserved)) = lens_sync {
@@ -1286,6 +1299,8 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             }
         }
     } else {
+        let disc_guard =
+            ket_core::startup_profile_guard("cli.discovery", || "cmd=sync mode=local".to_owned());
         let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir) {
             (None, None) => {
                 if let Some(lens) = daily::discover_lens_cwd()? {
@@ -1327,11 +1342,14 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 (root, w, store)
             }
         };
+        drop(disc_guard);
         let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
         let client = match prechecked_client {
             Some((ref prev_root, client)) if prev_root == store_root => client,
             _ => daemon::active_owner(store_root)?,
         };
+        let work_guard =
+            ket_core::startup_profile_guard("cli.command_work", || "cmd=sync mode=local".to_owned());
         let (frontier, updated, preserved) = if let Some(ref client) = client {
             let resp = client.sync_worktree_typed(&DaemonSyncWorktreeRequest {
                 work_dir: resolved_work.clone(),
@@ -1362,6 +1380,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 sync_human_lens(&registry, &graph, &resolved_work, &frontier)?;
             (frontier, updated, preserved)
         };
+        drop(work_guard);
         if cli_contract::is_json() {
             cli_contract::emit_json_value(&json!({
                 "ok": true,
@@ -1386,8 +1405,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    ket_core::startup_profile_mark_epoch();
+fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
     if !matches!(
         cli.command,
         Commands::Serve(_)
@@ -1400,6 +1418,8 @@ fn run(cli: Cli) -> Result<(), String> {
     ) {
         ket_daemon::workspace::use_probe_process()?;
     }
+    ket_core::startup_profile_span("cli.startup", startup_start, "");
+    let _total_guard = ket_core::startup_profile_guard("cli.total", String::new);
     match cli.command {
         Commands::Scan { directory, rev } => {
             let report = ket_daemon::range::inventory::scan::scan(&directory, rev.as_deref());
@@ -1615,50 +1635,72 @@ fn run(cli: Cli) -> Result<(), String> {
             } = *args;
             let as_json = cli_contract::is_json();
             let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
-                let discovered = match work_dir.as_deref() {
-                    Some(dir) => daily::discover_lens_from(dir)?,
-                    None => daily::discover_lens_cwd()?,
-                };
-                let (effective_work_dir, effective_src, effective_store, manifest) =
-                    if let Some(lens) = discovered {
-                        let resolved_store = store.or_else(|| lens.manifest.store_root.clone());
-                        let resolved_src = src
-                            .or_else(|| lens.manifest.source_dir.clone())
-                            .or_else(|| resolved_store.clone())
-                            .or_else(|| daily::find_ket_store_root(&lens.lens_root))
-                            .unwrap_or_else(|| lens.lens_root.clone());
-                        (
-                            lens.lens_root,
-                            resolved_src,
-                            resolved_store,
-                            Some(lens.manifest),
-                        )
-                    } else {
-                        let resolved_work = daily::work_dir(work_dir.or_else(|| src.clone()))?;
-                        let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
-                        (resolved_work, resolved_src, store, None)
+                let (
+                    effective_work_dir,
+                    effective_src,
+                    effective_store,
+                    manifest,
+                    effective_unsandboxed,
+                ) = {
+                    let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
+                        "cmd=land".to_owned()
+                    });
+                    let discovered = match work_dir.as_deref() {
+                        Some(dir) => daily::discover_lens_from(dir)?,
+                        None => daily::discover_lens_cwd()?,
                     };
-                let mut land_flags = Vec::new();
-                if unsafe_unsandboxed_witnesses {
-                    land_flags.push((
-                        "sandbox.allowUnsandboxed".to_string(),
-                        "--unsafe-unsandboxed-witnesses".to_string(),
-                        ket_core::ConfigValue::Bool(true),
-                    ));
-                }
-                let land_cfg_paths = ket_core::ConfigPaths::discover(
-                    Some(effective_store.as_deref().unwrap_or(&effective_src)),
-                    Some(&effective_work_dir),
-                    |k| std::env::var(k).ok(),
-                );
-                let resolved_land_cfg =
-                    ket_core::resolve_config_strict(&land_cfg_paths, &land_flags)?;
-                let effective_unsandboxed = resolved_land_cfg
-                    .value("sandbox.allowUnsandboxed")
-                    .and_then(ket_core::ConfigValue::as_bool)
-                    .unwrap_or(false);
+                    let (effective_work_dir, effective_src, effective_store, manifest) =
+                        if let Some(lens) = discovered {
+                            let resolved_store =
+                                store.or_else(|| lens.manifest.store_root.clone());
+                            let resolved_src = src
+                                .or_else(|| lens.manifest.source_dir.clone())
+                                .or_else(|| resolved_store.clone())
+                                .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                                .unwrap_or_else(|| lens.lens_root.clone());
+                            (
+                                lens.lens_root,
+                                resolved_src,
+                                resolved_store,
+                                Some(lens.manifest),
+                            )
+                        } else {
+                            let resolved_work =
+                                daily::work_dir(work_dir.or_else(|| src.clone()))?;
+                            let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
+                            (resolved_work, resolved_src, store, None)
+                        };
+                    let mut land_flags = Vec::new();
+                    if unsafe_unsandboxed_witnesses {
+                        land_flags.push((
+                            "sandbox.allowUnsandboxed".to_string(),
+                            "--unsafe-unsandboxed-witnesses".to_string(),
+                            ket_core::ConfigValue::Bool(true),
+                        ));
+                    }
+                    let land_cfg_paths = ket_core::ConfigPaths::discover(
+                        Some(effective_store.as_deref().unwrap_or(&effective_src)),
+                        Some(&effective_work_dir),
+                        |k| std::env::var(k).ok(),
+                    );
+                    let resolved_land_cfg =
+                        ket_core::resolve_config_strict(&land_cfg_paths, &land_flags)?;
+                    let effective_unsandboxed = resolved_land_cfg
+                        .value("sandbox.allowUnsandboxed")
+                        .and_then(ket_core::ConfigValue::as_bool)
+                        .unwrap_or(false);
+                    (
+                        effective_work_dir,
+                        effective_src,
+                        effective_store,
+                        manifest,
+                        effective_unsandboxed,
+                    )
+                };
                 let client =
                     daemon::active_owner(effective_store.as_deref().unwrap_or(&effective_src))?;
+                let _work_guard =
+                    ket_core::startup_profile_guard("cli.command_work", || "cmd=land".to_owned());
                 let parsed_correlation = correlation.parse()?;
                 let report = if let Some(ref client) = client {
                     land_via_active_daemon(
@@ -1849,52 +1891,63 @@ fn run(cli: Cli) -> Result<(), String> {
             let as_json = cli_contract::is_json();
             let local_only = local || no_against_frontier;
             let parsed_correlation = correlation.parse()?;
-            let discovered_lens = daily::discover_lens_from(&dir)?;
-            let effective_store = store.or_else(|| {
-                discovered_lens
-                    .as_ref()
-                    .and_then(|l| l.manifest.store_root.clone())
-            });
-            let ws_root = src
-                .or_else(|| {
+            let (discovered_lens, effective_store, ws_root, resolved_check_cfg, allow_unsandboxed) = {
+                let _disc_guard =
+                    ket_core::startup_profile_guard("cli.discovery", || "cmd=check".to_owned());
+                let discovered_lens = daily::discover_lens_from(&dir)?;
+                let effective_store = store.or_else(|| {
                     discovered_lens
                         .as_ref()
-                        .and_then(|l| l.manifest.source_dir.clone())
-                })
-                .or_else(|| effective_store.clone())
-                .or_else(|| find_ket_workspace_root(&dir));
-            let mut check_flags = Vec::new();
-            if unsafe_unsandboxed_witnesses {
-                check_flags.push((
-                    "sandbox.allowUnsandboxed".to_string(),
-                    "--unsafe-unsandboxed-witnesses".to_string(),
-                    ket_core::ConfigValue::Bool(true),
-                ));
-            }
-            if against_frontier {
-                check_flags.push((
-                    "check.againstFrontier".to_string(),
-                    "--against-frontier".to_string(),
-                    ket_core::ConfigValue::Bool(true),
-                ));
-            } else if local_only {
-                check_flags.push((
-                    "check.againstFrontier".to_string(),
-                    "--no-against-frontier".to_string(),
-                    ket_core::ConfigValue::Bool(false),
-                ));
-            }
-            let check_cfg_paths = ket_core::ConfigPaths::discover(
-                effective_store.as_deref().or(ws_root.as_deref()),
-                discovered_lens.as_ref().map(|l| l.lens_root.as_path()),
-                |k| std::env::var(k).ok(),
-            );
-            let resolved_check_cfg =
-                ket_core::resolve_config_strict(&check_cfg_paths, &check_flags)?;
-            let allow_unsandboxed = resolved_check_cfg
-                .value("sandbox.allowUnsandboxed")
-                .and_then(ket_core::ConfigValue::as_bool)
-                .unwrap_or(false);
+                        .and_then(|l| l.manifest.store_root.clone())
+                });
+                let ws_root = src
+                    .or_else(|| {
+                        discovered_lens
+                            .as_ref()
+                            .and_then(|l| l.manifest.source_dir.clone())
+                    })
+                    .or_else(|| effective_store.clone())
+                    .or_else(|| find_ket_workspace_root(&dir));
+                let mut check_flags = Vec::new();
+                if unsafe_unsandboxed_witnesses {
+                    check_flags.push((
+                        "sandbox.allowUnsandboxed".to_string(),
+                        "--unsafe-unsandboxed-witnesses".to_string(),
+                        ket_core::ConfigValue::Bool(true),
+                    ));
+                }
+                if against_frontier {
+                    check_flags.push((
+                        "check.againstFrontier".to_string(),
+                        "--against-frontier".to_string(),
+                        ket_core::ConfigValue::Bool(true),
+                    ));
+                } else if local_only {
+                    check_flags.push((
+                        "check.againstFrontier".to_string(),
+                        "--no-against-frontier".to_string(),
+                        ket_core::ConfigValue::Bool(false),
+                    ));
+                }
+                let check_cfg_paths = ket_core::ConfigPaths::discover(
+                    effective_store.as_deref().or(ws_root.as_deref()),
+                    discovered_lens.as_ref().map(|l| l.lens_root.as_path()),
+                    |k| std::env::var(k).ok(),
+                );
+                let resolved_check_cfg =
+                    ket_core::resolve_config_strict(&check_cfg_paths, &check_flags)?;
+                let allow_unsandboxed = resolved_check_cfg
+                    .value("sandbox.allowUnsandboxed")
+                    .and_then(ket_core::ConfigValue::as_bool)
+                    .unwrap_or(false);
+                (
+                    discovered_lens,
+                    effective_store,
+                    ws_root,
+                    resolved_check_cfg,
+                    allow_unsandboxed,
+                )
+            };
             if let Some(root) = ws_root {
                 let lens_dir: &Path = if let Some(ref lens) = discovered_lens {
                     &lens.lens_root
@@ -1922,39 +1975,44 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut ws =
                     KetWorkspaceServer::open_for_inspection(root.clone(), effective_store)?
                         .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
-                let loaded_manifest = discovered_lens
-                    .as_ref()
-                    .map(|l| l.manifest.clone())
-                    .or_else(|| {
-                        has_lens
-                            .then(|| ket_daemon::LocalLensManifest::load(lens_dir).ok())
-                            .flatten()
+                let report = {
+                    let _work_guard = ket_core::startup_profile_guard("cli.command_work", || {
+                        "cmd=check".to_owned()
                     });
-                let (effective_actor, effective_cert) = daily::resolve_check_identity(
-                    &ws,
-                    has_lens.then_some(lens_dir),
-                    loaded_manifest.as_ref(),
-                    actor.as_deref(),
-                    key_file.as_deref(),
-                    cert_file.as_deref(),
-                )?;
-                let check_options = LensCheckOptions {
-                    scope: if run_against_frontier {
-                        CandidateScopeMode::Frontier
-                    } else {
-                        CandidateScopeMode::LocalOnly
-                    },
-                    fresh,
-                    actor_id: effective_actor,
-                    cert: effective_cert,
-                    goal_id: parsed_correlation.goal_id,
-                    session_id: parsed_correlation.session_id,
-                    metadata: parsed_correlation.metadata,
-                    target_track: None,
+                    let loaded_manifest = discovered_lens
+                        .as_ref()
+                        .map(|l| l.manifest.clone())
+                        .or_else(|| {
+                            has_lens
+                                .then(|| ket_daemon::LocalLensManifest::load(lens_dir).ok())
+                                .flatten()
+                        });
+                    let (effective_actor, effective_cert) = daily::resolve_check_identity(
+                        &ws,
+                        has_lens.then_some(lens_dir),
+                        loaded_manifest.as_ref(),
+                        actor.as_deref(),
+                        key_file.as_deref(),
+                        cert_file.as_deref(),
+                    )?;
+                    let check_options = LensCheckOptions {
+                        scope: if run_against_frontier {
+                            CandidateScopeMode::Frontier
+                        } else {
+                            CandidateScopeMode::LocalOnly
+                        },
+                        fresh,
+                        actor_id: effective_actor,
+                        cert: effective_cert,
+                        goal_id: parsed_correlation.goal_id,
+                        session_id: parsed_correlation.session_id,
+                        metadata: parsed_correlation.metadata,
+                        target_track: None,
+                    };
+                    ws.with_snapshot(|ws| {
+                        dry_check_human_lens_with_options(lens_dir, ws, &check_options)
+                    })?
                 };
-                let report = ws.with_snapshot(|ws| {
-                    dry_check_human_lens_with_options(lens_dir, ws, &check_options)
-                })?;
                 let typed_code = report.error_code().map(ErrorCode::from);
                 let failure_code = if typed_code == Some(ErrorCode::VerificationFailed) {
                     let msgs = report
