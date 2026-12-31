@@ -788,6 +788,36 @@ fn build_minimal_bind_subgraph(
     SemanticGraph::new(selected.into_values())
 }
 
+fn plan_staged_parse_chunks(
+    file_sizes: &[u64],
+    max_chunk_files: usize,
+    max_chunk_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let mut chunk_ranges = Vec::new();
+    let mut total_source_bytes = 0u64;
+    let mut chunk_start = 0usize;
+    let mut chunk_bytes = 0usize;
+    for (idx, &sz) in file_sizes.iter().enumerate() {
+        total_source_bytes = total_source_bytes.saturating_add(sz);
+        let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
+        if idx > chunk_start
+            && (idx - chunk_start >= max_chunk_files
+                || chunk_bytes.saturating_add(sz_usize) > max_chunk_bytes)
+        {
+            chunk_ranges.push((chunk_start, idx));
+            chunk_start = idx;
+            chunk_bytes = 0;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(sz_usize);
+    }
+    if chunk_start < file_sizes.len()
+        && (file_sizes.len() > max_chunk_files || total_source_bytes > max_chunk_bytes as u64)
+    {
+        chunk_ranges.push((chunk_start, file_sizes.len()));
+    }
+    chunk_ranges
+}
+
 impl ExternalPluginAdapter {
     fn ingest_files_streaming<F>(
         &self,
@@ -935,82 +965,52 @@ impl ExternalPluginAdapter {
             None
         };
 
-        let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-        if model && caps.bounded_parse && files.len() > 1 {
-            if files.len() > MAX_PARSE_CHUNK_FILES {
-                let mut start = 0usize;
-                while start < files.len() {
-                    let end = (start + MAX_PARSE_CHUNK_FILES).min(files.len());
-                    chunk_ranges.push((start, end));
-                    start = end;
+        let chunk_ranges: Vec<(usize, usize)> = if model && caps.bounded_parse && files.len() > 1 {
+            let sizes: Vec<u64> = if files.len() >= 128 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(16)
+                    .min(files.len());
+                let stride = files.len().div_ceil(workers);
+                let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(stride) {
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|abs| {
+                                    fs::metadata(abs)
+                                        .map(|m| m.len())
+                                        .map_err(|e| format!("{}: {e}", abs.display()))
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("metadata worker"))
+                        .collect()
+                });
+                let mut combined = Vec::with_capacity(files.len());
+                for part in parts {
+                    combined.extend(part?);
                 }
+                combined
             } else {
-                let sizes: Vec<u64> = if files.len() >= 128 {
-                    let workers = std::thread::available_parallelism()
-                        .map_or(1, std::num::NonZeroUsize::get)
-                        .min(16)
-                        .min(files.len());
-                    let stride = files.len().div_ceil(workers);
-                    let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
-                        let mut handles = Vec::new();
-                        for chunk in files.chunks(stride) {
-                            handles.push(scope.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|abs| {
-                                        fs::metadata(abs)
-                                            .map(|m| m.len())
-                                            .map_err(|e| format!("{}: {e}", abs.display()))
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("metadata worker"))
-                            .collect()
-                    });
-                    let mut combined = Vec::with_capacity(files.len());
-                    for part in parts {
-                        combined.extend(part?);
-                    }
-                    combined
-                } else {
-                    files
-                        .iter()
-                        .map(|abs| {
-                            fs::metadata(abs)
-                                .map(|m| m.len())
-                                .map_err(|e| format!("{}: {e}", abs.display()))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                };
+                files
+                    .iter()
+                    .map(|abs| {
+                        fs::metadata(abs)
+                            .map(|m| m.len())
+                            .map_err(|e| format!("{}: {e}", abs.display()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
 
-                let mut total_source_bytes = 0u64;
-                let mut chunk_start = 0usize;
-                let mut chunk_bytes = 0usize;
-                for (idx, sz) in sizes.into_iter().enumerate() {
-                    total_source_bytes = total_source_bytes.saturating_add(sz);
-                    let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
-                    if idx > chunk_start
-                        && (idx - chunk_start >= MAX_PARSE_CHUNK_FILES
-                            || chunk_bytes.saturating_add(sz_usize) > MAX_PARSE_CHUNK_SOURCE_BYTES)
-                    {
-                        chunk_ranges.push((chunk_start, idx));
-                        chunk_start = idx;
-                        chunk_bytes = 0;
-                    }
-                    chunk_bytes = chunk_bytes.saturating_add(sz_usize);
-                }
-                if chunk_start < files.len() && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64 {
-                    chunk_ranges.push((chunk_start, files.len()));
-                } else if chunk_ranges.is_empty()
-                    && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64
-                {
-                    chunk_ranges.push((0, files.len()));
-                }
-            }
-        }
+            plan_staged_parse_chunks(&sizes, MAX_PARSE_CHUNK_FILES, MAX_PARSE_CHUNK_SOURCE_BYTES)
+        } else {
+            Vec::new()
+        };
 
         let use_staged = model && caps.bounded_parse && files.len() > 1 && !chunk_ranges.is_empty();
 
@@ -1775,4 +1775,40 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
     }
     println!("{} {} passed", caps.id, caps.protocol);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_staged_parse_chunks;
+
+    #[test]
+    fn plan_staged_parse_chunks_enforces_byte_budget_above_file_count_limit() {
+        let small = vec![1_024u64; 100];
+        assert!(plan_staged_parse_chunks(&small, 512, 4 * 1024 * 1024).is_empty());
+
+        let mut mixed = vec![1_024u64; 600];
+        for sz in &mut mixed[10..20] {
+            *sz = 1_500_000;
+        }
+        mixed[25] = 6 * 1024 * 1024;
+        let ranges = plan_staged_parse_chunks(&mixed, 512, 4 * 1024 * 1024);
+        assert!(!ranges.is_empty());
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, mixed.len());
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        for &(start, end) in &ranges {
+            let count = end - start;
+            let bytes: u64 = mixed[start..end].iter().sum();
+            assert!((1..=512).contains(&count), "invalid chunk count {count}");
+            if count > 1 {
+                assert!(
+                    bytes <= 4 * 1024 * 1024,
+                    "multi-file chunk exceeded byte cap: {bytes}"
+                );
+            }
+        }
+        assert!(ranges.contains(&(25, 26)));
+    }
 }
