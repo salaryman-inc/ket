@@ -622,3 +622,95 @@ fn oversized_projection_paginates_and_chunks_within_tight_output_limit() {
     assert_eq!(ts_proj.len(), 1);
     assert_eq!(ts_proj[0].code, large_ts_source);
 }
+
+#[test]
+fn parallel_native_worker_launches_avoid_etxtbsy() {
+    let workers: Vec<(&str, &str, &[&str], &str, &str)> = vec![
+        (
+            "ts",
+            "ts",
+            &[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+            "price.ts",
+            "export function price(): number { return 42; }\n",
+        ),
+        (
+            "blood",
+            "blood",
+            &[".blood"],
+            "answer.blood",
+            "namespace demo\nfn answer() -> u64 { 42 }\n",
+        ),
+        ("py", "python", &[".py"], "cost.py", "def cost():\n    return 3\n"),
+        ("rs", "rust", &[".rs"], "lib.rs", "pub fn tax() -> i32 { 2 }\n"),
+        (
+            "svelte",
+            "svelte",
+            &[".svelte"],
+            "Page.svelte",
+            "<script lang=\"ts\">\nexport function count(): number { return 1; }\n</script>\n<p>{count()}</p>\n",
+        ),
+    ];
+    let fixture = tempfile::tempdir().unwrap();
+    for &(_, _, _, file, code) in &workers {
+        std::fs::write(fixture.path().join(file), code).unwrap();
+    }
+    let stop_spawner = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner_flag = std::sync::Arc::clone(&stop_spawner);
+    let external_spawner = std::thread::spawn(move || {
+        while !spawner_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            #[cfg(unix)]
+            let _ = std::process::Command::new("/bin/true").status();
+            #[cfg(windows)]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "exit 0"])
+                .status();
+        }
+    });
+
+    let rounds = 6usize;
+    let replicas = 2usize;
+    let total_threads = workers.len() * replicas;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(total_threads));
+    let root = fixture.path();
+    let errors: Vec<String> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for replica in 0..replicas {
+            for &(id, name, exts, _, _) in &workers {
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    let mut errs = Vec::new();
+                    for round in 0..rounds {
+                        let adapter = official_adapter_with_policy(
+                            id,
+                            name,
+                            exts,
+                            SandboxPolicy::default(),
+                        );
+                        barrier.wait();
+                        if let Err(err) = adapter.capabilities() {
+                            errs.push(format!("{id}#{replica} round {round} capabilities: {err}"));
+                            continue;
+                        }
+                        if round % 2 == 0 {
+                            if let Err(err) = adapter.ingest(root) {
+                                errs.push(format!("{id}#{replica} round {round} ingest: {err}"));
+                            }
+                        }
+                    }
+                    errs
+                }));
+            }
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    stop_spawner.store(true, std::sync::atomic::Ordering::Relaxed);
+    external_spawner.join().unwrap();
+    assert!(
+        errors.is_empty(),
+        "parallel native worker startup failed:\n{}",
+        errors.join("\n")
+    );
+}

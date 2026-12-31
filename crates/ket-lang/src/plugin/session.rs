@@ -156,11 +156,50 @@ fn launch_owned<T: Send + 'static>(
     Ok((child, owner))
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct StagedLaunch {
+    staged_entry: std::path::PathBuf,
+    program: String,
+    args: Vec<String>,
+}
+
+fn spawn_interactive_child(
+    cwd: &std::path::Path,
+    program: &str,
+    args: &[String],
+    policy: &SandboxPolicy,
+) -> Result<(SandboxedChild, Option<mpsc::Sender<()>>), String> {
+    let cwd = cwd.to_owned();
+    let program = program.to_owned();
+    let args = args.to_vec();
+    let launch_policy = policy.clone();
+    let launch = move || {
+        spawn_sandboxed_interactive(
+            &program,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &cwd,
+            &launch_policy,
+        )
+        .map_err(|e| e.to_string())
+    };
+    if cfg!(target_os = "linux") {
+        let (child, owner) = launch_owned(launch)?;
+        Ok((child, Some(owner)))
+    } else {
+        Ok((launch()?, None))
+    }
+}
+
 #[derive(Debug)]
 struct Worker {
     child: SandboxedChild,
-    _launcher: Option<mpsc::Sender<()>>,
-    _scratch: tempfile::TempDir,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    launcher: Option<mpsc::Sender<()>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    scratch: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    staged_launch: Option<StagedLaunch>,
     policy: SandboxPolicy,
     last: Instant,
     sequence: u64,
@@ -197,24 +236,18 @@ impl Session {
         {
             return Ok(old);
         }
-        let (scratch, program, args) = adapter.stage()?;
-        let cwd = scratch.path().to_owned();
-        let launch_policy = policy.clone();
-        let launch = move || {
-            spawn_sandboxed_interactive(
-                &program,
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                &cwd,
-                &launch_policy,
-            )
-            .map_err(|e| e.to_string())
-        };
-        let (child, launcher) = if cfg!(target_os = "linux") {
-            let (child, owner) = launch_owned(launch)?;
-            (child, Some(owner))
-        } else {
-            (launch()?, None)
-        };
+        let (scratch, staged_entry, program, args) = adapter.stage()?;
+        let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
+        #[cfg(target_os = "linux")]
+        let staged_launch = (std::path::Path::new(&program) == staged_entry.as_path()).then_some(
+            StagedLaunch {
+                staged_entry,
+                program,
+                args,
+            },
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = staged_entry;
         self.1.get_or_init(|| {
             let weak = Arc::downgrade(&self.0);
             std::thread::spawn(move || {
@@ -237,9 +270,11 @@ impl Session {
             });
         });
         Ok(Worker {
-            _launcher: launcher,
+            launcher,
             child,
-            _scratch: scratch,
+            scratch,
+            #[cfg(target_os = "linux")]
+            staged_launch,
             policy: policy.clone(),
             last: Instant::now(),
             sequence: 0,
@@ -1414,16 +1449,81 @@ impl Worker {
         policy: &SandboxPolicy,
         start: Instant,
     ) -> Result<String, String> {
+        let redact = |err: String| {
+            if policy.has_redactions() {
+                policy.redaction_registry().redact_text(&err)
+            } else {
+                err
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let response = if self.sequence == 1 && self.staged_launch.is_some() {
+            let mut retry_idx = 0usize;
+            loop {
+                let remaining = policy.timeout.saturating_sub(start.elapsed());
+                match self.child.exchange(line.clone(), remaining) {
+                    Ok(response) => {
+                        self.staged_launch = None;
+                        break response;
+                    }
+                    Err(err) => {
+                        let should_retry = self.staged_launch.as_ref().is_some_and(|launch| {
+                            self.child.exited_with_linux_etxtbsy(&launch.staged_entry)
+                        });
+                        if !should_retry {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        let Some(&delay_ms) =
+                            crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                        else {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        };
+                        retry_idx += 1;
+                        let remaining = policy.timeout.saturating_sub(start.elapsed());
+                        if remaining.is_zero() {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        std::thread::sleep(Duration::from_millis(delay_ms).min(remaining));
+                        let remaining = policy.timeout.saturating_sub(start.elapsed());
+                        if remaining.is_zero() {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        let Some(launch) = self.staged_launch.as_ref() else {
+                            return Err(redact(err));
+                        };
+                        let respawn_policy = SandboxPolicy {
+                            timeout: remaining,
+                            ..policy.clone()
+                        };
+                        self.child.kill();
+                        self.launcher = None;
+                        let (child, launcher) = spawn_interactive_child(
+                            self.scratch.path(),
+                            &launch.program,
+                            &launch.args,
+                            &respawn_policy,
+                        )
+                        .map_err(redact)?;
+                        self.child = child;
+                        self.launcher = launcher;
+                    }
+                }
+            }
+        } else {
+            self.staged_launch = None;
+            self.child
+                .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
+                .map_err(redact)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let response = self
             .child
             .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
-            .map_err(|err| {
-                if policy.has_redactions() {
-                    policy.redaction_registry().redact_text(&err)
-                } else {
-                    err
-                }
-            })?;
+            .map_err(redact)?;
         if response.len() > policy.max_output_bytes {
             return Err(format!(
                 "Oversized plugin response ({} bytes > {} byte limit)",
@@ -1462,23 +1562,8 @@ impl Worker {
         start: Instant,
     ) -> Result<(Value, usize), String> {
         let line = request.to_string();
-        let response = self
-            .child
-            .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
-            .map_err(|err| {
-                if policy.has_redactions() {
-                    policy.redaction_registry().redact_text(&err)
-                } else {
-                    err
-                }
-            })?;
+        let response = self.exchange_raw_line(line, policy, start)?;
         let response_len = response.len();
-        if response_len > policy.max_output_bytes {
-            return Err(format!(
-                "Oversized plugin response ({response_len} bytes > {} byte limit)",
-                policy.max_output_bytes
-            ));
-        }
         let mut envelope: Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
         if envelope["jsonrpc"] != "2.0"
             || envelope["id"] != self.sequence
@@ -1534,6 +1619,60 @@ mod tests {
         assert_eq!(
             exited.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_interactive_worker_recovers_from_transient_etxtbsy_once_before_execution() {
+        use super::{spawn_interactive_child, StagedLaunch, Worker};
+        use crate::sandbox::{write_staged_executable, SandboxPolicy};
+        use std::fs::OpenOptions;
+        use std::time::Instant;
+
+        let echo_script = b"#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done\n";
+        let scratch = tempfile::tempdir().unwrap();
+        let staged = scratch.path().join("ket-lang-echo");
+        write_staged_executable(&staged, echo_script, 0o700).unwrap();
+        let program = staged.to_string_lossy().into_owned();
+        let policy = SandboxPolicy::for_timeout(Duration::from_secs(5));
+
+        let transient_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(transient_writer);
+        });
+        let (child, launcher) =
+            spawn_interactive_child(scratch.path(), &program, &[], &policy).unwrap();
+        let mut worker = Worker {
+            child,
+            launcher,
+            scratch,
+            staged_launch: Some(StagedLaunch {
+                staged_entry: staged,
+                program,
+                args: Vec::new(),
+            }),
+            policy: policy.clone(),
+            last: Instant::now(),
+            sequence: 1,
+            bind_graph: None,
+        };
+        let reply = worker
+            .exchange_raw_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}".into(),
+                &policy,
+                Instant::now(),
+            )
+            .expect("fresh interactive worker should recover from transient launcher ETXTBSY");
+        releaser.join().unwrap();
+        assert_eq!(
+            reply.trim(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+        );
+        assert!(
+            worker.staged_launch.is_none(),
+            "staged launch retry state must clear as soon as the worker responds"
         );
     }
 }
