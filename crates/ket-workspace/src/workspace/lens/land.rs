@@ -2218,8 +2218,14 @@ pub fn land_human_lens_with_transport(
                             | LensPatchOutcome::StructuralConflict { .. }
                     )
             ) {
+                let job = server.reconcile(false)?;
                 server.persist_metadata()?;
                 server.persist_checkpoint()?;
+                if job.is_some() {
+                    drop(lock);
+                    server.run_decisions(job)?;
+                    lock = server.lock_current()?;
+                }
             }
             result
         };

@@ -303,7 +303,11 @@ enum Commands {
     Migration(Box<migration::Commands>),
     #[command(flatten)]
     Witness(Box<witness::Commands>),
-    /// Report saved lens edits and incoming Frontiers until interrupted
+    /// Report saved lens edits and incoming Frontiers standalone (or via active daemon SSE)
+    ///
+    /// Runs standalone by default without starting a daemon. Continuous watch
+    /// polls local changes and attaches to SSE automatically when a daemon is
+    /// active; `--once` performs a single standalone snapshot and exits.
     Watch(Box<watch::Watch>),
     /// Spawn, inspect, and close self-contained agent lens workspaces
     Lens(Box<lens::LensCommand>),
@@ -368,7 +372,12 @@ enum Commands {
     Sign(Box<SignArgs>),
     /// Inspect or edit layered configuration settings and policy constraints
     Config(Box<config::Options>),
-    /// Manage the shared local workspace daemon
+    /// Start, stop, or inspect the optional shared local workspace daemon
+    ///
+    /// Ordinary CLI commands run standalone by default without starting a
+    /// daemon, and automatically respect an active daemon when one is already
+    /// running. Start a daemon explicitly for shared HTTP/MCP access, origin
+    /// `/events` advisories, or the local Web Review UI.
     Daemon(Box<daemon::Options>),
     /// Configure named repository URLs and filesystem remotes
     Remote(Box<remotes::Options>),
@@ -924,10 +933,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     .value("sandbox.allowUnsandboxed")
                     .and_then(ket_core::ConfigValue::as_bool)
                     .unwrap_or(false);
-                let client = daemon::ensure(
-                    &effective_src,
-                    effective_store.as_deref().unwrap_or(&effective_src),
-                )?;
+                let client =
+                    daemon::active_owner(effective_store.as_deref().unwrap_or(&effective_src))?;
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
                         .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
@@ -1097,10 +1104,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (daily::work_dir(effective_src)?, store, work_dir)
                 };
-                daemon::ensure(
-                    &resolved_src,
-                    resolved_store.as_deref().unwrap_or(&resolved_src),
-                )?;
+                let client =
+                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
@@ -1115,6 +1120,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     auth.as_ref(),
                     max_retries,
                 )?;
+                if let Some(ref client) = client {
+                    if let Err(err) = client.sync() {
+                        eprintln!("warning: active daemon refresh failed: {err}");
+                    }
+                }
                 let lens_sync = if let Some(ref lens_dir) = resolved_lens {
                     Some(ws.with_snapshot(|ws| {
                         daily::ensure_lens(ws, lens_dir)?;
@@ -1205,10 +1215,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         (root, w, store)
                     }
                 };
-                let client = daemon::ensure(
-                    &resolved_src,
-                    resolved_store.as_deref().unwrap_or(&resolved_src),
-                )?;
+                let client =
+                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;

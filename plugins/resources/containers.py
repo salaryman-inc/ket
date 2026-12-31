@@ -117,8 +117,9 @@ diff = run("diff")
 assert all("changed " + member in diff for member in members.values()), diff
 assert diff.count("changed page 2") == 2 and "changed page 1" not in diff, diff
 assert "old" in diff and "new text" in diff, diff
-run("land", "-m", "Edit containers")
+run("daemon", "start", ".")
 try:
+    run("land", "-m", "Edit containers")
     daemon = json.loads((root / ".ket/daemon.json").read_bytes())
     req = urllib.request.Request(daemon["addr"] + "/api/ui/state",
                                  headers={"Authorization": "Bearer " + daemon["token"]})

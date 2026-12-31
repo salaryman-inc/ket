@@ -18,6 +18,9 @@ use std::time::{Duration, SystemTime};
 
 const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
+/// Runs standalone by default without starting a daemon. Continuous watch polls
+/// local workspace updates and attaches to SSE automatically when a daemon is
+/// active; `--once` performs a single standalone snapshot and exits.
 #[derive(Args)]
 pub(super) struct Watch {
     /// Backing workspace source directory (auto-discovered when run inside a bound lens)
@@ -29,7 +32,7 @@ pub(super) struct Watch {
     /// Apply incoming changes with the same preservation rules as ket sync
     #[arg(long)]
     sync: bool,
-    /// Print the current status and exit
+    /// Print the current status once in-process and exit without starting listeners
     #[arg(long)]
     once: bool,
     /// Poll interval in milliseconds
@@ -45,6 +48,7 @@ struct WatchState {
     previous: Option<(LensStatus, String)>,
     last_stamp: Option<(FileStamp, FileStamp)>,
     frontier: String,
+    expected_revision: Option<String>,
     remote_freshness: Option<RemoteFreshnessReport>,
 }
 
@@ -300,6 +304,7 @@ impl Watch {
         state: &mut WatchState,
         force_reload: bool,
     ) -> Result<(), String> {
+        let expected_revision = state.expected_revision.take();
         let mut status = human_lens_status(work_dir)?;
         let log_stamp = fs::metadata(store_root.join(".ket/log.jsonl"))
             .ok()
@@ -315,7 +320,7 @@ impl Watch {
             || state.last_stamp.as_ref() != Some(&stamp)
             || (self.sync && status.0 != state.frontier)
         {
-            let server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
+            let mut server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
             state.frontier = server.repo.frontier_id();
             state.last_stamp = Some(stamp);
             let observed_upstream = DaemonClient::discover(store_root)
@@ -325,12 +330,18 @@ impl Watch {
             state.remote_freshness =
                 compute_remote_freshness(&server, observed_upstream.as_ref()).ok();
             if self.sync && status.0 != state.frontier {
-                let (updated, preserved) = sync_human_lens(
-                    &server.registry,
-                    &server.repo.graph,
-                    work_dir,
-                    &state.frontier,
-                )?;
+                let (updated, preserved) = server.with_snapshot(|ws| {
+                    if let Some(ref expected) = expected_revision {
+                        if expected != &ws.revision_id()? {
+                            return Err(
+                                "Workspace advanced during sync. Retry ket watch --sync.".into(),
+                            );
+                        }
+                    }
+                    let frontier = ws.repo.frontier_id();
+                    sync_human_lens(&ws.registry, &ws.repo.graph, work_dir, &frontier)
+                })?;
+                state.frontier = server.repo.frontier_id();
                 match cli_contract::output_mode() {
                     OutputMode::Jsonl => {
                         cli_contract::emit_jsonl_value(&json!({
@@ -467,8 +478,16 @@ impl Watch {
         }
         let (src_dir, work_dir, store) = self.resolve_targets()?;
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
-        crate::daemon::ensure(&src_dir, &store_root)?;
-        let mut state = WatchState::default();
+        let active_daemon = crate::daemon::active_owner(&store_root)?;
+        let expected_revision = if self.sync {
+            active_daemon.as_ref().map(DaemonClient::sync).transpose()?
+        } else {
+            None
+        };
+        let mut state = WatchState {
+            expected_revision,
+            ..WatchState::default()
+        };
 
         self.refresh_and_report(
             &src_dir,
