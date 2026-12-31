@@ -1041,3 +1041,338 @@ fn parallel_native_worker_launches_avoid_etxtbsy() {
         errors.join("\n")
     );
 }
+
+fn make_opaque_scope_node(id: &str, module: &str, name: &str, lang: &str) -> ket_core::SemanticNode {
+    let envelope = ket_core::EncryptedEnvValue {
+        version: 1,
+        algorithm: ket_core::SECRET_ENVELOPE_ALGORITHM.to_owned(),
+        workspace_id: "ws-opaque-test".to_owned(),
+        node_id: id.to_owned(),
+        patch_id: "p_1_alice".to_owned(),
+        scope_id: "scope-vault".to_owned(),
+        dek_epoch: 1,
+        contract_hash: "opaque_contract_hash".to_owned(),
+        author: "alice".to_owned(),
+        nonce_b64: "AAAAAAAAAAAAAAAA".to_owned(),
+        ciphertext_b64: "Q0lQSEVSVEVYVA==".to_owned(),
+        envelope_sha512: "abcdef01".repeat(16),
+        signature: None,
+        updated_at_unix: 1,
+    };
+    let conf = ket_core::ConfidentialityEnvelope {
+        mode: ket_core::ConfidentialityMode::OpaqueScope,
+        scope_id: "scope-vault".to_owned(),
+        envelope,
+    };
+    ket_core::SemanticNode {
+        id: id.to_owned(),
+        module: ket_core::SharedStr::new(module),
+        kind: ket_core::NodeKind::Statement,
+        name: name.to_owned(),
+        language: ket_core::SharedStr::new(lang),
+        file_path: None,
+        directive: None,
+        order_rank: None,
+        leading_trivia: None,
+        previous_names: Vec::new(),
+        exported: false,
+        is_default_export: false,
+        contract: ket_core::Contract {
+            signature: "opaque::sha512:hidden".to_owned(),
+            behavior_tags: vec!["opaque_scope".to_owned()],
+            signature_spans: Vec::new(),
+        },
+        body: conf.canonical_body_json().unwrap(),
+        edges: Vec::new(),
+        external_imports: ket_core::SharedExternalImports::default(),
+        symbol_spans: Vec::new(),
+        span_indexed: true,
+        assumptions: Vec::new(),
+        blob_ref: None,
+        secret_metadata: None,
+        confidentiality: Some(Box::new(conf)),
+        source_layout: None,
+    }
+}
+
+#[test]
+fn bind_edit_avoids_opaque_scope_deterministic_id_collisions_in_full_and_minimal_paths() {
+    struct LangCase {
+        id: &'static str,
+        worker: &'static str,
+        ext: &'static str,
+        prefix: &'static str,
+        file_name: &'static str,
+        base_src: &'static str,
+        filler_tpl: &'static str,
+        create_g: &'static str,
+        rename_g_to_h: &'static str,
+    }
+
+    let cases = [
+        LangCase {
+            id: "ts",
+            worker: "ts",
+            ext: ".ts",
+            prefix: "fn",
+            file_name: "000m.ts",
+            base_src: "export function f() { return 0; }\n",
+            filler_tpl: "export function fillerNUM() { return NUM; }\n",
+            create_g: "export function g() { return f() + 1; }",
+            rename_g_to_h: "export function h() { return f() + 1; }",
+        },
+        LangCase {
+            id: "py",
+            worker: "python",
+            ext: ".py",
+            prefix: "py_fn",
+            file_name: "000m.py",
+            base_src: "def f():\n    return 0\n",
+            filler_tpl: "def fillerNUM():\n    return NUM\n",
+            create_g: "def g():\n    return f() + 1",
+            rename_g_to_h: "def h():\n    return f() + 1",
+        },
+        LangCase {
+            id: "rs",
+            worker: "rust",
+            ext: ".rs",
+            prefix: "rs_fn",
+            file_name: "000m.rs",
+            base_src: "pub fn f() -> usize { 0 }\n",
+            filler_tpl: "pub fn fillerNUM() -> usize { NUM }\n",
+            create_g: "pub fn g() -> usize { f() + 1 }",
+            rename_g_to_h: "pub fn h() -> usize { f() + 1 }",
+        },
+        LangCase {
+            id: "svelte",
+            worker: "svelte",
+            ext: ".svelte",
+            prefix: "sv_fn",
+            file_name: "000m.svelte",
+            base_src: "<script lang=\"ts\">export const anchor = 0; export function f() { return 0; }</script>\n",
+            filler_tpl: "<script lang=\"ts\">export function fillerNUM() { return NUM; }</script>\n",
+            create_g: "<script lang=\"ts\">export function g() { return f() + 1; }</script>",
+            rename_g_to_h: "<script lang=\"ts\">export function h() { return f() + 1; }</script>",
+        },
+    ];
+
+    for case in cases {
+        let small_dir = tempfile::tempdir().unwrap();
+        std::fs::write(small_dir.path().join(case.file_name), case.base_src).unwrap();
+
+        let large_dir = tempfile::tempdir().unwrap();
+        std::fs::write(large_dir.path().join(case.file_name), case.base_src).unwrap();
+        for i in 0..270 {
+            let filler_name = format!("z_{i:03}{}", case.ext);
+            std::fs::write(
+                large_dir.path().join(filler_name),
+                case.filler_tpl.replace("NUM", &i.to_string()),
+            )
+            .unwrap();
+        }
+
+        let small_adapter =
+            official_adapter_with_policy(case.id, case.worker, &[case.ext], SandboxPolicy::default());
+        let large_adapter =
+            official_adapter_with_policy(case.id, case.worker, &[case.ext], SandboxPolicy::default());
+
+        let clean_small = small_adapter.ingest(small_dir.path()).unwrap().graph;
+        let mut small_graph = clean_small.clone();
+        let mut large_graph = large_adapter.ingest(large_dir.path()).unwrap().graph;
+
+        let module = small_graph.find_by_name("f")[0].module.to_string();
+        let id0 = ket_core::SemanticGraph::deterministic_id_candidate(case.prefix, &module, "g", 0);
+        let id1 = ket_core::SemanticGraph::deterministic_id_candidate(case.prefix, &module, "g", 1);
+        let id2 = ket_core::SemanticGraph::deterministic_id_candidate(case.prefix, &module, "g", 2);
+        let id3 = ket_core::SemanticGraph::deterministic_id_candidate(case.prefix, &module, "g", 3);
+
+        let opaque0 = make_opaque_scope_node(
+            &id0,
+            ket_core::OPAQUE_SCOPE_MODULE,
+            "opaque_hidden_g0",
+            ket_core::OPAQUE_SCOPE_LANGUAGE,
+        );
+        small_graph.upsert_node(opaque0.clone());
+        large_graph.upsert_node(opaque0);
+        for i in 0..20 {
+            let unrelated_id = ket_core::SemanticGraph::deterministic_id_candidate(
+                case.prefix,
+                &module,
+                &format!("unrelated_opaque_{i}"),
+                0,
+            );
+            let unrelated = make_opaque_scope_node(
+                &unrelated_id,
+                ket_core::OPAQUE_SCOPE_MODULE,
+                &format!("opaque_unrelated_{i}"),
+                ket_core::OPAQUE_SCOPE_LANGUAGE,
+            );
+            small_graph.upsert_node(unrelated.clone());
+            large_graph.upsert_node(unrelated);
+        }
+        assert!(small_graph.nodes.len() <= 256);
+        assert!(large_graph.nodes.len() > 256);
+
+        let create_req = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: case.create_g.into(),
+        };
+        let small_c1 = small_adapter.bind_edit(&small_graph, &create_req).unwrap();
+        let large_c1 = large_adapter.bind_edit(&large_graph, &create_req).unwrap();
+        assert_bind_eq(
+            &large_c1,
+            &small_c1,
+            &format!("{}: create g past opaque attempt 0", case.id),
+        );
+        let added_1 = match &large_c1.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        assert_eq!(added_1, id1, "{}: expected attempt 1 past opaque attempt 0", case.id);
+        for op in &small_c1.ops {
+            small_graph.apply_op(op).unwrap();
+        }
+        for op in &large_c1.ops {
+            large_graph.apply_op(op).unwrap();
+        }
+
+        let rename_req = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: Some(id1),
+            behavior_tags: Vec::new(),
+            code: case.rename_g_to_h.into(),
+        };
+        let small_renamed = small_adapter.bind_edit(&small_graph, &rename_req).unwrap();
+        let large_renamed = large_adapter.bind_edit(&large_graph, &rename_req).unwrap();
+        assert_bind_eq(&large_renamed, &small_renamed, &format!("{}: rename g->h", case.id));
+        for op in &small_renamed.ops {
+            small_graph.apply_op(op).unwrap();
+        }
+        for op in &large_renamed.ops {
+            large_graph.apply_op(op).unwrap();
+        }
+
+        let opaque2 = make_opaque_scope_node(&id2, &module, "opaque_hidden_g2", case.id);
+        small_graph.upsert_node(opaque2.clone());
+        large_graph.upsert_node(opaque2);
+
+        small_adapter.retire_idle_worker();
+        large_adapter.retire_idle_worker();
+
+        let small_c2 = small_adapter.bind_edit(&small_graph, &create_req).unwrap();
+        let large_c2 = large_adapter.bind_edit(&large_graph, &create_req).unwrap();
+        assert_bind_eq(
+            &large_c2,
+            &small_c2,
+            &format!("{}: create g past opaque0 + renamed1 + opaque2", case.id),
+        );
+        let added_2 = match &large_c2.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        assert_eq!(
+            added_2, id3,
+            "{}: expected attempt 3 past opaque0 + renamed1 + opaque2",
+            case.id
+        );
+        for op in &small_c2.ops {
+            small_graph.apply_op(op).unwrap();
+        }
+        for op in &large_c2.ops {
+            large_graph.apply_op(op).unwrap();
+        }
+        assert!(small_graph.get_node(&id0).unwrap().is_opaque_scope());
+        assert!(large_graph.get_node(&id0).unwrap().is_opaque_scope());
+        assert!(small_graph.get_node(&id2).unwrap().is_opaque_scope());
+        assert!(large_graph.get_node(&id2).unwrap().is_opaque_scope());
+
+        let clean_res = small_adapter.bind_edit(&clean_small, &create_req).unwrap();
+        let clean_id = match &clean_res.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        assert_eq!(
+            clean_id, id0,
+            "{}: warm worker switching to clean graph must clear opaque reservation",
+            case.id
+        );
+    }
+}
+
+#[test]
+fn bind_edit_safety_net_handles_synthesized_rust_impl_opaque_collision_in_full_and_minimal_paths() {
+    let small_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        small_dir.path().join("000m.rs"),
+        "pub fn f() -> usize { 0 }\npub struct Foo;\n",
+    )
+    .unwrap();
+
+    let large_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        large_dir.path().join("000m.rs"),
+        "pub fn f() -> usize { 0 }\npub struct Foo;\n",
+    )
+    .unwrap();
+    for i in 0..270 {
+        std::fs::write(
+            large_dir.path().join(format!("z_{i:03}.rs")),
+            format!("pub fn filler_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let small_adapter =
+        official_adapter_with_policy("rs", "rust", &[".rs"], SandboxPolicy::default());
+    let large_adapter =
+        official_adapter_with_policy("rs", "rust", &[".rs"], SandboxPolicy::default());
+    let mut small_graph = small_adapter.ingest(small_dir.path()).unwrap().graph;
+    let mut large_graph = large_adapter.ingest(large_dir.path()).unwrap().graph;
+
+    let module = small_graph.find_by_name("Foo")[0].module.to_string();
+    let impl0 = ket_core::SemanticGraph::deterministic_id_candidate("rs_impl", &module, "impl_Foo", 0);
+    let impl1 = ket_core::SemanticGraph::deterministic_id_candidate("rs_impl", &module, "impl_Foo", 1);
+    let impl2 = ket_core::SemanticGraph::deterministic_id_candidate("rs_impl", &module, "impl_Foo", 2);
+
+    let opq0 = make_opaque_scope_node(
+        &impl0,
+        ket_core::OPAQUE_SCOPE_MODULE,
+        "opaque_impl_0",
+        ket_core::OPAQUE_SCOPE_LANGUAGE,
+    );
+    let opq1 = make_opaque_scope_node(&impl1, &module, "opaque_impl_1", "rs");
+    small_graph.upsert_node(opq0.clone());
+    small_graph.upsert_node(opq1.clone());
+    large_graph.upsert_node(opq0);
+    large_graph.upsert_node(opq1);
+    assert!(small_graph.nodes.len() <= 256);
+    assert!(large_graph.nodes.len() > 256);
+
+    let create_impl = LanguageBindRequest {
+        module,
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+        code: "impl Foo { pub fn a(&self) -> usize { 1 } }".into(),
+    };
+    let small_res = small_adapter.bind_edit(&small_graph, &create_impl).unwrap();
+    let large_res = large_adapter.bind_edit(&large_graph, &create_impl).unwrap();
+    assert_bind_eq(&large_res, &small_res, "rs opaque impl collision");
+    let allocated = match &large_res.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(allocated, impl2);
+    for op in &small_res.ops {
+        small_graph.apply_op(op).unwrap();
+    }
+    for op in &large_res.ops {
+        large_graph.apply_op(op).unwrap();
+    }
+    assert!(small_graph.get_node(&impl0).unwrap().is_opaque_scope());
+    assert!(large_graph.get_node(&impl0).unwrap().is_opaque_scope());
+    assert!(small_graph.get_node(&impl1).unwrap().is_opaque_scope());
+    assert!(large_graph.get_node(&impl1).unwrap().is_opaque_scope());
+    assert_eq!(large_graph.get_node(&impl2).unwrap().name, "impl_Foo");
+}
