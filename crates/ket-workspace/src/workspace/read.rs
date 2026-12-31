@@ -7,7 +7,9 @@ use super::superposition::{
 };
 use super::witness_index::DiscoveredWitnessIndex;
 use ket_core::{
-    extract_contract_refs, CausalConflict, FinalityController, FrontierId, NodeId, NodeKind,
+    build_asset_context, extract_contract_refs, is_asset_or_resource_meta, AssetAccessLevel,
+    AssetContextEntry, AssetContextLimits, AssetContextTruncationReason, AssetVisibilityPolicy,
+    CausalConflict, FinalityController, FrontierId, NodeId, NodeKind, ResourceRelationDirection,
     SemanticGraph, SemanticNode, SemanticNodeMeta, SuperpositionNode, WitnessIndex,
 };
 use ket_crypto::{
@@ -196,6 +198,17 @@ pub fn resolve_symbol_alias(graph: &SemanticGraph, symbol: &str) -> Option<NodeI
         if let Some(meta) = graph.find_meta_by_module_and_name(module, name) {
             return Some(meta.id.clone());
         }
+        if module == "__assets__" {
+            return graph
+                .get_node_ids_by_file(name)
+                .into_iter()
+                .find_map(|id| {
+                    graph
+                        .get_node_meta(&id)
+                        .filter(|m| m.module.as_str() == "__assets__")
+                        .map(|m| m.id.clone())
+                });
+        }
         return graph
             .get_node_metas_by_module(module)
             .into_iter()
@@ -336,6 +349,13 @@ pub(crate) fn render_safe_node_code_from_meta(
             || format!("{}=<REDACTED>", meta.name),
             ket_core::SecretMetaSummary::redacted_schema_view,
         )));
+    }
+    if meta.kind == NodeKind::Asset
+        && meta.blob_ref.is_some()
+        && meta.body_byte_len == 0
+        && meta.is_span_indexed()
+    {
+        return Ok(Some(String::new()));
     }
     Ok(None)
 }
@@ -1401,10 +1421,13 @@ impl ReadTracking {
 
         if include_context {
             let discovered = resolve_discovered(graph)?;
+            let focal_inline_body =
+                (access == NodeReadAccess::Full && meta.blob_ref.is_none()).then_some(rendered.as_str());
             let (has_sup, ctx_json) = build_symbol_context(
                 graph,
                 meta,
                 access,
+                focal_inline_body,
                 policy_opt,
                 context_data,
                 &discovered,
@@ -1693,106 +1716,232 @@ fn format_ref_summary(graph: &SemanticGraph, link: &ReferenceLink) -> Option<Val
     Some(item)
 }
 
+const fn to_asset_access_level(access: NodeReadAccess) -> AssetAccessLevel {
+    match access {
+        NodeReadAccess::Full => AssetAccessLevel::Full,
+        NodeReadAccess::ContractStub => AssetAccessLevel::ContractStub,
+        NodeReadAccess::RedactedSecret => AssetAccessLevel::RedactedSecret,
+        NodeReadAccess::Denied => AssetAccessLevel::Denied,
+    }
+}
+
+struct PolicyAssetVisibility<'a>(Option<&'a CapabilityPolicy>);
+
+impl AssetVisibilityPolicy for PolicyAssetVisibility<'_> {
+    fn classify(&self, meta: &SemanticNodeMeta) -> AssetAccessLevel {
+        to_asset_access_level(classify_node_meta_read_access(meta, self.0))
+    }
+}
+
+fn format_asset_relationship_entry(entry: &AssetContextEntry) -> Value {
+    let mut item = json!({
+        "nodeId": entry.node_id,
+        "symbol": entry.symbol,
+        "module": entry.module,
+        "name": entry.name,
+        "file": entry.file,
+        "kind": entry.kind,
+        "language": entry.language,
+        "signature": entry.signature,
+        "direction": entry.direction.as_str(),
+        "relation": entry.relation.as_str(),
+        "edgeKinds": entry.edge_kinds,
+        "depth": entry.depth,
+    });
+    if let Some(ref via) = entry.via_resource {
+        item["viaResource"] = json!(via);
+    }
+    if entry.redacted {
+        item["redacted"] = json!(true);
+        if let Some(ref mode) = entry.confidentiality_mode {
+            item["confidentialityMode"] = json!(mode);
+        }
+    }
+    item
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_symbol_context(
     graph: &SemanticGraph,
     node: &SemanticNodeMeta,
     access: NodeReadAccess,
+    focal_inline_body: Option<&str>,
     policy_opt: Option<&CapabilityPolicy>,
     context_data: ReadContextRef<'_>,
     discovered: &DiscoveredWitnessIndex,
     raw_superpositions: bool,
 ) -> Result<(bool, Value), String> {
-    let outgoing_links = collect_direct_callees_meta(graph, node, access, policy_opt);
-    let outgoing_truncated = outgoing_links.len() > MAX_CONTEXT_REFS;
-    let outgoing_entries: Vec<Value> = outgoing_links
-        .iter()
-        .take(MAX_CONTEXT_REFS)
-        .filter_map(|l| format_ref_summary(graph, l))
-        .collect();
+    let is_asset = is_asset_or_resource_meta(node);
+    let (
+        outgoing_entries,
+        outgoing_truncated,
+        incoming_entries,
+        incoming_truncated,
+        external_imports,
+        internal_imports,
+        sibling_types,
+        asset_context_fields,
+    ) = if is_asset {
+        let provider = ket_lang::ResourceRegistryRelationshipProvider::builtin();
+        let visibility = PolicyAssetVisibility(policy_opt);
+        let res = build_asset_context(
+            graph,
+            node,
+            to_asset_access_level(access),
+            focal_inline_body,
+            &visibility,
+            &provider,
+            AssetContextLimits::default(),
+        )?;
+        let relationships: Vec<Value> = res
+            .relationships
+            .iter()
+            .map(format_asset_relationship_entry)
+            .collect();
+        let outgoing_entries: Vec<Value> = res
+            .relationships
+            .iter()
+            .filter(|e| e.direction == ResourceRelationDirection::Outgoing)
+            .map(format_asset_relationship_entry)
+            .collect();
+        let incoming_entries: Vec<Value> = res
+            .relationships
+            .iter()
+            .filter(|e| e.direction == ResourceRelationDirection::Incoming)
+            .map(format_asset_relationship_entry)
+            .collect();
+        let truncation_reason = res
+            .truncation_reason
+            .map(AssetContextTruncationReason::as_str);
+        let resource_context = json!({
+            "provider": res.provider,
+            "limits": {
+                "maxDepth": res.limits.max_depth,
+                "maxReferences": res.limits.max_references,
+                "maxBytes": res.limits.max_bytes,
+                "maxMetadataBlocks": res.limits.max_metadata_blocks,
+            },
+            "truncated": res.truncated,
+            "truncationReason": truncation_reason,
+        });
+        (
+            outgoing_entries,
+            res.outgoing_truncated,
+            incoming_entries,
+            res.incoming_truncated,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some((
+                relationships,
+                res.truncated,
+                truncation_reason,
+                resource_context,
+            )),
+        )
+    } else {
+        let outgoing_links = collect_direct_callees_meta(graph, node, access, policy_opt);
+        let outgoing_truncated = outgoing_links.len() > MAX_CONTEXT_REFS;
+        let outgoing_entries: Vec<Value> = outgoing_links
+            .iter()
+            .take(MAX_CONTEXT_REFS)
+            .filter_map(|l| format_ref_summary(graph, l))
+            .collect();
 
-    let incoming_links = collect_direct_callers_meta(graph, node, policy_opt);
-    let incoming_truncated = incoming_links.len() > MAX_CONTEXT_REFS;
-    let incoming_entries: Vec<Value> = incoming_links
-        .iter()
-        .take(MAX_CONTEXT_REFS)
-        .filter_map(|l| format_ref_summary(graph, l))
-        .collect();
+        let incoming_links = collect_direct_callers_meta(graph, node, policy_opt);
+        let incoming_truncated = incoming_links.len() > MAX_CONTEXT_REFS;
+        let incoming_entries: Vec<Value> = incoming_links
+            .iter()
+            .take(MAX_CONTEXT_REFS)
+            .filter_map(|l| format_ref_summary(graph, l))
+            .collect();
 
-    let mut external_imports_seen: BTreeSet<(String, String, bool)> = BTreeSet::new();
-    let mut internal_import_ids: BTreeSet<NodeId> = BTreeSet::new();
-    let mut sibling_types: Vec<Value> = Vec::new();
+        let mut external_imports_seen: BTreeSet<(String, String, bool)> = BTreeSet::new();
+        let mut internal_import_ids: BTreeSet<NodeId> = BTreeSet::new();
+        let mut sibling_types: Vec<Value> = Vec::new();
 
-    for sibling in graph.get_node_metas_by_module(&node.module) {
-        let sib_access = classify_node_meta_read_access(&sibling, policy_opt);
-        if sib_access == NodeReadAccess::Denied {
-            continue;
-        }
-        if sibling.id != node.id && matches!(sibling.kind, NodeKind::Type | NodeKind::Class) {
-            sibling_types.push(json!({
-                "nodeId": sibling.id,
-                "symbol": format!("{}::{}", sibling.module, sibling.name),
-                "name": sibling.name,
-                "kind": sibling.kind,
-                "signature": sibling.contract.signature,
-            }));
-        }
-        if sib_access == NodeReadAccess::Full {
-            for ei in &sibling.external_imports {
-                external_imports_seen.insert((
-                    ei.specifier.to_string(),
-                    ei.clause.to_string(),
-                    ei.is_type_only,
-                ));
+        for sibling in graph.get_node_metas_by_module(&node.module) {
+            let sib_access = classify_node_meta_read_access(&sibling, policy_opt);
+            if sib_access == NodeReadAccess::Denied {
+                continue;
             }
-            for edge in &sibling.edges {
-                if let Some(target) = graph.get_node_meta(&edge.to) {
-                    if target.module != node.module
-                        && !target.kind.is_polyglot_resource()
-                        && classify_node_meta_read_access(&target, policy_opt)
-                            != NodeReadAccess::Denied
-                    {
-                        internal_import_ids.insert(target.id.clone());
+            if sibling.id != node.id && matches!(sibling.kind, NodeKind::Type | NodeKind::Class) {
+                sibling_types.push(json!({
+                    "nodeId": sibling.id,
+                    "symbol": format!("{}::{}", sibling.module, sibling.name),
+                    "name": sibling.name,
+                    "kind": sibling.kind,
+                    "signature": sibling.contract.signature,
+                }));
+            }
+            if sib_access == NodeReadAccess::Full {
+                for ei in &sibling.external_imports {
+                    external_imports_seen.insert((
+                        ei.specifier.to_string(),
+                        ei.clause.to_string(),
+                        ei.is_type_only,
+                    ));
+                }
+                for edge in &sibling.edges {
+                    if let Some(target) = graph.get_node_meta(&edge.to) {
+                        if target.module != node.module
+                            && !target.kind.is_polyglot_resource()
+                            && classify_node_meta_read_access(&target, policy_opt)
+                                != NodeReadAccess::Denied
+                        {
+                            internal_import_ids.insert(target.id.clone());
+                        }
+                    }
+                }
+            } else if sib_access == NodeReadAccess::ContractStub {
+                for ref_id in extract_contract_refs(&sibling.contract, sibling.is_span_indexed()) {
+                    if let Some(target) = graph.get_node_meta(&ref_id) {
+                        if target.module != node.module
+                            && classify_node_meta_read_access(&target, policy_opt)
+                                != NodeReadAccess::Denied
+                        {
+                            internal_import_ids.insert(target.id.clone());
+                        }
                     }
                 }
             }
-        } else if sib_access == NodeReadAccess::ContractStub {
-            for ref_id in extract_contract_refs(&sibling.contract, sibling.is_span_indexed()) {
-                if let Some(target) = graph.get_node_meta(&ref_id) {
-                    if target.module != node.module
-                        && classify_node_meta_read_access(&target, policy_opt)
-                            != NodeReadAccess::Denied
-                    {
-                        internal_import_ids.insert(target.id.clone());
-                    }
-                }
-            }
         }
-    }
 
-    let external_imports: Vec<Value> = external_imports_seen
-        .into_iter()
-        .map(|(specifier, clause, is_type_only)| {
-            json!({
-                "specifier": specifier,
-                "clause": clause,
-                "isTypeOnly": is_type_only,
+        let external_imports: Vec<Value> = external_imports_seen
+            .into_iter()
+            .map(|(specifier, clause, is_type_only)| {
+                json!({
+                    "specifier": specifier,
+                    "clause": clause,
+                    "isTypeOnly": is_type_only,
+                })
             })
-        })
-        .collect();
-    let internal_imports: Vec<Value> = internal_import_ids
-        .into_iter()
-        .filter_map(|id| graph.get_node_meta(&id))
-        .map(|target| {
-            json!({
-                "nodeId": target.id,
-                "symbol": format!("{}::{}", target.module, target.name),
-                "module": target.module,
-                "name": target.name,
-                "kind": target.kind,
-                "signature": target.contract.signature,
+            .collect();
+        let internal_imports: Vec<Value> = internal_import_ids
+            .into_iter()
+            .filter_map(|id| graph.get_node_meta(&id))
+            .map(|target| {
+                json!({
+                    "nodeId": target.id,
+                    "symbol": format!("{}::{}", target.module, target.name),
+                    "module": target.module,
+                    "name": target.name,
+                    "kind": target.kind,
+                    "signature": target.contract.signature,
+                })
             })
-        })
-        .collect();
+            .collect();
+        (
+            outgoing_entries,
+            outgoing_truncated,
+            incoming_entries,
+            incoming_truncated,
+            external_imports,
+            internal_imports,
+            sibling_types,
+            None,
+        )
+    };
 
     let mut witnesses: Vec<Value> = Vec::new();
     for w in iter_registered_witnesses(context_data.registered_witnesses)
@@ -1874,7 +2023,7 @@ fn build_symbol_context(
         None
     };
 
-    let ctx = json!({
+    let mut ctx = json!({
         "callees": outgoing_entries,
         "calleesTruncated": outgoing_truncated,
         "callers": incoming_entries,
@@ -1890,6 +2039,14 @@ fn build_symbol_context(
         "causalConflicts": causal_conflicts,
         "conflictSummary": conflict_summary,
     });
+    if let Some((relationships, relationships_truncated, truncation_reason, resource_context)) =
+        asset_context_fields
+    {
+        ctx["relationships"] = Value::Array(relationships);
+        ctx["relationshipsTruncated"] = json!(relationships_truncated);
+        ctx["truncationReason"] = json!(truncation_reason);
+        ctx["resourceContext"] = resource_context;
+    }
 
     Ok((has_active_sup, ctx))
 }

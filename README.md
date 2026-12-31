@@ -1,4 +1,4 @@
-# ket
+# <img src="site/ket.svg" width="36" height="36" align="absmiddle" alt=""> ket
 
 **Version control for coding agents working on the same code at the same time.**
 

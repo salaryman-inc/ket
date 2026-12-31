@@ -226,8 +226,6 @@ pub(crate) enum ReleaseAction {
         warn_threshold: u64,
         #[arg(long, default_value_t = DEFAULT_LOW_LEAF_PERCENT)]
         warn_percent: u8,
-        #[arg(long)]
-        json: bool,
     },
     /// Build a canonical unsigned release manifest JSON for external durable HSM/KMS signing
     Manifest {
@@ -661,8 +659,8 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             key_file,
             warn_threshold,
             warn_percent,
-            json: as_json,
         } => {
+            let as_json = crate::cli_contract::is_json();
             let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
             let state_path = match key_file {
                 Some(path) => path,
