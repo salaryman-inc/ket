@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+const PYTHON: &str = if cfg!(windows) { "python" } else { "python3" };
+
 fn invoke(root: &Path, args: &[&str], trust: bool) -> Output {
     let home = root.parent().unwrap().join("ket-home");
     Command::new(env!("CARGO_BIN_EXE_ket"))
@@ -270,7 +272,7 @@ fn selective_project_tests_require_trust_and_reject_vacuous_evidence() {
     .unwrap();
     setup(
         root,
-        json!({"runners":{"pytest":["python", "-c", PYTEST_JUNIT_RUNNER]}, "redToGreen":true}),
+        json!({"runners":{"pytest":[PYTHON, "-c", PYTEST_JUNIT_RUNNER]}, "redToGreen":true}),
     );
     fs::write(root.join("pricing.py"), "def price():\n    return 2\n").unwrap();
     fs::write(
@@ -352,7 +354,7 @@ fn probe_blocks_before_publication_preserves_edits_and_allows_clean_land() {
     fs::create_dir_all(&gate).unwrap();
     fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
-    let py = if cfg!(windows) { "python" } else { "python3" };
+    let py = PYTHON;
     let probe = r"from pathlib import Path
 import time
 from a import price
@@ -495,7 +497,7 @@ fn unavailable_probe_blocks_publication_preserves_edits_and_succeeds_when_fixed(
     assert!(fs::read_to_string(root.join("a.py"))
         .unwrap()
         .contains("return 2"));
-    let py = if cfg!(windows) { "python" } else { "python3" };
+    let py = PYTHON;
     observer.tests.probes = vec![vec![py.into(), "-c".into(), "pass".into()]];
     observer.persist_all().unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
@@ -545,7 +547,7 @@ fn pytest_per_case_handles_mixed_changes_parameters_changed_suites_and_distingui
     setup(
         root,
         json!({
-            "runners": {"pytest": ["python", "-c", PYTEST_JUNIT_RUNNER]},
+            "runners": {"pytest": [PYTHON, "-c", PYTEST_JUNIT_RUNNER]},
             "redToGreen": true,
             "timeoutSeconds": 2
         }),
@@ -848,7 +850,7 @@ fn missing_report_fails_closed_and_disabled_per_test_evidence_retains_file_level
         "import sys; target = [a for a in sys.argv[1:] if not a.startswith('-')][-1]; exec(open(target).read())";
     setup(
         root,
-        json!({"runners":{"pytest":["python", "-c", plain_runner]}, "redToGreen":true}),
+        json!({"runners":{"pytest":[PYTHON, "-c", plain_runner]}, "redToGreen":true}),
     );
     fs::write(root.join("pricing.py"), "def price():\n    return 2\n").unwrap();
     fs::write(
