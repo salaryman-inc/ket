@@ -214,13 +214,20 @@ ket server actor enroll acme payments --key-file ~/.ket/keys/<key-id>.json --all
 # 4. Issue a scoped repo write token (24h default TTL)
 ket server token issue acme payments --actor alice --write --ttl-secs 86400
 
-# 5. Pin or revoke an RFC 8554 LMS/HSS release trust root
+# 5. Pin or revoke an RFC 8554 LMS/HSS release trust root (supports --dry-run / --plan <planId>)
 ket server release-root pin acme payments --root-file release-root.json
-ket server release-root revoke acme payments <key-id>
+ket server release-root revoke acme payments <key-id> --dry-run
+ket server release-root revoke acme payments <key-id> --plan <planId>
 
-# 6. Revoke a token or actor immediately
-ket server token revoke acme payments --token-id <token-id>
-ket server actor revoke acme payments alice
+# 6. Revoke a token or actor immediately (supports --dry-run / --plan <planId>, rejects stale plans with HTTP 409 / E_STALE_PLAN)
+ket server token revoke acme payments --token-id <token-id> --dry-run
+ket server token revoke acme payments --token-id <token-id> --plan <planId>
+ket server actor revoke acme payments alice --dry-run
+ket server actor revoke acme payments alice --plan <planId>
+
+# 7. Preview and authorize irreversible scope crypto-shredding during hosted GC
+ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --dry-run
+ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --plan <planId>
 ```
 
 ---
