@@ -775,6 +775,7 @@ pub fn classify_legacy_message(raw: &str) -> WorkspaceErrorCode {
             "workspace advanced during sync",
             "changed since",
             "predates excision",
+            "concurrent frontier updates",
         ],
     ) {
         return if lower.contains("plan") {
@@ -905,6 +906,9 @@ pub fn classify_legacy_message(raw: &str) -> WorkspaceErrorCode {
             "offline scan failed",
             "derived",
             "resolution rejected",
+            "legacy tentative",
+            "behavioral probe",
+            "verification cancelled",
         ],
     ) {
         return WorkspaceErrorCode::VerificationFailed;
