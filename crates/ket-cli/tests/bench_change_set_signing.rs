@@ -28,6 +28,8 @@ fn change_set_signing_ci_fixture_verifies_accounting_workflows_modes_and_invaria
             "--suite",
             "change-set-signing",
             "--ci-fixture",
+            "--workflow-rounds",
+            "2",
             "--out",
             "results",
             "--json",

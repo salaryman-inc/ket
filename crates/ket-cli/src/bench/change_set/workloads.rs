@@ -1224,7 +1224,7 @@ fn run_mixed_agent_handoff(
     seed_rust_repo(&root, 5)?;
     init_ket_workspace_in(&root, "lens-human", Some(&home))?;
     let mut ws =
-        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))?;
+        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))?;
     open_human_lens(&ws.registry, &ws.repo.graph, &root, "F0")?;
     let genesis = ws.genesis_graph.clone();
     let mcp_kp = ActorKeyPair::generate("mcp-partner")?;
@@ -1237,7 +1237,6 @@ fn run_mixed_agent_handoff(
     ws.persist_all()?;
 
     let mut groups = Vec::new();
-    let mut failures = 0usize;
     for r in 0..rounds {
         let before_mcp = ws.log.entries.len();
         let res = signed_mcp_edit(
@@ -1270,10 +1269,12 @@ fn run_mixed_agent_handoff(
                 approver_id: None,
             });
         } else {
-            failures += 1;
+            return Err(format!("handoff round {r} {res}"));
         }
 
-        open_human_lens(
+        drop(ws);
+        ws = KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))?;
+        ket_daemon::sync_human_lens(
             &ws.registry,
             &ws.repo.graph,
             &root,
@@ -1306,7 +1307,7 @@ fn run_mixed_agent_handoff(
                 approver_id: None,
             });
         } else {
-            failures += 1;
+            return Err(format!("handoff round {r} failed: {:?}", detail.status));
         }
     }
     drop(ws);
@@ -1330,7 +1331,7 @@ fn run_mixed_agent_handoff(
         &genesis,
         &keypairs,
         &groups,
-        failures,
+        0,
         store_bytes,
         fsck_ok,
         assumptions,
