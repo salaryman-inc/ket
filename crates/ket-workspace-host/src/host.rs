@@ -694,14 +694,14 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
     ) -> Result<LeasedStore<R>, HostError> {
         let owner_tag = owner_tag.into();
         loop {
-            let intent = self.ensure_slot_registered(store_id)?;
-            let slot = Arc::clone(&intent.slot);
             enum Action<R: HostedRuntime> {
                 Reuse(Arc<ResidentEntry<R>>, LeaseGuard),
                 Wait(Arc<OpeningSignal<R>>),
                 Open(Arc<OpeningSignal<R>>, Option<DormantRecord>),
             }
 
+            let intent = self.ensure_slot_registered(store_id)?;
+            let slot = Arc::clone(&intent.slot);
             let action = {
                 let mut state = slot
                     .state
