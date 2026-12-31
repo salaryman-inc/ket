@@ -531,6 +531,10 @@ pub(crate) struct RemoteSyncAnchor {
     pub(crate) audit: Vec<String>,
     pub(crate) excision_epoch: u64,
     pub(crate) latest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frontier: Option<FrontierId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) synced_at_unix: Option<u64>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -7066,6 +7070,8 @@ impl KetWorkspaceServer {
         audit: Vec<String>,
         excision_epoch: u64,
         latest: String,
+        frontier: Option<FrontierId>,
+        synced_at_unix: Option<u64>,
     ) {
         self.remote_sync_anchors.insert(
             remote_key.to_string(),
@@ -7073,6 +7079,8 @@ impl KetWorkspaceServer {
                 audit,
                 excision_epoch,
                 latest,
+                frontier,
+                synced_at_unix,
             },
         );
     }
@@ -12961,6 +12969,7 @@ pub use identity::InitKeyMode;
 pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
+    compute_lens_drift, compute_remote_freshness,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
@@ -12971,13 +12980,14 @@ pub use lens::{
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
     ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
-    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
-    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
-    LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, NodeChangeProvenance, PreservedBase, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
-    DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION,
-    MAX_PER_FILE_READ_ENTRIES,
+    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
+    LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
+    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
+    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
+    PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
+    LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
 };
 
 pub fn init_ket_workspace(

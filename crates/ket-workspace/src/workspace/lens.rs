@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 mod check_edit;
+mod drift;
 mod land;
 mod merge;
 mod reads;
@@ -22,6 +23,10 @@ pub use check_edit::{
     ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
     LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar, LensFileConflicts,
     NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
+};
+pub use drift::{
+    compute_lens_drift, compute_remote_freshness, LensDriftReport, LensDriftState,
+    ObservedUpstreamFrontier, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
 };
 pub use land::{
     dry_check_human_lens, land_human_lens, land_human_lens_detailed,
@@ -1389,6 +1394,46 @@ fn reconcile(
             updated.push(rel.clone());
             continue;
         }
+        let landed_names: BTreeSet<String> = landed_nodes
+            .iter()
+            .filter_map(|id| {
+                let in_old = old
+                    .base_file_nodes
+                    .get(rel)
+                    .is_some_and(|nodes| nodes.contains_key(id))
+                    || old
+                        .preserved_node_bases
+                        .get(id)
+                        .is_some_and(|pb| pb.file_path.as_deref() == Some(rel));
+                in_old
+                    .then(|| old.node_name_for(rel, id, graph))
+                    .flatten()
+            })
+            .collect();
+        if let (Some(local_bytes), Some(lang)) = (
+            local.as_deref(),
+            language(registry, rel).filter(|_| graph.find_asset_by_path(rel).is_none()),
+        ) {
+            if !landed_names.is_empty() {
+                if let Some(decls) = old.effective_base_declarations(rel) {
+                    if merge::all_declarations_clean_or_landed(
+                        registry,
+                        lang,
+                        &decls,
+                        local_bytes,
+                        &landed_names,
+                    ) {
+                        if let Some(bytes) = remote {
+                            write_file(work_dir, rel, bytes)?;
+                        } else {
+                            remove_file(work_dir, rel)?;
+                        }
+                        updated.push(rel.clone());
+                        continue;
+                    }
+                }
+            }
+        }
         preserved.push(rel.clone());
         let remote_changed = old.file_hashes.get(rel) != next.file_hashes.get(rel);
         let had_preserved = old.has_preserved_for(rel);
@@ -1398,17 +1443,24 @@ fn reconcile(
             language(registry, rel).filter(|_| graph.find_asset_by_path(rel).is_none()),
         ) {
             let eff_decls = old.effective_base_declarations(rel);
-            let final_local = if let Some(decls) =
-                eff_decls.as_ref().filter(|_| remote_changed || had_preserved)
+            let final_local = if let Some(decls) = eff_decls
+                .as_ref()
+                .filter(|_| remote_changed || had_preserved || !landed_names.is_empty())
             {
                 let context = old.base_node_names.get(rel).map(|names| merge::Context {
                     dir: work_dir,
                     graph,
                     names,
                 });
-                if let Some(merged) =
-                    merge::three_way(registry, lang, context, decls, &local_bytes, remote_bytes)
-                {
+                if let Some(merged) = merge::three_way(
+                    registry,
+                    lang,
+                    context,
+                    decls,
+                    &local_bytes,
+                    remote_bytes,
+                    &landed_names,
+                ) {
                     if merged != local_bytes {
                         write_file(work_dir, rel, &merged)?;
                         updated.push(rel.clone());

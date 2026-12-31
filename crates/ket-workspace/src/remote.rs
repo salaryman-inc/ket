@@ -324,6 +324,14 @@ fn remote_anchor_key_url(remote_url: &str) -> String {
     format!("http:{}", remote_url.trim().trim_end_matches('/'))
 }
 
+pub(crate) fn remote_anchor_key(target: &str) -> String {
+    if is_http_remote(target) {
+        remote_anchor_key_url(target)
+    } else {
+        remote_anchor_key_path(Path::new(target))
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -2402,6 +2410,10 @@ fn local_audit_hashes(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
     Ok(hashes)
 }
 
+pub(crate) fn local_audit_hashes_readonly(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
+    local_audit_hashes(ws)
+}
+
 fn sync_backoff(attempt: usize) {
     let base_ms = 20u64
         .saturating_mul((attempt as u64).saturating_add(1))
@@ -2423,9 +2435,24 @@ fn record_pushed_anchor(ws: &mut KetWorkspaceServer, remote_key: &str) -> Result
             .object_store
             .load_latest_checkpoint()?
             .map_or_default(|cp| digest(&encode(&cp).unwrap_or_default()));
-        ws.record_remote_sync_anchor(remote_key, audit, excision_epoch, latest);
+        let frontier = Some(ws.repo.frontier_id());
+        let synced_at = Some(unix_now());
+        ws.record_remote_sync_anchor(
+            remote_key,
+            audit,
+            excision_epoch,
+            latest,
+            frontier,
+            synced_at,
+        );
         Ok(())
     })
+}
+
+/// Record the local workspace's current verified Frontier as the last synced anchor for `remote`.
+pub fn record_push_anchor(ws: &mut KetWorkspaceServer, remote: &str) -> Result<()> {
+    let key = remote_anchor_key(remote);
+    record_pushed_anchor(ws, &key)
 }
 
 /// One-command pull -> algebraic reconcile -> verify -> push loop against a local filesystem remote
@@ -2476,6 +2503,7 @@ pub fn sync_with_retries(
             && ws.goals == remote_inv.goals
             && ws.releases == remote_inv.releases
         {
+            record_pushed_anchor(ws, &remote_key)?;
             total.frontier = ws.repo.frontier_id();
             total.superpositions = ws.repo.active_superpositions.len();
             total.conflicts = ws.repo.active_causal_conflicts.len();
@@ -2615,6 +2643,7 @@ pub fn sync_url_with_options(
             && ws.goals == remote_inv.goals
             && ws.releases == remote_inv.releases
         {
+            record_pushed_anchor(ws, &remote_key)?;
             total.frontier = ws.repo.frontier_id();
             total.superpositions = ws.repo.active_superpositions.len();
             total.conflicts = ws.repo.active_causal_conflicts.len();
@@ -3550,11 +3579,14 @@ fn pull_from_store_locked(
     ws.releases = merged_releases;
     ws.install_synced_history(log, repo);
     ws.refresh_plugins()?;
+    let synced_frontier = Some(ws.repo.frontier_id());
     ws.record_remote_sync_anchor(
         remote_key,
         inventory.audit.clone(),
         inventory.excision_epoch,
         inventory.latest.clone(),
+        synced_frontier,
+        Some(unix_now()),
     );
 
     if is_diverged {

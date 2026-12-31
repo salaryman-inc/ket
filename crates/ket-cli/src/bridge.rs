@@ -231,8 +231,14 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             remote,
             auth,
         } => {
-            let auth = auth.resolve_for(&remote)?;
-            let stats = remote::push_target(&workspace.open()?, &remote, auth.as_ref())?;
+            let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
+            let stats = remote::push_target(&ws, &remote_target, auth.as_ref())?;
+            let _ = remote::record_push_anchor(&mut ws, &remote_target);
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?
@@ -245,10 +251,14 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             trusted_keys,
             trusted_cas,
         } => {
-            let auth = auth.resolve_for(&remote)?;
             let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
             load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-            let stats = remote::pull_target(&mut ws, &remote, auth.as_ref())?;
+            let stats = remote::pull_target(&mut ws, &remote_target, auth.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?
