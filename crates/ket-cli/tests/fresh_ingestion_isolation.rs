@@ -8,8 +8,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -425,6 +423,9 @@ fn child_environment_contains_no_inherited_parent_credentials() {
 #[test]
 fn cancellation_terminates_and_reaps_child_and_descendant_process_group() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     let repo = FreshRepo::new_python();
     let script_dir = tempfile::tempdir().unwrap();
     let pid_file = script_dir.path().join("grandchild.pid");
