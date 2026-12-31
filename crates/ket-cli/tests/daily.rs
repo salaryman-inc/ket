@@ -76,8 +76,12 @@ fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
     descriptor["token"] = json!("wrong");
     fs::write(&path, descriptor.to_string()).unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
-    assert!(fails(root, &["land"]).contains("401"));
-    assert!(fails(root, &["sync"]).contains("401"));
+    for command in ["land", "sync"] {
+        let output = invoke(root, &[command, "--json"]);
+        assert_eq!(output.status.code(), Some(6), "{command}: {output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "E_PERMISSION_DENIED", "{command}");
+    }
     assert!(server(root).log.entries.is_empty());
     fs::write(&path, original).unwrap();
     assert!(!root.join(".ket/human-key.json").exists());
