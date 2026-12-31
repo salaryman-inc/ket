@@ -67,6 +67,8 @@ struct Start {
     unsafe_unsandboxed_witnesses: bool,
 }
 
+const OWNER_TRANSITION_GRACE: Duration = Duration::from_millis(250);
+
 fn context() -> Result<(PathBuf, PathBuf), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     if cwd.join(".ket/daemon.lock").is_file() {
@@ -77,35 +79,61 @@ fn context() -> Result<(PathBuf, PathBuf), String> {
     Ok((src, root))
 }
 
-pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
-    let start_lock_path = root.join(".ket/daemon.start.lock");
-    match File::options().read(true).open(&start_lock_path) {
-        Ok(start_lock) => {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            loop {
-                match start_lock.try_lock_shared() {
-                    Ok(()) => break,
-                    Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(std::fs::TryLockError::WouldBlock) => {
-                        return Err(
-                            "Local Ket daemon is currently starting for this workspace; retry once startup completes or run 'ket daemon status'."
-                                .into(),
-                        );
-                    }
-                    Err(e) => return Err(format!("Check daemon.start.lock: {e}")),
+fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
+    let start_lock = dir.join("daemon.start.lock");
+    if !start_lock.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let file = match File::options().read(true).write(true).open(&start_lock) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Inspect daemon startup lock: {e}")),
+    };
+    let deadline = Instant::now() + OWNER_TRANSITION_GRACE;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(
+                        "Workspace daemon is starting up; wait for startup to finish or run `ket daemon status` and retry."
+                            .into(),
+                    );
                 }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("Check daemon startup lock: {e}"));
             }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Open daemon.start.lock: {e}")),
     }
+}
 
-    let Some(client) = DaemonClient::discover(root)? else {
+/// Discover an active workspace daemon without implicitly starting one.
+///
+/// Returns `Ok(None)` when no daemon owns the store, `Ok(Some(client))` when
+/// an active owner holds `.ket/daemon.lock` and passes health checks, and an
+/// actionable error when a daemon is mid-startup, shutting down, or unhealthy.
+pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
+    let dir = root.join(".ket");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    wait_for_start_lock(&dir)?;
+    let Some(client) = DaemonClient::discover(root).map_err(|err| {
+        format!(
+            "Active workspace daemon registration is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry."
+        )
+    })?
+    else {
         return Ok(None);
     };
-    client.ping()?;
+    client.ping().map_err(|err| {
+        format!(
+            "Active workspace daemon at {} is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry.",
+            client.addr()
+        )
+    })?;
     Ok(Some(client))
 }
 
@@ -114,11 +142,6 @@ pub(super) fn ensure(src: &Path, root: &Path) -> Result<Option<DaemonClient>, St
         return DaemonClient::discover(root);
     }
     background(src, root, None).map(Some)
-}
-
-pub(super) fn local() -> Result<DaemonClient, String> {
-    let (src, root) = context()?;
-    ensure(&src, &root)?.ok_or_else(|| "Run ket init first".into())
 }
 
 /// Windows must inherit only the log and null handles. Inheriting the caller's

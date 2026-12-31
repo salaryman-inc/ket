@@ -6270,6 +6270,10 @@ impl KetWorkspaceServer {
             fresh.narrative = std::mem::take(&mut self.narrative);
             fresh.security = self.security.clone();
             fresh.commit_retry_policy = self.commit_retry_policy;
+            fresh.unsafe_unsandboxed_witnesses = self.unsafe_unsandboxed_witnesses;
+            if self.cache_budgets != fresh.cache_budgets {
+                fresh.set_cache_budgets(self.cache_budgets);
+            }
             if !self.patch_catalog_needs_log_hydration.get() {
                 fresh.ensure_patch_catalog_hydrated()?;
             }

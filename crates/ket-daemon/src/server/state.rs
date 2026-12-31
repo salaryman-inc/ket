@@ -27,7 +27,7 @@ use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
@@ -1916,9 +1916,20 @@ fn configured_max_concurrent_reads() -> usize {
         .clamp(1, 256)
 }
 
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn cancelled_rpc_response(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": { "code": -32800, "message": "Request cancelled" }
+    })
+}
+
 impl Dispatcher {
-    #[cfg(test)]
-    pub(super) fn new(
+    pub(super) fn new_foreground(
         workspace: Arc<Mutex<KetWorkspaceServer>>,
         event_replay_capacity: usize,
     ) -> Result<Self, String> {
@@ -1934,6 +1945,14 @@ impl Dispatcher {
             clock,
             None,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        event_replay_capacity: usize,
+    ) -> Result<Self, String> {
+        Self::new_foreground(workspace, event_replay_capacity)
     }
 
     pub(super) fn new_with_lifecycle(
@@ -2864,15 +2883,27 @@ impl Dispatcher {
     /// Execute dry-run `ket_check` with compiler/witness verification completely outside
     /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
     pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
-        self.check_timed(args, true).await.map(|(val, _)| val)
+        self.check_timed(args, true, None).await.map(|(val, _)| val)
     }
 
-    async fn check_timed(self: &Arc<Self>, args: Value, ui_preview: bool) -> Result<(Value, PhaseTimings), String> {
+    async fn check_timed(
+        self: &Arc<Self>,
+        args: Value,
+        ui_preview: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
+        if is_cancelled(cancel.as_ref()) {
+            return Err("Request cancelled".into());
+        }
         let active = self.ensure_active().await?;
         let mut timings = PhaseTimings::default();
         let state = self.clone();
+        let cancel_prep = cancel.clone();
         let (prepared, prep_timings) = tokio::task::spawn_blocking(move || {
+            if is_cancelled(cancel_prep.as_ref()) {
+                return Err("Request cancelled".into());
+            }
             let mut t = PhaseTimings::default();
             let q_start = Instant::now();
             let (mut ws, recovered) = active.lock_workspace_recovered()?;
@@ -2884,6 +2915,9 @@ impl Dispatcher {
                 let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                 t.snapshot_publish_us += pub_us;
                 t.storage_us += pub_us;
+            }
+            if is_cancelled(cancel_prep.as_ref()) {
+                return Err("Request cancelled".into());
             }
             let p_start = Instant::now();
             let prep = if ui_preview {
@@ -2897,6 +2931,9 @@ impl Dispatcher {
         .await
         .map_err(|e| format!("Workspace check preparation failed: {e}"))??;
         timings.add_assign(&prep_timings);
+        if is_cancelled(cancel.as_ref()) {
+            return Err("Request cancelled".into());
+        }
         match prepared {
             PreparedCheck::Immediate(val) => Ok((val, timings)),
             PreparedCheck::NeedsVerification(job) => {
@@ -2905,6 +2942,9 @@ impl Dispatcher {
                     .await
                     .map_err(|e| format!("Workspace check verification failed: {e}"))?;
                 timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+                if is_cancelled(cancel.as_ref()) {
+                    return Err("Request cancelled".into());
+                }
                 Ok((res, timings))
             }
         }
@@ -3069,9 +3109,13 @@ impl Dispatcher {
     async fn rpc_with_detached_verification(
         self: &Arc<Self>,
         req: Value,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
         let mut timings = PhaseTimings::default();
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), timings));
+        }
         let name = req["params"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -3090,6 +3134,9 @@ impl Dispatcher {
         let mut retry_policy;
 
         loop {
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
             let attempt_start = Instant::now();
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
@@ -3125,12 +3172,20 @@ impl Dispatcher {
             timings.add_assign(&prep_t);
             retry_policy = ws_policy;
             initial_frontier.get_or_insert(prep_frontier);
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
 
             let Some(job) = maybe_job else {
                 let state = self.clone();
+                let cancel_write = cancel.clone();
+                let req_for_write = req.clone();
                 let (resp, wt) = self
                     .write_timed(move |ws| {
-                        Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                        if is_cancelled(cancel_write.as_ref()) {
+                            return Ok(cancelled_rpc_response(&req_for_write));
+                        }
+                        Ok(handle_json_rpc(&req_for_write, &state.tools, |tool, tool_args| {
                             ws.call_tool(tool, tool_args)
                         }))
                     })
@@ -3147,16 +3202,26 @@ impl Dispatcher {
                 .await
                 .map_err(|e| format!("Detached verification task failed: {e}"))?;
             timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
 
             let q_start = Instant::now();
             let permit = self.writer.clone().lock_owned().await;
             let async_q_us = q_start.elapsed().as_secs_f64() * 1e6;
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
             let state = self.clone();
             let req_for_commit = req.clone();
+            let cancel_commit = cancel.clone();
             let (committed, seen_frontier, commit_t) = tokio::task::spawn_blocking(
                 move || -> Result<(Option<Value>, String, PhaseTimings), String> {
                     let _permit = permit;
                     let mut t = PhaseTimings::default();
+                    if is_cancelled(cancel_commit.as_ref()) {
+                        return Ok((Some(cancelled_rpc_response(&req_for_commit)), preverified.snapshot.frontier_id, t));
+                    }
                     let l_start = Instant::now();
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
@@ -3167,6 +3232,9 @@ impl Dispatcher {
                         let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                         t.snapshot_publish_us += pub_us;
                         t.storage_us += pub_us;
+                    }
+                    if is_cancelled(cancel_commit.as_ref()) {
+                        return Ok((Some(cancelled_rpc_response(&req_for_commit)), ws.repo.frontier_id(), t));
                     }
                     if !ws.matches_preverified(&preverified) {
                         return Ok((None, ws.repo.frontier_id(), t));
@@ -3228,6 +3296,9 @@ impl Dispatcher {
                 .map_err(|e| format!("RPC contention backoff failed: {e}"))?;
         }
 
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), timings));
+        }
         let contention = crate::workspace::CommitContention {
             attempts: attempt,
             retries_exhausted: retry_policy.max_retries,
@@ -3249,13 +3320,26 @@ impl Dispatcher {
     }
 
     pub(super) async fn rpc(self: &Arc<Self>, req: Value) -> Result<Value, String> {
-        self.rpc_timed(req).await.map(|(resp, _)| resp)
+        self.rpc_timed_cancellable(req, None)
+            .await
+            .map(|(resp, _)| resp)
     }
 
     pub(super) async fn rpc_timed(
         self: &Arc<Self>,
         req: Value,
     ) -> Result<(Value, PhaseTimings), String> {
+        self.rpc_timed_cancellable(req, None).await
+    }
+
+    pub(super) async fn rpc_timed_cancellable(
+        self: &Arc<Self>,
+        req: Value,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(Value, PhaseTimings), String> {
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), PhaseTimings::default()));
+        }
         if matches!(
             req["method"].as_str(),
             Some("resources/list" | "resources/templates/list" | "resources/read")
@@ -3492,8 +3576,11 @@ impl Dispatcher {
                 ));
             }
             let args = req["params"]["arguments"].clone();
-            let (check_result, mut timings) = match self.check_timed(args, false).await {
+            let (check_result, mut timings) = match self.check_timed(args, false, cancel.clone()).await {
                 Ok((val, t)) => (Ok(val), t),
+                Err(err) if err == "Request cancelled" && is_cancelled(cancel.as_ref()) => {
+                    return Ok((cancelled_rpc_response(&req), PhaseTimings::default()));
+                }
                 Err(err) => (Err(err), PhaseTimings::default()),
             };
             let ser_start = Instant::now();
@@ -3529,11 +3616,15 @@ impl Dispatcher {
         ) && req["params"]["arguments"]["prepareOnly"].as_bool() != Some(true)
             && req["params"]["arguments"]["reconcileOnly"].as_bool() != Some(true)
         {
-            return self.rpc_with_detached_verification(req).await;
+            return self.rpc_with_detached_verification(req, cancel).await;
         }
         let state = self.clone();
+        let req_for_write = req.clone();
         self.write_timed(move |ws| {
-            Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+            if is_cancelled(cancel.as_ref()) {
+                return Ok(cancelled_rpc_response(&req_for_write));
+            }
+            Ok(handle_json_rpc(&req_for_write, &state.tools, |tool, tool_args| {
                 ws.call_tool(tool, tool_args)
             }))
         })
