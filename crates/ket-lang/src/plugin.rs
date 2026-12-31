@@ -796,7 +796,9 @@ fn build_minimal_bind_subgraph(
         }
     }
 
-    SemanticGraph::new(selected.into_values())
+    let mut subgraph = SemanticGraph::new(selected.into_values());
+    subgraph.copy_tombstones_from(graph);
+    subgraph
 }
 
 fn plan_staged_parse_chunks(

@@ -1141,7 +1141,7 @@ mod tests {
             json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function f() { return 1; }" }),
             &key_a,
         );
-        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["status"], "queued", "{queued}");
 
         let immediate = signed_call(
             &mut ws,
@@ -1149,7 +1149,7 @@ mod tests {
             json!({ "actorId": "b", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
             &key_b,
         );
-        assert_eq!(immediate["status"], "collapsed");
+        assert_eq!(immediate["status"], "collapsed", "{immediate}");
         assert_eq!(ws.log.entries.len(), 2);
         drop(ws);
 
@@ -1167,6 +1167,69 @@ mod tests {
             .body
             .contains("return 1"));
         assert!(reopened.resolve_symbol_alias("g").is_some());
+    }
+
+    #[test]
+    fn interleaved_workspace_add_node_does_not_invalidate_prepared_signature() {
+        let src_a = tempfile::tempdir().unwrap();
+        let store_a = tempfile::tempdir().unwrap();
+        let src_b = tempfile::tempdir().unwrap();
+        let store_b = tempfile::tempdir().unwrap();
+        fs::write(src_a.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+        fs::write(src_b.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws_a = KetWorkspaceServer::new(
+            src_a.path(),
+            Some(store_a.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let mut ws_b = KetWorkspaceServer::new(
+            src_b.path(),
+            Some(store_b.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws_a);
+        attach_oxc_fallback_if_no_tsc(&mut ws_b);
+
+        let key_a = ActorKeyPair::generate("a").unwrap();
+        let key_b = ActorKeyPair::generate("b").unwrap();
+        ws_a.register_public_key_agent("a", &key_a.public_key_b64, CapabilityPolicy::default());
+        ws_b.register_public_key_agent("b", &key_b.public_key_b64, CapabilityPolicy::default());
+
+        let mut b_args = json!({
+            "actorId": "b",
+            "module": "m",
+            "symbol": "g",
+            "code": "export function g() { return 2; }",
+            "prepareOnly": true
+        });
+        let prep_b = ws_b.call_tool("ket_land", &b_args).unwrap();
+        assert_eq!(prep_b["ok"], true, "{prep_b}");
+        let mut patch_b: ket_core::CausalPatch =
+            serde_json::from_value(prep_b["unsignedPatch"].clone()).unwrap();
+        let sig_b = ket_crypto::sign_patch(&mut patch_b, &key_b).unwrap();
+
+        let landed_a = signed_call(
+            &mut ws_a,
+            "ket_land",
+            json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 1; }" }),
+            &key_a,
+        );
+        assert_eq!(landed_a["status"], "collapsed", "{landed_a}");
+        let updated_a = signed_call(
+            &mut ws_a,
+            "ket_land",
+            json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 3; }" }),
+            &key_a,
+        );
+        assert_eq!(updated_a["status"], "collapsed", "{updated_a}");
+
+        b_args["prepareOnly"] = json!(false);
+        b_args["clientSignature"] = json!(sig_b);
+        let landed_b = ws_b.call_tool("ket_land", &b_args).unwrap();
+        assert_eq!(landed_b["status"], "collapsed", "{landed_b}");
     }
 
     #[test]

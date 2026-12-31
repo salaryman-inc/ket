@@ -890,16 +890,30 @@ fn dispatch_value(
         }
         "plugin/bind_edit" => {
             if p["nodes"].is_array() {
-                *context = Some(SemanticGraph::new(decode::<Vec<SemanticNode>>(
-                    &p["nodes"],
-                )?));
+                let mut g = SemanticGraph::new(decode::<Vec<SemanticNode>>(&p["nodes"])?);
+                if p["tombstones"].is_array() {
+                    for id in decode::<Vec<String>>(&p["tombstones"])? {
+                        g.mark_tombstone(&id);
+                    }
+                }
+                *context = Some(g);
             } else {
                 let g = context.as_mut().ok_or("Missing initial bind snapshot")?;
                 for id in decode::<Vec<String>>(&p["remove"])? {
-                    g.remove_node(&id);
+                    g.evict_node(&id);
                 }
                 for node in decode::<Vec<SemanticNode>>(&p["upsert"])? {
                     g.upsert_node(node);
+                }
+                if p["removeTombstones"].is_array() {
+                    for id in decode::<Vec<String>>(&p["removeTombstones"])? {
+                        g.clear_tombstone(&id);
+                    }
+                }
+                if p["addTombstones"].is_array() {
+                    for id in decode::<Vec<String>>(&p["addTombstones"])? {
+                        g.mark_tombstone(&id);
+                    }
                 }
             }
             let r = adapter.bind_edit(
