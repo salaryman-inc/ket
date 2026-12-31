@@ -1061,3 +1061,6 @@ fn web_ui_proposal_approval_binds_target_track_and_prevents_staging_to_prod_inte
 
 #[path = "web_ui/media.rs"]
 mod media;
+
+#[path = "web_ui/resource_summaries.rs"]
+mod resource_summaries;

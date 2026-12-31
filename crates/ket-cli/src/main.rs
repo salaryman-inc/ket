@@ -1018,15 +1018,15 @@ fn land_via_active_daemon(
 }
 
 fn prepare_warm_remote_sync_credentials(
-    ctx: &DaemonWorkspaceContext,
+    trust_ctx: &ket_daemon::remote::RemoteSyncTrustContext,
     resolved_remote: &str,
     raw_auth: Option<ket_daemon::remote::RemoteAuth>,
 ) -> Result<(Option<DaemonRemoteAuth>, Option<ket_crypto::ActorKeyPair>), String> {
     let Some(raw) = raw_auth else {
         let signer = if std::env::var_os("KET_SIGNING_KEY").is_some() {
-            Some(daily::local_signer_from_context(ctx)?)
+            Some(trust_ctx.local_signer()?)
         } else {
-            daily::local_signer_from_context(ctx).ok()
+            trust_ctx.local_signer().ok()
         };
         return Ok((None, signer));
     };
@@ -1051,7 +1051,7 @@ fn prepare_warm_remote_sync_credentials(
             }
             Some(cert_key)
         } else if ket_daemon::remote::is_http_remote(resolved_remote) {
-            match daily::local_signer_from_context(ctx) {
+            match trust_ctx.local_signer() {
                 Ok(local) if local.public_key_b64 == cert.subject_public_key_b64 => Some(local),
                 _ => {
                     return Err(
@@ -1061,12 +1061,12 @@ fn prepare_warm_remote_sync_credentials(
                 }
             }
         } else {
-            Some(daily::local_signer_from_context(ctx)?)
+            Some(trust_ctx.local_signer()?)
         }
     } else if std::env::var_os("KET_SIGNING_KEY").is_some() {
-        Some(daily::local_signer_from_context(ctx)?)
+        Some(trust_ctx.local_signer()?)
     } else {
-        daily::local_signer_from_context(ctx).ok()
+        trust_ctx.local_signer().ok()
     };
     Ok((Some(daemon_auth), signer))
 }
@@ -1112,6 +1112,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
     let mut prechecked_client: Option<(PathBuf, Option<DaemonClient>)> = None;
     let mut prechecked_ctx: Option<DaemonWorkspaceContext> = None;
     let mut prechecked_revision: Option<String> = None;
+    let mut bare_origin_daemon_url: Option<String> = None;
 
     if bare_sync {
         let (src, st, _, _) = daily::resolve_workspace_context(None, store.clone())?;
@@ -1120,7 +1121,8 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         if let Some(ref c) = client {
             let ctx = c.workspace_context()?;
             if let Some(origin_url) = ctx.remotes.get("origin") {
-                effective_remote = Some(origin_url.clone());
+                bare_origin_daemon_url = Some(origin_url.clone());
+                effective_remote = Some("origin".to_string());
             }
             prechecked_revision = Some(ctx.revision.clone());
             prechecked_ctx = Some(ctx);
@@ -1161,21 +1163,33 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         let (stats, lens_sync) = if let Some(ref client) = client {
             let (parsed_keys, parsed_cas) =
                 bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
+            let trust_ctx = ket_daemon::remote::RemoteSyncTrustContext::load_readonly(
+                store_root,
+                &parsed_keys,
+                &parsed_cas,
+            )?;
             let ctx = match cached_ctx {
                 Some(ctx) => ctx,
                 None => client.workspace_context()?,
             };
-            let resolved_remote = if ket_daemon::remote::is_http_remote(&remote_target) {
-                remote_target
-            } else {
-                ctx.remotes
-                    .get(&remote_target)
-                    .cloned()
-                    .unwrap_or(remote_target)
-            };
+            if ctx.workspace_id != trust_ctx.workspace_id {
+                return Err(format!(
+                    "Active daemon workspaceId '{}' does not match local workspace '{}'",
+                    ctx.workspace_id, trust_ctx.workspace_id
+                ));
+            }
+            let resolved_remote = trust_ctx.resolve_remote(&remote_target);
+            if let Some(ref daemon_origin) = bare_origin_daemon_url {
+                if trust_ctx.remotes.get("origin") != Some(daemon_origin) {
+                    return Err(
+                        "Active daemon origin remote disagrees with authenticated local workspace config"
+                            .into(),
+                    );
+                }
+            }
             let raw_auth = auth.resolve_for(&resolved_remote)?;
             let (daemon_auth, client_signer_key) =
-                prepare_warm_remote_sync_credentials(&ctx, &resolved_remote, raw_auth)?;
+                prepare_warm_remote_sync_credentials(&trust_ctx, &resolved_remote, raw_auth)?;
             let (signer_public_key, signer_callback, _callback_guard) =
                 if let Some(signer_key) = client_signer_key {
                     let pub_key = signer_key.public_only();
@@ -1183,7 +1197,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                         signer_key,
                         daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
                         &resolved_remote,
-                        ctx.workspace_id,
+                        trust_ctx,
                     )?;
                     let desc = server.descriptor();
                     (Some(pub_key), Some(desc), Some(server))
