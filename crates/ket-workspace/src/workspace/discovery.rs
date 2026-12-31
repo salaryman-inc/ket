@@ -20,6 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const MAX_EXPLORE_LIMIT: usize = 1000;
+/// Maximum total graph node count for which a default `ket_status` call inlines the `nodes`
+/// and `testWitnesses` arrays for small-workspace backwards compatibility.
+pub const DEFAULT_STATUS_INLINE_NODE_THRESHOLD: usize = 256;
+/// Default page size used by `ket_status` when node pagination is requested without `limit`.
+pub const DEFAULT_STATUS_NODE_LIMIT: usize = 100;
+/// Maximum page size allowed for paginated `ket_status` responses.
+pub const MAX_STATUS_NODE_LIMIT: usize = MAX_EXPLORE_LIMIT;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
 const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_REGEX_PATTERN_LEN: usize = 1024;
@@ -642,6 +649,598 @@ fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
     }
 }
 
+/// Returns `true` when `args` specifies any `ket_status` mode, pagination, or rendering option
+/// that differs from the cached default anonymous status response.
+pub fn has_status_options(args: &Value) -> bool {
+    !args["summaryOnly"].is_null()
+        || !args["includeNodes"].is_null()
+        || !args["limit"].is_null()
+        || !args["cursor"].is_null()
+        || args["raw"].as_bool().unwrap_or(false)
+}
+
+/// Borrowed workspace state for bounded, capability-filtered `ket_status` evaluation.
+#[derive(Debug)]
+pub struct DirectStatusInput<'a> {
+    pub frontier: &'a str,
+    pub graph: &'a SemanticGraph,
+    pub pending_patch_ids: &'a [String],
+    pub quarantined_patches: &'a Value,
+    pub active_superpositions: &'a [SuperpositionNode],
+    pub active_causal_conflicts: &'a [CausalConflict],
+    pub log_integrity: &'a Value,
+    pub finality: &'a FinalityController,
+    pub secret_audit: Option<&'a Value>,
+    pub registered_witnesses: RegisteredWitnesses<'a>,
+    pub discovered_witnesses: Option<&'a DiscoveredWitnessIndex>,
+}
+
+enum StatusMode {
+    Summary,
+    Paginated { offset: usize, page_limit: usize },
+    InlineSmall,
+}
+
+struct StatusVisibilitySummary {
+    all_modules: Vec<String>,
+    visible_node_count: usize,
+    visible_module_count: usize,
+    visible_asset_count: usize,
+    any_node_denied: bool,
+    acl_filtered: bool,
+    special_denied_by_module: BTreeMap<String, BTreeSet<NodeId>>,
+    special_allowed_by_module: BTreeMap<String, Vec<Arc<SemanticNodeMeta>>>,
+}
+
+fn parse_optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn resolve_status_mode(total_graph_nodes: usize, args: &Value) -> Result<StatusMode, String> {
+    let summary_only = parse_optional_bool(args, "summaryOnly")?;
+    let include_nodes = parse_optional_bool(args, "includeNodes")?;
+    let limit = parse_positive_limit(args, MAX_STATUS_NODE_LIMIT)?;
+    let cursor = parse_cursor(args)?;
+
+    if summary_only == Some(true)
+        && (include_nodes == Some(true) || limit.is_some() || cursor.is_some())
+    {
+        return Err(
+            "summaryOnly: true cannot be combined with includeNodes, limit, or cursor".to_string(),
+        );
+    }
+    if include_nodes == Some(false) && (limit.is_some() || cursor.is_some()) {
+        return Err("includeNodes: false cannot be combined with limit or cursor".to_string());
+    }
+
+    if summary_only == Some(true) || include_nodes == Some(false) {
+        return Ok(StatusMode::Summary);
+    }
+    let explicit_nodes = include_nodes == Some(true)
+        || limit.is_some()
+        || cursor.is_some()
+        || (summary_only == Some(false)
+            && total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD);
+    if explicit_nodes {
+        return Ok(StatusMode::Paginated {
+            offset: cursor.unwrap_or(0),
+            page_limit: limit.unwrap_or(DEFAULT_STATUS_NODE_LIMIT),
+        });
+    }
+    if total_graph_nodes > DEFAULT_STATUS_INLINE_NODE_THRESHOLD {
+        Ok(StatusMode::Summary)
+    } else {
+        Ok(StatusMode::InlineSmall)
+    }
+}
+
+fn compute_status_visibility_summary(
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> StatusVisibilitySummary {
+    let mut special_ids = graph.restricted_node_ids();
+    special_ids.extend(graph.secret_node_ids());
+
+    let mut special_denied_by_module: BTreeMap<String, BTreeSet<NodeId>> = BTreeMap::new();
+    let mut special_allowed_by_module: BTreeMap<String, Vec<Arc<SemanticNodeMeta>>> =
+        BTreeMap::new();
+    let mut total_special_denied = 0usize;
+    let mut any_node_denied = false;
+    let mut acl_filtered = false;
+
+    for id in special_ids {
+        let Some(meta) = graph.get_node_meta(&id) else {
+            continue;
+        };
+        let access = classify_node_meta_read_access(&meta, policy);
+        if access == NodeReadAccess::Denied {
+            any_node_denied = true;
+            if policy.is_some() {
+                acl_filtered = true;
+            }
+            total_special_denied += 1;
+            special_denied_by_module
+                .entry(meta.module.to_string())
+                .or_default()
+                .insert(id);
+        } else {
+            special_allowed_by_module
+                .entry(meta.module.to_string())
+                .or_default()
+                .push(meta);
+        }
+    }
+
+    let all_modules = graph.get_modules();
+    let allows_all_modules = policy.is_none_or(|p| p.allowed_read_modules.iter().any(|m| m == "*"));
+
+    let (visible_node_count, visible_module_count, visible_asset_count) = if allows_all_modules {
+        let visible_nodes = graph.nodes.len().saturating_sub(total_special_denied);
+        let visible_assets = if all_modules
+            .binary_search_by(|m| m.as_str().cmp("__assets__"))
+            .is_ok()
+        {
+            let total_assets = graph.module_node_count("__assets__");
+            let denied_assets = special_denied_by_module
+                .get("__assets__")
+                .map_or(0, BTreeSet::len);
+            total_assets.saturating_sub(denied_assets)
+        } else {
+            0
+        };
+        let mut visible_modules = 0usize;
+        for module in &all_modules {
+            if module == "__assets__" {
+                continue;
+            }
+            if let Some(denied) = special_denied_by_module.get(module) {
+                if graph.module_node_count(module) > denied.len() {
+                    visible_modules += 1;
+                }
+            } else {
+                visible_modules += 1;
+            }
+        }
+        (visible_nodes, visible_modules, visible_assets)
+    } else if let Some(pol) = policy {
+        let mut visible_nodes = 0usize;
+        let mut visible_modules = 0usize;
+        let mut visible_assets = 0usize;
+        for module in &all_modules {
+            if pol.allows_read_module(module) {
+                let total_in_mod = graph.module_node_count(module);
+                let denied_in_mod = special_denied_by_module
+                    .get(module)
+                    .map_or(0, BTreeSet::len);
+                let visible_in_mod = total_in_mod.saturating_sub(denied_in_mod);
+                visible_nodes += visible_in_mod;
+                if module == "__assets__" {
+                    visible_assets = visible_in_mod;
+                } else if visible_in_mod > 0 {
+                    visible_modules += 1;
+                }
+            } else {
+                let allowed_special = special_allowed_by_module
+                    .get(module)
+                    .map_or(0, Vec::len);
+                visible_nodes += allowed_special;
+                if module == "__assets__" {
+                    visible_assets = allowed_special;
+                } else if allowed_special > 0 {
+                    visible_modules += 1;
+                }
+                if allowed_special == 0 || graph.module_node_count(module) > allowed_special {
+                    any_node_denied = true;
+                    acl_filtered = true;
+                }
+            }
+        }
+        (visible_nodes, visible_modules, visible_assets)
+    } else {
+        (0, 0, 0)
+    };
+
+    StatusVisibilitySummary {
+        all_modules,
+        visible_node_count,
+        visible_module_count,
+        visible_asset_count,
+        any_node_denied,
+        acl_filtered,
+        special_denied_by_module,
+        special_allowed_by_module,
+    }
+}
+
+fn collect_status_node_page(
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    vis: &StatusVisibilitySummary,
+    offset: usize,
+    page_limit: usize,
+) -> Vec<Value> {
+    if page_limit == 0 || offset >= vis.visible_node_count {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(page_limit.min(vis.visible_node_count - offset));
+    let mut skipped = 0usize;
+
+    for module in &vis.all_modules {
+        if out.len() >= page_limit {
+            break;
+        }
+        let module_allowed = policy.is_none_or(|p| p.allows_read_module(module));
+        if module_allowed {
+            let denied = vis.special_denied_by_module.get(module);
+            let denied_len = denied.map_or(0, BTreeSet::len);
+            let mod_count = graph.module_node_count(module);
+            let visible_in_mod = mod_count.saturating_sub(denied_len);
+            if skipped.saturating_add(visible_in_mod) <= offset {
+                skipped += visible_in_mod;
+                continue;
+            }
+            let local_offset = offset.saturating_sub(skipped);
+            skipped += visible_in_mod;
+            let ids = graph.get_node_ids_by_module(module);
+            let mut seen_visible = 0usize;
+            for id in ids {
+                if denied.is_some_and(|set| set.contains(&id)) {
+                    continue;
+                }
+                if seen_visible < local_offset {
+                    seen_visible += 1;
+                    continue;
+                }
+                if let Some(meta) = graph.get_node_meta(&id) {
+                    let access = classify_node_meta_read_access(&meta, policy);
+                    if access != NodeReadAccess::Denied {
+                        out.push(node_explore_entry_meta(&meta, access));
+                        if out.len() >= page_limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if let Some(allowed_metas) = vis.special_allowed_by_module.get(module) {
+            let visible_in_mod = allowed_metas.len();
+            if skipped.saturating_add(visible_in_mod) <= offset {
+                skipped += visible_in_mod;
+                continue;
+            }
+            let local_offset = offset.saturating_sub(skipped);
+            skipped += visible_in_mod;
+            for meta in allowed_metas.iter().skip(local_offset) {
+                let access = classify_node_meta_read_access(meta, policy);
+                if access != NodeReadAccess::Denied {
+                    out.push(node_explore_entry_meta(meta, access));
+                    if out.len() >= page_limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn filter_secret_audit(
+    secret_audit: Option<&Value>,
+    policy: Option<&CapabilityPolicy>,
+) -> (Value, bool) {
+    let Some(raw) = secret_audit else {
+        return (Value::Null, false);
+    };
+    let Some(pol) = policy else {
+        return (raw.clone(), false);
+    };
+    let mut out = raw.clone();
+    let mut filtered = false;
+    if let Some(audit) = out.as_object_mut() {
+        for key in ["scopes", "secrets", "needsRotation", "lifecycle"] {
+            if let Some(arr) = audit.get_mut(key).and_then(Value::as_array_mut) {
+                let before = arr.len();
+                arr.retain(|item| {
+                    item["scopeId"]
+                        .as_str()
+                        .is_some_and(|scope| pol.allows_secret_scope(scope))
+                });
+                if arr.len() != before {
+                    filtered = true;
+                }
+            }
+        }
+    }
+    (out, filtered)
+}
+
+fn collect_visible_registered_witnesses(
+    registered: RegisteredWitnesses<'_>,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> (Vec<Value>, bool) {
+    let need_check = policy.is_some() || graph.has_restricted_nodes();
+    let mut out = Vec::new();
+    let mut acl_filtered = false;
+
+    let mut push_if_visible = |id: &str, description: &str, targets: &[NodeId]| {
+        if need_check {
+            let denied = targets.iter().any(|tid| {
+                graph.get_node_meta(tid).is_some_and(|n| {
+                    classify_node_meta_read_access(&n, policy) == NodeReadAccess::Denied
+                })
+            });
+            if denied {
+                if policy.is_some() {
+                    acl_filtered = true;
+                }
+                return;
+            }
+        }
+        out.push(json!({
+            "id": id,
+            "description": description,
+            "targetNodes": targets,
+        }));
+    };
+
+    match registered {
+        RegisteredWitnesses::Index(idx) => {
+            for w in idx {
+                push_if_visible(&w.id, &w.description, &w.target_nodes);
+            }
+        }
+        RegisteredWitnesses::Summaries(summaries) => {
+            for w in summaries {
+                push_if_visible(&w.id, &w.description, &w.target_nodes);
+            }
+        }
+    }
+    (out, acl_filtered)
+}
+
+fn collect_visible_test_witnesses_inline(
+    discovered: Option<&DiscoveredWitnessIndex>,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+) -> (Vec<Value>, bool) {
+    let Some(disc) = discovered else {
+        return (Vec::new(), false);
+    };
+    let mut witnesses = disc.expand_status_json(graph);
+    let mut acl_filtered = false;
+    if policy.is_some() || graph.has_restricted_nodes() {
+        let before = witnesses.len();
+        witnesses.retain(|w| {
+            let targets = w["targetNodes"].as_array();
+            targets.is_none_or(|ts| {
+                !ts.iter().any(|tid| {
+                    tid.as_str().is_some_and(|nid| {
+                        graph.get_node_meta(nid).is_some_and(|n| {
+                            classify_node_meta_read_access(&n, policy) == NodeReadAccess::Denied
+                        })
+                    })
+                })
+            })
+        });
+        if witnesses.len() != before && policy.is_some() {
+            acl_filtered = true;
+        }
+    }
+    (witnesses, acl_filtered)
+}
+
+fn count_visible_test_witnesses(
+    discovered: Option<&DiscoveredWitnessIndex>,
+    graph: &SemanticGraph,
+    policy: Option<&CapabilityPolicy>,
+    any_node_denied: bool,
+) -> (usize, bool) {
+    let Some(disc) = discovered else {
+        return (0, false);
+    };
+    let total = disc.suite_count();
+    if total == 0 {
+        return (0, false);
+    }
+    if !any_node_denied {
+        return (total, false);
+    }
+    let (visible, denied_any) = disc.count_visible_suites_meta(
+        graph,
+        None,
+        Some(|n: &SemanticNodeMeta| {
+            classify_node_meta_read_access(n, policy) == NodeReadAccess::Denied
+        }),
+    );
+    (visible, denied_any && policy.is_some())
+}
+
+/// Build a bounded, capability-filtered `ket_status` response.
+///
+/// Workspaces with at most [`DEFAULT_STATUS_INLINE_NODE_THRESHOLD`] total nodes inline `nodes`
+/// and `testWitnesses` by default for small-workspace compatibility unless `summaryOnly: true` or
+/// `includeNodes: false` is supplied. Larger workspaces default to bounded summary mode without
+/// enumerating all node metadata, and support deterministic `limit`/`cursor` pagination matching
+/// `ket_explore`.
+pub fn build_status_response(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let mode = resolve_status_mode(input.graph.nodes.len(), args)?;
+    let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+
+    let vis = compute_status_visibility_summary(input.graph, policy);
+    let mut acl_filtered = vis.acl_filtered;
+
+    let formatted_superpositions = format_superpositions_for_mcp(
+        input.active_superpositions,
+        input.graph,
+        policy,
+        None,
+        Some(input.finality),
+        raw_superpositions,
+    );
+    if formatted_superpositions.len() < input.active_superpositions.len() && policy.is_some() {
+        acl_filtered = true;
+    }
+
+    let active_causal_conflicts: Vec<Value> = input
+        .active_causal_conflicts
+        .iter()
+        .filter(|c| {
+            let allowed = policy.is_none_or(|p| causal_conflict_allowed(c, input.graph, p));
+            if !allowed {
+                acl_filtered = true;
+            }
+            allowed
+        })
+        .map(|c| json!(c))
+        .collect();
+
+    let (secret_audit, audit_filtered) = filter_secret_audit(input.secret_audit, policy);
+    acl_filtered |= audit_filtered;
+
+    let (registered_witnesses, reg_filtered) =
+        collect_visible_registered_witnesses(input.registered_witnesses, input.graph, policy);
+    acl_filtered |= reg_filtered;
+
+    let counterexamples: BTreeMap<&str, &ket_core::CounterexampleTrace> = input
+        .finality
+        .records
+        .iter()
+        .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.as_str(), ce)))
+        .collect();
+
+    let quarantined_patch_count = input.quarantined_patches.as_array().map_or(0, Vec::len);
+    let active_superposition_count = formatted_superpositions.len();
+    let active_causal_conflict_count = active_causal_conflicts.len();
+    let registered_witness_count = registered_witnesses.len();
+
+    let mut out = json!({
+        "ok": true,
+        "frontier": input.frontier,
+        "inlineNodeThreshold": DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+        "nodeCount": vis.visible_node_count,
+        "moduleCount": vis.visible_module_count,
+        "assetCount": vis.visible_asset_count,
+        "pendingPatchCount": input.pending_patch_ids.len(),
+        "pendingPatches": input.pending_patch_ids,
+        "quarantinedPatchCount": quarantined_patch_count,
+        "quarantinedPatches": input.quarantined_patches,
+        "activeSuperpositionCount": active_superposition_count,
+        "activeSuperpositions": formatted_superpositions,
+        "activeCausalConflictCount": active_causal_conflict_count,
+        "activeCausalConflicts": active_causal_conflicts,
+        "totalConflictCount": active_superposition_count + active_causal_conflict_count,
+        "logIntegrity": input.log_integrity,
+        "finalityCount": input.finality.records.len(),
+        "finality": input.finality.records,
+        "counterexamples": counterexamples,
+        "secretAudit": secret_audit,
+        "registeredWitnessCount": registered_witness_count,
+        "registeredWitnesses": registered_witnesses,
+    });
+
+    match mode {
+        StatusMode::Summary => {
+            let (test_witness_count, test_filtered) = count_visible_test_witnesses(
+                input.discovered_witnesses,
+                input.graph,
+                policy,
+                vis.any_node_denied,
+            );
+            acl_filtered |= test_filtered;
+            out["summaryOnly"] = json!(true);
+            out["nodesOmitted"] = json!(vis.visible_node_count > 0);
+            out["testWitnessCount"] = json!(test_witness_count);
+            out["witnessCount"] = json!(registered_witness_count + test_witness_count);
+        }
+        StatusMode::Paginated { offset, page_limit } => {
+            let (test_witness_count, test_filtered) = count_visible_test_witnesses(
+                input.discovered_witnesses,
+                input.graph,
+                policy,
+                vis.any_node_denied,
+            );
+            acl_filtered |= test_filtered;
+            let page_nodes =
+                collect_status_node_page(input.graph, policy, &vis, offset, page_limit);
+            let returned = page_nodes.len();
+            let truncated = offset.saturating_add(returned) < vis.visible_node_count;
+            let next_cursor = truncated.then(|| format!("offset:{}", offset + returned));
+            out["summaryOnly"] = json!(false);
+            out["returnedNodeCount"] = json!(returned);
+            out["totalMatching"] = json!(vis.visible_node_count);
+            out["truncated"] = json!(truncated);
+            out["nextCursor"] = json!(next_cursor);
+            out["nodes"] = Value::Array(page_nodes);
+            out["testWitnessCount"] = json!(test_witness_count);
+            out["witnessCount"] = json!(registered_witness_count + test_witness_count);
+        }
+        StatusMode::InlineSmall => {
+            let (test_witnesses, test_filtered) = collect_visible_test_witnesses_inline(
+                input.discovered_witnesses,
+                input.graph,
+                policy,
+            );
+            acl_filtered |= test_filtered;
+            let test_witness_count = test_witnesses.len();
+            let nodes = collect_status_node_page(
+                input.graph,
+                policy,
+                &vis,
+                0,
+                vis.visible_node_count,
+            );
+            let returned = nodes.len();
+            out["summaryOnly"] = json!(false);
+            out["returnedNodeCount"] = json!(returned);
+            out["totalMatching"] = json!(vis.visible_node_count);
+            out["truncated"] = json!(false);
+            out["nextCursor"] = Value::Null;
+            out["nodes"] = Value::Array(nodes);
+            out["testWitnessCount"] = json!(test_witness_count);
+            out["witnessCount"] = json!(registered_witness_count + test_witness_count);
+            out["testWitnesses"] = Value::Array(test_witnesses);
+        }
+    }
+
+    if acl_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
+/// Build the capability-filtered base payload for unpaginated `ket_explore`.
+///
+/// Returns bounded status metadata plus visible `testWitnesses`; the caller supplies `nodes`.
+pub fn build_explore_base_status(
+    input: &DirectStatusInput<'_>,
+    policy: Option<&CapabilityPolicy>,
+) -> Result<Value, String> {
+    let mut out = build_status_response(input, policy, &json!({ "summaryOnly": true }))?;
+    let (test_witnesses, test_filtered) =
+        collect_visible_test_witnesses_inline(input.discovered_witnesses, input.graph, policy);
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("summaryOnly");
+        obj.remove("nodesOmitted");
+    }
+    out["testWitnessCount"] = json!(test_witnesses.len());
+    out["witnessCount"] = json!(
+        out["registeredWitnessCount"].as_u64().unwrap_or(0) + test_witnesses.len() as u64
+    );
+    out["testWitnesses"] = Value::Array(test_witnesses);
+    if test_filtered {
+        out["filtered"] = json!(true);
+    }
+    Ok(out)
+}
+
 /// Returns `true` when `args` requests filtered, paginated, or summary-only `ket_explore` output
 /// that can be computed directly from the graph without materializing a full `ket_status` payload.
 pub fn has_explore_options(args: &Value) -> bool {
@@ -1106,6 +1705,10 @@ pub fn build_explore_response(
 
     if !has_explore_opts {
         let mut out = base_status;
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("summaryOnly");
+            obj.remove("nodesOmitted");
+        }
         let nodes: Vec<Value> = matching
             .iter()
             .map(|(n, access)| node_explore_entry_meta(n, *access))
