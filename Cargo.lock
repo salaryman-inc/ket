@@ -1608,25 +1608,19 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "hex",
- "hmac 0.12.1",
  "http-body",
  "ket-core",
  "ket-crypto",
  "ket-lang",
+ "ket-workspace",
  "rand_core 0.6.4",
- "regex-automata",
- "semver",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.10.9",
  "subtle",
  "tempfile",
  "tokio",
- "toml",
- "tracing",
  "ureq",
- "url",
 ]
 
 [[package]]
@@ -1839,6 +1833,7 @@ dependencies = [
  "ket-crypto",
  "ket-daemon",
  "ket-lang",
+ "ket-workspace",
  "postgres",
  "rand_core 0.6.4",
  "ring",
@@ -1856,6 +1851,31 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "webpki-roots",
+]
+
+[[package]]
+name = "ket-workspace"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "ket-core",
+ "ket-crypto",
+ "ket-lang",
+ "rand_core 0.6.4",
+ "regex-automata",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "toml",
+ "tracing",
+ "ureq",
+ "url",
 ]
 
 [[package]]

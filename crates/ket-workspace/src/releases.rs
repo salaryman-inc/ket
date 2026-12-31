@@ -416,7 +416,7 @@ pub(crate) fn graph_digest(graph: &SemanticGraph) -> String {
     ket_lang::sha512_hex(format!("ket-merkle-frontier-v1:{}", graph.merkle_root_hex()).as_bytes())
 }
 
-pub(crate) fn discovery(
+pub fn discovery(
     records: &Releases,
     roots: &[ReleaseTrustRoot],
     args: &Value,

@@ -58,7 +58,7 @@ pub struct GoalRecord {
     completion: Option<Completion>,
 }
 
-pub(crate) fn valid(id: &str) -> bool {
+pub fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
         && id
@@ -556,7 +556,7 @@ impl KetWorkspaceServer {
     }
 }
 
-pub(crate) fn add_goals(
+pub fn add_goals(
     result: &mut Value,
     goals: &Value,
     policy: Option<&super::CapabilityPolicy>,

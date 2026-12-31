@@ -729,7 +729,7 @@ pub(crate) fn reconcile_tail_entries_with_sealed(
 
 /// Read combined audit log entries from `.ket/log.klog` (if present) plus `.ket/log.jsonl`
 /// without mutating either file (used by read-only snapshots, daemon replay, and `ket fsck`).
-pub(crate) fn read_combined_log_entries_readonly(ket_dir: &Path) -> Result<Vec<LogEntry>, String> {
+pub fn read_combined_log_entries_readonly(ket_dir: &Path) -> Result<Vec<LogEntry>, String> {
     let sealed = open_optional_log_pack(ket_dir)?;
     let log_path = ket_dir.join("log.jsonl");
     let raw_tail = match fs::read(&log_path) {
