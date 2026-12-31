@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ket.dev/schemas/change-set-v1-vectors.schema.json",
+  "title": "Ket Signed Change-Set v1 Interoperable Test Vector Suite",
+  "description": "Machine-readable specification vectors for ket-change-set-v1 (salaryman-inc/ket#387).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "protocol",
+    "protocolVersion",
+    "mlDsaAlgorithm",
+    "mlDsaContext",
+    "hashAlgorithm",
+    "domainTags",
+    "existingV1DomainTags",
+    "repository",
+    "identities",
+    "positiveVectors",
+    "formatActivationVector",
+    "negativeVectors",
+    "nonCausalityExcisionFixture"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "protocol": { "const": "ket-change-set-v1" },
+    "protocolVersion": { "const": 1 },
+    "mlDsaAlgorithm": { "const": "ML-DSA-87" },
+    "mlDsaContext": { "const": "ket-cnsa-2.0" },
+    "hashAlgorithm": { "const": "SHA-512" },
+    "domainTags": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "existingV1DomainTags": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "repository": { "$ref": "#/$defs/RepositoryBinding" },
+    "identities": {
+      "type": "object",
+      "minProperties": 4,
+      "additionalProperties": { "$ref": "#/$defs/TestIdentity" }
+    },
+    "positiveVectors": {
+      "type": "array",
+      "minItems": 6,
+      "items": { "type": "object" }
+    },
+    "formatActivationVector": {
+      "type": "object",
+      "required": ["id", "description", "payload", "signature", "expectedSigningPayloadSha512"]
+    },
+    "negativeVectors": {
+      "type": "array",
+      "minItems": 18,
+      "items": {
+        "type": "object",
+        "required": ["id", "description", "threatId", "kind", "expectedErrorCode"]
+      }
+    },
+    "nonCausalityExcisionFixture": {
+      "type": "object",
+      "required": [
+        "id",
+        "description",
+        "sourceVectorId",
+        "compromisedActor",
+        "precedingMaliciousPatch",
+        "expectedMalicious",
+        "expectedTainted",
+        "expectedClean"
+      ]
+    }
+  },
+  "$defs": {
+    "Sha512Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{128}$"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "RepositoryBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["genesisMerkleRootSha512", "workspaceId"],
+      "properties": {
+        "genesisMerkleRootSha512": { "$ref": "#/$defs/Sha512Hex" },
+        "workspaceId": { "type": "string", "pattern": "^ket-ws-v1:[0-9a-f]{128}$" }
+      }
+    },
+    "TestIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actorId",
+        "algorithm",
+        "mlDsaContext",
+        "testKeygenSeedHex",
+        "testSigningRndHex",
+        "publicKeyB64",
+        "publicKeySha512"
+      ],
+      "properties": {
+        "actorId": { "type": "string", "minLength": 1 },
+        "algorithm": { "const": "ML-DSA-87" },
+        "mlDsaContext": { "const": "ket-cnsa-2.0" },
+        "testKeygenSeedHex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "testSigningRndHex": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "publicKeyB64": { "type": "string", "minLength": 1 },
+        "publicKeySha512": { "$ref": "#/$defs/Sha512Hex" },
+        "note": { "type": "string" }
+      }
+    },
+    "Principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actorId", "actorType", "delegatedBy"],
+      "properties": {
+        "actorId": { "type": "string", "minLength": 1 },
+        "actorType": { "enum": ["human", "agent", "synthesizer"] },
+        "delegatedBy": { "type": "string", "minLength": 1 },
+        "sessionId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "PersistentInvariant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "description": { "type": "string" },
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "enum": ["witness", "contract", "schema", "api_migration"] },
+        "targetNodes": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "AuthorizationContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["solveMode", "targetTrack"],
+      "properties": {
+        "certDigestSha256": { "$ref": "#/$defs/Sha256Hex" },
+        "certId": { "type": "string", "minLength": 1 },
+        "policyContextDigestSha512": { "$ref": "#/$defs/Sha512Hex" },
+        "solveMode": { "enum": ["immediate", "queue"] },
+        "targetTrack": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ApplicationConstraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "landingMode",
+        "orderSemantics",
+        "persistentGrouping",
+        "prePublicationVerified",
+        "requiresIndependentCosign",
+        "subsetApplication"
+      ],
+      "properties": {
+        "landingMode": { "const": "atomic_all" },
+        "orderSemantics": { "const": "serialization_only_non_causal" },
+        "persistentGrouping": { "const": "none" },
+        "persistentInvariants": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PersistentInvariant" }
+        },
+        "prePublicationVerified": { "type": "boolean" },
+        "requiresIndependentCosign": { "type": "boolean" },
+        "subsetApplication": { "const": "requires_explicit_authorization" }
+      }
+    },
+    "ChangeSetHeader": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "applicationConstraints",
+        "author",
+        "authorizationContext",
+        "baseFrontier",
+        "intent",
+        "memberCount",
+        "membersRootSha512",
+        "parents",
+        "protocolVersion",
+        "repository"
+      ],
+      "properties": {
+        "applicationConstraints": { "$ref": "#/$defs/ApplicationConstraints" },
+        "author": { "type": "string", "minLength": 1 },
+        "authorizationContext": { "$ref": "#/$defs/AuthorizationContext" },
+        "baseFrontier": { "type": "string", "minLength": 1 },
+        "goalId": { "type": "string", "minLength": 1 },
+        "intent": { "type": "string", "minLength": 1 },
+        "memberCount": { "type": "integer", "minimum": 1, "maximum": 1024 },
+        "membersRootSha512": { "$ref": "#/$defs/Sha512Hex" },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": { "type": "string", "maxLength": 256 }
+        },
+        "parents": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "principal": { "$ref": "#/$defs/Principal" },
+        "protocolVersion": { "const": 1 },
+        "repository": { "$ref": "#/$defs/RepositoryBinding" }
+      }
+    },
+    "SignatureBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "mlDsaContext", "signatureB64", "signerPublicKeySha512"],
+      "properties": {
+        "algorithm": { "const": "ML-DSA-87" },
+        "mlDsaContext": { "const": "ket-cnsa-2.0" },
+        "signatureB64": { "type": "string", "minLength": 1 },
+        "signerPublicKeySha512": { "$ref": "#/$defs/Sha512Hex" }
+      }
+    },
+    "MerkleSibling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hashSha512", "side"],
+      "properties": {
+        "hashSha512": { "$ref": "#/$defs/Sha512Hex" },
+        "side": { "enum": ["left", "right"] }
+      }
+    },
+    "MemberInclusionProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["index", "patchDigestSha512", "patchId", "siblings"],
+      "properties": {
+        "index": { "type": "integer", "minimum": 0 },
+        "patchDigestSha512": { "$ref": "#/$defs/Sha512Hex" },
+        "patchId": { "type": "string", "minLength": 1 },
+        "siblings": { "type": "array", "items": { "$ref": "#/$defs/MerkleSibling" } }
+      }
+    }
+  }
+}
