@@ -14,8 +14,8 @@ use crate::verification::resolve_project_dir;
 use crate::warm::resolve_typescript_module_for_graph;
 use hmac::{Hmac, Mac};
 use ket_core::{
-    extract_template_refs, EdgeKind, MerkleValue, NodeId, NodeKind, SemanticGraph, SemanticNode,
-    Witness, WitnessResult,
+    extract_template_refs, CheckDeterminismClass, EdgeKind, EvidenceReason, MerkleValue, NodeId,
+    NodeKind, SemanticGraph, SemanticNode, Witness, WitnessResult,
 };
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAC_KEY_FILE: &str = ".mac.key";
 const SANDBOX_TIER_TAG: &str = "ket-sandbox-scrubbed-v1";
-const SMALL_FILE_HASH_THRESHOLD: u64 = 512 * 1024;
+const SMALL_FILE_HASH_THRESHOLD: u64 = 2 * 1024 * 1024;
 const SMALL_CONFIG_DIRECT_READ_THRESHOLD: u64 = 64 * 1024;
+const MAX_EXTRA_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EXTRA_READ_DIR_FILES: usize = 1_024;
+const MAX_EXTRA_READ_DIR_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PROJECT_SCAN_FILES: usize = 2_048;
+const MAX_PROJECT_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Explicit policy controlling whether bounded seeded non-deterministic checks may reuse evidence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonDeterminismPolicy {
+    /// Allow reuse only for explicitly seeded bounded checks opted in via `allowCache: true`
+    /// within their bounded TTL; strictly forbid unseeded, `EffectNet`, and Loop-2 reuse.
+    #[default]
+    AllowSeededBounded,
+    /// Strictly forbid reusing any non-deterministic or seeded check even when `allowCache` is set.
+    DisallowAll,
+}
+
+impl NonDeterminismPolicy {
+    /// Returns `true` when this value equals the default policy.
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::AllowSeededBounded)
+    }
+
+    /// Stable canonical tag mixed into verification fingerprints.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::AllowSeededBounded => "allow_seeded_bounded",
+            Self::DisallowAll => "disallow_all",
+        }
+    }
+}
 
 /// Default maximum disk/memory cache budget (64 MiB).
 pub const DEFAULT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -80,6 +112,8 @@ pub struct VerificationCacheConfig {
     pub default_ttl_secs: Option<u64>,
     pub seeded_ttl_secs: u64,
     pub enabled: bool,
+    #[serde(default)]
+    pub non_determinism_policy: NonDeterminismPolicy,
 }
 
 impl Default for VerificationCacheConfig {
@@ -90,6 +124,7 @@ impl Default for VerificationCacheConfig {
             default_ttl_secs: None,
             seeded_ttl_secs: DEFAULT_SEEDED_TTL_SECS,
             enabled: true,
+            non_determinism_policy: NonDeterminismPolicy::default(),
         }
     }
 }
@@ -228,13 +263,52 @@ pub const fn sandbox_policy_is_cacheable(policy: &SandboxPolicy) -> bool {
         && policy.opaque_redaction_identifiers.is_empty()
 }
 
-/// Deterministic canonical fingerprint of a [`SandboxPolicy`]'s numeric ceilings and isolation flags.
+/// Explain why `policy` forbids reading or writing shared verification cache entries, or return
+/// `None` when the policy is cacheable.
+pub const fn sandbox_policy_bypass_reason(
+    policy: &SandboxPolicy,
+) -> Option<(CheckDeterminismClass, EvidenceReason)> {
+    if !policy.secret_redaction_values.is_empty() || !policy.opaque_redaction_identifiers.is_empty()
+    {
+        return Some((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::ConfidentialOrSecretBypass,
+        ));
+    }
+    if policy.bypass_verification_cache {
+        return Some((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::FreshBypass,
+        ));
+    }
+    if policy.allow_network {
+        return Some((
+            CheckDeterminismClass::NonDeterministic,
+            EvidenceReason::MutableExternalInput,
+        ));
+    }
+    if policy.unsafe_allow_unsandboxed
+        || !policy.require_network_isolation
+        || !policy.require_filesystem_isolation
+        || !policy.require_resource_limits
+        || policy.force_unavailable_for_test
+    {
+        return Some((
+            CheckDeterminismClass::NonDeterministic,
+            EvidenceReason::PolicyChanged,
+        ));
+    }
+    None
+}
+
+/// Deterministic canonical fingerprint of a [`SandboxPolicy`]'s numeric ceilings, isolation flags,
+/// and scrubbed non-secret extra environment bindings.
 ///
 /// Mixed into [`VerificationCacheKey::verifier_fingerprint`] so tightening machine or workspace
 /// sandbox caps (memory, processes, CPU, output, timeout, isolation) automatically invalidates
 /// prior cached verdicts.
 pub fn sandbox_policy_fingerprint(policy: &SandboxPolicy) -> String {
-    format!(
+    let base = format!(
         "sandbox:mem={}:proc={}:cpu={}:out={}:timeout_ms={}:iso={}{}{}",
         policy.max_memory_bytes,
         policy.max_processes,
@@ -244,7 +318,109 @@ pub fn sandbox_policy_fingerprint(policy: &SandboxPolicy) -> String {
         u8::from(policy.require_network_isolation),
         u8::from(policy.require_filesystem_isolation),
         u8::from(policy.require_resource_limits),
-    )
+    );
+    if policy.extra_env.is_empty() || policy.has_redactions() {
+        return base;
+    }
+    let mut env_pairs: Vec<(&str, &str)> = policy
+        .extra_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env_pairs.sort_unstable();
+    let mut h = Sha256::new();
+    h.update(b"ket-sandbox-extra-env-v1:");
+    for (k, v) in env_pairs {
+        feed_str(&mut h, k);
+        feed_str(&mut h, v);
+    }
+    format!("{base}:env={}", hex::encode(h.finalize()))
+}
+
+/// Detailed result of a [`VerificationCache::get_detailed`] lookup distinguishing misses,
+/// expired TTLs, tampered/corrupt entries, and policy bypasses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheLookupResult {
+    Hit(Box<CachedVerificationPayload>),
+    Miss,
+    Expired,
+    Corrupt,
+    Bypassed(EvidenceReason),
+}
+
+/// Inspect a subgraph for non-deterministic or mutable external effects/tags that forbid reuse.
+pub fn subgraph_nondeterminism_reason(
+    graph: &SemanticGraph,
+    node_ids: &BTreeSet<NodeId>,
+) -> Option<(CheckDeterminismClass, EvidenceReason)> {
+    for id in node_ids {
+        let Some(node) = graph.get_node(id) else {
+            continue;
+        };
+        if let Some(reason) = node_nondeterminism_reason(node) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Inspect an entire [`SemanticGraph`] for non-deterministic or mutable external effects/tags.
+pub fn graph_nondeterminism_reason(
+    graph: &SemanticGraph,
+) -> Option<(CheckDeterminismClass, EvidenceReason)> {
+    for node in graph.nodes.values() {
+        if let Some(reason) = node_nondeterminism_reason(node) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn node_nondeterminism_reason(
+    node: &SemanticNode,
+) -> Option<(CheckDeterminismClass, EvidenceReason)> {
+    for edge in &node.edges {
+        match edge.kind {
+            EdgeKind::EffectNet => {
+                return Some((
+                    CheckDeterminismClass::NonDeterministic,
+                    EvidenceReason::NonDeterministicCheck,
+                ));
+            }
+            EdgeKind::EffectDb | EdgeKind::EffectFs | EdgeKind::EffectEnv => {
+                return Some((
+                    CheckDeterminismClass::NonDeterministic,
+                    EvidenceReason::MutableExternalInput,
+                ));
+            }
+            _ => {}
+        }
+    }
+    for tag in &node.contract.behavior_tags {
+        let lower = tag.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "non_deterministic" | "nondeterministic" | "flaky" | "time_dependent" => {
+                return Some((
+                    CheckDeterminismClass::NonDeterministic,
+                    EvidenceReason::NonDeterministicCheck,
+                ));
+            }
+            "mutable_external_input" | "external_state" => {
+                return Some((
+                    CheckDeterminismClass::NonDeterministic,
+                    EvidenceReason::MutableExternalInput,
+                ));
+            }
+            "unknown_input" | "uncertain_input" => {
+                return Some((
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceReason::UnknownInput,
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_cacheable_telemetry(telemetry: &ket_core::SandboxTelemetry) -> bool {
@@ -331,6 +507,7 @@ struct CacheInner {
     config: VerificationCacheConfig,
     fingerprint_salt: Option<String>,
     policy_salt: Option<String>,
+    workspace_policy_salt: Option<String>,
     clock_override: Option<u64>,
     seq: u64,
     total_bytes: u64,
@@ -366,6 +543,7 @@ impl VerificationCache {
             config,
             fingerprint_salt: None,
             policy_salt: None,
+            workspace_policy_salt: None,
             clock_override: None,
             seq: 0,
             total_bytes: 0,
@@ -387,6 +565,7 @@ impl VerificationCache {
                 config,
                 fingerprint_salt: None,
                 policy_salt: None,
+                workspace_policy_salt: None,
                 clock_override: None,
                 seq: 0,
                 total_bytes: 0,
@@ -451,17 +630,52 @@ impl VerificationCache {
         guard.policy_salt = salt;
     }
 
-    /// Return the combined verifier salt for `policy`, binding cache keys to sandbox numeric ceilings.
-    pub fn effective_salt_for_policy(&self, policy: &SandboxPolicy) -> String {
-        let base = self.fingerprint_salt();
-        let policy_fp = sandbox_policy_fingerprint(policy);
-        match base {
-            Some(ref s) if !s.is_empty() => format!("{s}|{policy_fp}"),
-            _ => policy_fp,
-        }
+    /// Set an additional workspace verification policy salt (test policy, dependency config,
+    /// plugin pins, non-determinism policy) bound into every cache key.
+    pub fn set_workspace_policy_salt(&self, salt: Option<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.workspace_policy_salt = salt;
     }
 
-    /// Return the combined verifier salt for policy-less cache clean probes, honoring [`Self::set_policy_salt`].
+    /// Return the active non-determinism reuse policy.
+    pub fn non_determinism_policy(&self) -> NonDeterminismPolicy {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.config.non_determinism_policy
+    }
+
+    /// Update the non-determinism reuse policy.
+    pub fn set_non_determinism_policy(&self, policy: NonDeterminismPolicy) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.config.non_determinism_policy = policy;
+    }
+
+    /// Return the combined verifier salt for `policy`, binding cache keys to sandbox ceilings,
+    /// workspace verification policy, and non-determinism policy.
+    pub fn effective_salt_for_policy(&self, policy: &SandboxPolicy) -> String {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy_fp = sandbox_policy_fingerprint(policy);
+        compose_effective_salt(
+            guard.fingerprint_salt.as_deref(),
+            &policy_fp,
+            guard.workspace_policy_salt.as_deref(),
+            guard.config.non_determinism_policy,
+        )
+    }
+
+    /// Return the combined verifier salt for policy-less cache clean probes, honoring
+    /// [`Self::set_policy_salt`] and [`Self::set_workspace_policy_salt`].
     pub fn effective_salt_for_default_policy(&self) -> String {
         let guard = self
             .inner
@@ -471,10 +685,12 @@ impl VerificationCache {
             .policy_salt
             .clone()
             .unwrap_or_else(|| sandbox_policy_fingerprint(&SandboxPolicy::default()));
-        match guard.fingerprint_salt.as_deref() {
-            Some(s) if !s.is_empty() => format!("{s}|{policy_fp}"),
-            _ => policy_fp,
-        }
+        compose_effective_salt(
+            guard.fingerprint_salt.as_deref(),
+            &policy_fp,
+            guard.workspace_policy_salt.as_deref(),
+            guard.config.non_determinism_policy,
+        )
     }
 
     /// Override the wall-clock Unix timestamp (seconds) used for TTL checks (for deterministic tests).
@@ -531,16 +747,40 @@ impl VerificationCache {
         key: &VerificationCacheKey,
         tier: DeterminismTier,
     ) -> Option<CachedVerificationPayload> {
+        match self.get_detailed(key, tier) {
+            CacheLookupResult::Hit(payload) => Some(*payload),
+            CacheLookupResult::Miss
+            | CacheLookupResult::Expired
+            | CacheLookupResult::Corrupt
+            | CacheLookupResult::Bypassed(_) => None,
+        }
+    }
+
+    /// Look up a cached verification payload for `(key, tier)` and return the exact lookup
+    /// disposition (`Hit`, `Miss`, `Expired`, `Corrupt`, or `Bypassed`).
+    pub fn get_detailed(
+        &self,
+        key: &VerificationCacheKey,
+        tier: DeterminismTier,
+    ) -> CacheLookupResult {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.config.enabled {
-            return None;
+        if !guard.config.enabled || guard.config.max_bytes == 0 || guard.config.max_entries == 0 {
+            return CacheLookupResult::Bypassed(EvidenceReason::CacheDisabled);
         }
         if !tier.is_cacheable() {
             guard.stats.bypassed_non_deterministic += 1;
-            return None;
+            return CacheLookupResult::Bypassed(EvidenceReason::NonDeterministicCheck);
+        }
+        if matches!(tier, DeterminismTier::SeededBounded { .. })
+            && guard.config.non_determinism_policy == NonDeterminismPolicy::DisallowAll
+        {
+            guard.stats.bypassed_non_deterministic += 1;
+            return CacheLookupResult::Bypassed(
+                EvidenceReason::PolicyDisallowsNonDeterministicReuse,
+            );
         }
         let digest = key.digest_hex();
         let now = guard.now_unix();
@@ -571,7 +811,7 @@ impl VerificationCache {
                         let _ = fs::remove_file(&path);
                         guard.remove_index_entry(&digest);
                         guard.stats.misses += 1;
-                        return None;
+                        return CacheLookupResult::Expired;
                     }
                     guard.seq += 1;
                     let seq = guard.seq;
@@ -592,34 +832,34 @@ impl VerificationCache {
                 DiskReadOutcome::Missing => {
                     guard.remove_index_entry(&digest);
                     guard.stats.misses += 1;
-                    return None;
+                    return CacheLookupResult::Miss;
                 }
                 DiskReadOutcome::Corrupt => {
                     let _ = fs::remove_file(&path);
                     guard.remove_index_entry(&digest);
                     guard.stats.corrupt_entries_ignored += 1;
                     guard.stats.misses += 1;
-                    return None;
+                    return CacheLookupResult::Corrupt;
                 }
             }
         } else {
             let Some(mac_key) = guard.mac_key else {
                 guard.stats.misses += 1;
-                return None;
+                return CacheLookupResult::Miss;
             };
             let Some(meta) = guard.entries.get(&digest).cloned() else {
                 guard.stats.misses += 1;
-                return None;
+                return CacheLookupResult::Miss;
             };
             if meta.expires_at_unix.is_some_and(|exp| now >= exp) {
                 guard.remove_index_entry(&digest);
                 guard.stats.misses += 1;
-                return None;
+                return CacheLookupResult::Expired;
             }
             let Some(entry) = meta.in_memory else {
                 guard.remove_index_entry(&digest);
                 guard.stats.misses += 1;
-                return None;
+                return CacheLookupResult::Miss;
             };
             if entry.schema_version != CACHE_SCHEMA_VERSION
                 || entry.key != *key
@@ -629,7 +869,7 @@ impl VerificationCache {
                 guard.remove_index_entry(&digest);
                 guard.stats.corrupt_entries_ignored += 1;
                 guard.stats.misses += 1;
-                return None;
+                return CacheLookupResult::Corrupt;
             }
             guard.seq += 1;
             let seq = guard.seq;
@@ -646,7 +886,7 @@ impl VerificationCache {
         } else {
             guard.stats.negative_hits += 1;
         }
-        Some(entry.payload)
+        CacheLookupResult::Hit(Box::new(entry.payload))
     }
 
     /// Store a deterministic verification payload under `(key, tier)` and enforce LRU bounds.
@@ -661,6 +901,11 @@ impl VerificationCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !guard.config.enabled || !tier.is_cacheable() || !payload.is_cacheable_outcome() {
+            return;
+        }
+        if matches!(tier, DeterminismTier::SeededBounded { .. })
+            && guard.config.non_determinism_policy == NonDeterminismPolicy::DisallowAll
+        {
             return;
         }
         let mac_key = if let Some(root) = guard.dir.clone() {
@@ -1261,6 +1506,26 @@ fn verify_entry_mac(mac_key: &[u8; 32], entry: &CacheDiskEntry) -> bool {
     mac.verify_slice(&provided).is_ok()
 }
 
+fn compose_effective_salt(
+    fingerprint_salt: Option<&str>,
+    policy_fp: &str,
+    workspace_policy_salt: Option<&str>,
+    non_determinism_policy: NonDeterminismPolicy,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if let Some(s) = fingerprint_salt.filter(|s| !s.is_empty()) {
+        parts.push(s);
+    }
+    parts.push(policy_fp);
+    if let Some(ws) = workspace_policy_salt.filter(|s| !s.is_empty()) {
+        parts.push(ws);
+    }
+    if non_determinism_policy != NonDeterminismPolicy::default() {
+        parts.push(non_determinism_policy.tag());
+    }
+    parts.join("|")
+}
+
 fn feed_str(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_be_bytes());
     h.update(s.as_bytes());
@@ -1378,28 +1643,47 @@ fn resolve_executable(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn probe_tool_fingerprint(
+fn probe_metadata_identity(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(meta.dev())
+            .wrapping_add(meta.ctime() as u64)
+            .wrapping_add(meta.ctime_nsec() as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.len()
+    }
+}
+
+/// Probe a tool binary and return its content/version fingerprint, failing closed with
+/// [`EvidenceReason::UnknownInput`] if the executable cannot be resolved or inspected.
+pub(crate) fn probe_tool_fingerprint_checked(
     program: &str,
     version_args: &[&str],
     cwd: Option<&Path>,
-) -> String {
-    let resolved = resolve_executable(program, cwd);
-    let (id_str, len, mtime, small_digest) = if let Some(ref exe) = resolved {
-        let meta = fs::metadata(exe).ok();
-        let len = meta.as_ref().map_or(0, fs::Metadata::len);
-        let mtime = meta.as_ref().and_then(mtime_tuple);
-        let small_digest = if len <= SMALL_FILE_HASH_THRESHOLD {
-            fs::read(exe)
-                .ok()
-                .map(|b| hex::encode(Sha256::digest(&b)))
-        } else {
-            None
-        };
-        (exe.to_string_lossy().into_owned(), len, mtime, small_digest)
-    } else {
-        (program.to_owned(), 0, None, None)
+) -> Result<String, EvidenceReason> {
+    let Some(resolved) = resolve_executable(program, cwd) else {
+        return Err(EvidenceReason::UnknownInput);
     };
-
+    let canonical = fs::canonicalize(&resolved).map_err(|_| EvidenceReason::UnknownInput)?;
+    let meta = fs::metadata(&canonical).map_err(|_| EvidenceReason::UnknownInput)?;
+    if !meta.is_file() {
+        return Err(EvidenceReason::UnknownInput);
+    }
+    let len = meta.len();
+    let mtime = mtime_tuple(&meta);
+    let meta_id = probe_metadata_identity(&meta);
+    let small_digest = if len <= SMALL_FILE_HASH_THRESHOLD {
+        let bytes = fs::read(&canonical).map_err(|_| EvidenceReason::UnknownInput)?;
+        Some(hex::encode(Sha256::digest(&bytes)))
+    } else {
+        None
+    };
+    let id_str = format!("{}#id={meta_id}", canonical.to_string_lossy());
     let args_vec: Vec<String> = version_args.iter().map(|s| (*s).to_owned()).collect();
     let probe_key = (
         id_str.clone(),
@@ -1415,13 +1699,13 @@ pub(crate) fn probe_tool_fingerprint(
         .get(&probe_key)
         .cloned();
     if let Some(cached) = cached_fp {
-        return cached;
+        return Ok(cached);
     }
 
     let version_text = if version_args.is_empty() {
         String::new()
     } else {
-        let mut cmd = Command::new(resolved.as_deref().unwrap_or_else(|| Path::new(program)));
+        let mut cmd = Command::new(&canonical);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -1441,12 +1725,12 @@ pub(crate) fn probe_tool_fingerprint(
                     .join(" | ");
                 format!("exit={:?}:{first_lines}", out.status.code())
             }
-            Err(e) => format!("err={}", e.kind()),
+            Err(_) => return Err(EvidenceReason::UnknownInput),
         }
     };
 
     let mut h = Sha256::new();
-    h.update(b"ket-tool-fp-v1:");
+    h.update(b"ket-tool-fp-v2:");
     feed_str(&mut h, program);
     feed_str(&mut h, &id_str);
     h.update(len.to_be_bytes());
@@ -1473,31 +1757,308 @@ pub(crate) fn probe_tool_fingerprint(
         cache.clear();
     }
     cache.insert(probe_key, fp.clone());
-    fp
+    Ok(fp)
+}
+
+fn relevant_env_keys_for_lang(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "ts" | "svelte" | "ts+svelte" => &[
+            "KET_TSC_CMD",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "CC",
+            "CXX",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SDKROOT",
+        ],
+        "rs" => &[
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_TARGET_DIR",
+            "CARGO_HOME",
+            "CC",
+            "CXX",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SDKROOT",
+        ],
+        "py" => &[
+            "PYTHONPATH",
+            "PYTHONHASHSEED",
+            "VIRTUAL_ENV",
+            "PYTHONDONTWRITEBYTECODE",
+            "CC",
+            "CXX",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SDKROOT",
+        ],
+        _ => &[
+            "CC",
+            "CXX",
+            "CFLAGS",
+            "CXXFLAGS",
+            "LDFLAGS",
+            "PKG_CONFIG_PATH",
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "SDKROOT",
+        ],
+    }
+}
+
+fn is_native_binary_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.to_ascii_lowercase().contains(".so.") {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("so")
+                || ext.eq_ignore_ascii_case("dylib")
+                || ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("node")
+                || ext.eq_ignore_ascii_case("pyd")
+                || ext.eq_ignore_ascii_case("a")
+                || ext.eq_ignore_ascii_case("lib")
+        })
+}
+
+fn is_generated_artifact_rel(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.ends_with(".ket-derived")
+        || lower.starts_with("generated/")
+        || lower.contains("/generated/")
+        || lower.starts_with("gen/")
+        || lower.contains("/gen/")
+        || name.contains(".gen.")
+        || name.contains(".generated.")
+        || name.contains(".pb.")
+        || name == "build.rs"
+}
+
+fn feed_bounded_dir_digest(
+    h: &mut Sha256,
+    dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(), EvidenceReason> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files_seen = 0usize;
+    let mut bytes_seen = 0u64;
+    let mut collected: Vec<(String, PathBuf)> = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let rd = fs::read_dir(&cur).map_err(|_| EvidenceReason::UnknownInput)?;
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|_| EvidenceReason::UnknownInput)?;
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for path in entries {
+            let meta = fs::symlink_metadata(&path).map_err(|_| EvidenceReason::UnknownInput)?;
+            if meta.file_type().is_symlink() {
+                return Err(EvidenceReason::UnknownInput);
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                files_seen = files_seen.saturating_add(1);
+                bytes_seen = bytes_seen.saturating_add(meta.len());
+                if files_seen > max_files || bytes_seen > max_bytes {
+                    return Err(EvidenceReason::UnknownInput);
+                }
+                let rel = path
+                    .strip_prefix(dir)
+                    .map_err(|_| EvidenceReason::UnknownInput)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                collected.push((rel, path));
+            } else {
+                return Err(EvidenceReason::UnknownInput);
+            }
+        }
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update((collected.len() as u64).to_be_bytes());
+    for (rel, path) in collected {
+        let digest = file_content_sha256(&path).ok_or(EvidenceReason::UnknownInput)?;
+        feed_str(h, &rel);
+        feed_str(h, &digest);
+    }
+    Ok(())
+}
+
+fn feed_cargo_home_metadata_digest(
+    h: &mut Sha256,
+    cargo_home: &Path,
+) -> Result<(), EvidenceReason> {
+    h.update(b"ket-cargo-home-meta-v1:");
+    for cfg in ["config.toml", "config"] {
+        let p = cargo_home.join(cfg);
+        if p.exists() {
+            let d = file_content_sha256(&p).ok_or(EvidenceReason::UnknownInput)?;
+            h.update([1u8]);
+            feed_str(h, cfg);
+            feed_str(h, &d);
+        }
+    }
+    let cache_dir = cargo_home.join("registry").join("cache");
+    if cache_dir.is_dir() {
+        let mut crate_entries: Vec<(String, u64)> = Vec::new();
+        let mut stack = vec![cache_dir.clone()];
+        while let Some(cur) = stack.pop() {
+            let rd = fs::read_dir(&cur).map_err(|_| EvidenceReason::UnknownInput)?;
+            for entry in rd {
+                let entry = entry.map_err(|_| EvidenceReason::UnknownInput)?;
+                let p = entry.path();
+                let meta = fs::symlink_metadata(&p).map_err(|_| EvidenceReason::UnknownInput)?;
+                if meta.file_type().is_symlink() {
+                    return Err(EvidenceReason::UnknownInput);
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file() {
+                    let rel = p
+                        .strip_prefix(&cache_dir)
+                        .map_err(|_| EvidenceReason::UnknownInput)?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    crate_entries.push((rel, meta.len()));
+                }
+            }
+        }
+        crate_entries.sort();
+        h.update((crate_entries.len() as u64).to_be_bytes());
+        for (rel, len) in crate_entries {
+            feed_str(h, &rel);
+            h.update(len.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Fingerprint all explicit [`SandboxPolicy::extra_read_paths`].
+///
+/// Fails closed with [`EvidenceReason::UnknownInput`] if any external path is missing, unreadable,
+/// a special file, a broken symlink, or exceeds bounded inspection limits.
+pub fn fingerprint_extra_read_paths(paths: &[PathBuf]) -> Result<String, EvidenceReason> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let mut sorted = paths.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut h = Sha256::new();
+    h.update(b"ket-extra-ro-v1:");
+    for path in sorted {
+        let sym_meta = fs::symlink_metadata(&path).map_err(|_| EvidenceReason::UnknownInput)?;
+        let target = if sym_meta.file_type().is_symlink() {
+            fs::canonicalize(&path).map_err(|_| EvidenceReason::UnknownInput)?
+        } else {
+            path
+        };
+        let meta = fs::metadata(&target).map_err(|_| EvidenceReason::UnknownInput)?;
+        feed_str(&mut h, &target.to_string_lossy());
+        if meta.is_file() {
+            if meta.len() > MAX_EXTRA_READ_FILE_BYTES {
+                return Err(EvidenceReason::UnknownInput);
+            }
+            let digest = file_content_sha256(&target).ok_or(EvidenceReason::UnknownInput)?;
+            h.update([1u8]);
+            feed_str(&mut h, &digest);
+        } else if meta.is_dir() {
+            h.update([2u8]);
+            let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name == "node_modules" {
+                feed_node_modules_metadata_digest(&mut h, &target);
+            } else if name == ".venv" || name == "venv" || target.join("pyvenv.cfg").is_file() {
+                feed_venv_metadata_digest(&mut h, &target);
+            } else if name == ".cargo-home" {
+                feed_cargo_home_metadata_digest(&mut h, &target)?;
+            } else {
+                feed_bounded_dir_digest(
+                    &mut h,
+                    &target,
+                    MAX_EXTRA_READ_DIR_FILES,
+                    MAX_EXTRA_READ_DIR_BYTES,
+                )?;
+            }
+        } else {
+            return Err(EvidenceReason::UnknownInput);
+        }
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Compute a canonical environment fingerprint for `lang` and `policy` covering OS/arch,
+/// relevant compiler/runtime/native environment variables, and explicit extra read paths.
+pub fn environment_fingerprint_for_lang(
+    lang: &str,
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let mut h = Sha256::new();
+    h.update(b"ket-env-fp-v1:");
+    feed_str(&mut h, std::env::consts::OS);
+    feed_str(&mut h, std::env::consts::ARCH);
+    feed_str(&mut h, std::env::consts::FAMILY);
+    for key in relevant_env_keys_for_lang(lang) {
+        feed_str(&mut h, key);
+        if let Ok(val) = std::env::var(key) {
+            h.update([1u8]);
+            feed_str(&mut h, &val);
+        } else {
+            h.update([0u8]);
+        }
+    }
+    let extra_ro = fingerprint_extra_read_paths(&policy.extra_read_paths)?;
+    feed_str(&mut h, &extra_ro);
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Compute a deterministic verifier fingerprint for a language typecheck or inline witness runner.
-pub fn verifier_fingerprint_for_lang(
+///
+/// Returns [`EvidenceReason::UnknownInput`] when required tools or external read inputs cannot be
+/// fingerprinted with certainty.
+pub fn verifier_fingerprint_for_lang_checked(
     kind: &str,
     lang: &str,
     graph: &SemanticGraph,
     tier: DeterminismTier,
     salt: Option<&str>,
-) -> String {
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let env_fp = environment_fingerprint_for_lang(lang, policy)?;
     let mut h = Sha256::new();
-    h.update(b"ket-verifier-fp-v1:");
+    h.update(b"ket-verifier-fp-v3:");
     for id in lang.split('+') {
         if let Some(adapter) = crate::official::host(id) {
-            feed_str(
-                &mut h,
-                &adapter.verifier_fingerprint_identity().unwrap_or_default(),
-            );
+            feed_str(&mut h, &official_host_identity_checked(adapter)?);
         }
     }
     feed_str(&mut h, kind);
     feed_str(&mut h, lang);
     feed_str(&mut h, &tier.tag());
     feed_str(&mut h, SANDBOX_TIER_TAG);
+    feed_str(&mut h, &env_fp);
     if kind != "typecheck" {
         feed_str(
             &mut h,
@@ -1516,26 +2077,29 @@ pub fn verifier_fingerprint_for_lang(
     let cwd = graph.project_root();
     match lang {
         "ts" | "svelte" | "ts+svelte" => {
-            feed_str(&mut h, &probe_tool_fingerprint("node", &["--version"], cwd));
+            feed_str(
+                &mut h,
+                &probe_tool_fingerprint_checked("node", &["--version"], cwd)?,
+            );
             if let Ok(custom) = std::env::var("KET_TSC_CMD") {
                 let trimmed = custom.trim();
                 if trimmed.is_empty() {
-                    feed_default_ts_fingerprint(&mut h, graph, cwd);
+                    feed_default_ts_fingerprint_checked(&mut h, graph, cwd)?;
                 } else {
                     feed_str(&mut h, "ket_tsc_cmd");
                     feed_str(
                         &mut h,
-                        &probe_tool_fingerprint(trimmed, &["--version"], cwd),
+                        &probe_tool_fingerprint_checked(trimmed, &["--version"], cwd)?,
                     );
                 }
             } else {
-                feed_default_ts_fingerprint(&mut h, graph, cwd);
+                feed_default_ts_fingerprint_checked(&mut h, graph, cwd)?;
             }
         }
         "rs" => {
             feed_str(
                 &mut h,
-                &probe_tool_fingerprint("rustc", &["--version", "--verbose"], cwd),
+                &probe_tool_fingerprint_checked("rustc", &["--version", "--verbose"], cwd)?,
             );
             let has_cargo_manifest = graph
                 .get_nodes_by_module("__assets__")
@@ -1552,14 +2116,17 @@ pub fn verifier_fingerprint_for_lang(
                         .is_file()
                 });
             if has_cargo_manifest {
-                feed_str(&mut h, &probe_tool_fingerprint("cargo", &["--version"], cwd));
+                feed_str(
+                    &mut h,
+                    &probe_tool_fingerprint_checked("cargo", &["--version"], cwd)?,
+                );
             }
         }
         "py" => {
             let interpreter = resolve_python_for_graph(graph);
             feed_str(
                 &mut h,
-                &probe_tool_fingerprint(&interpreter, &["--version"], cwd),
+                &probe_tool_fingerprint_checked(&interpreter, &["--version"], cwd)?,
             );
         }
         other => {
@@ -1568,24 +2135,31 @@ pub fn verifier_fingerprint_for_lang(
         }
     }
 
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
 }
 
-/// Compute a deterministic verifier fingerprint for a `LanguageAdapter` (including Tier-2
-/// external plugins' pinned `SHA-512` digest, ABI protocol version, runtime, and args).
-pub fn verifier_fingerprint_for_adapter(
+fn official_host_identity_checked(adapter: &dyn LanguageAdapter) -> Result<String, EvidenceReason> {
+    adapter
+        .verifier_fingerprint_identity_checked()?
+        .ok_or(EvidenceReason::UnknownInput)
+}
+
+/// Compute a checked verifier fingerprint for a [`LanguageAdapter`].
+pub fn verifier_fingerprint_for_adapter_checked(
     kind: &str,
     adapter: &dyn LanguageAdapter,
     graph: &SemanticGraph,
     tier: DeterminismTier,
     salt: Option<&str>,
-) -> String {
-    let base_fp = verifier_fingerprint_for_lang(kind, adapter.id(), graph, tier, salt);
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let base_fp =
+        verifier_fingerprint_for_lang_checked(kind, adapter.id(), graph, tier, salt, policy)?;
     let mut h = Sha256::new();
     h.update(b"ket-adapter-verifier-fp-v1:");
     feed_str(&mut h, &base_fp);
     feed_str(&mut h, adapter.id());
-    if let Some(identity) = adapter.verifier_fingerprint_identity() {
+    if let Some(identity) = adapter.verifier_fingerprint_identity_checked()? {
         h.update([1u8]);
         feed_str(&mut h, &identity);
     } else {
@@ -1601,14 +2175,25 @@ pub fn verifier_fingerprint_for_adapter(
             feed_str(&mut h, ext);
         }
     }
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
 }
 
-fn feed_default_ts_fingerprint(h: &mut Sha256, graph: &SemanticGraph, cwd: Option<&Path>) {
+fn feed_default_ts_fingerprint_checked(
+    h: &mut Sha256,
+    graph: &SemanticGraph,
+    cwd: Option<&Path>,
+) -> Result<(), EvidenceReason> {
     if let Some(ts_mod) = resolve_typescript_module_for_graph(graph) {
+        let canon = fs::canonicalize(&ts_mod).map_err(|_| EvidenceReason::UnknownInput)?;
+        let meta = fs::metadata(&canon).map_err(|_| EvidenceReason::UnknownInput)?;
         feed_str(h, "ts_module");
-        feed_str(h, &ts_mod.to_string_lossy());
-        if let Some(pkg_json) = ts_mod
+        feed_str(h, &canon.to_string_lossy());
+        h.update(meta.len().to_be_bytes());
+        if let Some((secs, nanos)) = mtime_tuple(&meta) {
+            h.update(secs.to_be_bytes());
+            h.update(nanos.to_be_bytes());
+        }
+        if let Some(pkg_json) = canon
             .parent()
             .and_then(Path::parent)
             .map(|p| p.join("package.json"))
@@ -1616,13 +2201,17 @@ fn feed_default_ts_fingerprint(h: &mut Sha256, graph: &SemanticGraph, cwd: Optio
             if let Some(d) = file_content_sha256(&pkg_json) {
                 feed_str(h, &d);
             }
-        } else if let Ok(meta) = fs::metadata(&ts_mod) {
-            h.update(meta.len().to_be_bytes());
+        }
+        if meta.len() <= SMALL_FILE_HASH_THRESHOLD {
+            if let Some(d) = file_content_sha256(&canon) {
+                feed_str(h, &d);
+            }
         }
     } else {
         let tsc = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-        feed_str(h, &probe_tool_fingerprint(tsc, &["--version"], cwd));
+        feed_str(h, &probe_tool_fingerprint_checked(tsc, &["--version"], cwd)?);
     }
+    Ok(())
 }
 
 fn resolve_python_for_graph(graph: &SemanticGraph) -> String {
@@ -1639,25 +2228,27 @@ fn resolve_python_for_graph(graph: &SemanticGraph) -> String {
     }
 }
 
-/// Compute a deterministic verifier fingerprint for a configured project test suite runner.
-pub fn verifier_fingerprint_for_suite(
+/// Compute a checked verifier fingerprint for a configured project test suite runner,
+/// returning [`EvidenceReason::UnknownInput`] if the runner binary or environment cannot be
+/// resolved deterministically.
+pub fn verifier_fingerprint_for_suite_checked(
     runner: Runner,
     cmd: &[String],
     graph: &SemanticGraph,
     tier: DeterminismTier,
     salt: Option<&str>,
-) -> String {
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let env_fp = environment_fingerprint_for_lang(runner.language(), policy)?;
     let mut h = Sha256::new();
-    h.update(b"ket-suite-verifier-fp-v1:");
+    h.update(b"ket-suite-verifier-fp-v3:");
     if let Some(adapter) = crate::official::host(runner.language()) {
-        feed_str(
-            &mut h,
-            &adapter.verifier_fingerprint_identity().unwrap_or_default(),
-        );
+        feed_str(&mut h, &official_host_identity_checked(adapter)?);
     }
     feed_str(&mut h, &format!("{runner:?}"));
     feed_str(&mut h, &tier.tag());
     feed_str(&mut h, SANDBOX_TIER_TAG);
+    feed_str(&mut h, &env_fp);
     feed_str(
         &mut h,
         crate::sandbox::probe_sandbox_capabilities()
@@ -1671,34 +2262,86 @@ pub fn verifier_fingerprint_for_suite(
         h.update([0u8]);
     }
     let cwd = graph.project_root();
-    if let Some((program, args)) = cmd.split_first() {
-        feed_str(
-            &mut h,
-            &probe_tool_fingerprint(program, &["--version"], cwd),
-        );
-        for arg in args {
-            feed_str(&mut h, arg);
-            let direct = Path::new(arg);
-            let resolved = if direct.is_file() {
-                Some(direct.to_path_buf())
-            } else {
-                cwd.map(|r| r.join(arg)).filter(|p| p.is_file())
-            };
-            if let Some(file) = resolved {
-                if let Some(digest) = file_content_sha256(&file) {
-                    h.update([1u8]);
-                    feed_str(&mut h, &digest);
-                }
-            }
+    let Some((program, args)) = cmd.split_first() else {
+        return Err(EvidenceReason::UnknownInput);
+    };
+    feed_str(
+        &mut h,
+        &probe_tool_fingerprint_checked(program, &["--version"], cwd)?,
+    );
+    for arg in args {
+        feed_str(&mut h, arg);
+        let direct = Path::new(arg);
+        let resolved = if direct.is_file() {
+            Some(direct.to_path_buf())
+        } else {
+            cwd.map(|r| r.join(arg)).filter(|p| p.is_file())
+        };
+        if let Some(file) = resolved {
+            let digest = file_content_sha256(&file).ok_or(EvidenceReason::UnknownInput)?;
+            h.update([1u8]);
+            feed_str(&mut h, &digest);
         }
     }
     if runner == Runner::Cargo {
         feed_str(
             &mut h,
-            &probe_tool_fingerprint("rustc", &["--version", "--verbose"], cwd),
+            &probe_tool_fingerprint_checked("rustc", &["--version", "--verbose"], cwd)?,
         );
     }
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Compute a checked verifier fingerprint for a behavioral probe command, binding the resolved
+/// probe executable, script/spec arguments, host environment, and sandbox policy.
+pub fn verifier_fingerprint_for_probe_checked(
+    probe_kind: &str,
+    argv: &[String],
+    graph: &SemanticGraph,
+    tier: DeterminismTier,
+    salt: Option<&str>,
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let env_fp = environment_fingerprint_for_lang("*", policy)?;
+    let cwd = graph.project_root();
+    let Some((program, rest_args)) = argv.split_first() else {
+        return Err(EvidenceReason::UnknownInput);
+    };
+    let tool_fp = probe_tool_fingerprint_checked(program, &["--version"], cwd)?;
+    let mut h = Sha256::new();
+    h.update(b"ket-probe-verifier-fp-v1:");
+    feed_str(&mut h, probe_kind);
+    feed_str(&mut h, &tier.tag());
+    feed_str(&mut h, SANDBOX_TIER_TAG);
+    feed_str(&mut h, &env_fp);
+    feed_str(
+        &mut h,
+        crate::sandbox::probe_sandbox_capabilities()
+            .backend
+            .as_str(),
+    );
+    if let Some(s) = salt {
+        h.update([1u8]);
+        feed_str(&mut h, s);
+    } else {
+        h.update([0u8]);
+    }
+    feed_str(&mut h, &tool_fp);
+    for arg in rest_args {
+        feed_str(&mut h, arg);
+        let direct = Path::new(arg);
+        let resolved = if direct.is_file() {
+            Some(direct.to_path_buf())
+        } else {
+            cwd.map(|r| r.join(arg)).filter(|p| p.is_file())
+        };
+        if let Some(file) = resolved {
+            let digest = file_content_sha256(&file).ok_or(EvidenceReason::UnknownInput)?;
+            h.update([1u8]);
+            feed_str(&mut h, &digest);
+        }
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Compute a deterministic verifier fingerprint for a custom verifier callback.
@@ -1784,18 +2427,136 @@ pub fn hash_suite_spec(
     hex::encode(h.finalize())
 }
 
-/// Compute the canonical SHA-256 digest of relevant config/lockfile/asset files in `graph`
-/// and its external `project_root` (if any).
+fn feed_project_generated_and_native_digest(
+    h: &mut Sha256,
+    base_dir: &Path,
+) -> Result<(), EvidenceReason> {
+    let mut stack = vec![base_dir.to_path_buf()];
+    let mut files_seen = 0usize;
+    let mut bytes_seen = 0u64;
+    let mut matched: Vec<(String, PathBuf)> = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            return Err(EvidenceReason::UnknownInput);
+        };
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|_| EvidenceReason::UnknownInput)?;
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for path in entries {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if matches!(
+                name,
+                ".git" | ".ket" | ".ket-lens" | "target" | "node_modules" | ".venv" | "venv" | "__pycache__"
+            ) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|_| EvidenceReason::UnknownInput)?;
+            if meta.file_type().is_symlink() {
+                let rel = path
+                    .strip_prefix(base_dir)
+                    .map_err(|_| EvidenceReason::UnknownInput)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if is_native_binary_path(&path) || is_generated_artifact_rel(&rel) {
+                    return Err(EvidenceReason::UnknownInput);
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(base_dir)
+                    .map_err(|_| EvidenceReason::UnknownInput)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if is_native_binary_path(&path) || is_generated_artifact_rel(&rel) {
+                    files_seen = files_seen.saturating_add(1);
+                    bytes_seen = bytes_seen.saturating_add(meta.len());
+                    if files_seen > MAX_PROJECT_SCAN_FILES || bytes_seen > MAX_PROJECT_SCAN_BYTES {
+                        return Err(EvidenceReason::UnknownInput);
+                    }
+                    matched.push((rel, path));
+                }
+            }
+        }
+    }
+    if matched.is_empty() {
+        return Ok(());
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update(b"ket-proj-gen-native-v1:");
+    h.update((matched.len() as u64).to_be_bytes());
+    for (rel, path) in matched {
+        let digest = file_content_sha256(&path).ok_or(EvidenceReason::UnknownInput)?;
+        feed_str(h, &rel);
+        feed_str(h, &digest);
+    }
+    Ok(())
+}
+
+fn feed_package_native_binaries(h: &mut Sha256, pkg_dir: &Path) {
+    let mut stack = vec![pkg_dir.to_path_buf()];
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    let mut scanned = 0usize;
+    while let Some(cur) = stack.pop() {
+        if scanned > 256 {
+            break;
+        }
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            scanned += 1;
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name != "node_modules" && name != ".git" {
+                    stack.push(p);
+                }
+            } else if meta.is_file() && is_native_binary_path(&p) {
+                if let Ok(rel) = p.strip_prefix(pkg_dir) {
+                    found.push((rel.to_string_lossy().replace('\\', "/"), p));
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update(b"nat:");
+    for (rel, path) in found {
+        feed_str(h, &rel);
+        if let Some(d) = file_content_sha256(&path) {
+            feed_str(h, &d);
+        }
+    }
+}
+
+/// Compute the canonical SHA-256 digest of relevant config, lockfile, generated-file, native
+/// dependency, and asset inputs in `graph` and its external `project_root` / dependency roots.
 ///
-/// When `active_suite_node` is `Some(node_id)`, unrelated standalone test files are excluded
-/// so editing test file B does not invalidate test file A's cache entries.
-pub fn config_and_asset_digest(
+/// Fails closed with [`EvidenceReason::UnknownInput`] when an external dependency root or
+/// generated/native input cannot be fingerprinted cleanly.
+pub fn config_and_asset_digest_checked(
     graph: &SemanticGraph,
     markers: &[&str],
     active_suite_node: Option<&str>,
-) -> String {
+) -> Result<String, EvidenceReason> {
     let mut h = Sha256::new();
-    h.update(b"ket-config-assets-v1:");
+    h.update(b"ket-config-assets-v2:");
 
     let assets = graph.get_nodes_by_module("__assets__");
     for node in assets {
@@ -1814,10 +2575,45 @@ pub fn config_and_asset_digest(
         h.update(node.merkle_digest());
     }
 
+    for node in graph.nodes.values() {
+        if node.edges.iter().any(|e| e.kind == EdgeKind::DerivedFrom) {
+            h.update([5u8]);
+            feed_str(&mut h, &node.id);
+            h.update(node.merkle_digest());
+        }
+    }
+
     for ecosystem in ["npm", "python", "cargo"] {
         if let Some(root) = graph.dependency_root(ecosystem) {
+            if is_symlink_path(root) || !root.is_dir() {
+                return Err(EvidenceReason::UnknownInput);
+            }
             feed_str(&mut h, ecosystem);
             feed_str(&mut h, &root.to_string_lossy());
+            match ecosystem {
+                "npm" => {
+                    let nm = root.join("node_modules");
+                    if nm.is_dir() {
+                        feed_node_modules_metadata_digest(&mut h, &nm);
+                    }
+                }
+                "python" => {
+                    for sub in [".venv", "venv"] {
+                        let vd = root.join(sub);
+                        if vd.is_dir() {
+                            feed_venv_metadata_digest(&mut h, &vd);
+                        }
+                    }
+                }
+                "cargo" => {
+                    let ch = root.join(".cargo-home");
+                    if ch.is_dir() {
+                        feed_cargo_home_metadata_digest(&mut h, &ch)?;
+                    }
+                }
+                _ => {}
+            }
+            feed_project_generated_and_native_digest(&mut h, root)?;
         }
     }
     if let Some(source) = graph.project_root() {
@@ -1903,10 +2699,16 @@ pub fn config_and_asset_digest(
                     }
                 }
             }
+
+            for base_dir in &base_dirs {
+                if base_dir.is_dir() {
+                    feed_project_generated_and_native_digest(&mut h, base_dir)?;
+                }
+            }
         }
     }
 
-    hex::encode(h.finalize())
+    Ok(hex::encode(h.finalize()))
 }
 
 fn venv_root_from_interpreter(interpreter: &str) -> Option<PathBuf> {
@@ -1967,6 +2769,7 @@ fn feed_node_modules_metadata_digest(h: &mut Sha256, nm_dir: &Path) {
                     } else {
                         h.update([0u8]);
                     }
+                    feed_package_native_binaries(h, &pkg_path);
                 }
             }
         } else if path.is_dir() {
@@ -1978,6 +2781,7 @@ fn feed_node_modules_metadata_digest(h: &mut Sha256, nm_dir: &Path) {
             } else {
                 h.update([0u8]);
             }
+            feed_package_native_binaries(h, &path);
         }
     }
 }
@@ -2091,6 +2895,7 @@ fn feed_venv_metadata_digest(h: &mut Sha256, venv_dir: &Path) {
                 } else {
                     h.update([0u8]);
                 }
+                feed_package_native_binaries(h, &path);
             } else {
                 h.update([0u8]);
             }
@@ -2705,6 +3510,7 @@ mod tests {
                 default_ttl_secs: None,
                 seeded_ttl_secs: 60,
                 enabled: true,
+                ..VerificationCacheConfig::default()
             },
         );
         cache.set_clock_override(Some(1_000));
@@ -3212,19 +4018,19 @@ mod tests {
         .unwrap();
 
         let graph = SemanticGraph::new(vec![]).with_project_root(root);
-        let d_initial = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_initial = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
 
         let dist_info = root.join(".venv/lib/python3.12/site-packages/demo-1.0.0.dist-info");
         fs::create_dir_all(&dist_info).unwrap();
         fs::write(dist_info.join("METADATA"), "Name: demo\nVersion: 1.0.0\n").unwrap();
-        let d_after_pip = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_pip = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_initial, d_after_pip,
             "pip install inside .venv must invalidate config_and_asset_digest"
         );
 
         fs::write(dist_info.join("METADATA"), "Name: demo\nVersion: 2.0.0\n").unwrap();
-        let d_after_upgrade = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_upgrade = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_after_pip, d_after_upgrade,
             "upgrading dist-info metadata must invalidate config_and_asset_digest"
@@ -3233,7 +4039,7 @@ mod tests {
         let win_site = root.join(".venv/Lib/site-packages");
         fs::create_dir_all(&win_site).unwrap();
         fs::write(win_site.join("editable.pth"), "/workspace/src\n").unwrap();
-        let d_after_pth = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_pth = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_after_upgrade, d_after_pth,
             "Windows site-packages .pth install must invalidate config_and_asset_digest"
@@ -3245,13 +4051,13 @@ mod tests {
             r#"{"name":"@types/node","version":"22.0.0"}"#,
         )
         .unwrap();
-        let d_after_nm = config_and_asset_digest(&graph, &["package.json"], None);
+        let d_after_nm = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
         fs::write(
             root.join("node_modules/@types/node/package.json"),
             r#"{"name":"@types/node","version":"22.1.0"}"#,
         )
         .unwrap();
-        let d_after_nm_bump = config_and_asset_digest(&graph, &["package.json"], None);
+        let d_after_nm_bump = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
         assert_ne!(
             d_after_nm, d_after_nm_bump,
             "updating scoped node_modules package must invalidate config_and_asset_digest"
@@ -3310,5 +4116,173 @@ mod tests {
             sandbox: None,
         };
         assert!(!neg_full.is_positive());
+    }
+
+    #[test]
+    fn checked_fingerprints_detect_tool_generated_native_env_and_unknown_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("generated")).unwrap();
+        fs::write(root.join("generated/schema.gen.py"), "SCHEMA_V = 1\n").unwrap();
+        fs::create_dir_all(root.join("node_modules/native_addon/build")).unwrap();
+        fs::write(
+            root.join("node_modules/native_addon/package.json"),
+            r#"{"name":"native_addon","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules/native_addon/build/binding.node"),
+            b"ELF-v1-native",
+        )
+        .unwrap();
+        fs::write(root.join("libhelper.so"), b"SO-v1").unwrap();
+
+        let graph = SemanticGraph::new(vec![]).with_project_root(root);
+        let d0 = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
+
+        fs::write(root.join("generated/schema.gen.py"), "SCHEMA_V = 2\n").unwrap();
+        let d_gen = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
+        assert_ne!(d0, d_gen, "generated file edit must invalidate digest");
+
+        fs::write(
+            root.join("node_modules/native_addon/build/binding.node"),
+            b"ELF-v2-native",
+        )
+        .unwrap();
+        let d_addon = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
+        assert_ne!(d_gen, d_addon, "native .node addon edit must invalidate digest");
+
+        fs::write(root.join("libhelper.so"), b"SO-v2").unwrap();
+        let d_so = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
+        assert_ne!(d_addon, d_so, "native .so edit must invalidate digest");
+
+        let tool_path = root.join("custom-tool.sh");
+        fs::write(&tool_path, "#!/bin/sh\necho tool-v1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fp1 = probe_tool_fingerprint_checked(
+            &tool_path.to_string_lossy(),
+            &["--version"],
+            Some(root),
+        )
+        .unwrap();
+        fs::write(&tool_path, "#!/bin/sh\necho tool-v2\n").unwrap();
+        let fp2 = probe_tool_fingerprint_checked(
+            &tool_path.to_string_lossy(),
+            &["--version"],
+            Some(root),
+        )
+        .unwrap();
+        assert_ne!(fp1, fp2, "in-place tool binary/script edit must invalidate fingerprint");
+
+        assert_eq!(
+            probe_tool_fingerprint_checked("/nonexistent/ket-missing-tool-bin", &["--version"], None),
+            Err(EvidenceReason::UnknownInput),
+            "unresolvable tool binary must conservatively fail with UnknownInput"
+        );
+
+        let extra_file = root.join("ext_input.txt");
+        fs::write(&extra_file, "v1").unwrap();
+        let pol1 = SandboxPolicy::default().with_extra_read_path(&extra_file);
+        let env1 = environment_fingerprint_for_lang("py", &pol1).unwrap();
+        fs::write(&extra_file, "v2").unwrap();
+        let env2 = environment_fingerprint_for_lang("py", &pol1).unwrap();
+        assert_ne!(env1, env2, "mutable extra_read_path edit must change env fingerprint");
+
+        let pol_missing =
+            SandboxPolicy::default().with_extra_read_path(root.join("does_not_exist.dat"));
+        assert_eq!(
+            environment_fingerprint_for_lang("py", &pol_missing),
+            Err(EvidenceReason::UnknownInput),
+            "missing extra_read_path must fail closed with UnknownInput"
+        );
+
+        let pol_env_a = SandboxPolicy::default().with_extra_env("MODE", "strict");
+        let pol_env_b = SandboxPolicy::default().with_extra_env("MODE", "relaxed");
+        assert_ne!(
+            sandbox_policy_fingerprint(&pol_env_a),
+            sandbox_policy_fingerprint(&pol_env_b),
+            "sandbox extra_env changes must alter policy fingerprint"
+        );
+
+        let pol_tight = SandboxPolicy::default().with_max_memory_bytes(256 * 1024 * 1024);
+        assert_ne!(
+            sandbox_policy_fingerprint(&SandboxPolicy::default()),
+            sandbox_policy_fingerprint(&pol_tight),
+            "sandbox memory ceiling changes must alter policy fingerprint"
+        );
+
+        let no_fs_iso = SandboxPolicy {
+            require_filesystem_isolation: false,
+            ..SandboxPolicy::default()
+        };
+        assert!(!sandbox_policy_is_cacheable(&no_fs_iso));
+        assert_eq!(
+            sandbox_policy_bypass_reason(&no_fs_iso),
+            Some((
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::PolicyChanged
+            ))
+        );
+    }
+
+    #[test]
+    fn get_detailed_reports_corrupt_expired_and_non_determinism_policy_bypasses() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = VerificationCache::open(
+            dir.path(),
+            VerificationCacheConfig {
+                max_bytes: 1024 * 1024,
+                max_entries: 16,
+                default_ttl_secs: None,
+                seeded_ttl_secs: 30,
+                enabled: true,
+                non_determinism_policy: NonDeterminismPolicy::AllowSeededBounded,
+            },
+        );
+        cache.set_clock_override(Some(5_000));
+        let k = dummy_key("seeded_det");
+        let tier = DeterminismTier::SeededBounded { seed: 7 };
+        assert_eq!(cache.get_detailed(&k, tier), CacheLookupResult::Miss);
+
+        cache.put(
+            &k,
+            tier,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        assert!(matches!(
+            cache.get_detailed(&k, tier),
+            CacheLookupResult::Hit(_)
+        ));
+
+        cache.set_non_determinism_policy(NonDeterminismPolicy::DisallowAll);
+        assert_eq!(
+            cache.get_detailed(&k, tier),
+            CacheLookupResult::Bypassed(EvidenceReason::PolicyDisallowsNonDeterministicReuse)
+        );
+
+        cache.set_non_determinism_policy(NonDeterminismPolicy::AllowSeededBounded);
+        cache.set_clock_override(Some(5_031));
+        assert_eq!(cache.get_detailed(&k, tier), CacheLookupResult::Expired);
+
+        let k_tamper = dummy_key("tamper_det");
+        cache.put(
+            &k_tamper,
+            DeterminismTier::DeterministicUnit,
+            CachedVerificationPayload::Typecheck {
+                type_errors: vec![],
+            },
+        );
+        let p = entry_path(dir.path(), &k_tamper.digest_hex());
+        fs::write(&p, b"not-json").unwrap();
+        assert_eq!(
+            cache.get_detailed(&k_tamper, DeterminismTier::DeterministicUnit),
+            CacheLookupResult::Corrupt
+        );
     }
 }

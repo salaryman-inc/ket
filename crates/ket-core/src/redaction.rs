@@ -293,6 +293,12 @@ impl RedactionRegistry {
                 *detail = self.redact_text(detail);
             }
         }
+        for decision in &mut result.timings.evidence.decisions {
+            decision.check_id = self.redact_text(&decision.check_id);
+            if let Some(ref mut detail) = decision.detail {
+                *detail = self.redact_text(detail);
+            }
+        }
     }
 }
 
