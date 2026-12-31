@@ -1,4 +1,5 @@
 pub mod algebra;
+pub mod asset_context;
 pub mod binding;
 pub mod cache;
 pub mod events;
@@ -21,6 +22,16 @@ pub mod types;
 pub mod witness;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
+pub use asset_context::{
+    build_asset_context, is_asset_or_resource_meta, is_image_asset_path, AllowAllAssetVisibility,
+    AssetAccessLevel, AssetContextCounters, AssetContextEntry, AssetContextLimits,
+    AssetContextResult, AssetContextTruncationReason, AssetNodeView, AssetVisibilityPolicy,
+    FallbackAssetRelationshipProvider, ResourceRelationCandidate, ResourceRelationDirection,
+    ResourceRelationKind, ResourceRelationshipProvider, DEFAULT_ASSET_CONTEXT_MAX_BYTES,
+    DEFAULT_ASSET_CONTEXT_MAX_DEPTH, DEFAULT_ASSET_CONTEXT_MAX_METADATA_BLOCKS,
+    DEFAULT_ASSET_CONTEXT_MAX_REFS, MAX_ASSET_CONTEXT_BYTES, MAX_ASSET_CONTEXT_DEPTH,
+    MAX_ASSET_CONTEXT_METADATA_BLOCKS, MAX_ASSET_CONTEXT_REFS,
+};
 pub use binding::{
     binding_node_digest, binding_stub_digest, BindingContext, BindingContextCacheHint,
     BindingSymbolStub, BINDING_CONTEXT_VERSION,

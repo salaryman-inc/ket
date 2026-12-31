@@ -564,6 +564,149 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
     fn verify(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
         verify_markdown_references(graph)
     }
+
+    fn context_relationships(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        const MAX_INLINE_INSPECT_BYTES: usize = 256 * 1024;
+        let mut out = Vec::new();
+        if max_candidates == 0 {
+            return out;
+        }
+        let meta = view.meta;
+        let file_path = meta
+            .effective_file_path()
+            .unwrap_or_else(|| meta.name.clone());
+        let is_md = ProseFormat::detect(&file_path, "").is_some_and(ProseFormat::is_markdown);
+
+        if view.include_outgoing {
+            if view.access == ket_core::AssetAccessLevel::ContractStub {
+                for ref_id in ket_core::extract_contract_refs(&meta.contract, meta.is_span_indexed())
+                {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if ref_id != meta.id {
+                        out.push(ket_core::ResourceRelationCandidate::Node {
+                            node_id: ref_id,
+                            direction: ket_core::ResourceRelationDirection::Outgoing,
+                            relation: ket_core::ResourceRelationKind::ResourceLink,
+                            edge_kind: "uses_type".to_string(),
+                            via_resource: None,
+                        });
+                    }
+                }
+            } else if view.access == ket_core::AssetAccessLevel::Full {
+                if view.depth == 0 && is_md {
+                    if let Some(body) = view
+                        .inline_body
+                        .filter(|b| b.len() <= MAX_INLINE_INSPECT_BYTES)
+                    {
+                        for link in extract_markdown_links(body) {
+                            if out.len() >= max_candidates {
+                                break;
+                            }
+                            let Some(resolved) =
+                                resolve_relative_resource_path(&file_path, &link.path_only)
+                            else {
+                                continue;
+                            };
+                            if resolved == file_path {
+                                continue;
+                            }
+                            let relation = match link.kind {
+                                DocLinkKind::Image => ket_core::ResourceRelationKind::ImageReference,
+                                DocLinkKind::File => {
+                                    if ket_core::is_image_asset_path(&resolved) {
+                                        ket_core::ResourceRelationKind::ImageReference
+                                    } else {
+                                        ket_core::ResourceRelationKind::MarkdownLink
+                                    }
+                                }
+                            };
+                            out.push(ket_core::ResourceRelationCandidate::FilePath {
+                                resolved_path: resolved,
+                                direction: ket_core::ResourceRelationDirection::Outgoing,
+                                relation,
+                                edge_kind: "uses_resource".to_string(),
+                                via_resource: None,
+                            });
+                        }
+                    }
+                }
+
+                for edge in &meta.edges {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if edge.kind == EdgeKind::OrderedAfter || edge.to == meta.id {
+                        continue;
+                    }
+                    let (relation, edge_kind) = match edge.kind {
+                        EdgeKind::UsesResource => {
+                            (ket_core::ResourceRelationKind::ResourceLink, "uses_resource")
+                        }
+                        EdgeKind::References => (
+                            ket_core::ResourceRelationKind::SymbolReference,
+                            "references",
+                        ),
+                        EdgeKind::DerivedFrom => {
+                            (ket_core::ResourceRelationKind::DerivedFrom, "derived_from")
+                        }
+                        EdgeKind::Implements => {
+                            (ket_core::ResourceRelationKind::ResourceLink, "implements")
+                        }
+                        _ => (ket_core::ResourceRelationKind::ResourceLink, "references"),
+                    };
+                    out.push(ket_core::ResourceRelationCandidate::Node {
+                        node_id: edge.to.to_string(),
+                        direction: ket_core::ResourceRelationDirection::Outgoing,
+                        relation,
+                        edge_kind: edge_kind.to_string(),
+                        via_resource: None,
+                    });
+                }
+
+                if meta.kind == NodeKind::ResourceDocument && out.len() < max_candidates {
+                    for child_id in graph.get_node_ids_by_file(&file_path) {
+                        if out.len() >= max_candidates {
+                            break;
+                        }
+                        if child_id != meta.id {
+                            out.push(ket_core::ResourceRelationCandidate::Node {
+                                node_id: child_id,
+                                direction: ket_core::ResourceRelationDirection::Outgoing,
+                                relation: ket_core::ResourceRelationKind::ResourceLink,
+                                edge_kind: "uses_resource".to_string(),
+                                via_resource: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if view.include_incoming && out.len() < max_candidates {
+            let remaining = max_candidates - out.len();
+            for caller_id in graph.incoming_referrers(&meta.id).into_iter().take(remaining) {
+                if caller_id == meta.id {
+                    continue;
+                }
+                out.push(ket_core::ResourceRelationCandidate::Node {
+                    node_id: caller_id,
+                    direction: ket_core::ResourceRelationDirection::Incoming,
+                    relation: ket_core::ResourceRelationKind::Consumer,
+                    edge_kind: "references".to_string(),
+                    via_resource: None,
+                });
+            }
+        }
+
+        out
+    }
 }
 
 fn format_prose_diff_summary(
