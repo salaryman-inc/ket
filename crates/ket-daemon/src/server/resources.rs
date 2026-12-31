@@ -1,5 +1,6 @@
 use super::state::{EventHub, EventRecord, Snapshot};
 use crate::workspace::{
+    bound_tracks_response, build_goals_resource_response, build_superpositions_resource_response,
     classify_node_meta_read_access, format_superpositions_for_mcp, policy_fingerprint,
     render_safe_node_code, resolve_symbol_alias, valid_goal_id, NodeReadAccess,
 };
@@ -93,6 +94,82 @@ fn resolve_optional_policy(
     view.resolve_actor_policy_from_args(actor_id, params)
         .map(|(_, pol, _)| Some(pol))
         .map_err(|(reason, _)| (-32003, format!("Unauthorized resource access: {reason}")))
+}
+
+fn parse_resource_read_args(
+    params: &Value,
+    query_str: Option<&str>,
+) -> Result<Value, (i32, String)> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "limit",
+        "cursor",
+        "includeDetails",
+        "section",
+        "status",
+        "goalStatus",
+        "query",
+        "goalQuery",
+        "raw",
+        "label",
+        "summaryOnly",
+        "includeNodes",
+    ];
+    let mut map = serde_json::Map::new();
+    if let Some(obj) = params.as_object() {
+        for &k in ALLOWED_KEYS {
+            if let Some(v) = obj.get(k) {
+                if !v.is_null() {
+                    map.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(qs) = query_str {
+        for pair in qs.split('&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_uri_component(raw_k);
+            let val = decode_uri_component(raw_v);
+            match key.as_str() {
+                "limit" => {
+                    let n = val.parse::<u64>().map_err(|_| {
+                        (
+                            -32602,
+                            format!("Invalid limit query parameter '{val}': expected positive integer"),
+                        )
+                    })?;
+                    map.insert(key, json!(n));
+                }
+                "includeDetails" | "raw" | "summaryOnly" | "includeNodes" => {
+                    let b = match val.as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err((
+                                -32602,
+                                format!("Invalid boolean query parameter '{key}={val}'"),
+                            ));
+                        }
+                    };
+                    map.insert(key, json!(b));
+                }
+                "cursor" | "section" | "status" | "goalStatus" | "query" | "goalQuery"
+                | "label" => {
+                    map.insert(key, json!(val));
+                }
+                _ => {
+                    return Err((
+                        -32602,
+                        format!("Unknown resource query parameter '{key}'"),
+                    ));
+                }
+            }
+        }
+    }
+    if map.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Object(map))
+    }
 }
 
 fn format_cursor(stream_epoch: &str, policy: Option<&CapabilityPolicy>, seq: u64) -> String {
@@ -382,12 +459,32 @@ fn dispatch(
         );
     }
 
-    let node_id = uri.strip_prefix("ket://node/");
+    let (base_uri, query_str) = if method == "resources/read" {
+        match uri.split_once('?') {
+            Some((base, q))
+                if matches!(
+                    base,
+                    "ket://status"
+                        | "ket://goals"
+                        | "ket://tracks"
+                        | "ket://superpositions"
+                        | "ket://releases"
+                ) =>
+            {
+                (base, Some(q))
+            }
+            _ => (uri, None),
+        }
+    } else {
+        (uri, None)
+    };
+
+    let node_id = base_uri.strip_prefix("ket://node/");
     let node_meta = match node_id {
         Some(id) => view.graph.try_get_node_meta(id).map_err(|e| (-32000, e))?,
         None => None,
     };
-    if !RESOURCES.iter().any(|(u, _)| *u == uri) && node_meta.is_none() {
+    if !RESOURCES.iter().any(|(u, _)| *u == base_uri) && node_meta.is_none() {
         return Err((-32002, format!("Resource not found: {uri}")));
     }
     if let Some(target_meta) = node_meta {
@@ -406,21 +503,18 @@ fn dispatch(
         subscriptions.insert(uri.to_owned());
         return Ok(json!({}));
     }
-    let body = match uri {
-        "ket://status" => {
-            if let Some(ref pol) = policy {
-                view.status_json_for_args(Some(pol), &Value::Null)
-                    .map_err(|e| (-32603, e))?
-            } else {
-                (*view.status_json()).clone()
-            }
-        }
+    let read_args = parse_resource_read_args(params, query_str)?;
+    let body = match base_uri {
+        "ket://status" => view
+            .status_json_for_args(policy.as_ref(), &read_args)
+            .map_err(|e| (-32602, e))?,
         "ket://releases" => {
-            crate::releases::discovery(&view.releases, &view.release_roots, &Value::Null)
-                .map_err(|e| (-32603, e))?
+            crate::releases::discovery(&view.releases, &view.release_roots, &read_args)
+                .map_err(|e| (-32602, e))?
         }
-        "ket://tracks" => view.tracks.clone(),
-        "ket://goals" => view.goals.clone(),
+        "ket://tracks" => bound_tracks_response(&view.tracks, &read_args).map_err(|e| (-32602, e))?,
+        "ket://goals" => build_goals_resource_response(&view.goals, policy.as_ref(), &read_args)
+            .map_err(|e| (-32602, e))?,
         "ket://frontier" => json!({
             "frontier": view.frontier,
             "tips": view.tips,
@@ -431,10 +525,16 @@ fn dispatch(
             "earliestAvailableSeq": cursor_ref.1,
             "latestSeq": cursor_ref.2,
         }),
-        "ket://superpositions" => json!({
-            "activeSuperpositions": view.formatted_superpositions(),
-            "activeCausalConflicts": view.active_causal_conflicts
-        }),
+        "ket://superpositions" => build_superpositions_resource_response(
+            &view.frontier,
+            &view.graph,
+            &view.active_superpositions,
+            &view.active_causal_conflicts,
+            &view.finality,
+            policy.as_ref(),
+            &read_args,
+        )
+        .map_err(|e| (-32602, e))?,
         "ket://drafts" => {
             let caller_actor_id = params["actorId"]
                 .as_str()

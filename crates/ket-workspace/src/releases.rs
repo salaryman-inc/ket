@@ -422,12 +422,84 @@ pub fn discovery(
     args: &Value,
 ) -> Result<Value, String> {
     let summary = |r: &Release| r.summary(roots);
-    if let Some(label) = args.get("label") {
+    if let Some(label) = args.get("label").filter(|v| !v.is_null()) {
         return Ok(summary(
             records
                 .get(label.as_str().ok_or("Invalid release label")?)
                 .ok_or("Unknown release")?,
         ));
     }
-    Ok(json!({"releases":records.values().map(summary).collect::<Vec<_>>() }))
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "limit must be a positive integer".to_string())?;
+            if n == 0 {
+                return Err("limit must be at least 1".to_string());
+            }
+            Some((n as usize).min(crate::workspace::MAX_STATUS_NODE_LIMIT))
+        }
+    };
+    let cursor = match args.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let num_str = trimmed.strip_prefix("offset:").unwrap_or(trimmed);
+                let parsed = num_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid cursor '{trimmed}': expected 'offset:<n>'"))?;
+                Some(parsed)
+            }
+        }
+        Some(_) => return Err("cursor must be a string".to_string()),
+    };
+    let include_details = match args.get("includeDetails") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("includeDetails must be a boolean".to_string()),
+    };
+
+    let mut ordered: Vec<&Release> = records.values().collect();
+    ordered.sort_by(|a, b| {
+        b.proof
+            .attestation
+            .manifest
+            .issued_at_unix
+            .cmp(&a.proof.attestation.manifest.issued_at_unix)
+            .then_with(|| {
+                b.proof
+                    .attestation
+                    .manifest
+                    .release_tag
+                    .cmp(&a.proof.attestation.manifest.release_tag)
+            })
+    });
+    let total = ordered.len();
+    let offset = cursor.unwrap_or(0);
+    let page_limit = limit.unwrap_or_else(|| {
+        if include_details {
+            total.max(1)
+        } else {
+            crate::workspace::DEFAULT_STATUS_HISTORY_LIMIT
+        }
+    });
+    let start = offset.min(total);
+    let end = start.saturating_add(page_limit).min(total);
+    let truncated = end < total;
+    let next_cursor = truncated.then(|| format!("offset:{end}"));
+    let releases: Vec<Value> = ordered[start..end].iter().map(|r| summary(r)).collect();
+
+    Ok(json!({
+        "releases": releases,
+        "releaseCount": total,
+        "returnedCount": releases.len(),
+        "historyLimit": crate::workspace::DEFAULT_STATUS_HISTORY_LIMIT,
+        "releasesTruncated": truncated,
+        "truncated": truncated,
+        "nextCursor": next_cursor,
+    }))
 }

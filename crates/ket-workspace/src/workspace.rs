@@ -25,7 +25,10 @@ mod diagnostics;
 pub mod genesis_worker;
 mod goals;
 mod revisions;
-pub use goals::{add_goals, external_selection, valid as valid_goal_id, GoalRecord, GoalRegistry, GoalStatus};
+pub use goals::{
+    add_goals, add_goals_bounded, build_goals_resource_response, external_selection,
+    valid as valid_goal_id, GoalRecord, GoalRegistry, GoalStatus,
+};
 pub use revisions::SubmissionWorker;
 use revisions::ProposalJournal;
 mod discovery;
@@ -48,12 +51,13 @@ mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
 pub use access::{policy_fingerprint, EffectivePolicy, ReadAuthoritySnapshot};
 pub use discovery::{
-    build_explore_base_status, build_explore_direct, build_explore_response,
-    build_explore_unfiltered, build_status_response, effective_file_path,
+    bound_tracks_response, build_explore_base_status, build_explore_direct,
+    build_explore_response, build_explore_unfiltered, build_list_nodes_response,
+    build_status_response, build_superpositions_resource_response, effective_file_path,
     execute_search_with_index, has_explore_options, has_status_options,
     merge_status_counterexamples, node_kind_str, DirectExploreInput, DirectStatusInput,
-    DEFAULT_STATUS_HISTORY_LIMIT, DEFAULT_STATUS_INLINE_NODE_THRESHOLD, DEFAULT_STATUS_NODE_LIMIT,
-    MAX_STATUS_NODE_LIMIT,
+    DEFAULT_EXPLORE_SUMMARY_MODULE_LIMIT, DEFAULT_STATUS_HISTORY_LIMIT,
+    DEFAULT_STATUS_INLINE_NODE_THRESHOLD, DEFAULT_STATUS_NODE_LIMIT, MAX_STATUS_NODE_LIMIT,
 };
 pub use search_index::SearchIndexCache;
 pub use read::{
@@ -3675,6 +3679,27 @@ impl KetWorkspaceServer {
         cfg.default_landing = Some(self.default_landing_track());
         cfg.default_proposal_base = Some(self.default_proposal_base());
         cfg
+    }
+
+    /// Build the full untruncated tracks/proposals/events snapshot used internally by daemon
+    /// snapshot capture and diffing; MCP `ket_tracks` and `ket://tracks` bound this view.
+    pub fn tracks_full_snapshot_json(&self) -> Value {
+        let default_landing = self.default_landing_track();
+        let default_proposal_base = self.default_proposal_base();
+        let tracks: Vec<Value> = self
+            .tracks
+            .tracks
+            .values()
+            .map(|t| self.track_view_json(t, &default_landing, &default_proposal_base))
+            .collect();
+        json!({
+            "ok": true,
+            "defaultLanding": default_landing,
+            "defaultProposalBase": default_proposal_base,
+            "tracks": tracks,
+            "proposals": self.tracks.proposals.values().collect::<Vec<_>>(),
+            "emittedEvents": self.tracks.emitted_events,
+        })
     }
 
     fn track_view_json(
@@ -10116,12 +10141,12 @@ impl KetWorkspaceServer {
                     };
                     let mut result =
                         discovery::build_explore_direct(&input, actor_policy.as_ref(), args)?;
-                    add_goals(
+                    add_goals_bounded(
                         &mut result,
                         &json!(self.goal_views(None, None)),
                         actor_policy.as_ref(),
                         args,
-                    );
+                    )?;
                     return Ok(result);
                 }
                 let frontier = self.repo.frontier_id();
@@ -10159,12 +10184,12 @@ impl KetWorkspaceServer {
                         args["includeDetails"].as_bool().unwrap_or(false),
                     );
                 }
-                add_goals(
+                add_goals_bounded(
                     &mut result,
                     &json!(self.goal_views(None, None)),
                     actor_policy.as_ref(),
                     args,
-                );
+                )?;
                 Ok(result)
             }
             "ket_search" => {
@@ -10249,37 +10274,13 @@ impl KetWorkspaceServer {
                 } else {
                     None
                 };
-                let nodes: Vec<Value> = self
-                    .repo
-                    .graph
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        classify_node_read_access(n, actor_policy.as_ref())
-                            != NodeReadAccess::Denied
-                    })
-                    .map(|n| {
-                        let mut item = json!({
-                            "id": n.id,
-                            "module": n.module,
-                            "name": n.name,
-                            "kind": n.kind,
-                            "language": n.language,
-                            "signature": n.contract.signature,
-                        });
-                        if n.is_confidential() {
-                            item["redacted"] = json!(true);
-                            item["confidentialityMode"] =
-                                json!(n.confidentiality_mode().as_str());
-                        }
-                        item
-                    })
-                    .collect();
-                Ok(json!({
-                    "ok": true,
-                    "frontier": self.repo.frontier_id(),
-                    "nodes": nodes,
-                }))
+                let frontier = self.repo.frontier_id();
+                discovery::build_list_nodes_response(
+                    &self.repo.graph,
+                    &frontier,
+                    actor_policy.as_ref(),
+                    args,
+                )
             }
             "ket_read" => {
                 let frontier = self.repo.frontier_id();
@@ -11443,22 +11444,8 @@ impl KetWorkspaceServer {
                 crate::releases::discovery(&self.releases, &self.release_trust_roots, args)
             }
             "ket_tracks" => {
-                let default_landing = self.default_landing_track();
-                let default_proposal_base = self.default_proposal_base();
-                let tracks: Vec<Value> = self
-                    .tracks
-                    .tracks
-                    .values()
-                    .map(|t| self.track_view_json(t, &default_landing, &default_proposal_base))
-                    .collect();
-                Ok(json!({
-                    "ok": true,
-                    "defaultLanding": default_landing,
-                    "defaultProposalBase": default_proposal_base,
-                    "tracks": tracks,
-                    "proposals": self.tracks.proposals.values().collect::<Vec<_>>(),
-                    "emittedEvents": self.tracks.emitted_events,
-                }))
+                let raw = self.tracks_full_snapshot_json();
+                discovery::bound_tracks_response(&raw, args)
             }
             "ket_track_show" => {
                 let name = args["name"]
