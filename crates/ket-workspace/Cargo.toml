@@ -1,0 +1,32 @@
+[package]
+name = "ket-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Reusable transport-independent Ket workspace engine: storage, transaction recovery, reconciliation, verification, authorization, and read-only review"
+repository.workspace = true
+
+[dependencies]
+ket-core.workspace = true
+ket-crypto.workspace = true
+ket-lang.workspace = true
+semver = { version = "1", features = ["serde"] }
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+hmac = "0.12"
+rand_core.workspace = true
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm", "hybrid", "perf-literal", "unicode"] }
+subtle = "2"
+tracing.workspace = true
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+toml = "0.9"
+serde_yaml_ng = "0.10"
+url = "2"
+
+[lints]
+workspace = true

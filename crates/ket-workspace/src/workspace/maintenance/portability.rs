@@ -1119,8 +1119,17 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
 
     let daemon_json = ket_dir.join("daemon.json");
     if exists(&daemon_json)? && daemon_json.is_file() {
-        let active_daemon = crate::server::DaemonClient::discover(root).is_ok_and(|c| c.is_some());
-        if !active_daemon {
+        let registration = fs::File::options()
+            .read(true)
+            .write(repair)
+            .create(repair)
+            .truncate(false)
+            .open(ket_dir.join("daemon.lock"));
+        let unowned = match &registration {
+            Ok(lock) => lock.try_lock_shared().is_ok(),
+            Err(e) => !repair && e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if unowned {
             let bytes = fs::read(&daemon_json).unwrap_or_default();
             let valid_json = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok();
             if !valid_json {

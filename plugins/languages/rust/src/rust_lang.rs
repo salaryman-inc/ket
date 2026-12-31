@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-const MAX_PARALLEL_WORKERS: usize = 16;
+const MAX_PARALLEL_WORKERS: usize = 6;
 const PARSE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn rel_posix(root: &Path, abs: &Path) -> String {

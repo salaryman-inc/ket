@@ -1,6 +1,6 @@
 mod attest;
 mod binding;
-mod bundles;
+pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod check;
 mod deps;
@@ -9,8 +9,8 @@ pub use deps::DependencyConfig;
 mod diagnostics;
 mod goals;
 mod revisions;
-pub(crate) use goals::{add_goals, valid as valid_goal_id};
-pub use goals::{external_selection, GoalRecord, GoalRegistry, GoalStatus};
+pub use goals::{add_goals, external_selection, valid as valid_goal_id, GoalRecord, GoalRegistry, GoalStatus};
+pub use revisions::SubmissionWorker;
 use revisions::ProposalJournal;
 mod discovery;
 mod edit;
@@ -26,29 +26,30 @@ mod secrets;
 mod superposition;
 mod media;
 mod text;
-pub use superposition::SuperpositionPolicy;
-pub(crate) use superposition::{add_ownership, format_superpositions_for_mcp};
+pub use superposition::{add_ownership, format_superpositions_for_mcp, SuperpositionPolicy};
 mod webhook;
 mod witness_index;
 use crate::security::{Context as SecurityContext, Forwarder, Kind, Restrictions};
-pub(crate) use access::{policy_fingerprint, ReadAuthoritySnapshot};
-pub(crate) use discovery::{
+pub use access::{policy_fingerprint, EffectivePolicy, ReadAuthoritySnapshot};
+pub use discovery::{
     build_explore_direct, build_explore_response, effective_file_path, execute_search_with_index,
     has_explore_options, node_kind_str, DirectExploreInput,
 };
-pub(crate) use search_index::SearchIndexCache;
-pub(crate) use read::{
+pub use search_index::SearchIndexCache;
+pub use read::{
     classify_node_meta_read_access, classify_node_read_access, filter_status_payload_for_policy,
     filter_ui_state_for_policy, reject_read, render_safe_node_code, resolve_symbol_alias,
     NodeReadAccess, ReadContextData, ReadContextRef, ReadTracking, RegisteredWitnesses,
     WitnessSummary,
 };
-pub(crate) use witness_index::{
+pub use witness_index::{
     derive_snapshot_index, resolve_live_index as resolve_live_witness_index, CachedWitnessState,
     DiscoveredWitnessIndex,
 };
-pub(crate) use readonly::replay_frontier_graph_readonly;
-pub use readonly::{FileMetadataStamp, ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint};
+pub use readonly::{
+    replay_frontier_graph_readonly, FileMetadataStamp, ReadOnlyWorkspaceSnapshot,
+    WorkspaceDirFingerprint,
+};
 pub use secrets::{
     DecryptedGraphView, GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
@@ -194,7 +195,21 @@ impl McpProfile {
     }
 }
 
-pub(crate) fn check_tool_profile(profile: McpProfile, name: &str) -> Result<(), String> {
+pub(crate) fn validate_patch_paths_on_graph(
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+) -> Result<(), String> {
+    ket_core::validate_metadata(&patch.metadata)?;
+    for op in &patch.mutates {
+        ket_core::validate_graph_op_paths(op, Some(graph))?;
+        if let Some(blob_ref) = op.blob_ref() {
+            blob_ref.validate()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn check_tool_profile(profile: McpProfile, name: &str) -> Result<(), String> {
     if profile.allows_tool(name) {
         return Ok(());
     }
@@ -206,7 +221,7 @@ pub(crate) fn check_tool_profile(profile: McpProfile, name: &str) -> Result<(), 
     Err(format!("Unknown ket tool: {name}"))
 }
 
-pub(crate) fn unix_now_secs() -> u64 {
+pub fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -435,7 +450,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) goals: GoalRegistry,
     pub(crate) consumed_action_nonces: Vec<ConsumedActionNonce>,
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
-    pub(crate) releases: crate::releases::Releases,
+    pub releases: crate::releases::Releases,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub(crate) trust_anchor_mac: Option<String>,
 }
@@ -1216,8 +1231,8 @@ fn compute_sandbox_policy(
         .with_unsafe_allow_unsandboxed(unsafe_unsandboxed)
 }
 
-type PreverifiedKey = (String, String, Vec<String>, Vec<String>);
-pub(crate) type PreverifiedResults = BTreeMap<PreverifiedKey, VerificationResult>;
+pub type PreverifiedKey = (String, String, Vec<String>, Vec<String>);
+pub type PreverifiedResults = BTreeMap<PreverifiedKey, VerificationResult>;
 
 fn preverified_key(
     repo: &KetRepo,
@@ -1279,19 +1294,33 @@ impl DetachedVerifier {
     }
 }
 
+impl std::fmt::Debug for DetachedVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetachedVerifier")
+            .field("scope", &self.scope)
+            .field("custom_fp", &self.custom_fp)
+            .field("unsafe_unsandboxed", &self.unsafe_unsandboxed)
+            .field("bypass_cache", &self.bypass_cache)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Prepared `ket_check` execution: either already resolved (rejection/conflicts) or ready
 /// to execute compiler/witness verification without holding workspace or file locks.
-pub(crate) enum PreparedCheck {
+#[derive(Debug)]
+pub enum PreparedCheck {
     Immediate(Value),
     NeedsVerification(Box<DetachedCheckJob>),
 }
 
-pub(crate) enum DetachedCheckJob {
+#[derive(Debug)]
+pub enum DetachedCheckJob {
     Edit(Box<DetachedEditCheckJob>),
     OnDemand(Box<DetachedOnDemandCheckJob>),
 }
 
-pub(crate) struct DetachedEditCheckJob {
+#[derive(Debug)]
+pub struct DetachedEditCheckJob {
     verifier: DetachedVerifier,
     repo: KetRepo,
     candidate_graph: SemanticGraph,
@@ -1310,7 +1339,8 @@ pub(crate) struct DetachedEditCheckJob {
     raw_superpositions: bool,
 }
 
-pub(crate) struct DetachedOnDemandCheckJob {
+#[derive(Debug)]
+pub struct DetachedOnDemandCheckJob {
     verifier: DetachedVerifier,
     repo: KetRepo,
     frontier: FrontierId,
@@ -1325,7 +1355,7 @@ pub(crate) struct DetachedOnDemandCheckJob {
 }
 
 impl DetachedCheckJob {
-    pub(crate) fn execute(self) -> Value {
+    pub fn execute(self) -> Value {
         let mut out = match self {
             Self::Edit(job) => job.execute(),
             Self::OnDemand(job) => job.execute(),
@@ -1454,23 +1484,25 @@ impl DetachedOnDemandCheckJob {
 
 /// Speculative solve job executed completely outside the workspace mutex and `.ket/lock`,
 /// producing pre-verified component results that are optimistically re-validated on commit.
-pub(crate) struct SpeculativeSolveJob {
-    pub(crate) base_revision: [u8; 64],
-    pub(crate) base_frontier: String,
-    pub(crate) base_patch_counter: usize,
+#[derive(Debug)]
+pub struct SpeculativeSolveJob {
+    pub base_revision: [u8; 64],
+    pub base_frontier: String,
+    pub base_patch_counter: usize,
     verifier: DetachedVerifier,
     repo: KetRepo,
 }
 
-pub(crate) struct PreverifiedSolve {
-    pub(crate) base_revision: [u8; 64],
-    pub(crate) base_frontier: String,
-    pub(crate) base_patch_counter: usize,
-    pub(crate) results: PreverifiedResults,
+#[derive(Debug)]
+pub struct PreverifiedSolve {
+    pub base_revision: [u8; 64],
+    pub base_frontier: String,
+    pub base_patch_counter: usize,
+    pub results: PreverifiedResults,
 }
 
 impl SpeculativeSolveJob {
-    pub(crate) fn execute(mut self) -> PreverifiedSolve {
+    pub fn execute(mut self) -> PreverifiedSolve {
         let checks = self.verifier.as_checks();
         let results = RefCell::new(PreverifiedResults::new());
         let _ = self
@@ -1973,19 +2005,20 @@ struct RecordedSubmission {
 
 /// Lightweight runtime settings preserved across managed workspace unload and on-demand wake.
 #[derive(Debug, Clone)]
-pub(crate) struct WorkspaceOpenSpec {
-    pub(crate) source_dir: PathBuf,
-    pub(crate) store_root: PathBuf,
-    pub(crate) profile: McpProfile,
-    pub(crate) key_home_override: Option<PathBuf>,
-    pub(crate) cache_budgets: ket_core::WorkspaceCacheBudgets,
-    pub(crate) unsafe_unsandboxed_witnesses: bool,
-    pub(crate) webhook_urls: Vec<String>,
-    pub(crate) webhook_secrets: BTreeMap<String, String>,
-    pub(crate) webhook_config: WebhookConfig,
-    pub(crate) webhook_auto_dispatch: bool,
-    pub(crate) max_metrics_events: usize,
-    pub(crate) max_metrics_bytes: usize,
+pub struct WorkspaceOpenSpec {
+    pub source_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub profile: McpProfile,
+    pub key_home_override: Option<PathBuf>,
+    pub hosted_mode: bool,
+    pub cache_budgets: ket_core::WorkspaceCacheBudgets,
+    pub unsafe_unsandboxed_witnesses: bool,
+    pub webhook_urls: Vec<String>,
+    pub webhook_secrets: BTreeMap<String, String>,
+    pub webhook_config: WebhookConfig,
+    pub webhook_auto_dispatch: bool,
+    pub max_metrics_events: usize,
+    pub max_metrics_bytes: usize,
     custom_verifier: Option<VerifierHook>,
     custom_verifier_fingerprint: String,
 }
@@ -2035,7 +2068,7 @@ pub struct KetWorkspaceServer {
     wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
-    pub(crate) releases: crate::releases::Releases,
+    pub releases: crate::releases::Releases,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
     pub narrative: NarrativeLedger,
     pub metrics: MetricsTracker,
@@ -2070,7 +2103,7 @@ pub struct KetWorkspaceServer {
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
     cached_discovered_witnesses: RefCell<Option<CachedWitnessState>>,
-    pub(crate) read_tracking: ReadTracking,
+    pub read_tracking: ReadTracking,
     warm_verifiers: Arc<WarmVerificationPool>,
     pub verification_cache: VerificationCache,
     verified_clean_roots: Arc<RwLock<BTreeSet<String>>>,
@@ -2078,11 +2111,12 @@ pub struct KetWorkspaceServer {
     custom_verifier: Option<VerifierHook>,
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
+    hosted_mode: bool,
     key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub last_phase_timings: ket_core::PhaseTimings,
-    pub(crate) search_index: SearchIndexCache,
-    cache_budgets: ket_core::WorkspaceCacheBudgets,
+    pub search_index: SearchIndexCache,
+    pub cache_budgets: ket_core::WorkspaceCacheBudgets,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
 }
 
@@ -2095,7 +2129,7 @@ impl KetWorkspaceServer {
         Self::new_with_key_home(source_dir, store_root, profile, None)
     }
 
-    /// Open without resuming checks or scheduling background probes.
+    /// Open without resuming checks, scheduling background probes, or spawning webhook workers.
     pub fn open_for_review(source_dir: PathBuf, store_root: Option<PathBuf>) -> Result<Self, String> {
         if !source_dir.is_dir() {
             return Err(format!(
@@ -2106,9 +2140,74 @@ impl KetWorkspaceServer {
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
-        let mut ws = Self::load_locked(source_dir, store, McpProfile::Full, None, &lock)?;
+        let mut ws = Self::load_locked(source_dir, store, McpProfile::Full, None, &lock, false)?;
+        ws.webhook_auto_dispatch = false;
         ws.search_index = SearchIndexCache::new(None);
         Ok(ws)
+    }
+
+    /// Open a workspace in hosted mode: public keys only, zero caller signing keys,
+    /// and `local_signer()` / `signer_at()` disabled so callers always sign outside
+    /// the hosting boundary.
+    pub fn open_hosted(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+    ) -> Result<Self, String> {
+        Self::open_hosted_with_key_home(source_dir, store_root, profile, None)
+    }
+
+    /// Open a workspace in hosted mode with an explicit trust-anchor `key_home` while
+    /// strictly keeping caller ML-DSA-87 signing keys outside the hosting interface.
+    pub fn open_hosted_with_key_home(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+        key_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let mut ws = Self::new_with_key_home(source_dir, store_root, profile, key_home)?;
+        ws.enter_hosted_mode();
+        Ok(ws)
+    }
+
+    /// Open a workspace in hosted read-only review mode without starting background
+    /// probe, decision, or webhook workers, and with zero caller signing keys.
+    pub fn open_hosted_for_review(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+    ) -> Result<Self, String> {
+        let source_dir = source_dir.as_ref().to_path_buf();
+        let store = store_root.unwrap_or_else(|| source_dir.clone());
+        let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
+        Transaction::recover_with_key_home(&store, None)?;
+        let mut ws = Self::load_locked(source_dir, store, profile, None, &lock, false)?;
+        ws.webhook_auto_dispatch = false;
+        ws.search_index = SearchIndexCache::new(None);
+        ws.enter_hosted_mode();
+        Ok(ws)
+    }
+
+    /// Transition this workspace handle into hosted mode, clearing any private key
+    /// material and preventing future access to local caller signing keys.
+    pub fn enter_hosted_mode(&mut self) {
+        self.hosted_mode = true;
+        for key in self.keys.keys.values_mut() {
+            key.private_key_b64 = None;
+        }
+    }
+
+    /// Return `true` when this workspace enforces hosted mode (no caller signing keys).
+    pub const fn is_hosted_mode(&self) -> bool {
+        self.hosted_mode
+    }
+
+    /// Return `true` if any private signing key material is currently held in memory.
+    pub fn has_caller_signing_keys(&self) -> bool {
+        self.keys
+            .keys
+            .values()
+            .any(|key| key.private_key_b64.is_some())
     }
 
     pub fn new_with_key_home(
@@ -2129,7 +2228,7 @@ impl KetWorkspaceServer {
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
         let mut server =
-            Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock)?;
+            Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock, true)?;
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
         server.schedule_probes();
@@ -2142,6 +2241,7 @@ impl KetWorkspaceServer {
         profile: McpProfile,
         key_home: Option<&Path>,
         lock: &WorkspaceLock,
+        start_background_workers: bool,
     ) -> Result<Self, String> {
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
@@ -2591,6 +2691,7 @@ impl KetWorkspaceServer {
             custom_verifier: None,
             custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
+            hosted_mode: false,
             key_id: None,
             unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
             last_phase_timings: ket_core::PhaseTimings::default(),
@@ -2673,7 +2774,8 @@ impl KetWorkspaceServer {
         timings.suffix_replay_us = elapsed_us(replay_start);
         timings.total_us = elapsed_us(total_start);
         server.startup_timings = timings;
-        if server.webhook_auto_dispatch
+        if start_background_workers
+            && server.webhook_auto_dispatch
             && load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0)
         {
             spawn_outbox_flush(
@@ -2931,7 +3033,7 @@ impl KetWorkspaceServer {
         )
     }
 
-    pub(crate) fn spawn_due_webhook_flush(&self) {
+    pub fn spawn_due_webhook_flush(&self) {
         if !self.webhook_auto_dispatch {
             return;
         }
@@ -2946,7 +3048,7 @@ impl KetWorkspaceServer {
         }
     }
 
-    pub(crate) fn invalidate_disk_revision(&self) {
+    pub fn invalidate_disk_revision(&self) {
         self.disk_revision.set(None);
     }
 
@@ -3058,13 +3160,13 @@ impl KetWorkspaceServer {
         ))
     }
 
-    pub(crate) fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
+    pub fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
         self.disk_revision.get() == Some(preverified.base_revision)
             && self.repo.frontier_id() == preverified.base_frontier
             && self.patch_counter == preverified.base_patch_counter
     }
 
-    pub(crate) fn with_preverified_results<T>(
+    pub fn with_preverified_results<T>(
         &mut self,
         results: PreverifiedResults,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
@@ -3221,7 +3323,7 @@ impl KetWorkspaceServer {
 
     /// Prepare a dry-run `ket_check` under the workspace lock, returning either an immediate
     /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
-    pub(crate) fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+    pub fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
         if !check::has_edit_payload(args) {
             return self.prepare_on_demand_check_locked(args);
         }
@@ -3482,7 +3584,7 @@ impl KetWorkspaceServer {
     /// `ket_solve`, `ket_resolve`, `ket_resolve_superposition`) so compiler/witness checks run
     /// outside both `Mutex<KetWorkspaceServer>` and `.ket/lock`. Returns `None` when the
     /// tool does not need detached verification or fails pre-checks (which then run inline).
-    pub(crate) fn prepare_speculative_tool_locked(
+    pub fn prepare_speculative_tool_locked(
         &self,
         name: &str,
         args: &Value,
@@ -3878,7 +3980,7 @@ impl KetWorkspaceServer {
     }
 
     /// Build a speculative solve job for `/api/lens/land` so lens verification runs without locks.
-    pub(crate) fn prepare_speculative_lens_locked(
+    pub fn prepare_speculative_lens_locked(
         &self,
         patch: &CausalPatch,
         cert: Option<&ShortLivedCert>,
@@ -4729,14 +4831,7 @@ impl KetWorkspaceServer {
     }
 
     fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
-        ket_core::validate_metadata(&patch.metadata)?;
-        for op in &patch.mutates {
-            ket_core::validate_graph_op_paths(op, Some(&self.repo.graph))?;
-            if let Some(blob_ref) = op.blob_ref() {
-                blob_ref.validate()?;
-            }
-        }
-        Ok(())
+        validate_patch_paths_on_graph(&self.repo.graph, patch)
     }
 
     fn commit_advanced_patches(
@@ -5212,7 +5307,7 @@ impl KetWorkspaceServer {
     /// Rebuild all server-controlled fields, including the next patch ID and
     /// parents, before verifying a locally signed lens edit. Reject stale IDs
     /// and re-derive semantic effect edges server-side before authorization.
-    pub(crate) fn land_signed_lens(
+    pub fn land_signed_lens(
         &mut self,
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
@@ -5892,7 +5987,7 @@ impl KetWorkspaceServer {
 
     /// Refresh only after locking. A long-lived daemon must never solve a new
     /// edit on a snapshot taken before a concurrent CLI writer committed.
-    pub(crate) fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
+    pub fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
         let dir = self.store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&dir)?;
         Transaction::recover_with_key_home(&self.store_root, self.key_home_override.as_deref())?;
@@ -5903,16 +5998,23 @@ impl KetWorkspaceServer {
                 self.profile,
                 self.key_home_override.as_deref(),
                 &lock,
+                self.webhook_auto_dispatch,
             )?;
             for (id, key) in &self.keys.keys {
                 if let Some(public) = fresh.keys.keys.get_mut(id) {
                     if key.public_key_b64 == public.public_key_b64 {
-                        public.private_key_b64.clone_from(&key.private_key_b64);
+                        if !self.hosted_mode {
+                            public.private_key_b64.clone_from(&key.private_key_b64);
+                        }
                     } else if key.private_key_b64.is_some() {
                         return Err(format!("Actor {id} key changed in another process"));
                     }
                 } else if !self.persisted_actors.borrow().contains(id) {
-                    fresh.keys.keys.insert(id.clone(), key.clone());
+                    let mut cloned = key.clone();
+                    if self.hosted_mode {
+                        cloned.private_key_b64 = None;
+                    }
+                    fresh.keys.keys.insert(id.clone(), cloned);
                     if let Some(policy) = self.policies.get(id) {
                         fresh.policies.insert(id.clone(), policy.clone());
                     }
@@ -5949,6 +6051,9 @@ impl KetWorkspaceServer {
                 .custom_verifier_fingerprint
                 .clone_from(&self.custom_verifier_fingerprint);
             fresh.key_home_override = self.key_home_override.take();
+            if self.hosted_mode {
+                fresh.enter_hosted_mode();
+            }
             fresh.tracks.emitted_events = std::mem::take(&mut self.tracks.emitted_events);
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
@@ -7268,12 +7373,13 @@ impl KetWorkspaceServer {
     }
 
     /// Capture lightweight runtime configuration needed to reopen this workspace safely on wake.
-    pub(crate) fn capture_open_spec(&self) -> WorkspaceOpenSpec {
+    pub fn capture_open_spec(&self) -> WorkspaceOpenSpec {
         WorkspaceOpenSpec {
             source_dir: self.source_dir.clone(),
             store_root: self.store_root.clone(),
             profile: self.profile,
             key_home_override: self.key_home_override.clone(),
+            hosted_mode: self.hosted_mode,
             cache_budgets: self.cache_budgets,
             unsafe_unsandboxed_witnesses: self.unsafe_unsandboxed_witnesses,
             webhook_urls: self
@@ -7296,7 +7402,10 @@ impl KetWorkspaceServer {
     }
 
     /// Re-apply captured runtime configuration after reopening a dormant workspace from disk.
-    pub(crate) fn apply_open_spec(&mut self, spec: &WorkspaceOpenSpec) {
+    pub fn apply_open_spec(&mut self, spec: &WorkspaceOpenSpec) {
+        if spec.hosted_mode {
+            self.enter_hosted_mode();
+        }
         self.unsafe_unsandboxed_witnesses = spec.unsafe_unsandboxed_witnesses;
         self.set_cache_budgets(spec.cache_budgets);
         self.webhook_config = spec.webhook_config.clone();
@@ -7316,7 +7425,7 @@ impl KetWorkspaceServer {
 
     /// Clear pooled warm verifiers and retire any idle language worker processes owned by
     /// this workspace.
-    pub(crate) fn release_idle_resources(&self) -> usize {
+    pub fn release_idle_resources(&self) -> usize {
         self.warm_verifiers.clear();
         self.registry.retire_idle_workers()
     }
@@ -8068,7 +8177,7 @@ impl KetWorkspaceServer {
         Ok(None)
     }
 
-    pub(crate) fn build_read_context_data(&self) -> ReadContextData {
+    pub fn build_read_context_data(&self) -> ReadContextData {
         let registered_witnesses: Vec<WitnessSummary> = self
             .repo
             .registered_witnesses
@@ -8097,7 +8206,7 @@ impl KetWorkspaceServer {
         )
     }
 
-    pub(crate) fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+    pub fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" | "ket_explore" => {
                 let actor_policy = if let Some(actor_id) = args["actorId"]
@@ -12400,8 +12509,8 @@ pub mod private_lens;
 pub use lens::{
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
-    land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
+    land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
+    load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
     open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
     open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
     refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,

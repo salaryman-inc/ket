@@ -292,9 +292,9 @@ impl CheckpointPrefixCache {
 /// Compact single-file sequential snapshot pack avoiding `O(N)` per-blob file opens on hydration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CheckpointPack {
-    pub(crate) merkle_root_hex: String,
-    pub(crate) nodes: Vec<SemanticNode>,
+pub struct CheckpointPack {
+    pub merkle_root_hex: String,
+    pub nodes: Vec<SemanticNode>,
 }
 
 /// Append-only incremental delta pack storing only the `k` upserted and removed nodes
@@ -1331,12 +1331,12 @@ impl ContentObjectStore {
         schema::encode(&serde_json::json!({"algorithm":"SHA-384","formats":["json","bin"]}))
     }
 
-    pub(crate) fn blob_path(&self, hash: &str) -> PathBuf {
+    pub fn blob_path(&self, hash: &str) -> PathBuf {
         let prefix = &hash[..2.min(hash.len())];
         self.objects_dir.join(prefix).join(format!("{hash}.json"))
     }
 
-    pub(crate) fn stored_node(node: &SemanticNode) -> SemanticNode {
+    pub fn stored_node(node: &SemanticNode) -> SemanticNode {
         let mut stored = node.clone();
         if legacy_binary_asset_digest(node).is_some() {
             if let Some(index) = stored.body.rfind(':') {
