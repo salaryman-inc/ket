@@ -235,7 +235,7 @@ impl RemoteAuth {
         self
     }
 
-    pub(crate) fn apply_headers<B>(
+    pub fn apply_headers<B>(
         &self,
         method: &str,
         url: &str,

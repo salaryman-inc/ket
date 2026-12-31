@@ -213,6 +213,7 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
             McpProfile::Full,
             None,
             &lock,
+            false,
         )?;
     drop(lock);
     loop {

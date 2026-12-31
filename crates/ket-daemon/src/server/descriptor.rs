@@ -244,3 +244,21 @@ impl DaemonClient {
             .map_err(|e| format!("Invalid JSON tool payload from daemon ({name}): {e}"))
     }
 }
+
+impl ket_workspace::WorkspaceSubmissionTransport for DaemonClient {
+    fn land_signed_patch(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
+        self.land_with_cert(patch, cert)
+    }
+
+    fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String> {
+        Self::call_tool(self, name, args)
+    }
+
+    fn submission_lock_name(&self) -> Option<&str> {
+        Some("daemon.land.lock")
+    }
+}

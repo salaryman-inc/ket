@@ -6,7 +6,7 @@ use super::{
 };
 use ket_core::events::KetEvent;
 
-type SubmissionWorker = Box<dyn FnOnce() -> Result<Vec<ket_core::ProposalEvent>, String> + Send>;
+pub type SubmissionWorker = Box<dyn FnOnce() -> Result<Vec<ket_core::ProposalEvent>, String> + Send>;
 pub(crate) type ProposalJournal = BTreeMap<String, History>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,12 +171,12 @@ impl KetWorkspaceServer {
         Ok((ids, goal))
     }
 
-    pub(crate) fn proposal_feedback_count(&self) -> usize {
+    pub fn proposal_feedback_count(&self) -> usize {
         self.proposal_journal.values().map(|h| h.events.len()).sum()
     }
 
     /// Snapshot per-proposal feedback events for change-feed diffing without locking history internals.
-    pub(crate) fn proposal_journal_snapshot(&self) -> BTreeMap<String, Vec<KetEvent>> {
+    pub fn proposal_journal_snapshot(&self) -> BTreeMap<String, Vec<KetEvent>> {
         self.proposal_journal
             .iter()
             .map(|(slug, history)| (slug.clone(), history.events.clone()))
@@ -688,7 +688,7 @@ impl KetWorkspaceServer {
         Ok(view)
     }
 
-    pub(crate) fn submission_worker(
+    pub fn submission_worker(
         &mut self,
         name: &str,
         args: &Value,
@@ -699,6 +699,7 @@ impl KetWorkspaceServer {
         let source = self.source_dir.clone();
         let store = self.store_root.clone();
         let home = self.key_home_override.clone();
+        let hosted_mode = self.hosted_mode;
         let profile = self.profile;
         let custom = self.custom_verifier.clone();
         let fingerprint = self.custom_verifier_fingerprint.clone();
@@ -711,9 +712,13 @@ impl KetWorkspaceServer {
                 }
                 let lock = super::WorkspaceLock::acquire(&store.join(".ket"))?;
                 super::Transaction::recover_with_key_home(&store, home.as_deref())?;
-                let mut worker = Self::load_locked(source, store, profile, home.as_deref(), &lock)?;
+                let mut worker =
+                    Self::load_locked(source, store, profile, home.as_deref(), &lock, true)?;
                 drop(lock);
                 worker.key_home_override = home;
+                if hosted_mode {
+                    worker.enter_hosted_mode();
+                }
                 worker.custom_verifier = custom;
                 worker.custom_verifier_fingerprint = fingerprint;
                 worker.redaction = redaction;
@@ -723,19 +728,24 @@ impl KetWorkspaceServer {
         ))
     }
 
-    pub(crate) fn proposal_worker(
+    pub fn proposal_worker(
         &self,
         args: Value,
     ) -> impl FnOnce() -> Result<Value, String> + Send + 'static {
         let source = self.source_dir.clone();
         let store = self.store_root.clone();
         let home = self.key_home_override.clone();
+        let hosted_mode = self.hosted_mode;
         let profile = self.profile;
         let custom = self.custom_verifier.clone();
         let fingerprint = self.custom_verifier_fingerprint.clone();
         let redaction = self.redaction.clone();
         move || {
-            let mut worker = Self::new_with_key_home(source, Some(store), profile, home)?;
+            let mut worker = if hosted_mode {
+                Self::open_hosted(source, Some(store), profile)?
+            } else {
+                Self::new_with_key_home(source, Some(store), profile, home)?
+            };
             worker.custom_verifier = custom;
             worker.custom_verifier_fingerprint = fingerprint;
             worker.redaction = redaction;

@@ -1253,6 +1253,11 @@ fn is_filesystem_blocked_error(lower: &str) -> bool {
         || lower.contains("operation not permitted")
 }
 
+/// Default glibc arena cap for Linux sandboxed processes so high-core hosts do not exhaust
+/// `RLIMIT_AS` / `RLIMIT_DATA` with per-thread 64 MiB virtual arena reservations.
+#[cfg(target_os = "linux")]
+const DEFAULT_LINUX_MALLOC_ARENA_MAX: &str = "2";
+
 #[cfg(not(windows))]
 fn apply_scrubbed_env(
     cmd: &mut Command,
@@ -1270,6 +1275,8 @@ fn apply_scrubbed_env(
         .env("TEMP", cwd)
         .env("TMPDIR", cwd)
         .env("PYTHONDONTWRITEBYTECODE", "1");
+    #[cfg(target_os = "linux")]
+    cmd.env("MALLOC_ARENA_MAX", DEFAULT_LINUX_MALLOC_ARENA_MAX);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -4272,6 +4279,34 @@ mod tests {
             safe_toolchain_root(&nvm_node, Some(&home)),
             Some(home.join(".nvm/versions/node"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_scrubbed_env_bounds_glibc_malloc_arenas_and_allows_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut default_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(&mut default_cmd, "/bin/true", dir.path(), &[]);
+        let default_arena = default_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(default_arena, Some(DEFAULT_LINUX_MALLOC_ARENA_MAX));
+
+        let mut override_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(
+            &mut override_cmd,
+            "/bin/true",
+            dir.path(),
+            &[("MALLOC_ARENA_MAX".to_string(), "4".to_string())],
+        );
+        let override_arena = override_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(override_arena, Some("4"));
     }
 
     #[test]

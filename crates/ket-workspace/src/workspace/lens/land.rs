@@ -1878,7 +1878,14 @@ pub fn land_human_lens(
     actor_id: &str,
     intent: &str,
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
-    let report = land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)?;
+    let report = land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )?;
     if report.ok {
         Ok((report.landed_patches, report.files, report.frontier))
     } else {
@@ -1893,7 +1900,14 @@ pub fn land_human_lens_detailed(
     actor_id: &str,
     intent: &str,
 ) -> Result<LensLandReport, String> {
-    land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
+    land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )
 }
 
 /// Optional signing, certificate, narrative goal, idempotency, and retry overrides
@@ -1924,23 +1938,6 @@ fn load_key_pair_file(path: &Path) -> Result<ActorKeyPair, String> {
 fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
     let raw = fs::read(path).map_err(|e| format!("Read cert file {}: {e}", path.display()))?;
     serde_json::from_slice(&raw).map_err(|e| format!("Invalid cert file {}: {e}", path.display()))
-}
-
-pub fn land_human_lens_with_daemon(
-    work_dir: &Path,
-    server: &mut KetWorkspaceServer,
-    actor_id: &str,
-    intent: &str,
-    daemon: Option<&crate::server::DaemonClient>,
-) -> Result<LensLandReport, String> {
-    land_human_lens_with_options(
-        work_dir,
-        server,
-        actor_id,
-        intent,
-        daemon,
-        &LensLandOptions::default(),
-    )
 }
 
 fn resolve_land_signer(
@@ -2090,20 +2087,21 @@ fn plan_lens_snapshot_locked(
     })
 }
 
-/// Land local lens edits with optional `goalId`, client signing key, short-lived certificate,
-/// idempotent `operationId`, and bounded retry policy.
+/// Land local lens edits directly against `.ket/` or through a [`crate::engine::WorkspaceSubmissionTransport`].
 ///
-/// Obeys the global lock hierarchy (`Level 1 .ket-lens/lock` -> `Level 2 daemon.land.lock` ->
-/// `Level 3 .ket/lock`). In standalone mode (`daemon.is_none()`), plans against a consistent
+/// Supports optional `goalId`, client signing key, short-lived certificate,
+/// idempotent `operationId`, and bounded retry policy.
+/// Obeys the global lock hierarchy (`Level 1 .ket-lens/lock` -> `Level 2 transport submission lock` ->
+/// `Level 3 .ket/lock`). In standalone mode (`transport.is_none()`), plans against a consistent
 /// snapshot under a brief `.ket/lock`, holds an upload lease for any staged binary chunks,
 /// runs expensive verification completely outside `.ket/lock`, then rechecks snapshot,
 /// frontier, assumptions, and authority under `.ket/lock` with bounded contention retries.
-pub fn land_human_lens_with_options(
+pub fn land_human_lens_with_transport(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
     actor_id: &str,
     intent: &str,
-    daemon: Option<&crate::server::DaemonClient>,
+    transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
     options: &LensLandOptions,
 ) -> Result<LensLandReport, String> {
     let retry_policy = options
@@ -2149,8 +2147,10 @@ pub fn land_human_lens_with_options(
         generate_operation_id("lensop")?
     };
 
-    let _submission = if daemon.is_some() {
-        let lock_path = server.store_root.join(".ket/daemon.land.lock");
+    let _submission = if let Some(lock_name) =
+        transport.and_then(crate::engine::WorkspaceSubmissionTransport::submission_lock_name)
+    {
+        let lock_path = server.store_root.join(".ket").join(lock_name);
         Some(ket_crypto::persistence::WorkspaceLock::acquire_file(
             &lock_path,
             retry_policy.lock_timeout(),
@@ -2161,7 +2161,7 @@ pub fn land_human_lens_with_options(
 
     let mut initial_frontier: Option<FrontierId> = None;
     let mut latest_frontier: Option<FrontierId> = None;
-    let max_attempts = if daemon.is_some() {
+    let max_attempts = if transport.is_some() {
         1
     } else {
         retry_policy.max_attempts()
@@ -2348,13 +2348,13 @@ pub fn land_human_lens_with_options(
                     reconciled_any = true;
                 }
                 reconciled_res
-            } else if let Some(client) = daemon {
+            } else if let Some(client) = transport {
                 let signing_key = signer
                     .as_ref()
-                    .ok_or("A local signing key is required for daemon landing")?;
+                    .ok_or("A local signing key is required for transport landing")?;
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
                 drop(lock);
-                let res = client.land_with_cert(&patch, cert.as_ref());
+                let res = client.land_signed_patch(&patch, cert.as_ref());
                 lock = server.lock_current()?;
                 res
             } else {
@@ -2479,7 +2479,7 @@ pub fn land_human_lens_with_options(
                                 .and_then(|n| n.file_path.as_deref().map(str::to_owned));
                             drop(lock);
                             let resolved =
-                                server.submit_clean_resolution(daemon, &key, request, &code);
+                                server.submit_clean_resolution(transport, &key, request, &code);
                             lock = server.lock_current()?;
                             if let Some(patch_id) = resolved? {
                                 if let Some(path) = merged_path {
