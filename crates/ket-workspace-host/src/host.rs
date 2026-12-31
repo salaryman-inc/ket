@@ -693,10 +693,9 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         owner_tag: impl Into<String>,
     ) -> Result<LeasedStore<R>, HostError> {
         let owner_tag = owner_tag.into();
-        let slot = self.ensure_slot_registered(store_id)?;
-        let _intent = AcquireIntentGuard::enter(&slot);
-
         loop {
+            let intent = self.ensure_slot_registered(store_id)?;
+            let slot = Arc::clone(&intent.slot);
             enum Action<R: HostedRuntime> {
                 Reuse(Arc<ResidentEntry<R>>, LeaseGuard),
                 Wait(Arc<OpeningSignal<R>>),
@@ -754,16 +753,13 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                         }
                         Err(err @ HostError::StoreUnavailable { .. }) => {
                             lease.release();
-                            let unloaded = self
-                                .try_unload_slot(&slot, "store_unavailable", true)
-                                .is_ok();
-                            if unloaded {
-                                self.remove_from_registry(store_id);
-                            }
+                            drop(intent);
+                            let _ = self.unregister(store_id);
                             return Err(err);
                         }
                         Err(err @ HostError::IdentityReplaced { .. }) => {
                             lease.release();
+                            drop(intent);
                             if self
                                 .try_unload_slot(&slot, "identity_replaced", true)
                                 .is_ok()
@@ -1259,10 +1255,10 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
     fn ensure_slot_registered(
         &self,
         store_id: &CanonicalStoreId,
-    ) -> Result<Arc<StoreSlot<R>>, HostError> {
+    ) -> Result<AcquireIntentGuard<R>, HostError> {
         let now_mono = self.clock.now_monotonic();
         let now_unix = self.clock.now_unix_secs();
-        let (slot, persist_res) = {
+        let intent = {
             let mut table = self
                 .table
                 .lock()
@@ -1289,10 +1285,10 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             } else {
                 Ok(())
             };
-            (slot, persist_res)
+            persist_res?;
+            AcquireIntentGuard::enter(&slot)
         };
-        persist_res?;
-        Ok(slot)
+        Ok(intent)
     }
 
     fn record_local_discovery(
@@ -1394,17 +1390,6 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                 now_unix,
             );
         }
-    }
-
-    fn remove_from_registry(&self, store_id: &CanonicalStoreId) {
-        let mut table = self
-            .table
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let key = store_id.as_key();
-        table.slots.remove(&key);
-        table.registry.remove(store_id);
-        let _ = table.registry.persist();
     }
 
     fn evaluate_slot_for_idle_unload(
