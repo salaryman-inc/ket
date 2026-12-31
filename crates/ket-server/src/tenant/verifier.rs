@@ -7,7 +7,7 @@ use super::{
 };
 use ket_core::{TrackState, VerificationTier};
 use ket_crypto::verification::{digest, Subject, VerificationAttestation};
-use ket_daemon::verifier::Job;
+use ket_workspace::verifier::Job;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Queue {
@@ -432,12 +432,12 @@ impl TenantManager {
         }
         let mut staged_events = Vec::new();
         if let Some((a, data)) = event {
-            let ctx = ket_daemon::security::Context {
+            let ctx = ket_workspace::security::Context {
                 frontier_id: Some(a.statement.subject.frontier_id),
                 ..Default::default()
             };
             for v in a.statement.verification_result.violations {
-                use ket_daemon::security::{signal, Kind};
+                use ket_workspace::security::{signal, Kind};
                 let (kind, code) = match v {
                     ket_core::SandboxViolationKind::CanaryLeak => {
                         (Kind::CanaryLeak, "synthetic_token")
@@ -749,8 +749,8 @@ impl TenantManager {
                 required.push(t);
             }
         }
-        let empty = ket_daemon::releases::Releases::new();
-        for (kind, label, _) in ket_daemon::releases::additions(
+        let empty = ket_workspace::releases::Releases::new();
+        for (kind, label, _) in ket_workspace::releases::additions(
             repo.inventory.as_ref().map_or(&empty, |i| &i.releases),
             &req.inventory.releases,
         ) {

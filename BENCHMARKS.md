@@ -128,6 +128,29 @@ python3 benchmarks/cache-memory/run.py \
   --out target/bench-349/after-sweep.json
 ```
 
+## Suite Asset Context (Bounded Asset Context Reads, `#379`)
+
+[Bounded asset context read study](docs/asset-context-benchmark.md) and [asset-context runner docs](benchmarks/asset-context/README.md) repeat the `rustdoc.md` (`rust-lang/rust`) and `button_links.md` (`elastic/kibana`) `ket_read` probes at default workspace cache budgets across plain reads, cold context reads, and 100-sample warm context reads while comparing returned relationships, peak RSS, and `graph_meta_blocks` cache evictions:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-core asset_context
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --test asset_context_plugins
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test asset_context_bounds
+
+# Manual / nightly before/after probes on pinned Rust and Kibana workspaces
+python3 benchmarks/asset-context/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/rust-workspace \
+  --kibana-ws /path/to/kibana-workspace \
+  --samples 100 \
+  --out target/bench-379/results.json
+```
+
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
 
 [Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:
