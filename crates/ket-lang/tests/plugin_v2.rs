@@ -219,3 +219,168 @@ for line in sys.stdin:
         "expected crash diagnostic detail: {err}"
     );
 }
+
+#[test]
+fn handles_streamed_projection_and_rejects_oversized_or_malformed_projection_pages() {
+    let script_dir = tempfile::tempdir().unwrap();
+    let script_path = script_dir.path().join("proj_v2.py");
+    let script = r#"import base64, json, sys
+
+pending = []
+big_chunk_b64 = base64.b64encode(b"x" * (1500 * 1024)).decode("ascii")
+
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req["method"]
+    p = req["params"]
+    if m == "plugin/capabilities":
+        res = {"protocol": "ket.plugin/v2", "id": "pbad", "extensions": [".pbad"], "spanIndexed": True}
+    elif m == "plugin/parse_files":
+        files = []
+        for f in p["files"]:
+            mod = f["module"]
+            path = f["filePath"]
+            body = f["source"].strip()
+            files.append({"nodes": [{
+                "id": f"n_{mod}",
+                "module": mod,
+                "filePath": path,
+                "name": mod,
+                "kind": "function",
+                "language": "pbad",
+                "body": body,
+                "exported": True,
+                "isDefaultExport": False,
+                "spanIndexed": True,
+                "symbolSpans": []
+            }]})
+        res = {"files": files}
+    elif m == "plugin/project_files":
+        pending = []
+        first = p["files"][0]
+        mode = first["nodes"][0]["body"]
+        if mode == "valid_chunked":
+            payload_a = json.dumps({
+                "moduleName": first["module"],
+                "fileName": first["filePath"],
+                "filePath": first["filePath"],
+                "generatedImports": [],
+                "code": "A" * 6000
+            }).encode("utf-8")
+            step = 1800
+            chunks = [payload_a[i:i+step] for i in range(0, len(payload_a), step)]
+            second = p["files"][1]
+            second_entry = {
+                "moduleName": second["module"],
+                "fileName": second["filePath"],
+                "filePath": second["filePath"],
+                "generatedImports": [],
+                "code": "B" * 300
+            }
+            for idx, ch in enumerate(chunks):
+                page = {
+                    "fileChunk": {
+                        "encoding": "base64",
+                        "data": base64.b64encode(ch).decode("ascii"),
+                        "done": idx + 1 == len(chunks)
+                    },
+                    "more": True
+                }
+                pending.append(page)
+            pending.append({"files": [second_entry], "more": False})
+            res = pending.pop(0)
+        elif mode == "oversized_unpaged":
+            res = {"files": [{
+                "moduleName": first["module"],
+                "fileName": first["filePath"],
+                "filePath": first["filePath"],
+                "generatedImports": [],
+                "code": "x" * 8192
+            }]}
+        elif mode == "mixed_chunk_and_files":
+            res = {
+                "fileChunk": {"encoding": "base64", "data": "e30=", "done": True},
+                "files": [{"moduleName": first["module"], "fileName": first["filePath"], "filePath": first["filePath"], "generatedImports": [], "code": "x"}],
+                "more": False
+            }
+        elif mode == "truncated_chunk":
+            res = {"fileChunk": {"encoding": "base64", "data": "e30=", "done": False}, "more": False}
+        elif mode == "no_progress":
+            res = {"files": [], "more": True}
+        elif mode == "too_many_files":
+            entry = {"moduleName": first["module"], "fileName": first["filePath"], "filePath": first["filePath"], "generatedImports": [], "code": "ok"}
+            res = {"files": [entry], "more": True}
+            pending = [{"files": [entry], "more": False}]
+        elif mode == "bad_base64":
+            res = {"fileChunk": {"encoding": "base64", "data": "!!!not-base64!!!", "done": True}, "more": False}
+        elif mode == "exceed_stream_bytes":
+            res = {"fileChunk": {"encoding": "base64", "data": big_chunk_b64, "done": False}, "more": True}
+            pending = [{"fileChunk": {"encoding": "base64", "data": big_chunk_b64, "done": False}, "more": True} for _ in range(30)]
+        else:
+            res = {"files": [{
+                "moduleName": f["module"],
+                "fileName": f["filePath"],
+                "filePath": f["filePath"],
+                "generatedImports": [],
+                "code": "ok"
+            } for f in p["files"]]}
+    elif m == "plugin/project_next":
+        res = pending.pop(0) if pending else {"files": [], "more": False}
+    else:
+        res = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}), flush=True)
+"#;
+    fs::write(&script_path, script).unwrap();
+    let pin = ExternalLanguagePluginPin {
+        id: "pbad".into(),
+        extensions: vec![".pbad".into()],
+        entry_path: script_path.display().to_string(),
+        expected_sha512: ket_lang::sha512_hex(script.as_bytes()),
+    };
+
+    let run_project = |files: &[(&str, &str)], max_output_bytes: usize| {
+        let mut registry = create_default_language_registry();
+        registry
+            .register_external_plugin(
+                pin.clone(),
+                SandboxPolicy::for_timeout(Duration::from_secs(5))
+                    .with_max_output_bytes(max_output_bytes),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).unwrap();
+        }
+        let adapter = registry.get_adapter("pbad").unwrap();
+        let graph = adapter.ingest(dir.path()).unwrap().graph;
+        adapter.project(&graph)
+    };
+
+    let ok_files = run_project(&[("a.pbad", "valid_chunked"), ("b.pbad", "second")], 4096).unwrap();
+    assert_eq!(ok_files.len(), 2);
+    assert_eq!(ok_files[0].code, "A".repeat(6000));
+    assert_eq!(ok_files[1].code, "B".repeat(300));
+
+    let err = run_project(&[("a.pbad", "oversized_unpaged")], 4096).unwrap_err();
+    assert!(err.contains("Oversized plugin response"), "unexpected: {err}");
+    assert!(err.contains("a.pbad"), "expected target in error: {err}");
+
+    let err = run_project(&[("a.pbad", "mixed_chunk_and_files")], 4096).unwrap_err();
+    assert!(err.contains("mixed fileChunk and files"), "unexpected: {err}");
+
+    let err = run_project(&[("a.pbad", "truncated_chunk")], 4096).unwrap_err();
+    assert!(err.contains("truncated streamed projection"), "unexpected: {err}");
+
+    let err = run_project(&[("a.pbad", "no_progress")], 4096).unwrap_err();
+    assert!(err.contains("no forward progress"), "unexpected: {err}");
+
+    let err = run_project(&[("a.pbad", "too_many_files")], 4096).unwrap_err();
+    assert!(err.contains("too many projected files"), "unexpected: {err}");
+
+    let err = run_project(&[("a.pbad", "bad_base64")], 4096).unwrap_err();
+    assert!(err.contains("malformed base64 fileChunk"), "unexpected: {err}");
+
+    let err = run_project(&[("a.pbad", "exceed_stream_bytes")], 2 * 1024 * 1024).unwrap_err();
+    assert!(err.contains("Oversized plugin response"), "unexpected: {err}");
+    assert!(err.contains("streamed limit"), "unexpected: {err}");
+}

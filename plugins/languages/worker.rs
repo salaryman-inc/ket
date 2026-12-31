@@ -390,6 +390,116 @@ impl PendingParse {
     }
 }
 
+struct ActiveProjectChunk {
+    raw_json: Vec<u8>,
+    offset: usize,
+}
+
+#[derive(Default)]
+struct PendingProject {
+    page_budget: usize,
+    files: VecDeque<ProjectedModule>,
+    next_serialized: Option<String>,
+    active_chunk: Option<ActiveProjectChunk>,
+}
+
+impl PendingProject {
+    fn reset(&mut self, page_budget: usize, files: Vec<ProjectedModule>) {
+        self.page_budget = page_budget;
+        self.files = VecDeque::from(files);
+        self.next_serialized = None;
+        self.active_chunk = None;
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.active_chunk.is_none() && self.next_serialized.is_none() && self.files.is_empty()
+    }
+
+    fn next_chunk_page_raw(&mut self) -> String {
+        let max_b64 = self.page_budget.saturating_sub(256).max(4);
+        let raw_chunk_len = ((max_b64 / 4) * 3).max(3);
+        let (data, done) = {
+            let chunk = self.active_chunk.as_mut().expect("active chunk exists");
+            let end = chunk
+                .offset
+                .saturating_add(raw_chunk_len)
+                .min(chunk.raw_json.len());
+            let b64 = encode_base64(&chunk.raw_json[chunk.offset..end]);
+            chunk.offset = end;
+            (b64, chunk.offset >= chunk.raw_json.len())
+        };
+        if done {
+            self.active_chunk = None;
+        }
+        let more = !self.is_empty();
+        format!(
+            "{{\"fileChunk\":{{\"encoding\":\"base64\",\"data\":\"{data}\",\"done\":{done}}},\"more\":{more}}}"
+        )
+    }
+
+    fn next_page_raw(&mut self) -> Result<String, String> {
+        if self.active_chunk.is_some() {
+            return Ok(self.next_chunk_page_raw());
+        }
+        if self.files.is_empty() && self.next_serialized.is_none() {
+            return Ok("{\"files\":[],\"more\":false}".to_string());
+        }
+
+        let mut out = String::with_capacity(self.page_budget.min(64 * 1024));
+        out.push_str("{\"files\":[");
+        let mut page_file_count = 0usize;
+        let tail_reserve = 32usize;
+
+        loop {
+            if self.next_serialized.is_none() {
+                let Some(module) = self.files.pop_front() else {
+                    break;
+                };
+                self.next_serialized =
+                    Some(serde_json::to_string(&module).map_err(|e| e.to_string())?);
+            }
+
+            let raw_len = self
+                .next_serialized
+                .as_ref()
+                .expect("serialized module ready")
+                .len();
+            let needed = raw_len + usize::from(page_file_count > 0) + tail_reserve;
+
+            if out.len().saturating_add(needed) <= self.page_budget {
+                let raw = self
+                    .next_serialized
+                    .take()
+                    .expect("serialized module ready");
+                if page_file_count > 0 {
+                    out.push(',');
+                }
+                out.push_str(&raw);
+                page_file_count += 1;
+                continue;
+            }
+
+            if page_file_count > 0 {
+                break;
+            }
+
+            let raw = self
+                .next_serialized
+                .take()
+                .expect("serialized module ready");
+            self.active_chunk = Some(ActiveProjectChunk {
+                raw_json: raw.into_bytes(),
+                offset: 0,
+            });
+            return Ok(self.next_chunk_page_raw());
+        }
+
+        let more = !self.is_empty();
+        let _ = write!(out, "],\"more\":{more}}}");
+        Ok(out)
+    }
+}
+
 struct ActiveStaged {
     root: PathBuf,
     page_budget: usize,
@@ -424,9 +534,19 @@ struct TypedImportsBatchParams {
     files: Vec<(String, String)>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TypedProjectParams {
+    nodes: Vec<SemanticNode>,
+    modules: BTreeSet<String>,
+    #[serde(default)]
+    max_output_bytes: Option<usize>,
+}
+
 enum IncomingParams {
     Batch(TypedBatchParams),
     Emit(TypedEmitParams),
+    Project(TypedProjectParams),
     TsImportsBatch(TypedImportsBatchParams),
     Value(Value),
 }
@@ -475,6 +595,10 @@ impl<'de> Deserialize<'de> for IncomingRpc {
                             "plugin/parse_emit" => {
                                 let emit: TypedEmitParams = map.next_value()?;
                                 params = Some(IncomingParams::Emit(emit));
+                            }
+                            "plugin/project_files" => {
+                                let proj: TypedProjectParams = map.next_value()?;
+                                params = Some(IncomingParams::Project(proj));
                             }
                             "plugin/analyze_ts_imports" => {
                                 let batch: TypedImportsBatchParams = map.next_value()?;
@@ -574,11 +698,27 @@ fn dispatch(
     params: IncomingParams,
     context: &mut Option<SemanticGraph>,
     pending: &mut PendingParse,
+    pending_project: &mut PendingProject,
     staged: &mut Option<ActiveStaged>,
 ) -> Result<DispatchResult, String> {
     match (method, params) {
         ("plugin/parse_next", _) if !pending.is_empty() => {
             Ok(DispatchResult::RawJson(pending.next_page_raw()))
+        }
+        ("plugin/project_next", _) => {
+            if pending_project.is_empty() {
+                Err("No pending projection pages".into())
+            } else {
+                Ok(DispatchResult::RawJson(pending_project.next_page_raw()?))
+            }
+        }
+        ("plugin/project_files", IncomingParams::Project(proj)) => {
+            *pending_project = PendingProject::default();
+            let g = SemanticGraph::new(proj.nodes);
+            let page_budget = effective_page_budget(proj.max_output_bytes);
+            let files = adapter.project_modules(&g, &proj.modules)?;
+            pending_project.reset(page_budget, files);
+            Ok(DispatchResult::RawJson(pending_project.next_page_raw()?))
         }
         ("plugin/parse_index", IncomingParams::Batch(batch)) => {
             let active = staged.as_mut().ok_or("No active staged parse session")?;
@@ -633,7 +773,7 @@ fn dispatch(
             }
         }
         (_, IncomingParams::Value(p)) => {
-            dispatch_value(adapter, method, &p, context, pending, staged)
+            dispatch_value(adapter, method, &p, context, pending, pending_project, staged)
         }
         _ => Err(format!("Unexpected typed payload for {method}")),
     }
@@ -645,6 +785,7 @@ fn dispatch_value(
     p: &Value,
     context: &mut Option<SemanticGraph>,
     pending: &mut PendingParse,
+    pending_project: &mut PendingProject,
     staged: &mut Option<ActiveStaged>,
 ) -> Result<DispatchResult, String> {
 
@@ -775,11 +916,16 @@ fn dispatch_value(
             ))
         }
         "plugin/project_files" => {
+            *pending_project = PendingProject::default();
             let g = SemanticGraph::new(decode::<Vec<SemanticNode>>(&p["nodes"])?);
             let modules = decode(&p["modules"])?;
-            Ok(DispatchResult::Value(
-                json!({"files":adapter.project_modules(&g,&modules)?}),
-            ))
+            let max_output = p["maxOutputBytes"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok());
+            let page_budget = effective_page_budget(max_output);
+            let files = adapter.project_modules(&g, &modules)?;
+            pending_project.reset(page_budget, files);
+            Ok(DispatchResult::RawJson(pending_project.next_page_raw()?))
         }
         _ => Err(format!("Unknown method {method}")),
     }
@@ -788,6 +934,7 @@ fn dispatch_value(
 fn serve_loop(adapter: &dyn Adapter) {
     let mut context = None;
     let mut pending = PendingParse::default();
+    let mut pending_project = PendingProject::default();
     let mut staged = None;
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(256 * 1024, stdout.lock());
@@ -801,6 +948,7 @@ fn serve_loop(adapter: &dyn Adapter) {
             req.params,
             &mut context,
             &mut pending,
+            &mut pending_project,
             &mut staged,
         ) {
             Ok(DispatchResult::RawJson(raw)) => {
