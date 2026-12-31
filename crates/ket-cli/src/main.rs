@@ -1001,8 +1001,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     auth.as_ref(),
                     max_retries,
                 )?;
-                if let Some(ref lens_dir) = resolved_lens {
-                    ws.with_snapshot(|ws| {
+                let lens_sync = if let Some(ref lens_dir) = resolved_lens {
+                    Some(ws.with_snapshot(|ws| {
                         daily::ensure_lens(ws, lens_dir)?;
                         sync_human_lens(
                             &ws.registry,
@@ -1010,12 +1010,21 @@ fn run(cli: Cli) -> Result<(), String> {
                             lens_dir,
                             &ws.repo.frontier_id(),
                         )
-                    })?;
-                }
+                    })?)
+                } else {
+                    None
+                };
                 if cli_contract::is_json() {
-                    cli_contract::emit_json_value(
-                        &serde_json::to_value(&stats).map_err(|e| e.to_string())?,
-                    )?;
+                    let mut val = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+                    if let Some((updated, preserved)) = lens_sync {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("updatedCount".into(), json!(updated.len()));
+                            obj.insert("preservedLocalCount".into(), json!(preserved.len()));
+                            obj.insert("updatedFiles".into(), json!(updated));
+                            obj.insert("preservedLocalFiles".into(), json!(preserved));
+                        }
+                    }
+                    cli_contract::emit_json_value(&val)?;
                 } else if !cli_contract::is_quiet() {
                     println!(
                         "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
@@ -1026,6 +1035,13 @@ fn run(cli: Cli) -> Result<(), String> {
                         stats.superpositions,
                         stats.conflicts
                     );
+                    if let Some((updated, preserved)) = lens_sync {
+                        println!(
+                            "Updated local lens (updated={}, preservedLocal={})",
+                            updated.len(),
+                            preserved.len()
+                        );
+                    }
                     if stats.superpositions > 0 || stats.conflicts > 0 {
                         println!(
                             "Next: inspect conflicts with `ket status` and `ket diff`, then resolve with `ket resolve <target> --from-lens`."
