@@ -582,9 +582,16 @@ fn spawn_503_ping_server() -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) 
         while !stop_flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut request = BufReader::new((&stream).take(8192));
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        assert_ne!(request.read_line(&mut line).unwrap(), 0, "incomplete ping");
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
                     let _ = stream.write_all(
                         b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
@@ -705,7 +712,7 @@ fn commands_fail_safely_during_owner_transitions_without_mutating_workspace() {
             "{status_err}"
         );
         stop_503.store(true, Ordering::Relaxed);
-        let _ = handle_503.join();
+        handle_503.join().unwrap();
     }
 
     let _ = fs::remove_file(repo.root.join(".ket/daemon.json"));
