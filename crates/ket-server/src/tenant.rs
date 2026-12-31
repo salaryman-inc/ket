@@ -1792,10 +1792,11 @@ impl TenantManager {
                 "actorId": matched.actor_id,
             }),
         )];
-        let (found, committed) = match self.metadata.revoke_tenant_token_with_events(
+        let (found, committed) = match self.metadata.revoke_tenant_token_if_current(
             org_id,
             repo_name,
             &lookup,
+            expected_plan_id.map(|_| &matched),
             unix_now(),
             staged,
             self.outbox_retention(),
