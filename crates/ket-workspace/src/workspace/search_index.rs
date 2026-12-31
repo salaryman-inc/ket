@@ -3522,20 +3522,20 @@ impl Default for CacheInner {
 
 /// Thread-safe, lazily-initialized and optionally disk-persisted search index cache.
 #[derive(Debug, Clone)]
-pub(crate) struct SearchIndexCache {
+pub struct SearchIndexCache {
     persist_dir: Option<PathBuf>,
     inner: Arc<RwLock<CacheInner>>,
 }
 
 impl SearchIndexCache {
-    pub(crate) fn new(persist_dir: Option<PathBuf>) -> Self {
+    pub fn new(persist_dir: Option<PathBuf>) -> Self {
         Self {
             persist_dir,
             inner: Arc::new(RwLock::new(CacheInner::default())),
         }
     }
 
-    pub(crate) fn set_budgets(&self, budgets: WorkspaceCacheBudgets) {
+    pub fn set_budgets(&self, budgets: WorkspaceCacheBudgets) {
         let mut guard = self
             .inner
             .write()
@@ -3548,7 +3548,7 @@ impl SearchIndexCache {
         }
     }
 
-    pub(crate) fn invalidate(&self) {
+    pub fn invalidate(&self) {
         let mut guard = self
             .inner
             .write()

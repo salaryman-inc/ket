@@ -34,42 +34,42 @@ const MAX_EXPAND_CANDIDATES: usize = 256;
 
 /// Compact witness summary used when assembling `ket_read` neighborhood context.
 #[derive(Debug, Clone)]
-pub(crate) struct WitnessSummary {
-    pub(crate) id: String,
-    pub(crate) description: String,
-    pub(crate) target_nodes: Vec<NodeId>,
-    pub(crate) kind: &'static str,
-    pub(crate) status: &'static str,
+pub struct WitnessSummary {
+    pub id: String,
+    pub description: String,
+    pub target_nodes: Vec<NodeId>,
+    pub kind: &'static str,
+    pub status: &'static str,
 }
 
 /// Borrowed registered witnesses supplied either directly from workspace state or from a snapshot.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RegisteredWitnesses<'a> {
+pub enum RegisteredWitnesses<'a> {
     Index(&'a WitnessIndex),
     Summaries(&'a [WitnessSummary]),
 }
 
 /// Zero-copy view over workspace metadata needed to enrich `ket_read` responses.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ReadContextRef<'a> {
-    pub(crate) active_superpositions: &'a [SuperpositionNode],
-    pub(crate) active_causal_conflicts: &'a [CausalConflict],
-    pub(crate) registered_witnesses: RegisteredWitnesses<'a>,
-    pub(crate) finality: &'a FinalityController,
+pub struct ReadContextRef<'a> {
+    pub active_superpositions: &'a [SuperpositionNode],
+    pub active_causal_conflicts: &'a [CausalConflict],
+    pub registered_witnesses: RegisteredWitnesses<'a>,
+    pub finality: &'a FinalityController,
 }
 
 /// Read-only workspace context snapshot supplied to `ket_read` for neighborhood enrichment.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ReadContextData {
-    pub(crate) active_superpositions: Vec<SuperpositionNode>,
-    pub(crate) active_causal_conflicts: Vec<CausalConflict>,
-    pub(crate) registered_witnesses: Vec<WitnessSummary>,
-    pub(crate) discovered_witnesses: OnceLock<Arc<DiscoveredWitnessIndex>>,
-    pub(crate) finality: FinalityController,
+pub struct ReadContextData {
+    pub active_superpositions: Vec<SuperpositionNode>,
+    pub active_causal_conflicts: Vec<CausalConflict>,
+    pub registered_witnesses: Vec<WitnessSummary>,
+    pub discovered_witnesses: OnceLock<Arc<DiscoveredWitnessIndex>>,
+    pub finality: FinalityController,
 }
 
 impl ReadContextData {
-    pub(crate) fn new(
+    pub fn new(
         active_superpositions: Vec<SuperpositionNode>,
         active_causal_conflicts: Vec<CausalConflict>,
         registered_witnesses: Vec<WitnessSummary>,
@@ -89,7 +89,7 @@ impl ReadContextData {
         }
     }
 
-    pub(crate) fn as_ref(&self) -> ReadContextRef<'_> {
+    pub fn as_ref(&self) -> ReadContextRef<'_> {
         ReadContextRef {
             active_superpositions: &self.active_superpositions,
             active_causal_conflicts: &self.active_causal_conflicts,
@@ -186,9 +186,9 @@ impl Default for ReadTrackingInner {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ReadTracking(Arc<Mutex<ReadTrackingInner>>);
+pub struct ReadTracking(Arc<Mutex<ReadTrackingInner>>);
 
-pub(crate) fn resolve_symbol_alias(graph: &SemanticGraph, symbol: &str) -> Option<NodeId> {
+pub fn resolve_symbol_alias(graph: &SemanticGraph, symbol: &str) -> Option<NodeId> {
     if graph.nodes.contains_key(symbol) {
         return Some(symbol.to_string());
     }
@@ -209,7 +209,7 @@ pub(crate) fn resolve_symbol_alias(graph: &SemanticGraph, symbol: &str) -> Optio
         .map(|n| n.id.clone())
 }
 
-pub(crate) fn reject_read(reason: &str, cert_decision: Option<CertDecision>) -> Value {
+pub fn reject_read(reason: &str, cert_decision: Option<CertDecision>) -> Value {
     let mut out = json!({
         "ok": false,
         "status": "security_rejected",
@@ -226,17 +226,18 @@ pub(crate) fn reject_read(reason: &str, cert_decision: Option<CertDecision>) -> 
 
 /// Read visibility classification of a [`SemanticNode`] under a caller's [`CapabilityPolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NodeReadAccess {
+pub enum NodeReadAccess {
     Full,
     ContractStub,
     RedactedSecret,
     Denied,
 }
 
-/// Evaluate whether `policy` permits reading lightweight `meta` in full, as a public contract
-/// stub, as a schema-only redacted secret, or denies visibility completely — strictly before any
-/// heavy body is decoded from disk.
-pub(crate) fn classify_node_meta_read_access(
+/// Classify read visibility for lightweight `meta` under `policy`.
+///
+/// Evaluates full access, public contract stub, schema-only redacted secret, or denial
+/// strictly before any heavy node body is decoded from disk.
+pub fn classify_node_meta_read_access(
     meta: &SemanticNodeMeta,
     policy: Option<&CapabilityPolicy>,
 ) -> NodeReadAccess {
@@ -276,7 +277,7 @@ pub(crate) fn classify_node_meta_read_access(
 
 /// Evaluate whether `policy` permits reading `node` in full, as a public contract stub, as a
 /// schema-only redacted secret, or denies visibility completely.
-pub(crate) fn classify_node_read_access(
+pub fn classify_node_read_access(
     node: &SemanticNode,
     policy: Option<&CapabilityPolicy>,
 ) -> NodeReadAccess {
@@ -356,7 +357,7 @@ pub(crate) fn render_safe_code_for_meta(
 
 /// Render the caller-safe view of a [`SemanticNode`] (contract stub for `BodyOnly`,
 /// schema-only view for `Secret`, rendered source for `Public`).
-pub(crate) fn render_safe_node_code(
+pub fn render_safe_node_code(
     node: &SemanticNode,
     graph: &SemanticGraph,
 ) -> Result<String, String> {
@@ -380,10 +381,11 @@ pub(crate) fn render_safe_node_code(
     ket_core::render_node_body(node, graph)
 }
 
-/// Filter a `ket_status` / `ket_explore` JSON payload according to `policy`, hiding unauthorized
-/// modules, unauthorized secret scopes, and unauthorized `OpaqueScope` nodes while preserving
-/// public contract metadata for permitted `BodyOnly` modules.
-pub(crate) fn filter_status_payload_for_policy(
+/// Filter a `ket_status` / `ket_explore` JSON payload according to `policy`.
+///
+/// Hides unauthorized modules, unauthorized secret scopes, and unauthorized `OpaqueScope` nodes
+/// while preserving public contract metadata for permitted `BodyOnly` modules.
+pub fn filter_status_payload_for_policy(
     raw: &Value,
     graph: &SemanticGraph,
     policy: &CapabilityPolicy,
@@ -522,7 +524,7 @@ pub(crate) fn filter_status_payload_for_policy(
 
 /// Filter a Web Review UI state payload (`/api/ui/state`, `/api/ui/superpositions`, `/api/ui/story`)
 /// according to `policy`.
-pub(crate) fn filter_ui_state_for_policy(
+pub fn filter_ui_state_for_policy(
     raw: &Value,
     graph: &SemanticGraph,
     policy: &CapabilityPolicy,
@@ -766,7 +768,7 @@ impl ReadTracking {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read_authenticated<'a, F, S, W>(
+    pub fn read_authenticated<'a, F, S, W>(
         &self,
         graph: &'a SemanticGraph,
         frontier: &'a str,

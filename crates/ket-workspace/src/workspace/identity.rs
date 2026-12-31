@@ -481,6 +481,9 @@ impl KetWorkspaceServer {
     }
 
     pub fn local_signer(&self) -> Result<ActorKeyPair, String> {
+        if self.hosted_mode {
+            return Err("Caller signing keys are not available in hosted workspace mode".into());
+        }
         let path = if let Some(home) = self.key_home_override.as_deref() {
             let dir = key_dir(&self.store_root, self.key_id.as_deref(), Some(home), false)?;
             if let Some(found) = find_bucket_key(&dir)? {
@@ -506,6 +509,9 @@ impl KetWorkspaceServer {
     }
 
     pub fn signer_at(&self, path: &Path) -> Result<ActorKeyPair, String> {
+        if self.hosted_mode {
+            return Err("Caller signing keys are not available in hosted workspace mode".into());
+        }
         let raw = fs::read(path).map_err(|e| {
             format!(
                 "Cannot read local signing key at {}. If this checkout was moved, run `ket actor reconnect-key` or set KET_SIGNING_KEY: {e}",

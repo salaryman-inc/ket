@@ -1800,7 +1800,14 @@ pub fn land_human_lens(
     actor_id: &str,
     intent: &str,
 ) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
-    let report = land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)?;
+    let report = land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )?;
     if report.ok {
         Ok((report.landed_patches, report.files, report.frontier))
     } else {
@@ -1815,7 +1822,14 @@ pub fn land_human_lens_detailed(
     actor_id: &str,
     intent: &str,
 ) -> Result<LensLandReport, String> {
-    land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
+    land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )
 }
 
 /// Optional signing, certificate, and narrative goal overrides for lens landing.
@@ -1845,41 +1859,26 @@ fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
     serde_json::from_slice(&raw).map_err(|e| format!("Invalid cert file {}: {e}", path.display()))
 }
 
-pub fn land_human_lens_with_daemon(
-    work_dir: &Path,
-    server: &mut KetWorkspaceServer,
-    actor_id: &str,
-    intent: &str,
-    daemon: Option<&crate::server::DaemonClient>,
-) -> Result<LensLandReport, String> {
-    land_human_lens_with_options(
-        work_dir,
-        server,
-        actor_id,
-        intent,
-        daemon,
-        &LensLandOptions::default(),
-    )
-}
-
 /// Land local lens edits with optional `goalId`, client signing key, and short-lived certificate,
-/// working both directly against `.ket/` and through a live `ket daemon`.
-pub fn land_human_lens_with_options(
+/// working both directly against `.ket/` and through any [`crate::engine::WorkspaceSubmissionTransport`].
+pub fn land_human_lens_with_transport(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
     actor_id: &str,
     intent: &str,
-    daemon: Option<&crate::server::DaemonClient>,
+    transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
     options: &LensLandOptions,
 ) -> Result<LensLandReport, String> {
-    let _submission = if daemon.is_some() {
+    let _submission = if let Some(lock_name) =
+        transport.and_then(crate::engine::WorkspaceSubmissionTransport::submission_lock_name)
+    {
         let file = fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(server.store_root.join(".ket/daemon.land.lock"))
-            .map_err(|e| format!("Open daemon submission lock: {e}"))?;
-        file.lock().map_err(|e| format!("Serialize daemon submissions: {e}"))?;
+            .open(server.store_root.join(".ket").join(lock_name))
+            .map_err(|e| format!("Open submission lock: {e}"))?;
+        file.lock().map_err(|e| format!("Serialize submissions: {e}"))?;
         Some(file)
     } else {
         None
@@ -2032,10 +2031,10 @@ pub fn land_human_lens_with_options(
             .collect();
         let read_dep_only_nodes = batch.read_dep_only_nodes;
         let static_assumed_nodes = batch.static_assumed_nodes;
-        let result = if let Some(client) = daemon {
+        let result = if let Some(client) = transport {
             let signer = signer
                 .as_ref()
-                .ok_or("A local signing key is required for daemon landing")?;
+                .ok_or("A local signing key is required for transport landing")?;
             let mut patch = server.lens_patch(
                 actor_id,
                 intent,
@@ -2047,7 +2046,7 @@ pub fn land_human_lens_with_options(
             )?;
             ket_crypto::sign_patch(&mut patch, signer)?;
             drop(lock);
-            let result = client.land_with_cert(&patch, cert.as_ref());
+            let result = client.land_signed_patch(&patch, cert.as_ref());
             lock = server.lock_current()?;
             result
         } else {
@@ -2097,7 +2096,7 @@ pub fn land_human_lens_with_options(
                             .and_then(|id| server.repo.graph.get_node(id))
                             .and_then(|n| n.file_path.as_deref().map(str::to_owned));
                         drop(lock);
-                        let resolved = server.submit_clean_resolution(daemon, &key, request, &code);
+                        let resolved = server.submit_clean_resolution(transport, &key, request, &code);
                         lock = server.lock_current()?;
                         if let Some(patch_id) = resolved? {
                             if let Some(path) = merged_path {

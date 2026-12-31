@@ -331,7 +331,7 @@ impl KetWorkspaceServer {
 
     pub(super) fn submit_clean_resolution(
         &mut self,
-        daemon: Option<&crate::server::DaemonClient>,
+        transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
         signer: &ket_crypto::ActorKeyPair,
         mut request: serde_json::Value,
         code: &str,
@@ -365,7 +365,7 @@ impl KetWorkspaceServer {
         let contract = sup.base.contract.clone();
         let frontier = self.repo.frontier_id();
         let workspace = self.workspace_id();
-        let mut call = |args: &serde_json::Value| match daemon {
+        let mut call = |args: &serde_json::Value| match transport {
             Some(client) => client.call_tool("ket_resolve", args),
             None => self.call_tool("ket_resolve", args),
         };

@@ -127,114 +127,30 @@ pub struct ReviewedOffer {
     pub keys: BTreeMap<String, String>,
 }
 
-struct Review {
-    keys: BTreeMap<String, String>,
-    view: Value,
-    selected: Vec<CausalPatch>,
-    slug: String,
-    id: String,
-    conflicts: usize,
+/// Borrowed read-only context used by both local and hosted adapters to validate
+/// external Proposal bundles without touching disk, acquiring locks, holding signing
+/// keys, or starting background workers.
+pub(crate) struct ProposalReviewView<'a> {
+    pub(crate) genesis_graph: &'a ket_core::SemanticGraph,
+    pub(crate) latest_graph: &'a ket_core::SemanticGraph,
+    pub(crate) tracks: &'a ket_core::TrackManager,
+    pub(crate) excised_patch_ids: &'a BTreeSet<String>,
+    pub(crate) redaction: ket_core::RedactionRegistry,
+    pub(crate) test_suites: usize,
+    pub(crate) has_integration_probes: bool,
+    pub(crate) witness_count: usize,
 }
 
-impl KetWorkspaceServer {
-    fn bundle_authority(&self) -> Result<(ActorKeyPair, access::EffectivePolicy), String> {
-        let signer = self.local_signer()?;
-        let (key, eff) = self
-            .resolve_actor_authority(&signer.actor_id, &Value::Null)
-            .map_err(|_| "Local principal lacks bundle authority")?;
-        if key.public_key_b64 != signer.public_key_b64 || eff.policy.allowed_read_modules.is_empty()
-        {
-            return Err("Bundle read access denied".into());
-        }
-        Ok((signer, eff))
+impl ProposalReviewView<'_> {
+    fn workspace_id(&self) -> String {
+        format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
     }
 
-    /// Export only signed public changes and digest references to the shared prefix.
-    pub fn export_proposal(&self, slug: &str, out: &Path) -> Result<Value, String> {
-        let (data, receipt) = self.signed_proposal(slug)?;
-        publish(out, &data)?;
-        Ok(receipt)
-    }
-
-    /// Return exactly the bytes exported for offline admission and the local receipt.
-    pub fn signed_proposal(&self, slug: &str) -> Result<(Vec<u8>, Value), String> {
-        let (signer, eff) = self.bundle_authority()?;
-        let revision = self
-            .proposal_journal
-            .get(slug)
-            .ok_or("Unknown Proposal")?
-            .current();
-        if !self.may_read_submission(revision, &eff) {
-            return Err("Proposal export denied".into());
-        }
-        let mut actors = BTreeSet::from([signer.actor_id.clone()]);
-        let mut goals = GoalRegistry::new();
-        let mut patches = vec![];
-        for id in &revision.patch_ids {
-            let p = &self.tracks.patch_catalog[id];
-            if !self.log.entries.iter().any(|e| &e.patch == p) {
-                return Err("Only admitted patches can be exported".into());
-            }
-            actors.insert(p.author.clone());
-            if let Some(c) = p
-                .authorization
-                .as_ref()
-                .and_then(|a| a.cosigner_id.as_ref())
-            {
-                actors.insert(c.clone());
-            }
-            if let Some(g) = &p.goal_id {
-                let proof = self.goals.get(g).ok_or("Missing Goal")?.portable();
-                actors.insert(proof.completion_actor().ok_or("Incomplete Goal")?.into());
-                goals.insert(g.clone(), proof);
-            }
-            patches.push(p.clone());
-        }
-        let public_keys = actors
-            .into_iter()
-            .map(|id| {
-                let key = self.keys.get(&id).ok_or("Missing audit key")?;
-                Ok((id, key.public_key_b64.clone()))
-            })
-            .collect::<Result<_, String>>()?;
-        let mut base = vec![];
-        for id in &self
-            .tracks
-            .tracks
-            .get(&revision.base_track)
-            .ok_or("Missing Track")?
-            .patch_ids
-        {
-            if revision.patch_ids.contains(id) {
-                break;
-            }
-            let patch = self.tracks.patch_catalog.get(id).ok_or("Missing base")?;
-            self.public_change(patch, &eff)?;
-            base.push((id.clone(), digest(patch)?));
-        }
-        let offer = Offer {
-            version: 1,
-            genesis: self.genesis_graph.merkle_root_hex(),
-            source: signer.actor_id.clone(),
-            slug: slug.into(),
-            revision: revision.revision,
-            base_track: revision.base_track.clone(),
-            base,
-            patch_ids: revision.patch_ids.clone(),
-            patches,
-            public_keys,
-            goals,
-        };
-        let signature = signer.sign_bytes(&offer.payload()?)?;
-        let data = encode(&Bundle { offer, signature })?;
-        let review = self.review_bytes(&data, &revision.base_track, &[])?;
-        Ok((
-            data,
-            json!({"ok":true,"bundle":review.id,"revision":revision.revision}),
-        ))
-    }
-
-    fn public_change(&self, p: &CausalPatch, eff: &access::EffectivePolicy) -> Result<(), String> {
+    fn public_change(
+        &self,
+        p: &CausalPatch,
+        eff: &access::EffectivePolicy,
+    ) -> Result<(), String> {
         let visible = |node: &ket_core::SemanticNode| {
             public_node(node)
                 && classify_node_read_access(node, Some(&eff.policy)) == NodeReadAccess::Full
@@ -251,7 +167,7 @@ impl KetWorkspaceServer {
                 referenced.insert(id.to_owned());
             });
         }
-        if !eff.covers_patch_modules(self, p)
+        if !eff.covers_patch_modules_on_graph(self.latest_graph, p)
             || p.mutates.iter().any(|op| {
                 op.blob_ref().is_some()
                     || match op {
@@ -265,7 +181,7 @@ impl KetWorkspaceServer {
             })
             || referenced.iter().chain(&p.read_deps).any(|id| {
                 [
-                    self.repo.graph.get_node(id),
+                    self.latest_graph.get_node(id),
                     self.genesis_graph.get_node(id),
                 ]
                 .into_iter()
@@ -275,55 +191,10 @@ impl KetWorkspaceServer {
         {
             return Err("Restricted or non-portable Proposal content".into());
         }
-        self.validate_patch_paths(p)
+        super::validate_patch_paths_on_graph(self.latest_graph, p)
     }
 
-    fn review_bytes(
-        &self,
-        data: &[u8],
-        target: &str,
-        selection: &[String],
-    ) -> Result<Review, String> {
-        let (_, eff) = self.bundle_authority()?;
-        self.validate_offer(data, target, selection, &eff)
-    }
-
-    /// Transport callers supply their authenticated and attenuated read policy.
-    /// No private key, durable write or verifier is needed for this operation.
-    pub fn review_bundle_for_policy(
-        &self,
-        data: &[u8],
-        target: &str,
-        selection: &[String],
-        policy: &super::CapabilityPolicy,
-    ) -> Result<Value, String> {
-        let eff = access::EffectivePolicy {
-            policy: policy.clone(),
-            cert: None,
-        };
-        Ok(self.validate_offer(data, target, selection, &eff)?.view)
-    }
-
-    /// Reuse offline admission without importing foreign keys into upstream trust.
-    pub fn hosted_offer(
-        &self,
-        data: &[u8],
-        target: &str,
-        policy: &super::CapabilityPolicy,
-    ) -> Result<ReviewedOffer, String> {
-        let eff = access::EffectivePolicy {
-            policy: policy.clone(),
-            cert: None,
-        };
-        let review = self.validate_offer(data, target, &[], &eff)?;
-        Ok(ReviewedOffer {
-            view: review.view,
-            patches: review.selected,
-            keys: review.keys,
-        })
-    }
-
-    fn validate_offer(
+    pub(crate) fn validate_offer(
         &self,
         data: &[u8],
         target: &str,
@@ -348,7 +219,7 @@ impl KetWorkspaceServer {
             return Err("Invalid bundle signature".into());
         }
         let mut scanned = json!(o);
-        self.redaction_snapshot().redact_json_value(&mut scanned);
+        self.redaction.redact_json_value(&mut scanned);
         let text = scanned.to_string();
         if scanned != json!(o) || ket_core::redact_secret_patterns(&text) != text {
             return Err("Sensitive Proposal content".into());
@@ -515,13 +386,13 @@ impl KetWorkspaceServer {
                 "approval": track.require_approval,
                 "tier": track.min_verification_tier.as_str(),
                 "integrateFrom": track.integrate_from,
-                "suites": self.tests.runners.len(),
-                "integrationProbes": self.tests.has_integration_probes(target),
-                "witnesses": self.repo.registered_witnesses.len(),
+                "suites": self.test_suites,
+                "integrationProbes": self.has_integration_probes,
+                "witnesses": self.witness_count,
                 "isolatedVerification": true
             }
         });
-        self.redaction_snapshot().redact_json_value(&mut view);
+        self.redaction.redact_json_value(&mut view);
         Ok(Review {
             keys: bundle.offer.public_keys,
             view,
@@ -530,6 +401,197 @@ impl KetWorkspaceServer {
             id,
             conflicts,
         })
+    }
+
+    pub(crate) fn review_offer(
+        &self,
+        data: &[u8],
+        target: &str,
+        selection: &[String],
+        policy: &super::CapabilityPolicy,
+    ) -> Result<ReviewedOffer, String> {
+        let eff = access::EffectivePolicy {
+            policy: policy.clone(),
+            cert: None,
+        };
+        let review = self.validate_offer(data, target, selection, &eff)?;
+        Ok(ReviewedOffer {
+            view: review.view,
+            patches: review.selected,
+            keys: review.keys,
+        })
+    }
+}
+
+pub(crate) struct Review {
+    keys: BTreeMap<String, String>,
+    view: Value,
+    selected: Vec<CausalPatch>,
+    slug: String,
+    id: String,
+    conflicts: usize,
+}
+
+impl KetWorkspaceServer {
+    fn bundle_authority(&self) -> Result<(ActorKeyPair, access::EffectivePolicy), String> {
+        let signer = self.local_signer()?;
+        let (key, eff) = self
+            .resolve_actor_authority(&signer.actor_id, &Value::Null)
+            .map_err(|_| "Local principal lacks bundle authority")?;
+        if key.public_key_b64 != signer.public_key_b64 || eff.policy.allowed_read_modules.is_empty()
+        {
+            return Err("Bundle read access denied".into());
+        }
+        Ok((signer, eff))
+    }
+
+    /// Export only signed public changes and digest references to the shared prefix.
+    pub fn export_proposal(&self, slug: &str, out: &Path) -> Result<Value, String> {
+        let (data, receipt) = self.signed_proposal(slug)?;
+        publish(out, &data)?;
+        Ok(receipt)
+    }
+
+    /// Return exactly the bytes exported for offline admission and the local receipt.
+    pub fn signed_proposal(&self, slug: &str) -> Result<(Vec<u8>, Value), String> {
+        let (signer, eff) = self.bundle_authority()?;
+        let revision = self
+            .proposal_journal
+            .get(slug)
+            .ok_or("Unknown Proposal")?
+            .current();
+        if !self.may_read_submission(revision, &eff) {
+            return Err("Proposal export denied".into());
+        }
+        let mut actors = BTreeSet::from([signer.actor_id.clone()]);
+        let mut goals = GoalRegistry::new();
+        let mut patches = vec![];
+        for id in &revision.patch_ids {
+            let p = &self.tracks.patch_catalog[id];
+            if !self.log.entries.iter().any(|e| &e.patch == p) {
+                return Err("Only admitted patches can be exported".into());
+            }
+            actors.insert(p.author.clone());
+            if let Some(c) = p
+                .authorization
+                .as_ref()
+                .and_then(|a| a.cosigner_id.as_ref())
+            {
+                actors.insert(c.clone());
+            }
+            if let Some(g) = &p.goal_id {
+                let proof = self.goals.get(g).ok_or("Missing Goal")?.portable();
+                actors.insert(proof.completion_actor().ok_or("Incomplete Goal")?.into());
+                goals.insert(g.clone(), proof);
+            }
+            patches.push(p.clone());
+        }
+        let public_keys = actors
+            .into_iter()
+            .map(|id| {
+                let key = self.keys.get(&id).ok_or("Missing audit key")?;
+                Ok((id, key.public_key_b64.clone()))
+            })
+            .collect::<Result<_, String>>()?;
+        let mut base = vec![];
+        for id in &self
+            .tracks
+            .tracks
+            .get(&revision.base_track)
+            .ok_or("Missing Track")?
+            .patch_ids
+        {
+            if revision.patch_ids.contains(id) {
+                break;
+            }
+            let patch = self.tracks.patch_catalog.get(id).ok_or("Missing base")?;
+            self.public_change(patch, &eff)?;
+            base.push((id.clone(), digest(patch)?));
+        }
+        let offer = Offer {
+            version: 1,
+            genesis: self.genesis_graph.merkle_root_hex(),
+            source: signer.actor_id.clone(),
+            slug: slug.into(),
+            revision: revision.revision,
+            base_track: revision.base_track.clone(),
+            base,
+            patch_ids: revision.patch_ids.clone(),
+            patches,
+            public_keys,
+            goals,
+        };
+        let signature = signer.sign_bytes(&offer.payload()?)?;
+        let data = encode(&Bundle { offer, signature })?;
+        let review = self.review_bytes(&data, &revision.base_track, &[])?;
+        Ok((
+            data,
+            json!({"ok":true,"bundle":review.id,"revision":revision.revision}),
+        ))
+    }
+
+    fn review_view(&self, target: &str) -> ProposalReviewView<'_> {
+        ProposalReviewView {
+            genesis_graph: &self.genesis_graph,
+            latest_graph: &self.repo.graph,
+            tracks: &self.tracks,
+            excised_patch_ids: &self.excised_patch_ids,
+            redaction: self.redaction_snapshot(),
+            test_suites: self.tests.runners.len(),
+            has_integration_probes: self.tests.has_integration_probes(target),
+            witness_count: self.repo.registered_witnesses.len(),
+        }
+    }
+
+    fn public_change(&self, p: &CausalPatch, eff: &access::EffectivePolicy) -> Result<(), String> {
+        self.review_view("").public_change(p, eff)
+    }
+
+    fn review_bytes(
+        &self,
+        data: &[u8],
+        target: &str,
+        selection: &[String],
+    ) -> Result<Review, String> {
+        let (_, eff) = self.bundle_authority()?;
+        self.validate_offer(data, target, selection, &eff)
+    }
+
+    /// Transport callers supply their authenticated and attenuated read policy.
+    /// No private key, durable write or verifier is needed for this operation.
+    pub fn review_bundle_for_policy(
+        &self,
+        data: &[u8],
+        target: &str,
+        selection: &[String],
+        policy: &super::CapabilityPolicy,
+    ) -> Result<Value, String> {
+        let eff = access::EffectivePolicy {
+            policy: policy.clone(),
+            cert: None,
+        };
+        Ok(self.validate_offer(data, target, selection, &eff)?.view)
+    }
+
+    /// Reuse offline admission without importing foreign keys into upstream trust.
+    pub fn hosted_offer(
+        &self,
+        data: &[u8],
+        target: &str,
+        policy: &super::CapabilityPolicy,
+    ) -> Result<ReviewedOffer, String> {
+        self.review_view(target).review_offer(data, target, &[], policy)
+    }
+
+    fn validate_offer(
+        &self,
+        data: &[u8],
+        target: &str,
+        selection: &[String],
+        eff: &access::EffectivePolicy,
+    ) -> Result<Review, String> {
+        self.review_view(target)
+            .validate_offer(data, target, selection, eff)
     }
 
     /// Validate and review untrusted bytes without registering objects or scheduling checks.

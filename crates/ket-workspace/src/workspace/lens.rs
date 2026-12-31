@@ -24,8 +24,8 @@ pub use check_edit::{
     NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use land::{
-    dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,
+    dry_check_human_lens, land_human_lens, land_human_lens_detailed,
+    land_human_lens_with_transport, CausalConflictDetail, LensCheckReport, LensLandOptions,
     LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
     SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
 };
