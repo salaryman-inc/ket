@@ -1,3 +1,10 @@
+use super::super::commit::{
+    attach_operation_id_metadata, batch_operation_id, clear_pending_lens_submission,
+    compute_lens_submission_fingerprint, generate_operation_id, load_pending_lens_submission,
+    save_pending_lens_submission, semantic_patch_payload_digest, unix_now_secs as commit_now_secs,
+    validate_operation_id, CommitContention, CommitRetryPolicy, LensLock, PendingLensBatch,
+    PendingLensSubmission, SubmissionState,
+};
 use super::reads::{
     clear_lens_reads, load_lens_reads, select_read_deps_for_patch, LensReadsLog,
     DEFAULT_MAX_LENS_READ_ENTRIES,
@@ -491,6 +498,17 @@ pub enum LensLandStatus {
     StructuralConflict,
     VerificationFailed,
     DepsChanged,
+    Contention,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero_attempts(v: &usize) -> bool {
+    *v == 0
 }
 
 /// Structured result of landing all local edits from a human/agent lens.
@@ -506,6 +524,14 @@ pub struct LensLandReport {
     pub landed_patches: Vec<PatchId>,
     pub files: Vec<String>,
     pub outcomes: Vec<LensPatchOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reconciled: bool,
+    #[serde(default, skip_serializing_if = "is_zero_attempts")]
+    pub attempts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<CommitContention>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superpositions: Vec<SuperpositionDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -656,6 +682,9 @@ impl LensLandReport {
             } else {
                 let _ = writeln!(out, "Lens verification failed: {}", lines.join("\n"));
             }
+        }
+        if let Some(ref contention) = self.contention {
+            let _ = writeln!(out, "{contention}");
         }
         out.trim_end().to_owned()
     }
@@ -1755,15 +1784,17 @@ fn build_planned_batches(
     Ok(finalized)
 }
 
-fn reconcile_after_land(
-    server: &KetWorkspaceServer,
+#[allow(clippy::too_many_arguments)]
+fn reconcile_after_land_snapshot(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    frontier: &str,
     work_dir: &Path,
     manifest: &LocalLensManifest,
     processed: &[String],
     accepted: &Hashes,
     landed_nodes: &BTreeSet<NodeId>,
 ) -> Result<(), String> {
-    let frontier = server.repo.frontier_id();
     let mode = if manifest.lazy_assets.is_empty() {
         LensMaterializationMode::Eager
     } else {
@@ -1782,16 +1813,63 @@ fn reconcile_after_land(
         }
     };
     reconcile(
-        &server.registry,
-        &server.repo.graph,
+        registry,
+        graph,
         work_dir,
-        &frontier,
+        frontier,
         manifest,
         accepted,
         landed_nodes,
         &mode,
     )?;
     Ok(())
+}
+
+fn collect_batch_blob_lease_hashes(
+    batches: &[PlannedBatch],
+    chunk_store: &ChunkStore,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut chunk_hashes = BTreeSet::new();
+    let mut manifest_hashes = BTreeSet::new();
+    for batch in batches {
+        for op in &batch.ops {
+            if let Some(blob_ref) = op.blob_ref() {
+                if let Some(mf) = blob_ref.chunk_manifest.as_deref() {
+                    manifest_hashes.insert(mf.to_owned());
+                    if let Ok((manifests, chunks)) = chunk_store.collect_closure_for_manifest(mf) {
+                        manifest_hashes.extend(manifests);
+                        chunk_hashes.extend(chunks);
+                    }
+                }
+            }
+        }
+    }
+    (chunk_hashes, manifest_hashes)
+}
+
+/// Inspect an uncertain lens submission (from explicit `operation_id` or from
+/// `<work_dir>/.ket-lens/pending-submission.json`) against the authoritative
+/// `.ket/` store without mutating store state.
+pub fn reconcile_lens_submission(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: Option<&str>,
+    operation_id: Option<&str>,
+) -> Result<SubmissionState, String> {
+    let _lens_lock = LensLock::acquire(work_dir)?;
+    let pending = load_pending_lens_submission(work_dir)?;
+    let resolved_actor = actor_id
+        .map(str::to_owned)
+        .or_else(|| pending.as_ref().map(|p| p.actor_id.clone()))
+        .or_else(|| LocalLensManifest::load(work_dir).ok().and_then(|m| m.actor_id))
+        .ok_or_else(|| "Cannot determine actorId for lens submission reconciliation".to_string())?;
+    let resolved_op = operation_id
+        .map(str::to_owned)
+        .or_else(|| pending.as_ref().map(|p| p.operation_id.clone()))
+        .ok_or_else(|| {
+            "No operationId supplied and no pending lens submission recorded".to_string()
+        })?;
+    server.inspect_submission(&resolved_actor, &resolved_op, None)
 }
 
 pub fn land_human_lens(
@@ -1818,7 +1896,8 @@ pub fn land_human_lens_detailed(
     land_human_lens_with_daemon(work_dir, server, actor_id, intent, None)
 }
 
-/// Optional signing, certificate, and narrative goal overrides for lens landing.
+/// Optional signing, certificate, narrative goal, idempotency, and retry overrides
+/// for lens landing.
 #[derive(Debug, Clone, Default)]
 pub struct LensLandOptions {
     pub goal_id: Option<String>,
@@ -1826,6 +1905,8 @@ pub struct LensLandOptions {
     pub metadata: BTreeMap<String, String>,
     pub signer: Option<ActorKeyPair>,
     pub cert: Option<ShortLivedCert>,
+    pub operation_id: Option<String>,
+    pub retry_policy: Option<CommitRetryPolicy>,
 }
 
 fn load_key_pair_file(path: &Path) -> Result<ActorKeyPair, String> {
@@ -1862,42 +1943,73 @@ pub fn land_human_lens_with_daemon(
     )
 }
 
-/// Land local lens edits with optional `goalId`, client signing key, and short-lived certificate,
-/// working both directly against `.ket/` and through a live `ket daemon`.
-pub fn land_human_lens_with_options(
+fn resolve_land_signer(
+    server: &KetWorkspaceServer,
+    manifest: &LocalLensManifest,
+    actor_id: &str,
+    options: &LensLandOptions,
+) -> Result<(Option<ActorKeyPair>, Option<ShortLivedCert>), String> {
+    if let Some(ref explicit_signer) = options.signer {
+        if explicit_signer.actor_id != actor_id {
+            return Err(format!(
+                "Signing key belongs to '{}', not '{actor_id}'",
+                explicit_signer.actor_id
+            ));
+        }
+        if explicit_signer.private_key_b64.is_none() {
+            return Err(format!(
+                "Signing key for '{actor_id}' does not contain a private key"
+            ));
+        }
+        Ok((Some(explicit_signer.clone()), options.cert.clone()))
+    } else if server.keys.has_private_key(actor_id) {
+        Ok((None, options.cert.clone()))
+    } else if std::env::var_os("KET_SIGNING_KEY").is_none() && manifest.key_file.is_some() {
+        let key_path = manifest.key_file.as_ref().unwrap();
+        let loaded_key = load_key_pair_file(key_path)?;
+        if loaded_key.actor_id != actor_id {
+            return Err(format!(
+                "Lens keyFile belongs to '{}', not '{actor_id}'",
+                loaded_key.actor_id
+            ));
+        }
+        let loaded_cert = match (&options.cert, &manifest.cert_file) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(cf)) => Some(load_cert_file(cf)?),
+            (None, None) => None,
+        };
+        Ok((Some(loaded_key), loaded_cert))
+    } else {
+        let local = server.local_signer()?;
+        if local.actor_id != actor_id {
+            return Err(format!(
+                "Local signing key belongs to '{}', not '{actor_id}'",
+                local.actor_id
+            ));
+        }
+        Ok((Some(local), options.cert.clone()))
+    }
+}
+
+struct SnapshotPlan {
+    frontier_graphs: BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: SemanticGraph,
+    processed: Vec<String>,
+    accepted: Hashes,
+    submitted: Hashes,
+    current: bool,
+    batches: Vec<PlannedBatch>,
+}
+
+fn plan_lens_snapshot_locked(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
-    actor_id: &str,
-    intent: &str,
-    daemon: Option<&crate::server::DaemonClient>,
-    options: &LensLandOptions,
-) -> Result<LensLandReport, String> {
-    let _submission = if daemon.is_some() {
-        let file = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(server.store_root.join(".ket/daemon.land.lock"))
-            .map_err(|e| format!("Open daemon submission lock: {e}"))?;
-        file.lock().map_err(|e| format!("Serialize daemon submissions: {e}"))?;
-        Some(file)
-    } else {
-        None
-    };
-    let mut lock = server.lock_current()?;
-    let manifest = LocalLensManifest::load(work_dir)?;
-    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
-    if manifest.metadata.contains_key("privateRevision") {
-        return Err("Use ket private-lens checkpoint or integrate for private work".into());
-    }
-    let correlation = manifest.patch_correlation(ket_core::PatchCorrelation {
-        goal_id: options.goal_id.clone(),
-        session_id: options.session_id.clone(),
-        metadata: options.metadata.clone(),
-    })?;
-    let reads_log = load_lens_reads(work_dir)?;
+    manifest: &LocalLensManifest,
+    reads_log: Option<&LensReadsLog>,
+    changed_paths: &BTreeMap<String, Option<String>>,
+) -> Result<SnapshotPlan, String> {
     let mut referenced_frontiers = manifest.referenced_base_frontiers();
-    if let Some(ref reads) = reads_log {
+    if let Some(reads) = reads_log {
         for entry in &reads.entries {
             referenced_frontiers.insert(entry.base_frontier.clone());
         }
@@ -1927,28 +2039,28 @@ pub fn land_human_lens_with_options(
     let mut submitted = Hashes::new();
     let live_frontier = server.repo.frontier_id();
     let current = manifest.base_frontier == live_frontier;
-    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
+    for (rel, file_hash) in changed_paths {
         let edit = plan_lens_path_streaming(
             &server.registry,
             &planning_graph,
             &server.repo.graph,
-            &manifest,
+            manifest,
             work_dir,
-            &rel,
+            rel,
             file_hash.is_some(),
             Some(server.object_store.chunk_store()),
             &codecs,
         )?;
         if !edit.ops.is_empty() {
-            if let Some(hash) = &file_hash {
+            if let Some(hash) = file_hash {
                 submitted.insert(rel.clone(), hash.clone());
             }
-            if current && !manifest.has_preserved_for(&rel) {
+            if current && !manifest.has_preserved_for(rel) {
                 if let Some(hash) = file_hash {
-                    accepted.insert(rel.clone(), hash);
+                    accepted.insert(rel.clone(), hash.clone());
                 }
             }
-            processed.push(rel);
+            processed.push(rel.clone());
             edits.push(edit);
         }
     }
@@ -1956,280 +2068,630 @@ pub fn land_human_lens_with_options(
     let batches = build_planned_batches(
         work_dir,
         edits,
-        &manifest,
+        manifest,
         &frontier_graphs,
         &planning_graph,
         &server.repo.graph,
         &live_frontier,
-        reads_log.as_ref(),
+        reads_log,
         !server.tests.runners.is_empty()
-            || processed
-                .iter()
-                .any(|path| {
-                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
-                }),
+            || processed.iter().any(|path| {
+                path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+            }),
     )?;
-    let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
-        if explicit_signer.actor_id != actor_id {
-            return Err(format!(
-                "Signing key belongs to '{}', not '{actor_id}'",
-                explicit_signer.actor_id
-            ));
-        }
-        if explicit_signer.private_key_b64.is_none() {
-            return Err(format!(
-                "Signing key for '{actor_id}' does not contain a private key"
-            ));
-        }
-        (Some(explicit_signer.clone()), options.cert.clone())
-    } else if server.keys.has_private_key(actor_id) {
-        (None, options.cert.clone())
-    } else if std::env::var_os("KET_SIGNING_KEY").is_none()
-        && manifest.key_file.is_some()
-    {
-        let key_path = manifest.key_file.as_ref().unwrap();
-        let loaded_key = load_key_pair_file(key_path)?;
-        if loaded_key.actor_id != actor_id {
-            return Err(format!(
-                "Lens keyFile belongs to '{}', not '{actor_id}'",
-                loaded_key.actor_id
-            ));
-        }
-        let loaded_cert = match (&options.cert, &manifest.cert_file) {
-            (Some(c), _) => Some(c.clone()),
-            (None, Some(cf)) => Some(load_cert_file(cf)?),
-            (None, None) => None,
-        };
-        (Some(loaded_key), loaded_cert)
-    } else {
-        let local = server.local_signer()?;
-        if local.actor_id != actor_id {
-            return Err(format!(
-                "Local signing key belongs to '{}', not '{actor_id}'",
-                local.actor_id
-            ));
-        }
-        (Some(local), options.cert.clone())
-    };
-    let mut landed = Vec::new();
-    let mut landed_nodes = BTreeSet::new();
-    let mut outcomes = Vec::new();
-    let mut superpositions_by_node: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
-    let mut causal_conflicts = Vec::new();
-    let mut structural_conflicts = Vec::new();
-    let mut verification_failures = Vec::new();
-    let mut unresolved_status: Option<LensLandStatus> = None;
+    Ok(SnapshotPlan {
+        frontier_graphs,
+        planning_graph,
+        processed,
+        accepted,
+        submitted,
+        current,
+        batches,
+    })
+}
 
-    for batch in batches {
-        let parent = batch
-            .base_frontier
-            .unwrap_or_else(|| server.repo.frontier_id());
-        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
-        let batch_node_ids: Vec<NodeId> = batch
-            .ops
-            .iter()
-            .map(|op| op.target_node_id().to_owned())
-            .collect();
-        let read_dep_only_nodes = batch.read_dep_only_nodes;
-        let static_assumed_nodes = batch.static_assumed_nodes;
-        let result = if let Some(client) = daemon {
-            let signer = signer
-                .as_ref()
-                .ok_or("A local signing key is required for daemon landing")?;
+/// Land local lens edits with optional `goalId`, client signing key, short-lived certificate,
+/// idempotent `operationId`, and bounded retry policy.
+///
+/// Obeys the global lock hierarchy (`Level 1 .ket-lens/lock` -> `Level 2 daemon.land.lock` ->
+/// `Level 3 .ket/lock`). In standalone mode (`daemon.is_none()`), plans against a consistent
+/// snapshot under a brief `.ket/lock`, holds an upload lease for any staged binary chunks,
+/// runs expensive verification completely outside `.ket/lock`, then rechecks snapshot,
+/// frontier, assumptions, and authority under `.ket/lock` with bounded contention retries.
+pub fn land_human_lens_with_options(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    daemon: Option<&crate::server::DaemonClient>,
+    options: &LensLandOptions,
+) -> Result<LensLandReport, String> {
+    let retry_policy = options
+        .retry_policy
+        .unwrap_or_else(|| server.commit_retry_policy());
+
+    let _lens_lock = LensLock::acquire_with_timeout(work_dir, retry_policy.lock_timeout())?;
+    let manifest = LocalLensManifest::load(work_dir)?;
+    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    if manifest.metadata.contains_key("privateRevision") {
+        return Err("Use ket private-lens checkpoint or integrate for private work".into());
+    }
+    let correlation = manifest.patch_correlation(ket_core::PatchCorrelation {
+        goal_id: options.goal_id.clone(),
+        session_id: options.session_id.clone(),
+        metadata: options.metadata.clone(),
+    })?;
+    let changed_paths = manifest.changed_paths(work_dir)?;
+    let reads_log = load_lens_reads(work_dir)?;
+    let input_fingerprint = compute_lens_submission_fingerprint(
+        actor_id,
+        &manifest.base_frontier,
+        intent,
+        correlation.goal_id.as_deref(),
+        correlation.session_id.as_deref(),
+        &changed_paths,
+    );
+
+    let existing_pending = load_pending_lens_submission(work_dir)?;
+    let operation_id = if let Some(ref explicit) = options.operation_id {
+        validate_operation_id(explicit)?;
+        explicit.clone()
+    } else if let Some(ref prev) = existing_pending {
+        if prev.actor_id == actor_id
+            && prev.base_frontier == manifest.base_frontier
+            && prev.input_fingerprint == input_fingerprint
+        {
+            prev.operation_id.clone()
+        } else {
+            generate_operation_id("lensop")?
+        }
+    } else {
+        generate_operation_id("lensop")?
+    };
+
+    let _submission = if daemon.is_some() {
+        let lock_path = server.store_root.join(".ket/daemon.land.lock");
+        Some(ket_crypto::persistence::WorkspaceLock::acquire_file(
+            &lock_path,
+            retry_policy.lock_timeout(),
+        )?)
+    } else {
+        None
+    };
+
+    let mut initial_frontier: Option<FrontierId> = None;
+    let mut latest_frontier: Option<FrontierId> = None;
+    let max_attempts = if daemon.is_some() {
+        1
+    } else {
+        retry_policy.max_attempts()
+    };
+
+    for attempt in 0..max_attempts {
+        let mut lock = server.lock_current()?;
+        initial_frontier.get_or_insert_with(|| server.repo.frontier_id());
+
+        let mut plan = plan_lens_snapshot_locked(
+            work_dir,
+            server,
+            &manifest,
+            reads_log.as_ref(),
+            &changed_paths,
+        )?;
+        let total_batches = plan.batches.len();
+
+        if total_batches == 0 {
+            let frontier = server.repo.frontier_id();
+            let should_reconcile = !plan.current || manifest.has_preserved_bases();
+            let snap = should_reconcile
+                .then(|| (std::sync::Arc::clone(&server.registry), server.repo.graph.clone()));
+            drop(lock);
+            if let Some((registry, graph)) = snap {
+                reconcile_after_land_snapshot(
+                    &registry,
+                    &graph,
+                    &frontier,
+                    work_dir,
+                    &manifest,
+                    &plan.processed,
+                    &plan.accepted,
+                    &BTreeSet::new(),
+                )?;
+            }
+            clear_pending_lens_submission(work_dir)?;
+            return Ok(LensLandReport {
+                correlation,
+                ok: true,
+                status: LensLandStatus::Landed,
+                partial: false,
+                frontier,
+                landed_patches: Vec::new(),
+                files: plan.processed,
+                outcomes: Vec::new(),
+                operation_id: Some(operation_id),
+                reconciled: false,
+                attempts: attempt + 1,
+                contention: None,
+                superpositions: Vec::new(),
+                causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                verification_failures: Vec::new(),
+            });
+        }
+
+        let (chunk_hashes, manifest_hashes) =
+            collect_batch_blob_lease_hashes(&plan.batches, server.object_store.chunk_store());
+        let upload_lease = if !chunk_hashes.is_empty() || !manifest_hashes.is_empty() {
+            let (_, guard) = crate::gc::acquire_upload_lease(
+                &server.store_root,
+                &format!("lens-land:{actor_id}:{operation_id}"),
+                crate::gc::DEFAULT_UPLOAD_LEASE_TTL_SECS,
+                BTreeSet::new(),
+                chunk_hashes,
+                manifest_hashes,
+                None,
+            )?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        if attempt == 0 {
+            let pending_batches: Vec<PendingLensBatch> = plan
+                .batches
+                .iter()
+                .enumerate()
+                .map(|(idx, batch)| PendingLensBatch {
+                    batch_index: idx,
+                    operation_id: batch_operation_id(&operation_id, idx, total_batches),
+                    patch_id: None,
+                    patch_digest_sha512: None,
+                    node_ids: batch
+                        .ops
+                        .iter()
+                        .map(|op| op.target_node_id().to_owned())
+                        .collect(),
+                })
+                .collect();
+            save_pending_lens_submission(
+                work_dir,
+                &PendingLensSubmission {
+                    operation_id: operation_id.clone(),
+                    actor_id: actor_id.to_owned(),
+                    base_frontier: manifest.base_frontier.clone(),
+                    input_fingerprint: input_fingerprint.clone(),
+                    created_at_unix: commit_now_secs(),
+                    batches: pending_batches,
+                },
+            )?;
+        }
+
+        let (signer, cert) = resolve_land_signer(server, &manifest, actor_id, options)?;
+        let mut landed = Vec::new();
+        let mut landed_nodes = BTreeSet::new();
+        let mut outcomes = Vec::new();
+        let mut superpositions_by_node: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
+        let mut causal_conflicts = Vec::new();
+        let mut structural_conflicts = Vec::new();
+        let mut verification_failures = Vec::new();
+        let mut unresolved_status: Option<LensLandStatus> = None;
+        let mut reconciled_any = false;
+        let mut retry_needed = false;
+
+        for (batch_idx, batch) in plan.batches.into_iter().enumerate() {
+            let parent = batch
+                .base_frontier
+                .unwrap_or_else(|| server.repo.frontier_id());
+            let batch_base_graph = plan
+                .frontier_graphs
+                .get(&parent)
+                .or(Some(&plan.planning_graph));
+            let batch_node_ids: Vec<NodeId> = batch
+                .ops
+                .iter()
+                .map(|op| op.target_node_id().to_owned())
+                .collect();
+            let read_dep_only_nodes = batch.read_dep_only_nodes;
+            let static_assumed_nodes = batch.static_assumed_nodes;
+            let batch_op_id = batch_operation_id(&operation_id, batch_idx, total_batches);
+            let mut batch_correlation = correlation.clone();
+            attach_operation_id_metadata(&mut batch_correlation.metadata, &batch_op_id)?;
+
             let mut patch = server.lens_patch(
                 actor_id,
                 intent,
-                correlation.clone(),
+                batch_correlation.clone(),
                 parent,
                 batch.assumes,
                 batch.ops,
                 batch.read_deps,
             )?;
-            ket_crypto::sign_patch(&mut patch, signer)?;
-            drop(lock);
-            let result = client.land_with_cert(&patch, cert.as_ref());
-            lock = server.lock_current()?;
-            result
-        } else {
-            server.disk_revision.set(None);
-            let result = server.land_ops_locked_with_options(
+            let semantic_digest = semantic_patch_payload_digest(&patch)?;
+
+            let pre_reconcile = match server.inspect_submission_locked(
                 actor_id,
-                intent,
-                correlation.clone(),
-                parent,
-                batch.assumes,
-                batch.ops,
-                batch.read_deps,
-                signer.as_ref(),
-                cert.as_ref(),
-            );
-            if matches!(
-                &result,
-                Ok(outcome)
-                    if !matches!(
-                        outcome,
-                        LensPatchOutcome::NoOp { .. }
-                            | LensPatchOutcome::VerificationFailed { .. }
-                            | LensPatchOutcome::CausalConflict { .. }
-                            | LensPatchOutcome::StructuralConflict { .. }
-                    )
-            ) {
-                server.persist_metadata()?;
-                server.persist_checkpoint()?;
-            }
-            result
-        };
-        match result {
-            Ok(mut outcome) => {
-                if let Some((mut request, code)) =
-                    server.clean_resolution(&mut outcome, actor_id, &correlation)
-                {
-                    if let Some(key) = signer
-                        .as_ref()
-                        .or_else(|| server.keys.get(actor_id))
-                        .cloned()
-                    {
-                        if let Some(cert) = &cert {
-                            request["cert"] = serde_json::json!(cert);
+                &batch_op_id,
+                None,
+                Some(&semantic_digest),
+            )? {
+                SubmissionState::Committed {
+                    patch_id, frontier, ..
+                } => Some(Ok(LensPatchOutcome::Landed { patch_id, frontier })),
+                SubmissionState::Superposition {
+                    patch_id,
+                    node_id,
+                    frontier,
+                } => {
+                    let sups = server
+                        .repo
+                        .active_superpositions
+                        .iter()
+                        .filter(|s| s.node_id == node_id)
+                        .map(SuperpositionDetail::from_node)
+                        .collect();
+                    Some(Ok(LensPatchOutcome::Superposition {
+                        patch_id,
+                        frontier,
+                        superpositions: sups,
+                    }))
+                }
+                SubmissionState::Conflict { reason, .. } => {
+                    Some(Err(format!("operation_id_conflict: {reason}")))
+                }
+                SubmissionState::Queued { .. }
+                | SubmissionState::Quarantined { .. }
+                | SubmissionState::NotFound { .. } => None,
+            };
+
+            let result = if let Some(reconciled_res) = pre_reconcile {
+                if reconciled_res.is_ok() {
+                    reconciled_any = true;
+                }
+                reconciled_res
+            } else if let Some(client) = daemon {
+                let signing_key = signer
+                    .as_ref()
+                    .ok_or("A local signing key is required for daemon landing")?;
+                ket_crypto::sign_patch(&mut patch, signing_key)?;
+                drop(lock);
+                let res = client.land_with_cert(&patch, cert.as_ref());
+                lock = server.lock_current()?;
+                res
+            } else {
+                let signing_key = signer
+                    .as_ref()
+                    .or_else(|| server.keys.get(actor_id))
+                    .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?;
+                if signing_key.private_key_b64.is_none() {
+                    return Err(format!(
+                        "Actor {actor_id} is registered public-key-only and requires a signed patch"
+                    ));
+                }
+                ket_crypto::sign_patch(&mut patch, signing_key)?;
+
+                if let Some(job) = server.prepare_speculative_lens_locked(&patch, cert.as_ref()) {
+                    drop(lock);
+                    let preverified = job.execute();
+
+                    lock = server.lock_current()?;
+
+                    match server.inspect_submission_locked(
+                        actor_id,
+                        &batch_op_id,
+                        None,
+                        Some(&semantic_digest),
+                    )? {
+                        SubmissionState::Committed {
+                            patch_id, frontier, ..
+                        } => {
+                            reconciled_any = true;
+                            Ok(LensPatchOutcome::Landed { patch_id, frontier })
                         }
-                        let merged_path = request["nodeId"]
-                            .as_str()
-                            .and_then(|id| server.repo.graph.get_node(id))
-                            .and_then(|n| n.file_path.as_deref().map(str::to_owned));
-                        drop(lock);
-                        let resolved = server.submit_clean_resolution(daemon, &key, request, &code);
-                        lock = server.lock_current()?;
-                        if let Some(patch_id) = resolved? {
-                            if let Some(path) = merged_path {
-                                if let Some(hash) = submitted.remove(&path) {
-                                    accepted.insert(path, hash);
-                                }
-                            }
-                            if let LensPatchOutcome::Superposition { patch_id, .. } = &outcome {
-                                landed.push(patch_id.clone());
-                            }
-                            outcome = LensPatchOutcome::Landed {
+                        SubmissionState::Superposition {
+                            patch_id,
+                            node_id,
+                            frontier,
+                        } => {
+                            reconciled_any = true;
+                            let sups = server
+                                .repo
+                                .active_superpositions
+                                .iter()
+                                .filter(|s| s.node_id == node_id)
+                                .map(SuperpositionDetail::from_node)
+                                .collect();
+                            Ok(LensPatchOutcome::Superposition {
                                 patch_id,
-                                frontier: server.repo.frontier_id(),
-                            };
+                                frontier,
+                                superpositions: sups,
+                            })
                         }
-                    }
-                }
-                if let LensPatchOutcome::CausalConflict {
-                    causal_conflicts: ref mut cc,
-                    ..
-                } = outcome
-                {
-                    enrich_causal_conflicts(
-                        cc,
-                        &read_dep_only_nodes,
-                        &static_assumed_nodes,
-                        batch_base_graph,
-                    );
-                }
-                match &outcome {
-                    LensPatchOutcome::NoOp { .. } => {}
-                    LensPatchOutcome::Landed { patch_id, .. } => {
-                        landed.push(patch_id.clone());
-                        landed_nodes.extend(batch_node_ids);
-                    }
-                    LensPatchOutcome::Superposition { superpositions, .. } => {
-                        unresolved_status.get_or_insert(LensLandStatus::Superposition);
-                        for sup in superpositions {
-                            superpositions_by_node.insert(sup.node_id.clone(), sup.clone());
+                        SubmissionState::Conflict { reason, .. } => {
+                            Err(format!("operation_id_conflict: {reason}"))
                         }
-                    }
-                    LensPatchOutcome::CausalConflict {
-                        causal_conflicts: cc,
-                        ..
-                    } => {
-                        unresolved_status.get_or_insert(LensLandStatus::CausalConflict);
-                        causal_conflicts.extend(cc.iter().cloned());
-                    }
-                    LensPatchOutcome::StructuralConflict {
-                        structural_conflicts: sc,
-                        ..
-                    } => {
-                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
-                        structural_conflicts.extend(sc.iter().cloned());
-                    }
-                    LensPatchOutcome::VerificationFailed {
-                        type_errors,
-                        witness_results,
-                        detail,
-                        ..
-                    } => {
-                        unresolved_status.get_or_insert_with(|| {
-                            if super::super::deps::diagnostic(type_errors).is_some() {
-                                LensLandStatus::DepsChanged
-                            } else {
-                                LensLandStatus::VerificationFailed
+                        SubmissionState::Queued { .. }
+                        | SubmissionState::Quarantined { .. }
+                        | SubmissionState::NotFound { .. } => {
+                            if !server.matches_preverified(&preverified) {
+                                latest_frontier = Some(server.repo.frontier_id());
+                                retry_needed = true;
+                                break;
                             }
-                        });
-                        verification_failures.push(VerificationFailureDetail {
-                            type_errors: type_errors.clone(),
-                            witness_results: witness_results.clone(),
-                            detail: detail.clone(),
-                        });
+                            server.disk_revision.set(None);
+                            let commit_res =
+                                server.with_preverified_results(preverified.results, |ws| {
+                                    ws.submit_lens_patch(patch, cert.as_ref())
+                                });
+                            if matches!(
+                                &commit_res,
+                                Ok(outcome)
+                                    if !matches!(
+                                        outcome,
+                                        LensPatchOutcome::NoOp { .. }
+                                            | LensPatchOutcome::VerificationFailed { .. }
+                                            | LensPatchOutcome::CausalConflict { .. }
+                                            | LensPatchOutcome::StructuralConflict { .. }
+                                    )
+                            ) {
+                                server.persist_metadata()?;
+                                server.persist_checkpoint()?;
+                            }
+                            commit_res
+                        }
                     }
+                } else {
+                    server.disk_revision.set(None);
+                    let res = server.submit_lens_patch(patch, cert.as_ref());
+                    if matches!(
+                        &res,
+                        Ok(outcome)
+                            if !matches!(
+                                outcome,
+                                LensPatchOutcome::NoOp { .. }
+                                    | LensPatchOutcome::VerificationFailed { .. }
+                                    | LensPatchOutcome::CausalConflict { .. }
+                                    | LensPatchOutcome::StructuralConflict { .. }
+                            )
+                    ) {
+                        server.persist_metadata()?;
+                        server.persist_checkpoint()?;
+                    }
+                    res
                 }
-                outcomes.push(outcome);
-            }
-            Err(err) => {
-                if !landed.is_empty() {
-                    reconcile_after_land(
-                        server,
-                        work_dir,
-                        &manifest,
-                        &processed,
-                        &Hashes::new(),
-                        &landed_nodes,
-                    )?;
+            };
+
+            match result {
+                Ok(mut outcome) => {
+                    if let Some((mut request, code)) =
+                        server.clean_resolution(&mut outcome, actor_id, &correlation)
+                    {
+                        if let Some(key) = signer
+                            .as_ref()
+                            .or_else(|| server.keys.get(actor_id))
+                            .cloned()
+                        {
+                            if let Some(cert) = &cert {
+                                request["cert"] = serde_json::json!(cert);
+                            }
+                            let merged_path = request["nodeId"]
+                                .as_str()
+                                .and_then(|id| server.repo.graph.get_node(id))
+                                .and_then(|n| n.file_path.as_deref().map(str::to_owned));
+                            drop(lock);
+                            let resolved =
+                                server.submit_clean_resolution(daemon, &key, request, &code);
+                            lock = server.lock_current()?;
+                            if let Some(patch_id) = resolved? {
+                                if let Some(path) = merged_path {
+                                    if let Some(hash) = plan.submitted.remove(&path) {
+                                        plan.accepted.insert(path, hash);
+                                    }
+                                }
+                                if let LensPatchOutcome::Superposition { patch_id, .. } = &outcome {
+                                    landed.push(patch_id.clone());
+                                }
+                                outcome = LensPatchOutcome::Landed {
+                                    patch_id,
+                                    frontier: server.repo.frontier_id(),
+                                };
+                            }
+                        }
+                    }
+                    if let LensPatchOutcome::CausalConflict {
+                        causal_conflicts: ref mut cc,
+                        ..
+                    } = outcome
+                    {
+                        enrich_causal_conflicts(
+                            cc,
+                            &read_dep_only_nodes,
+                            &static_assumed_nodes,
+                            batch_base_graph,
+                        );
+                    }
+                    match &outcome {
+                        LensPatchOutcome::NoOp { .. } => {}
+                        LensPatchOutcome::Landed { patch_id, .. } => {
+                            landed.push(patch_id.clone());
+                            landed_nodes.extend(batch_node_ids);
+                        }
+                        LensPatchOutcome::Superposition { superpositions, .. } => {
+                            unresolved_status.get_or_insert(LensLandStatus::Superposition);
+                            for sup in superpositions {
+                                superpositions_by_node.insert(sup.node_id.clone(), sup.clone());
+                            }
+                        }
+                        LensPatchOutcome::CausalConflict {
+                            causal_conflicts: cc,
+                            ..
+                        } => {
+                            unresolved_status.get_or_insert(LensLandStatus::CausalConflict);
+                            causal_conflicts.extend(cc.iter().cloned());
+                        }
+                        LensPatchOutcome::StructuralConflict {
+                            structural_conflicts: sc,
+                            ..
+                        } => {
+                            unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                            structural_conflicts.extend(sc.iter().cloned());
+                        }
+                        LensPatchOutcome::VerificationFailed {
+                            type_errors,
+                            witness_results,
+                            detail,
+                            ..
+                        } => {
+                            unresolved_status.get_or_insert_with(|| {
+                                if super::super::deps::diagnostic(type_errors).is_some() {
+                                    LensLandStatus::DepsChanged
+                                } else {
+                                    LensLandStatus::VerificationFailed
+                                }
+                            });
+                            verification_failures.push(VerificationFailureDetail {
+                                type_errors: type_errors.clone(),
+                                witness_results: witness_results.clone(),
+                                detail: detail.clone(),
+                            });
+                        }
+                    }
+                    outcomes.push(outcome);
                 }
-                return Err(err);
+                Err(err) => {
+                    let snap = (!landed.is_empty()).then(|| {
+                        (
+                            std::sync::Arc::clone(&server.registry),
+                            server.repo.graph.clone(),
+                            server.repo.frontier_id(),
+                        )
+                    });
+                    drop(lock);
+                    drop(upload_lease);
+                    if let Some((registry, graph, frontier)) = snap {
+                        reconcile_after_land_snapshot(
+                            &registry,
+                            &graph,
+                            &frontier,
+                            work_dir,
+                            &manifest,
+                            &plan.processed,
+                            &Hashes::new(),
+                            &landed_nodes,
+                        )?;
+                    }
+                    clear_pending_lens_submission(work_dir)?;
+                    return Err(err);
+                }
             }
         }
-    }
-    let frontier = server.repo.frontier_id();
-    let ok = unresolved_status.is_none();
-    if ok {
-        if !landed.is_empty() || !current || manifest.has_preserved_bases() {
-            reconcile_after_land(
-                server,
+
+        if retry_needed {
+            let partial_snap = (attempt + 1 >= max_attempts && !landed.is_empty()).then(|| {
+                (
+                    std::sync::Arc::clone(&server.registry),
+                    server.repo.graph.clone(),
+                    server.repo.frontier_id(),
+                )
+            });
+            drop(lock);
+            drop(upload_lease);
+            if attempt + 1 < max_attempts {
+                retry_policy.sleep_backoff(attempt);
+                continue;
+            }
+            if let Some((registry, graph, frontier)) = partial_snap {
+                reconcile_after_land_snapshot(
+                    &registry,
+                    &graph,
+                    &frontier,
+                    work_dir,
+                    &manifest,
+                    &plan.processed,
+                    &Hashes::new(),
+                    &landed_nodes,
+                )?;
+            }
+            clear_pending_lens_submission(work_dir)?;
+            let final_frontier = latest_frontier.unwrap_or_else(|| server.repo.frontier_id());
+            let contention = CommitContention {
+                attempts: attempt + 1,
+                retries_exhausted: retry_policy.max_retries,
+                initial_frontier: initial_frontier.unwrap_or_else(|| final_frontier.clone()),
+                latest_frontier: final_frontier.clone(),
+                reason: "Concurrent workspace updates invalidated pre-verified lens snapshot before commit".to_owned(),
+            };
+            return Ok(LensLandReport {
+                correlation,
+                ok: false,
+                status: LensLandStatus::Contention,
+                partial: !landed.is_empty(),
+                frontier: final_frontier,
+                landed_patches: landed,
+                files: plan.processed,
+                outcomes,
+                operation_id: Some(operation_id),
+                reconciled: reconciled_any,
+                attempts: attempt + 1,
+                contention: Some(contention),
+                superpositions: superpositions_by_node.into_values().collect(),
+                causal_conflicts,
+                structural_conflicts,
+                verification_failures,
+            });
+        }
+
+        let frontier = server.repo.frontier_id();
+        let ok = unresolved_status.is_none();
+        let needs_reconcile = if ok {
+            !landed.is_empty() || !plan.current || manifest.has_preserved_bases()
+        } else {
+            !landed.is_empty()
+        };
+        let snap = needs_reconcile
+            .then(|| (std::sync::Arc::clone(&server.registry), server.repo.graph.clone()));
+        drop(lock);
+        drop(upload_lease);
+
+        if let Some((registry, graph)) = snap {
+            let empty_hashes = Hashes::new();
+            let accepted_ref = if ok { &plan.accepted } else { &empty_hashes };
+            reconcile_after_land_snapshot(
+                &registry,
+                &graph,
+                &frontier,
                 work_dir,
                 &manifest,
-                &processed,
-                &accepted,
+                &plan.processed,
+                accepted_ref,
                 &landed_nodes,
             )?;
         }
-        if !landed.is_empty() {
+        if ok && !landed.is_empty() {
             clear_lens_reads(work_dir)?;
         }
-    } else if !landed.is_empty() {
-        reconcile_after_land(
-            server,
-            work_dir,
-            &manifest,
-            &processed,
-            &Hashes::new(),
-            &landed_nodes,
-        )?;
+        clear_pending_lens_submission(work_dir)?;
+
+        return Ok(LensLandReport {
+            correlation,
+            ok,
+            status: unresolved_status.unwrap_or(LensLandStatus::Landed),
+            partial: !ok && !landed.is_empty(),
+            frontier,
+            landed_patches: landed,
+            files: plan.processed,
+            outcomes,
+            operation_id: Some(operation_id),
+            reconciled: reconciled_any,
+            attempts: attempt + 1,
+            contention: None,
+            superpositions: superpositions_by_node.into_values().collect(),
+            causal_conflicts,
+            structural_conflicts,
+            verification_failures,
+        });
     }
-    Ok(LensLandReport {
-        correlation,
-        ok,
-        status: unresolved_status.unwrap_or(LensLandStatus::Landed),
-        partial: !ok && !landed.is_empty(),
-        frontier,
-        landed_patches: landed,
-        files: processed,
-        outcomes,
-        superpositions: superpositions_by_node.into_values().collect(),
-        causal_conflicts,
-        structural_conflicts,
-        verification_failures,
-    })
+
+    unreachable!("max_attempts is always >= 1")
 }
 
 /// Bind local lens edits (respecting preserved per-symbol base frontiers) and run a

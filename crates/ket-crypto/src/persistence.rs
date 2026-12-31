@@ -480,9 +480,31 @@ impl WorkspaceLock {
         Self::acquire_for(dir, Duration::from_secs(30))
     }
 
+    /// Acquire the workspace lock at `<dir>/lock` with an explicit timeout.
+    pub fn acquire_with_timeout(dir: &Path, timeout: Duration) -> Result<Self, String> {
+        Self::acquire_for(dir, timeout)
+    }
+
+    /// Acquire an exclusive advisory lock on a specific lock file path (never unlinked),
+    /// refusing symlinks on the lock file itself.
+    pub fn acquire_file(path: &Path, timeout: Duration) -> Result<Self, String> {
+        ensure_directory(parent_dir(path))?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.is_symlink() {
+                return Err(format!("Refusing to lock symlink {}", path.display()));
+            }
+        }
+        Self::lock_file(path, timeout, false)
+    }
+
     fn acquire_for(dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_directory(dir)?;
         let path = dir.join("lock");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_symlink() {
+                return Err(format!("Refusing to lock symlink {}", path.display()));
+            }
+        }
         Self::lock_file(&path, timeout, false)
     }
 

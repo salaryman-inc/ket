@@ -25,8 +25,8 @@ pub use check_edit::{
 };
 pub use land::{
     dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,
-    LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
+    land_human_lens_with_options, reconcile_lens_submission, CausalConflictDetail, LensCheckReport,
+    LensLandOptions, LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
     SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
 };
 pub use reads::{
@@ -675,6 +675,7 @@ pub fn open_agent_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     if work_dir
         .join(".ket-lens/manifest.json")
         .try_exists()
@@ -797,6 +798,7 @@ pub fn open_raw_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     materialize_lens(
         registry,
         graph,
@@ -831,6 +833,7 @@ pub fn open_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<LocalLensManifest, String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let manifest = materialize_lens(registry, graph, work_dir, frontier, mode, true)?;
     merge::cache_sources(work_dir, graph, &manifest)?;
     Ok(manifest)
@@ -903,6 +906,7 @@ pub fn open_lens_for_actor(
     let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
     let frontier = ws.repo.frontier_id();
     if view.decrypted_confidential {
+        let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
         materialize_lens(
             &ws.registry,
             &view.graph,
@@ -927,6 +931,7 @@ pub fn hydrate_lens_asset(
 ) -> Result<bool, String> {
     ket_core::validate_relative_path(rel_path)
         .map_err(|e| format!("Unsafe lens path {rel_path}: {e}"))?;
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let mut manifest = LocalLensManifest::load(work_dir)?;
     let Some(blob_ref) = manifest.lazy_assets.remove(rel_path) else {
         return Ok(false);
@@ -948,6 +953,7 @@ pub fn hydrate_lens_cone(
     store_root: &Path,
     dirty_cone_node_ids: &BTreeSet<NodeId>,
 ) -> Result<Vec<String>, String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let mut manifest = LocalLensManifest::load(work_dir)?;
     if manifest.lazy_assets.is_empty() {
         return Ok(Vec::new());
@@ -979,6 +985,7 @@ pub fn sync_human_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let old = LocalLensManifest::load(work_dir)?;
     let mode = if old.lazy_assets.is_empty() {
         LensMaterializationMode::Eager
@@ -1014,6 +1021,7 @@ pub fn sync_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let old = LocalLensManifest::load(work_dir)?;
     reconcile(
         registry,
@@ -1036,6 +1044,7 @@ pub fn refresh_lens_after_resolve(
     frontier: &str,
     resolved_node_id: &str,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let old = LocalLensManifest::load(work_dir)?;
     let mode = if old.lazy_assets.is_empty() {
         LensMaterializationMode::Eager

@@ -33,7 +33,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
 
 const MIN_BROADCAST_CAPACITY: usize = 128;
-const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
 
 /// Structured scope and history metadata indexed alongside each [`KetEvent`] for
 /// scoped MCP subscriptions and bounded `ket_changes` replay.
@@ -2961,29 +2960,44 @@ impl Dispatcher {
     }
 
     /// Land a signed lens patch running slow verification outside `Mutex<KetWorkspaceServer>`
-    /// and `.ket/lock` with optimistic re-validation before commit.
+    /// and `.ket/lock` with optimistic re-validation and zero TOCTOU gap before commit.
     pub(super) async fn land_lens(
         self: &Arc<Self>,
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
         let _write_guard = self.enter_write();
-        for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+        let mut initial_frontier: Option<String> = None;
+        let mut latest_frontier;
+        let mut attempts = 0usize;
+        let mut retry_policy;
+
+        loop {
+            attempts = attempts.saturating_add(1);
             let active = self.ensure_active().await?;
             let state = self.clone();
             let patch_for_prep = patch.clone();
             let cert_for_prep = cert.clone();
             let active_for_prep = Arc::clone(&active);
-            let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
-                let _lock = ws.lock_current()?;
-                if recovered {
-                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
-                }
-                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
-            })
-            .await
-            .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
+            let (maybe_job, prep_frontier, ws_policy) =
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
+                    let _lock = ws.lock_current()?;
+                    if recovered {
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                    }
+                    let policy = ws.commit_retry_policy();
+                    let frontier = ws.repo.frontier_id();
+                    let job = ws.prepare_speculative_lens_locked(
+                        &patch_for_prep,
+                        cert_for_prep.as_ref(),
+                    );
+                    Ok((job, frontier, policy))
+                })
+                .await
+                .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
+            retry_policy = ws_policy;
+            initial_frontier.get_or_insert(prep_frontier);
 
             let Some(job) = maybe_job else {
                 return self
@@ -2999,8 +3013,8 @@ impl Dispatcher {
             let state = self.clone();
             let patch_for_commit = patch.clone();
             let cert_for_commit = cert.clone();
-            let committed =
-                tokio::task::spawn_blocking(move || -> Result<Option<LensPatchOutcome>, String> {
+            let (committed, seen_frontier) = tokio::task::spawn_blocking(
+                move || -> Result<(Option<LensPatchOutcome>, String), String> {
                     let _permit = permit;
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
@@ -3008,25 +3022,42 @@ impl Dispatcher {
                         active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
                     }
                     if !ws.matches_preverified(&preverified) {
-                        return Ok(None);
+                        return Ok((None, ws.repo.frontier_id()));
                     }
-                    drop(lock);
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
+                        ws.land_signed_lens_with_lock(lock, patch_for_commit, cert_for_commit.as_ref())
                     });
                     let _lock = ws.lock_current()?;
+                    let frontier = ws.repo.frontier_id();
                     active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
-                    res.map(Some)
-                })
-                .await
-                .map_err(|e| format!("Lens commit task failed: {e}"))??;
+                    res.map(|outcome| (Some(outcome), frontier))
+                },
+            )
+            .await
+            .map_err(|e| format!("Lens commit task failed: {e}"))??;
 
             if let Some(outcome) = committed {
                 return Ok(outcome);
             }
+            latest_frontier = seen_frontier;
+            if attempts >= retry_policy.max_attempts() {
+                break;
+            }
+            let sleep_policy = retry_policy;
+            let retry_idx = attempts.saturating_sub(1);
+            tokio::task::spawn_blocking(move || sleep_policy.sleep_backoff(retry_idx))
+                .await
+                .map_err(|e| format!("Lens contention backoff failed: {e}"))?;
         }
-        self.write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
-            .await
+
+        let contention = crate::workspace::CommitContention {
+            attempts,
+            retries_exhausted: retry_policy.max_retries,
+            initial_frontier: initial_frontier.unwrap_or_else(|| latest_frontier.clone()),
+            latest_frontier,
+            reason: "Concurrent workspace updates invalidated pre-verified lens snapshot before commit".to_owned(),
+        };
+        Err(contention.to_string())
     }
 
     async fn rpc_with_detached_verification(
@@ -3047,7 +3078,12 @@ impl Dispatcher {
             ));
         }
 
-        for attempt in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+        let mut initial_frontier: Option<String> = None;
+        let mut latest_frontier;
+        let mut attempt = 0usize;
+        let mut retry_policy;
+
+        loop {
             let attempt_start = Instant::now();
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
@@ -3057,27 +3093,32 @@ impl Dispatcher {
             let name_for_prep = name.clone();
             let args_for_prep = args.clone();
             let active_for_prep = Arc::clone(&active);
-            let (maybe_job, prep_t) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let mut t = PhaseTimings::default();
-                let q_start = Instant::now();
-                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
-                let _lock = ws.lock_current()?;
-                t.queue_us += PhaseTimings::elapsed_us(q_start);
-                if recovered {
-                    let pub_start = Instant::now();
-                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
-                    let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
-                    t.snapshot_publish_us += pub_us;
-                    t.storage_us += pub_us;
-                }
-                let p_start = Instant::now();
-                let job = ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep);
-                t.preparation_us += PhaseTimings::elapsed_us(p_start);
-                Ok((job, t))
-            })
-            .await
-            .map_err(|e| format!("Verification preparation failed: {e}"))??;
+            let (maybe_job, prep_frontier, ws_policy, prep_t) =
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let mut t = PhaseTimings::default();
+                    let q_start = Instant::now();
+                    let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
+                    let _lock = ws.lock_current()?;
+                    t.queue_us += PhaseTimings::elapsed_us(q_start);
+                    if recovered {
+                        let pub_start = Instant::now();
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                        t.snapshot_publish_us += pub_us;
+                        t.storage_us += pub_us;
+                    }
+                    let policy = ws.commit_retry_policy();
+                    let frontier = ws.repo.frontier_id();
+                    let p_start = Instant::now();
+                    let job = ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep);
+                    t.preparation_us += PhaseTimings::elapsed_us(p_start);
+                    Ok((job, frontier, policy, t))
+                })
+                .await
+                .map_err(|e| format!("Verification preparation failed: {e}"))??;
             timings.add_assign(&prep_t);
+            retry_policy = ws_policy;
+            initial_frontier.get_or_insert(prep_frontier);
 
             let Some(job) = maybe_job else {
                 let state = self.clone();
@@ -3106,8 +3147,8 @@ impl Dispatcher {
             let async_q_us = q_start.elapsed().as_secs_f64() * 1e6;
             let state = self.clone();
             let req_for_commit = req.clone();
-            let (committed, commit_t) = tokio::task::spawn_blocking(
-                move || -> Result<(Option<Value>, PhaseTimings), String> {
+            let (committed, seen_frontier, commit_t) = tokio::task::spawn_blocking(
+                move || -> Result<(Option<Value>, String, PhaseTimings), String> {
                     let _permit = permit;
                     let mut t = PhaseTimings::default();
                     let l_start = Instant::now();
@@ -3122,16 +3163,23 @@ impl Dispatcher {
                         t.storage_us += pub_us;
                     }
                     if !ws.matches_preverified(&preverified) {
-                        return Ok((None, t));
+                        return Ok((None, ws.repo.frontier_id(), t));
                     }
-                    drop(lock);
+                    let mut lock_opt = Some(lock);
                     let rpc_resp = ws.with_preverified_results(preverified.results, |ws| {
                         Ok(handle_json_rpc(
                             &req_for_commit,
                             &state.tools,
-                            |tool, tool_args| ws.call_tool(tool, tool_args),
+                            |tool, tool_args| {
+                                if let Some(held) = lock_opt.take() {
+                                    ws.call_tool_commit_with_lock(held, tool, tool_args)
+                                } else {
+                                    ws.call_tool(tool, tool_args)
+                                }
+                            },
                         ))
                     })?;
+                    drop(lock_opt);
                     t.access_check_us += ws.last_phase_timings.access_check_us;
                     t.credential_us += ws.last_phase_timings.credential_us;
                     t.preparation_us += ws.last_phase_timings.preparation_us;
@@ -3143,12 +3191,13 @@ impl Dispatcher {
                         .cache_misses
                         .saturating_add(ws.last_phase_timings.cache_misses);
                     let _lock = ws.lock_current()?;
+                    let frontier = ws.repo.frontier_id();
                     let pub_start = Instant::now();
                     active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
                     let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                     t.snapshot_publish_us += pub_us;
                     t.storage_us += pub_us;
-                    Ok((Some(rpc_resp), t))
+                    Ok((Some(rpc_resp), frontier, t))
                 },
             )
             .await
@@ -3161,20 +3210,35 @@ impl Dispatcher {
             if let Some(resp) = committed {
                 return Ok((resp, timings));
             }
+            latest_frontier = seen_frontier;
+            attempt = attempt.saturating_add(1);
+            if attempt >= retry_policy.max_attempts() {
+                break;
+            }
+            let sleep_policy = retry_policy;
+            let retry_idx = attempt.saturating_sub(1);
+            tokio::task::spawn_blocking(move || sleep_policy.sleep_backoff(retry_idx))
+                .await
+                .map_err(|e| format!("RPC contention backoff failed: {e}"))?;
         }
 
-        let fallback_start = Instant::now();
-        timings.retries = timings.retries.saturating_add(1);
-        let state = self.clone();
-        let (resp, wt) = self
-            .write_timed(move |ws| {
-                Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
-                    ws.call_tool(tool, tool_args)
-                }))
-            })
-            .await?;
-        timings.add_assign(&wt);
-        timings.retry_us += PhaseTimings::elapsed_us(fallback_start);
+        let contention = crate::workspace::CommitContention {
+            attempts: attempt,
+            retries_exhausted: retry_policy.max_retries,
+            initial_frontier: initial_frontier.unwrap_or_else(|| latest_frontier.clone()),
+            latest_frontier: latest_frontier.clone(),
+            reason: "Concurrent workspace updates invalidated pre-verified snapshot before commit".to_owned(),
+        };
+        let contention_payload = json!({
+            "ok": false,
+            "status": "contention",
+            "reason": "commit_contention",
+            "retryable": true,
+            "frontier": latest_frontier,
+            "contention": contention,
+            "summary": contention.to_string(),
+        });
+        let resp = handle_json_rpc(&req, &self.tools, |_, _| Ok(contention_payload.clone()));
         Ok((resp, timings))
     }
 

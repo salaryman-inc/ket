@@ -641,12 +641,13 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         cert_file: Some(cert_path.clone()),
     };
 
-    let manifest = ws.with_snapshot(|ws| {
-        let mut manifest = open_lens_for_actor(ws, &canon_lens, &effective_policy, None)?;
-        manifest.apply_binding(binding);
+    ws.with_snapshot(|_| Ok(()))?;
+    let mut manifest = open_lens_for_actor(&ws, &canon_lens, &effective_policy, None)?;
+    manifest.apply_binding(binding);
+    {
+        let _lens_lock = ket_daemon::LensLock::acquire(&canon_lens)?;
         manifest.save(&canon_lens)?;
-        Ok(manifest)
-    })?;
+    }
 
     register_lens(
         &canon_store,

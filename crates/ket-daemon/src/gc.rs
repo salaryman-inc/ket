@@ -934,6 +934,14 @@ pub(crate) fn run_local_gc_locked(
     lock: &WorkspaceLock,
 ) -> Result<GcReport, String> {
     let ket_dir = store_root.join(".ket");
+    if crate::transaction::has_pending_journal(&ket_dir) {
+        if options.dry_run {
+            return Err(
+                "Pending transaction. Run ket status to finish recovery before running gc.".into(),
+            );
+        }
+        crate::transaction::Transaction::recover_with_key_home(store_root, None)?;
+    }
     let now_unix = options.now_unix.unwrap_or_else(unix_now);
     let store = ContentObjectStore::open_readonly(store_root)?;
     let chunk_store = store.chunk_store();
@@ -1083,6 +1091,15 @@ pub(crate) fn run_local_gc_locked(
     if let Ok(lens_manifest) = LocalLensManifest::load(store_root) {
         for blob_ref in lens_manifest.lazy_assets.values() {
             live.record_blob_ref(chunk_store, blob_ref);
+        }
+    }
+    if let Ok(lens_registry) = crate::workspace::load_lens_registry(store_root) {
+        for entry in lens_registry.lenses {
+            if let Ok(lens_manifest) = LocalLensManifest::load(&entry.path) {
+                for blob_ref in lens_manifest.lazy_assets.values() {
+                    live.record_blob_ref(chunk_store, blob_ref);
+                }
+            }
         }
     }
 

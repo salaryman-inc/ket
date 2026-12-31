@@ -3,6 +3,15 @@ mod binding;
 mod bundles;
 pub use bundles::ReviewedOffer;
 mod check;
+pub mod commit;
+pub use commit::{
+    batch_operation_id, clear_pending_lens_submission, compute_lens_submission_fingerprint,
+    generate_operation_id, load_pending_lens_submission, save_pending_lens_submission,
+    semantic_patch_payload_digest, validate_operation_id, CommitContention, CommitRetryPolicy,
+    LensLock, PendingLensBatch, PendingLensSubmission, SnapshotToken, SubmissionState,
+    DEFAULT_COMMIT_INITIAL_BACKOFF_MS, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, OPERATION_ID_METADATA_KEY,
+};
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
 pub use deps::DependencyConfig;
@@ -1455,17 +1464,13 @@ impl DetachedOnDemandCheckJob {
 /// Speculative solve job executed completely outside the workspace mutex and `.ket/lock`,
 /// producing pre-verified component results that are optimistically re-validated on commit.
 pub(crate) struct SpeculativeSolveJob {
-    pub(crate) base_revision: [u8; 64],
-    pub(crate) base_frontier: String,
-    pub(crate) base_patch_counter: usize,
+    pub(crate) snapshot: SnapshotToken,
     verifier: DetachedVerifier,
     repo: KetRepo,
 }
 
 pub(crate) struct PreverifiedSolve {
-    pub(crate) base_revision: [u8; 64],
-    pub(crate) base_frontier: String,
-    pub(crate) base_patch_counter: usize,
+    pub(crate) snapshot: SnapshotToken,
     pub(crate) results: PreverifiedResults,
 }
 
@@ -1482,9 +1487,7 @@ impl SpeculativeSolveJob {
                 res
             }));
         PreverifiedSolve {
-            base_revision: self.base_revision,
-            base_frontier: self.base_frontier,
-            base_patch_counter: self.base_patch_counter,
+            snapshot: self.snapshot,
             results: results.into_inner(),
         }
     }
@@ -2067,6 +2070,7 @@ pub struct KetWorkspaceServer {
     pub security: Forwarder,
     disk_revision: Cell<Option<[u8; 64]>>,
     patch_counter: usize,
+    commit_retry_policy: CommitRetryPolicy,
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
     cached_discovered_witnesses: RefCell<Option<CachedWitnessState>>,
@@ -2568,6 +2572,7 @@ impl KetWorkspaceServer {
             security: Forwarder::default(),
             disk_revision: Cell::new(Some(disk_rev)),
             patch_counter: 0,
+            commit_retry_policy: CommitRetryPolicy::default(),
             verified_certs: access::VerifiedCertCache::default(),
             recent_submissions: std::collections::VecDeque::new(),
             cached_discovered_witnesses: RefCell::new(None),
@@ -3046,10 +3051,43 @@ impl KetWorkspaceServer {
         ))
     }
 
+    /// Return the bounded retry and lock-wait policy used by optimistic commits.
+    pub const fn commit_retry_policy(&self) -> CommitRetryPolicy {
+        self.commit_retry_policy
+    }
+
+    /// Configure the bounded retry and lock-wait policy used by optimistic commits.
+    pub const fn set_commit_retry_policy(&mut self, policy: CommitRetryPolicy) {
+        self.commit_retry_policy = policy;
+    }
+
+    /// Capture the current consistent snapshot identity (revision, frontier,
+    /// patch counter, authority fingerprint, and log length) for optimistic
+    /// verification outside `.ket/lock` and recheck under lock at commit.
+    pub fn snapshot_token(&self) -> Option<SnapshotToken> {
+        Some(SnapshotToken {
+            disk_revision: self.disk_revision.get()?,
+            frontier_id: self.repo.frontier_id(),
+            frontier_index: self.repo.frontier_index,
+            patch_counter: self.patch_counter,
+            authority_fingerprint: self.authority_fingerprint(),
+            log_entry_count: self.log.entries.len(),
+        })
+    }
+
+    /// Verify that the workspace's durable revision, frontier, patch counter,
+    /// authority state, and log length still match `token`.
+    pub fn matches_snapshot_token(&self, token: &SnapshotToken) -> bool {
+        self.disk_revision.get() == Some(token.disk_revision)
+            && self.repo.frontier_id() == token.frontier_id
+            && self.repo.frontier_index == token.frontier_index
+            && self.patch_counter == token.patch_counter
+            && self.authority_fingerprint() == token.authority_fingerprint
+            && self.log.entries.len() == token.log_entry_count
+    }
+
     pub(crate) fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
-        self.disk_revision.get() == Some(preverified.base_revision)
-            && self.repo.frontier_id() == preverified.base_frontier
-            && self.patch_counter == preverified.base_patch_counter
+        self.matches_snapshot_token(&preverified.snapshot)
     }
 
     pub(crate) fn with_preverified_results<T>(
@@ -3475,7 +3513,7 @@ impl KetWorkspaceServer {
         name: &str,
         args: &Value,
     ) -> Option<SpeculativeSolveJob> {
-        let base_revision = self.disk_revision.get()?;
+        let snapshot = self.snapshot_token()?;
         if args["prepareOnly"].as_bool() == Some(true)
             || args["reconcileOnly"].as_bool() == Some(true)
         {
@@ -3643,9 +3681,7 @@ impl KetWorkspaceServer {
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(patch);
                 Some(SpeculativeSolveJob {
-                    base_revision,
-                    base_frontier: self.repo.frontier_id(),
-                    base_patch_counter: self.patch_counter,
+                    snapshot,
                     verifier: self.detached_verifier("repo", None, extra_cert),
                     repo: speculative_repo,
                 })
@@ -3685,9 +3721,7 @@ impl KetWorkspaceServer {
                     return None;
                 }
                 Some(SpeculativeSolveJob {
-                    base_revision,
-                    base_frontier: self.repo.frontier_id(),
-                    base_patch_counter: self.patch_counter,
+                    snapshot,
                     verifier: self.detached_verifier("repo", None, None),
                     repo: speculative_repo,
                 })
@@ -3854,9 +3888,7 @@ impl KetWorkspaceServer {
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(synth_patch);
                 Some(SpeculativeSolveJob {
-                    base_revision,
-                    base_frontier: self.repo.frontier_id(),
-                    base_patch_counter: self.patch_counter,
+                    snapshot,
                     verifier: self.detached_verifier("repo", None, extra_cert),
                     repo: speculative_repo,
                 })
@@ -3865,13 +3897,14 @@ impl KetWorkspaceServer {
         }
     }
 
-    /// Build a speculative solve job for `/api/lens/land` so lens verification runs without locks.
+    /// Build a speculative solve job for `/api/lens/land` and standalone lens landings
+    /// so lens verification runs outside `.ket/lock`.
     pub(crate) fn prepare_speculative_lens_locked(
         &self,
         patch: &CausalPatch,
         cert: Option<&ShortLivedCert>,
     ) -> Option<SpeculativeSolveJob> {
-        let base_revision = self.disk_revision.get()?;
+        let snapshot = self.snapshot_token()?;
         if patch.mutates.is_empty() {
             return None;
         }
@@ -3919,13 +3952,11 @@ impl KetWorkspaceServer {
         }
         let extra_cert = eff
             .cert
-            .map(|c| (patch.id.clone(), c, "dev".to_string()));
+            .map(|c| (patch.id.clone(), c, patch_track.to_string()));
         let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
         speculative_repo.submit_patch(patch.clone());
         Some(SpeculativeSolveJob {
-            base_revision,
-            base_frontier: self.repo.frontier_id(),
-            base_patch_counter: self.patch_counter,
+            snapshot,
             verifier: self.detached_verifier("repo", None, extra_cert),
             repo: speculative_repo,
         })
@@ -5205,48 +5236,114 @@ impl KetWorkspaceServer {
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
     ) -> Result<LensPatchOutcome, String> {
-        self.mutate(true, |ws| {
-            if patch.mutates.is_empty() {
-                return Err("Expected a signed lens edit from an authorized principal".into());
-            }
-            let cert_val = match cert {
-                Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
-                None => Value::Null,
-            };
-            let (key, eff) = ws
-                .resolve_actor_authority(&patch.author, &cert_val)
-                .map_err(|(reason, decision)| match (reason.as_str(), decision) {
-                    (_, Some(d)) => format!("Certificate rejected: {}", d.as_oracle_str()),
-                    ("actor_revoked", _) => format!("Actor {} is revoked", patch.author),
-                    ("cert_actor_mismatch", _) => {
-                        format!("Certificate does not match actor {}", patch.author)
-                    }
-                    _ => "Expected a signed lens edit from an authorized principal".to_string(),
-                })?;
-            if !eff.policy.can_land_lens {
-                return Err("Expected a signed lens edit from an authorized principal".into());
-            }
-            let mut expected = ws.lens_patch(
+        self.mutate(true, |ws| ws.land_signed_lens_inner(patch, cert))
+    }
+
+    /// Commit a locally signed lens edit under an already-held, refreshed
+    /// [`WorkspaceLock`] so there is zero TOCTOU gap after snapshot recheck.
+    /// Drops `lock` before running any asynchronous proposal decisions.
+    pub(crate) fn land_signed_lens_with_lock(
+        &mut self,
+        lock: WorkspaceLock,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
+        let (value, job) = self.commit_with_decisions_locked(&lock, true, |ws| {
+            ws.land_signed_lens_inner(patch, cert)
+        })?;
+        drop(lock);
+        self.run_decisions(job)?;
+        Ok(value)
+    }
+
+    fn land_signed_lens_inner(
+        &mut self,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<LensPatchOutcome, String> {
+        if patch.mutates.is_empty() {
+            return Err("Expected a signed lens edit from an authorized principal".into());
+        }
+        let cert_val = match cert {
+            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
+        let (key, eff) = self
+            .resolve_actor_authority(&patch.author, &cert_val)
+            .map_err(|(reason, decision)| match (reason.as_str(), decision) {
+                (_, Some(d)) => format!("Certificate rejected: {}", d.as_oracle_str()),
+                ("actor_revoked", _) => format!("Actor {} is revoked", patch.author),
+                ("cert_actor_mismatch", _) => {
+                    format!("Certificate does not match actor {}", patch.author)
+                }
+                _ => "Expected a signed lens edit from an authorized principal".to_string(),
+            })?;
+        if !eff.policy.can_land_lens {
+            return Err("Expected a signed lens edit from an authorized principal".into());
+        }
+        if let Some(op_id) = patch
+            .metadata
+            .get(OPERATION_ID_METADATA_KEY)
+            .map(String::as_str)
+        {
+            let expected_semantic = semantic_patch_payload_digest(&patch).ok();
+            match self.inspect_submission_locked(
                 &patch.author,
-                &patch.intent,
-                patch.correlation(),
-                patch.base_frontier.clone(),
-                patch.assumes.clone(),
-                patch.mutates.clone(),
-                patch.read_deps.clone(),
-            )?;
-            if patch.id != expected.id || patch.parents != expected.parents {
-                return Err("Stale or invalid lens patch. Sync and retry.".into());
+                op_id,
+                None,
+                expected_semantic.as_deref(),
+            )? {
+                SubmissionState::Committed {
+                    patch_id, frontier, ..
+                } => {
+                    return Ok(LensPatchOutcome::Landed { patch_id, frontier });
+                }
+                SubmissionState::Superposition {
+                    patch_id,
+                    node_id,
+                    frontier,
+                } => {
+                    let superpositions = self
+                        .repo
+                        .active_superpositions
+                        .iter()
+                        .filter(|s| s.node_id == node_id)
+                        .map(SuperpositionDetail::from_node)
+                        .collect();
+                    return Ok(LensPatchOutcome::Superposition {
+                        patch_id,
+                        frontier,
+                        superpositions,
+                    });
+                }
+                SubmissionState::Conflict { reason, .. } => {
+                    return Err(format!("operation_id_conflict: {reason}"));
+                }
+                SubmissionState::Queued { .. }
+                | SubmissionState::Quarantined { .. }
+                | SubmissionState::NotFound { .. } => {}
             }
-            if !verify_patch_signature(&patch, &key) {
-                return Err("Invalid ML-DSA-87 signature from local client keypair".into());
-            }
-            expected.signature.clone_from(&patch.signature);
-            if expected != patch {
-                return Err("Stale or invalid lens patch. Sync and retry.".into());
-            }
-            ws.submit_lens_patch(patch, cert)
-        })
+        }
+        let mut expected = self.lens_patch(
+            &patch.author,
+            &patch.intent,
+            patch.correlation(),
+            patch.base_frontier.clone(),
+            patch.assumes.clone(),
+            patch.mutates.clone(),
+            patch.read_deps.clone(),
+        )?;
+        if patch.id != expected.id || patch.parents != expected.parents {
+            return Err("Stale or invalid lens patch. Sync and retry.".into());
+        }
+        if !verify_patch_signature(&patch, &key) {
+            return Err("Invalid ML-DSA-87 signature from local client keypair".into());
+        }
+        expected.signature.clone_from(&patch.signature);
+        if expected != patch {
+            return Err("Stale or invalid lens patch. Sync and retry.".into());
+        }
+        self.submit_lens_patch(patch, cert)
     }
 
     fn submit_lens_patch(
@@ -5882,7 +5979,8 @@ impl KetWorkspaceServer {
     /// edit on a snapshot taken before a concurrent CLI writer committed.
     pub(crate) fn lock_current(&mut self) -> Result<WorkspaceLock, String> {
         let dir = self.store_root.join(".ket");
-        let lock = WorkspaceLock::acquire(&dir)?;
+        let lock =
+            WorkspaceLock::acquire_with_timeout(&dir, self.commit_retry_policy.lock_timeout())?;
         Transaction::recover_with_key_home(&self.store_root, self.key_home_override.as_deref())?;
         if self.disk_revision.get() != Some(revision(&dir)?) {
             let mut fresh = Self::load_locked(
@@ -5941,6 +6039,7 @@ impl KetWorkspaceServer {
             fresh.read_tracking = std::mem::take(&mut self.read_tracking);
             fresh.narrative = std::mem::take(&mut self.narrative);
             fresh.security = self.security.clone();
+            fresh.commit_retry_policy = self.commit_retry_policy;
             if !self.patch_catalog_needs_log_hydration.get() {
                 fresh.ensure_patch_catalog_hydrated()?;
             }
@@ -6035,7 +6134,16 @@ impl KetWorkspaceServer {
         checkpoint: bool,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<(T, Option<(Proposal, u64)>), String> {
-        let _lock = self.lock_current()?;
+        let lock = self.lock_current()?;
+        self.commit_with_decisions_locked(&lock, checkpoint, operation)
+    }
+
+    pub(crate) fn commit_with_decisions_locked<T>(
+        &mut self,
+        _lock: &WorkspaceLock,
+        checkpoint: bool,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Option<(Proposal, u64)>), String> {
         let before = self.log.entries.len();
         let before_auth_fp = self.authority_fingerprint();
         let before_merkle = self.repo.graph.merkle_root_hex();
@@ -7828,8 +7936,125 @@ impl KetWorkspaceServer {
                 let _lock = self.lock_current()?;
                 self.call_tool_locked(name, args)
             }
+            "ket_edit"
+            | "ket_land"
+            | "ket_solve"
+            | "ket_resolve"
+            | "ket_resolve_superposition" => self.call_tool_optimistic_commit(name, args),
             _ => self.mutate(name == "ket_excise_actor", |ws| ws.call_tool_locked(name, args)),
         }
+    }
+
+    /// Execute a verification-bearing tool (`ket_land`, `ket_edit`, `ket_solve`,
+    /// `ket_resolve`, `ket_resolve_superposition`) with verification outside
+    /// `.ket/lock`, rechecking snapshot, frontier, assumptions, and authority
+    /// under lock with bounded retries and structured contention reporting.
+    fn call_tool_optimistic_commit(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let policy = self.commit_retry_policy;
+        let max_attempts = policy.max_attempts();
+        let mut initial_frontier: Option<FrontierId> = None;
+
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                self.last_phase_timings.retries =
+                    self.last_phase_timings.retries.saturating_add(1);
+            }
+            let prep_start = Instant::now();
+            let lock_start = Instant::now();
+            let lock = self.lock_current()?;
+            self.last_phase_timings.queue_us += ket_core::PhaseTimings::elapsed_us(lock_start);
+            initial_frontier.get_or_insert_with(|| self.repo.frontier_id());
+
+            let maybe_job = self.prepare_speculative_tool_locked(name, args);
+            let prep_total_us = ket_core::PhaseTimings::elapsed_us(prep_start);
+            self.last_phase_timings.preparation_us +=
+                (prep_total_us - self.last_phase_timings.queue_us).max(0.0);
+
+            let Some(job) = maybe_job else {
+                let (value, decision_job) =
+                    self.commit_with_decisions_locked(&lock, false, |ws| {
+                        ws.call_tool_locked(name, args)
+                    })?;
+                drop(lock);
+                self.run_decisions(decision_job)?;
+                return Ok(value);
+            };
+
+            drop(lock);
+
+            let ver_start = Instant::now();
+            let preverified = job.execute();
+            self.last_phase_timings.verification_us +=
+                ket_core::PhaseTimings::elapsed_us(ver_start);
+
+            let commit_lock_start = Instant::now();
+            let lock = self.lock_current()?;
+            self.last_phase_timings.queue_us +=
+                ket_core::PhaseTimings::elapsed_us(commit_lock_start);
+
+            if self.matches_preverified(&preverified) {
+                let (value, decision_job) = self.with_preverified_results(
+                    preverified.results,
+                    |ws| ws.commit_with_decisions_locked(&lock, false, |ws| ws.call_tool_locked(name, args)),
+                )?;
+                drop(lock);
+                self.run_decisions(decision_job)?;
+                return Ok(value);
+            }
+
+            let latest_frontier = self.repo.frontier_id();
+            drop(lock);
+
+            if attempt + 1 < max_attempts {
+                policy.sleep_backoff(attempt);
+                continue;
+            }
+
+            let contention = CommitContention {
+                attempts: attempt + 1,
+                retries_exhausted: policy.max_retries,
+                initial_frontier: initial_frontier.unwrap_or_else(|| latest_frontier.clone()),
+                latest_frontier: latest_frontier.clone(),
+                reason: "Concurrent workspace updates invalidated pre-verified snapshot before commit".to_owned(),
+            };
+            return Ok(json!({
+                "ok": false,
+                "status": "contention",
+                "reason": "commit_contention",
+                "retryable": true,
+                "frontier": latest_frontier,
+                "contention": contention,
+                "summary": contention.to_string(),
+            }));
+        }
+
+        unreachable!("max_attempts is always >= 1")
+    }
+
+    /// Commit a tool call under an already-held, refreshed [`WorkspaceLock`].
+    /// Used by the HTTP daemon after checking `matches_preverified` so there is
+    /// zero TOCTOU gap between snapshot recheck and commit publication.
+    /// Drops `lock` before running any follow-up proposal decisions.
+    pub(crate) fn call_tool_commit_with_lock(
+        &mut self,
+        lock: WorkspaceLock,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        self.last_phase_timings = ket_core::PhaseTimings::default();
+        let before_io = self.repo.graph.read_telemetry();
+        let (value, decision_job) = self.commit_with_decisions_locked(
+            &lock,
+            name == "ket_excise_actor",
+            |ws| ws.call_tool_locked(name, args),
+        )?;
+        let after_io = self.repo.graph.read_telemetry();
+        self.last_phase_timings
+            .node_io
+            .add_assign(&after_io.delta_since(&before_io));
+        drop(lock);
+        self.run_decisions(decision_job)?;
+        Ok(value)
     }
 
     pub(crate) fn invalidate_discovered_witnesses_cache(&self) {
@@ -7903,6 +8128,190 @@ impl KetWorkspaceServer {
         });
     }
 
+    fn find_committed_log_entry<F>(&self, predicate: F) -> Result<Option<ket_crypto::LogEntry>, String>
+    where
+        F: Fn(&ket_crypto::LogEntry) -> bool,
+    {
+        if let Some(entry) = self.log.entries.suffix().iter().rev().find(|e| predicate(e)) {
+            return Ok(Some(entry.clone()));
+        }
+        if self.log.entries.prefix_len() > 0 {
+            let entries = crate::log_pack::read_combined_log_entries_readonly(
+                &self.store_root.join(".ket"),
+            )?;
+            if let Some(entry) = entries.into_iter().rev().find(|e| predicate(e)) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Inspect authoritative store state (including sealed `log.klog`, `log.jsonl`,
+    /// `active_superpositions`, `pending_patches`, and `quarantined_patches`) to
+    /// determine the fate of an uncertain submission identified by `(actor_id, operation_id)`.
+    pub fn inspect_submission(
+        &mut self,
+        actor_id: &str,
+        operation_id: &str,
+        expected_patch_digest: Option<&str>,
+    ) -> Result<SubmissionState, String> {
+        let _lock = self.lock_current()?;
+        self.inspect_submission_locked(actor_id, operation_id, expected_patch_digest, None)
+    }
+
+    pub(crate) fn inspect_submission_locked(
+        &self,
+        actor_id: &str,
+        operation_id: &str,
+        expected_patch_digest: Option<&str>,
+        expected_semantic_digest: Option<&str>,
+    ) -> Result<SubmissionState, String> {
+        validate_operation_id(operation_id)?;
+        let frontier = self.repo.frontier_id();
+
+        if let Some(entry) = self.find_committed_log_entry(|e| {
+            e.patch.author == actor_id
+                && e.patch
+                    .metadata
+                    .get(OPERATION_ID_METADATA_KEY)
+                    .map(String::as_str)
+                    == Some(operation_id)
+        })? {
+            let recorded_digest = patch_digest_sha512(&entry.patch).ok();
+            if let Some(expected) = expected_patch_digest {
+                if recorded_digest.as_deref() != Some(expected) {
+                    return Ok(SubmissionState::Conflict {
+                        operation_id: operation_id.to_owned(),
+                        existing_patch_id: Some(entry.patch.id),
+                        reason: format!(
+                            "operationId '{operation_id}' already committed with a different patch digest"
+                        ),
+                    });
+                }
+            }
+            if let Some(expected_sem) = expected_semantic_digest {
+                let recorded_sem = semantic_patch_payload_digest(&entry.patch).ok();
+                if recorded_sem.as_deref() != Some(expected_sem) {
+                    return Ok(SubmissionState::Conflict {
+                        operation_id: operation_id.to_owned(),
+                        existing_patch_id: Some(entry.patch.id),
+                        reason: format!(
+                            "operationId '{operation_id}' already committed with a different semantic payload"
+                        ),
+                    });
+                }
+            }
+            return Ok(SubmissionState::Committed {
+                patch_id: entry.patch.id,
+                frontier,
+                log_index: entry.index,
+                patch_digest_sha512: recorded_digest,
+            });
+        }
+
+        if let Some((sup, variant)) = self.repo.active_superpositions.iter().find_map(|s| {
+            s.variants
+                .iter()
+                .find(|v| {
+                    v.author == actor_id
+                        && v.metadata
+                            .get(OPERATION_ID_METADATA_KEY)
+                            .map(String::as_str)
+                            == Some(operation_id)
+                })
+                .map(|v| (s, v))
+        }) {
+            if let Some(cat_patch) = self.tracks.patch_catalog.get(&variant.patch_id) {
+                if let Some(expected) = expected_patch_digest {
+                    if patch_digest_sha512(cat_patch).ok().as_deref() != Some(expected) {
+                        return Ok(SubmissionState::Conflict {
+                            operation_id: operation_id.to_owned(),
+                            existing_patch_id: Some(variant.patch_id.clone()),
+                            reason: format!(
+                                "operationId '{operation_id}' already recorded in superposition with a different patch digest"
+                            ),
+                        });
+                    }
+                }
+                if let Some(expected_sem) = expected_semantic_digest {
+                    if semantic_patch_payload_digest(cat_patch).ok().as_deref()
+                        != Some(expected_sem)
+                    {
+                        return Ok(SubmissionState::Conflict {
+                            operation_id: operation_id.to_owned(),
+                            existing_patch_id: Some(variant.patch_id.clone()),
+                            reason: format!(
+                                "operationId '{operation_id}' already recorded in superposition with a different semantic payload"
+                            ),
+                        });
+                    }
+                }
+            }
+            return Ok(SubmissionState::Superposition {
+                patch_id: variant.patch_id.clone(),
+                node_id: sup.node_id.clone(),
+                frontier,
+            });
+        }
+
+        if let Some(pending) = self.repo.pending_patches.iter().find(|p| {
+            p.author == actor_id
+                && p.metadata
+                    .get(OPERATION_ID_METADATA_KEY)
+                    .map(String::as_str)
+                    == Some(operation_id)
+        }) {
+            if let Some(expected) = expected_patch_digest {
+                if patch_digest_sha512(pending).ok().as_deref() != Some(expected) {
+                    return Ok(SubmissionState::Conflict {
+                        operation_id: operation_id.to_owned(),
+                        existing_patch_id: Some(pending.id.clone()),
+                        reason: format!(
+                            "operationId '{operation_id}' already queued with a different patch digest"
+                        ),
+                    });
+                }
+            }
+            if let Some(expected_sem) = expected_semantic_digest {
+                if semantic_patch_payload_digest(pending).ok().as_deref() != Some(expected_sem) {
+                    return Ok(SubmissionState::Conflict {
+                        operation_id: operation_id.to_owned(),
+                        existing_patch_id: Some(pending.id.clone()),
+                        reason: format!(
+                            "operationId '{operation_id}' already queued with a different semantic payload"
+                        ),
+                    });
+                }
+            }
+            return Ok(SubmissionState::Queued {
+                patch_id: pending.id.clone(),
+                frontier,
+            });
+        }
+
+        if let Some(q) = self.quarantined_patches.iter().find(|q| {
+            q.author == actor_id
+                && self
+                    .tracks
+                    .patch_catalog
+                    .get(&q.patch_id)
+                    .is_some_and(|p| {
+                        p.metadata
+                            .get(OPERATION_ID_METADATA_KEY)
+                            .map(String::as_str)
+                            == Some(operation_id)
+                    })
+        }) {
+            return Ok(SubmissionState::Quarantined {
+                patch_id: q.patch_id.clone(),
+                reason: q.reason.clone(),
+                frontier,
+            });
+        }
+
+        Ok(SubmissionState::NotFound { frontier })
+    }
+
     fn reconcile_submission_locked(
         &self,
         actor_id: &str,
@@ -7949,41 +8358,39 @@ impl KetWorkspaceServer {
                 return Ok(Some(out));
             }
 
-            if let Ok(entries) = self.log.entries.try_as_slice() {
-                if let Some(entry) = entries.iter().rev().find(|e| {
-                    e.patch.author == actor_id
-                        && e.patch.id == pid
-                        && e.patch.signature.as_deref() == Some(sig)
-                        && patch_digest_sha512(&e.patch).ok().as_deref() == Some(digest)
-                }) {
-                    let frontier = self.repo.frontier_id();
-                    let mut out = if resolve {
-                        json!({
-                            "ok": true,
-                            "resolutionPatchId": entry.patch.id,
-                            "resolverActorId": actor_id,
-                            "supersedes": entry.patch.parents,
-                            "frontier": frontier,
-                            "remainingSuperpositions": self.repo.active_superpositions.len(),
-                            "reconciled": true,
-                            "reconciledFrom": "authoritative_log",
-                        })
-                    } else {
-                        json!({
-                            "ok": true,
-                            "status": "collapsed",
-                            "patchId": entry.patch.id,
-                            "frontier": frontier,
-                            "finality": self.finality.records.get(&entry.patch.id),
-                            "reconciled": true,
-                            "reconciledFrom": "authoritative_log",
-                        })
-                    };
-                    if let Some(ref gid) = entry.patch.goal_id {
-                        out["goalId"] = json!(gid);
-                    }
-                    return Ok(Some(out));
+            if let Ok(Some(entry)) = self.find_committed_log_entry(|e| {
+                e.patch.author == actor_id
+                    && e.patch.id == pid
+                    && e.patch.signature.as_deref() == Some(sig)
+                    && patch_digest_sha512(&e.patch).ok().as_deref() == Some(digest)
+            }) {
+                let frontier = self.repo.frontier_id();
+                let mut out = if resolve {
+                    json!({
+                        "ok": true,
+                        "resolutionPatchId": entry.patch.id,
+                        "resolverActorId": actor_id,
+                        "supersedes": entry.patch.parents,
+                        "frontier": frontier,
+                        "remainingSuperpositions": self.repo.active_superpositions.len(),
+                        "reconciled": true,
+                        "reconciledFrom": "authoritative_log",
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "status": "collapsed",
+                        "patchId": entry.patch.id,
+                        "frontier": frontier,
+                        "finality": self.finality.records.get(&entry.patch.id),
+                        "reconciled": true,
+                        "reconciledFrom": "authoritative_log",
+                    })
+                };
+                if let Some(ref gid) = entry.patch.goal_id {
+                    out["goalId"] = json!(gid);
                 }
+                return Ok(Some(out));
             }
 
             if let Some(sup) = self.repo.active_superpositions.iter().find(|s| {
@@ -8020,35 +8427,94 @@ impl KetWorkspaceServer {
         }
 
         if let Some(op_id) = operation_id {
-            if let Ok(entries) = self.log.entries.try_as_slice() {
-                if let Some(entry) = entries.iter().rev().find(|e| {
-                    e.patch.author == actor_id
-                        && e.patch
-                            .metadata
-                            .get("ket.operationId")
-                            .map(String::as_str)
-                            == Some(op_id)
-                }) {
-                    let recorded_digest = patch_digest_sha512(&entry.patch).ok();
-                    if expected_patch_digest.is_some()
-                        && recorded_digest.as_deref() != expected_patch_digest
-                    {
+            if let Ok(state) = self.inspect_submission_locked(
+                actor_id,
+                op_id,
+                expected_patch_digest,
+                None,
+            ) {
+                match state {
+                    SubmissionState::Committed {
+                        patch_id, frontier, ..
+                    } => {
+                        let out = if resolve {
+                            let supersedes = self
+                                .find_committed_log_entry(|e| e.patch.id == patch_id)
+                                .ok()
+                                .flatten()
+                                .map_or_else(Vec::new, |e| e.patch.parents);
+                            json!({
+                                "ok": true,
+                                "resolutionPatchId": patch_id,
+                                "resolverActorId": actor_id,
+                                "supersedes": supersedes,
+                                "frontier": frontier,
+                                "remainingSuperpositions": self.repo.active_superpositions.len(),
+                                "reconciled": true,
+                                "reconciledFrom": "authoritative_log",
+                            })
+                        } else {
+                            json!({
+                                "ok": true,
+                                "status": "collapsed",
+                                "patchId": patch_id,
+                                "frontier": frontier,
+                                "finality": self.finality.records.get(&patch_id),
+                                "reconciled": true,
+                                "reconciledFrom": "authoritative_log",
+                            })
+                        };
+                        return Ok(Some(out));
+                    }
+                    SubmissionState::Superposition {
+                        patch_id,
+                        node_id,
+                        frontier,
+                    } => {
+                        return Ok(Some(json!({
+                            "ok": false,
+                            "status": "superposition",
+                            "patchId": patch_id,
+                            "nodeId": node_id,
+                            "frontier": frontier,
+                            "reconciled": true,
+                            "reconciledFrom": "active_superpositions",
+                        })));
+                    }
+                    SubmissionState::Queued { patch_id, frontier } => {
+                        return Ok(Some(json!({
+                            "ok": true,
+                            "status": "queued",
+                            "patchId": patch_id,
+                            "frontier": frontier,
+                            "reconciled": true,
+                            "reconciledFrom": "pending_patches",
+                        })));
+                    }
+                    SubmissionState::Quarantined {
+                        patch_id,
+                        reason,
+                        frontier,
+                    } => {
+                        return Ok(Some(json!({
+                            "ok": false,
+                            "status": "quarantined",
+                            "patchId": patch_id,
+                            "reason": reason,
+                            "frontier": frontier,
+                            "reconciled": true,
+                            "reconciledFrom": "quarantined_patches",
+                        })));
+                    }
+                    SubmissionState::Conflict { operation_id, .. } => {
                         return Err(json!({
                             "ok": false,
                             "status": "security_rejected",
                             "reason": "operation_id_conflict",
-                            "operationId": op_id,
+                            "operationId": operation_id,
                         }));
                     }
-                    return Ok(Some(json!({
-                        "ok": true,
-                        "status": "collapsed",
-                        "patchId": entry.patch.id,
-                        "frontier": self.repo.frontier_id(),
-                        "finality": self.finality.records.get(&entry.patch.id),
-                        "reconciled": true,
-                        "reconciledFrom": "authoritative_log",
-                    })));
+                    SubmissionState::NotFound { .. } => {}
                 }
             }
         }
@@ -12391,7 +12857,7 @@ pub use lens::{
     land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
     land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
     open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
+    open_raw_lens, reconcile_lens_submission, record_lens_file_read, refresh_lens_after_resolve,
     refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,

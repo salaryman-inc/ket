@@ -21,6 +21,12 @@ use std::time::UNIX_EPOCH;
 
 const JOURNAL: &str = "transaction.json";
 
+/// Return `true` when a pending `.ket/transaction.json` recovery journal exists on disk.
+#[allow(dead_code)]
+pub(crate) fn has_pending_journal(dir: &Path) -> bool {
+    dir.join(JOURNAL).is_file()
+}
+
 /// Maximum trailing byte window hashed by [`file_tail_fingerprint`] for `O(1)` revision checks.
 pub(crate) const REVISION_TAIL_WINDOW_BYTES: u64 = 64 * 1024;
 
@@ -164,10 +170,17 @@ fn resolve_jsonl_for_recovery(
     match update {
         JournalFileUpdate::Replace(content) => {
             if let Some(ref existing) = existing_bytes {
-                let text = std::str::from_utf8(existing)
-                    .map_err(|e| format!("Invalid UTF-8 in {name} before recovery: {e}"))?;
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+                for line in existing.split_inclusive(|b| *b == b'\n') {
+                    if line.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    match ket_crypto::schema::current(line) {
+                        Ok(_) => {}
+                        Err(err) if err.is_eof() && !line.ends_with(b"\n") => {
+                            break;
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    }
                 }
             }
             for line in content.lines().filter(|line| !line.trim().is_empty()) {
@@ -337,7 +350,10 @@ impl Transaction {
                 return Err("Corrupt workspace transaction: state log tip mismatch".into());
             }
         }
-        tx.publish(&dir)
+        tx.publish(&dir)?;
+        ket_crypto::persistence::sweep_stale_staging_dirs(&dir);
+        ket_crypto::persistence::sweep_stale_staging_dirs(&dir.join("objects"));
+        Ok(())
     }
 
     fn publish(&self, dir: &Path) -> Result<(), String> {
