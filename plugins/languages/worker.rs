@@ -13,7 +13,9 @@ type Sources<'a> = BTreeMap<PathBuf, &'a str>;
 
 const DEFAULT_PAGE_BUDGET: usize = 2 * 1024 * 1024;
 const SERVE_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHED_SOURCE_BYTES: usize = 384 * 1024 * 1024;
+const MAX_CACHED_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SERIALIZE_WORKERS: usize = 6;
+const SERIALIZE_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 trait StagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &Sources<'_>) -> Result<(), String>;
@@ -145,7 +147,7 @@ fn serialize_file_nodes_parallel(
     if total_nodes >= 64 && file_nodes.len() >= 8 {
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(16)
+            .min(MAX_SERIALIZE_WORKERS)
             .min(file_nodes.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let slice = file_nodes.as_slice();
@@ -153,32 +155,43 @@ fn serialize_file_nodes_parallel(
             let next_ref = &next_idx;
             let mut handles = Vec::with_capacity(workers);
             for _ in 0..workers {
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::new();
-                    loop {
-                        let start =
-                            next_ref.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
-                        if start >= slice.len() {
-                            break;
-                        }
-                        let end = (start + 8).min(slice.len());
-                        for (rel_idx, nodes) in slice[start..end].iter().enumerate() {
-                            let mut encoded = Vec::with_capacity(nodes.len());
-                            for node in nodes {
-                                encoded
-                                    .push(serde_json::to_string(node).map_err(|e| e.to_string())?);
+                let handle = std::thread::Builder::new()
+                    .name("ket-json-ser".into())
+                    .stack_size(SERIALIZE_WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        let mut out = Vec::new();
+                        loop {
+                            let start =
+                                next_ref.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                            if start >= slice.len() {
+                                break;
                             }
-                            out.push((start + rel_idx, encoded));
+                            let end = (start + 8).min(slice.len());
+                            for (rel_idx, nodes) in slice[start..end].iter().enumerate() {
+                                let mut encoded = Vec::with_capacity(nodes.len());
+                                for node in nodes {
+                                    encoded.push(
+                                        serde_json::to_string(node).map_err(|e| e.to_string())?,
+                                    );
+                                }
+                                out.push((start + rel_idx, encoded));
+                            }
                         }
-                    }
-                    Ok::<_, String>(out)
-                }));
+                        Ok::<_, String>(out)
+                    })
+                    .map_err(|e| format!("Failed to spawn serializer worker: {e}"))?;
+                handles.push(handle);
             }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("worker json serializer panicked"))
-                .collect()
-        });
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .map_err(|_| "worker json serializer panicked".to_string())?,
+                );
+            }
+            Ok::<_, String>(out)
+        })?;
         let mut ordered: Vec<Vec<String>> = vec![Vec::new(); file_nodes.len()];
         for part in parts {
             for (idx, encoded) in part? {
