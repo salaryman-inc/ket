@@ -385,6 +385,9 @@ def render(bundle):
                 peak_workers = summarize_max([t["memory"]["workers_peak_mib"] for t in trials])
                 surv_d = summarize_counter([t["counters"]["surviving_daemons"] for t in trials])
                 surv_w = summarize_counter([t["counters"]["surviving_workers"] for t in trials])
+                failed = sorted({t.get("returncode", 0) for t in trials} - {0})
+                if failed:
+                    status = f"{status}, exit {'/'.join(str(rc) for rc in failed)}"
 
                 rows.append(
                     f"| `{cmd}` | {state} | {n} | {fmt_num(wall_med)} | {fmt_num(wall_p95)} | "
