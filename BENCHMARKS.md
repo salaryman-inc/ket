@@ -1,6 +1,6 @@
 # Running and interpreting ket benchmarks
 
-See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md), [reference report](benchmarks/resources/BASELINE.md), and [CLI startup, workspace open & process lifetime baseline (#397)](benchmarks/startup-baseline/README.md) ([report](benchmarks/startup-baseline/BASELINE.md)).
+See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md), [reference report](benchmarks/resources/BASELINE.md), and [CLI startup, workspace open & process lifetime baseline (#397)](benchmarks/startup-baseline/README.md) ([current](benchmarks/startup-baseline/BASELINE.md), [pre-change](benchmarks/startup-baseline/PRE-CHANGE-c57dd8f.md)).
 
 Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PATH. Fixtures live in disposable directories. No project sources or existing branches are used.
 

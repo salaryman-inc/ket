@@ -1,6 +1,14 @@
 # CLI startup, workspace open and process lifetime baseline (#397)
 
-[Issue 397](https://github.com/salaryman-inc/ket/issues/397) · [Pre-change report at `c57dd8f`](PRE-CHANGE-c57dd8f.md) · [Standalone-default report on current `main`](BASELINE.md) · [Sampling contract (#377)](../resources/README.md)
+[Issue 397](https://github.com/salaryman-inc/ket/issues/397) · [Sampling contract (#377)](../resources/README.md)
+
+| Report | Code | Coverage |
+|---|---|---|
+| [PRE-CHANGE-c57dd8f.md](PRE-CHANGE-c57dd8f.md) | `c57dd8f`, before standalone-default execution (#399) | small, rs0, ts0 (24 pairs each), full Kibana `watch --once` |
+| [STANDALONE-4683ade.md](STANDALONE-4683ade.md) | `4683ade` + this suite, after #399, before single-owner execution (#400/#449) | small, rs0, ts0 (24 pairs each), full Kibana `watch --once` |
+| [BASELINE.md](BASELINE.md) | current branch head on `main` after #400/#449 | small (24 pairs); rs0 `status`, `sync`, `lens spawn`, `watch --once` |
+
+All three were taken on the same shared Linux host. Timing is observational, and host load varied between runs. Each report's **Coverage & Gaps** section says what could not be compared.
 
 This suite measures what each CLI command costs before it does any real work. It covers `status`, `check`, `land`, `sync`, `lens spawn` and `watch --once`, each in four service states:
 
@@ -23,8 +31,9 @@ Each run records:
 
 Each run also records the exit code and the first `ket error` line of any command that exits non-zero. Non-zero exits appear in the Status column, so a fast failure cannot pass as a fast command.
 
-## Headline findings (observational, see the reports for caveats)
+## Headline findings (observational; deterministic counters are the reliable comparison)
 
+- Since #400/#449, daemon-backed `land`, `sync`, `lens spawn` and `watch --once` open no workspace in the CLI, and a dormant daemon is woken exactly once (`BASELINE.md`).
 - With no daemon running, every measured command on `main` finishes with no surviving daemon or worker. On `c57dd8f`, `land`, `sync`, `lens spawn` and `watch --once` spawned a daemon and left it running. On the small fixture, absent-state `land` peak tree memory fell from 90 MiB to 44 MiB.
 - Full Kibana `watch --once` is faster: 59–73 s on `main` vs 88–150 s pre-change. CLI peak memory rose from 872 MiB to 1,056 MiB. The absent-state process tree peaked at 1,055 MiB vs 1,468 MiB, only because no daemon is spawned. In daemon-backed states the tree peak rose from about 1,470 MiB to about 1,655 MiB.
 - On the small fixture, verification costs about 54 ms per `check`/`land` vs about 33 ms pre-change, and `land` persistence about 25 ms vs about 1 ms.
