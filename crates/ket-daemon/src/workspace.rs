@@ -361,7 +361,7 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     release_trust_roots: Vec<ReleaseTrustRoot>,
     #[serde(default)]
-    key_id: Option<String>,
+    pub(crate) key_id: Option<String>,
     #[serde(default)]
     policy_model_version: u32,
     #[serde(default)]
@@ -2078,12 +2078,74 @@ pub struct KetWorkspaceServer {
     custom_verifier: Option<VerifierHook>,
     custom_verifier_fingerprint: String,
     key_home_override: Option<PathBuf>,
-    key_id: Option<String>,
+    pub(crate) key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub last_phase_timings: ket_core::PhaseTimings,
     pub(crate) search_index: SearchIndexCache,
     cache_budgets: ket_core::WorkspaceCacheBudgets,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
+}
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-wide deterministic workspace open and reload counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpenCounts {
+    pub initial_opens: u64,
+    pub review_opens: u64,
+    pub reloads: u64,
+    pub total_loads: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceLoadReason {
+    Initial,
+    Review,
+    Reload,
+}
+
+impl WorkspaceLoadReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Review => "review",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+static WORKSPACE_INITIAL_OPENS: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_REVIEW_OPENS: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_RELOADS: AtomicU64 = AtomicU64::new(0);
+
+fn record_workspace_load(reason: WorkspaceLoadReason) {
+    match reason {
+        WorkspaceLoadReason::Initial => {
+            WORKSPACE_INITIAL_OPENS.fetch_add(1, Ordering::Relaxed);
+        }
+        WorkspaceLoadReason::Review => {
+            WORKSPACE_REVIEW_OPENS.fetch_add(1, Ordering::Relaxed);
+        }
+        WorkspaceLoadReason::Reload => {
+            WORKSPACE_RELOADS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Snapshot of process-wide `KetWorkspaceServer` open and reload counters.
+pub fn workspace_open_counts() -> WorkspaceOpenCounts {
+    let initial_opens = WORKSPACE_INITIAL_OPENS.load(Ordering::Relaxed);
+    let review_opens = WORKSPACE_REVIEW_OPENS.load(Ordering::Relaxed);
+    let reloads = WORKSPACE_RELOADS.load(Ordering::Relaxed);
+    WorkspaceOpenCounts {
+        initial_opens,
+        review_opens,
+        reloads,
+        total_loads: initial_opens
+            .saturating_add(review_opens)
+            .saturating_add(reloads),
+    }
 }
 
 impl KetWorkspaceServer {
@@ -2100,7 +2162,14 @@ impl KetWorkspaceServer {
         let store = store_root.unwrap_or_else(|| source_dir.clone());
         let lock = WorkspaceLock::acquire(&store.join(".ket"))?;
         Transaction::recover_with_key_home(&store, None)?;
-        let mut ws = Self::load_locked(source_dir, store, McpProfile::Full, None, &lock)?;
+        let mut ws = Self::load_locked(
+            source_dir,
+            store,
+            McpProfile::Full,
+            None,
+            &lock,
+            WorkspaceLoadReason::Review,
+        )?;
         ws.search_index = SearchIndexCache::new(None);
         Ok(ws)
     }
@@ -2116,8 +2185,14 @@ impl KetWorkspaceServer {
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
-        let mut server =
-            Self::load_locked(source_dir, store_root, profile, key_home.as_deref(), &lock)?;
+        let mut server = Self::load_locked(
+            source_dir,
+            store_root,
+            profile,
+            key_home.as_deref(),
+            &lock,
+            WorkspaceLoadReason::Initial,
+        )?;
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
         server.schedule_probes();
@@ -2130,7 +2205,9 @@ impl KetWorkspaceServer {
         profile: McpProfile,
         key_home: Option<&Path>,
         lock: &WorkspaceLock,
+        reason: WorkspaceLoadReason,
     ) -> Result<Self, String> {
+        record_workspace_load(reason);
         let total_start = Instant::now();
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
@@ -2661,6 +2738,16 @@ impl KetWorkspaceServer {
         timings.suffix_replay_us = elapsed_us(replay_start);
         timings.total_us = elapsed_us(total_start);
         server.startup_timings = timings;
+        ket_core::startup_profile_span(
+            "workspace.load",
+            total_start,
+            &format!(
+                "reason={} frontier={} store={}",
+                reason.as_str(),
+                server.repo.frontier_id(),
+                server.store_root.display()
+            ),
+        );
         if server.webhook_auto_dispatch
             && load_webhook_outbox(&ket_dir).is_ok_and(|ob| ob.pending_count() > 0)
         {
@@ -5891,6 +5978,7 @@ impl KetWorkspaceServer {
                 self.profile,
                 self.key_home_override.as_deref(),
                 &lock,
+                WorkspaceLoadReason::Reload,
             )?;
             for (id, key) in &self.keys.keys {
                 if let Some(public) = fresh.keys.keys.get_mut(id) {
@@ -5947,6 +6035,12 @@ impl KetWorkspaceServer {
             *self = fresh;
         }
         Ok(lock)
+    }
+
+    /// Refresh this server in place if another process advanced `.ket/` on disk.
+    pub fn refresh_if_stale(&mut self) -> Result<(), String> {
+        let _lock = self.lock_current()?;
+        Ok(())
     }
 
     /// Hold the workspace lock across an operation on a current immutable
@@ -12382,27 +12476,31 @@ pub mod maintenance;
 mod access;
 pub use access::{AccessControl, ActorRole};
 pub(crate) mod identity;
-pub use identity::InitKeyMode;
+pub use identity::{resolve_local_signer, InitKeyMode};
 pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
-    check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
+    build_next_lens_patch, check_lens_edit_offline, clear_lens_reads, compute_node_provenance,
+    dry_check_human_lens, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
     land_human_lens_with_options, load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
     open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
-    refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sync_human_lens,
-    sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
-    validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
-    ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
-    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
-    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
-    LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, NodeChangeProvenance, PreservedBase, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
-    DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION,
-    MAX_PER_FILE_READ_ENTRIES,
+    open_raw_lens, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land,
+    record_lens_file_read, refresh_lens_after_resolve, refresh_lens_conflicts_sidecar,
+    register_lens, save_lens_reads, sync_human_lens, sync_human_lens_with_mode, unregister_lens,
+    update_lens_conflicts_sidecar, validate_external_key_path, verify_and_sign_clean_resolution,
+    CausalConflictDetail, ConcurrentChangeKind, ConcurrentModificationWarning,
+    ContractDriftWarning, DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest,
+    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
+    LensBinding, LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
+    LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
+    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
+    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, PreparedLandBatch, PreservedBase,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
+    LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
 };
 
 pub fn init_ket_workspace(

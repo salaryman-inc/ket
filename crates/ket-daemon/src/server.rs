@@ -11,7 +11,11 @@ mod state;
 mod ui;
 mod upstream;
 
-pub use descriptor::DaemonClient;
+pub use descriptor::{
+    DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+};
 pub use http::KetHttpDaemon;
 pub use lifecycle::{
     LifecycleClock, LifecycleEvaluation, ManualClock, MemoryPressureSignal, SystemClock,

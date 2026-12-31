@@ -24,10 +24,15 @@ pub use check_edit::{
     NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use land::{
-    dry_check_human_lens, land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
-    land_human_lens_with_options, CausalConflictDetail, LensCheckReport, LensLandOptions,
-    LensLandReport, LensLandStatus, LensPatchOutcome, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
+    build_next_lens_patch, dry_check_human_lens, enrich_causal_conflicts_from_symbols,
+    land_human_lens, land_human_lens_detailed, land_human_lens_with_daemon,
+    land_human_lens_with_options, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land,
+    verify_and_sign_clean_resolution, CausalConflictDetail, DaemonCleanResolutionCandidate,
+    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
+    DaemonLandReconcileResponse, LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus,
+    LensPatchOutcome, PreparedLandBatch, StructuralConflictDetail, SuperpositionDetail,
+    SuperpositionVariantSummary, VerificationFailureDetail,
 };
 pub use reads::{
     clear_lens_reads, load_lens_reads, record_lens_file_read, save_lens_reads, LensReadEntry,
@@ -971,6 +976,22 @@ pub fn hydrate_lens_cone(
         manifest.save(work_dir)?;
     }
     Ok(hydrated)
+}
+
+/// Ensure an in-place workspace root has a `.ket-lens/manifest.json` baseline
+/// without rewriting working files on disk.
+pub fn ensure_in_place_lens(ws: &KetWorkspaceServer, dir: &Path) -> Result<(), String> {
+    if dir == ws.source_dir && !dir.join(".ket-lens/manifest.json").exists() {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let manifest = open_raw_lens(
+            &ws.registry,
+            &ws.repo.graph,
+            tmp.path(),
+            &ws.repo.frontier_id(),
+        )?;
+        manifest.save(dir)?;
+    }
+    Ok(())
 }
 
 pub fn sync_human_lens(

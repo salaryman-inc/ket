@@ -97,17 +97,38 @@ impl RemoteAuthArgs {
     }
 }
 
-pub(super) fn load_trusted_keys_and_cas(
-    ws: &mut KetWorkspaceServer,
+pub(super) fn parse_trusted_keys_and_cas(
     trusted_keys: &[PathBuf],
     trusted_cas: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<(Vec<ActorKeyPair>, Vec<ActorKeyPair>), String> {
+    let mut keys = Vec::with_capacity(trusted_keys.len());
     for key_path in trusted_keys {
         let raw = fs::read(key_path)
             .map_err(|e| format!("Read trusted public key {}: {e}", key_path.display()))?;
         let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
             .map_err(|e| format!("Invalid trusted public key {}: {e}", key_path.display()))?;
         kp.validate_public()?;
+        keys.push(kp.public_only());
+    }
+    let mut cas = Vec::with_capacity(trusted_cas.len());
+    for ca_path in trusted_cas {
+        let raw = fs::read(ca_path)
+            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
+        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
+            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
+        kp.validate_public()?;
+        cas.push(kp.public_only());
+    }
+    Ok((keys, cas))
+}
+
+pub(super) fn load_trusted_keys_and_cas(
+    ws: &mut KetWorkspaceServer,
+    trusted_keys: &[PathBuf],
+    trusted_cas: &[PathBuf],
+) -> Result<(), String> {
+    let (keys, cas) = parse_trusted_keys_and_cas(trusted_keys, trusted_cas)?;
+    for kp in keys {
         if ws
             .keys
             .get(&kp.actor_id)
@@ -117,13 +138,8 @@ pub(super) fn load_trusted_keys_and_cas(
         }
         ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
     }
-    for ca_path in trusted_cas {
-        let raw = fs::read(ca_path)
-            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
-        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
-            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
-        kp.validate_public()?;
-        ws.add_trusted_ca(&kp.public_only());
+    for kp in cas {
+        ws.add_trusted_ca(&kp);
     }
     Ok(())
 }

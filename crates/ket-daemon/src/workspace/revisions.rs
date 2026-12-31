@@ -711,7 +711,14 @@ impl KetWorkspaceServer {
                 }
                 let lock = super::WorkspaceLock::acquire(&store.join(".ket"))?;
                 super::Transaction::recover_with_key_home(&store, home.as_deref())?;
-                let mut worker = Self::load_locked(source, store, profile, home.as_deref(), &lock)?;
+                let mut worker = Self::load_locked(
+                    source,
+                    store,
+                    profile,
+                    home.as_deref(),
+                    &lock,
+                    super::WorkspaceLoadReason::Initial,
+                )?;
                 drop(lock);
                 worker.key_home_override = home;
                 worker.custom_verifier = custom;

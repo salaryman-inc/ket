@@ -1,11 +1,19 @@
-use super::descriptor::{random_token, Registration};
+use super::descriptor::{
+    random_token, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteSyncRequest,
+    DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse,
+    DaemonWorkspaceContext, Registration,
+};
 use super::lifecycle::{
     LifecycleClock, LifecycleEvaluation, SystemClock, WorkspaceLifecyclePolicy,
     WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
 };
 use super::mcp::Sessions;
 use super::state::Dispatcher;
-use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
+use crate::workspace::{
+    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
+    DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
+};
 use crate::KetWorkspaceServer;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -210,6 +218,61 @@ enum LensLandPayload {
     Patch(Box<CausalPatch>),
 }
 
+async fn workspace_context(
+    State(state): State<Shared>,
+) -> Json<Result<DaemonWorkspaceContext, String>> {
+    Json(state.workspace_context().await)
+}
+
+async fn land_prepare(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandPrepareRequest>,
+) -> Json<Result<DaemonLandPrepareResponse, String>> {
+    Json(state.prepare_lens_land(req).await)
+}
+
+async fn land_patch(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandPatchRequest>,
+) -> Json<Result<CausalPatch, String>> {
+    Json(state.build_next_lens_patch(req).await)
+}
+
+async fn land_clean_resolution(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonCleanResolutionRequest>,
+) -> Json<Result<DaemonCleanResolutionResponse, String>> {
+    Json(state.prepare_clean_resolution(req).await)
+}
+
+async fn land_reconcile(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandReconcileRequest>,
+) -> Json<Result<DaemonLandReconcileResponse, String>> {
+    Json(state.reconcile_lens_land(req).await)
+}
+
+async fn sync_worktree(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonSyncWorktreeRequest>,
+) -> Json<Result<DaemonSyncWorktreeResponse, String>> {
+    Json(state.sync_worktree(req).await)
+}
+
+async fn remote_sync(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonRemoteSyncRequest>,
+) -> Json<Result<DaemonRemoteSyncResponse, String>> {
+    Json(state.remote_sync(req).await)
+}
+
+async fn spawn_lens(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLensSpawnRequest>,
+) -> Json<Result<DaemonLensSpawnResponse, String>> {
+    Json(state.spawn_lens(req).await)
+}
+
 async fn land(
     State(state): State<Shared>,
     Json(payload): Json<LensLandPayload>,
@@ -305,6 +368,7 @@ async fn metrics(
                     "ok": true,
                     "memoryAttribution": memory,
                     "workspaceLifecycle": lifecycle,
+                    "workspaceOpenCounts": crate::workspace_open_counts(),
                 }))
                 .into_response()
             }
@@ -408,9 +472,17 @@ fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router
         .merge(super::mcp::routes(sessions))
         .merge(super::ui::routes())
         .route("/rpc", post(rpc))
+        .route("/api/workspace/context", get(workspace_context))
         .route("/api/lens/land", post(land))
+        .route("/api/lens/land/prepare", post(land_prepare))
+        .route("/api/lens/land/patch", post(land_patch))
+        .route("/api/lens/land/clean-resolution", post(land_clean_resolution))
+        .route("/api/lens/land/reconcile", post(land_reconcile))
         .route("/api/lens/check-edit", post(check_edit))
         .route("/api/lens/sync", post(sync))
+        .route("/api/lens/sync-worktree", post(sync_worktree))
+        .route("/api/lens/spawn", post(spawn_lens))
+        .route("/api/remote/sync", post(remote_sync))
         .route("/api/diff", get(range_diff))
         .route("/api/snapshot", get(snapshot))
         .route("/api/metrics", get(metrics))
