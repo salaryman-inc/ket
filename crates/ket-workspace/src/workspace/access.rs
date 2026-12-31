@@ -316,7 +316,7 @@ fn compute_authority_fingerprint(
 
 /// Lightweight snapshot of actor keys, policies, and CA revocation state for lock-free authenticated reads.
 #[derive(Debug, Clone)]
-pub(crate) struct ReadAuthoritySnapshot {
+pub struct ReadAuthoritySnapshot {
     keys: KeyRegistry,
     policies: BTreeMap<String, CapabilityPolicy>,
     access: AccessControl,
@@ -328,7 +328,7 @@ pub(crate) struct ReadAuthoritySnapshot {
 }
 
 impl ReadAuthoritySnapshot {
-    pub(crate) fn from_workspace(ws: &KetWorkspaceServer) -> Self {
+    pub fn from_workspace(ws: &KetWorkspaceServer) -> Self {
         let authority_fingerprint = compute_authority_fingerprint(
             &ws.keys,
             &ws.policies,
@@ -351,7 +351,7 @@ impl ReadAuthoritySnapshot {
 
     /// Retain only the credential, never its old permissions. First-time signer
     /// registration can change the authority fingerprint during a submission.
-    pub(crate) fn capture_notice_certificate(&self, args: &mut Value) {
+    pub fn capture_notice_certificate(&self, args: &mut Value) {
         if !args["cert"].is_null() || args["certRef"].is_null() {
             return;
         }
@@ -364,7 +364,7 @@ impl ReadAuthoritySnapshot {
         }
     }
 
-    pub(crate) fn resolve_actor_policy(
+    pub fn resolve_actor_policy(
         &self,
         actor: &str,
         cert_val: &Value,
@@ -373,7 +373,7 @@ impl ReadAuthoritySnapshot {
             .map(|(key, policy, _)| (key, policy))
     }
 
-    pub(crate) fn resolve_actor_policy_from_args(
+    pub fn resolve_actor_policy_from_args(
         &self,
         actor: &str,
         args: &Value,
@@ -505,13 +505,13 @@ impl ReadAuthoritySnapshot {
     }
 
     /// Compute a stable hex digest of policy, certificate, revocation, and CRL state.
-    pub(crate) fn fingerprint(&self) -> String {
+    pub fn fingerprint(&self) -> String {
         self.authority_fingerprint.clone()
     }
 }
 
 /// Compute a 16-hex fingerprint of an effective read [`CapabilityPolicy`] for event cursors.
-pub(crate) fn policy_fingerprint(policy: Option<&CapabilityPolicy>) -> String {
+pub fn policy_fingerprint(policy: Option<&CapabilityPolicy>) -> String {
     let Some(p) = policy else {
         return "anon000000000000".to_owned();
     };
@@ -731,9 +731,10 @@ pub enum ActorRole {
     Ci,
 }
 
-pub(crate) struct EffectivePolicy {
-    pub(crate) policy: CapabilityPolicy,
-    pub(crate) cert: Option<ShortLivedCert>,
+#[derive(Debug, Clone)]
+pub struct EffectivePolicy {
+    pub policy: CapabilityPolicy,
+    pub cert: Option<ShortLivedCert>,
 }
 
 fn allows(patterns: &[String], value: &str) -> bool {
@@ -772,6 +773,14 @@ impl EffectivePolicy {
         ws: &KetWorkspaceServer,
         patch: &CausalPatch,
     ) -> bool {
+        self.covers_patch_modules_on_graph(&ws.repo.graph, patch)
+    }
+
+    pub(super) fn covers_patch_modules_on_graph(
+        &self,
+        graph: &ket_core::SemanticGraph,
+        patch: &CausalPatch,
+    ) -> bool {
         let Some(scope) = self.cert.as_ref().and_then(|c| c.scope.as_ref()) else {
             return true;
         };
@@ -779,9 +788,7 @@ impl EffectivePolicy {
         for op in &patch.mutates {
             let in_scope = match op {
                 GraphOp::AddNode { node } => allowed(&node.module),
-                _ => ws
-                    .repo
-                    .graph
+                _ => graph
                     .get_node(op.target_node_id())
                     .is_some_and(|node| allowed(&node.module)),
             };
@@ -1199,7 +1206,7 @@ impl KetWorkspaceServer {
             .map(|(kp, eff, _)| (kp, eff))
     }
 
-    pub(crate) fn resolve_actor_authority_from_args(
+    pub fn resolve_actor_authority_from_args(
         &self,
         actor: &str,
         args: &Value,

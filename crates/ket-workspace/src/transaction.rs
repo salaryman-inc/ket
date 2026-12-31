@@ -492,6 +492,10 @@ pub(crate) fn combine_revision(parts: &[Option<(usize, [u8; 64])>]) -> [u8; 64] 
 /// Compute a cheap workspace revision digest: full SHA-512 over the small metadata files
 /// (`config.json`, `state.json`, `migrations.json`) and `O(1)` `(len, mtime/inode, tail_hash)`
 /// fingerprints over append-only `log.jsonl` and `metrics.jsonl`.
+pub(crate) fn has_pending_journal(dir: &Path) -> bool {
+    dir.join(JOURNAL).exists()
+}
+
 pub(crate) fn revision(dir: &Path) -> Result<[u8; 64], String> {
     Ok(combine_revision(&[
         file_digest(&dir.join("config.json"))?,

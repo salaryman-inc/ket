@@ -4,7 +4,7 @@
 
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
 use ket_daemon::{KetWorkspaceServer, McpProfile};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -346,7 +346,7 @@ fn cli_check_catches_concurrent_compatible_edits_failing_combined_test_while_loc
 
     let cfg_path = ws.root.join(".ket/config.json");
     let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
-    cfg["tests"] = json!({
+    cfg["tests"] = serde_json::json!({
         "runners": {
             "pytest": [
                 "python3",

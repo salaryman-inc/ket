@@ -11,8 +11,11 @@ use super::{
     identity, read_optional_bytes, KetWorkspaceServer, PersistedKetConfig, WorkspaceState,
 };
 use crate::object_store::ContentObjectStore;
-use ket_core::{CausalConflict, FrontierId, KetRepo, PatchId, SemanticGraph, SuperpositionNode};
-use ket_crypto::{schema, LogEntry};
+use ket_core::{
+    CausalConflict, FrontierId, KetRepo, PatchId, PersistedTrackState, SemanticGraph,
+    SuperpositionNode, TrackManager,
+};
+use ket_crypto::{schema, CapabilityPolicy, LogEntry};
 use ket_lang::{
     create_default_language_registry, replay_frontier_batch_on_graph,
     replay_frontier_batch_on_repo, LanguageRegistry,
@@ -113,6 +116,7 @@ pub struct ReadOnlyWorkspaceSnapshot {
     pub active_superpositions: Vec<SuperpositionNode>,
     pub active_causal_conflicts: Vec<CausalConflict>,
     pub excised_patch_ids: BTreeSet<String>,
+    pub track_state: Option<PersistedTrackState>,
     pub log_entries: Vec<LogEntry>,
     pub config: Option<PersistedKetConfig>,
     pub trust_anchors_valid: bool,
@@ -121,7 +125,7 @@ pub struct ReadOnlyWorkspaceSnapshot {
 
 /// Replay a historical frontier graph strictly read-only from `genesis_graph` and `log_entries`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn replay_frontier_graph_readonly(
+pub fn replay_frontier_graph_readonly(
     registry: &LanguageRegistry,
     genesis_graph: &SemanticGraph,
     store_root: &Path,
@@ -172,6 +176,41 @@ pub(crate) fn replay_frontier_graph_readonly(
 }
 
 impl ReadOnlyWorkspaceSnapshot {
+    /// Deterministic workspace identifier derived from the genesis Merkle root.
+    pub fn workspace_id(&self) -> String {
+        format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
+    }
+
+    /// Reconstruct a read-only [`TrackManager`] hydrated from persisted track state and
+    /// committed audit log entries without touching disk or starting workers.
+    pub fn track_manager(&self) -> TrackManager {
+        let mut tracks = TrackManager::new(self.genesis_graph.clone());
+        if let Some(ref persisted) = self.track_state {
+            tracks.restore_persisted_state(persisted.clone());
+        }
+        for entry in &self.log_entries {
+            tracks
+                .patch_catalog
+                .entry(entry.patch.id.clone())
+                .or_insert_with(|| entry.patch.clone());
+        }
+        tracks
+    }
+
+    /// Review an untrusted Proposal bundle strictly read-only against this snapshot under
+    /// `policy` without acquiring `.ket/lock`, mutating `.ket/`, holding private signing
+    /// keys, or starting background workers.
+    pub fn review_proposal_bundle(
+        &self,
+        data: &[u8],
+        target: &str,
+        selection: &[String],
+        policy: &CapabilityPolicy,
+    ) -> Result<super::ReviewedOffer, String> {
+        crate::engine::ProposalReviewContext::from_readonly_snapshot(self)
+            .review_offer(data, target, selection, policy)
+    }
+
     /// Resolve `frontier`'s [`SemanticGraph`] read-only from cached snapshots or by replaying
     /// `genesis_graph` + `log_entries` without acquiring `.ket/lock` or mutating `.ket/`.
     pub fn load_frontier_graph(
@@ -273,8 +312,10 @@ impl ReadOnlyWorkspaceSnapshot {
 
         let mut repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut excised_patch_ids = BTreeSet::new();
+        let mut track_state = None;
         if let Some(st) = parsed_state {
-            excised_patch_ids = st.track.excised_patch_ids;
+            excised_patch_ids.clone_from(&st.track.excised_patch_ids);
+            track_state = Some(st.track);
             repo.frontier_tips.extend(st.frontier_tips);
             repo.pending_patches = st.pending;
             repo.active_superpositions = st.superpositions;
@@ -349,6 +390,7 @@ impl ReadOnlyWorkspaceSnapshot {
             active_superpositions: repo.active_superpositions,
             active_causal_conflicts: repo.active_causal_conflicts,
             excised_patch_ids,
+            track_state,
             log_entries,
             config: parsed_config,
             trust_anchors_valid,

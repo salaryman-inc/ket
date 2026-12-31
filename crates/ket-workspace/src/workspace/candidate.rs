@@ -241,12 +241,13 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         target_track: &str,
         bind_graph: &SemanticGraph,
+        candidate: &ket_core::KetRepo,
     ) -> Result<(ActorKeyPair, access::EffectivePolicy), PolicyPreflightDenial> {
         let actor_id = &patch.author;
         let (key, eff) = self.preflight_lens_actor(actor_id, cert, target_track)?;
         self.validate_patch_paths(patch)
             .map_err(PolicyPreflightDenial::new)?;
-        self.validate_causal_parents(patch)
+        self.validate_causal_parents_in(patch, candidate)
             .map_err(PolicyPreflightDenial::new)?;
         edit::postcheck_ops_policy(
             bind_graph,

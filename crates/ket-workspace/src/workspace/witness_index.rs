@@ -30,7 +30,7 @@ const MAX_PERSISTED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Compact, factored witness index used when assembling `ket_read`, `ket_status`, and
 /// `ket_explore` responses.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct DiscoveredWitnessIndex {
+pub struct DiscoveredWitnessIndex {
     inner: WitnessIndex,
 }
 
@@ -59,7 +59,7 @@ impl DiscoveredWitnessIndex {
         self.inner.expanded_witnesses_for_node_metas(graph, metas)
     }
 
-    pub(crate) fn expand_status_json(&self, graph: &SemanticGraph) -> Vec<Value> {
+    pub fn expand_status_json(&self, graph: &SemanticGraph) -> Vec<Value> {
         self.inner
             .expand_all(graph)
             .into_iter()
@@ -91,7 +91,7 @@ pub(crate) type WitnessSnapshotCache =
 
 /// and a byte-budgeted LRU cache for pinned historical snapshot reads.
 #[derive(Debug)]
-pub(crate) struct CachedWitnessState {
+pub struct CachedWitnessState {
     pub(crate) merkle_root: String,
     pub(crate) registry_fingerprints: BTreeMap<String, String>,
     pub(crate) base_graph: SemanticGraph,
@@ -238,7 +238,7 @@ fn find_matching_snapshot<'a>(
 /// 3. Persisted `.ket/witness-index.bin` (exact hit or incremental catch-up from a known
 ///    frontier snapshot such as `genesis`).
 /// 4. Clean rebuild + atomic persist on missing, stale, or corrupted caches.
-pub(crate) fn resolve_live_index(
+pub fn resolve_live_index(
     slot: &mut Option<CachedWitnessState>,
     store_root: &Path,
     registry: &LanguageRegistry,
@@ -396,7 +396,7 @@ pub(crate) fn resolve_for_graph(
 
 /// Derive a historical snapshot witness index incrementally from a captured HTTP `Snapshot`
 /// live index, caching derived snapshots under a byte-budgeted LRU.
-pub(crate) fn derive_snapshot_index(
+pub fn derive_snapshot_index(
     snapshot_cache: &mut BoundedArcLru<String, DiscoveredWitnessIndex>,
     live_graph: &SemanticGraph,
     live_index: &Arc<DiscoveredWitnessIndex>,

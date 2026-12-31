@@ -25,7 +25,7 @@ pub use check_edit::{
 };
 pub use land::{
     dry_check_human_lens, dry_check_human_lens_with_options, land_human_lens,
-    land_human_lens_detailed, land_human_lens_with_daemon, land_human_lens_with_options,
+    land_human_lens_detailed, land_human_lens_with_transport,
     CausalConflictDetail, LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus,
     LensPatchOutcome, StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
     VerificationFailureDetail,

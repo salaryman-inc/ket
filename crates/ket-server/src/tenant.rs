@@ -35,12 +35,12 @@ use ket_crypto::{
     PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot, ReleaseTrustRootStatus,
     RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
-use ket_daemon::object_store::FrontierCheckpoint;
-use ket_daemon::remote::{
+use ket_workspace::object_store::FrontierCheckpoint;
+use ket_workspace::remote::{
     verify_excision_sync_records, MissingChunksRequest, MissingChunksResponse, SyncPushRequest,
     SyncPushResponse, SyncRefsResponse,
 };
-use ket_daemon::workspace::private_lens::PrivateLens;
+use ket_workspace::workspace::private_lens::PrivateLens;
 use ket_lang::{
     encode_legacy_binary_asset_body, legacy_binary_asset_digest, sha512_hex, validate_sha512_hex,
     ChunkManifest, ChunkResolver, StorageCodecRegistry, DEFAULT_MAX_DELTA_CHAIN_DEPTH,
@@ -215,15 +215,15 @@ struct CollectingSecuritySink {
     events: Mutex<Vec<PendingRepoEvent>>,
 }
 
-impl ket_daemon::security::SecuritySink for CollectingSecuritySink {
+impl ket_workspace::security::SecuritySink for CollectingSecuritySink {
     fn emit(
         &self,
-        kind: ket_daemon::security::Kind,
+        kind: ket_workspace::security::Kind,
         actor: Option<String>,
-        context: &ket_daemon::security::Context,
+        context: &ket_workspace::security::Context,
         detail: &'static str,
     ) {
-        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        let (name, payload) = ket_workspace::security::signal(kind, context, detail);
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -426,7 +426,7 @@ impl RepoEventHub {
             for item in batch {
                 guard.last_relayed_seq = item.event.seq;
                 let _ = guard.tx.send(item.clone());
-                ket_daemon::security::export(&item.event);
+                ket_workspace::security::export(&item.event);
                 relayed += 1;
             }
             let reached_head = guard.last_relayed_seq >= window.latest_seq;
@@ -1132,7 +1132,7 @@ impl TenantManager {
             intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_daemon::security::Restrictions::default(),
+            restrictions: ket_workspace::security::Restrictions::default(),
             org: org_id.to_string(),
             repo: repo_name.to_string(),
             version: 0,
@@ -1943,7 +1943,7 @@ impl TenantManager {
             )));
         }
         if ext == "json" && !policy_is_unrestricted_for_reads(&policy) {
-            if serde_json::from_slice::<ket_daemon::remote::SyncInventory>(&bytes)
+            if serde_json::from_slice::<ket_workspace::remote::SyncInventory>(&bytes)
                 .is_ok_and(|inv| !inv.releases.is_empty())
             {
                 return Err(TenantError::Forbidden(
@@ -1997,11 +1997,11 @@ impl TenantManager {
         }
         if ext == "json"
             && serde_json::from_slice::<SemanticNode>(&bytes)
-                .is_ok_and(|node| ket_daemon::security::sensitive_read(&node))
+                .is_ok_and(|node| ket_workspace::security::sensitive_read(&node))
         {
-            let ctx = ket_daemon::security::Context::default().certificate(caller.cert.as_ref());
+            let ctx = ket_workspace::security::Context::default().certificate(caller.cert.as_ref());
             self.security_forwarder(caller).send(
-                ket_daemon::security::Kind::ReadProbe,
+                ket_workspace::security::Kind::ReadProbe,
                 &caller.actor_id,
                 &ctx,
                 "sensitive_read",
@@ -2697,16 +2697,16 @@ impl TenantManager {
             return Err(TenantError::Unauthorized(msg));
         }
 
-        let empty_releases = ket_daemon::releases::Releases::new();
+        let empty_releases = ket_workspace::releases::Releases::new();
         let old_releases = repo
             .inventory
             .as_ref()
             .map_or(&empty_releases, |inv| &inv.releases);
-        ket_daemon::releases::ensure_extension(old_releases, &req.inventory.releases)
+        ket_workspace::releases::ensure_extension(old_releases, &req.inventory.releases)
             .map_err(TenantError::BadRequest)?;
         let mut release_events = Vec::new();
         for (kind, label, proof) in
-            ket_daemon::releases::additions(old_releases, &req.inventory.releases)
+            ket_workspace::releases::additions(old_releases, &req.inventory.releases)
         {
             let actor = &proof.issuer;
             if trusted_keys.get(actor).is_none()
@@ -3287,7 +3287,7 @@ impl TenantManager {
 
             if !release_events.is_empty() {
                 let tracks = TrackManager::new(genesis_graph.clone());
-                let history = ket_daemon::range::History {
+                let history = ket_workspace::range::History {
                     registry: &self.registry,
                     tracks: &tracks,
                     genesis: &genesis_graph,
@@ -3538,7 +3538,7 @@ impl TenantManager {
             if previous != Some(g) {
                 changes.push((id.clone(), g.status));
                 for p in track_mgr.proposals.values_mut().filter(|p| {
-                    (g.status != ket_daemon::workspace::GoalStatus::Complete
+                    (g.status != ket_workspace::workspace::GoalStatus::Complete
                         || previous.is_some_and(|old| old.patch_ids != g.patch_ids))
                         && p.patch_ids.iter().any(|pid| g.patch_ids.contains(pid))
                 }) {
@@ -3730,7 +3730,7 @@ impl TenantManager {
             let mut red = self.telemetry.redaction_snapshot();
             red.register_graph_opaque_nodes(&previous);
             red.register_graph_opaque_nodes(&new_tip_graph);
-            let ctx = ket_daemon::security::Context {
+            let ctx = ket_workspace::security::Context {
                 frontier_id: Some(frontier.clone()),
                 patch_id: patch.map(|p| red.redact_text(&p.id)),
                 ..Default::default()
@@ -3745,7 +3745,7 @@ impl TenantManager {
                 tenant: ns.clone(),
                 events: Mutex::new(Vec::new()),
             });
-            ket_daemon::security::Forwarder(Some(collector.clone())).graph_change(
+            ket_workspace::security::Forwarder(Some(collector.clone())).graph_change(
                 &previous,
                 &new_tip_graph,
                 actor,
@@ -4084,9 +4084,9 @@ impl TenantManager {
             repo,
             now_unix,
             |cert| {
-                let (name, payload) = ket_daemon::security::signal(
-                    ket_daemon::security::Kind::CertLifecycle,
-                    &ket_daemon::security::Context::default().certificate(Some(cert)),
+                let (name, payload) = ket_workspace::security::signal(
+                    ket_workspace::security::Kind::CertLifecycle,
+                    &ket_workspace::security::Context::default().certificate(Some(cert)),
                     "issued",
                 );
                 vec![PendingRepoEvent::public(
@@ -4117,9 +4117,9 @@ impl TenantManager {
             .flat_map(|s| &s.allowed_repos)
             .filter(|s| s.contains('/') && !s.contains('*'))
             .map(|ns| {
-                let (name, payload) = ket_daemon::security::signal(
-                    ket_daemon::security::Kind::CertLifecycle,
-                    &ket_daemon::security::Context::default().certificate(Some(&req.child_cert)),
+                let (name, payload) = ket_workspace::security::signal(
+                    ket_workspace::security::Kind::CertLifecycle,
+                    &ket_workspace::security::Context::default().certificate(Some(&req.child_cert)),
                     "delegated",
                 );
                 PendingRepoEvent::public(
@@ -4181,9 +4181,9 @@ impl TenantManager {
                     }
                 }
                 if let Some(ref cert) = cert {
-                    let (name, payload) = ket_daemon::security::signal(
-                        ket_daemon::security::Kind::CertLifecycle,
-                        &ket_daemon::security::Context::default().certificate(Some(cert)),
+                    let (name, payload) = ket_workspace::security::signal(
+                        ket_workspace::security::Kind::CertLifecycle,
+                        &ket_workspace::security::Context::default().certificate(Some(cert)),
                         "revoked",
                     );
                     for ns in cert
@@ -4277,7 +4277,7 @@ impl TenantManager {
         &self,
         caller: &TenantCaller,
         query: &ket_core::diff::DiffQuery,
-    ) -> Result<ket_daemon::range::RangeDiff, TenantError> {
+    ) -> Result<ket_workspace::range::RangeDiff, TenantError> {
         self.with_history(caller, false, |history, records, policy, opaque, _, ns| {
             let resolver = ObjectStoreChunkResolver {
                 objects: &self.objects,
@@ -4296,7 +4296,7 @@ impl TenantManager {
                         if opaque.contains(&sha512_hex(path.as_bytes())) {
                             return Err("opaque");
                         }
-                        ket_daemon::range::read_text(&self.registry, &resolver, node)
+                        ket_workspace::range::read_text(&self.registry, &resolver, node)
                     },
                 )
                 .map_err(TenantError::BadRequest)
@@ -4306,9 +4306,9 @@ impl TenantManager {
     pub fn dependency_inventory(
         &self,
         caller: &TenantCaller,
-        query: &ket_daemon::range::inventory::Query,
-    ) -> Result<ket_daemon::range::inventory::Page, TenantError> {
-        use ket_daemon::range::inventory::{Access, UNAVAILABLE};
+        query: &ket_workspace::range::inventory::Query,
+    ) -> Result<ket_workspace::range::inventory::Page, TenantError> {
+        use ket_workspace::range::inventory::{Access, UNAVAILABLE};
         use rand_core::RngCore;
         static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
             let mut key = [0; 32];
@@ -4343,8 +4343,8 @@ impl TenantManager {
         caller: &TenantCaller,
         inventory: bool,
         read: impl FnOnce(
-            &ket_daemon::range::History<'_>,
-            &ket_daemon::releases::Releases,
+            &ket_workspace::range::History<'_>,
+            &ket_workspace::releases::Releases,
             &CapabilityPolicy,
             &BTreeSet<String>,
             &SemanticGraph,
@@ -4363,7 +4363,7 @@ impl TenantManager {
         let mut tracks = TrackManager::new(genesis.clone());
         tracks.restore_persisted_state(repo.track_state);
         let mut excised = BTreeSet::new();
-        let mut records = ket_daemon::releases::Releases::new();
+        let mut records = ket_workspace::releases::Releases::new();
         let (latest, tips, opaque) = if let Some(inv) = repo.inventory {
             if policy_is_unrestricted_for_reads(&policy) {
                 records = inv.releases;
@@ -4379,7 +4379,7 @@ impl TenantManager {
         } else {
             (0, BTreeMap::new(), BTreeSet::new())
         };
-        let history = ket_daemon::range::History {
+        let history = ket_workspace::range::History {
             registry: &self.registry,
             tracks: &tracks,
             genesis: &genesis,
@@ -5947,7 +5947,7 @@ impl TenantManager {
             .split_once('/')
             .is_some_and(|(org, repo)| !org.is_empty() && !repo.is_empty())
         {
-            use ket_daemon::security::{signal, Context, Kind};
+            use ket_workspace::security::{signal, Context, Kind};
             let kind = match category {
                 "capability_escalation" if reason.contains("DeniedProtectedWitness") => {
                     Kind::ProtectedWitnessAttempt
@@ -6677,22 +6677,22 @@ impl ChunkResolver for ObjectStoreChunkResolver<'_> {
     }
 }
 
-impl ket_daemon::security::SecuritySink for RepoEventHub {
+impl ket_workspace::security::SecuritySink for RepoEventHub {
     fn emit(
         &self,
-        kind: ket_daemon::security::Kind,
+        kind: ket_workspace::security::Kind,
         actor: Option<String>,
-        context: &ket_daemon::security::Context,
+        context: &ket_workspace::security::Context,
         detail: &'static str,
     ) {
-        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        let (name, payload) = ket_workspace::security::signal(kind, context, detail);
         self.publish_scoped(name, actor, None, payload, RepoEventScope::default());
     }
 }
 
 impl TenantManager {
-    pub fn security_forwarder(&self, caller: &TenantCaller) -> ket_daemon::security::Forwarder {
-        ket_daemon::security::Forwarder(Some(
+    pub fn security_forwarder(&self, caller: &TenantCaller) -> ket_workspace::security::Forwarder {
+        ket_workspace::security::Forwarder(Some(
             self.repo_event_hub(&format!("{}/{}", caller.org, caller.repo)),
         ))
     }
@@ -6815,7 +6815,7 @@ impl TenantManager {
         let prepare = args["prepareOnly"] == true;
         let (nonce, timestamp) = if prepare {
             (
-                ket_daemon::workspace::generate_action_nonce().map_err(TenantError::Internal)?,
+                ket_workspace::workspace::generate_action_nonce().map_err(TenantError::Internal)?,
                 now,
             )
         } else {
@@ -6888,7 +6888,7 @@ impl TenantManager {
             let genesis = self.load_repo_genesis_graph(&ns, &repo)?;
             let entries = self.load_repo_audit_entries(&ns, &repo)?;
             let part = ket_crypto::partition_entries_for_excision(Some(&genesis), &entries, id);
-            ket_daemon::security::preview(
+            ket_workspace::security::preview(
                 &part,
                 &repo.track_state.tracks,
                 &repo.track_state.proposals,
@@ -6910,9 +6910,9 @@ impl TenantManager {
             json!({"ok":true,"target":target})
         };
         if !preview {
-            let (name, payload) = ket_daemon::security::signal(
-                ket_daemon::security::Kind::Response,
-                &ket_daemon::security::Context {
+            let (name, payload) = ket_workspace::security::signal(
+                ket_workspace::security::Kind::Response,
+                &ket_workspace::security::Context {
                     frontier_id: Some(frontier),
                     ..Default::default()
                 },
