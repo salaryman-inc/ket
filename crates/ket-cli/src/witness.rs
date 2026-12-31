@@ -51,6 +51,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
     match command {
         Commands::Witness { store, action } => {
             let root = super::daily::work_dir(store)?;
+            crate::service::fail_closed_if_service_enabled("witness", Some(&root), None)?;
             match action {
                 WitnessAction::List => {
                     let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;

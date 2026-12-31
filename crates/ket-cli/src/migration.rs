@@ -72,6 +72,7 @@ fn open_workspace(
     if !root.join(".ket/config.json").is_file() {
         return Err("Run ket init first".into());
     }
+    crate::service::fail_closed_if_service_enabled("migration", Some(&root), None)?;
     Ok(KetWorkspaceServer::new(root, None, McpProfile::Full)?
         .with_unsafe_unsandboxed_witnesses(allow_unsandboxed))
 }

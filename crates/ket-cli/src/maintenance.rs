@@ -441,6 +441,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                         .into_tagged_string());
                     }
                 }
+                crate::service::fail_closed_if_service_enabled("gc", Some(&root), None)?;
                 let report = if options.shred_scopes.is_empty() {
                     run_local_gc(&root, &options)?
                 } else {

@@ -13,6 +13,11 @@ pub(super) struct Workspace {
 
 impl Workspace {
     fn open(self) -> Result<KetWorkspaceServer, String> {
+        crate::service::fail_closed_if_service_enabled(
+            "bridge",
+            Some(self.store.as_deref().unwrap_or(&self.src_dir)),
+            None,
+        )?;
         KetWorkspaceServer::new(self.src_dir, self.store, McpProfile::Full)
     }
 }

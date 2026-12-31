@@ -542,6 +542,7 @@ impl Watch {
             self.resolve_targets()?
         };
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
+        crate::service::fail_closed_if_service_enabled("watch", Some(&store_root), Some(&work_dir))?;
         let active_daemon = crate::daemon::active_owner(&store_root)?;
         let mut state = WatchState::default();
 

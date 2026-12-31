@@ -422,6 +422,7 @@ impl Start {
         let (src, store, _, _) =
             daily::resolve_workspace_context(self.src_dir.clone(), self.store.clone())?;
         let root = store.as_deref().unwrap_or(&src);
+        crate::service::ensure_legacy_daemon_allowed(root)?;
         if !self.foreground && !self.managed {
             let addr = background(&src, root, Some(&self))?.addr().to_owned();
             if crate::cli_contract::is_json() {

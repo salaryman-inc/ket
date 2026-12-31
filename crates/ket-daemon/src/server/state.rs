@@ -3969,7 +3969,7 @@ impl Dispatcher {
     }
 }
 
-struct CallbackRemoteSyncSigner {
+pub(crate) struct CallbackRemoteSyncSigner {
     public_key: ket_crypto::ActorKeyPair,
     addr: String,
     token: String,
@@ -3977,7 +3977,7 @@ struct CallbackRemoteSyncSigner {
 }
 
 impl CallbackRemoteSyncSigner {
-    fn new(
+    pub(crate) fn new(
         public_key: &ket_crypto::ActorKeyPair,
         callback: DaemonSignerCallback,
     ) -> Result<Self, String> {

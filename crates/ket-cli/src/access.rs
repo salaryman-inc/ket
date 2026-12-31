@@ -222,6 +222,7 @@ fn workspace(store: Option<PathBuf>) -> Result<KetWorkspaceServer, String> {
     if !root.join(".ket/config.json").is_file() {
         return Err("Run ket init first".into());
     }
+    crate::service::fail_closed_if_service_enabled("access", Some(&root), None)?;
     KetWorkspaceServer::new(root, None, McpProfile::Full)
 }
 

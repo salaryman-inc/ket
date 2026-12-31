@@ -1,0 +1,1580 @@
+//! Multi-repository [`ServiceIpcHandler`] backed by `#407` [`LocalWorkspaceHost`].
+//!
+//! Uses `#410` hardened authenticated IPC primitives (`classify_operation`, `verify_caller`, full
+//! [`StoreRequestBinding`] resolution, `begin_or_reconcile_with_workspace`, and bound cursors).
+
+use super::legacy::transition_legacy_daemon;
+use super::mcp_scope::{
+    bind_and_validate_dry_check, bind_and_validate_mcp_caller, enforce_check_edit_scope,
+    enforce_mcp_tool_scope_on_workspace, refine_mcp_operation_policy_with_workspace,
+};
+use super::operations::{
+    classify_service_operation, operation_records_receipt, DryCheckRequest, LandSubmitRequest,
+    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, SubscribeResponse,
+    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_SPAWN, OP_LENS_SYNC_WORKTREE,
+    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_REMOTE_SYNC, OP_SUBSCRIPTION_SUBSCRIBE,
+    OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_STATUS,
+};
+use crate::server::{
+    handle_json_rpc, CallbackRemoteSyncSigner, DaemonLensSpawnRequest, DaemonLensSpawnResponse,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, LifecycleClock,
+};
+use crate::service_ipc::{
+    compute_payload_digest_sha512, compute_subscription_scope_digest, plan_bound_cursor_resume,
+    random_hex, AgentAccessRequest, AgentAuthorizer, AuthenticatedRequestContext,
+    BeginMutationDecision, BoundServiceRequest, BoundSubscriptionCursor, CallerCredential,
+    CanonicalStoreIdentity, CursorResumeContext, CursorResumeDecision, DurableReceiptStore,
+    MutationReceipt, MutationReceiptStatus, NonceReplayWindow, ReceiptLookupKey,
+    ReconcileReceiptRequest, ReconciliationOutcome, ResumeSubscriptionRequest,
+    ResumeSubscriptionResponse, ServerOperationPolicy, ServiceIpcHandler, StoreRequestBinding,
+    VerifiedCallerAuthority,
+};
+use crate::workspace::{
+    build_next_lens_patch, compute_node_provenance, compute_remote_freshness,
+    dry_check_human_lens_with_options, ensure_in_place_lens, evaluate_lens_check_edit,
+    human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
+    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, replay_frontier_graph_readonly,
+    sync_human_lens, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandReconcileRequest, KetWorkspaceServer,
+    LensCheckEditRequest, LensLock, LensPatchOutcome, OPERATION_ID_METADATA_KEY,
+};
+use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
+use ket_core::{EventReplayBuffer, DEFAULT_EVENT_REPLAY_CAPACITY};
+use ket_workspace_host::{
+    discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
+    DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions, LocalWorkspaceHost,
+    LocalWorkspaceRuntime, StoreHealthStatus, SweepReport,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+struct StoreEventStream {
+    stream_epoch: String,
+    buffer: EventReplayBuffer<Value>,
+}
+
+impl StoreEventStream {
+    fn new(capacity: usize) -> Self {
+        let stream_epoch = random_hex(8).unwrap_or_else(|_| "0000000000000000".to_owned());
+        Self {
+            stream_epoch,
+            buffer: EventReplayBuffer::new(capacity.max(1)),
+        }
+    }
+}
+
+/// Optional test/fault-injection hook invoked after `BeginMutationDecision::Admitted` and
+/// before executing a workspace mutation (for crash/drain/reconciliation testing).
+pub type PreMutationHook = Arc<dyn Fn(&str, &str) -> WorkspaceResult<()> + Send + Sync>;
+
+/// Multi-repository `#408` handler integrating `#407` [`LocalWorkspaceHost`] with `#410`
+/// [`ServiceIpcHandler`].
+pub struct UserServiceHandler {
+    host: Arc<LocalWorkspaceHost>,
+    open_options: LocalOpenOptions,
+    clock: Arc<dyn LifecycleClock>,
+    event_replay_capacity: usize,
+    auto_stop_legacy_daemons: bool,
+    store_streams: Mutex<HashMap<String, StoreEventStream>>,
+    cursor_mac_key: Mutex<Option<[u8; 32]>>,
+    pre_mutation_hook: Mutex<Option<PreMutationHook>>,
+}
+
+impl std::fmt::Debug for UserServiceHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserServiceHandler")
+            .field("registered_stores", &self.host.registered_count())
+            .field("resident_stores", &self.host.resident_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UserServiceHandler {
+    /// Create a new multi-repository service handler backed by `host`.
+    pub fn new(
+        host: Arc<LocalWorkspaceHost>,
+        open_options: LocalOpenOptions,
+        clock: Arc<dyn LifecycleClock>,
+        event_replay_capacity: usize,
+        auto_stop_legacy_daemons: bool,
+    ) -> Self {
+        Self {
+            host,
+            open_options,
+            clock,
+            event_replay_capacity: event_replay_capacity.max(1),
+            auto_stop_legacy_daemons,
+            store_streams: Mutex::new(HashMap::new()),
+            cursor_mac_key: Mutex::new(None),
+            pre_mutation_hook: Mutex::new(None),
+        }
+    }
+
+    /// Borrow the underlying `#407` [`LocalWorkspaceHost`].
+    pub const fn host(&self) -> &Arc<LocalWorkspaceHost> {
+        &self.host
+    }
+
+    /// Bind the service instance's cursor HMAC key once [`crate::service_ipc::ServiceIpcServer`] starts.
+    pub fn set_cursor_mac_key(&self, key: [u8; 32]) {
+        *self
+            .cursor_mac_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key);
+    }
+
+    /// Install an optional fault-injection hook invoked before mutating operations (for testing).
+    pub fn set_pre_mutation_hook(&self, hook: Option<PreMutationHook>) {
+        *self
+            .pre_mutation_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Run a periodic idle/pressure sweep and prune event replay buffers for any unloaded stores
+    /// so cold repositories retain zero in-memory streams or caches.
+    pub fn sweep_idle(&self) -> SweepReport {
+        let report = self.host.sweep_idle();
+        if !report.unloaded_stores.is_empty() {
+            let mut streams = self
+                .store_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for key in &report.unloaded_stores {
+                streams.remove(key);
+            }
+        }
+        report
+    }
+
+    /// Clear all per-store replay streams (called during shutdown).
+    pub fn clear_streams(&self) {
+        self.store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Lazily discover and register a local repository in Cold state without opening graphs,
+    /// spawning workers, warming caches, or opting into remote observation.
+    pub fn register_local_path(
+        &self,
+        path: &Path,
+        trigger: DiscoveryTrigger,
+    ) -> WorkspaceResult<(DiscoveryResolution, RegisterStoreResponse)> {
+        let resolution = self
+            .host
+            .discover_and_register_local(path, trigger)
+            .map_err(HostError::into_workspace_error)?;
+        let was_resident = self.host.is_resident(&resolution.store_id);
+        let workspace_id = if let Some(ws_id) = resolution.workspace_id.clone() {
+            ws_id
+        } else {
+            let ws = KetWorkspaceServer::open_hosted_for_review(
+                &resolution.store_root,
+                None,
+                self.open_options.profile,
+            )
+            .map_err(WorkspaceError::from_legacy_message)?;
+            let ws_id = ws.workspace_id();
+            drop(ws);
+            let _ = self.host.register_store(
+                resolution.store_id.clone(),
+                Some(ws_id.clone()),
+                trigger,
+            );
+            ws_id
+        };
+        let identity = CanonicalStoreIdentity::resolve(&resolution.store_root, &workspace_id)?;
+        let response = RegisterStoreResponse {
+            identity,
+            resolved_from_alias: resolution.resolved_from_alias,
+            was_resident,
+        };
+        Ok((resolution, response))
+    }
+
+    /// Resolve a full [`StoreRequestBinding`] lazily without scanning the filesystem.
+    ///
+    /// When `binding.store_root` is supplied, walks strictly upward from `store_root`, checks
+    /// store health, registers the canonical store in Cold state if absent (never opening or
+    /// warming it here), and verifies `(workspace_id, canonical_store_root, store_fingerprint)`
+    /// match. This disambiguates distinct local clones sharing one genesis `workspace_id`.
+    /// When `store_root` is omitted, looks up `workspace_id` in the disposable registry and
+    /// verifies the backing store is still available and unreplaced.
+    pub fn resolve_store_binding(
+        &self,
+        binding: &StoreRequestBinding,
+    ) -> WorkspaceResult<CanonicalStoreIdentity> {
+        if let Some(ref raw_root) = binding.store_root {
+            let resolution =
+                discover_local_store(raw_root).map_err(HostError::into_workspace_error)?;
+            let _ = self
+                .host
+                .reconcile_store_health(&resolution.store_id)
+                .map_err(HostError::into_workspace_error)?;
+            let (_, registered) =
+                self.register_local_path(&resolution.store_root, DiscoveryTrigger::FirstAccess)?;
+            registered.identity.verify_binding(binding)?;
+            return Ok(registered.identity);
+        }
+        self.resolve_store_by_workspace_id(&binding.workspace_id)
+    }
+
+    fn resolve_store_by_workspace_id(
+        &self,
+        workspace_id: &str,
+    ) -> WorkspaceResult<CanonicalStoreIdentity> {
+        let store_id = self
+            .host
+            .resolve_workspace_id(workspace_id)
+            .map_err(HostError::into_workspace_error)?
+            .ok_or_else(|| {
+                WorkspaceError::missing_dependency(format!(
+                    "Workspace '{workspace_id}' is not registered in the per-user service"
+                ))
+                .with_next_step(
+                    "Include canonical storeRoot on first access or register the repository on clone.",
+                )
+                .with_details(json!({
+                    "kind": "store_not_registered",
+                    "workspaceId": workspace_id,
+                }))
+            })?;
+        let health = self
+            .host
+            .reconcile_store_health(&store_id)
+            .map_err(HostError::into_workspace_error)?;
+        match health {
+            StoreHealthStatus::Unavailable { .. } => {
+                return Err(WorkspaceError::missing_dependency(format!(
+                    "Backing repository for workspace '{workspace_id}' is unavailable (moved, deleted, or disconnected volume)"
+                ))
+                .with_details(json!({
+                    "kind": "store_unavailable",
+                    "workspaceId": workspace_id,
+                })));
+            }
+            StoreHealthStatus::Replaced {
+                new_workspace_id, ..
+            } => {
+                if new_workspace_id.as_deref() != Some(workspace_id) {
+                    return Err(WorkspaceError::integrity_error(format!(
+                        "Repository at canonical path was replaced (expected '{workspace_id}', observed {new_workspace_id:?})"
+                    ))
+                    .with_details(json!({
+                        "kind": "store_identity_replaced",
+                        "expectedWorkspaceId": workspace_id,
+                        "observedWorkspaceId": new_workspace_id,
+                    })));
+                }
+            }
+            StoreHealthStatus::Healthy | StoreHealthStatus::Hosted => {}
+        }
+        let root = store_id.local_root().ok_or_else(|| {
+            WorkspaceError::invalid_invocation(format!(
+                "Expected local store for '{workspace_id}', got {store_id}"
+            ))
+        })?;
+        let fp = probe_local_store_fingerprint(root);
+        if !fp.is_available() {
+            return Err(WorkspaceError::missing_dependency(format!(
+                "Backing .ket store at {} is unavailable",
+                root.display()
+            )));
+        }
+        if let Some(ref on_disk_ws) = fp.workspace_id {
+            if on_disk_ws != workspace_id {
+                return Err(WorkspaceError::integrity_error(format!(
+                    "Store at {} has workspaceId '{on_disk_ws}', expected '{workspace_id}'",
+                    root.display()
+                )));
+            }
+        }
+        CanonicalStoreIdentity::resolve(root, workspace_id)
+    }
+
+    fn acquire_store_lease(
+        &self,
+        store: &CanonicalStoreIdentity,
+        lease_kind: LeaseKind,
+        owner_tag: &str,
+        ensure_no_legacy_writer: bool,
+    ) -> WorkspaceResult<LeasedStore<LocalWorkspaceRuntime>> {
+        if ensure_no_legacy_writer {
+            let _ = transition_legacy_daemon(
+                &store.canonical_store_root,
+                self.auto_stop_legacy_daemons,
+                None,
+            )?;
+        }
+        let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
+        let leased = self
+            .host
+            .acquire_lease(&store_id, &self.open_options, lease_kind, owner_tag)
+            .map_err(HostError::into_workspace_error)?;
+        if leased.runtime().workspace_id() != store.workspace_id {
+            return Err(WorkspaceError::integrity_error(format!(
+                "Activated store workspaceId '{}' does not match bound '{}'",
+                leased.runtime().workspace_id(),
+                store.workspace_id
+            )));
+        }
+        Ok(leased)
+    }
+
+    fn publish_store_event(
+        &self,
+        store: &CanonicalStoreIdentity,
+        event_type: &str,
+        payload: &Value,
+    ) {
+        let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = streams
+            .entry(store_key)
+            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+        let ws_id = store.workspace_id.clone();
+        let event_type = event_type.to_owned();
+        let now = self.clock.now_unix_secs();
+        let _ = stream.buffer.push_with(|seq| {
+            json!({
+                "seq": seq,
+                "type": event_type,
+                "workspaceId": ws_id,
+                "timestampUnix": now,
+                "payload": payload,
+            })
+        });
+    }
+
+    fn ensure_store_stream_window(&self, store: &CanonicalStoreIdentity) -> (String, u64, u64) {
+        let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = streams
+            .entry(store_key)
+            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+        (
+            stream.stream_epoch.clone(),
+            stream.buffer.earliest_available_seq(),
+            stream.buffer.latest_seq(),
+        )
+    }
+
+    fn receipt_store(store: &CanonicalStoreIdentity) -> DurableReceiptStore {
+        DurableReceiptStore::new(
+            store
+                .canonical_store_root
+                .join(".ket")
+                .join("service-receipts"),
+        )
+    }
+
+    fn execute_operation_inner(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+        ws: &mut KetWorkspaceServer,
+    ) -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
+        let verified_actor = ctx.verified_caller.actor_id();
+        match request.operation.as_str() {
+            OP_WORKSPACE_CONTEXT => {
+                let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                let remotes = ws
+                    .remotes
+                    .iter()
+                    .map(|(name, cfg)| (name.clone(), cfg.url.clone()))
+                    .collect();
+                let revoked_actors = ws.access.revoked_actors.keys().cloned().collect();
+                let public_keys = ws
+                    .keys
+                    .keys
+                    .iter()
+                    .map(|(id, kp)| (id.clone(), kp.public_key_b64.clone()))
+                    .collect();
+                let enrolled_actors = ws.policies.keys().cloned().collect();
+                let active_certs = ws.access.active_certs.clone();
+                let remote_freshness = compute_remote_freshness(ws, None).ok();
+                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
+                let payload = DaemonWorkspaceContext {
+                    source_dir: ws.source_dir.clone(),
+                    store_root: ws.store_root.clone(),
+                    workspace_id: ws.workspace_id(),
+                    frontier: ws.repo.frontier_id(),
+                    revision,
+                    default_landing_track: ws.default_landing_track(),
+                    key_id: ws.key_id.clone(),
+                    unsafe_unsandboxed_witnesses: ws.unsafe_unsandboxed_witnesses,
+                    remotes,
+                    revoked_actors,
+                    public_keys,
+                    enrolled_actors,
+                    active_certs,
+                    remote_freshness,
+                };
+                let val = serde_json::to_value(payload)
+                    .map_err(|e| WorkspaceError::general(format!("Encode workspace context: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_STATUS => {
+                let mut status_args = request.payload.clone();
+                bind_and_validate_mcp_caller("ket_status", &mut status_args, &ctx.verified_caller)?;
+                enforce_mcp_tool_scope_on_workspace(
+                    ws,
+                    &ctx.verified_caller,
+                    "ket_status",
+                    &status_args,
+                )?;
+                let out = ws
+                    .call_tool("ket_status", &status_args)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                Ok((out, None, None))
+            }
+            OP_WORKSPACE_CHECK_EDIT => {
+                let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                let req: LensCheckEditRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid check_edit request: {e}"))
+                    })?;
+                enforce_check_edit_scope(ws, &ctx.verified_caller, &req)?;
+                let frontier = ws.repo.frontier_id();
+                let entries = ws
+                    .log
+                    .entries
+                    .try_as_slice()
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let provenance = compute_node_provenance(
+                    entries,
+                    &ws.excised_patch_ids,
+                    &ws.repo.frontier_tips,
+                );
+                let report = evaluate_lens_check_edit(
+                    &ws.registry,
+                    &frontier,
+                    &ws.repo.graph,
+                    &ws.repo.active_superpositions,
+                    &provenance,
+                    true,
+                    &req,
+                    |fid| {
+                        if let Some(graph) = ws.repo.frontier_snapshots.get(fid) {
+                            return Ok(Some(graph.clone()));
+                        }
+                        replay_frontier_graph_readonly(
+                            &ws.registry,
+                            &ws.genesis_graph,
+                            &ws.store_root,
+                            entries,
+                            &ws.excised_patch_ids,
+                            &ws.repo.frontier_tips,
+                            ws.repo.frontier_index,
+                            fid,
+                        )
+                    },
+                )
+                .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(report)
+                    .map_err(|e| WorkspaceError::general(format!("Encode check_edit report: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_DRY_CHECK => {
+                let mut req: DryCheckRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid dry_check request: {e}"))
+                    })?;
+                bind_and_validate_dry_check(&ctx.verified_caller, &mut req)?;
+                let (lens_dir, options) = req.into_options();
+                let report = ws
+                    .with_snapshot(|ws| dry_check_human_lens_with_options(&lens_dir, ws, &options))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(report)
+                    .map_err(|e| WorkspaceError::general(format!("Encode dry_check report: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_LAND_PREPARE => {
+                let req: DaemonLandPrepareRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid land prepare request: {e}"
+                        ))
+                    })?;
+                let resp =
+                    prepare_lens_land(ws, &req).map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode land prepare: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_LAND_PATCH => {
+                let req: DaemonLandPatchRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid land patch request: {e}"
+                        ))
+                    })?;
+                let patch =
+                    build_next_lens_patch(ws, &req).map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(patch)
+                    .map_err(|e| WorkspaceError::general(format!("Encode land patch: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_LAND_CLEAN_RESOLUTION => {
+                let req: DaemonCleanResolutionRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid clean resolution request: {e}"
+                        ))
+                    })?;
+                let resp = prepare_clean_resolution(ws, &req)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode clean resolution: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_LAND_SUBMIT => {
+                let req: LandSubmitRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid land submit request: {e}"
+                        ))
+                    })?;
+                if req.patch.author != verified_actor {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Patch author '{}' does not match authenticated caller '{verified_actor}'",
+                        req.patch.author
+                    )));
+                }
+                if let Some(op_id) = req.patch.metadata.get(OPERATION_ID_METADATA_KEY) {
+                    if op_id != &request.request_id {
+                        return Err(WorkspaceError::invalid_invocation(format!(
+                            "Patch {OPERATION_ID_METADATA_KEY} '{op_id}' does not match IPC requestId '{}'",
+                            request.request_id
+                        )));
+                    }
+                }
+                let outcome = ws
+                    .land_signed_lens_with_options(req.patch, req.cert.as_ref(), req.fresh)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
+                let val = serde_json::to_value(&outcome)
+                    .map_err(|e| WorkspaceError::general(format!("Encode land outcome: {e}")))?;
+                let event = json!({
+                    "operation": OP_LENS_LAND_SUBMIT,
+                    "frontier": ws.repo.frontier_id(),
+                    "requestId": request.request_id,
+                    "actorId": verified_actor,
+                });
+                Ok((val, Some(receipt_status), Some(event)))
+            }
+            OP_LENS_LAND_RECONCILE => {
+                let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                let req: DaemonLandReconcileRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid land reconcile request: {e}"
+                        ))
+                    })?;
+                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
+                let resp = reconcile_lens_land_snapshot(
+                    &ws.registry,
+                    &ws.repo.graph,
+                    &ws.repo.frontier_id(),
+                    revision,
+                    &ws.source_dir,
+                    &ws.store_root,
+                    &req,
+                )
+                .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode land reconcile: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_SYNC_WORKTREE => {
+                let req: DaemonSyncWorktreeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid sync worktree request: {e}"
+                        ))
+                    })?;
+                let (registry, graph, frontier, current_revision, remote_freshness) = ws
+                    .with_snapshot(|ws| {
+                        let current_revision = ws.revision_id()?;
+                        if let Some(ref expected) = req.expected_revision {
+                            if expected != &current_revision {
+                                return Err(
+                                    "Workspace advanced during sync. Retry ket sync.".into(),
+                                );
+                            }
+                        }
+                        let remote_freshness = compute_remote_freshness(ws, None).ok();
+                        Ok((
+                            Arc::clone(&ws.registry),
+                            ws.repo.graph.clone(),
+                            ws.repo.frontier_id(),
+                            current_revision,
+                            remote_freshness,
+                        ))
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                if req.ensure_in_place {
+                    ensure_in_place_lens(ws, &req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                }
+                let should_sync = if req.only_if_behind {
+                    human_lens_status(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?
+                        .0
+                        != frontier
+                } else {
+                    true
+                };
+                let (updated, preserved) = if should_sync {
+                    sync_human_lens(&registry, &graph, &req.work_dir, &frontier)
+                        .map_err(WorkspaceError::from_legacy_message)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if req.refresh_conflicts {
+                    let _ = refresh_lens_conflicts_sidecar(ws, &req.work_dir);
+                }
+                let resp = DaemonSyncWorktreeResponse {
+                    frontier,
+                    revision: current_revision,
+                    synced: should_sync,
+                    updated,
+                    preserved,
+                    remote_freshness,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode sync worktree: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_SPAWN => {
+                let req: DaemonLensSpawnRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid spawn lens request: {e}"
+                        ))
+                    })?;
+                let cert = ws
+                    .register_signed_cert(
+                        &req.issuer_public_key,
+                        req.issuer_cert.as_ref(),
+                        &req.subject_public_key,
+                        &req.cert,
+                        req.ttl,
+                    )
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let effective_policy = ws
+                    .effective_actor_policy(&cert.actor_id)
+                    .ok_or_else(|| {
+                        WorkspaceError::permission_denied(format!(
+                            "Failed to resolve effective policy for '{}'",
+                            cert.actor_id
+                        ))
+                    })?;
+                ws.with_snapshot(|_| Ok(()))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let mut manifest = open_lens_for_actor(ws, &req.work_dir, &effective_policy, None)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                manifest.apply_binding(req.binding);
+                {
+                    let _lens_lock = LensLock::acquire(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    manifest
+                        .save(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                }
+                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
+                let frontier = ws.repo.frontier_id();
+                let resp = DaemonLensSpawnResponse {
+                    base_frontier: manifest.base_frontier,
+                    files: manifest.file_hashes.len(),
+                    revision,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode spawn lens: {e}")))?;
+                let status = MutationReceiptStatus::Committed {
+                    patch_id: None,
+                    frontier: frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: None,
+                };
+                let event = json!({
+                    "operation": OP_LENS_SPAWN,
+                    "frontier": frontier,
+                    "actorId": cert.actor_id,
+                });
+                Ok((val, Some(status), Some(event)))
+            }
+            OP_REMOTE_SYNC => {
+                let req: DaemonRemoteSyncRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid remote sync request: {e}"
+                        ))
+                    })?;
+                for kp in req
+                    .trusted_keys
+                    .iter()
+                    .chain(&req.trusted_cas)
+                    .chain(req.signer_public_key.iter())
+                {
+                    if kp.private_key_b64.is_some() {
+                        return Err(WorkspaceError::invalid_invocation(
+                            "Private key material must never be sent to the per-user service",
+                        ));
+                    }
+                    kp.validate_public()
+                        .map_err(WorkspaceError::invalid_invocation)?;
+                }
+                let external_signer: Option<Arc<dyn crate::remote::RemoteSyncSigner>> =
+                    match (req.signer_public_key, req.signer_callback) {
+                        (Some(public_key), Some(callback)) => Some(Arc::new(
+                            CallbackRemoteSyncSigner::new(&public_key, callback)
+                                .map_err(WorkspaceError::invalid_invocation)?,
+                        )),
+                        (None, None) => None,
+                        _ => {
+                            return Err(WorkspaceError::invalid_invocation(
+                                "Remote sync signerPublicKey and signerCallback must be provided together",
+                            ));
+                        }
+                    };
+                let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+                let lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                let prev_keys = ws.keys.clone();
+                let prev_cas = ws.trusted_cas.clone();
+                for kp in &req.trusted_keys {
+                    if ws
+                        .keys
+                        .get(&kp.actor_id)
+                        .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+                    {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(WorkspaceError::permission_denied(format!(
+                            "Trusted key mismatch for actor '{}'",
+                            kp.actor_id
+                        )));
+                    }
+                    ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
+                }
+                for ca in &req.trusted_cas {
+                    ws.add_trusted_ca(&ca.public_only());
+                }
+                let remote_target = ws
+                    .remotes
+                    .get(&req.remote)
+                    .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
+                let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
+                drop(lock);
+                let stats = match crate::remote::sync_target_with_signing_mode(
+                    ws,
+                    &remote_target,
+                    auth.as_ref(),
+                    &signing_mode,
+                    req.max_retries,
+                ) {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(WorkspaceError::from_legacy_message(err));
+                    }
+                };
+                let (updated_files, preserved_files) = if let Some(ref lens_dir) = req.work_dir {
+                    let (registry, graph, frontier) = ws
+                        .with_snapshot(|ws| {
+                            Ok((
+                                Arc::clone(&ws.registry),
+                                ws.repo.graph.clone(),
+                                ws.repo.frontier_id(),
+                            ))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    ensure_in_place_lens(ws, lens_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    let (updated, preserved) =
+                        sync_human_lens(&registry, &graph, lens_dir, &frontier)
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                    (Some(updated), Some(preserved))
+                } else {
+                    (None, None)
+                };
+                let frontier = ws.repo.frontier_id();
+                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
+                let resp = DaemonRemoteSyncResponse {
+                    frontier: frontier.clone(),
+                    revision,
+                    stats,
+                    updated_files,
+                    preserved_files,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode remote sync: {e}")))?;
+                let receipt_status = MutationReceiptStatus::Committed {
+                    patch_id: None,
+                    frontier: frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: None,
+                };
+                let event = json!({
+                    "operation": OP_REMOTE_SYNC,
+                    "frontier": frontier,
+                    "actorId": verified_actor,
+                });
+                Ok((val, Some(receipt_status), Some(event)))
+            }
+            OP_MCP_TOOL_CALL => {
+                let mut req: McpToolCallRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid mcp.tool_call: {e}"))
+                    })?;
+                bind_and_validate_mcp_caller(&req.name, &mut req.arguments, &ctx.verified_caller)?;
+                enforce_mcp_tool_scope_on_workspace(
+                    ws,
+                    &ctx.verified_caller,
+                    &req.name,
+                    &req.arguments,
+                )?;
+                if ctx.operation_policy.mutates_state {
+                    inject_operation_id(&mut req.arguments, &request.request_id);
+                }
+                let out = ws
+                    .call_tool(&req.name, &req.arguments)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let (receipt_status, event) = if ctx.operation_policy.mutates_state {
+                    let status = receipt_status_from_tool_payload(&out, ws);
+                    let ev = json!({
+                        "operation": OP_MCP_TOOL_CALL,
+                        "tool": req.name,
+                        "frontier": ws.repo.frontier_id(),
+                        "requestId": request.request_id,
+                        "actorId": verified_actor,
+                    });
+                    (Some(status), Some(ev))
+                } else {
+                    (None, None)
+                };
+                Ok((out, receipt_status, event))
+            }
+            OP_MCP_RPC => {
+                let mut rpc_req = request.payload.clone();
+                if rpc_req.get("method").and_then(Value::as_str) == Some("tools/call") {
+                    let params = rpc_req
+                        .get_mut("params")
+                        .and_then(Value::as_object_mut)
+                        .ok_or_else(|| {
+                            WorkspaceError::invalid_invocation(
+                                "mcp.rpc tools/call requires params object",
+                            )
+                        })?;
+                    let tool_name = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            WorkspaceError::invalid_invocation(
+                                "mcp.rpc tools/call requires params.name",
+                            )
+                        })?
+                        .to_owned();
+                    let args_val = params
+                        .entry("arguments".to_owned())
+                        .or_insert_with(|| json!({}));
+                    bind_and_validate_mcp_caller(&tool_name, args_val, &ctx.verified_caller)?;
+                    enforce_mcp_tool_scope_on_workspace(
+                        ws,
+                        &ctx.verified_caller,
+                        &tool_name,
+                        args_val,
+                    )?;
+                    if ctx.operation_policy.mutates_state {
+                        inject_operation_id(args_val, &request.request_id);
+                    }
+                }
+                let tools = ws.get_tool_definitions();
+                let rpc_resp =
+                    handle_json_rpc(&rpc_req, &tools, |name, args| ws.call_tool(name, args));
+                let (receipt_status, event) = if ctx.operation_policy.mutates_state {
+                    let inner_payload = rpc_resp
+                        .pointer("/result/content/0/text")
+                        .and_then(Value::as_str)
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or_else(|| rpc_resp.clone());
+                    let status = if rpc_resp.get("error").is_some() {
+                        MutationReceiptStatus::Failed {
+                            error_code: WorkspaceErrorCode::General,
+                            message: rpc_resp
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("MCP RPC error")
+                                .to_owned(),
+                            retryable: false,
+                        }
+                    } else {
+                        receipt_status_from_tool_payload(&inner_payload, ws)
+                    };
+                    let ev = json!({
+                        "operation": OP_MCP_RPC,
+                        "method": rpc_req.get("method").and_then(Value::as_str).unwrap_or_default(),
+                        "frontier": ws.repo.frontier_id(),
+                        "requestId": request.request_id,
+                        "actorId": verified_actor,
+                    });
+                    (Some(status), Some(ev))
+                } else {
+                    (None, None)
+                };
+                Ok((rpc_resp, receipt_status, event))
+            }
+            OP_SUBSCRIPTION_SUBSCRIBE => {
+                let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                let req: SubscribeRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid subscribe request: {e}"))
+                    })?;
+                let mac_key = (*self
+                    .cursor_mac_key
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))
+                .ok_or_else(|| {
+                    WorkspaceError::service_unavailable("Service cursor MAC key is not initialized")
+                })?;
+                let scope_digest = compute_subscription_scope_digest(
+                    &ctx.store.workspace_id,
+                    verified_actor,
+                    ctx.verified_caller.effective_policy_fingerprint(),
+                    req.module_filter.as_deref(),
+                );
+                let (stream_epoch, earliest, latest) = self.ensure_store_stream_window(&ctx.store);
+                let frontier = ws.repo.frontier_id();
+                let cursor = BoundSubscriptionCursor::issue(
+                    &mac_key,
+                    &ctx.store.workspace_id,
+                    ctx.service_epoch,
+                    &stream_epoch,
+                    verified_actor,
+                    scope_digest,
+                    latest,
+                    frontier.clone(),
+                )?;
+                let cursor_token = cursor.encode_token()?;
+                let resp = SubscribeResponse {
+                    cursor_token,
+                    cursor,
+                    current_frontier: frontier,
+                    earliest_available_seq: earliest,
+                    latest_seq: latest,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode subscribe response: {e}")))?;
+                Ok((val, None, None))
+            }
+            other => Err(WorkspaceError::invalid_invocation(format!(
+                "Unsupported operation '{other}'"
+            ))),
+        }
+    }
+}
+
+impl ServiceIpcHandler for UserServiceHandler {
+    fn resolve_store(
+        &self,
+        binding: &StoreRequestBinding,
+    ) -> WorkspaceResult<CanonicalStoreIdentity> {
+        self.resolve_store_binding(binding)
+    }
+
+    fn classify_operation(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+    ) -> WorkspaceResult<ServerOperationPolicy> {
+        let mut policy = classify_service_operation(store, &request.operation, &request.payload)?;
+        let mcp_tool_and_args = match request.operation.as_str() {
+            OP_MCP_TOOL_CALL => request
+                .payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| (name, request.payload.get("arguments").unwrap_or(&Value::Null))),
+            OP_MCP_RPC
+                if request.payload.get("method").and_then(Value::as_str) == Some("tools/call") =>
+            {
+                request
+                    .payload
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .map(|name| {
+                        (
+                            name,
+                            request
+                                .payload
+                                .pointer("/params/arguments")
+                                .unwrap_or(&Value::Null),
+                        )
+                    })
+            }
+            _ => None,
+        };
+        if let Some((tool, args)) = mcp_tool_and_args {
+            let leased =
+                self.acquire_store_lease(store, LeaseKind::ReadSession, "classify-op", false)?;
+            leased
+                .runtime()
+                .with_workspace(|ws| {
+                    let _lock = ws.lock_current()?;
+                    refine_mcp_operation_policy_with_workspace(ws, tool, args, &mut policy);
+                    Ok(())
+                })
+                .map_err(WorkspaceError::from_legacy_message)?;
+            leased.runtime().refresh_scope(leased.scope());
+        }
+        Ok(policy)
+    }
+
+    fn verify_caller(
+        &self,
+        store: &CanonicalStoreIdentity,
+        credential: &CallerCredential,
+        access: &AgentAccessRequest,
+        method: &str,
+        body: &[u8],
+        clock: &dyn LifecycleClock,
+        replay_window: &NonceReplayWindow,
+    ) -> WorkspaceResult<VerifiedCallerAuthority> {
+        let leased = self.acquire_store_lease(store, LeaseKind::ReadSession, "caller-auth", false)?;
+        let result = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let _lock = ws.lock_current()?;
+                let verified = AgentAuthorizer::verify_caller(
+                    ws,
+                    store,
+                    credential,
+                    access,
+                    method,
+                    body,
+                    clock,
+                    replay_window,
+                );
+                Ok(verified)
+            })
+            .map_err(WorkspaceError::from_legacy_message)?;
+        leased.runtime().refresh_scope(leased.scope());
+        result
+    }
+
+    fn handle_request(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+    ) -> WorkspaceResult<Value> {
+        let mutates = ctx.operation_policy.mutates_state;
+        let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
+        let lease_kind = if mutates {
+            LeaseKind::WriteOperation
+        } else {
+            LeaseKind::ReadSession
+        };
+        let leased = self.acquire_store_lease(
+            &ctx.store,
+            lease_kind,
+            &request.operation,
+            mutates || request.operation != OP_WORKSPACE_CONTEXT,
+        )?;
+
+        if !records_receipt {
+            let result = leased
+                .runtime()
+                .with_workspace(|ws| Ok(self.execute_operation_inner(ctx, request, ws)))
+                .map_err(WorkspaceError::from_legacy_message)?;
+            let (value, _, event_opt) = result?;
+            if let Some(ref ev) = event_opt {
+                self.publish_store_event(&ctx.store, &request.operation, ev);
+            }
+            leased.runtime().refresh_scope(leased.scope());
+            return Ok(value);
+        }
+
+        let payload_digest_sha512 =
+            compute_payload_digest_sha512(&request.operation, &request.payload)?;
+        let expected_patch_digest_sha512 =
+            extract_expected_patch_digest(&request.operation, &request.payload);
+        let receipt_key = ReceiptLookupKey {
+            request_id: request.request_id.clone(),
+            workspace_id: ctx.store.workspace_id.clone(),
+            actor_id: ctx.verified_caller.actor_id().to_owned(),
+            operation: request.operation.clone(),
+            payload_digest_sha512,
+            expected_patch_digest_sha512,
+        };
+        let receipt_store = Self::receipt_store(&ctx.store);
+
+        let admission = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let preflight = preflight_mutating_request_scope(ws, ctx, request);
+                if let Err(err) = preflight {
+                    return Ok(Err(err));
+                }
+                Ok(receipt_store.begin_or_reconcile_with_workspace(
+                    ws,
+                    &receipt_key,
+                    &ctx.service_id,
+                    ctx.service_epoch,
+                    self.clock.as_ref(),
+                ))
+            })
+            .map_err(WorkspaceError::from_legacy_message)??;
+
+        match admission {
+            BeginMutationDecision::AlreadyCompleted {
+                receipt,
+                from_commit_journal,
+            } => {
+                return Ok(reconciled_replay_response(
+                    &request.operation,
+                    &receipt,
+                    from_commit_journal,
+                ));
+            }
+            BeginMutationDecision::AlreadyInFlight { .. } => {
+                return Err(WorkspaceError::conflict(format!(
+                    "Mutating request '{}' is already in flight in the active service epoch",
+                    request.request_id
+                ))
+                .with_next_step("Wait briefly and reconcile via /v1/receipts/reconcile before retrying.")
+                .with_details(json!({
+                    "kind": "duplicate_in_flight",
+                    "requestId": request.request_id,
+                })));
+            }
+            BeginMutationDecision::Admitted { .. } => {}
+        }
+
+        let hook = self
+            .pre_mutation_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = hook {
+            if let Err(err) = cb(&request.operation, &request.request_id) {
+                let _ = receipt_store.record_terminal(
+                    &receipt_key,
+                    &ctx.service_id,
+                    ctx.service_epoch,
+                    MutationReceiptStatus::Failed {
+                        error_code: err.code,
+                        message: err.message().to_owned(),
+                        retryable: err.code == WorkspaceErrorCode::ServiceUnavailable,
+                    },
+                    None,
+                    self.clock.as_ref(),
+                );
+                return Err(err);
+            }
+        }
+
+        let exec_res = leased
+            .runtime()
+            .with_workspace(|ws| Ok(self.execute_operation_inner(ctx, request, ws)))
+            .map_err(WorkspaceError::from_legacy_message)?;
+
+        match exec_res {
+            Ok((value, receipt_status_opt, event_opt)) => {
+                if let Some(status) = receipt_status_opt {
+                    let _ = receipt_store.record_terminal(
+                        &receipt_key,
+                        &ctx.service_id,
+                        ctx.service_epoch,
+                        status,
+                        Some(value.clone()),
+                        self.clock.as_ref(),
+                    );
+                }
+                if let Some(ref ev) = event_opt {
+                    self.publish_store_event(&ctx.store, &request.operation, ev);
+                }
+                leased.runtime().refresh_scope(leased.scope());
+                Ok(value)
+            }
+            Err(err) => {
+                let retryable = matches!(
+                    err.code,
+                    WorkspaceErrorCode::ServiceUnavailable | WorkspaceErrorCode::ResourceLimit
+                );
+                let _ = receipt_store.record_terminal(
+                    &receipt_key,
+                    &ctx.service_id,
+                    ctx.service_epoch,
+                    MutationReceiptStatus::Failed {
+                        error_code: err.code,
+                        message: err.message().to_owned(),
+                        retryable,
+                    },
+                    None,
+                    self.clock.as_ref(),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn reconcile_receipt(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &ReconcileReceiptRequest,
+    ) -> WorkspaceResult<ReconciliationOutcome> {
+        let leased = self.acquire_store_lease(
+            &ctx.store,
+            LeaseKind::ReadSession,
+            "reconcile-receipt",
+            false,
+        )?;
+        let key = ReceiptLookupKey {
+            request_id: request.request.request_id.clone(),
+            workspace_id: ctx.store.workspace_id.clone(),
+            actor_id: ctx.verified_caller.actor_id().to_owned(),
+            operation: request.request.operation.clone(),
+            payload_digest_sha512: request.payload_digest_sha512.clone(),
+            expected_patch_digest_sha512: request.expected_patch_digest_sha512.clone(),
+        };
+        let store = Self::receipt_store(&ctx.store);
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                Ok(store.reconcile_with_workspace(
+                    ws,
+                    &key,
+                    &ctx.service_id,
+                    ctx.service_epoch,
+                    self.clock.as_ref(),
+                ))
+            })
+            .map_err(WorkspaceError::from_legacy_message)?
+    }
+
+    fn resume_subscription(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &ResumeSubscriptionRequest,
+        cursor_mac_key: &[u8; 32],
+    ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        let cursor = BoundSubscriptionCursor::decode_token(&request.cursor_token)?;
+        let leased = self.acquire_store_lease(
+            &ctx.store,
+            LeaseKind::Subscription,
+            "resume-subscription",
+            false,
+        )?;
+        let actor_id = ctx.verified_caller.actor_id();
+        let current_frontier = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let _lock = ws.lock_current()?;
+                Ok(ws.repo.frontier_id())
+            })
+            .map_err(WorkspaceError::from_legacy_message)?;
+
+        let current_scope_digest = compute_subscription_scope_digest(
+            &ctx.store.workspace_id,
+            actor_id,
+            ctx.verified_caller.effective_policy_fingerprint(),
+            request.module_filter.as_deref(),
+        );
+
+        let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = streams
+            .entry(store_key)
+            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+
+        let resume_ctx = CursorResumeContext {
+            mac_key: cursor_mac_key,
+            workspace_id: &ctx.store.workspace_id,
+            service_epoch: ctx.service_epoch,
+            stream_epoch: &stream.stream_epoch,
+            authenticated_actor_id: actor_id,
+            current_scope_digest_sha256: &current_scope_digest,
+            current_frontier,
+        };
+
+        match plan_bound_cursor_resume(&cursor, &resume_ctx, &stream.buffer)? {
+            CursorResumeDecision::Replay {
+                events,
+                next_cursor,
+            } => {
+                let next_cursor_token = next_cursor.encode_token()?;
+                Ok(ResumeSubscriptionResponse::Replay {
+                    events,
+                    next_cursor_token,
+                    next_cursor,
+                })
+            }
+            CursorResumeDecision::ResetRequired {
+                reason,
+                current_frontier,
+                earliest_available_seq,
+                latest_seq,
+                fresh_cursor,
+            } => {
+                let fresh_cursor_token = fresh_cursor.encode_token()?;
+                Ok(ResumeSubscriptionResponse::ResetRequired {
+                    reason,
+                    current_frontier,
+                    earliest_available_seq,
+                    latest_seq,
+                    fresh_cursor_token,
+                    fresh_cursor,
+                })
+            }
+        }
+    }
+}
+
+fn preflight_mutating_request_scope(
+    ws: &KetWorkspaceServer,
+    ctx: &AuthenticatedRequestContext,
+    request: &BoundServiceRequest<Value>,
+) -> WorkspaceResult<()> {
+    match request.operation.as_str() {
+        OP_MCP_TOOL_CALL => {
+            let mut req: McpToolCallRequest =
+                serde_json::from_value(request.payload.clone()).map_err(|e| {
+                    WorkspaceError::invalid_invocation(format!("Invalid mcp.tool_call: {e}"))
+                })?;
+            bind_and_validate_mcp_caller(&req.name, &mut req.arguments, &ctx.verified_caller)?;
+            enforce_mcp_tool_scope_on_workspace(
+                ws,
+                &ctx.verified_caller,
+                &req.name,
+                &req.arguments,
+            )
+        }
+        OP_MCP_RPC => {
+            let mut rpc_req = request.payload.clone();
+            if rpc_req.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let params = rpc_req
+                    .get_mut("params")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| {
+                        WorkspaceError::invalid_invocation(
+                            "mcp.rpc tools/call requires params object",
+                        )
+                    })?;
+                let tool_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        WorkspaceError::invalid_invocation(
+                            "mcp.rpc tools/call requires params.name",
+                        )
+                    })?
+                    .to_owned();
+                let args_val = params
+                    .entry("arguments".to_owned())
+                    .or_insert_with(|| json!({}));
+                bind_and_validate_mcp_caller(&tool_name, args_val, &ctx.verified_caller)?;
+                enforce_mcp_tool_scope_on_workspace(ws, &ctx.verified_caller, &tool_name, args_val)?;
+            }
+            Ok(())
+        }
+        OP_LENS_LAND_SUBMIT => {
+            let req: LandSubmitRequest =
+                serde_json::from_value(request.payload.clone()).map_err(|e| {
+                    WorkspaceError::invalid_invocation(format!("Invalid land submit request: {e}"))
+                })?;
+            if req.patch.author != ctx.verified_caller.actor_id() {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Patch author '{}' does not match authenticated caller '{}'",
+                    req.patch.author,
+                    ctx.verified_caller.actor_id()
+                )));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn inject_operation_id(args: &mut Value, request_id: &str) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let meta = obj.entry("metadata").or_insert_with(|| json!({}));
+    if let Some(map) = meta.as_object_mut() {
+        map.entry(OPERATION_ID_METADATA_KEY.to_owned())
+            .or_insert_with(|| json!(request_id));
+    }
+}
+
+fn extract_expected_patch_digest(operation: &str, payload: &Value) -> Option<String> {
+    if operation != OP_LENS_LAND_SUBMIT {
+        return None;
+    }
+    let patch_val = payload.get("patch")?;
+    let patch: ket_core::CausalPatch = serde_json::from_value(patch_val.clone()).ok()?;
+    ket_crypto::patch_digest_sha512(&patch).ok()
+}
+
+fn receipt_status_from_lens_outcome(
+    outcome: &LensPatchOutcome,
+    ws: &KetWorkspaceServer,
+) -> MutationReceiptStatus {
+    match outcome {
+        LensPatchOutcome::Landed { patch_id, frontier } => {
+            let log_index = ws
+                .log
+                .entries
+                .try_as_slice()
+                .ok()
+                .and_then(|entries| entries.iter().position(|e| e.patch.id == *patch_id));
+            MutationReceiptStatus::Committed {
+                patch_id: Some(patch_id.clone()),
+                frontier: frontier.clone(),
+                log_index,
+                patch_digest_sha512: None,
+            }
+        }
+        LensPatchOutcome::NoOp { frontier } => MutationReceiptStatus::Committed {
+            patch_id: None,
+            frontier: frontier.clone(),
+            log_index: None,
+            patch_digest_sha512: None,
+        },
+        LensPatchOutcome::Superposition {
+            patch_id,
+            frontier,
+            superpositions,
+        } => {
+            let node_id = superpositions
+                .first()
+                .map_or_else(String::new, |s| s.node_id.clone());
+            MutationReceiptStatus::Superposition {
+                patch_id: patch_id.clone(),
+                node_id,
+                frontier: frontier.clone(),
+            }
+        }
+        LensPatchOutcome::CausalConflict { .. }
+        | LensPatchOutcome::StructuralConflict { .. }
+        | LensPatchOutcome::VerificationFailed { .. } => MutationReceiptStatus::Failed {
+            error_code: WorkspaceErrorCode::Conflict,
+            message: "Lens landing did not commit cleanly".to_owned(),
+            retryable: false,
+        },
+    }
+}
+
+fn receipt_status_from_tool_payload(
+    payload: &Value,
+    ws: &KetWorkspaceServer,
+) -> MutationReceiptStatus {
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    let frontier = payload
+        .get("frontier")
+        .and_then(Value::as_str)
+        .map_or_else(|| ws.repo.frontier_id(), str::to_owned);
+    let patch_id = payload
+        .get("patchId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let status = payload
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    if !ok {
+        let message = payload
+            .get("error")
+            .or_else(|| payload.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("Tool execution failed")
+            .to_owned();
+        return MutationReceiptStatus::Failed {
+            error_code: WorkspaceErrorCode::General,
+            message,
+            retryable: false,
+        };
+    }
+
+    match status {
+        "superposition" => MutationReceiptStatus::Superposition {
+            patch_id: patch_id.unwrap_or_default(),
+            node_id: payload
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            frontier,
+        },
+        "queued" => MutationReceiptStatus::Queued {
+            patch_id: patch_id.unwrap_or_default(),
+            frontier,
+        },
+        "quarantined" => MutationReceiptStatus::Quarantined {
+            patch_id: patch_id.unwrap_or_default(),
+            reason: payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("quarantined")
+                .to_owned(),
+            frontier,
+        },
+        _ => MutationReceiptStatus::Committed {
+            patch_id,
+            frontier,
+            log_index: None,
+            patch_digest_sha512: None,
+        },
+    }
+}
+
+fn reconciled_replay_response(
+    operation: &str,
+    receipt: &MutationReceipt,
+    from_commit_journal: bool,
+) -> Value {
+    if let Some(ref outcome) = receipt.outcome_json {
+        return outcome.clone();
+    }
+    if operation == OP_LENS_LAND_SUBMIT {
+        if let MutationReceiptStatus::Committed {
+            patch_id: Some(ref pid),
+            ref frontier,
+            ..
+        } = receipt.status
+        {
+            return serde_json::to_value(LensPatchOutcome::Landed {
+                patch_id: pid.clone(),
+                frontier: frontier.clone(),
+            })
+            .unwrap_or_else(|_| json!({ "ok": true }));
+        }
+    }
+    json!({
+        "ok": true,
+        "reconciled": true,
+        "fromCommitJournal": from_commit_journal,
+        "requestId": receipt.request_id,
+        "status": receipt.status,
+    })
+}
+
+/// Default replay buffer capacity per store inside the per-user service.
+pub const DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY: usize = DEFAULT_EVENT_REPLAY_CAPACITY;
