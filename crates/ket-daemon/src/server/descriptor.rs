@@ -108,7 +108,7 @@ impl DaemonClient {
         let lock = open_lock(&dir)?;
         let deadline = std::time::Instant::now() + Duration::from_millis(250);
         let bytes = loop {
-            match lock.try_lock() {
+            match lock.try_lock_shared() {
                 Ok(()) => return Ok(None),
                 Err(TryLockError::WouldBlock) => {}
                 Err(e) => return Err(e.to_string()),
