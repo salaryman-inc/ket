@@ -3,8 +3,8 @@ use super::reads::{
     DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use super::{
-    digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
-    LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
+    compute_lens_drift, digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
+    LensDriftReport, LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
 };
 use crate::workspace::candidate::{
     attach_preview_store_if_needed, open_preview_chunk_store, CandidateFingerprint,
@@ -680,6 +680,8 @@ pub struct LensCheckReport {
     pub frontier: FrontierId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_base: Option<FrontierId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<LensDriftReport>,
     pub clean: bool,
     pub files: Vec<String>,
     pub verification: VerificationResult,
@@ -2442,6 +2444,7 @@ pub fn dry_check_human_lens_with_options(
         }
         if policy_denial.is_some() {
             return Ok(LensCheckReport {
+                drift: None,
                 ok: false,
                 status: Some("security_rejected".to_string()),
                 dry_run: true,
@@ -2499,6 +2502,7 @@ pub fn dry_check_human_lens_with_options(
             checked_against_frontier: against_frontier,
             frontier,
             working_base: None,
+            drift: None,
             clean: true,
             files: Vec::new(),
             verification,
@@ -2515,6 +2519,7 @@ pub fn dry_check_human_lens_with_options(
     }
 
     let manifest = LocalLensManifest::load(work_dir)?;
+    let drift = Some(compute_lens_drift(&manifest, &frontier, false));
     let reads_log = load_lens_reads(work_dir)?;
     let working_base = Some(manifest.base_frontier.clone());
     let effective_actor = options
@@ -2578,6 +2583,7 @@ pub fn dry_check_human_lens_with_options(
             )?;
             let status = super::super::deps::diagnostic(&verification.type_errors);
             return Ok(LensCheckReport {
+                drift,
                 ok: verification.ok,
                 status,
                 dry_run: true,
@@ -2678,6 +2684,7 @@ pub fn dry_check_human_lens_with_options(
             )
             .ok();
         return Ok(LensCheckReport {
+            drift,
             ok: verification.ok,
             status,
             dry_run: true,
@@ -2704,6 +2711,7 @@ pub fn dry_check_human_lens_with_options(
             server.preflight_lens_actor(actor, effective_cert.as_ref(), &target_track)
         {
             return Ok(LensCheckReport {
+                drift,
                 ok: false,
                 status: Some("security_rejected".to_string()),
                 dry_run: true,
@@ -2780,6 +2788,7 @@ pub fn dry_check_human_lens_with_options(
             && active_superpositions.is_empty()
             && active_causal_conflicts.is_empty();
         return Ok(LensCheckReport {
+            drift,
             ok,
             status,
             dry_run: true,
@@ -2843,6 +2852,7 @@ pub fn dry_check_human_lens_with_options(
                 &dry_repo,
             ) {
                 return Ok(LensCheckReport {
+                    drift,
                     ok: false,
                     status: Some("security_rejected".to_string()),
                     dry_run: true,
@@ -3018,6 +3028,7 @@ pub fn dry_check_human_lens_with_options(
         checked_against_frontier: true,
         frontier: live_frontier,
         working_base,
+        drift,
         clean: processed.is_empty(),
         files: processed,
         verification: combined_verification,

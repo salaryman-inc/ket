@@ -2865,10 +2865,10 @@ impl Dispatcher {
     /// Execute dry-run `ket_check` with compiler/witness verification completely outside
     /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
     pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
-        self.check_timed(args).await.map(|(val, _)| val)
+        self.check_timed(args, true).await.map(|(val, _)| val)
     }
 
-    async fn check_timed(self: &Arc<Self>, args: Value) -> Result<(Value, PhaseTimings), String> {
+    async fn check_timed(self: &Arc<Self>, args: Value, ui_preview: bool) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
         let active = self.ensure_active().await?;
         let mut timings = PhaseTimings::default();
@@ -2887,7 +2887,11 @@ impl Dispatcher {
                 t.storage_us += pub_us;
             }
             let p_start = Instant::now();
-            let prep = ws.prepare_check_locked(&args)?;
+            let prep = if ui_preview {
+                ws.prepare_ui_check_locked(&args)?
+            } else {
+                ws.prepare_check_locked(&args)?
+            };
             t.preparation_us += PhaseTimings::elapsed_us(p_start);
             Ok::<_, String>((prep, t))
         })
@@ -3431,7 +3435,7 @@ impl Dispatcher {
                 ));
             }
             let args = req["params"]["arguments"].clone();
-            let (check_result, mut timings) = match self.check_timed(args).await {
+            let (check_result, mut timings) = match self.check_timed(args, false).await {
                 Ok((val, t)) => (Ok(val), t),
                 Err(err) => (Err(err), PhaseTimings::default()),
             };

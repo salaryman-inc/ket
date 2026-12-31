@@ -524,6 +524,10 @@ pub(crate) struct RemoteSyncAnchor {
     pub(crate) audit: Vec<String>,
     pub(crate) excision_epoch: u64,
     pub(crate) latest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frontier: Option<FrontierId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) synced_at_unix: Option<u64>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -3327,11 +3331,23 @@ impl KetWorkspaceServer {
     /// Prepare a dry-run `ket_check` under the workspace lock, returning either an immediate
     /// response or a [`DetachedCheckJob`] that executes compiler/witness checks without locks.
     pub fn prepare_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        self.prepare_candidate_check_locked(args, false)
+    }
+
+    /// Preview a web review resolution using the same unsigned patch as the signing endpoint.
+    pub fn prepare_ui_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        let resolving = args["nodeId"].as_str().is_some_and(|id| {
+            self.repo.active_superpositions.iter().any(|sup| sup.node_id == id)
+        });
+        self.prepare_candidate_check_locked(args, resolving)
+    }
+
+    fn prepare_candidate_check_locked(&mut self, args: &Value, resolving: bool) -> Result<PreparedCheck, String> {
         if !check::has_edit_payload(args) {
             return self.prepare_on_demand_check_locked(args);
         }
         check::reject_on_demand_flags_in_edit_mode(args)?;
-        let prepared = match self.prepare_mcp_edit_candidate(
+        let mut prepared = match self.prepare_mcp_edit_candidate(
             "ket_check",
             args,
             candidate::McpEditPlanMode::Check,
@@ -3342,6 +3358,19 @@ impl KetWorkspaceServer {
             candidate::McpEditPlanOutcome::Ready(prepared) => *prepared,
         };
         let live_frontier = self.repo.frontier_id();
+        if resolving {
+            let mut request = args.clone();
+            request["prepareOnly"] = json!(true);
+            let mut resolution = self.call_tool_locked("ket_resolve", &request)?;
+            if resolution["ok"] != true {
+                resolution["dryRun"] = json!(true);
+                return Ok(PreparedCheck::Immediate(resolution));
+            }
+            prepared.patch = serde_json::from_value(resolution["unsignedPatch"].take())
+                .map_err(|e| format!("Invalid resolution preview: {e}"))?;
+            resolution["targetTrack"].as_str()
+                .ok_or("Missing resolution track")?.clone_into(&mut prepared.target_track);
+        }
         let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
         let mut dry_repo = self.clone_speculative_repo_without_stale_pending();
         if prepared.patch.base_frontier != live_frontier {
@@ -7012,6 +7041,8 @@ impl KetWorkspaceServer {
         audit: Vec<String>,
         excision_epoch: u64,
         latest: String,
+        frontier: Option<FrontierId>,
+        synced_at_unix: Option<u64>,
     ) {
         self.remote_sync_anchors.insert(
             remote_key.to_string(),
@@ -7019,6 +7050,8 @@ impl KetWorkspaceServer {
                 audit,
                 excision_epoch,
                 latest,
+                frontier,
+                synced_at_unix,
             },
         );
     }
@@ -12373,6 +12406,7 @@ pub use identity::InitKeyMode;
 pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
+    compute_lens_drift, compute_remote_freshness,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     dry_check_human_lens_with_options,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
@@ -12384,13 +12418,14 @@ pub use lens::{
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
     ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
-    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
-    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
-    LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, NodeChangeProvenance, PreservedBase, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
-    DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION,
-    MAX_PER_FILE_READ_ENTRIES,
+    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
+    LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
+    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
+    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
+    PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
+    LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
 };
 
 pub fn init_ket_workspace(
