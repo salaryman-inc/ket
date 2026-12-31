@@ -1,8 +1,19 @@
-# Authenticated Per-User Service IPC & Ownership Contract (`#410` Foundation for `#408` / `#409`)
+# Optional per-user service and authenticated local IPC
 
 This document specifies the reusable authenticated local IPC, ownership fencing, server-side operation policy, independent human/agent authorization, durable reconciliation receipt, and bound subscription cursor primitives implemented in `ket_daemon::service_ipc` (`crates/ket-daemon/src/service_ipc.rs` and submodules).
 
-This foundation is intentionally decoupled from `#407` (`ket-workspace-host` multi-repository registry) and `#408` (replacing legacy per-repository daemons with the optional per-user service). Default standalone CLI execution and existing `KetHttpDaemon` / `DaemonClient` entrypoints remain unchanged until `#408` and `#409` wire them in.
+Ket runs standalone by default. Enabling the service changes local execution for the current OS user across repositories. The service uses the [workspace host](workspace-host.md) to register clones and discover stores on first access. It does not scan drives. Idle repositories can unload while the process continues running.
+
+## Operating the service
+
+Run `ket service enable` to save the user preference and start the service. Check `ket service status` for readiness and `ket service stores` for registered repositories. Use `ket service logs` for startup diagnostics. If enable fails, check the saved preference before retrying. Run `ket service disable` to return to standalone execution.
+
+- `ket service stop` drains work and stops the process. It **keeps service mode enabled**. Workspace requests fail while the process is stopped. Use `ket service start` to resume.
+- `ket service restart` starts a new ownership epoch. Reconcile uncertain mutations with their original request IDs before retrying.
+- `ket service disable` releases ownership and restores embedded execution. If the service is unreachable while another process still holds the ownership lock, inspect status and logs before trying again.
+- For an isolated state directory, set `KET_SERVICE_STATE_DIR` to the same absolute path for the service and its clients. Otherwise Ket uses `$KET_HOME/service` or the user's `.ket/service` directory.
+
+**Current coverage.** Enabled mode supports clone registration, checks, landings and supported MCP tool calls. Commands such as `diff`, `log`, `watch` and `gc` can be unavailable in this mode. Disable the service first if your workflow needs standalone commands. Broader command coverage and MCP resource notifications are tracked in [#411](https://github.com/salaryman-inc/ket/issues/411). OS login supervision and managed upgrades are tracked in [#409](https://github.com/salaryman-inc/ket/issues/409).
 
 ## 1. Single Per-User Loopback Endpoint Architecture
 
@@ -59,7 +70,7 @@ All lock files are opened with `O_CREAT | O_RDWR` (never unlinked) and inspected
 
 ## 4. Integration Contract for `#408` (Per-User Service) and `#409` (Lifecycle / Upgrades)
 
-When `#408` implements the optional per-user service on top of `#407`'s multi-repository registry (`ket-workspace-host`):
+The runtime in `ket_daemon::user_service` implements this contract using `ket-workspace-host`. The upgrade and uninstall requirements apply to future OS service integration.
 
 1. **Implement `ServiceIpcHandler`:**
    - `resolve_store(binding: &StoreRequestBinding)`: use `binding.store_root`, `binding.workspace_id`, and optional `binding.store_fingerprint` to look up or lazily register the canonical store in `#407`'s registry on first access without scanning the filesystem. Distinguishes separate clones sharing one genesis `workspace_id` by canonical path / `store_fingerprint`.
@@ -70,7 +81,7 @@ When `#408` implements the optional per-user service on top of `#407`'s multi-re
    - `resume_subscription(ctx, req, cursor_mac_key)`: decode `BoundSubscriptionCursor::decode_token(&req.cursor_token)`, compute `compute_subscription_scope_digest` from `ctx.verified_caller.effective_policy_fingerprint()`, and call `plan_bound_cursor_resume` against the store's `EventReplayBuffer`.
 2. **Start, drain, and fence the service:**
    - Construct `ServiceIpcServer::start(per_user_state_dir, 0, service_offer, clock, handler)`.
-   - On `ket service enable`: call `OwnershipCoordinator::begin_enable_handoff`, launch `ket-daemon`, and verify readiness via `connect_or_select_backend(..., ServiceModePolicy::Enabled, ...)` before reporting success.
+   - On `ket service enable`: call `OwnershipCoordinator::begin_enable_handoff`, launch the background service, and verify readiness via `connect_or_select_backend(..., ServiceModePolicy::Enabled, ...)` before reporting success.
    - On `ket service stop`: call `ServiceIpcServer::stop_intentionally(wait_policy)` (drains in-flight mutations with bounded wait and records `IntentionallyStopped` while `ServiceModePolicy::Enabled` remains active).
    - On `ket service disable` / `uninstall`: call `ServiceIpcServer::disable_and_release(wait_policy)` (fences mutations, waits up to `handoff_drain_timeout`, stops listener, and restores `OwnershipPhase::Standalone`).
    - On `#409` upgrade / `ket service restart`: call `begin_drain(DrainReason::Upgrade { target_software_version }, wait_policy)` to fence and drain in-flight mutations within the bound before switching binaries; clients reconnect via `connect_or_select_backend`, reconcile via `/v1/receipts/reconcile`, and resume cursors via `/v1/subscriptions/resume` (`CursorResetReason::EpochRolledOver`).
