@@ -19,9 +19,10 @@ pub use reports::{
 };
 
 use crate::cache::{
-    config_and_asset_digest, hash_suite_spec, sandbox_policy_is_cacheable, suite_subgraph_nodes,
-    verifier_fingerprint_for_suite, CachedVerificationPayload, DeterminismTier, VerificationCache,
-    VerificationCacheKey,
+    config_and_asset_digest_checked, hash_suite_spec, sandbox_policy_bypass_reason,
+    subgraph_nondeterminism_reason, suite_subgraph_nodes, verifier_fingerprint_for_suite_checked,
+    CacheLookupResult, CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy,
+    VerificationCache, VerificationCacheKey,
 };
 use crate::probes::{
     execute_behavioral_probe, execute_behavioral_probe_for_landing, BehavioralProbeConfig,
@@ -33,7 +34,8 @@ use crate::{
 };
 use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
-    render_node_body, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
+    render_node_body, CheckDeterminismClass, EvidenceDecision, EvidenceOutcome, EvidenceReason,
+    NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
 };
 use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
@@ -63,6 +65,12 @@ pub struct TestPolicy {
     )]
     pub behavioral_probes: Vec<BehavioralProbeConfig>,
     pub timeout_seconds: Option<u64>,
+    #[serde(
+        default,
+        alias = "non_determinism_policy",
+        skip_serializing_if = "NonDeterminismPolicy::is_default"
+    )]
+    pub non_determinism_policy: NonDeterminismPolicy,
 }
 
 impl TestPolicy {
@@ -508,11 +516,17 @@ fn suite_cache_key_if_deterministic(
     suite: &Suite,
     code: &str,
     policy: &SandboxPolicy,
-) -> Option<VerificationCacheKey> {
-    let cache = cache?;
-    if !sandbox_policy_is_cacheable(policy) {
+) -> Result<VerificationCacheKey, (CheckDeterminismClass, EvidenceReason)> {
+    let Some(cache) = cache else {
+        let (class, reason) = sandbox_policy_bypass_reason(policy).unwrap_or((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        ));
+        return Err((class, reason));
+    };
+    if let Some((class, reason)) = sandbox_policy_bypass_reason(policy) {
         cache.record_bypass();
-        return None;
+        return Err((class, reason));
     }
     let subgraph = suite_subgraph_nodes(
         graph,
@@ -522,20 +536,27 @@ fn suite_cache_key_if_deterministic(
         code,
         &suite.witness.target_nodes,
     );
-    if graph.has_effect_in_subgraph(&subgraph, &EdgeKind::EffectNet) {
+    if let Some((class, reason)) = subgraph_nondeterminism_reason(graph, &subgraph) {
         cache.record_bypass();
-        return None;
+        return Err((class, reason));
     }
     let tier = DeterminismTier::DeterministicUnit;
     let salt = Some(cache.effective_salt_for_policy(policy));
-    Some(VerificationCacheKey {
-        verifier_fingerprint: verifier_fingerprint_for_suite(
-            runner,
-            cmd,
-            graph,
-            tier,
-            salt.as_deref(),
-        ),
+    let verifier_fingerprint =
+        verifier_fingerprint_for_suite_checked(runner, cmd, graph, tier, salt.as_deref(), policy)
+            .map_err(|reason| {
+                cache.record_bypass();
+                (CheckDeterminismClass::EnvironmentDependent, reason)
+            })?;
+    let config_and_asset_digest =
+        config_and_asset_digest_checked(graph, SUITE_CONFIG_MARKERS, Some(&suite.node)).map_err(
+            |reason| {
+                cache.record_bypass();
+                (CheckDeterminismClass::EnvironmentDependent, reason)
+            },
+        )?;
+    Ok(VerificationCacheKey {
+        verifier_fingerprint,
         witness_or_suite_hash: hash_suite_spec(
             runner,
             cmd,
@@ -546,11 +567,7 @@ fn suite_cache_key_if_deterministic(
             code,
         ),
         transitive_subgraph_digest: graph.subgraph_digest(&subgraph),
-        config_and_asset_digest: config_and_asset_digest(
-            graph,
-            SUITE_CONFIG_MARKERS,
-            Some(&suite.node),
-        ),
+        config_and_asset_digest,
     })
 }
 
@@ -567,7 +584,8 @@ fn run_simple_suite_cached(
     result: &mut VerificationResult,
 ) -> Result<WitnessResult, String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let key = suite_cache_key_if_deterministic(
+    let check_id = suite.witness.id.clone();
+    let key_res = suite_cache_key_if_deterministic(
         cache,
         runner,
         cmd,
@@ -577,18 +595,88 @@ fn run_simple_suite_cached(
         &suite.witness.code,
         policy,
     );
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
-        if let Some(CachedVerificationPayload::SuiteWitness { result: cached }) = c.get(k, tier) {
-            result.timings.cache_hits += 1;
-            return Ok(cached);
-        }
-        result.timings.cache_misses += 1;
-    }
+    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
+        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
+            CacheLookupResult::Hit(payload) => {
+                if let CachedVerificationPayload::SuiteWitness { result: cached } = *payload {
+                    result.timings.cache_hits += 1;
+                    result.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if cached.passed {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok(cached);
+                }
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+            CacheLookupResult::Corrupt => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
+            }
+            CacheLookupResult::Expired => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
+            }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
+        (None, Ok(_)) => (
+            None,
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceOutcome::Bypassed,
+            EvidenceReason::CacheDisabled,
+        ),
+    };
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
     let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+    result.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
+    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
         c.put(
             k,
             tier,
@@ -614,7 +702,8 @@ fn run_report_suite_cached(
     result: &mut VerificationResult,
 ) -> Result<(Result<SuiteReport, SuiteReportError>, Option<ket_core::SandboxTelemetry>), String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let key = suite_cache_key_if_deterministic(
+    let check_id = suite.witness.id.clone();
+    let key_res = suite_cache_key_if_deterministic(
         cache,
         runner,
         cmd,
@@ -624,21 +713,97 @@ fn run_report_suite_cached(
         code,
         policy,
     );
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
-        if let Some(CachedVerificationPayload::SuitePerCaseReport { report, telemetry }) =
-            c.get(k, tier)
-        {
-            result.timings.cache_hits += 1;
-            return Ok((report, telemetry));
-        }
-        result.timings.cache_misses += 1;
-    }
+    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
+        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
+            CacheLookupResult::Hit(payload) => {
+                if let CachedVerificationPayload::SuitePerCaseReport { report, telemetry } =
+                    *payload
+                {
+                    result.timings.cache_hits += 1;
+                    let positive = report.as_ref().is_ok_and(|rep| {
+                        rep.suite_errors.is_empty()
+                            && rep.cases.iter().all(|c| {
+                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
+                            })
+                    });
+                    result.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if positive {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok((report, telemetry));
+                }
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+            CacheLookupResult::Corrupt => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
+            }
+            CacheLookupResult::Expired => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
+            }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
+        (None, Ok(_)) => (
+            None,
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceOutcome::Bypassed,
+            EvidenceReason::CacheDisabled,
+        ),
+    };
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
     let (report, telemetry) =
         runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+    result.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
+    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
         c.put(
             k,
             tier,
@@ -1507,7 +1672,7 @@ impl TestPolicy {
             .iter()
             .filter(|p| p.requires_on_integrate(target_track))
         {
-            let (check, cache_hit) = execute_behavioral_probe(
+            let (check, decision) = crate::probes::execute_behavioral_probe_detailed(
                 &workspace.root,
                 graph,
                 probe,
@@ -1516,11 +1681,16 @@ impl TestPolicy {
                 cache,
                 false,
             )?;
-            if cache_hit {
-                result.timings.cache_hits += 1;
-            } else if cache.is_some() && probe.allow_cache && probe.seed.is_some() {
-                result.timings.cache_misses += 1;
+            match decision.outcome {
+                EvidenceOutcome::Reused => {
+                    result.timings.cache_hits += 1;
+                }
+                EvidenceOutcome::Recomputed => {
+                    result.timings.cache_misses += 1;
+                }
+                _ => {}
             }
+            result.timings.evidence.record(decision);
             result.ok &= check.passed;
             result.witness_results.push(check);
             if !result.ok {

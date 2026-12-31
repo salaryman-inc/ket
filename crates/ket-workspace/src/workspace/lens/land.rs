@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Compact summary of one competing variant inside a [`SuperpositionDetail`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,6 +558,8 @@ pub struct LensLandReport {
     pub verification_failures: Vec<VerificationFailureDetail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateFingerprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ket_core::VerificationEvidenceSummary>,
 }
 
 fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
@@ -1900,6 +1902,720 @@ pub fn reconcile_lens_submission(
     server.inspect_submission(&resolved_actor, &resolved_op, None)
 }
 
+/// Prepared landing batch planned by an authoritative workspace owner so the CLI
+/// can verify and sign patches locally without opening a second workspace instance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedLandBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_frontier: Option<FrontierId>,
+    pub ops: Vec<GraphOp>,
+    pub assumes: Vec<Assumption>,
+    pub read_deps: Vec<NodeId>,
+    pub read_dep_only_nodes: BTreeSet<NodeId>,
+    pub static_assumed_nodes: BTreeSet<NodeId>,
+    pub batch_node_ids: Vec<NodeId>,
+    #[serde(default)]
+    pub base_symbols: BTreeMap<NodeId, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_reconciled: Option<LensPatchOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_patch: Option<CausalPatch>,
+}
+
+/// Request payload for `POST /api/lens/land/prepare`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLandPrepareRequest {
+    pub work_dir: PathBuf,
+    pub actor_id: String,
+    pub intent: String,
+    pub correlation: ket_core::PatchCorrelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track: Option<String>,
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// Response payload for `POST /api/lens/land/prepare`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLandPrepareResponse {
+    pub expected_revision: String,
+    pub live_frontier: FrontierId,
+    pub current: bool,
+    pub has_preserved_bases: bool,
+    pub correlation: ket_core::PatchCorrelation,
+    pub processed: Vec<String>,
+    pub accepted: BTreeMap<String, String>,
+    pub submitted: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CandidateFingerprint>,
+    pub batches: Vec<PreparedLandBatch>,
+}
+
+/// Request payload for `POST /api/lens/land/patch` (used for multi-batch landings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLandPatchRequest {
+    pub actor_id: String,
+    pub intent: String,
+    pub correlation: ket_core::PatchCorrelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_frontier: Option<FrontierId>,
+    pub assumes: Vec<Assumption>,
+    pub ops: Vec<GraphOp>,
+    pub read_deps: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track: Option<String>,
+}
+
+/// Request payload for `POST /api/lens/land/clean-resolution`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCleanResolutionRequest {
+    pub outcome: LensPatchOutcome,
+    pub actor_id: String,
+    pub correlation: ket_core::PatchCorrelation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
+}
+
+/// Candidate clean auto-resolution prepared by the daemon for client verification and signing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCleanResolutionCandidate {
+    pub request: serde_json::Value,
+    pub unsigned_patch: CausalPatch,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_intent: Option<String>,
+    pub expected_contract: ket_core::Contract,
+    pub expected_track: String,
+    pub expected_workspace: String,
+    pub expected_frontier: FrontierId,
+    pub source_merge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_assumes: Option<Vec<Assumption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_edges: Option<Vec<ket_core::Edge>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_symbol_spans: Option<Option<Vec<ket_core::SymbolSpanRef>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_path: Option<String>,
+}
+
+/// Response payload for `POST /api/lens/land/clean-resolution`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonCleanResolutionResponse {
+    pub outcome: LensPatchOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<DaemonCleanResolutionCandidate>,
+}
+
+/// Request payload for `POST /api/lens/land/reconcile`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLandReconcileRequest {
+    pub work_dir: PathBuf,
+    pub processed: Vec<String>,
+    pub accepted: BTreeMap<String, String>,
+    pub landed_nodes: BTreeSet<NodeId>,
+    pub clear_reads: bool,
+}
+
+/// Response payload for `POST /api/lens/land/reconcile`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLandReconcileResponse {
+    pub frontier: FrontierId,
+    pub revision: String,
+}
+
+/// Enrich causal conflict details with precomputed base-frontier symbol names and source tags.
+pub fn enrich_causal_conflicts_from_symbols(
+    conflicts: &mut [CausalConflictDetail],
+    read_dep_only_nodes: &BTreeSet<NodeId>,
+    static_assumed_nodes: &BTreeSet<NodeId>,
+    base_symbols: &BTreeMap<NodeId, String>,
+) {
+    for c in conflicts {
+        if c.symbol.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                c.symbol = base_symbols.get(id).cloned();
+            }
+        }
+        if c.source.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                if read_dep_only_nodes.contains(id) {
+                    c.source = Some("read_dep".to_owned());
+                } else if static_assumed_nodes.contains(id) {
+                    c.source = Some("static_assumption".to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Plan lens edits and build the first unsigned patch on an authoritative workspace owner
+/// so a CLI client can verify and sign locally without opening a second workspace.
+pub fn prepare_lens_land(
+    server: &mut KetWorkspaceServer,
+    req: &DaemonLandPrepareRequest,
+) -> Result<DaemonLandPrepareResponse, String> {
+    let work_dir = &req.work_dir;
+    super::ensure_in_place_lens(server, work_dir)?;
+    let manifest = LocalLensManifest::load(work_dir)?;
+    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    if manifest.metadata.contains_key("privateRevision") {
+        return Err("Use ket private-lens checkpoint or integrate for private work".into());
+    }
+    let correlation = manifest.patch_correlation(req.correlation.clone())?;
+    let changed_paths = manifest.changed_paths(work_dir)?;
+    let reads_log = load_lens_reads(work_dir)?;
+    let input_fingerprint = compute_lens_submission_fingerprint(
+        &req.actor_id,
+        &manifest.base_frontier,
+        &req.intent,
+        correlation.goal_id.as_deref(),
+        correlation.session_id.as_deref(),
+        &changed_paths,
+    );
+    let existing_pending = load_pending_lens_submission(work_dir)?;
+    let operation_id = if let Some(ref explicit) = req.operation_id {
+        validate_operation_id(explicit)?;
+        explicit.clone()
+    } else if let Some(ref prev) = existing_pending {
+        if prev.actor_id == req.actor_id
+            && prev.base_frontier == manifest.base_frontier
+            && prev.input_fingerprint == input_fingerprint
+        {
+            prev.operation_id.clone()
+        } else {
+            generate_operation_id("lensop")?
+        }
+    } else {
+        generate_operation_id("lensop")?
+    };
+
+    let mut referenced_frontiers = manifest.referenced_base_frontiers();
+    if let Some(ref reads) = reads_log {
+        for entry in &reads.entries {
+            referenced_frontiers.insert(entry.base_frontier.clone());
+        }
+    }
+    let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
+    for fid in referenced_frontiers {
+        if let Some(graph) = server.ensure_frontier_snapshot(&fid)? {
+            frontier_graphs.insert(fid, graph);
+        }
+    }
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
+    let codecs = StorageCodecRegistry::default();
+    let mut edits = Vec::new();
+    let mut processed = Vec::new();
+    let mut accepted = Hashes::new();
+    let mut submitted = Hashes::new();
+    let live_frontier = server.repo.frontier_id();
+    let current = manifest.base_frontier == live_frontier;
+    for (rel, file_hash) in &changed_paths {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            &planning_graph,
+            &server.repo.graph,
+            &manifest,
+            work_dir,
+            rel,
+            file_hash.is_some(),
+            Some(server.object_store.chunk_store()),
+            &codecs,
+        )?;
+        if !edit.ops.is_empty() {
+            if let Some(hash) = file_hash {
+                submitted.insert(rel.clone(), hash.clone());
+            }
+            if current && !manifest.has_preserved_for(rel) {
+                if let Some(hash) = file_hash {
+                    accepted.insert(rel.clone(), hash.clone());
+                }
+            }
+            processed.push(rel.clone());
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, &planning_graph);
+    let planned = build_planned_batches(
+        work_dir,
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &planning_graph,
+        &server.repo.graph,
+        &live_frontier,
+        reads_log.as_ref(),
+        !server.tests.runners.is_empty()
+            || processed.iter().any(|path| {
+                path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+            }),
+    )?;
+
+    let total_batches = planned.len();
+    let upload_lease_id = if total_batches > 0 {
+        let (chunk_hashes, manifest_hashes) =
+            collect_batch_blob_lease_hashes(&planned, server.object_store.chunk_store());
+        if !chunk_hashes.is_empty() || !manifest_hashes.is_empty() {
+            let (lease, guard) = crate::gc::acquire_upload_lease(
+                &server.store_root,
+                &format!("lens-land:{}:{operation_id}", req.actor_id),
+                crate::gc::DEFAULT_UPLOAD_LEASE_TTL_SECS,
+                BTreeSet::new(),
+                chunk_hashes,
+                manifest_hashes,
+                None,
+            )?;
+            std::mem::forget(guard);
+            Some(lease.lease_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if total_batches > 0 {
+        let pending_batches: Vec<PendingLensBatch> = planned
+            .iter()
+            .enumerate()
+            .map(|(idx, batch)| PendingLensBatch {
+                batch_index: idx,
+                operation_id: batch_operation_id(&operation_id, idx, total_batches),
+                patch_id: None,
+                patch_digest_sha512: None,
+                node_ids: batch
+                    .ops
+                    .iter()
+                    .map(|op| op.target_node_id().to_owned())
+                    .collect(),
+            })
+            .collect();
+        save_pending_lens_submission(
+            work_dir,
+            &PendingLensSubmission {
+                operation_id: operation_id.clone(),
+                actor_id: req.actor_id.clone(),
+                base_frontier: manifest.base_frontier.clone(),
+                input_fingerprint,
+                created_at_unix: commit_now_secs(),
+                batches: pending_batches,
+            },
+        )?;
+    }
+
+    let mut preview_patches = Vec::with_capacity(total_batches);
+    let mut batches = Vec::with_capacity(total_batches);
+    for (idx, batch) in planned.into_iter().enumerate() {
+        let parent = batch
+            .base_frontier
+            .clone()
+            .unwrap_or_else(|| live_frontier.clone());
+        let batch_base_graph = frontier_graphs.get(&parent).unwrap_or(&planning_graph);
+        let batch_node_ids: Vec<NodeId> = batch
+            .ops
+            .iter()
+            .map(|op| op.target_node_id().to_owned())
+            .collect();
+        let mut base_symbols = BTreeMap::new();
+        for node_id in batch
+            .read_dep_only_nodes
+            .iter()
+            .chain(batch.static_assumed_nodes.iter())
+        {
+            if let Some(node) = batch_base_graph.get_node(node_id) {
+                base_symbols.insert(node_id.clone(), format_node_symbol_name(node));
+            }
+        }
+        for assumption in &batch.assumes {
+            let maybe_id = match assumption {
+                Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                    Some(node_id.as_str())
+                }
+                Assumption::Query { target, .. } => Some(target.as_str()),
+            };
+            if let Some(id) = maybe_id {
+                if let Some(node) = batch_base_graph.get_node(id) {
+                    base_symbols.insert(node.id.clone(), format_node_symbol_name(node));
+                }
+            }
+        }
+        let batch_op_id = batch_operation_id(&operation_id, idx, total_batches);
+        let mut batch_correlation = correlation.clone();
+        attach_operation_id_metadata(&mut batch_correlation.metadata, &batch_op_id)?;
+        let candidate_patch = server.lens_patch_for_track(
+            &req.actor_id,
+            &req.intent,
+            batch_correlation,
+            parent,
+            batch.assumes.clone(),
+            batch.ops.clone(),
+            batch.read_deps.clone(),
+            req.target_track.as_deref(),
+        )?;
+        let semantic_digest = semantic_patch_payload_digest(&candidate_patch)?;
+        let pre_reconciled = match server.inspect_submission_locked(
+            &req.actor_id,
+            &batch_op_id,
+            None,
+            Some(&semantic_digest),
+        )? {
+            SubmissionState::Committed {
+                patch_id, frontier, ..
+            } => Some(LensPatchOutcome::Landed { patch_id, frontier }),
+            SubmissionState::Superposition {
+                patch_id,
+                node_id,
+                frontier,
+            } => {
+                let sups = server
+                    .repo
+                    .active_superpositions
+                    .iter()
+                    .filter(|s| s.node_id == node_id)
+                    .map(SuperpositionDetail::from_node)
+                    .collect();
+                Some(LensPatchOutcome::Superposition {
+                    patch_id,
+                    frontier,
+                    superpositions: sups,
+                })
+            }
+            SubmissionState::Conflict { reason, .. } => {
+                return Err(format!("operation_id_conflict: {reason}"));
+            }
+            SubmissionState::Queued { .. }
+            | SubmissionState::Quarantined { .. }
+            | SubmissionState::NotFound { .. } => None,
+        };
+        preview_patches.push(candidate_patch.clone());
+        let unsigned_patch = if idx == 0 && pre_reconciled.is_none() {
+            Some(candidate_patch)
+        } else {
+            None
+        };
+        batches.push(PreparedLandBatch {
+            base_frontier: batch.base_frontier,
+            ops: batch.ops,
+            assumes: batch.assumes,
+            read_deps: batch.read_deps,
+            read_dep_only_nodes: batch.read_dep_only_nodes,
+            static_assumed_nodes: batch.static_assumed_nodes,
+            batch_node_ids,
+            base_symbols,
+            operation_id: Some(batch_op_id),
+            pre_reconciled,
+            unsigned_patch,
+        });
+    }
+
+    let candidate = server
+        .candidate_fingerprint(
+            manifest.base_frontier.clone(),
+            live_frontier.clone(),
+            req.target_track
+                .clone()
+                .unwrap_or_else(|| server.default_landing_track()),
+            req.actor_id.clone(),
+            &server.repo.graph,
+            &preview_patches,
+            req.fresh,
+        )
+        .ok();
+
+    Ok(DaemonLandPrepareResponse {
+        expected_revision: server.revision_id()?,
+        live_frontier,
+        current,
+        has_preserved_bases: manifest.has_preserved_bases(),
+        correlation,
+        processed,
+        accepted,
+        submitted,
+        operation_id: Some(operation_id),
+        upload_lease_id,
+        candidate,
+        batches,
+    })
+}
+
+/// Build an unsigned lens [`CausalPatch`] using the daemon's current patch counter and tips.
+pub fn build_next_lens_patch(
+    server: &KetWorkspaceServer,
+    req: &DaemonLandPatchRequest,
+) -> Result<CausalPatch, String> {
+    let parent = req
+        .base_frontier
+        .clone()
+        .unwrap_or_else(|| server.repo.frontier_id());
+    server.lens_patch_for_track(
+        &req.actor_id,
+        &req.intent,
+        req.correlation.clone(),
+        parent,
+        req.assumes.clone(),
+        req.ops.clone(),
+        req.read_deps.clone(),
+        req.target_track.as_deref(),
+    )
+}
+
+/// Prepare a clean auto-resolution candidate on the authoritative daemon so the CLI
+/// can verify every field and sign locally before calling `ket_resolve`.
+pub fn prepare_clean_resolution(
+    server: &mut KetWorkspaceServer,
+    req: &DaemonCleanResolutionRequest,
+) -> Result<DaemonCleanResolutionResponse, String> {
+    let mut outcome = req.outcome.clone();
+    let Some((mut resolve_req, code)) =
+        server.clean_resolution(&mut outcome, &req.actor_id, &req.correlation)
+    else {
+        return Ok(DaemonCleanResolutionResponse {
+            outcome,
+            candidate: None,
+        });
+    };
+    if let Some(ref cert) = req.cert {
+        resolve_req["cert"] = serde_json::json!(cert);
+    }
+    let Some(sup) = server
+        .repo
+        .active_superpositions
+        .iter()
+        .find(|s| resolve_req["nodeId"] == s.node_id)
+        .cloned()
+    else {
+        return Ok(DaemonCleanResolutionResponse {
+            outcome,
+            candidate: None,
+        });
+    };
+    let Some(owner) = sup.resolution.clone() else {
+        return Ok(DaemonCleanResolutionResponse {
+            outcome,
+            candidate: None,
+        });
+    };
+    let source = resolve_req["sourceMerge"] == true;
+    let expected_intent = source
+        .then(|| {
+            KetWorkspaceServer::source_intent(
+                &sup.base,
+                resolve_req["rationale"].as_str().unwrap_or_default(),
+            )
+        })
+        .transpose()?;
+    let (expected_assumes, expected_edges, expected_symbol_spans) = if source {
+        let Ok(bound) = server.bind_source_merge(&sup, &code) else {
+            return Ok(DaemonCleanResolutionResponse {
+                outcome,
+                candidate: None,
+            });
+        };
+        let [GraphOp::MutateBody {
+            new_edges,
+            new_symbol_spans,
+            ..
+        }] = bound.ops.as_slice()
+        else {
+            return Ok(DaemonCleanResolutionResponse {
+                outcome,
+                candidate: None,
+            });
+        };
+        (
+            Some(bound.assumes),
+            Some(new_edges.clone()),
+            Some(new_symbol_spans.clone()),
+        )
+    } else {
+        (None, None, None)
+    };
+    let merged_path = resolve_req["nodeId"]
+        .as_str()
+        .and_then(|id| server.repo.graph.get_node(id))
+        .and_then(|n| n.file_path.as_deref().map(str::to_owned));
+    let expected_frontier = server.repo.frontier_id();
+    let expected_workspace = server.workspace_id();
+    let prepared = server.call_tool_locked("ket_resolve", &resolve_req)?;
+    if prepared["ok"] != true {
+        return Ok(DaemonCleanResolutionResponse {
+            outcome,
+            candidate: None,
+        });
+    }
+    let unsigned_patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone())
+        .map_err(|e| format!("Invalid prepared clean-resolution patch: {e}"))?;
+    Ok(DaemonCleanResolutionResponse {
+        outcome,
+        candidate: Some(DaemonCleanResolutionCandidate {
+            request: resolve_req,
+            unsigned_patch,
+            code,
+            expected_intent,
+            expected_contract: sup.base.contract,
+            expected_track: owner.target_track,
+            expected_workspace,
+            expected_frontier,
+            source_merge: source,
+            expected_assumes,
+            expected_edges,
+            expected_symbol_spans,
+            merged_path,
+        }),
+    })
+}
+
+/// Locally verify a daemon-prepared clean auto-resolution candidate and produce
+/// the signed `ket_resolve` request payload if every invariant matches.
+pub fn verify_and_sign_clean_resolution(
+    candidate: &DaemonCleanResolutionCandidate,
+    signer: &ActorKeyPair,
+) -> Result<Option<(serde_json::Value, PatchId)>, String> {
+    let mut patch = candidate.unsigned_patch.clone();
+    let [GraphOp::ResolveSuperposition {
+        node_id,
+        unified_body,
+        unified_blob_ref,
+        supersedes,
+        unified_edges,
+        unified_contract,
+        unified_symbol_spans,
+    }] = patch.mutates.as_slice()
+    else {
+        return Ok(None);
+    };
+    if patch.correlation() != ket_core::PatchCorrelation::from_args(&candidate.request)?
+        || candidate
+            .expected_intent
+            .as_deref()
+            .is_some_and(|intent| intent != patch.intent)
+        || patch.author != signer.actor_id
+        || patch.base_frontier != candidate.expected_frontier
+        || *unified_contract != candidate.expected_contract
+        || !patch.read_deps.is_empty()
+        || !patch.removed_witnesses.is_empty()
+        || !patch.witnesses.is_empty()
+        || patch.authorization.as_ref().is_none_or(|auth| {
+            auth.target_track != candidate.expected_track
+                || auth.workspace_id != candidate.expected_workspace
+                || auth.solve_mode != "immediate"
+        })
+        || candidate.request["nodeId"] != *node_id
+        || (if candidate.source_merge {
+            &candidate.request["parents"]
+        } else {
+            &candidate.request["textMerge"]["parents"]
+        }) != &serde_json::json!(supersedes)
+        || &patch.parents != supersedes
+    {
+        return Ok(None);
+    }
+    if candidate.source_merge {
+        if candidate.expected_assumes.as_deref() != Some(patch.assumes.as_slice())
+            || unified_blob_ref.is_some()
+            || candidate.expected_edges.as_deref() != Some(unified_edges.as_slice())
+            || candidate.expected_symbol_spans.as_ref() != Some(unified_symbol_spans)
+        {
+            return Ok(None);
+        }
+    } else if !unified_edges.is_empty()
+        || unified_symbol_spans
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Ok(None);
+    }
+    match unified_blob_ref {
+        None if unified_body == &candidate.code => {}
+        Some(blob)
+            if unified_body.is_empty()
+                && blob.sha512 == ket_lang::sha512_hex(candidate.code.as_bytes()) => {}
+        _ => return Ok(None),
+    }
+    let mut signed_req = candidate.request.clone();
+    signed_req["clientSignature"] = ket_crypto::sign_patch(&mut patch, signer)?.into();
+    signed_req["prepareOnly"] = false.into();
+    Ok(Some((signed_req, patch.id)))
+}
+
+/// Reconcile a local lens directory from a snapshotted committed graph without holding `.ket/lock`.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_lens_land_snapshot(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    frontier: &str,
+    revision: String,
+    source_dir: &Path,
+    store_root: &Path,
+    req: &DaemonLandReconcileRequest,
+) -> Result<DaemonLandReconcileResponse, String> {
+    let manifest = LocalLensManifest::load(&req.work_dir)?;
+    manifest.validate_bindings(&req.work_dir, &[source_dir, store_root])?;
+    reconcile_after_land_snapshot(
+        registry,
+        graph,
+        frontier,
+        &req.work_dir,
+        &manifest,
+        &req.processed,
+        &req.accepted,
+        &req.landed_nodes,
+    )?;
+    if req.clear_reads {
+        clear_lens_reads(&req.work_dir)?;
+    }
+    Ok(DaemonLandReconcileResponse {
+        frontier: frontier.to_owned(),
+        revision,
+    })
+}
+
+/// Reconcile a local lens directory against the daemon's current committed graph after landing.
+pub fn reconcile_lens_land(
+    server: &KetWorkspaceServer,
+    req: &DaemonLandReconcileRequest,
+) -> Result<DaemonLandReconcileResponse, String> {
+    let frontier = server.repo.frontier_id();
+    let revision = server.revision_id()?;
+    reconcile_lens_land_snapshot(
+        &server.registry,
+        &server.repo.graph,
+        &frontier,
+        revision,
+        &server.source_dir,
+        &server.store_root,
+        req,
+    )
+}
+
 pub fn land_human_lens(
     work_dir: &Path,
     server: &mut KetWorkspaceServer,
@@ -2100,6 +2816,7 @@ fn merge_verification_result(acc: &mut VerificationResult, next: VerificationRes
         .timings
         .cache_misses
         .saturating_add(next.timings.cache_misses);
+    acc.timings.evidence.merge(next.timings.evidence);
     if next.sandbox.is_some() {
         acc.sandbox = next.sandbox;
     }
@@ -2347,6 +3064,7 @@ pub fn land_human_lens_with_transport(
                 causal_conflicts: Vec::new(),
                 structural_conflicts: Vec::new(),
                 verification_failures: Vec::new(),
+                evidence: None,
             });
         }
 
@@ -2408,6 +3126,7 @@ pub fn land_human_lens_with_transport(
         let mut unresolved_status: Option<LensLandStatus> = None;
         let mut reconciled_any = false;
         let mut retry_needed = false;
+        let mut combined_evidence = ket_core::VerificationEvidenceSummary::default();
 
         for (batch_idx, batch) in plan.batches.into_iter().enumerate() {
             let parent = batch
@@ -2449,7 +3168,7 @@ pub fn land_human_lens_with_transport(
             )? {
                 SubmissionState::Committed {
                     patch_id, frontier, ..
-                } => Some(Ok(LensPatchOutcome::Landed { patch_id, frontier })),
+                } => Some(Ok((LensPatchOutcome::Landed { patch_id, frontier }, None))),
                 SubmissionState::Superposition {
                     patch_id,
                     node_id,
@@ -2462,11 +3181,14 @@ pub fn land_human_lens_with_transport(
                         .filter(|s| s.node_id == node_id)
                         .map(SuperpositionDetail::from_node)
                         .collect();
-                    Some(Ok(LensPatchOutcome::Superposition {
-                        patch_id,
-                        frontier,
-                        superpositions: sups,
-                    }))
+                    Some(Ok((
+                        LensPatchOutcome::Superposition {
+                            patch_id,
+                            frontier,
+                            superpositions: sups,
+                        },
+                        None,
+                    )))
                 }
                 SubmissionState::Conflict { reason, .. } => {
                     Some(Err(format!("operation_id_conflict: {reason}")))
@@ -2487,7 +3209,9 @@ pub fn land_human_lens_with_transport(
                     .ok_or("A local signing key is required for transport landing")?;
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
                 drop(lock);
-                let res = client.land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh);
+                let res = client
+                    .land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh)
+                    .map(|outcome| (outcome, None));
                 lock = server.lock_current()?;
                 res
             } else {
@@ -2526,7 +3250,7 @@ pub fn land_human_lens_with_transport(
                         } => {
                             reconciled_any = true;
                             already_committed = true;
-                            Ok(LensPatchOutcome::Landed { patch_id, frontier })
+                            Ok((LensPatchOutcome::Landed { patch_id, frontier }, None))
                         }
                         SubmissionState::Superposition {
                             patch_id,
@@ -2542,11 +3266,14 @@ pub fn land_human_lens_with_transport(
                                 .filter(|s| s.node_id == node_id)
                                 .map(SuperpositionDetail::from_node)
                                 .collect();
-                            Ok(LensPatchOutcome::Superposition {
-                                patch_id,
-                                frontier,
-                                superpositions: sups,
-                            })
+                            Ok((
+                                LensPatchOutcome::Superposition {
+                                    patch_id,
+                                    frontier,
+                                    superpositions: sups,
+                                },
+                                None,
+                            ))
                         }
                         SubmissionState::Conflict { reason, .. } => {
                             Err(format!("operation_id_conflict: {reason}"))
@@ -2562,19 +3289,23 @@ pub fn land_human_lens_with_transport(
                             saved_disk_rev = server.disk_revision.get();
                             server.disk_revision.set(None);
                             server.with_preverified_results(preverified.results, |ws| {
-                                ws.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                                ws.submit_lens_patch_with_evidence(
+                                    patch,
+                                    cert.as_ref(),
+                                    options.fresh,
+                                )
                             })
                         }
                     }
                 } else {
                     saved_disk_rev = server.disk_revision.get();
                     server.disk_revision.set(None);
-                    server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                    server.submit_lens_patch_with_evidence(patch, cert.as_ref(), options.fresh)
                 };
                 let should_persist = !already_committed
                     && matches!(
                         &submitted,
-                        Ok(outcome) if !matches!(
+                        Ok((outcome, _)) if !matches!(
                             outcome,
                             LensPatchOutcome::NoOp { .. }
                                 | LensPatchOutcome::VerificationFailed { .. }
@@ -2596,14 +3327,17 @@ pub fn land_human_lens_with_transport(
                         server.disk_revision.set(Some(rev));
                     }
                     server.clear_staged_webhooks();
-                    if matches!(&submitted, Ok(LensPatchOutcome::VerificationFailed { .. })) {
+                    if matches!(&submitted, Ok((LensPatchOutcome::VerificationFailed { .. }, _))) {
                         server.persist_metadata()?;
                     }
                 }
                 submitted
             };
             match result {
-                Ok(mut outcome) => {
+                Ok((mut outcome, batch_evidence)) => {
+                    if let Some(ev) = batch_evidence {
+                        combined_evidence.merge(ev);
+                    }
                     if let Some((mut request, code)) =
                         server.clean_resolution(&mut outcome, actor_id, &correlation)
                     {
@@ -2780,6 +3514,7 @@ pub fn land_human_lens_with_transport(
                 causal_conflicts,
                 structural_conflicts,
                 verification_failures,
+                evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
             });
         }
 
@@ -2833,6 +3568,7 @@ pub fn land_human_lens_with_transport(
             causal_conflicts,
             structural_conflicts,
             verification_failures,
+            evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
         });
     }
 

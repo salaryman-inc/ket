@@ -3524,6 +3524,14 @@ impl<V> FastMap<V> {
             r.visit_keys(&mut f);
         }
     }
+
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl<V: Clone> FastMap<V> {
@@ -3712,6 +3720,11 @@ impl<V> PersistentMap<V> {
     /// Visit every stored key without allocating a temporary collection.
     pub fn visit_keys<'a>(&'a self, f: impl FnMut(&'a str)) {
         self.inner.visit_keys(f);
+    }
+
+    /// Returns `true` when both maps share the same root node (or are both empty) in `O(1)`.
+    pub fn same_root(&self, other: &Self) -> bool {
+        self.inner.same_root(&other.inner)
     }
 }
 

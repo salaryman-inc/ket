@@ -347,15 +347,15 @@ pub fn run_probe_worker(source: &Path, store: &Path) -> Result<(), String> {
     let dir = store.join(".ket");
     let lock = WorkspaceLock::acquire(&dir)?;
     Transaction::recover(&dir)?;
-    let mut ws =
-        KetWorkspaceServer::load_locked(
-            source.into(),
-            store.into(),
-            McpProfile::Full,
-            None,
-            &lock,
-            false,
-        )?;
+    let mut ws = KetWorkspaceServer::load_locked(
+        source.into(),
+        store.into(),
+        McpProfile::Full,
+        None,
+        &lock,
+        false,
+        super::WorkspaceLoadReason::Initial,
+    )?;
     drop(lock);
     ws.resolve_legacy_tentative_records()
 }

@@ -698,15 +698,15 @@ pub(super) fn run(
     } else {
         choose(ws, &sup_cloned, args)?
     };
-    let latest =
-        KetWorkspaceServer::new(&ws.source_dir, Some(ws.store_root.clone()), ws.profile)?;
-    if latest.log.tip_hash() != ws.log.tip_hash()
-        || !latest.repo.active_superpositions.contains(&sup_cloned)
+    let prev_tip = ws.log.tip_hash();
+    ws.refresh_if_stale()?;
+    if ws.log.tip_hash() != prev_tip
+        || !ws.repo.active_superpositions.contains(&sup_cloned)
     {
         return Err("The conflict changed. Review the new variants before resolving".into());
     }
     let (key, cert, _) = resolve_lens_credentials(
-        &latest,
+        ws,
         lens_hint.map(|l| l.lens_root.as_path()),
         lens_hint.map(|l| &l.manifest),
         None,
@@ -714,7 +714,6 @@ pub(super) fn run(
     )?;
     let expected: Vec<_> = sup_cloned.variants.iter().map(|v| v.patch_id.clone()).collect();
     let node_id = sup_cloned.node_id;
-    *ws = latest;
     let daemon = crate::daemon::active_owner(&ws.store_root)?;
     let mut correlation = args.correlation.parse()?;
     if let Some(lens) = lens_hint {
