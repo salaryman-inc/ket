@@ -102,7 +102,7 @@ pub(super) struct SpawnArgs {
     /// Certificate lifetime in seconds (1..=86400, default: 3600)
     #[arg(long, default_value_t = 3600)]
     ttl: u64,
-    /// Spawn a background SSE-backed `ket watch --sync` helper tied to this lens
+    /// Spawn a background `ket watch --sync` helper tied to this lens (uses daemon SSE when active, polling otherwise)
     #[arg(long)]
     watch: bool,
     /// Generate local agent harness hook config(s) inside the spawned lens (claude, codex, cursor)
@@ -510,7 +510,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         return Err("Workspace is not initialized. Run 'ket init' first".into());
     }
 
-    crate::daemon::ensure(&src_dir, &ws.store_root)?;
+    let active_daemon = crate::daemon::active_owner(&ws.store_root)?;
     let abs_dir = absolutize(&args.dir)?;
     let canon_source = ws
         .source_dir
@@ -662,6 +662,12 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             created_at: now_secs(),
         },
     )?;
+
+    if let Some(ref client) = active_daemon {
+        if let Err(err) = client.sync() {
+            eprintln!("warning: active daemon refresh failed: {err}");
+        }
+    }
 
     let watch_pid = if args.watch {
         Some(spawn_watch_helper(

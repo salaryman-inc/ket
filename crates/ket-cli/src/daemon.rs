@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use win_custody::Launch as Command;
 
+const OWNER_TRANSITION_GRACE: Duration = Duration::from_millis(250);
+
+/// Ordinary CLI commands run standalone by default and respect an active daemon
+/// when one is already running. Start a daemon explicitly for shared HTTP/MCP
+/// access, live SSE updates, or the local Web Review UI.
 #[derive(clap::Args)]
 pub(super) struct Options {
     #[command(subcommand)]
@@ -20,13 +25,13 @@ pub(super) struct Options {
 
 #[derive(clap::Subcommand)]
 enum Action {
-    /// Start a detached loopback daemon, or serve in this terminal
+    /// Explicitly start a detached loopback daemon, or serve in this terminal
     Start(Box<Start>),
     /// Stop the registered daemon
     Stop,
     /// Show the listening address without credentials
     Status,
-    /// Print a private authenticated Web Review link
+    /// Start the local daemon if needed and print a private authenticated Web Review link
     Ui,
     /// Print the most recent background daemon log
     Logs,
@@ -80,16 +85,70 @@ fn context() -> Result<(PathBuf, PathBuf), String> {
     Ok((src, root))
 }
 
-pub(super) fn ensure(src: &Path, root: &Path) -> Result<Option<DaemonClient>, String> {
-    if !root.join(".ket/config.json").is_file() {
-        return DaemonClient::discover(root);
+fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
+    let start_lock = dir.join("daemon.start.lock");
+    if !start_lock.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
     }
-    background(src, root, None).map(Some)
+    let file = match File::options().read(true).write(true).open(&start_lock) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Inspect daemon startup lock: {e}")),
+    };
+    let deadline = Instant::now() + OWNER_TRANSITION_GRACE;
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(
+                        "Workspace daemon is starting up; wait for startup to finish or run `ket daemon status` and retry."
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("Check daemon startup lock: {e}"));
+            }
+        }
+    }
+}
+
+/// Discover an active workspace daemon without implicitly starting one.
+///
+/// Returns `Ok(None)` when no daemon owns the store, `Ok(Some(client))` when
+/// an active owner holds `.ket/daemon.lock` and passes health checks, and an
+/// actionable error when a daemon is mid-startup, shutting down, or unhealthy.
+pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> {
+    let dir = root.join(".ket");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    wait_for_start_lock(&dir)?;
+    let Some(client) = DaemonClient::discover(root).map_err(|err| {
+        format!(
+            "Active workspace daemon registration is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry."
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    client.ping().map_err(|err| {
+        format!(
+            "Active workspace daemon at {} is unavailable or transitioning ({err}); wait for the transition to complete or run `ket daemon status` and retry.",
+            client.addr()
+        )
+    })?;
+    Ok(Some(client))
 }
 
 pub(super) fn local() -> Result<DaemonClient, String> {
     let (src, root) = context()?;
-    ensure(&src, &root)?.ok_or_else(|| "Run ket init first".into())
+    if !root.join(".ket/config.json").is_file() {
+        return active_owner(&root)?.ok_or_else(|| "Run ket init first".into());
+    }
+    background(&src, &root, None)
 }
 
 /// Windows must inherit only the log and null handles. Inheriting the caller's

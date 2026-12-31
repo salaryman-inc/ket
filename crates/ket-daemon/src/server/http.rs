@@ -378,9 +378,22 @@ async fn events(State(state): State<Shared>, headers: HeaderMap, uri: Uri) -> Re
 
 fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router {
     let activity = access.activity.clone();
+    let ping_state = Arc::clone(&state);
     let stop_state = Arc::clone(&state);
     Router::new()
-        .route("/api/daemon/ping", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/api/daemon/ping",
+            get(move || {
+                let ping_state = Arc::clone(&ping_state);
+                async move {
+                    if ping_state.is_shutting_down() {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        )
         .route(
             "/api/daemon/stop",
             post(move || async move {

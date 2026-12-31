@@ -555,6 +555,14 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
         esc_err.contains("exceeds issuer certificate scope"),
         "expected attenuation failure: {esc_err}"
     );
+    assert!(
+        !h.root.join(".ket/daemon.json").exists(),
+        "standalone lens spawn, land, and resolve must not implicitly start a daemon"
+    );
+    assert!(
+        !h.root.join(".ket/daemon.lock").exists(),
+        "standalone lens workflow must not create daemon.lock"
+    );
 }
 
 #[test]
