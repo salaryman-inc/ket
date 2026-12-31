@@ -3754,6 +3754,38 @@ impl SearchIndexCache {
         guard.current = Some(arc);
     }
 
+    /// Build and durably write the v3 file-backed search index to disk for a short-lived
+    /// genesis worker, propagating write/disk-exhaustion errors without reopening in-process.
+    ///
+    /// When `skip_drop` is true (dedicated worker process about to exit), leaks the transient
+    /// in-memory index so the OS reclaims the address space in `O(1)` instead of walking
+    /// millions of heap nodes during teardown.
+    pub(crate) fn prewarm_to_disk_strict(
+        &self,
+        graph: &SemanticGraph,
+        skip_drop: bool,
+    ) -> Result<(), String> {
+        let Some(ref dir) = self.persist_dir else {
+            return Ok(());
+        };
+        let built = SearchIndex::build(graph);
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Create search index directory {}: {e}", dir.display()))?;
+        let index_path = dir.join(INDEX_FILE_NAME);
+        let delta_path = dir.join(DELTA_FILE_NAME);
+        let t_save = std::time::Instant::now();
+        let save_res = built.base.save_to_file(&index_path);
+        ket_core::startup_profile_span("search.save_v3", t_save, "");
+        if skip_drop {
+            std::mem::forget(built);
+        }
+        save_res?;
+        if delta_path.exists() {
+            let _ = fs::remove_file(&delta_path);
+        }
+        Ok(())
+    }
+
     /// Attach the lightweight (typically file-backed) `SemanticGraph` snapshot to a prewarmed
     /// search index entry so subsequent edits can compute incremental diffs in `O(|diff|)`.
     pub(crate) fn attach_indexed_graph(&self, graph: &SemanticGraph) {

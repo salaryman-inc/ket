@@ -13,6 +13,7 @@ mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
 pub use deps::DependencyConfig;
 mod diagnostics;
+pub mod genesis_worker;
 mod goals;
 mod revisions;
 pub use goals::{add_goals, external_selection, valid as valid_goal_id, GoalRecord, GoalRegistry, GoalStatus};
@@ -119,6 +120,11 @@ use ket_lang::{
     unsafe_unsandboxed_env_enabled, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageBindRequest, LanguageBindResult, LanguageRegistry, SandboxPolicy,
     StorageCodecRegistry, VerificationCache, VerificationCacheConfig, WarmVerificationPool,
+};
+pub use genesis_worker::{
+    ensure_genesis_in_child_if_needed, genesis_already_published, run_genesis_worker,
+    run_genesis_worker_for_exit, scrubbed_genesis_env, set_genesis_worker_unsafe_unsandboxed,
+    sweep_stale_genesis_artifacts, use_genesis_worker_process, GENESIS_IN_PROCESS_ENV,
 };
 pub use probes::{finality_events, run_probe_worker, use_probe_process};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -2257,6 +2263,49 @@ impl KetWorkspaceServer {
             ));
         }
         let store_root = store_root.unwrap_or_else(|| source_dir.clone());
+        if let Some(worker_exe) = genesis_worker::active_worker_exe() {
+            genesis_worker::ensure_genesis_in_child_if_needed(
+                &worker_exe,
+                &source_dir,
+                &store_root,
+                key_home.as_deref(),
+                genesis_worker::active_unsafe_unsandboxed(),
+                None,
+            )?;
+        }
+        Self::open_direct_with_key_home(source_dir, store_root, profile, key_home)
+    }
+
+    /// Open a workspace using an explicit short-lived genesis worker executable when
+    /// `.ket/checkpoints/genesis.json` has not yet been published.
+    pub fn open_with_genesis_child(
+        source_dir: impl AsRef<Path>,
+        store_root: Option<PathBuf>,
+        profile: McpProfile,
+        key_home: Option<PathBuf>,
+        worker_exe: &Path,
+        unsafe_unsandboxed_witnesses: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, String> {
+        let source_dir = source_dir.as_ref().to_path_buf();
+        let store_root = store_root.unwrap_or_else(|| source_dir.clone());
+        genesis_worker::ensure_genesis_in_child_if_needed(
+            worker_exe,
+            &source_dir,
+            &store_root,
+            key_home.as_deref(),
+            unsafe_unsandboxed_witnesses,
+            cancel,
+        )?;
+        Self::open_direct_with_key_home(source_dir, store_root, profile, key_home)
+    }
+
+    fn open_direct_with_key_home(
+        source_dir: PathBuf,
+        store_root: PathBuf,
+        profile: McpProfile,
+        key_home: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let ket_dir = store_root.join(".ket");
         let lock = WorkspaceLock::acquire(&ket_dir)?;
         Transaction::recover_with_key_home(&store_root, key_home.as_deref())?;
@@ -2407,7 +2456,7 @@ impl KetWorkspaceServer {
                 let (cp_res, (), ()) = std::thread::scope(|scope| {
                     let cp_handle = scope.spawn(|| {
                         let t_cp = Instant::now();
-                        let res = object_store.write_genesis_checkpoint_locked(&graph);
+                        let res = object_store.stage_genesis_checkpoint_locked(&graph, true, false);
                         ket_core::startup_profile_span("workspace.genesis_checkpoint", t_cp, "");
                         res
                     });
@@ -2436,7 +2485,10 @@ impl KetWorkspaceServer {
                     let _ = search_handle.join();
                     (cp_res, (), ())
                 });
-                let (genesis_cp, maybe_backed) = cp_res?;
+                let staged = cp_res?;
+                object_store.commit_genesis_manifest_locked(&staged)?;
+                let genesis_cp = staged.checkpoint;
+                let maybe_backed = staged.backed_graph;
                 ket_core::startup_profile_span(
                     "workspace.genesis_parallel_persist",
                     t_persist_all,

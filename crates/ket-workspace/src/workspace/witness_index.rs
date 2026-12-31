@@ -202,21 +202,32 @@ pub(crate) fn build_and_persist_genesis(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
 ) {
+    let _ = build_and_persist_genesis_strict(store_root, registry, graph);
+}
+
+/// Build and durably persist `.ket/witness-index.bin` during genesis publication,
+/// propagating storage/disk-exhaustion write failures so publication never commits partially.
+pub(crate) fn build_and_persist_genesis_strict(
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+) -> Result<(), String> {
     let t_build = std::time::Instant::now();
-    if let Ok(mut idx) = WitnessIndex::build(registry, graph) {
-        ket_core::startup_profile_span("witness.build", t_build, "");
-        let t_persist = std::time::Instant::now();
-        if !idx.has_uncacheable_plugin() {
-            let ket_dir = store_root.join(".ket");
-            let path = witness_index_path(store_root);
-            if ket_dir.is_dir() && !is_symlink_path(&ket_dir) && !is_symlink_path(&path) {
-                if let Ok(bytes) = idx.encode_binary_with_hasher(ket_crypto::fast_sha512) {
-                    let _ = write_atomic(&path, &bytes);
-                }
-            }
+    let Ok(mut idx) = WitnessIndex::build(registry, graph) else {
+        return Ok(());
+    };
+    ket_core::startup_profile_span("witness.build", t_build, "");
+    let t_persist = std::time::Instant::now();
+    if !idx.has_uncacheable_plugin() {
+        let ket_dir = store_root.join(".ket");
+        let path = witness_index_path(store_root);
+        if ket_dir.is_dir() && !is_symlink_path(&ket_dir) && !is_symlink_path(&path) {
+            let bytes = idx.encode_binary_with_hasher(ket_crypto::fast_sha512)?;
+            write_atomic(&path, &bytes)?;
         }
-        ket_core::startup_profile_span("witness.encode_write_sync", t_persist, "");
     }
+    ket_core::startup_profile_span("witness.encode_write_sync", t_persist, "");
+    Ok(())
 }
 
 fn find_matching_snapshot<'a>(
