@@ -33,6 +33,7 @@ Every design document below describes **how Ket actually works today** (honestly
 | [Tracks, Proposals & Workflows](tracks-proposals-and-workflows.md) | Goals & lenses vs. branches, declarative project-configurable Tracks & `integrateFrom` DAGs (#211, #221), auto-rebasing Proposals (submission as integration request, approval as authorization, automatic integration #230/#231), Setup A (pure-MCP) & Setup B (disk-first) agent workflows, Interactive Local Web Review UI, Git/native sync, and upgrade guide. |
 | [Storage, Durability & Formal Verification](storage-and-formal-verification.md) | Crash-safe atomic transactions, `SHA-384` content-addressed storage, delta-packed checkpoints, verified prefix caches, `ket fsck`, legacy recovery, and the machine-checked Lean 4 specification & 600-trace differential oracle. |
 | [Cross-Process Commits, Locking & Recovery](cross-process-commits-and-locking.md) | Global 4-level lock order, snapshot -> verify-outside-lock -> recheck-and-commit protocol, bounded contention retries, upload leases for GC safety, and idempotent recovery of uncertain submissions across independent lenses. |
+| [Multi-Repository Workspace Host](workspace-host.md) | Shared `ket-workspace-host` primitives for canonical store identity, non-scanning lazy discovery, single-flight activation, RAII lease-protected residency, scoped isolation, disposable registries, and `#425` recovery across local services and `ket-server`. |
 
 ## Operational Guides (Repository Root)
 

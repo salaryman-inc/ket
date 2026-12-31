@@ -7,6 +7,7 @@
 
 pub mod coordination;
 pub mod gc;
+pub mod host;
 pub mod http;
 pub mod oidc;
 pub mod otlp;
@@ -26,6 +27,7 @@ pub use plan::{
     ServerReleaseRootRevokePreview, ServerTokenRevokePreview, ServerTokenRevokeResult,
     StalePlanError, SERVER_PLAN_DOMAIN,
 };
+pub use host::{HostedTenantOpenContext, HostedTenantRuntime, HostedWorkspaceRegistry};
 pub use http::{
     is_loopback_bind_addr, resolve_admin_token, KetServerConfig, KetServerHandle, McpSessionStore,
     ResolvedAdminToken, TlsConfig, DEFAULT_MAX_MCP_SESSIONS, DEFAULT_MCP_SESSION_TTL_SECS,
