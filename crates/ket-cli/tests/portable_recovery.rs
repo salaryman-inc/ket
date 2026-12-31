@@ -170,7 +170,6 @@ fn build_rich_workspace() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Acto
     );
     assert_eq!(r2["status"], "collapsed", "{r2}");
 
-    // Exercise search index and witness index so derived caches are populated on disk.
     let search = ws
         .call_tool("ket_search", &json!({ "query": "250" }))
         .unwrap();
@@ -194,7 +193,6 @@ fn build_rich_workspace() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, Acto
     .unwrap();
     drop(ws);
 
-    // Sync in-place working tree to F2 so the workspace is clean.
     ket_with_home(&root, &home, &["sync", "--local"], true);
 
     (tmp, root, home, tip_path, bot)
@@ -206,7 +204,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     let (tmp, root, home, tip_path, _bot) = build_rich_workspace();
     let ket_dir = root.join(".ket");
 
-    // Populate representative derived, machine-local runtime, and secret/credential files.
     fs::create_dir_all(ket_dir.join("cache")).unwrap();
     fs::write(ket_dir.join("cache/sample.json"), b"{\"cached\":true}").unwrap();
     fs::write(
@@ -230,7 +227,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     fs::create_dir_all(ket_dir.join(".staging-objects-old")).unwrap();
     fs::write(ket_dir.join(".staging-objects-old/partial"), b"tmp").unwrap();
 
-    // 1. Storage inventory classifies every category accurately.
     let inv_raw = ket_with_home(&root, &home, &["backup", "inventory", "--json"], true);
     let inv: Value = serde_json::from_str(&inv_raw).unwrap();
     assert!(inv["portableAuthoritativeBytes"].as_u64().unwrap() > 0);
@@ -238,7 +234,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     assert!(inv["machineLocalRuntimeBytes"].as_u64().unwrap() > 0);
     assert!(inv["credentialSecretBytes"].as_u64().unwrap() > 0);
 
-    // Capture original authoritative snapshots for equivalence assertions.
     let orig_log: Value =
         serde_json::from_str(&ket_with_home(&root, &home, &["log", "--json"], true)).unwrap();
     let orig_policy = ket_with_home(&root, &home, &["policy", "show"], true);
@@ -262,7 +257,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
         );
     }
 
-    // 2. Create consistent portable backup.
     let backup_dir = tmp.path().join("portable-backup");
     let backup_json = ket_with_home(
         &root,
@@ -301,7 +295,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
             >= 4
     );
 
-    // Ensure ZERO secrets, derived caches, or runtime files exist anywhere in backup_dir.
     let backup_files = collect_all_rel_paths(&backup_dir);
     assert!(backup_files.contains(&BACKUP_MANIFEST_FILE.to_string()));
     for rel in &backup_files {
@@ -328,7 +321,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
         );
     }
 
-    // 3. Verify backup read-only (with detached tip attestation).
     let verify_json = ket_with_home(
         &root,
         &home,
@@ -347,7 +339,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     assert_eq!(verify_report["containsSecrets"], json!(false));
     assert_eq!(verify_report["frontierId"], json!("F2"));
 
-    // 4. Tampered backup and secret-injected backup must fail BEFORE activating target.
     let tampered_backup = tmp.path().join("tampered-backup");
     copy_dir_recursive(&backup_dir, &tampered_backup);
     let cfg_path = tampered_backup.join(".ket/config.json");
@@ -384,7 +375,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     );
     assert!(inject_err.contains("unexpected undeclared file"), "{inject_err}");
 
-    // 5. Restore on a CLEAN MACHINE (brand-new empty KET_HOME, zero daemon, zero registry).
     let restored = tmp.path().join("clean-machine-restored");
     let restore_json = ket_with_home(
         tmp.path(),
@@ -405,7 +395,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     assert_eq!(restore_report["containsSecrets"], json!(false));
     assert!(restore_report["checkedOutFiles"].as_u64().unwrap() >= 3);
 
-    // Restored store immediately passes strict `ket fsck` without `--repair` and without daemon!
     let fsck_out = ket_with_home(
         &restored,
         &clean_home,
@@ -414,7 +403,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
     );
     assert!(fsck_out.contains("Tip attestation verified"), "{fsck_out}");
 
-    // Verify exact equivalence of log/signatures, permissions, actors, tracks, and historical checkouts.
     let restored_log: Value = serde_json::from_str(&ket_with_home(
         &restored,
         &clean_home,
@@ -448,7 +436,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
         assert_eq!(collect_tree_bytes(&out), *orig_files);
     }
 
-    // 6. Out-of-band credential recovery on the clean machine enables fresh signed landings.
     let transferred_key = tmp.path().join("exported-operator-key.json");
     ket_with_home(
         &restored,
@@ -480,7 +467,6 @@ fn portable_backup_excludes_secrets_derived_caches_and_runtime_and_restores_equi
 fn moved_directory_service_uninstall_and_missing_registry_preserve_full_history_and_signing() {
     let (tmp, root, home, tip_path, _bot) = build_rich_workspace();
 
-    // Open an external lens so `.ket/lenses.json` exists, plus stale daemon files.
     let ext_lens = tmp.path().join("ext-lens");
     ket_with_home(
         &root,
@@ -500,7 +486,6 @@ fn moved_directory_service_uninstall_and_missing_registry_preserve_full_history_
         true,
     );
 
-    // Simulate service uninstall + missing registry + all caches removed.
     for rel in [
         ".ket/daemon.json",
         ".ket/daemon.lock",
@@ -524,7 +509,6 @@ fn moved_directory_service_uninstall_and_missing_registry_preserve_full_history_
         }
     }
 
-    // Move the entire workspace to a completely different path.
     let moved = tmp.path().join("relocated/deep/moved-project");
     fs::create_dir_all(moved.parent().unwrap()).unwrap();
     fs::rename(&root, &moved).unwrap();
@@ -547,7 +531,6 @@ fn moved_directory_service_uninstall_and_missing_registry_preserve_full_history_
     );
     assert_eq!(collect_tree_bytes(&moved_f1), collect_tree_bytes(&orig_f1));
 
-    // Landing continues to work directly from the moved directory (via opaque keyId).
     fs::write(moved.join("billing.py"), "def bill():\n    return 300\n").unwrap();
     let land = ket_with_home(&moved, &home, &["land", "-m", "after move"], true);
     assert!(land.contains("-> F3"), "{land}");
@@ -567,7 +550,6 @@ fn deleted_and_corrupted_derived_indexes_recover_safely_without_losing_history()
         true,
     );
 
-    // Corrupt every derived index, cache, pack, prefix cache, stale temp file, and stale daemon.json.
     fs::create_dir_all(ket_dir.join("graph")).unwrap();
     fs::write(
         ket_dir.join(format!("graph/{}.kgraph", "a".repeat(96))),
@@ -589,18 +571,15 @@ fn deleted_and_corrupted_derived_indexes_recover_safely_without_losing_history()
     fs::create_dir_all(ket_dir.join(".staging-objects-crashed")).unwrap();
     fs::write(ket_dir.join(".staging-objects-crashed/part"), b"partial").unwrap();
     fs::write(ket_dir.join("daemon.json"), b"{truncated-daemon-json").unwrap();
-    // Use valid non-object JSON `[]` to verify non-schema corruption is repaired cleanly.
     fs::write(ket_dir.join("checkpoints/genesis.pack"), b"[]").unwrap();
     fs::write(ket_dir.join("checkpoints/latest.prefix"), b"[]").unwrap();
 
-    // Plain fsck reports pack/temp issues without mutating.
     let err = ket_with_home(&root, &home, &["fsck"], false);
     assert!(
         err.contains("pack") || err.contains("temp"),
         "expected pack/temp error, got: {err}"
     );
 
-    // `fsck --repair` repairs derived packs/prefix and prunes corrupt non-authoritative indexes & temps.
     let repair_out = ket_with_home(
         &root,
         &home,
@@ -615,7 +594,6 @@ fn deleted_and_corrupted_derived_indexes_recover_safely_without_losing_history()
     assert!(!ket_dir.join(".staging-objects-crashed").exists());
     assert!(!ket_dir.join("daemon.json").exists());
 
-    // Strict fsck now passes and queries rebuild indexes cleanly.
     ket_with_home(
         &root,
         &home,
@@ -634,7 +612,6 @@ fn deleted_and_corrupted_derived_indexes_recover_safely_without_losing_history()
     );
     drop(ws);
 
-    // Also delete latest.json & all derived indexes completely: replay from genesis + log recovers!
     fs::remove_file(ket_dir.join("checkpoints/latest.json")).unwrap();
     fs::remove_file(ket_dir.join("checkpoints/latest.pack")).unwrap();
     fs::remove_file(ket_dir.join("checkpoints/latest.prefix")).unwrap();
@@ -667,13 +644,11 @@ fn deleted_and_corrupted_derived_indexes_recover_safely_without_losing_history()
 fn disconnected_drives_and_unavailable_paths_fail_closed_without_creating_phantom_stores() {
     let (tmp, root, home, _tip_path, _bot) = build_rich_workspace();
 
-    // Place backing repo under a simulated removable drive mount.
     let mount = tmp.path().join("removable-drive");
     let mounted_repo = mount.join("repo");
     fs::create_dir_all(&mount).unwrap();
     fs::rename(&root, &mounted_repo).unwrap();
 
-    // Open an external lens bound to the mounted repo.
     let lens_dir = tmp.path().join("local-lens");
     ket_with_home(
         &mounted_repo,
@@ -686,7 +661,6 @@ fn disconnected_drives_and_unavailable_paths_fail_closed_without_creating_phanto
         true,
     );
 
-    // Disconnect the drive (move the repo off the mountpoint, leaving `mount` empty).
     let offline_repo = tmp.path().join("unmounted-repo-storage");
     fs::rename(&mounted_repo, &offline_repo).unwrap();
     assert!(!mounted_repo.exists());
@@ -703,14 +677,12 @@ fn disconnected_drives_and_unavailable_paths_fail_closed_without_creating_phanto
             err.contains("unavailable") || err.contains("disconnected") || err.contains("moved"),
             "{args:?}: {err}"
         );
-        // Critical: never create a phantom `.ket` directory on an unmounted path!
         assert!(
             !mounted_repo.exists(),
             "command {args:?} created phantom path at disconnected mount!"
         );
     }
 
-    // Backup/restore targeting an unavailable/disconnected mount parent must also fail cleanly.
     let missing_mount_backup = tmp.path().join("missing-drive/nested/backup");
     let backup_err = ket_with_home(
         &offline_repo,
@@ -724,7 +696,6 @@ fn disconnected_drives_and_unavailable_paths_fail_closed_without_creating_phanto
     );
     assert!(!tmp.path().join("missing-drive").exists());
 
-    // Reconnect the drive -> lens immediately works again.
     fs::rename(&offline_repo, &mounted_repo).unwrap();
     ket_with_home(&lens_dir, &home, &["status"], true);
     ket_with_home(&lens_dir, &home, &["log"], true);
@@ -735,7 +706,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
     let (tmp, root, home, _tip_path, bot) = build_rich_workspace();
     let ket_dir = root.join(".ket");
 
-    // 1. Simulate legacy pre-schemaVersion files and run upgrade migration.
     for rel in ["config.json", "state.json", "log.jsonl", "metrics.jsonl"] {
         let p = ket_dir.join(rel);
         let raw = fs::read_to_string(&p).unwrap();
@@ -747,7 +717,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
     assert!(migrate_out.contains("Backup at"), "{migrate_out}");
     ket_with_home(&root, &home, &["fsck"], true);
 
-    // 2. Capture pre-F3 state, land F3, then simulate a crash mid-append with valid transaction.json.
     let pre_config = fs::read_to_string(ket_dir.join("config.json")).unwrap();
     let pre_state = fs::read_to_string(ket_dir.join("state.json")).unwrap();
     let pre_log = fs::read_to_string(ket_dir.join("log.jsonl")).unwrap();
@@ -798,7 +767,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
         }
     });
 
-    // Rewind disk files to simulate crash mid-append (torn log line + old state + pending journal).
     let mut torn_log = pre_log;
     torn_log.push_str(&log_suffix[..log_suffix.len() / 2]);
     write_atomic(&ket_dir.join("config.json"), pre_config.as_bytes()).unwrap();
@@ -811,7 +779,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
     )
     .unwrap();
 
-    // `fsck` and `backup create` without `--recover` must refuse without mutating pending journal.
     assert!(ket_with_home(&root, &home, &["fsck"], false).contains("Pending transaction"));
     let backup_dir = tmp.path().join("recovered-backup");
     assert!(ket_with_home(
@@ -824,7 +791,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
     assert!(ket_dir.join("transaction.json").is_file());
     assert!(!backup_dir.exists());
 
-    // `backup create --recover` completes the interrupted transaction idempotently and backs up F3!
     let backup_json = ket_with_home(
         &root,
         &home,
@@ -844,7 +810,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
     assert!(!ket_dir.join("transaction.json").exists());
     ket_with_home(&root, &home, &["fsck"], true);
 
-    // Simulate post-publish crash (transaction.json left after all files already published) -> idempotent!
     write_atomic(
         &ket_dir.join("transaction.json"),
         serde_json::to_vec(&journal).unwrap().as_slice(),
@@ -856,7 +821,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
         serde_json::from_str(&ket_with_home(&root, &home, &["log", "--json"], true)).unwrap();
     assert_eq!(log_after["entries"].as_array().unwrap().len(), 3);
 
-    // Restore from the recovered backup on a clean machine -> exact F3!
     let clean_home = tmp.path().join("clean-home-tx");
     let restored = tmp.path().join("restored-after-tx");
     ket_with_home(
@@ -887,8 +851,6 @@ fn upgrade_migration_and_interrupted_transaction_recovery_preserve_committed_his
 fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() {
     let (tmp, root, home, _tip_path, _bot) = build_rich_workspace();
 
-    // Helper: copy workspace, corrupt one authoritative file, assert every maintenance command
-    // fails safely AND leaves exact corrupt evidence bytes untouched AND emits no backup.
     let assert_corrupt_preserved = |label: &str, corrupt_fn: &dyn Fn(&Path) -> (PathBuf, Vec<u8>)| {
         let copy = tmp.path().join(format!("corrupt-{label}"));
         copy_dir_recursive(&root, &copy);
@@ -930,7 +892,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         );
     };
 
-    // 1. Corrupt object blob (SHA-384 mismatch)
     assert_corrupt_preserved("object-blob", &|ws_root| {
         let mut target = None;
         for shard in fs::read_dir(ws_root.join(".ket/objects")).unwrap().flatten() {
@@ -948,7 +909,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         (target, bytes)
     });
 
-    // 2. Corrupt log.jsonl (tampered entry)
     assert_corrupt_preserved("log-jsonl", &|ws_root| {
         let target = ws_root.join(".ket/log.jsonl");
         let raw = fs::read_to_string(&target).unwrap();
@@ -964,7 +924,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         (target, bytes)
     });
 
-    // 3. Corrupt state.json (log tip mismatch)
     assert_corrupt_preserved("state-json", &|ws_root| {
         let target = ws_root.join(".ket/state.json");
         let mut v: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
@@ -974,7 +933,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         (target, bytes)
     });
 
-    // 4. Corrupt config.json (trust-anchor HMAC violation)
     assert_corrupt_preserved("config-hmac", &|ws_root| {
         let target = ws_root.join(".ket/config.json");
         let mut v: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
@@ -984,7 +942,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         (target, bytes)
     });
 
-    // 5. Corrupt genesis.json (Merkle root mismatch)
     assert_corrupt_preserved("genesis-json", &|ws_root| {
         let target = ws_root.join(".ket/checkpoints/genesis.json");
         let mut v: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
@@ -994,7 +951,6 @@ fn authoritative_corruption_fails_safely_and_preserves_evidence_for_diagnosis() 
         (target, bytes)
     });
 
-    // 6. Corrupt transaction.json (preserved untouched on recovery failure)
     assert_corrupt_preserved("transaction-json", &|ws_root| {
         let target = ws_root.join(".ket/transaction.json");
         let bytes = b"{\"schemaVersion\":1,\"config\":\"bad\"}".to_vec();
@@ -1057,7 +1013,6 @@ fn compacted_store_with_klog_kpack_and_revoked_actor_survives_backup_restore_and
     ws.persist_all().unwrap();
     drop(ws);
 
-    // Revoke temp-bot after its commits: history must remain verifiable while actor stays revoked.
     ket_with_home(&root, &home, &["actor", "revoke", "temp-bot"], true);
     ket_with_home(
         &root,
@@ -1067,7 +1022,6 @@ fn compacted_store_with_klog_kpack_and_revoked_actor_survives_backup_restore_and
     );
     assert!(root.join(".ket/log.klog").is_file());
 
-    // Corrupt any generated `.kgraph` companion index and verify `fsck --repair` recovers cleanly.
     let graph_dir = root.join(".ket/graph");
     if graph_dir.is_dir() {
         for entry in fs::read_dir(&graph_dir).unwrap().flatten() {
@@ -1096,7 +1050,6 @@ fn compacted_store_with_klog_kpack_and_revoked_actor_survives_backup_restore_and
     let orig_actors = ket_with_home(&root, &home, &["actor", "list"], true);
     assert!(orig_actors.contains("revoked"), "{orig_actors}");
 
-    // Backup compacted store and restore onto a clean machine.
     let backup_dir = tmp.path().join("compacted-backup");
     ket_with_home(
         &root,
@@ -1143,7 +1096,6 @@ fn compacted_store_with_klog_kpack_and_revoked_actor_survives_backup_restore_and
     assert_eq!(collect_tree_bytes(&rest_f1), collect_tree_bytes(&orig_f1));
     assert_eq!(collect_tree_bytes(&rest_f2), collect_tree_bytes(&orig_f2));
 
-    // Confirm revoked actor remains blocked on restored store.
     let mut restored_ws = KetWorkspaceServer::new(&restored, None, McpProfile::Full)
         .unwrap()
         .with_key_home(&clean_home);

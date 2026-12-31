@@ -972,7 +972,6 @@ fn stage_and_validate_backup(
         ));
     }
 
-    // Confirm strict non-repair verification passes on the staged store prior to activation.
     let mut strict_plan = Plan {
         repair: false,
         require_derived_packs: true,
@@ -1057,7 +1056,6 @@ pub fn restore_workspace(
             staging.path(),
             &summary.frontier_id,
         )?;
-        // Keep in-place restored lens strictly portable (no hardcoded machine-local path).
         lens.store_root = None;
         lens.source_dir = None;
         lens.save(staging.path())?;
@@ -1093,7 +1091,6 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
     let ket_dir = root.join(".ket");
     let mut report = DerivedIndexReport::default();
 
-    // 1. Stale batch staging directories / temp files in `.ket/`
     if let Ok(entries) = fs::read_dir(&ket_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -1120,7 +1117,6 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
         }
     }
 
-    // 2. Stale/corrupt `.ket/daemon.json` when `daemon.lock` is not held
     let daemon_json = ket_dir.join("daemon.json");
     if exists(&daemon_json)? && daemon_json.is_file() {
         let active_daemon = crate::server::DaemonClient::discover(root).is_ok_and(|c| c.is_some());
@@ -1136,7 +1132,6 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
         }
     }
 
-    // 3. Derived `.ket/graph/*.kgraph` companion indexes
     let graph_dir = crate::graph_store::graph_index_dir(root);
     let packs_dir = ket_dir.join("objects/packs");
     if exists(&graph_dir)? && graph_dir.is_dir() {
@@ -1173,7 +1168,6 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
         }
     }
 
-    // 4. Derived `.ket/search/` trigram search index
     let search_dir = ket_dir.join("search");
     if exists(&search_dir)? && search_dir.is_dir() {
         let (valid, corrupt, stale_tmp, pruned) =
@@ -1184,7 +1178,6 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
         report.pruned += pruned;
     }
 
-    // 5. Derived `.ket/witness-index.bin`
     let witness_path = crate::workspace::witness_index::witness_index_path(root);
     if exists(&witness_path)? && witness_path.is_file() {
         if crate::workspace::witness_index::load_persisted(root).is_some() {

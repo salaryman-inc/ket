@@ -364,10 +364,7 @@ fn inspect_locked(
                     Err(e) if plan.migrate => {
                         return Err(format!("{}: {e}", path.display()));
                     }
-                    Ok(_) | Err(_) => {
-                        // Valid or corrupt machine-local daemon descriptor; non-authoritative
-                        // and handled by derived/runtime inspection after authoritative checks.
-                    }
+                    Ok(_) | Err(_) => {}
                 }
             }
             "webhook_outbox.json" => {
