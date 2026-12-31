@@ -384,6 +384,7 @@ fn build_ui_state(
     let mut audit_entries = Vec::with_capacity(entries.len());
 
     let mut schemas = super::resource_review::initial(&ws.genesis_graph);
+    let mut history_frontiers = resource_review::HistoryFrontiers::new(ws, entries);
     let mut review_budget = 8;
     for (position, entry) in entries.iter().enumerate() {
         let patch = &entry.patch;
@@ -436,7 +437,7 @@ fn build_ui_state(
         }
 
         let summaries = if !excised && entries.len() - position <= 8 {
-            resource_review::history(ws, patch, &mut review_budget)
+            resource_review::history(&mut history_frontiers, patch, &mut review_budget)
         } else {
             BTreeMap::new()
         };
