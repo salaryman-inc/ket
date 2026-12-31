@@ -18,9 +18,11 @@ pub use portability::{
     StorageInventoryReport, StoreEntryClass, BACKUP_FORMAT_VERSION, BACKUP_MANIFEST_FILE,
 };
 pub use trust_reapproval::{
-    apply_trust_reapproval, inspect_workspace_trust, plan_trust_reapproval, redact_remote_url,
+    apply_trust_reapproval, inspect_workspace_trust, plan_trust_reapproval,
+    preflight_trust_reapproval, redact_remote_url, verify_plugin_remap_candidate,
     ExternalPluginTrustEntry, RemoteTrustEntry, TrustAnchorStatus, TrustInspectionReport,
     TrustReapprovalPlan, TrustReapprovalReport, TrustReapprovalSelection,
+    TrustSelectionPreflight,
 };
 pub(super) use portability::is_temp_artifact_name;
 

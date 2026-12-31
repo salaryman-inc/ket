@@ -15,7 +15,7 @@ use ket_lang::ExternalLanguagePluginPin;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -67,6 +67,8 @@ pub struct ExternalPluginTrustEntry {
     pub id: String,
     pub extensions: Vec<String>,
     pub entry_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_entry_path: Option<String>,
     pub expected_sha512: String,
     pub entry_exists: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,7 +97,8 @@ pub struct TrustInspectionReport {
     pub external_plugins: Vec<ExternalPluginTrustEntry>,
 }
 
-/// Explicit operator keep/drop selections and optional signing key reconnection for trust re-anchoring.
+/// Explicit operator keep/drop selections, optional plugin path remappings, and optional signing
+/// key reconnection for trust re-anchoring.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustReapprovalSelection {
     pub approve_remotes: BTreeSet<String>,
@@ -106,9 +109,19 @@ pub struct TrustReapprovalSelection {
     pub drop_plugins: BTreeSet<String>,
     pub approve_all_plugins: bool,
     pub drop_all_plugins: bool,
+    pub remap_plugins: BTreeMap<String, PathBuf>,
     pub key_path: Option<PathBuf>,
     pub reconnect_from_ket_home: bool,
     pub key_home_override: Option<PathBuf>,
+}
+
+/// Result of read-only preflight validation of pre-supplied trust re-approval selections,
+/// listing any configured remotes or external plugins still awaiting an explicit decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustSelectionPreflight {
+    pub inspection: TrustInspectionReport,
+    pub undecided_remotes: Vec<String>,
+    pub undecided_plugins: Vec<String>,
 }
 
 /// Deterministic reviewed plan bound cryptographically to exact live configuration and selections.
@@ -164,6 +177,7 @@ struct ResolvedSelection {
     loaded: LoadedConfigAndState,
     kept_remote_names: BTreeSet<String>,
     kept_plugin_ids: BTreeSet<String>,
+    remapped_plugin_paths: BTreeMap<String, String>,
     key_candidate: Option<ResolvedKeyCandidate>,
 }
 
@@ -296,83 +310,233 @@ fn inspect_remote(name: &str, raw_url: &str) -> RemoteTrustEntry {
 }
 
 fn inspect_external_plugin(pin: &ExternalLanguagePluginPin) -> ExternalPluginTrustEntry {
+    inspect_external_plugin_at_path(pin, Path::new(&pin.entry_path), false)
+}
+
+fn inspect_external_plugin_at_path(
+    pin: &ExternalLanguagePluginPin,
+    path: &Path,
+    is_remap: bool,
+) -> ExternalPluginTrustEntry {
     let expected_valid = pin.expected_sha512.len() == 128
         && pin
             .expected_sha512
             .bytes()
             .all(|b| b.is_ascii_hexdigit());
-    let path = Path::new(&pin.entry_path);
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => ExternalPluginTrustEntry {
-            id: pin.id.clone(),
-            extensions: pin.extensions.clone(),
-            entry_path: pin.entry_path.clone(),
-            expected_sha512: pin.expected_sha512.clone(),
-            entry_exists: false,
-            actual_sha512: None,
-            digest_matches: None,
-            entry_error: Some(format!("Plugin entry not found: {}", pin.entry_path)),
-        },
-        Err(e) => ExternalPluginTrustEntry {
-            id: pin.id.clone(),
-            extensions: pin.extensions.clone(),
-            entry_path: pin.entry_path.clone(),
-            expected_sha512: pin.expected_sha512.clone(),
-            entry_exists: false,
-            actual_sha512: None,
-            digest_matches: None,
-            entry_error: Some(format!("Cannot stat plugin entry {}: {e}", pin.entry_path)),
-        },
-        Ok(_) => match streaming_sha512_regular_file(path) {
-            Ok(actual) => {
-                if expected_valid {
-                    let matches = actual.eq_ignore_ascii_case(&pin.expected_sha512);
-                    let entry_error = if matches {
-                        None
-                    } else {
-                        Some(format!(
-                            "Plugin \"{}\" SHA-512 mismatch (possible tampering)",
-                            pin.id
-                        ))
-                    };
-                    ExternalPluginTrustEntry {
-                        id: pin.id.clone(),
-                        extensions: pin.extensions.clone(),
-                        entry_path: pin.entry_path.clone(),
-                        expected_sha512: pin.expected_sha512.clone(),
-                        entry_exists: true,
-                        actual_sha512: Some(actual),
-                        digest_matches: Some(matches),
-                        entry_error,
-                    }
-                } else {
-                    ExternalPluginTrustEntry {
-                        id: pin.id.clone(),
-                        extensions: pin.extensions.clone(),
-                        entry_path: pin.entry_path.clone(),
-                        expected_sha512: pin.expected_sha512.clone(),
-                        entry_exists: true,
-                        actual_sha512: Some(actual),
-                        digest_matches: Some(false),
-                        entry_error: Some(format!(
-                            "Plugin \"{}\" has missing or malformed SHA-512 pin (expected 128 hex chars)",
-                            pin.id
-                        )),
-                    }
-                }
-            }
-            Err(err) => ExternalPluginTrustEntry {
+    let display_path = if is_remap {
+        path.display().to_string()
+    } else {
+        pin.entry_path.clone()
+    };
+    let fallback_previous = if is_remap && display_path != pin.entry_path {
+        Some(pin.entry_path.clone())
+    } else {
+        None
+    };
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return ExternalPluginTrustEntry {
                 id: pin.id.clone(),
                 extensions: pin.extensions.clone(),
-                entry_path: pin.entry_path.clone(),
+                entry_path: display_path,
+                previous_entry_path: fallback_previous,
                 expected_sha512: pin.expected_sha512.clone(),
                 entry_exists: false,
                 actual_sha512: None,
                 digest_matches: None,
-                entry_error: Some(err),
+                entry_error: Some(format!("Plugin entry not found: {}", path.display())),
+            };
+        }
+        Err(e) => {
+            return ExternalPluginTrustEntry {
+                id: pin.id.clone(),
+                extensions: pin.extensions.clone(),
+                entry_path: display_path,
+                previous_entry_path: fallback_previous,
+                expected_sha512: pin.expected_sha512.clone(),
+                entry_exists: false,
+                actual_sha512: None,
+                digest_matches: None,
+                entry_error: Some(format!("Cannot stat plugin entry {}: {e}", path.display())),
+            };
+        }
+    };
+
+    if meta.is_symlink() {
+        return ExternalPluginTrustEntry {
+            id: pin.id.clone(),
+            extensions: pin.extensions.clone(),
+            entry_path: display_path,
+            previous_entry_path: fallback_previous,
+            expected_sha512: pin.expected_sha512.clone(),
+            entry_exists: false,
+            actual_sha512: None,
+            digest_matches: None,
+            entry_error: Some(format!(
+                "Refusing symlink plugin entry at {}",
+                path.display()
+            )),
+        };
+    }
+
+    if !meta.is_file() {
+        return ExternalPluginTrustEntry {
+            id: pin.id.clone(),
+            extensions: pin.extensions.clone(),
+            entry_path: display_path,
+            previous_entry_path: fallback_previous,
+            expected_sha512: pin.expected_sha512.clone(),
+            entry_exists: false,
+            actual_sha512: None,
+            digest_matches: None,
+            entry_error: Some(format!(
+                "Plugin entry is not a regular file: {}",
+                path.display()
+            )),
+        };
+    }
+
+    let (hash_path, effective_entry_path) = if is_remap {
+        match path.canonicalize() {
+            Ok(canonical) => match canonical.to_str() {
+                Some(text) => (canonical.clone(), text.to_owned()),
+                None => {
+                    return ExternalPluginTrustEntry {
+                        id: pin.id.clone(),
+                        extensions: pin.extensions.clone(),
+                        entry_path: display_path,
+                        previous_entry_path: fallback_previous,
+                        expected_sha512: pin.expected_sha512.clone(),
+                        entry_exists: false,
+                        actual_sha512: None,
+                        digest_matches: None,
+                        entry_error: Some(format!(
+                            "Plugin entry path is not valid UTF-8: {}",
+                            canonical.display()
+                        )),
+                    };
+                }
             },
+            Err(e) => {
+                return ExternalPluginTrustEntry {
+                    id: pin.id.clone(),
+                    extensions: pin.extensions.clone(),
+                    entry_path: display_path,
+                    previous_entry_path: fallback_previous,
+                    expected_sha512: pin.expected_sha512.clone(),
+                    entry_exists: false,
+                    actual_sha512: None,
+                    digest_matches: None,
+                    entry_error: Some(format!(
+                        "Cannot resolve plugin entry {}: {e}",
+                        path.display()
+                    )),
+                };
+            }
+        }
+    } else {
+        (path.to_path_buf(), pin.entry_path.clone())
+    };
+
+    let previous_entry_path = if is_remap && effective_entry_path != pin.entry_path {
+        Some(pin.entry_path.clone())
+    } else {
+        None
+    };
+
+    match streaming_sha512_regular_file(&hash_path) {
+        Ok(actual) => {
+            if expected_valid {
+                let matches = actual.eq_ignore_ascii_case(&pin.expected_sha512);
+                let entry_error = if matches {
+                    None
+                } else {
+                    Some(format!(
+                        "Plugin \"{}\" SHA-512 mismatch (possible tampering)",
+                        pin.id
+                    ))
+                };
+                ExternalPluginTrustEntry {
+                    id: pin.id.clone(),
+                    extensions: pin.extensions.clone(),
+                    entry_path: effective_entry_path,
+                    previous_entry_path,
+                    expected_sha512: pin.expected_sha512.clone(),
+                    entry_exists: true,
+                    actual_sha512: Some(actual),
+                    digest_matches: Some(matches),
+                    entry_error,
+                }
+            } else {
+                ExternalPluginTrustEntry {
+                    id: pin.id.clone(),
+                    extensions: pin.extensions.clone(),
+                    entry_path: effective_entry_path,
+                    previous_entry_path,
+                    expected_sha512: pin.expected_sha512.clone(),
+                    entry_exists: true,
+                    actual_sha512: Some(actual),
+                    digest_matches: Some(false),
+                    entry_error: Some(format!(
+                        "Plugin \"{}\" has missing or malformed SHA-512 pin (expected 128 hex chars)",
+                        pin.id
+                    )),
+                }
+            }
+        }
+        Err(err) => ExternalPluginTrustEntry {
+            id: pin.id.clone(),
+            extensions: pin.extensions.clone(),
+            entry_path: effective_entry_path,
+            previous_entry_path,
+            expected_sha512: pin.expected_sha512.clone(),
+            entry_exists: false,
+            actual_sha512: None,
+            digest_matches: None,
+            entry_error: Some(err),
         },
     }
+}
+
+/// Verify a candidate replacement file path for an existing external plugin pin without executing
+/// the file or mutating workspace configuration, retaining the original expected SHA-512.
+pub fn verify_plugin_remap_candidate(
+    existing: &ExternalPluginTrustEntry,
+    new_path: &Path,
+) -> Result<ExternalPluginTrustEntry, String> {
+    if existing.id.trim().is_empty() || existing.extensions.is_empty() {
+        return Err(format!(
+            "Cannot remap malformed external plugin '{}'. Drop it explicitly instead.",
+            existing.id
+        ));
+    }
+    if new_path.as_os_str().is_empty() {
+        return Err(format!(
+            "Replacement path for external plugin '{}' must not be empty",
+            existing.id
+        ));
+    }
+    let pin = ExternalLanguagePluginPin {
+        id: existing.id.clone(),
+        extensions: existing.extensions.clone(),
+        entry_path: existing.entry_path.clone(),
+        expected_sha512: existing.expected_sha512.clone(),
+    };
+    let entry = inspect_external_plugin_at_path(&pin, new_path, true);
+    if !entry.entry_exists || entry.digest_matches != Some(true) {
+        let reason = entry
+            .entry_error
+            .as_deref()
+            .unwrap_or("plugin binary is missing or SHA-512 does not match pin");
+        return Err(format!(
+            "Cannot remap external plugin '{}' to {}: {reason}",
+            existing.id,
+            new_path.display()
+        ));
+    }
+    Ok(entry)
 }
 
 fn build_inspection_report(
@@ -593,10 +757,16 @@ fn resolve_key_candidate_readonly(
     }))
 }
 
-fn validate_and_resolve_selection(
+enum EvaluatedSelection {
+    Preflight(Box<TrustSelectionPreflight>),
+    Resolved(Box<ResolvedSelection>),
+}
+
+fn evaluate_selection(
     root: &Path,
     selection: &TrustReapprovalSelection,
-) -> Result<ResolvedSelection, String> {
+    allow_undecided: bool,
+) -> Result<EvaluatedSelection, String> {
     if has_pending_journal(&root.join(".ket")) {
         return Err(
             "Pending .ket/transaction.json found; recover the workspace transaction before re-anchoring trust"
@@ -620,6 +790,18 @@ fn validate_and_resolve_selection(
         if selection.drop_plugins.contains(id) {
             return Err(format!(
                 "Conflicting selection for external plugin '{id}': cannot both approve and drop"
+            ));
+        }
+    }
+    for (id, new_path) in &selection.remap_plugins {
+        if id.trim().is_empty() || new_path.as_os_str().is_empty() {
+            return Err(format!(
+                "Invalid remap selection for external plugin '{id}': plugin ID and replacement path must be non-empty"
+            ));
+        }
+        if selection.drop_all_plugins || selection.drop_plugins.contains(id) {
+            return Err(format!(
+                "Conflicting selection for external plugin '{id}': cannot both remap and drop"
             ));
         }
     }
@@ -652,6 +834,7 @@ fn validate_and_resolve_selection(
         .approve_plugins
         .iter()
         .chain(selection.drop_plugins.iter())
+        .chain(selection.remap_plugins.keys())
     {
         if !configured_plugins.contains(id.as_str()) {
             return Err(format!(
@@ -714,14 +897,23 @@ fn validate_and_resolve_selection(
     let mut kept_plugins = Vec::new();
     let mut dropped_plugins = Vec::new();
     let mut kept_plugin_ids = BTreeSet::new();
+    let mut remapped_plugin_paths = BTreeMap::new();
     let mut undecided_plugins = Vec::new();
     let mut canonical_kept_plugins = Vec::new();
     let mut canonical_dropped_plugins = Vec::new();
 
-    for entry in &inspection.external_plugins {
-        let approved =
-            selection.approve_all_plugins || selection.approve_plugins.contains(&entry.id);
+    for (idx, entry) in inspection.external_plugins.iter().enumerate() {
+        let remapped_path = selection.remap_plugins.get(&entry.id);
+        let approved = selection.approve_all_plugins
+            || selection.approve_plugins.contains(&entry.id)
+            || remapped_path.is_some();
         let dropped = selection.drop_all_plugins || selection.drop_plugins.contains(&entry.id);
+        if remapped_path.is_some() && dropped {
+            return Err(format!(
+                "Conflicting selection for external plugin '{}': cannot both remap and drop",
+                entry.id
+            ));
+        }
         if approved && dropped {
             return Err(format!(
                 "Conflicting selection for external plugin '{}': cannot both approve and drop",
@@ -735,24 +927,41 @@ fn validate_and_resolve_selection(
                     entry.id, entry.id
                 ));
             }
-            if !entry.entry_exists || entry.digest_matches != Some(true) {
-                let reason = entry
+            let effective_entry = if let Some(new_path) = remapped_path {
+                inspect_external_plugin_at_path(
+                    &loaded.config.external_plugins[idx],
+                    new_path,
+                    true,
+                )
+            } else {
+                entry.clone()
+            };
+            if !effective_entry.entry_exists || effective_entry.digest_matches != Some(true) {
+                let reason = effective_entry
                     .entry_error
                     .as_deref()
                     .unwrap_or("plugin binary is missing or SHA-512 does not match pin");
                 return Err(format!(
-                    "Cannot approve external plugin '{}': {reason}. Install the matching pinned binary or drop it with --drop-plugin {}.",
-                    entry.id, entry.id
+                    "Cannot approve external plugin '{}': {reason}. Install or remap the matching pinned binary with --remap-plugin {}=<new-path>, or drop it with --drop-plugin {}.",
+                    entry.id, entry.id, entry.id
                 ));
             }
             kept_plugin_ids.insert(entry.id.clone());
-            kept_plugins.push(entry.clone());
-            canonical_kept_plugins.push(json!({
-                "id": &entry.id,
-                "extensions": &entry.extensions,
-                "entryPath": &entry.entry_path,
-                "expectedSha512": &entry.expected_sha512,
-            }));
+            if remapped_path.is_some() {
+                remapped_plugin_paths
+                    .insert(entry.id.clone(), effective_entry.entry_path.clone());
+            }
+            let mut canonical_plugin = json!({
+                "id": &effective_entry.id,
+                "extensions": &effective_entry.extensions,
+                "entryPath": &effective_entry.entry_path,
+                "expectedSha512": &effective_entry.expected_sha512,
+            });
+            if let Some(ref prev) = effective_entry.previous_entry_path {
+                canonical_plugin["previousEntryPath"] = json!(prev);
+            }
+            kept_plugins.push(effective_entry);
+            canonical_kept_plugins.push(canonical_plugin);
         } else if dropped {
             dropped_plugins.push(entry.clone());
             canonical_dropped_plugins.push(json!({
@@ -764,6 +973,18 @@ fn validate_and_resolve_selection(
         } else {
             undecided_plugins.push(entry.id.clone());
         }
+    }
+
+    let key_candidate = resolve_key_candidate_readonly(root, &loaded.config, selection)?;
+
+    if allow_undecided {
+        return Ok(EvaluatedSelection::Preflight(Box::new(
+            TrustSelectionPreflight {
+                inspection,
+                undecided_remotes,
+                undecided_plugins,
+            },
+        )));
     }
 
     if !undecided_remotes.is_empty() || !undecided_plugins.is_empty() {
@@ -783,7 +1004,6 @@ fn validate_and_resolve_selection(
         ));
     }
 
-    let key_candidate = resolve_key_candidate_readonly(root, &loaded.config, selection)?;
     let reconnected_actor = key_candidate.as_ref().map(|c| c.key.actor_id.clone());
     let reconnected_key_public_fingerprint =
         key_candidate.as_ref().map(|c| c.public_fingerprint.clone());
@@ -817,13 +1037,40 @@ fn validate_and_resolve_selection(
         reconnected_key_public_fingerprint,
     };
 
-    Ok(ResolvedSelection {
+    Ok(EvaluatedSelection::Resolved(Box::new(ResolvedSelection {
         plan,
         loaded,
         kept_remote_names,
         kept_plugin_ids,
+        remapped_plugin_paths,
         key_candidate,
-    })
+    })))
+}
+
+fn validate_and_resolve_selection(
+    root: &Path,
+    selection: &TrustReapprovalSelection,
+) -> Result<ResolvedSelection, String> {
+    match evaluate_selection(root, selection, false)? {
+        EvaluatedSelection::Resolved(resolved) => Ok(*resolved),
+        EvaluatedSelection::Preflight(_) => {
+            Err("Internal error: expected resolved trust selection".into())
+        }
+    }
+}
+
+/// Validate pre-supplied trust re-approval flags, remapped plugin paths, and optional signing
+/// key read-only, reporting which remotes or external plugins still await an explicit decision.
+pub fn preflight_trust_reapproval(
+    root: &Path,
+    selection: &TrustReapprovalSelection,
+) -> Result<TrustSelectionPreflight, String> {
+    match evaluate_selection(root, selection, true)? {
+        EvaluatedSelection::Preflight(preflight) => Ok(*preflight),
+        EvaluatedSelection::Resolved(_) => {
+            Err("Internal error: expected preflight trust selection".into())
+        }
+    }
 }
 
 /// Preview a trust re-approval operation read-only and compute a deterministic `planId`
@@ -986,6 +1233,11 @@ pub fn apply_trust_reapproval(
         .retain(|name, _| resolved.kept_remote_names.contains(name));
     cfg.external_plugins
         .retain(|pin| resolved.kept_plugin_ids.contains(&pin.id));
+    for pin in &mut cfg.external_plugins {
+        if let Some(remapped_path) = resolved.remapped_plugin_paths.get(&pin.id) {
+            pin.entry_path = remapped_path.clone();
+        }
+    }
 
     let trust_key = identity::ensure_trust_anchor_key(root, cfg.key_id.as_deref(), key_home)?;
     cfg.trust_anchor_mac = None;
