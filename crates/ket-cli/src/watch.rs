@@ -3,8 +3,8 @@ use clap::Args;
 use ket_daemon::server::DaemonClient;
 use ket_daemon::{
     compute_lens_drift, compute_remote_freshness, human_lens_status,
-    refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer, LocalLensManifest,
-    McpProfile, RemoteFreshnessReport,
+    refresh_lens_conflicts_sidecar, sync_human_lens, DaemonSyncWorktreeRequest, KetWorkspaceServer,
+    LocalLensManifest, McpProfile, RemoteFreshnessReport,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -50,6 +50,7 @@ struct WatchState {
     frontier: String,
     expected_revision: Option<String>,
     remote_freshness: Option<RemoteFreshnessReport>,
+    standalone_server: Option<KetWorkspaceServer>,
 }
 
 enum SseSignal {
@@ -295,12 +296,40 @@ impl Watch {
         }
     }
 
+    fn emit_sync_report(frontier: &str, updated: &[String], preserved: &[String]) -> Result<(), String> {
+        match cli_contract::output_mode() {
+            OutputMode::Jsonl => {
+                cli_contract::emit_jsonl_value(&json!({
+                    "type": "sync",
+                    "frontier": frontier,
+                    "updatedCount": updated.len(),
+                    "preservedLocalCount": preserved.len(),
+                    "updatedFiles": updated,
+                    "preservedLocalFiles": preserved,
+                }))?;
+            }
+            OutputMode::Json | OutputMode::Quiet => {}
+            OutputMode::Human => {
+                println!(
+                    "Synced {} (updated={}, preservedLocal={})",
+                    frontier,
+                    updated.len(),
+                    preserved.len()
+                );
+                let _ = io::stdout().flush();
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn refresh_and_report(
         &self,
         src_dir: &Path,
         work_dir: &Path,
         store: Option<&PathBuf>,
         store_root: &Path,
+        active_daemon: Option<&DaemonClient>,
         state: &mut WatchState,
         force_reload: bool,
     ) -> Result<(), String> {
@@ -315,22 +344,57 @@ impl Watch {
         let stamp = (log_stamp, state_stamp);
         let mut refreshed_sidecar = false;
         let mut sync_outcome: Option<(Vec<String>, Vec<String>)> = None;
-        if force_reload
+        let needs_refresh = force_reload
             || state.frontier.is_empty()
             || state.last_stamp.as_ref() != Some(&stamp)
-            || (self.sync && status.0 != state.frontier)
-        {
-            let mut server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
+            || (self.sync && status.0 != state.frontier);
+
+        if let Some(client) = active_daemon {
+            state.standalone_server = None;
+            if needs_refresh {
+                if self.sync {
+                    let res = client.sync_worktree(&DaemonSyncWorktreeRequest {
+                        work_dir: work_dir.to_path_buf(),
+                        expected_revision,
+                        only_if_behind: true,
+                        refresh_conflicts: true,
+                        ensure_in_place: false,
+                    })?;
+                    state.frontier = res.frontier;
+                    state.last_stamp = Some(stamp);
+                    state.remote_freshness = res.remote_freshness;
+                    refreshed_sidecar = true;
+                    if res.synced {
+                        if matches!(cli_contract::output_mode(), OutputMode::Json) {
+                            sync_outcome = Some((res.updated, res.preserved));
+                        } else {
+                            Self::emit_sync_report(&state.frontier, &res.updated, &res.preserved)?;
+                        }
+                        status = human_lens_status(work_dir)?;
+                    }
+                } else {
+                    let ctx = client.workspace_context()?;
+                    state.frontier = ctx.frontier;
+                    state.last_stamp = Some(stamp);
+                    state.remote_freshness = ctx.remote_freshness;
+                }
+            }
+        } else if needs_refresh {
+            if let Some(ref mut server) = state.standalone_server {
+                server.refresh_if_stale()?;
+            } else {
+                state.standalone_server = Some(KetWorkspaceServer::new(
+                    src_dir,
+                    store.cloned(),
+                    McpProfile::Full,
+                )?);
+            }
+            let server = state.standalone_server.as_mut().unwrap();
             state.frontier = server.repo.frontier_id();
             state.last_stamp = Some(stamp);
-            let observed_upstream = DaemonClient::discover(store_root)
-                .ok()
-                .flatten()
-                .and_then(|c| c.observed_upstream());
-            state.remote_freshness =
-                compute_remote_freshness(&server, observed_upstream.as_ref()).ok();
+            state.remote_freshness = compute_remote_freshness(server, None).ok();
             if self.sync && status.0 != state.frontier {
-                let (updated, preserved) = server.with_snapshot(|ws| {
+                let (registry, graph, frontier) = server.with_snapshot(|ws| {
                     if let Some(ref expected) = expected_revision {
                         if expected != &ws.revision_id()? {
                             return Err(
@@ -338,52 +402,43 @@ impl Watch {
                             );
                         }
                     }
-                    let frontier = ws.repo.frontier_id();
-                    sync_human_lens(&ws.registry, &ws.repo.graph, work_dir, &frontier)
+                    Ok((
+                        std::sync::Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                    ))
                 })?;
-                state.frontier = server.repo.frontier_id();
-                match cli_contract::output_mode() {
-                    OutputMode::Jsonl => {
-                        cli_contract::emit_jsonl_value(&json!({
-                            "type": "sync",
-                            "frontier": state.frontier,
-                            "updatedCount": updated.len(),
-                            "preservedLocalCount": preserved.len(),
-                            "updatedFiles": updated,
-                            "preservedLocalFiles": preserved,
-                        }))?;
-                    }
-                    OutputMode::Json => {
-                        sync_outcome = Some((updated, preserved));
-                    }
-                    OutputMode::Quiet => {}
-                    OutputMode::Human => {
-                        println!(
-                            "Synced {} (updated={}, preservedLocal={})",
-                            state.frontier,
-                            updated.len(),
-                            preserved.len()
-                        );
-                        let _ = io::stdout().flush();
-                    }
+                let (updated, preserved) = sync_human_lens(&registry, &graph, work_dir, &frontier)?;
+                state.frontier = frontier;
+                if matches!(cli_contract::output_mode(), OutputMode::Json) {
+                    sync_outcome = Some((updated, preserved));
+                } else {
+                    Self::emit_sync_report(&state.frontier, &updated, &preserved)?;
                 }
                 status = human_lens_status(work_dir)?;
             }
             if self.sync {
-                let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                let _ = refresh_lens_conflicts_sidecar(server, work_dir);
                 refreshed_sidecar = true;
             }
         }
+
         let current = (status, state.frontier.clone());
         if state.previous.as_ref() != Some(&current) {
             if self.sync
                 && !refreshed_sidecar
                 && work_dir.join(".ket-lens/conflicts.json").is_file()
             {
-                if let Ok(server) =
-                    KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)
-                {
-                    let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                if let Some(client) = active_daemon {
+                    let _ = client.sync_worktree(&DaemonSyncWorktreeRequest {
+                        work_dir: work_dir.to_path_buf(),
+                        expected_revision: None,
+                        only_if_behind: true,
+                        refresh_conflicts: true,
+                        ensure_in_place: false,
+                    });
+                } else if let Some(ref server) = state.standalone_server {
+                    let _ = refresh_lens_conflicts_sidecar(server, work_dir);
                 }
             }
             let ((base, dirty), head) = &current;
@@ -479,21 +534,14 @@ impl Watch {
         let (src_dir, work_dir, store) = self.resolve_targets()?;
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
         let active_daemon = crate::daemon::active_owner(&store_root)?;
-        let expected_revision = if self.sync {
-            active_daemon.as_ref().map(DaemonClient::sync).transpose()?
-        } else {
-            None
-        };
-        let mut state = WatchState {
-            expected_revision,
-            ..WatchState::default()
-        };
+        let mut state = WatchState::default();
 
         self.refresh_and_report(
             &src_dir,
             &work_dir,
             store.as_ref(),
             &store_root,
+            active_daemon.as_ref(),
             &mut state,
             false,
         )?;
@@ -514,32 +562,38 @@ impl Watch {
                     while let Ok(next) = rx.try_recv() {
                         force |= signal_needs_reload(&next, &state.frontier);
                     }
+                    let current_daemon = crate::daemon::active_owner(&store_root)?;
                     self.refresh_and_report(
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
                         &store_root,
+                        current_daemon.as_ref(),
                         &mut state,
                         force,
                     )?;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let current_daemon = crate::daemon::active_owner(&store_root)?;
                     self.refresh_and_report(
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
                         &store_root,
+                        current_daemon.as_ref(),
                         &mut state,
                         false,
                     )?;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     thread::sleep(poll_interval);
+                    let current_daemon = crate::daemon::active_owner(&store_root)?;
                     self.refresh_and_report(
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
                         &store_root,
+                        current_daemon.as_ref(),
                         &mut state,
                         false,
                     )?;

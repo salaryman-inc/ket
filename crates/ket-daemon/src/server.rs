@@ -13,7 +13,12 @@ mod stdio;
 mod ui;
 mod upstream;
 
-pub use descriptor::DaemonClient;
+pub use descriptor::{
+    DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSignerCallback,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    RemoteSignRequest, RemoteSignResponse,
+};
 pub use drafts::{
     list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, McpDraftRecord,
     McpDraftStatus, McpDraftView, MCP_DRAFTS_SCHEMA_VERSION,

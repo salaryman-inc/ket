@@ -308,6 +308,15 @@ impl Session {
                     && !n.kind.is_secret()
                     && !n.is_opaque_scope()
             };
+            let tombstone_visible = |id: &str| {
+                let Some((prefix, suffix)) = id.rsplit_once('_') else {
+                    return false;
+                };
+                !prefix.is_empty()
+                    && !id.starts_with("secret_")
+                    && suffix.len() == 12
+                    && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            };
             if let Some(prev) = &worker.bind_graph {
                 let changed = prev.diff_node_ids(graph);
                 let mut updated = Vec::new();
@@ -321,12 +330,31 @@ impl Session {
                 }
                 context["upsert"] = json!(updated);
                 context["remove"] = json!(removed);
+                let (mut added_tombstones, mut removed_tombstones) = prev.diff_tombstones(graph);
+                added_tombstones.retain(|id| tombstone_visible(id));
+                removed_tombstones.retain(|id| tombstone_visible(id));
+                if !added_tombstones.is_empty() {
+                    context["addTombstones"] = json!(added_tombstones);
+                }
+                if !removed_tombstones.is_empty() {
+                    context["removeTombstones"] = json!(removed_tombstones);
+                }
             } else {
                 context["nodes"] = json!(graph
                     .nodes
                     .values()
                     .filter(|n| visible(n))
                     .collect::<Vec<_>>());
+                if graph.has_tombstones() {
+                    let tombstones: Vec<String> = graph
+                        .tombstone_ids()
+                        .into_iter()
+                        .filter(|id| tombstone_visible(id))
+                        .collect();
+                    if !tombstones.is_empty() {
+                        context["tombstones"] = json!(tombstones);
+                    }
+                }
             }
             worker.bind_graph = Some(graph.clone());
         }

@@ -1,3 +1,8 @@
+use super::descriptor::{
+    DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteSyncRequest,
+    DaemonRemoteSyncResponse, DaemonSignerCallback, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, RemoteSignRequest, RemoteSignResponse,
+};
 use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use super::http::Activity;
@@ -7,16 +12,20 @@ use super::lifecycle::{
 };
 use super::mcp::Sessions;
 use crate::workspace::{
-    build_explore_base_status, build_explore_direct, build_explore_response,
-    build_status_response, check_lens_edit_offline,
-    check_tool_profile, compute_node_provenance, derive_snapshot_index, evaluate_lens_check_edit,
-    execute_search_with_index, format_superpositions_for_mcp, has_explore_options,
-    has_status_options, reject_read, render_safe_node_code, replay_frontier_graph_readonly,
-    unix_now_secs, DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex,
-    KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile,
-    NodeChangeProvenance, PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking,
-    RegisteredWitnesses, SearchIndexCache, WorkspaceDirFingerprint, WorkspaceOpenSpec,
-    DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
+    build_explore_direct, build_explore_response, build_next_lens_patch, check_lens_edit_offline,
+    check_tool_profile, compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
+    ensure_in_place_lens, evaluate_lens_check_edit, execute_search_with_index,
+    build_explore_base_status, build_status_response, format_superpositions_for_mcp, has_explore_options,
+    human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
+    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
+    render_safe_node_code, replay_frontier_graph_readonly, sync_human_lens, unix_now_secs,
+    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
+    DaemonLandReconcileResponse, DirectExploreInput, DiscoveredWitnessIndex, KetWorkspaceServer,
+    LensCheckEditReport, LensCheckEditRequest, LensLock, LensPatchOutcome, McpProfile,
+    NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck, ReadAuthoritySnapshot,
+    ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache, WorkspaceDirFingerprint,
+    WorkspaceOpenSpec, DirectStatusInput, has_status_options, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
     event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
@@ -2960,6 +2969,304 @@ impl Dispatcher {
         .map_err(|e| format!("Workspace write task failed: {e}"))?
     }
 
+    fn observed_upstream_frontier(&self) -> Option<ObservedUpstreamFrontier> {
+        let value = self.events.upstream()?;
+        let obj = value.as_object()?;
+        let remote = obj.get("remote")?.as_str()?.to_owned();
+        let frontier = obj.get("frontier")?.as_str()?.to_owned();
+        let seq = obj.get("seq").and_then(Value::as_u64);
+        Some(ObservedUpstreamFrontier {
+            remote,
+            frontier,
+            seq,
+        })
+    }
+
+    /// Return lightweight workspace context for CLI coordination without opening a second workspace.
+    pub(super) async fn workspace_context(
+        self: &Arc<Self>,
+    ) -> Result<DaemonWorkspaceContext, String> {
+        let observed = self.observed_upstream_frontier();
+        self.query(move |ws| {
+            let remotes = ws
+                .remotes
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.url.clone()))
+                .collect();
+            let revoked_actors = ws.access.revoked_actors.keys().cloned().collect();
+            let public_keys = ws
+                .keys
+                .keys
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public_key_b64.clone()))
+                .collect();
+            let enrolled_actors = ws.policies.keys().cloned().collect();
+            let active_certs = ws.access.active_certs.clone();
+            let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
+            Ok(DaemonWorkspaceContext {
+                source_dir: ws.source_dir.clone(),
+                store_root: ws.store_root.clone(),
+                workspace_id: ws.workspace_id(),
+                frontier: ws.repo.frontier_id(),
+                revision: ws.revision_id()?,
+                default_landing_track: ws.default_landing_track(),
+                key_id: ws.key_id.clone(),
+                unsafe_unsandboxed_witnesses: ws.unsafe_unsandboxed_witnesses,
+                remotes,
+                revoked_actors,
+                public_keys,
+                enrolled_actors,
+                active_certs,
+                remote_freshness,
+            })
+        })
+        .await
+    }
+
+    /// Plan local lens edits into unsigned batches using the active workspace without duplicating opens.
+    pub(super) async fn prepare_lens_land(
+        self: &Arc<Self>,
+        req: DaemonLandPrepareRequest,
+    ) -> Result<DaemonLandPrepareResponse, String> {
+        self.query(move |ws| prepare_lens_land(ws, &req)).await
+    }
+
+    /// Stamp the next unsigned lens patch for multi-batch landing using current daemon patch counter and tips.
+    pub(super) async fn build_next_lens_patch(
+        self: &Arc<Self>,
+        req: DaemonLandPatchRequest,
+    ) -> Result<CausalPatch, String> {
+        self.query(move |ws| build_next_lens_patch(ws, &req)).await
+    }
+
+    /// Prepare a clean auto-resolution candidate for client-side verification and signing.
+    pub(super) async fn prepare_clean_resolution(
+        self: &Arc<Self>,
+        req: DaemonCleanResolutionRequest,
+    ) -> Result<DaemonCleanResolutionResponse, String> {
+        self.query(move |ws| prepare_clean_resolution(ws, &req))
+            .await
+    }
+
+    /// Reconcile a local lens directory against the daemon's current Frontier after landing.
+    pub(super) async fn reconcile_lens_land(
+        self: &Arc<Self>,
+        req: DaemonLandReconcileRequest,
+    ) -> Result<DaemonLandReconcileResponse, String> {
+        let (registry, graph, frontier, revision, source_dir, store_root) = self
+            .query(|ws| {
+                Ok((
+                    Arc::clone(&ws.registry),
+                    ws.repo.graph.clone(),
+                    ws.repo.frontier_id(),
+                    ws.revision_id()?,
+                    ws.source_dir.clone(),
+                    ws.store_root.clone(),
+                ))
+            })
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            reconcile_lens_land_snapshot(
+                &registry,
+                &graph,
+                &frontier,
+                revision,
+                &source_dir,
+                &store_root,
+                &req,
+            )
+        })
+        .await
+        .map_err(|e| format!("Workspace reconcile task failed: {e}"))?
+    }
+
+    /// Sync a local lens working directory directly from the daemon's resident workspace.
+    pub(super) async fn sync_worktree(
+        self: &Arc<Self>,
+        req: DaemonSyncWorktreeRequest,
+    ) -> Result<DaemonSyncWorktreeResponse, String> {
+        let observed = self.observed_upstream_frontier();
+        self.write(move |ws| {
+            let (registry, graph, frontier, current_revision, remote_freshness) =
+                ws.with_snapshot(|ws| {
+                    let current_revision = ws.revision_id()?;
+                    if let Some(ref expected) = req.expected_revision {
+                        if expected != &current_revision {
+                            return Err(if req.refresh_conflicts {
+                                "Workspace advanced during sync. Retry ket watch --sync.".into()
+                            } else {
+                                "Workspace advanced during sync. Retry ket sync.".into()
+                            });
+                        }
+                    }
+                    let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
+                    Ok((
+                        Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                        current_revision,
+                        remote_freshness,
+                    ))
+                })?;
+            if req.ensure_in_place {
+                ensure_in_place_lens(ws, &req.work_dir)?;
+            }
+            let should_sync = if req.only_if_behind {
+                human_lens_status(&req.work_dir)?.0 != frontier
+            } else {
+                true
+            };
+            let (updated, preserved) = if should_sync {
+                sync_human_lens(&registry, &graph, &req.work_dir, &frontier)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if req.refresh_conflicts {
+                let _ = refresh_lens_conflicts_sidecar(ws, &req.work_dir);
+            }
+            Ok(DaemonSyncWorktreeResponse {
+                frontier,
+                revision: current_revision,
+                synced: should_sync,
+                updated,
+                preserved,
+                remote_freshness,
+            })
+        })
+        .await
+    }
+
+    /// Run remote pull/reconcile/push (and optional lens projection) inside the active daemon.
+    ///
+    /// Rejects any raw private key material in the IPC request and delegates all `X-Ket-Cert`
+    /// proof-of-possession, `SyncHead`, and reconciled patch signatures to the client's
+    /// loopback signing callback.
+    pub(super) async fn remote_sync(
+        self: &Arc<Self>,
+        req: DaemonRemoteSyncRequest,
+    ) -> Result<DaemonRemoteSyncResponse, String> {
+        for kp in req
+            .trusted_keys
+            .iter()
+            .chain(&req.trusted_cas)
+            .chain(req.signer_public_key.iter())
+        {
+            if kp.private_key_b64.is_some() {
+                return Err("Private key material must never be sent to the daemon".into());
+            }
+            kp.validate_public()?;
+        }
+        let external_signer: Option<Arc<dyn crate::remote::RemoteSyncSigner>> =
+            match (req.signer_public_key, req.signer_callback) {
+                (Some(public_key), Some(callback)) => Some(Arc::new(
+                    CallbackRemoteSyncSigner::new(&public_key, callback)?,
+                )),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "Remote sync signerPublicKey and signerCallback must be provided together"
+                            .into(),
+                    );
+                }
+            };
+        let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+
+        self.write(move |ws| {
+            let lock = ws.lock_current()?;
+            let prev_keys = ws.keys.clone();
+            let prev_cas = ws.trusted_cas.clone();
+            for kp in &req.trusted_keys {
+                if ws
+                    .keys
+                    .get(&kp.actor_id)
+                    .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+                {
+                    ws.keys = prev_keys;
+                    ws.trusted_cas = prev_cas;
+                    return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+                }
+                ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
+            }
+            for ca in &req.trusted_cas {
+                ws.add_trusted_ca(&ca.public_only());
+            }
+            let remote_target = ws
+                .remotes
+                .get(&req.remote)
+                .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
+            let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
+            drop(lock);
+            let stats = match crate::remote::sync_target_with_signing_mode(
+                ws,
+                &remote_target,
+                auth.as_ref(),
+                &signing_mode,
+                req.max_retries,
+            ) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    ws.keys = prev_keys;
+                    ws.trusted_cas = prev_cas;
+                    return Err(err);
+                }
+            };
+            let (updated_files, preserved_files) = if let Some(ref lens_dir) = req.work_dir {
+                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
+                    Ok((
+                        Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                    ))
+                })?;
+                ensure_in_place_lens(ws, lens_dir)?;
+                let (updated, preserved) = sync_human_lens(&registry, &graph, lens_dir, &frontier)?;
+                (Some(updated), Some(preserved))
+            } else {
+                (None, None)
+            };
+            Ok(DaemonRemoteSyncResponse {
+                frontier: ws.repo.frontier_id(),
+                revision: ws.revision_id()?,
+                stats,
+                updated_files,
+                preserved_files,
+            })
+        })
+        .await
+    }
+
+    /// Validate and register a client-signed agent cert and project its scoped lens in the daemon.
+    pub(super) async fn spawn_lens(
+        self: &Arc<Self>,
+        req: DaemonLensSpawnRequest,
+    ) -> Result<DaemonLensSpawnResponse, String> {
+        self.write(move |ws| {
+            let cert = ws.register_signed_cert(
+                &req.issuer_public_key,
+                req.issuer_cert.as_ref(),
+                &req.subject_public_key,
+                &req.cert,
+                req.ttl,
+            )?;
+            let effective_policy = ws
+                .effective_actor_policy(&cert.actor_id)
+                .ok_or_else(|| format!("Failed to resolve effective policy for '{}'", cert.actor_id))?;
+            ws.with_snapshot(|_| Ok(()))?;
+            let mut manifest = open_lens_for_actor(ws, &req.work_dir, &effective_policy, None)?;
+            manifest.apply_binding(req.binding);
+            {
+                let _lens_lock = LensLock::acquire(&req.work_dir)?;
+                manifest.save(&req.work_dir)?;
+            }
+            Ok(DaemonLensSpawnResponse {
+                base_frontier: manifest.base_frontier,
+                files: manifest.file_hashes.len(),
+                revision: ws.revision_id()?,
+            })
+        })
+        .await
+    }
+
     /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
     pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
         if !self.is_active() {
@@ -3599,6 +3906,95 @@ impl Dispatcher {
             }))
         })
         .await
+    }
+}
+
+struct CallbackRemoteSyncSigner {
+    public_key: ket_crypto::ActorKeyPair,
+    addr: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl CallbackRemoteSyncSigner {
+    fn new(
+        public_key: &ket_crypto::ActorKeyPair,
+        callback: DaemonSignerCallback,
+    ) -> Result<Self, String> {
+        if public_key.private_key_b64.is_some() {
+            return Err("Private key material must never be sent to the daemon".into());
+        }
+        public_key.validate_public()?;
+        if callback
+            .addr
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_none_or(|port| port == 0)
+            || callback.token.is_empty()
+            || !callback.token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("Invalid loopback signer callback address or token".into());
+        }
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        Ok(Self {
+            public_key: public_key.public_only(),
+            addr: callback.addr,
+            token: callback.token,
+            agent,
+        })
+    }
+
+    fn request_signature(&self, req: &RemoteSignRequest) -> Result<String, String> {
+        let resp: Result<RemoteSignResponse, String> = self
+            .agent
+            .post(format!("{}/sign", self.addr))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(req)
+            .and_then(|mut r| r.body_mut().read_json::<Result<RemoteSignResponse, String>>())
+            .map_err(|e| format!("Client-side signing callback failed: {e}"))?;
+        resp.map(|r| r.signature)
+    }
+}
+
+impl crate::remote::RemoteSyncSigner for CallbackRemoteSyncSigner {
+    fn public_key(&self) -> &ket_crypto::ActorKeyPair {
+        &self.public_key
+    }
+
+    fn sign_http_pop(
+        &self,
+        cert: &ket_crypto::ShortLivedCert,
+        method: &str,
+        path_and_query: &str,
+        body_sha384: &str,
+        timestamp: u64,
+        nonce: &str,
+    ) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::HttpPop {
+            method: method.to_owned(),
+            path_and_query: path_and_query.to_owned(),
+            body_sha384: body_sha384.to_owned(),
+            cert_id: cert.cert_id.clone(),
+            timestamp,
+            nonce: nonce.to_owned(),
+        })
+    }
+
+    fn sign_sync_head(&self, manifest: &str) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::SyncHead {
+            manifest: manifest.to_owned(),
+        })
+    }
+
+    fn sign_reconciled_patch(&self, patch: &CausalPatch) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::ReconciledPatch {
+            patch: Box::new(patch.clone()),
+        })
     }
 }
 

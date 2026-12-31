@@ -15,6 +15,7 @@ mod plugin;
 mod private_lens;
 mod provenance;
 mod release;
+mod remote_signer;
 mod remotes;
 mod runner;
 mod secret;
@@ -23,15 +24,23 @@ mod witness;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use cli_contract::{CliError, ErrorCode, OutputMode};
-use ket_daemon::server::DaemonClient;
+use ket_daemon::server::{
+    DaemonClient, DaemonRemoteAuth, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest,
+    DaemonWorkspaceContext,
+};
 use ket_daemon::workspace::{
     dry_check_human_lens_with_options, land_human_lens_with_options, CandidateScopeMode,
     LensCheckOptions, LensLandOptions,
 };
 use ket_daemon::{
-    export_with_options_typed, init_ket_workspace_with_options, open_human_lens, register_lens,
-    sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon, KetWorkspaceServer,
-    LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
+    clear_pending_lens_submission, enrich_causal_conflicts_from_symbols,
+    export_with_options_typed, init_ket_workspace_with_options, open_human_lens,
+    register_lens, release_upload_lease, sync_human_lens, verify_and_sign_clean_resolution,
+    CommitRetryPolicy, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandReconcileRequest, GitExportOptions, InitKeyMode,
+    KetHttpDaemon, KetWorkspaceServer, LensLandReport, LensLandStatus, LensLock, LensPatchOutcome,
+    LensRegistryEntry, LocalLensManifest, McpProfile, SuperpositionDetail, TracksConfig,
+    VerificationFailureDetail, OPERATION_ID_METADATA_KEY,
 };
 use ket_lang::{create_default_language_registry, SandboxPolicy};
 use serde_json::json;
@@ -673,7 +682,678 @@ fn main() {
     }
 }
 
+struct RemoteUploadLeaseDrop {
+    store_root: PathBuf,
+    lease_id: Option<String>,
+}
+
+impl Drop for RemoteUploadLeaseDrop {
+    fn drop(&mut self) {
+        if let Some(ref lease_id) = self.lease_id {
+            let _ = release_upload_lease(&self.store_root, lease_id);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn land_via_active_daemon(
+    client: &DaemonClient,
+    effective_work_dir: &Path,
+    manifest: Option<&LocalLensManifest>,
+    message: &str,
+    actor: Option<String>,
+    correlation: ket_core::PatchCorrelation,
+    key_file: Option<&Path>,
+    cert_file: Option<&Path>,
+    operation_id: Option<String>,
+    max_retries: Option<usize>,
+    fresh: bool,
+    unsafe_unsandboxed_witnesses: bool,
+) -> Result<LensLandReport, String> {
+    let retry_policy = max_retries.map_or_else(CommitRetryPolicy::default, |m| CommitRetryPolicy {
+        max_retries: m,
+        ..CommitRetryPolicy::default()
+    });
+    let ctx = client.workspace_context_typed().map_err(cli_contract::map_workspace_err)?;
+    if unsafe_unsandboxed_witnesses && !ctx.unsafe_unsandboxed_witnesses {
+        return Err(
+            "Active workspace daemon enforces sandboxed witnesses; stop the daemon or restart it with `ket daemon start --unsafe-unsandboxed-witnesses` instead of bypassing sandbox policy."
+                .into(),
+        );
+    }
+    let _lens_lock = LensLock::acquire_with_timeout(effective_work_dir, retry_policy.lock_timeout())?;
+    let _submission = ket_crypto::persistence::WorkspaceLock::acquire_file(
+        &ctx.store_root.join(".ket/daemon.land.lock"),
+        retry_policy.lock_timeout(),
+    )?;
+    let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials_from_context(
+        &ctx,
+        Some(effective_work_dir),
+        manifest,
+        key_file,
+        cert_file,
+    )?;
+    let effective_actor = if let Some(id) = actor {
+        id
+    } else if key_overridden {
+        signer_key.actor_id.clone()
+    } else {
+        manifest
+            .and_then(|m| m.actor_id.clone())
+            .unwrap_or_else(|| signer_key.actor_id.clone())
+    };
+    if signer_key.actor_id != effective_actor {
+        return Err(format!(
+            "Signing key belongs to '{}', not '{effective_actor}'",
+            signer_key.actor_id
+        ));
+    }
+    if signer_key.private_key_b64.is_none() {
+        return Err(format!(
+            "Signing key for '{effective_actor}' does not contain a private key"
+        ));
+    }
+
+    let prepared = client.prepare_lens_land_typed(&DaemonLandPrepareRequest {
+        work_dir: effective_work_dir.to_path_buf(),
+        actor_id: effective_actor.clone(),
+        intent: message.to_owned(),
+        correlation,
+        operation_id,
+        target_track: None,
+        fresh,
+    }).map_err(cli_contract::map_workspace_err)?;
+    let _upload_lease = RemoteUploadLeaseDrop {
+        store_root: ctx.store_root.clone(),
+        lease_id: prepared.upload_lease_id,
+    };
+
+    let mut accepted = prepared.accepted;
+    let mut submitted = prepared.submitted;
+    let mut landed = Vec::new();
+    let mut landed_nodes = std::collections::BTreeSet::new();
+    let mut outcomes = Vec::new();
+    let mut superpositions_by_node: std::collections::BTreeMap<String, SuperpositionDetail> =
+        std::collections::BTreeMap::new();
+    let mut causal_conflicts = Vec::new();
+    let mut structural_conflicts = Vec::new();
+    let mut verification_failures = Vec::new();
+    let mut unresolved_status: Option<LensLandStatus> = None;
+    let mut reconciled_any = false;
+    let mut frontier = prepared.live_frontier;
+
+    for (idx, batch) in prepared.batches.into_iter().enumerate() {
+        let mut expected_correlation = prepared.correlation.clone();
+        if let Some(ref op_id) = batch.operation_id {
+            expected_correlation
+                .metadata
+                .insert(OPERATION_ID_METADATA_KEY.to_owned(), op_id.clone());
+        }
+        let outcome_result = if let Some(pre_outcome) = batch.pre_reconciled {
+            reconciled_any = true;
+            Ok(pre_outcome)
+        } else {
+            let mut patch = match (idx, batch.unsigned_patch) {
+                (0, Some(p)) => p,
+                _ => client.build_next_lens_patch_typed(&DaemonLandPatchRequest {
+                    actor_id: effective_actor.clone(),
+                    intent: message.to_owned(),
+                    correlation: expected_correlation.clone(),
+                    base_frontier: batch.base_frontier.clone(),
+                    assumes: batch.assumes.clone(),
+                    ops: batch.ops.clone(),
+                    read_deps: batch.read_deps.clone(),
+                    target_track: None,
+                }).map_err(cli_contract::map_workspace_err)?,
+            };
+            if patch.author != effective_actor
+                || patch.intent != message
+                || patch.correlation() != expected_correlation
+                || patch.mutates != batch.ops
+                || patch.assumes != batch.assumes
+                || patch.read_deps != batch.read_deps
+                || patch.authorization.as_ref().is_none_or(|auth| {
+                    auth.workspace_id != ctx.workspace_id || auth.solve_mode != "immediate"
+                })
+            {
+                return Err("Prepared lens patch failed local verification before signing".into());
+            }
+            ket_crypto::sign_patch(&mut patch, &signer_key)?;
+            client.land_with_options(&patch, cert.as_ref(), fresh)
+        };
+
+        match outcome_result {
+            Ok(mut outcome) => {
+                if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
+                    let clean_resp =
+                        client.prepare_clean_resolution_typed(&DaemonCleanResolutionRequest {
+                            outcome,
+                            actor_id: effective_actor.clone(),
+                            correlation: prepared.correlation.clone(),
+                            cert: cert.clone(),
+                        }).map_err(cli_contract::map_workspace_err)?;
+                    outcome = clean_resp.outcome;
+                    if let Some(candidate) = clean_resp.candidate {
+                        if let Some((signed_req, resolved_patch_id)) =
+                            verify_and_sign_clean_resolution(&candidate, &signer_key)?
+                        {
+                            let resolve_result = client.call_tool("ket_resolve", &signed_req)?;
+                            if resolve_result["ok"] == true {
+                                if let Some(path) = candidate.merged_path {
+                                    if let Some(hash) = submitted.remove(&path) {
+                                        accepted.insert(path, hash);
+                                    }
+                                }
+                                if let LensPatchOutcome::Superposition { patch_id, .. } = &outcome {
+                                    landed.push(patch_id.clone());
+                                }
+                                let next_frontier = resolve_result["frontier"]
+                                    .as_str()
+                                    .map_or_else(|| frontier.clone(), str::to_owned);
+                                frontier.clone_from(&next_frontier);
+                                outcome = LensPatchOutcome::Landed {
+                                    patch_id: resolved_patch_id,
+                                    frontier: next_frontier,
+                                };
+                            }
+                        }
+                    }
+                }
+                if let LensPatchOutcome::CausalConflict {
+                    causal_conflicts: ref mut cc,
+                    ..
+                } = outcome
+                {
+                    enrich_causal_conflicts_from_symbols(
+                        cc,
+                        &batch.read_dep_only_nodes,
+                        &batch.static_assumed_nodes,
+                        &batch.base_symbols,
+                    );
+                }
+                match &outcome {
+                    LensPatchOutcome::NoOp { frontier: f } => {
+                        frontier.clone_from(f);
+                    }
+                    LensPatchOutcome::Landed {
+                        patch_id,
+                        frontier: f,
+                    } => {
+                        frontier.clone_from(f);
+                        landed.push(patch_id.clone());
+                        landed_nodes.extend(batch.batch_node_ids);
+                    }
+                    LensPatchOutcome::Superposition {
+                        superpositions,
+                        frontier: f,
+                        ..
+                    } => {
+                        frontier.clone_from(f);
+                        unresolved_status.get_or_insert(LensLandStatus::Superposition);
+                        for sup in superpositions {
+                            superpositions_by_node.insert(sup.node_id.clone(), sup.clone());
+                        }
+                    }
+                    LensPatchOutcome::CausalConflict {
+                        causal_conflicts: cc,
+                        frontier: f,
+                        ..
+                    } => {
+                        frontier.clone_from(f);
+                        unresolved_status.get_or_insert(LensLandStatus::CausalConflict);
+                        causal_conflicts.extend(cc.iter().cloned());
+                    }
+                    LensPatchOutcome::StructuralConflict {
+                        structural_conflicts: sc,
+                        frontier: f,
+                        ..
+                    } => {
+                        frontier.clone_from(f);
+                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                        structural_conflicts.extend(sc.iter().cloned());
+                    }
+                    LensPatchOutcome::VerificationFailed {
+                        type_errors,
+                        witness_results,
+                        detail,
+                        frontier: f,
+                        ..
+                    } => {
+                        frontier.clone_from(f);
+                        unresolved_status.get_or_insert_with(|| {
+                            if type_errors.iter().any(|e| e.contains("ket deps sync")) {
+                                LensLandStatus::DepsChanged
+                            } else {
+                                LensLandStatus::VerificationFailed
+                            }
+                        });
+                        verification_failures.push(VerificationFailureDetail {
+                            type_errors: type_errors.clone(),
+                            witness_results: witness_results.clone(),
+                            detail: detail.clone(),
+                        });
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            Err(err) => {
+                if !landed.is_empty() {
+                    let _ = client.reconcile_lens_land(&DaemonLandReconcileRequest {
+                        work_dir: effective_work_dir.to_path_buf(),
+                        processed: prepared.processed,
+                        accepted: std::collections::BTreeMap::new(),
+                        landed_nodes,
+                        clear_reads: false,
+                    });
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let ok = unresolved_status.is_none();
+    if ok {
+        if !landed.is_empty() || !prepared.current || prepared.has_preserved_bases {
+            let rec = client.reconcile_lens_land_typed(&DaemonLandReconcileRequest {
+                work_dir: effective_work_dir.to_path_buf(),
+                processed: prepared.processed.clone(),
+                accepted,
+                landed_nodes,
+                clear_reads: !landed.is_empty(),
+            }).map_err(cli_contract::map_workspace_err)?;
+            frontier = rec.frontier;
+        }
+        clear_pending_lens_submission(effective_work_dir)?;
+    } else if !landed.is_empty() {
+        let rec = client.reconcile_lens_land_typed(&DaemonLandReconcileRequest {
+            work_dir: effective_work_dir.to_path_buf(),
+            processed: prepared.processed.clone(),
+            accepted: std::collections::BTreeMap::new(),
+            landed_nodes,
+            clear_reads: false,
+        }).map_err(cli_contract::map_workspace_err)?;
+        frontier = rec.frontier;
+    }
+
+    Ok(LensLandReport {
+        correlation: prepared.correlation,
+        ok,
+        status: unresolved_status.unwrap_or(LensLandStatus::Landed),
+        partial: !ok && !landed.is_empty(),
+        frontier,
+        landed_patches: landed,
+        files: prepared.processed,
+        outcomes,
+        operation_id: prepared.operation_id,
+        reconciled: reconciled_any,
+        attempts: 1,
+        contention: None,
+        superpositions: superpositions_by_node.into_values().collect(),
+        causal_conflicts,
+        structural_conflicts,
+        verification_failures,
+        candidate: prepared.candidate,
+        evidence: None,
+    })
+}
+
+fn prepare_warm_remote_sync_credentials(
+    ctx: &DaemonWorkspaceContext,
+    resolved_remote: &str,
+    raw_auth: Option<ket_daemon::remote::RemoteAuth>,
+) -> Result<(Option<DaemonRemoteAuth>, Option<ket_crypto::ActorKeyPair>), String> {
+    let Some(raw) = raw_auth else {
+        let signer = if std::env::var_os("KET_SIGNING_KEY").is_some() {
+            Some(daily::local_signer_from_context(ctx)?)
+        } else {
+            daily::local_signer_from_context(ctx).ok()
+        };
+        return Ok((None, signer));
+    };
+    let daemon_auth = DaemonRemoteAuth {
+        bearer_token: raw.bearer_token,
+        cert: raw.cert.clone(),
+        cert_chain: raw.cert_chain,
+    };
+    let signer = if let Some(ref cert) = raw.cert {
+        if let Some(cert_key) = raw.cert_key {
+            if cert_key.private_key_b64.is_none() {
+                return Err(
+                    "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                        .into(),
+                );
+            }
+            cert_key.validate_public()?;
+            if cert_key.public_key_b64 != cert.subject_public_key_b64 {
+                return Err(
+                    "Signing key public key does not match X-Ket-Cert subjectPublicKeyB64".into(),
+                );
+            }
+            Some(cert_key)
+        } else if ket_daemon::remote::is_http_remote(resolved_remote) {
+            match daily::local_signer_from_context(ctx) {
+                Ok(local) if local.public_key_b64 == cert.subject_public_key_b64 => Some(local),
+                _ => {
+                    return Err(
+                        "X-Ket-Cert authentication requires the subject's ML-DSA-87 private key for proof-of-possession"
+                            .into(),
+                    );
+                }
+            }
+        } else {
+            Some(daily::local_signer_from_context(ctx)?)
+        }
+    } else if std::env::var_os("KET_SIGNING_KEY").is_some() {
+        Some(daily::local_signer_from_context(ctx)?)
+    } else {
+        daily::local_signer_from_context(ctx).ok()
+    };
+    Ok((Some(daemon_auth), signer))
+}
+
+fn run_sync(args: SyncArgs) -> Result<(), String> {
+    let SyncArgs {
+        src_dir,
+        work_dir,
+        store,
+        remote,
+        local,
+        auth,
+        trusted_keys,
+        trusted_cas,
+        max_retries,
+    } = args;
+    let positional_remote = if remote.is_none() {
+        src_dir
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .filter(|s| {
+                ket_daemon::remote::is_http_remote(s)
+                    || (work_dir.is_none()
+                        && PathBuf::from(s).join("HEAD").is_file()
+                        && !PathBuf::from(s).join(".ket").exists())
+            })
+            .map(String::from)
+    } else {
+        None
+    };
+    if local && positional_remote.is_some() {
+        return Err("--local cannot be used with a remote".into());
+    }
+    let mut effective_remote = remote.or_else(|| positional_remote.clone());
+    let effective_src = if positional_remote.is_some() {
+        None
+    } else {
+        src_dir
+    };
+    let bare_sync =
+        !local && effective_remote.is_none() && effective_src.is_none() && work_dir.is_none();
+    let mut standalone_ws: Option<Box<KetWorkspaceServer>> = None;
+    let mut prechecked_client: Option<(PathBuf, Option<DaemonClient>)> = None;
+    let mut prechecked_ctx: Option<DaemonWorkspaceContext> = None;
+    let mut prechecked_revision: Option<String> = None;
+
+    if bare_sync {
+        let (src, st, _, _) = daily::resolve_workspace_context(None, store.clone())?;
+        let store_root = st.as_deref().unwrap_or(&src).to_path_buf();
+        let client = daemon::active_owner(&store_root)?;
+        if let Some(ref c) = client {
+            let ctx = c.workspace_context_typed().map_err(cli_contract::map_workspace_err)?;
+            if let Some(origin_url) = ctx.remotes.get("origin") {
+                effective_remote = Some(origin_url.clone());
+            }
+            prechecked_revision = Some(ctx.revision.clone());
+            prechecked_ctx = Some(ctx);
+        } else {
+            let ws = KetWorkspaceServer::new(&src, st, McpProfile::Full)?;
+            if let Some(configured) = ws.remotes.get("origin") {
+                effective_remote = Some(configured.url.clone());
+            }
+            standalone_ws = Some(Box::new(ws));
+        }
+        prechecked_client = Some((store_root, client));
+    }
+
+    if let Some(remote_target) = effective_remote {
+        let (resolved_src, resolved_store, resolved_lens) = if effective_src.is_none() {
+            if let Some(lens) = daily::discover_lens_cwd()? {
+                let st = store.or(lens.manifest.store_root);
+                let src = lens
+                    .manifest
+                    .source_dir
+                    .or_else(|| st.clone())
+                    .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                    .ok_or_else(|| {
+                        "No .ket workspace bound to this lens. Pass <src_dir>.".to_string()
+                    })?;
+                (src, st, work_dir.or(Some(lens.lens_root)))
+            } else {
+                (daily::work_dir(None)?, store, work_dir)
+            }
+        } else {
+            (daily::work_dir(effective_src)?, store, work_dir)
+        };
+        let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
+        let (client, cached_ctx) = match prechecked_client {
+            Some((ref prev_root, client)) if prev_root == store_root => (client, prechecked_ctx),
+            _ => (daemon::active_owner(store_root)?, None),
+        };
+        let (stats, lens_sync) = if let Some(ref client) = client {
+            let (parsed_keys, parsed_cas) =
+                bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
+            let ctx = match cached_ctx {
+                Some(ctx) => ctx,
+                None => client.workspace_context_typed().map_err(cli_contract::map_workspace_err)?,
+            };
+            let resolved_remote = if ket_daemon::remote::is_http_remote(&remote_target) {
+                remote_target
+            } else {
+                ctx.remotes
+                    .get(&remote_target)
+                    .cloned()
+                    .unwrap_or(remote_target)
+            };
+            let raw_auth = auth.resolve_for(&resolved_remote)?;
+            let (daemon_auth, client_signer_key) =
+                prepare_warm_remote_sync_credentials(&ctx, &resolved_remote, raw_auth)?;
+            let (signer_public_key, signer_callback, _callback_guard) =
+                if let Some(signer_key) = client_signer_key {
+                    let pub_key = signer_key.public_only();
+                    let server = remote_signer::RemoteSyncCallbackServer::start(
+                        signer_key,
+                        daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
+                        &resolved_remote,
+                        ctx.workspace_id,
+                    )?;
+                    let desc = server.descriptor();
+                    (Some(pub_key), Some(desc), Some(server))
+                } else {
+                    (None, None, None)
+                };
+            let resp = client.remote_sync_typed(&DaemonRemoteSyncRequest {
+                remote: resolved_remote,
+                max_retries,
+                work_dir: resolved_lens,
+                trusted_keys: parsed_keys,
+                trusted_cas: parsed_cas,
+                auth: daemon_auth,
+                signer_public_key,
+                signer_callback,
+            }).map_err(cli_contract::map_workspace_err)?;
+            (resp.stats, resp.updated_files.zip(resp.preserved_files))
+        } else {
+            let mut ws = match standalone_ws {
+                Some(ws) => ws,
+                None => Box::new(KetWorkspaceServer::new(
+                    &resolved_src,
+                    resolved_store,
+                    McpProfile::Full,
+                )?),
+            };
+            bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
+            let remote_target = ws
+                .remotes
+                .get(&remote_target)
+                .map_or(remote_target, |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
+            let stats = ket_daemon::remote::sync_target(
+                &mut ws,
+                &remote_target,
+                auth.as_ref(),
+                max_retries,
+            )?;
+            let lens_sync = if let Some(ref lens_dir) = resolved_lens {
+                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
+                    Ok((
+                        std::sync::Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                    ))
+                })?;
+                daily::ensure_lens(&ws, lens_dir)?;
+                Some(sync_human_lens(&registry, &graph, lens_dir, &frontier)?)
+            } else {
+                None
+            };
+            (stats, lens_sync)
+        };
+        if cli_contract::is_json() {
+            let mut val = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
+            if let Some((updated, preserved)) = lens_sync {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("updatedCount".into(), json!(updated.len()));
+                    obj.insert("preservedLocalCount".into(), json!(preserved.len()));
+                    obj.insert("updatedFiles".into(), json!(updated));
+                    obj.insert("preservedLocalFiles".into(), json!(preserved));
+                }
+            }
+            cli_contract::emit_json_value(&val)?;
+        } else if !cli_contract::is_quiet() {
+            println!(
+                "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
+                stats.frontier,
+                stats.new_entries,
+                stats.pushed_entries,
+                stats.rebased_patches,
+                stats.superpositions,
+                stats.conflicts
+            );
+            if let Some((updated, preserved)) = lens_sync {
+                println!(
+                    "Updated local lens (updated={}, preservedLocal={})",
+                    updated.len(),
+                    preserved.len()
+                );
+            }
+            if stats.superpositions > 0 || stats.conflicts > 0 {
+                println!(
+                    "Next: inspect conflicts with `ket status` and `ket diff`, then resolve with `ket resolve <target> --from-lens`."
+                );
+            }
+        }
+    } else {
+        let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir) {
+            (None, None) => {
+                if let Some(lens) = daily::discover_lens_cwd()? {
+                    let st = store.or(lens.manifest.store_root);
+                    let src = lens
+                        .manifest
+                        .source_dir
+                        .or_else(|| st.clone())
+                        .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                        .ok_or_else(|| {
+                            "No .ket workspace bound to this lens. Pass <src_dir> <work_dir>."
+                                .to_string()
+                        })?;
+                    (src, lens.lens_root, st)
+                } else {
+                    let root = daily::work_dir(None)?;
+                    (root.clone(), root, store)
+                }
+            }
+            (Some(single), None) => {
+                if daily::is_ket_store_dir(&single) {
+                    (single.clone(), single, store)
+                } else if let Some(lens) = daily::discover_lens_from(&single)? {
+                    let st = store.or(lens.manifest.store_root);
+                    let src = lens
+                        .manifest
+                        .source_dir
+                        .or_else(|| st.clone())
+                        .or_else(|| daily::find_ket_store_root(&lens.lens_root))
+                        .unwrap_or_else(|| single.clone());
+                    (src, lens.lens_root, st)
+                } else {
+                    (single.clone(), single, store)
+                }
+            }
+            (Some(s), Some(w)) => (s, w, store),
+            (None, Some(w)) => {
+                let root = daily::work_dir(None)?;
+                (root, w, store)
+            }
+        };
+        let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
+        let client = match prechecked_client {
+            Some((ref prev_root, client)) if prev_root == store_root => client,
+            _ => daemon::active_owner(store_root)?,
+        };
+        let (frontier, updated, preserved) = if let Some(ref client) = client {
+            let resp = client.sync_worktree_typed(&DaemonSyncWorktreeRequest {
+                work_dir: resolved_work.clone(),
+                expected_revision: prechecked_revision,
+                only_if_behind: false,
+                refresh_conflicts: false,
+                ensure_in_place: true,
+            }).map_err(cli_contract::map_workspace_err)?;
+            (resp.frontier, resp.updated, resp.preserved)
+        } else {
+            let mut ws = match standalone_ws {
+                Some(ws) => ws,
+                None => Box::new(KetWorkspaceServer::new(
+                    &resolved_src,
+                    resolved_store,
+                    McpProfile::Full,
+                )?),
+            };
+            let (registry, graph, frontier) = ws.with_snapshot(|ws| {
+                Ok((
+                    std::sync::Arc::clone(&ws.registry),
+                    ws.repo.graph.clone(),
+                    ws.repo.frontier_id(),
+                ))
+            })?;
+            daily::ensure_lens(&ws, &resolved_work)?;
+            let (updated, preserved) =
+                sync_human_lens(&registry, &graph, &resolved_work, &frontier)?;
+            (frontier, updated, preserved)
+        };
+        if cli_contract::is_json() {
+            cli_contract::emit_json_value(&json!({
+                "ok": true,
+                "mode": "local",
+                "workDir": resolved_work,
+                "frontier": frontier,
+                "updatedCount": updated.len(),
+                "preservedLocalCount": preserved.len(),
+                "updatedFiles": updated,
+                "preservedLocalFiles": preserved,
+            }))?;
+        } else if !cli_contract::is_quiet() {
+            println!(
+                "Synced {} -> {} (updated={}, preservedLocal={})",
+                resolved_work.display(),
+                frontier,
+                updated.len(),
+                preserved.len()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    ket_core::startup_profile_mark_epoch();
     if !matches!(
         cli.command,
         Commands::Serve(_)
@@ -945,51 +1625,68 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap_or(false);
                 let client =
                     daemon::active_owner(effective_store.as_deref().unwrap_or(&effective_src))?;
-                let mut ws =
-                    KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
-                        .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
-                let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials(
-                    &ws,
-                    Some(&effective_work_dir),
-                    manifest.as_ref(),
-                    key_file.as_deref(),
-                    cert_file.as_deref(),
-                )?;
-                let effective_actor = if let Some(id) = actor {
-                    id
-                } else if key_overridden {
-                    signer_key.actor_id.clone()
+                let parsed_correlation = correlation.parse()?;
+                let report = if let Some(ref client) = client {
+                    land_via_active_daemon(
+                        client,
+                        &effective_work_dir,
+                        manifest.as_ref(),
+                        &message,
+                        actor,
+                        parsed_correlation,
+                        key_file.as_deref(),
+                        cert_file.as_deref(),
+                        operation_id,
+                        max_retries,
+                        fresh,
+                        effective_unsandboxed,
+                    )?
                 } else {
-                    manifest
-                        .as_ref()
-                        .and_then(|m| m.actor_id.clone())
-                        .unwrap_or_else(|| signer_key.actor_id.clone())
+                    let mut ws =
+                        KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
+                            .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+                    let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials(
+                        &ws,
+                        Some(&effective_work_dir),
+                        manifest.as_ref(),
+                        key_file.as_deref(),
+                        cert_file.as_deref(),
+                    )?;
+                    let effective_actor = if let Some(id) = actor {
+                        id
+                    } else if key_overridden {
+                        signer_key.actor_id.clone()
+                    } else {
+                        manifest
+                            .as_ref()
+                            .and_then(|m| m.actor_id.clone())
+                            .unwrap_or_else(|| signer_key.actor_id.clone())
+                    };
+                    daily::prepare_land(&mut ws, &effective_work_dir)?;
+                    let retry_policy = max_retries.map(|m| CommitRetryPolicy {
+                        max_retries: m,
+                        ..CommitRetryPolicy::default()
+                    });
+                    let options = LensLandOptions {
+                        goal_id: parsed_correlation.goal_id,
+                        session_id: parsed_correlation.session_id,
+                        metadata: parsed_correlation.metadata,
+                        signer: Some(signer_key),
+                        cert,
+                        operation_id,
+                        retry_policy,
+                        target_track: None,
+                        fresh,
+                    };
+                    land_human_lens_with_options(
+                        &effective_work_dir,
+                        &mut ws,
+                        &effective_actor,
+                        &message,
+                        None,
+                        &options,
+                    )?
                 };
-                let correlation = correlation.parse()?;
-                daily::prepare_land(&mut ws, &effective_work_dir)?;
-                let retry_policy = max_retries.map(|m| ket_daemon::CommitRetryPolicy {
-                    max_retries: m,
-                    ..ket_daemon::CommitRetryPolicy::default()
-                });
-                let options = LensLandOptions {
-                    goal_id: correlation.goal_id,
-                    session_id: correlation.session_id,
-                    metadata: correlation.metadata,
-                    signer: Some(signer_key),
-                    cert,
-                    operation_id,
-                    retry_policy,
-                    target_track: None,
-                    fresh,
-                };
-                let report = land_human_lens_with_options(
-                    &effective_work_dir,
-                    &mut ws,
-                    &effective_actor,
-                    &message,
-                    client.as_ref(),
-                    &options,
-                )?;
                 if report.ok || !report.landed_patches.is_empty() {
                     daily::after_land(&effective_work_dir, &report.files)?;
                 }
@@ -1054,229 +1751,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Commands::Sync(args) => {
-            let SyncArgs {
-                src_dir,
-                work_dir,
-                store,
-                remote,
-                local,
-                auth,
-                trusted_keys,
-                trusted_cas,
-                max_retries,
-            } = *args;
-            let positional_remote = if remote.is_none() {
-                src_dir
-                    .as_ref()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| {
-                        ket_daemon::remote::is_http_remote(s)
-                            || (work_dir.is_none()
-                                && PathBuf::from(s).join("HEAD").is_file()
-                                && !PathBuf::from(s).join(".ket").exists())
-                    })
-                    .map(String::from)
-            } else {
-                None
-            };
-            if local && positional_remote.is_some() {
-                return Err("--local cannot be used with a remote".into());
-            }
-            let mut effective_remote = remote.or_else(|| positional_remote.clone());
-            if !local && effective_remote.is_none() && src_dir.is_none() && work_dir.is_none() {
-                let (src, store, _, _) = daily::resolve_workspace_context(None, store.clone())?;
-                let ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
-                if let Some(configured) = ws.remotes.get("origin") {
-                    effective_remote = Some(configured.url.clone());
-                }
-            }
-            let effective_src = if positional_remote.is_some() {
-                None
-            } else {
-                src_dir
-            };
-
-            if let Some(remote_target) = effective_remote {
-                let (resolved_src, resolved_store, resolved_lens) = if effective_src.is_none() {
-                    if let Some(lens) = daily::discover_lens_cwd()? {
-                        let st = store.or(lens.manifest.store_root);
-                        let src = lens
-                            .manifest
-                            .source_dir
-                            .or_else(|| st.clone())
-                            .or_else(|| daily::find_ket_store_root(&lens.lens_root))
-                            .ok_or_else(|| {
-                                "No .ket workspace bound to this lens. Pass <src_dir>.".to_string()
-                            })?;
-                        (src, st, work_dir.or(Some(lens.lens_root)))
-                    } else {
-                        (daily::work_dir(None)?, store, work_dir)
-                    }
-                } else {
-                    (daily::work_dir(effective_src)?, store, work_dir)
-                };
-                let client =
-                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
-                let mut ws =
-                    KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
-                bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-                let remote_target = ws
-                    .remotes
-                    .get(&remote_target)
-                    .map_or(remote_target, |configured| configured.url.clone());
-                let auth = auth.resolve_for(&remote_target)?;
-                let stats = ket_daemon::remote::sync_target(
-                    &mut ws,
-                    &remote_target,
-                    auth.as_ref(),
-                    max_retries,
-                )?;
-                if let Some(ref client) = client {
-                    if let Err(err) = client.sync() {
-                        eprintln!("warning: active daemon refresh failed: {err}");
-                    }
-                }
-                let lens_sync = if let Some(ref lens_dir) = resolved_lens {
-                    let (registry, graph, frontier) = ws.with_snapshot(|ws| {
-                        Ok((
-                            std::sync::Arc::clone(&ws.registry),
-                            ws.repo.graph.clone(),
-                            ws.repo.frontier_id(),
-                        ))
-                    })?;
-                    daily::ensure_lens(&ws, lens_dir)?;
-                    Some(sync_human_lens(&registry, &graph, lens_dir, &frontier)?)
-                } else {
-                    None
-                };
-                if cli_contract::is_json() {
-                    let mut val = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
-                    if let Some((updated, preserved)) = lens_sync {
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("updatedCount".into(), json!(updated.len()));
-                            obj.insert("preservedLocalCount".into(), json!(preserved.len()));
-                            obj.insert("updatedFiles".into(), json!(updated));
-                            obj.insert("preservedLocalFiles".into(), json!(preserved));
-                        }
-                    }
-                    cli_contract::emit_json_value(&val)?;
-                } else if !cli_contract::is_quiet() {
-                    println!(
-                        "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
-                        stats.frontier,
-                        stats.new_entries,
-                        stats.pushed_entries,
-                        stats.rebased_patches,
-                        stats.superpositions,
-                        stats.conflicts
-                    );
-                    if let Some((updated, preserved)) = lens_sync {
-                        println!(
-                            "Updated local lens (updated={}, preservedLocal={})",
-                            updated.len(),
-                            preserved.len()
-                        );
-                    }
-                    if stats.superpositions > 0 || stats.conflicts > 0 {
-                        println!(
-                            "Next: inspect conflicts with `ket status` and `ket diff`, then resolve with `ket resolve <target> --from-lens`."
-                        );
-                    }
-                }
-            } else {
-                let (resolved_src, resolved_work, resolved_store) = match (effective_src, work_dir)
-                {
-                    (None, None) => {
-                        if let Some(lens) = daily::discover_lens_cwd()? {
-                            let st = store.or(lens.manifest.store_root);
-                            let src = lens
-                                .manifest
-                                .source_dir
-                                .or_else(|| st.clone())
-                                .or_else(|| daily::find_ket_store_root(&lens.lens_root))
-                                .ok_or_else(|| {
-                                    "No .ket workspace bound to this lens. Pass <src_dir> <work_dir>."
-                                        .to_string()
-                                })?;
-                            (src, lens.lens_root, st)
-                        } else {
-                            let root = daily::work_dir(None)?;
-                            (root.clone(), root, store)
-                        }
-                    }
-                    (Some(single), None) => {
-                        if daily::is_ket_store_dir(&single) {
-                            (single.clone(), single, store)
-                        } else if let Some(lens) = daily::discover_lens_from(&single)? {
-                            let st = store.or(lens.manifest.store_root);
-                            let src = lens
-                                .manifest
-                                .source_dir
-                                .or_else(|| st.clone())
-                                .or_else(|| daily::find_ket_store_root(&lens.lens_root))
-                                .unwrap_or_else(|| single.clone());
-                            (src, lens.lens_root, st)
-                        } else {
-                            (single.clone(), single, store)
-                        }
-                    }
-                    (Some(s), Some(w)) => (s, w, store),
-                    (None, Some(w)) => {
-                        let root = daily::work_dir(None)?;
-                        (root, w, store)
-                    }
-                };
-                let client =
-                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
-                let revision = client
-                    .as_ref()
-                    .map(DaemonClient::sync_typed)
-                    .transpose()
-                    .map_err(cli_contract::map_workspace_err)?;
-                let mut ws =
-                    KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
-                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
-                    if let Some(expected) = revision {
-                        if expected != ws.revision_id()? {
-                            return Err(CliError::new(
-                                ErrorCode::StaleState,
-                                "Workspace advanced during sync. Retry ket sync.",
-                            )
-                            .into_tagged_string());
-                        }
-                    }
-                    Ok((
-                        std::sync::Arc::clone(&ws.registry),
-                        ws.repo.graph.clone(),
-                        ws.repo.frontier_id(),
-                    ))
-                })?;
-                daily::ensure_lens(&ws, &resolved_work)?;
-                let (updated, preserved) =
-                    sync_human_lens(&registry, &graph, &resolved_work, &frontier)?;
-                if cli_contract::is_json() {
-                    cli_contract::emit_json_value(&json!({
-                        "ok": true,
-                        "mode": "local",
-                        "workDir": resolved_work,
-                        "frontier": frontier,
-                        "updatedCount": updated.len(),
-                        "preservedLocalCount": preserved.len(),
-                        "updatedFiles": updated,
-                        "preservedLocalFiles": preserved,
-                    }))?;
-                } else if !cli_contract::is_quiet() {
-                    println!(
-                        "Synced {} -> {} (updated={}, preservedLocal={})",
-                        resolved_work.display(),
-                        frontier,
-                        updated.len(),
-                        preserved.len()
-                    );
-                }
-            }
-        }
+        Commands::Sync(args) => return run_sync(*args),
         Commands::Deps(args) => return args.run(),
         Commands::Derive(args) => ket_lang::derived::regenerate(Path::new("."), &args.sidecar)?,
         Commands::Check(args) => {

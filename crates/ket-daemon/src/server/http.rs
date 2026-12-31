@@ -1,11 +1,18 @@
-use super::descriptor::{random_token, Registration};
+use super::descriptor::{
+    random_token, DaemonLensSpawnRequest, DaemonRemoteSyncRequest,
+    DaemonSyncWorktreeRequest, Registration,
+};
 use super::lifecycle::{
     LifecycleClock, LifecycleEvaluation, SystemClock, WorkspaceLifecyclePolicy,
     WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
 };
 use super::mcp::Sessions;
 use super::state::Dispatcher;
-use crate::workspace::{LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome};
+use crate::workspace::{
+    DaemonCleanResolutionRequest, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandReconcileRequest,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
+};
 use crate::{
     KetWorkspaceServer, WorkspaceError, IPC_ERROR_CATEGORY_HEADER, IPC_ERROR_CODE_HEADER,
     IPC_ERROR_PAYLOAD_HEADER,
@@ -294,6 +301,61 @@ enum LensLandPayload {
     Patch(Box<CausalPatch>),
 }
 
+async fn workspace_context(
+    State(state): State<Shared>,
+) -> Response {
+    ipc_result_response(state.workspace_context().await)
+}
+
+async fn land_prepare(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandPrepareRequest>,
+) -> Response {
+    ipc_result_response(state.prepare_lens_land(req).await)
+}
+
+async fn land_patch(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandPatchRequest>,
+) -> Response {
+    ipc_result_response(state.build_next_lens_patch(req).await)
+}
+
+async fn land_clean_resolution(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonCleanResolutionRequest>,
+) -> Response {
+    ipc_result_response(state.prepare_clean_resolution(req).await)
+}
+
+async fn land_reconcile(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLandReconcileRequest>,
+) -> Response {
+    ipc_result_response(state.reconcile_lens_land(req).await)
+}
+
+async fn sync_worktree(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonSyncWorktreeRequest>,
+) -> Response {
+    ipc_result_response(state.sync_worktree(req).await)
+}
+
+async fn remote_sync(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonRemoteSyncRequest>,
+) -> Response {
+    ipc_result_response(state.remote_sync(req).await)
+}
+
+async fn spawn_lens(
+    State(state): State<Shared>,
+    Json(req): Json<DaemonLensSpawnRequest>,
+) -> Response {
+    ipc_result_response(state.spawn_lens(req).await)
+}
+
 async fn land(State(state): State<Shared>, Json(payload): Json<LensLandPayload>) -> Response {
     let (patch, cert, fresh) = match payload {
         LensLandPayload::WithCert { patch, cert, fresh } => (*patch, cert.map(|c| *c), fresh),
@@ -426,6 +488,7 @@ async fn metrics(
                     "ok": true,
                     "memoryAttribution": memory,
                     "workspaceLifecycle": lifecycle,
+                    "workspaceOpenCounts": crate::workspace_open_counts(),
                 }))
                 .into_response()
             }
@@ -528,9 +591,17 @@ fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router
         .merge(super::mcp::routes(sessions))
         .merge(super::ui::routes())
         .route("/rpc", post(rpc))
+        .route("/api/workspace/context", get(workspace_context))
         .route("/api/lens/land", post(land))
+        .route("/api/lens/land/prepare", post(land_prepare))
+        .route("/api/lens/land/patch", post(land_patch))
+        .route("/api/lens/land/clean-resolution", post(land_clean_resolution))
+        .route("/api/lens/land/reconcile", post(land_reconcile))
         .route("/api/lens/check-edit", post(check_edit))
         .route("/api/lens/sync", post(sync))
+        .route("/api/lens/sync-worktree", post(sync_worktree))
+        .route("/api/lens/spawn", post(spawn_lens))
+        .route("/api/remote/sync", post(remote_sync))
         .route("/api/diff", get(range_diff))
         .route("/api/snapshot", get(snapshot))
         .route("/api/config", get(effective_config))

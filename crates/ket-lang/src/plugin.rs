@@ -796,7 +796,9 @@ fn build_minimal_bind_subgraph(
         }
     }
 
-    SemanticGraph::new(selected.into_values())
+    let mut subgraph = SemanticGraph::new(selected.into_values());
+    subgraph.copy_tombstones_from(graph);
+    subgraph
 }
 
 fn plan_staged_parse_chunks(
@@ -1653,13 +1655,19 @@ impl LanguageAdapter for ExternalPluginAdapter {
     }
 
     fn verifier_fingerprint_identity(&self) -> Option<String> {
+        self.verifier_fingerprint_identity_checked().ok().flatten()
+    }
+
+    fn verifier_fingerprint_identity_checked(
+        &self,
+    ) -> Result<Option<String>, ket_core::EvidenceReason> {
         let (effective_rt, effective_args) = self.effective_runtime();
         let mut h = sha2::Sha256::new();
         let feed = |hasher: &mut sha2::Sha256, s: &str| {
             hasher.update((s.len() as u64).to_be_bytes());
             hasher.update(s.as_bytes());
         };
-        h.update(b"ket-ext-plugin-fp-v1:");
+        h.update(b"ket-ext-plugin-fp-v2:");
         feed(
             &mut h,
             self.capabilities
@@ -1672,12 +1680,9 @@ impl LanguageAdapter for ExternalPluginAdapter {
             .and_then(|c| c.verifier_executable.as_deref())
         {
             feed(&mut h, tool);
-            feed(
-                &mut h,
-                crate::cache::compiler_digest(tool)
-                    .as_deref()
-                    .unwrap_or("missing"),
-            );
+            let tool_digest = crate::cache::compiler_digest(tool)
+                .ok_or(ket_core::EvidenceReason::UnknownInput)?;
+            feed(&mut h, &tool_digest);
         }
         feed(&mut h, &self.pin.id);
         feed(&mut h, &self.pin.expected_sha512.to_ascii_lowercase());
@@ -1696,7 +1701,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         if let Some(ref rt) = effective_rt {
             h.update([1u8]);
             feed(&mut h, rt);
-            let tool_fp = crate::cache::probe_tool_fingerprint(rt, &["--version"], None);
+            let tool_fp = crate::cache::probe_tool_fingerprint_checked(rt, &["--version"], None)?;
             feed(&mut h, &tool_fp);
         } else {
             h.update([0u8]);
@@ -1705,7 +1710,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         for arg in &effective_args {
             feed(&mut h, arg);
         }
-        Some(hex::encode(h.finalize()))
+        Ok(Some(hex::encode(h.finalize())))
     }
 }
 
