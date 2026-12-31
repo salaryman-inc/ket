@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "ram": 68719476736,
+  "reference_latency": true,
+  "description": "c65e874 · M4 Max 64 GiB macOS arm64 · warm filesystem. Historical point estimates only. Latency entries are single observations or previously reported medians, never p95 evidence. Peak RSS sampled during standalone CLI ingest. Idle RSS is fresh server main only, a lower bound. Derived bytes count graph, search and witness.",
+  "series": {
+    "rust": {
+      "fresh_rust": [6473.9], "reopen": [65.2], "search": [0.2783], "filtered": [0.1888],
+      "source": [0.2002], "first_context": [4.5667], "asset_context": [196], "wake": [61],
+      "peak_rust": [2177.88], "idle15": [1803.21], "disk_rust": [275.845415], "derived": [583.77]
+    },
+    "kibana": {
+      "fresh_kibana": [9333.9], "reopen": [178.9], "search": [0.2563], "filtered": [8.1139],
+      "source": [0.2112], "first_context": [64.2428], "asset_context": [771], "wake": [159],
+      "peak_kibana": [2729.52], "idle15": [5233.1], "disk_kibana": [1061.686108], "derived": [891.29]
+    },
+    "rust samples": {"ingest400": [415], "export400": [573]},
+    "ts samples": {"ingest400": [371], "export400": [605]},
+    "rs-single": {"signed": [5081.475], "unsigned_payload": [454.475]},
+    "ts-single": {"signed": [5081.175], "unsigned_payload": [454.175]}
+  }
+}

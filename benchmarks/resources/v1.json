@@ -1,0 +1,270 @@
+{
+  "version": 1,
+  "status": "locked",
+  "baseline": "c65e874",
+  "minimum_latency_samples": 100,
+  "fixtures": {
+    "rust": {
+      "revision": "4b4d4d6630cb999974c5479934ccf4a291f4831f",
+      "nodes": 260548,
+      "file": "compiler/rustc_abi/src/callconv.rs",
+      "source": "compiler__rustc_abi__src__callconv::impl_TyAndLayout",
+      "asset": "__assets__::.github/ISSUE_TEMPLATE/rustdoc.md",
+      "prefix": "compiler",
+      "rs0": "96931f83239f6fe6ffef673e89e2fb028d9ee9775db500b76ea039b97b7f0ead",
+      "rs1": "056184012ba0552c4daeae4fa0e2d552f00255a7f3f5edce1cee3d012d5996b0",
+      "rs2": "0311a8413de41612b15fd72ff94609bdee22945d228ddefd0a46db94ed9cfc95",
+      "tree_sha256": "e3e2da224297e16188bd42a308d7ddbc1dd539cc3b33da9127fee3777b86d589"
+    },
+    "kibana": {
+      "revision": "ad7284e42fe7346053520a8269a0c30cc9cfdb9b",
+      "nodes": 442527,
+      "file": "src/core/packages/application/browser-internal/src/scoped_history.ts",
+      "source": "src__core__packages__application__browser-internal__src__scoped_history::CoreScopedHistory",
+      "asset": "__assets__::.agents/skills/accessibility/references/components/button_links.md",
+      "prefix": "src",
+      "ts0": "fed455806030a2e1c87affbecb9b78115838a862c822df82b5474bbb3ab2f941",
+      "ts1": "194f6b8a4fed21efaaa8ae88ba7e07457dd77714a7dd0cc142d596759dabcc82",
+      "ts2": "e373349595c2db61ed114fc52294a11139a5b5b76eeeea102a3cc35d80d86867",
+      "tree_sha256": "29440548d1a8cabc88fbc00d2fb77fcc5dfe2cf9ec10d9611766dc5870a750fc"
+    }
+  },
+  "metrics": {
+    "fresh_rust": {
+      "unit": "ms",
+      "target": 5000,
+      "ceiling": 8000,
+      "stat": "median/p95"
+    },
+    "fresh_kibana": {
+      "unit": "ms",
+      "target": 8000,
+      "ceiling": 12000,
+      "stat": "median/p95"
+    },
+    "reopen": {
+      "unit": "ms",
+      "target": 100,
+      "ceiling": 250,
+      "stat": "median/p95"
+    },
+    "wake": {
+      "unit": "ms",
+      "target": 150,
+      "ceiling": 300,
+      "stat": "median/p95"
+    },
+    "search": {
+      "unit": "ms",
+      "target": 0.5,
+      "ceiling": 1,
+      "stat": "median/p95"
+    },
+    "filtered": {
+      "unit": "ms",
+      "target": 0.5,
+      "ceiling": 2,
+      "stat": "median/p95"
+    },
+    "source": {
+      "unit": "ms",
+      "target": 0.5,
+      "ceiling": 1,
+      "stat": "median/p95"
+    },
+    "first_context": {
+      "unit": "ms",
+      "target": 25,
+      "ceiling": 100,
+      "stat": "median/p95"
+    },
+    "asset_context": {
+      "unit": "ms",
+      "target": 2,
+      "ceiling": 5,
+      "stat": "median/p95"
+    },
+    "projection": {
+      "unit": "ms",
+      "target": 0.5,
+      "ceiling": 5,
+      "stat": "median/p95"
+    },
+    "ingest400": {
+      "unit": "ms",
+      "target": 300,
+      "ceiling": 500,
+      "stat": "median/p95"
+    },
+    "export400": {
+      "unit": "ms",
+      "target": 400,
+      "ceiling": 750,
+      "stat": "median/p95"
+    },
+    "inactive": {
+      "unit": "MiB",
+      "target": 0,
+      "ceiling": 0,
+      "stat": "max"
+    },
+    "listener": {
+      "unit": "MiB",
+      "target": 16,
+      "ceiling": 32,
+      "stat": "max"
+    },
+    "idle15": {
+      "unit": "MiB",
+      "target": 64,
+      "ceiling": 128,
+      "stat": "max"
+    },
+    "active_small": {
+      "unit": "MiB",
+      "target": 64,
+      "ceiling": 128,
+      "stat": "max"
+    },
+    "active_large": {
+      "unit": "MiB",
+      "target": 128,
+      "ceiling": 256,
+      "stat": "max"
+    },
+    "active_million": {
+      "unit": "MiB",
+      "target": 256,
+      "ceiling": 512,
+      "stat": "max"
+    },
+    "peak_rust": {
+      "unit": "MiB",
+      "stat": "profile_max"
+    },
+    "peak_kibana": {
+      "unit": "MiB",
+      "stat": "profile_max"
+    },
+    "peak_million": {
+      "unit": "MiB",
+      "stat": "profile_max"
+    },
+    "verification": {
+      "unit": "MiB",
+      "target": 32,
+      "ceiling": 64,
+      "stat": "max"
+    },
+    "disk_rust": {
+      "unit": "MB",
+      "target": 200,
+      "ceiling": 225,
+      "stat": "max"
+    },
+    "disk_kibana": {
+      "unit": "MB",
+      "target": 850,
+      "ceiling": 950,
+      "stat": "max"
+    },
+    "authoritative_git": {
+      "unit": "ratio",
+      "target": 1.5,
+      "ceiling": 2,
+      "stat": "max"
+    },
+    "temporary_final": {
+      "unit": "ratio",
+      "target": 0.5,
+      "ceiling": 1,
+      "stat": "max"
+    },
+    "derived": {
+      "unit": "B/node",
+      "target": 400,
+      "ceiling": 600,
+      "stat": "max"
+    },
+    "signed": {
+      "unit": "B/patch",
+      "target": 5120,
+      "ceiling": 6144,
+      "stat": "max"
+    },
+    "unsigned_payload": {
+      "unit": "B/patch",
+      "target": 512,
+      "ceiling": 1024,
+      "stat": "max"
+    },
+    "additional_agent": {
+      "unit": "MiB",
+      "target": 16,
+      "ceiling": 32,
+      "stat": "max"
+    }
+  },
+  "reference_hosts": {
+    "budget": {
+      "ram_gib": 8,
+      "storage_gb": 256,
+      "cores": 4,
+      "sessions": [
+        1,
+        3
+      ]
+    },
+    "standard": {
+      "ram_gib": 16,
+      "storage_gb": 512,
+      "cores": 8,
+      "sessions": [
+        3,
+        10
+      ]
+    },
+    "agent": {
+      "ram_gib": 64,
+      "storage_gb": 2000,
+      "cores": 16,
+      "sessions": [
+        10,
+        100
+      ]
+    }
+  },
+  "import_profiles": [
+    {
+      "min_ram_gib": 8,
+      "peak_mib": 1536,
+      "cache_mib": 48,
+      "large_imports": "1"
+    },
+    {
+      "min_ram_gib": 16,
+      "peak_mib": 3072,
+      "cache_mib": 80,
+      "large_imports": "1"
+    },
+    {
+      "min_ram_gib": 32,
+      "peak_mib": 6144,
+      "cache_mib": 128,
+      "large_imports": "2+"
+    }
+  ],
+  "change_set_accounting": {
+    "activation": "after validation in #388",
+    "envelope": {
+      "unit": "B/change set",
+      "target": 5120,
+      "ceiling": 6144
+    },
+    "payload_metric": "unsigned_payload"
+  },
+  "required_percent": {
+    "authenticated_accepted_patches": 100,
+    "historical_checkout_fidelity": 100
+  }
+}

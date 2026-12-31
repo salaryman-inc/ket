@@ -1,5 +1,7 @@
 # Running and interpreting ket benchmarks
 
+See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md) and [reference report](benchmarks/resources/BASELINE.md).
+
 Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PATH. Fixtures live in disposable directories. No project sources or existing branches are used.
 
 ```sh
