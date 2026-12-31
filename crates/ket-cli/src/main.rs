@@ -1276,29 +1276,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         }
-        Commands::Deps(args) => {
-            let DepsArgs {
-                command,
-                src,
-                store,
-            } = *args;
-            let lens = daily::discover_lens_cwd()?;
-            let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
-            let root = src
-                .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
-                .or_else(|| store.clone())
-                .or_else(|| find_ket_workspace_root(Path::new(".")))
-                .ok_or("No Ket workspace found. Run ket init first.")?;
-            let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
-            let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
-            let sync = matches!(command, DepsCommand::Sync { .. });
-            let frontier = matches!(command, DepsCommand::Sync { frontier: true });
-            let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
-            );
-        }
+        Commands::Deps(args) => return args.run(),
         Commands::Derive(args) => ket_lang::derived::regenerate(Path::new("."), &args.sidecar)?,
         Commands::Check(args) => {
             let CheckArgs {
@@ -1728,6 +1706,33 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Remote(options) => return options.run(),
     }
     Ok(())
+}
+
+impl DepsArgs {
+    fn run(self) -> Result<(), String> {
+        let Self {
+            command,
+            src,
+            store,
+        } = self;
+        let lens = daily::discover_lens_cwd()?;
+        let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
+        let root = src
+            .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
+            .or_else(|| store.clone())
+            .or_else(|| find_ket_workspace_root(Path::new(".")))
+            .ok_or("No Ket workspace found. Run ket init first.")?;
+        let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
+        let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+        let sync = matches!(command, DepsCommand::Sync { .. });
+        let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+        let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
