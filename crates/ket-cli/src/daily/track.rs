@@ -917,6 +917,9 @@ pub(super) fn excise(
         cert.as_ref(),
     )?;
     if preview["ok"] != true {
+        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&preview) {
+            return Err(cli_contract::map_workspace_err(ws_err));
+        }
         return Err(preview["reason"]
             .as_str()
             .unwrap_or("Actor excision rejected")
@@ -1026,6 +1029,9 @@ pub(super) fn excise(
         cert.as_ref(),
     )?;
     if result["ok"] != true {
+        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&result) {
+            return Err(cli_contract::map_workspace_err(ws_err));
+        }
         return Err(result["reason"]
             .as_str()
             .unwrap_or("Actor excision rejected")

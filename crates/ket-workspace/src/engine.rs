@@ -6,6 +6,7 @@
 //! outside hosting interfaces; read-only review runs without starting workers
 //! or requiring a local listener/service.
 
+use crate::error::{WorkspaceError, WorkspaceResult};
 use crate::transaction::{self, Transaction};
 use crate::workspace::bundles::ProposalReviewView;
 use crate::workspace::{
@@ -35,8 +36,31 @@ pub fn recover_workspace_transaction(
     store_root: &Path,
     key_home: Option<&Path>,
 ) -> Result<(), String> {
-    let lock = WorkspaceLock::acquire(&store_root.join(".ket"))?;
-    let res = Transaction::recover_with_key_home(store_root, key_home);
+    recover_workspace_transaction_typed(store_root, key_home).map_err(WorkspaceError::into_message)
+}
+
+/// Recover any pending `.ket/transaction.json` journal on disk, returning a typed
+/// [`WorkspaceError`] on lock contention or storage integrity failure.
+pub fn recover_workspace_transaction_typed(
+    store_root: &Path,
+    key_home: Option<&Path>,
+) -> WorkspaceResult<()> {
+    let ket_dir = store_root.join(".ket");
+    if !ket_dir.is_dir() {
+        return Err(WorkspaceError::missing_dependency(format!(
+            "No .ket workspace found at {}",
+            store_root.display()
+        )));
+    }
+    let lock = WorkspaceLock::acquire(&ket_dir).map_err(|err| {
+        if err.to_ascii_lowercase().contains("lock") {
+            WorkspaceError::resource_limit(err)
+        } else {
+            WorkspaceError::from_legacy_message(err)
+        }
+    })?;
+    let res = Transaction::recover_with_key_home(store_root, key_home)
+        .map_err(WorkspaceError::integrity_error);
     drop(lock);
     res
 }
@@ -83,8 +107,36 @@ pub trait WorkspaceSubmissionTransport {
         self.land_signed_patch(patch, cert)
     }
 
+    /// Submit a caller-signed [`CausalPatch`] (with optional short-lived certificate)
+    /// returning a structured [`WorkspaceError`] on failure.
+    fn land_signed_patch_typed(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+    ) -> WorkspaceResult<LensPatchOutcome> {
+        self.land_signed_patch(patch, cert)
+            .map_err(WorkspaceError::from_legacy_message)
+    }
+
+    /// Submit a signed patch with options, returning a structured [`WorkspaceError`] on failure.
+    fn land_signed_patch_with_options_typed(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> WorkspaceResult<LensPatchOutcome> {
+        self.land_signed_patch_with_options(patch, cert, fresh)
+            .map_err(WorkspaceError::from_legacy_message)
+    }
+
     /// Invoke a workspace MCP tool by name with JSON arguments.
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String>;
+
+    /// Invoke a workspace MCP tool by name returning a structured [`WorkspaceError`] on failure.
+    fn call_tool_typed(&self, name: &str, args: &Value) -> WorkspaceResult<Value> {
+        self.call_tool(name, args)
+            .map_err(WorkspaceError::from_legacy_message)
+    }
 
     /// Optional lock filename inside `.ket/` to serialize concurrent submissions
     /// through an out-of-process host (e.g., `Some("daemon.land.lock")`).

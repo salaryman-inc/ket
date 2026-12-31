@@ -2,8 +2,8 @@ mod config_policy;
 pub use config_policy::lifecycle_policy_from_report;
 pub use ket_workspace::{apply_sandbox_config, EffectiveSandboxCaps};
 pub use ket_workspace::{
-    advisory, engine, gc, git, log_pack, object_store, plugins, range, releases, remote, security,
-    verifier,
+    advisory, engine, error, gc, git, log_pack, object_store, plugins, range, releases, remote,
+    security, verifier,
 };
 pub mod server;
 
@@ -59,6 +59,7 @@ pub use ket_workspace::{
     flush_webhook_outbox, flush_webhook_outbox_redacted, generate_action_nonce,
     generate_operation_id, has_pending_transaction, human_lens_status, hydrate_lens_asset,
     hydrate_lens_cone, init_ket_workspace, init_ket_workspace_in, init_ket_workspace_with_mode,
+    classify_legacy_message, export_with_options_typed,
     init_ket_workspace_with_options, land_human_lens, land_human_lens_detailed,
     land_human_lens_with_transport, list_upload_leases, load_lens_conflicts_sidecar,
     load_lens_reads, load_lens_registry, load_pending_lens_submission,
@@ -91,6 +92,7 @@ pub use ket_workspace::{
     PersistedKetConfig, PreparedLandBatch, PreservedBase, ProposalReviewContext, QuarantinedPatch,
     ReadOnlyWorkspaceSnapshot, RemoteEndpointFreshness, RemoteFreshnessReport,
     RemoteFreshnessState, RetiredProposalRecord, RevokeScopeReport, ScopeAuditEntry,
+    IpcErrorPayload, IpcResultEnvelope, recover_workspace_transaction_typed,
     ScopeCiphertextIndex, ScopeCiphertextRefs, SecretAuditReport, SecretKeyAuditEntry,
     SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport, SetSecretRequest,
     ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail, SubmissionState,
@@ -103,7 +105,9 @@ pub use ket_workspace::{
     BlockedLandingRecord,
     DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, DEFAULT_GC_GRACE_SECS,
     DEFAULT_MAX_DELTA_CHAIN_LEN, DEFAULT_MAX_LENS_READ_ENTRIES,
+    WorkspaceError, WorkspaceErrorCategory, WorkspaceErrorCode, WorkspaceResult,
     DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS, GIT_BLOB_MANIFEST_FILE,
+    IPC_ERROR_CATEGORY_HEADER, IPC_ERROR_CODE_HEADER, IPC_ERROR_PAYLOAD_HEADER,
     LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
     OPERATION_ID_METADATA_KEY,
 };
