@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Schema version for structured CLI error envelopes and plan previews.
 pub(crate) const CLI_CONTRACT_SCHEMA_VERSION: u32 = 1;
@@ -34,6 +35,23 @@ static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
 static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
+static RUNTIME_SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Register a runtime secret (such as a CLI `--token`, `--token-file` value, or `--token-value`)
+/// so all subsequent CLI error diagnostics redact it automatically.
+pub(crate) fn register_runtime_secret(secret: &str) {
+    let trimmed = secret.trim();
+    if trimmed.len() < 4 {
+        return;
+    }
+    let store = RUNTIME_SECRETS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.iter().any(|existing| existing == trimmed) {
+        guard.push(trimmed.to_owned());
+    }
+}
 
 /// Configured terminal color preference resolved from `output.color` and `NO_COLOR`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -411,9 +429,16 @@ impl CliError {
         Self::new(ErrorCode::MissingDependency, message)
     }
 
-    #[cfg(test)]
     pub(crate) fn permission_denied(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::PermissionDenied, message)
+    }
+
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ServiceUnavailable, message)
+    }
+
+    pub(crate) fn resource_limit(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ResourceLimit, message)
     }
 
     /// Process exit code for this error.
@@ -577,6 +602,14 @@ pub(crate) fn build_cli_redaction_registry() -> RedactionRegistry {
             }
         }
     }
+    if let Some(store) = RUNTIME_SECRETS.get() {
+        let guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for secret in guard.iter() {
+            reg.register_secret_str(secret);
+        }
+    }
     reg
 }
 
@@ -616,19 +649,27 @@ fn redact_bearer_in_json(value: &mut Value) {
 }
 
 fn redact_bearer_and_url_tokens(input: &str) -> String {
-    let mut out = replace_marker_value(input, "Bearer ", |b| {
+    let mut out = replace_marker_value(input, "Bearer ", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
-    out = replace_marker_value(&out, "bearer ", |b| {
+    out = replace_marker_value(&out, "bearer ", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
-    out = replace_marker_value(&out, "#token=", |b| {
+    out = replace_marker_value(&out, "#token=", false, |b| {
         !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b'&' | b')' | b']' | b'}')
+    });
+    out = replace_marker_value(&out, "ket_tok_", true, |b| {
+        !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}')
     });
     out
 }
 
-fn replace_marker_value(input: &str, marker: &str, value_pred: fn(u8) -> bool) -> String {
+fn replace_marker_value(
+    input: &str,
+    marker: &str,
+    replace_marker: bool,
+    value_pred: fn(u8) -> bool,
+) -> String {
     if !input.contains(marker) {
         return input.to_owned();
     }
@@ -644,7 +685,8 @@ fn replace_marker_value(input: &str, marker: &str, value_pred: fn(u8) -> bool) -
             end += 1;
         }
         if end > val_start && &input[val_start..end] != ket_core::REDACTED_SECRET_MARKER {
-            out.push_str(&input[cursor..val_start]);
+            let cut = if replace_marker { start } else { val_start };
+            out.push_str(&input[cursor..cut]);
             out.push_str(ket_core::REDACTED_SECRET_MARKER);
             cursor = end;
             search_from = end;

@@ -13,6 +13,11 @@ use crate::outbox::{
     DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, PendingRepoEvent,
     RepoEventScope, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
 };
+use crate::plan::{
+    compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
+    ConfirmationRequiredError, ServerActorRevokePreview, ServerReleaseRootRevokePreview,
+    ServerTokenRevokePreview, ServerTokenRevokeResult, StalePlanError,
+};
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
     RepoGcState, RepoRecord, RepoRetentionQuotaOverride, RepoTipVerificationState,
@@ -77,6 +82,10 @@ pub enum TenantError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{0}")]
+    StalePlan(StalePlanError),
+    #[error("{0}")]
+    ConfirmationRequired(ConfirmationRequiredError),
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
     #[error("storage error: {0}")]
@@ -1385,14 +1394,79 @@ impl TenantManager {
         self.metadata.list_repos(org_id).map_err(map_storage_error)
     }
 
-    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`
-    /// (preventing future sync pushes/co-signs by that enrolled key).
-    pub fn revoke_repo_actor(
+    fn compute_actor_revoke_state(
         &self,
         org_id: &str,
         repo_name: &str,
         actor_id: &str,
-    ) -> Result<RepoRecord, TenantError> {
+    ) -> Result<(RepoRecord, ServerActorRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let mut active_token_ids: Vec<String> = self
+            .metadata
+            .list_tenant_tokens(org_id, repo_name)?
+            .into_iter()
+            .filter(|t| t.actor_id == actor_id && !t.revoked)
+            .map(|t| {
+                if t.token_id.is_empty() {
+                    format!("sha256:{}", &t.token_sha256[..t.token_sha256.len().min(12)])
+                } else {
+                    t.token_id
+                }
+            })
+            .collect();
+        active_token_ids.sort();
+        let has_public_key = repo.enrolled_keys.contains_key(actor_id);
+        let has_policy = repo.enrolled_policies.contains_key(actor_id);
+        let enrolled = has_public_key || has_policy;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "actorId": actor_id,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "enrolled": enrolled,
+            "enrolledPublicKeyB64": repo.enrolled_keys.get(actor_id),
+            "enrolledPolicyDigest": repo
+                .enrolled_policies
+                .get(actor_id)
+                .map(sha256_canonical_json),
+            "activeTokenIds": active_token_ids,
+        });
+        let plan_id = compute_server_plan_digest("server-actor-revoke", &canonical);
+        let preview = ServerActorRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            actor_id: actor_id.to_owned(),
+            repo_version: repo.version,
+            enrolled,
+            has_public_key,
+            has_policy,
+            active_token_count: active_token_ids.len(),
+            active_token_ids,
+        };
+        Ok((repo, preview))
+    }
+
+    /// Preview removing an enrolled actor's public key and per-actor policy from `<org>/<repo>`,
+    /// returning a deterministic server-side `planId` without mutating state.
+    pub fn preview_revoke_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+    ) -> Result<ServerActorRevokePreview, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         if actor_id.trim().is_empty() {
@@ -1401,10 +1475,48 @@ impl TenantManager {
         let ns = format!("{org_id}/{repo_name}");
         let repo_lock = self.write_lock(&ns)?;
         let _repo_guard = repo_lock.enter();
-        let mut repo = self
-            .metadata
-            .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let (_, preview) = self.compute_actor_revoke_state(org_id, repo_name, actor_id)?;
+        if !preview.enrolled {
+            return Err(TenantError::NotFound(format!(
+                "actor '{actor_id}' is not enrolled in '{ns}'"
+            )));
+        }
+        Ok(preview)
+    }
+
+    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`
+    /// (preventing future sync pushes/co-signs by that enrolled key).
+    pub fn revoke_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+    ) -> Result<RepoRecord, TenantError> {
+        self.revoke_repo_actor_with_plan(org_id, repo_name, actor_id, None)
+            .map(|(record, _)| record)
+    }
+
+    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`, atomically
+    /// verifying `expected_plan_id` against live repository/policy state when supplied.
+    pub fn revoke_repo_actor_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(RepoRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        if actor_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("actorId must not be empty".into()));
+        }
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (mut repo, preview) = self.compute_actor_revoke_state(org_id, repo_name, actor_id)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server actor revoke", supplied, &preview.plan_id)?;
+        }
         let expected_version = repo.version;
         let removed_key = repo.enrolled_keys.remove(actor_id).is_some();
         let removed_policy = repo.enrolled_policies.remove(actor_id).is_some();
@@ -1414,7 +1526,7 @@ impl TenantManager {
             )));
         }
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
@@ -1423,22 +1535,34 @@ impl TenantManager {
                 "actorId": actor_id,
             }),
         )];
-        let ns_for_inval = format!("{org_id}/{repo_name}");
-        let (updated, committed) = self
-            .metadata
-            .compare_and_swap_repo_with_events(
-                expected_version,
-                repo,
-                staged,
-                self.outbox_retention(),
-            )
-            .map_err(map_storage_error)?;
+        let (updated, committed) = match self.metadata.compare_and_swap_repo_with_events(
+            expected_version,
+            repo,
+            staged,
+            self.outbox_retention(),
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_actor_revoke_state(org_id, repo_name, actor_id)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, p)| p.plan_id);
+                verify_server_plan(
+                    "server actor revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.tip_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate_tenant(&ns_for_inval);
+            .invalidate_tenant(&ns);
         self.notify_committed_events(&committed);
-        Ok(updated)
+        Ok((updated, preview.plan_id))
     }
 
     /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
@@ -1470,6 +1594,11 @@ impl TenantManager {
         can_manage_policy: bool,
         ttl_secs: u64,
     ) -> Result<IssuedTenantToken, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         if self.metadata.get_repo(org_id, repo_name)?.is_none() {
             return Err(TenantError::NotFound(format!(
                 "repo '{org_id}/{repo_name}' not found"
@@ -1490,7 +1619,6 @@ impl TenantManager {
         let token_id = format!("tok_{}", hex::encode(id_bytes));
         let now = unix_now();
         let expires_at = now.saturating_add(ttl_secs);
-        let ns = format!("{org_id}/{repo_name}");
         let staged = vec![PendingRepoEvent::public(
             ns,
             event_types::SECURITY_ACCESS_CHANGED,
@@ -1534,6 +1662,86 @@ impl TenantManager {
         })
     }
 
+    fn compute_token_revoke_state(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+    ) -> Result<(String, TenantTokenRecord, ServerTokenRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let lookup = if token_id_or_raw.starts_with("ket_tok_") {
+            hash_bearer_token(token_id_or_raw)
+        } else {
+            token_id_or_raw.to_string()
+        };
+        let matched = self
+            .metadata
+            .list_tenant_tokens(org_id, repo_name)?
+            .into_iter()
+            .find(|t| t.token_sha256 == lookup || (!t.token_id.is_empty() && t.token_id == lookup))
+            .ok_or_else(|| {
+                TenantError::NotFound(format!("tenant token not found in '{org_id}/{repo_name}'"))
+            })?;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "tokenId": matched.token_id,
+            "tokenSha256": matched.token_sha256,
+            "actorId": matched.actor_id,
+            "canWrite": matched.can_write,
+            "canManagePolicy": matched.can_manage_policy,
+            "createdAt": matched.created_at,
+            "expiresAt": matched.expires_at,
+            "revoked": matched.revoked,
+            "revokedAt": matched.revoked_at,
+        });
+        let plan_id = compute_server_plan_digest("server-token-revoke", &canonical);
+        let preview = ServerTokenRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            token_id: matched.token_id.clone(),
+            actor_id: matched.actor_id.clone(),
+            can_write: matched.can_write,
+            can_manage_policy: matched.can_manage_policy,
+            expires_at: matched.expires_at,
+            already_revoked: matched.revoked,
+            revoked_at: matched.revoked_at,
+            repo_version: repo.version,
+        };
+        Ok((lookup, matched, preview))
+    }
+
+    /// Preview revoking a repo-scoped bearer token without mutating state or echoing secret values.
+    pub fn preview_revoke_tenant_token(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+    ) -> Result<ServerTokenRevokePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (_, _, preview) =
+            self.compute_token_revoke_state(org_id, repo_name, token_id_or_raw)?;
+        Ok(preview)
+    }
+
     /// Revoke a previously issued repo-scoped bearer token by `token_id`, raw token, or SHA-256 digest.
     pub fn revoke_tenant_token(
         &self,
@@ -1541,45 +1749,77 @@ impl TenantManager {
         repo_name: &str,
         token_id_or_raw: &str,
     ) -> Result<(), TenantError> {
+        self.revoke_tenant_token_with_plan(org_id, repo_name, token_id_or_raw, None)
+            .map(|_| ())
+    }
+
+    /// Revoke a previously issued repo-scoped bearer token, atomically verifying `expected_plan_id`
+    /// against live repository, policy, and token state when supplied.
+    pub fn revoke_tenant_token_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<ServerTokenRevokeResult, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
-        let lookup = if token_id_or_raw.starts_with("ket_tok_") {
-            hash_bearer_token(token_id_or_raw)
-        } else {
-            token_id_or_raw.to_string()
-        };
         let ns = format!("{org_id}/{repo_name}");
-        let matched = self
-            .metadata
-            .list_tenant_tokens(org_id, repo_name)?
-            .into_iter()
-            .find(|t| t.token_sha256 == lookup || (!t.token_id.is_empty() && t.token_id == lookup));
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (lookup, matched, preview) =
+            self.compute_token_revoke_state(org_id, repo_name, token_id_or_raw)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server token revoke", supplied, &preview.plan_id)?;
+        }
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
             json!({
                 "action": "token_revoked",
-                "tokenId": matched.as_ref().map_or("", |t| t.token_id.as_str()),
-                "actorId": matched.as_ref().map_or("", |t| t.actor_id.as_str()),
+                "tokenId": matched.token_id,
+                "actorId": matched.actor_id,
             }),
         )];
-        let (found, committed) = self.metadata.revoke_tenant_token_with_events(
+        let (found, committed) = match self.metadata.revoke_tenant_token_with_events(
             org_id,
             repo_name,
             &lookup,
             unix_now(),
             staged,
             self.outbox_retention(),
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_token_revoke_state(org_id, repo_name, token_id_or_raw)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, _, p)| p.plan_id);
+                verify_server_plan(
+                    "server token revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent token update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         if !found {
             return Err(TenantError::NotFound(format!(
                 "tenant token not found in '{org_id}/{repo_name}'"
             )));
         }
         self.notify_committed_events(&committed);
-        Ok(())
+        Ok(ServerTokenRevokeResult {
+            ok: true,
+            revoked: true,
+            token_id: preview.token_id,
+            actor_id: preview.actor_id,
+            plan_id: preview.plan_id,
+        })
     }
 
     /// Authenticate a request targeting `<org>/<repo>` via either a CA-signed ML-DSA-87
@@ -5157,6 +5397,78 @@ impl TenantManager {
         Ok(root)
     }
 
+    fn compute_release_root_revoke_state(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+    ) -> Result<(RepoRecord, ServerReleaseRootRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let root = repo
+            .release_trust_roots
+            .iter()
+            .find(|r| r.key_id == key_id)
+            .ok_or_else(|| {
+                TenantError::NotFound(format!("Release trust root '{key_id}' not found on '{ns}'"))
+            })?;
+        let attestation_count = repo
+            .release_attestations
+            .iter()
+            .filter(|a| a.key_id == key_id)
+            .count();
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "keyId": key_id,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "rootDigest": sha256_canonical_json(root),
+            "status": root.status,
+            "attestationCount": attestation_count,
+            "totalAttestations": repo.release_attestations.len(),
+        });
+        let plan_id = compute_server_plan_digest("server-release-root-revoke", &canonical);
+        let preview = ServerReleaseRootRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            key_id: key_id.to_owned(),
+            status: root.status,
+            algorithm: root.algorithm.clone(),
+            already_revoked: root.status == ReleaseTrustRootStatus::Revoked,
+            attestation_count,
+            repo_version: repo.version,
+        };
+        Ok((repo, preview))
+    }
+
+    /// Preview revoking a pinned [`ReleaseTrustRoot`] on `<org>/<repo>` without mutating state.
+    pub fn preview_revoke_release_trust_root(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+    ) -> Result<ServerReleaseRootRevokePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let lock = self.write_lock(&ns)?;
+        let _guard = lock.enter();
+        let (_, preview) = self.compute_release_root_revoke_state(org_id, repo_name, key_id)?;
+        Ok(preview)
+    }
+
     /// Revoke a pinned [`ReleaseTrustRoot`] on `<org>/<repo>`.
     pub fn revoke_release_trust_root(
         &self,
@@ -5164,15 +5476,29 @@ impl TenantManager {
         repo_name: &str,
         key_id: &str,
     ) -> Result<ReleaseTrustRoot, TenantError> {
+        self.revoke_release_trust_root_with_plan(org_id, repo_name, key_id, None)
+            .map(|(root, _)| root)
+    }
+
+    /// Revoke a pinned [`ReleaseTrustRoot`] on `<org>/<repo>`, atomically verifying
+    /// `expected_plan_id` against live repository and trust-root state when supplied.
+    pub fn revoke_release_trust_root_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(ReleaseTrustRoot, String), TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let ns = format!("{org_id}/{repo_name}");
         let lock = self.write_lock(&ns)?;
         let _guard = lock.enter();
-        let mut repo = self
-            .metadata
-            .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let (mut repo, preview) =
+            self.compute_release_root_revoke_state(org_id, repo_name, key_id)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server release-root revoke", supplied, &preview.plan_id)?;
+        }
         let expected_version = repo.version;
         let target = repo
             .release_trust_roots
@@ -5184,7 +5510,7 @@ impl TenantManager {
         target.status = ReleaseTrustRootStatus::Revoked;
         let updated = target.clone();
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
@@ -5193,17 +5519,30 @@ impl TenantManager {
                 "keyId": key_id,
             }),
         )];
-        let (_, committed) = self
-            .metadata
-            .compare_and_swap_repo_with_events(
-                expected_version,
-                repo,
-                staged,
-                self.outbox_retention(),
-            )
-            .map_err(map_storage_error)?;
+        let (_, committed) = match self.metadata.compare_and_swap_repo_with_events(
+            expected_version,
+            repo,
+            staged,
+            self.outbox_retention(),
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_release_root_revoke_state(org_id, repo_name, key_id)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, p)| p.plan_id);
+                verify_server_plan(
+                    "server release-root revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.notify_committed_events(&committed);
-        Ok(updated)
+        Ok((updated, preview.plan_id))
     }
 
     /// Attach and verify an RFC 8554 / NIST SP 800-208 LMS/HSS release attestation to `<org>/<repo>`.
