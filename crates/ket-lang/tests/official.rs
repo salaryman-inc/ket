@@ -131,6 +131,83 @@ fn javascript_extensions_and_changed_bind_context() {
 }
 
 #[test]
+fn pooled_worker_bind_delta_does_not_leak_phantom_tombstones_and_syncs_real_tombstones() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+    let adapter = official_adapter_with_policy("ts", "ts", &[".ts"], SandboxPolicy::default());
+    let base_graph = adapter.ingest(tmp.path()).unwrap().graph;
+
+    let add_g = LanguageBindRequest {
+        module: "m".into(),
+        target_node_id: None,
+        behavior_tags: vec![],
+        code: "export function g() { return 2; }".into(),
+    };
+    let expected_first = base_graph.allocate_deterministic_id("fn", "m", "g");
+
+    let first_bind = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let first_node = match &first_bind.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(first_node.id, expected_first);
+
+    let mut other_workspace_graph = base_graph.clone();
+    other_workspace_graph.upsert_node(first_node.clone());
+    let edit_other = LanguageBindRequest {
+        module: "m".into(),
+        target_node_id: Some(first_node.id.clone()),
+        behavior_tags: vec![],
+        code: "export function g() { return 9; }".into(),
+    };
+    assert!(!adapter
+        .bind_edit(&other_workspace_graph, &edit_other)
+        .unwrap()
+        .ops
+        .is_empty());
+
+    let second_bind = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let second_id = match &second_bind.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(
+        second_id, expected_first,
+        "evicting another graph's node during worker mirror delta must not tombstone its ID"
+    );
+
+    let mut tombstoned_graph = other_workspace_graph;
+    assert!(tombstoned_graph.remove_node(&first_node.id));
+    let expected_after_delete = tombstoned_graph.allocate_deterministic_id("fn", "m", "g");
+    assert_ne!(expected_after_delete, expected_first);
+
+    let warm_after_delete = adapter.bind_edit(&tombstoned_graph, &add_g).unwrap();
+    let warm_after_delete_id = match &warm_after_delete.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(warm_after_delete_id, expected_after_delete);
+
+    assert!(adapter.retire_idle_worker());
+    let cold_after_delete = adapter.bind_edit(&tombstoned_graph, &add_g).unwrap();
+    let cold_after_delete_id = match &cold_after_delete.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(cold_after_delete_id, expected_after_delete);
+
+    let back_to_clean = adapter.bind_edit(&base_graph, &add_g).unwrap();
+    let back_to_clean_id = match &back_to_clean.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_eq!(
+        back_to_clean_id, expected_first,
+        "switching back to a graph without the tombstone must clear it in the worker"
+    );
+}
+
+#[test]
 fn package_larger_than_the_response_limit_preserves_every_file() {
     let tmp = tempfile::tempdir().unwrap();
     let padding = "x".repeat(40_000);
