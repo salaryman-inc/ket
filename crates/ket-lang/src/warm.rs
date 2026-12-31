@@ -2695,7 +2695,7 @@ impl WarmVerifier {
         let _workers = crate::official::Scope::enter(registry, graph)?;
         let present_langs = self.update_present_languages(graph);
         let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
-        let salt = cache.fingerprint_salt();
+        let salt = Some(cache.effective_salt_for_policy(policy));
 
         let mut all_ok = true;
         let mut type_errors = Vec::new();
@@ -3506,7 +3506,7 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         return false;
     }
     let tier = DeterminismTier::DeterministicTypecheck;
-    let salt = cache.fingerprint_salt();
+    let salt = Some(cache.effective_salt_for_default_policy());
     let check_group = |lang_group: &str, langs: &[&str], markers: &[&str]| -> bool {
         let (full_digest, has_net) = full_language_subgraph_digest(graph, lang_group, langs);
         if has_net {

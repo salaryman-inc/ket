@@ -128,8 +128,8 @@ pub mod warm;
 pub mod suites;
 
 pub use cache::{
-    inspect_cache_dir, prune_cache_dir_to_recent, CacheInspection, CachedVerificationPayload,
-    DeterminismTier,
+    inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_fingerprint,
+    sandbox_policy_is_cacheable, CacheInspection, CachedVerificationPayload, DeterminismTier,
     VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
 pub use contracts::{

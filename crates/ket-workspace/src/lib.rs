@@ -39,6 +39,7 @@ pub use object_store::{
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use workspace::{
+    apply_sandbox_config, EffectiveSandboxCaps,
     canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance,
     compute_webhook_signature, deliver_webhook_json, dry_check_human_lens,

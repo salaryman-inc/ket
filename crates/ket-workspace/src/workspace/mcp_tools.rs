@@ -925,6 +925,29 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "ket_config",
+            "description": "Inspect effective configuration settings, sources, defaults, and governing policy constraints without exposing secrets or restricted paths",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "explain"],
+                        "description": "Inspection action (defaults to 'list')"
+                    },
+                    "key": {
+                        "type": "string",
+                        "description": "Canonical setting key (required for 'get', optional for 'explain')"
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["default", "machine", "user", "repository", "lens", "env", "flag"],
+                        "description": "Optional scope filter for 'list'"
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "ket_migration_register",
             "description": "Register a node or module bilingual migration pair (old -> new)",
             "inputSchema": {

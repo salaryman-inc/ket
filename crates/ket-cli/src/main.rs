@@ -3,6 +3,7 @@ mod agent_proxy;
 mod bench;
 mod bridge;
 mod cli_contract;
+mod config;
 mod daemon;
 mod daily;
 mod lease;
@@ -32,7 +33,7 @@ use ket_daemon::{
     register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
     KetWorkspaceServer, LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
 };
-use ket_lang::{create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy};
+use ket_lang::{create_default_language_registry, SandboxPolicy};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -272,8 +273,8 @@ struct OpenArgs {
 #[derive(clap::Args)]
 struct ServeArgs {
     src_dir: PathBuf,
-    #[arg(long, default_value = "full")]
-    profile: String,
+    #[arg(long, value_parser = ["agent", "full"])]
+    profile: Option<String>,
     /// Optional total evictable workspace cache byte budget (e.g. `16MiB` or `4194304`)
     #[arg(long)]
     cache_budget_bytes: Option<String>,
@@ -376,6 +377,8 @@ enum Commands {
     AgentProxy(Box<agent_proxy::Options>),
     /// Sign a base64-encoded canonical payload locally with an ML-DSA-87 private key
     Sign(Box<SignArgs>),
+    /// Inspect or edit layered configuration settings and policy constraints
+    Config(Box<config::Options>),
     /// Manage the shared local workspace daemon
     Daemon(Box<daemon::Options>),
     /// Configure named repository URLs and filesystem remotes
@@ -522,6 +525,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Serve(_) => "serve",
         Commands::AgentProxy(_) => "agent-proxy",
         Commands::Sign(_) => "sign",
+        Commands::Config(_) => "config",
         Commands::Daemon(_) => "daemon",
         Commands::Remote(_) => "remote",
         Commands::Lease(_) => "lease",
@@ -544,23 +548,94 @@ fn command_label(command: &Commands) -> &'static str {
     }
 }
 
+fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
+    let explicit_flag = cli.jsonl || cli.json || cli.quiet;
+    let is_protocol_cmd = matches!(
+        cli.command,
+        Commands::Serve(_)
+            | Commands::AgentProxy(_)
+            | Commands::ProbeWorker { .. }
+            | Commands::Scan { .. }
+            | Commands::Runner(_)
+    );
+    let mut mode = if cli.jsonl {
+        OutputMode::Jsonl
+    } else if cli.json {
+        OutputMode::Json
+    } else if cli.quiet {
+        OutputMode::Quiet
+    } else {
+        OutputMode::Human
+    };
+
+    let lens = daily::discover_lens_cwd().ok().flatten();
+    let repo_root = lens
+        .as_ref()
+        .and_then(|l| {
+            l.manifest
+                .store_root
+                .clone()
+                .or_else(|| l.manifest.source_dir.clone())
+        })
+        .or_else(|| find_ket_workspace_root(Path::new(".")));
+    let paths = ket_core::ConfigPaths::discover(
+        repo_root.as_deref(),
+        lens.as_ref().map(|l| l.lens_root.as_path()),
+        |k| std::env::var(k).ok(),
+    );
+    if let Ok(report) = ket_core::resolve_config(&paths, &[]) {
+        if let Some(color) = report
+            .value("output.color")
+            .and_then(ket_core::ConfigValue::as_str)
+        {
+            cli_contract::set_color_preference(cli_contract::ColorPreference::from_config_str(
+                color,
+            ));
+        }
+        if let Some(verbosity) = report
+            .value("output.verbosity")
+            .and_then(ket_core::ConfigValue::as_str)
+        {
+            cli_contract::set_output_verbosity(cli_contract::OutputVerbosity::from_config_str(
+                verbosity,
+            ));
+        }
+        if !explicit_flag && !is_protocol_cmd {
+            let quiet_pref = report
+                .value("output.quiet")
+                .and_then(ket_core::ConfigValue::as_bool)
+                .unwrap_or(false);
+            let format_pref = report
+                .value("output.format")
+                .and_then(ket_core::ConfigValue::as_str)
+                .unwrap_or("human");
+            mode = match format_pref {
+                "json" => OutputMode::Json,
+                "jsonl" => {
+                    if supports_jsonl(&cli.command) {
+                        OutputMode::Jsonl
+                    } else {
+                        OutputMode::Json
+                    }
+                }
+                _ if quiet_pref => OutputMode::Quiet,
+                _ => OutputMode::Human,
+            };
+        }
+    }
+    cli_contract::set_output_mode(mode);
+    cli_contract::set_explicit_json_flag(cli.json);
+    (mode, cli.jsonl)
+}
+
 fn main() {
     let result = std::thread::Builder::new()
         .name("ket-main".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(|| match parse_cli() {
             Ok(cli) => {
-                let mode = if cli.jsonl {
-                    OutputMode::Jsonl
-                } else if cli.json {
-                    OutputMode::Json
-                } else if cli.quiet {
-                    OutputMode::Quiet
-                } else {
-                    OutputMode::Human
-                };
-                cli_contract::set_output_mode(mode);
-                if mode == OutputMode::Jsonl && !supports_jsonl(&cli.command) {
+                let (mode, explicit_jsonl) = apply_configured_output_preferences(&cli);
+                if explicit_jsonl && mode == OutputMode::Jsonl && !supports_jsonl(&cli.command) {
                     return Err(Some(cli_contract::unsupported_jsonl(command_label(
                         &cli.command,
                     ))));
@@ -598,6 +673,7 @@ fn run(cli: Cli) -> Result<(), String> {
         cli.command,
         Commands::Serve(_)
             | Commands::Daemon(_)
+            | Commands::Config(_)
             | Commands::ProbeWorker { .. }
             | Commands::Scan { .. }
     ) {
@@ -834,15 +910,32 @@ fn run(cli: Cli) -> Result<(), String> {
                         let resolved_src = src.unwrap_or_else(|| resolved_work.clone());
                         (resolved_work, resolved_src, store, None)
                     };
+                let mut land_flags = Vec::new();
+                if unsafe_unsandboxed_witnesses {
+                    land_flags.push((
+                        "sandbox.allowUnsandboxed".to_string(),
+                        "--unsafe-unsandboxed-witnesses".to_string(),
+                        ket_core::ConfigValue::Bool(true),
+                    ));
+                }
+                let land_cfg_paths = ket_core::ConfigPaths::discover(
+                    Some(effective_store.as_deref().unwrap_or(&effective_src)),
+                    Some(&effective_work_dir),
+                    |k| std::env::var(k).ok(),
+                );
+                let resolved_land_cfg =
+                    ket_core::resolve_config_strict(&land_cfg_paths, &land_flags)?;
+                let effective_unsandboxed = resolved_land_cfg
+                    .value("sandbox.allowUnsandboxed")
+                    .and_then(ket_core::ConfigValue::as_bool)
+                    .unwrap_or(false);
                 let client = daemon::ensure(
                     &effective_src,
                     effective_store.as_deref().unwrap_or(&effective_src),
                 )?;
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
-                        .with_unsafe_unsandboxed_witnesses(
-                            unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                        );
+                        .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
                 let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials(
                     &ws,
                     Some(&effective_work_dir),
@@ -1200,8 +1293,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let as_json = cli_contract::is_json();
-            let allow_unsandboxed =
-                unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled();
             let local_only = local || no_against_frontier;
             let parsed_correlation = correlation.parse()?;
             let discovered_lens = daily::discover_lens_from(&dir)?;
@@ -1218,6 +1309,38 @@ fn run(cli: Cli) -> Result<(), String> {
                 })
                 .or_else(|| effective_store.clone())
                 .or_else(|| find_ket_workspace_root(&dir));
+            let mut check_flags = Vec::new();
+            if unsafe_unsandboxed_witnesses {
+                check_flags.push((
+                    "sandbox.allowUnsandboxed".to_string(),
+                    "--unsafe-unsandboxed-witnesses".to_string(),
+                    ket_core::ConfigValue::Bool(true),
+                ));
+            }
+            if against_frontier {
+                check_flags.push((
+                    "check.againstFrontier".to_string(),
+                    "--against-frontier".to_string(),
+                    ket_core::ConfigValue::Bool(true),
+                ));
+            } else if local_only {
+                check_flags.push((
+                    "check.againstFrontier".to_string(),
+                    "--no-against-frontier".to_string(),
+                    ket_core::ConfigValue::Bool(false),
+                ));
+            }
+            let check_cfg_paths = ket_core::ConfigPaths::discover(
+                effective_store.as_deref().or(ws_root.as_deref()),
+                discovered_lens.as_ref().map(|l| l.lens_root.as_path()),
+                |k| std::env::var(k).ok(),
+            );
+            let resolved_check_cfg =
+                ket_core::resolve_config_strict(&check_cfg_paths, &check_flags)?;
+            let allow_unsandboxed = resolved_check_cfg
+                .value("sandbox.allowUnsandboxed")
+                .and_then(ket_core::ConfigValue::as_bool)
+                .unwrap_or(false);
             if let Some(root) = ws_root {
                 let lens_dir: &Path = if let Some(ref lens) = discovered_lens {
                     &lens.lens_root
@@ -1229,12 +1352,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     &dir
                 };
                 let has_lens = lens_dir.join(".ket-lens/manifest.json").is_file();
+                let configured_against_frontier = resolved_check_cfg
+                    .value("check.againstFrontier")
+                    .and_then(ket_core::ConfigValue::as_bool)
+                    .unwrap_or(true);
                 let run_against_frontier = if local_only {
                     false
                 } else if against_frontier {
                     true
                 } else {
-                    has_lens
+                    has_lens && configured_against_frontier
                 };
                 let mut ws = KetWorkspaceServer::new(&root, effective_store, McpProfile::Full)?
                     .with_unsafe_unsandboxed_witnesses(allow_unsandboxed);
@@ -1389,9 +1516,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 &project.graph,
                 registry.resource_registry().map(AsRef::as_ref),
             )?;
-            let policy = SandboxPolicy::default()
-                .with_unsafe_allow_unsandboxed(allow_unsandboxed)
-                .with_bypass_verification_cache(fresh);
+            let policy = ket_daemon::apply_sandbox_config(
+                SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed),
+                &resolved_check_cfg,
+            ).with_bypass_verification_cache(fresh);
             let result =
                 registry.verify_polyglot_graph_with_sandbox(&project.graph, &[], &policy)?;
             if as_json {
@@ -1472,15 +1600,65 @@ fn run(cli: Cli) -> Result<(), String> {
                 max_blob_bytes,
                 oversized_blob_mode,
             } = *args;
-            let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-            let mut policy = ws.git_export_policy.clone();
+            let mut export_flags = Vec::new();
             if let Some(ref raw) = body_only_policy {
-                policy.body_only_policy = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
+                let parsed = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
+                export_flags.push((
+                    "gitExport.bodyOnlyPolicy".to_string(),
+                    "--body-only-policy".to_string(),
+                    ket_core::ConfigValue::String(
+                        match parsed {
+                            ket_core::BodyOnlyExportPolicy::ContractStubs => "contract-stubs",
+                            ket_core::BodyOnlyExportPolicy::Omit => "omit",
+                        }
+                        .to_string(),
+                    ),
+                ));
             }
             if let Some(bytes) = max_blob_bytes {
-                policy.blob_policy.max_blob_bytes = bytes;
+                export_flags.push((
+                    "gitExport.maxBlobBytes".to_string(),
+                    "--max-blob-bytes".to_string(),
+                    ket_core::ConfigValue::U64(bytes),
+                ));
             }
             if let Some(ref raw) = oversized_blob_mode {
+                let parsed = ket_core::OversizedBlobMode::parse_mode(raw)?;
+                export_flags.push((
+                    "gitExport.oversizedBlobMode".to_string(),
+                    "--oversized-blob-mode".to_string(),
+                    ket_core::ConfigValue::String(
+                        match parsed {
+                            ket_core::OversizedBlobMode::FailClosed => "fail-closed",
+                            ket_core::OversizedBlobMode::SkipWithManifest => "skip-with-manifest",
+                            ket_core::OversizedBlobMode::GitLfsPointer => "git-lfs-pointer",
+                        }
+                        .to_string(),
+                    ),
+                ));
+            }
+            let cfg_paths = ket_core::ConfigPaths::discover(Some(&src_dir), None, |k| {
+                std::env::var(k).ok()
+            });
+            let resolved_export = ket_core::resolve_config_strict(&cfg_paths, &export_flags)?;
+            let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let mut policy = ws.git_export_policy.clone();
+            if let Some(raw) = resolved_export
+                .value("gitExport.bodyOnlyPolicy")
+                .and_then(ket_core::ConfigValue::as_str)
+            {
+                policy.body_only_policy = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
+            }
+            if let Some(bytes) = resolved_export
+                .value("gitExport.maxBlobBytes")
+                .and_then(ket_core::ConfigValue::as_u64)
+            {
+                policy.blob_policy.max_blob_bytes = bytes;
+            }
+            if let Some(raw) = resolved_export
+                .value("gitExport.oversizedBlobMode")
+                .and_then(ket_core::ConfigValue::as_str)
+            {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
             let options = GitExportOptions::from_policy(policy);
@@ -1512,20 +1690,62 @@ fn run(cli: Cli) -> Result<(), String> {
                 cache_budget_bytes,
                 unsafe_unsandboxed_witnesses,
             } = *args;
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?
-                .with_unsafe_unsandboxed_witnesses(
-                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                );
-            if let Some(raw_budget) = cache_budget_bytes {
-                let bytes = ket_core::parse_byte_size_str(&raw_budget)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
-                ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
-                    bytes,
+            let mut flag_overrides = Vec::new();
+            if let Some(ref p) = profile {
+                flag_overrides.push((
+                    "mcp.profile".to_string(),
+                    "--profile".to_string(),
+                    ket_core::ConfigValue::String(p.clone()),
                 ));
+            }
+            if let Some(ref raw_budget) = cache_budget_bytes {
+                let bytes = ket_core::parse_byte_size_str(raw_budget).ok_or_else(|| {
+                    format!("Invalid --cache-budget-bytes value '{raw_budget}'")
+                })?;
+                flag_overrides.push((
+                    "cache.totalBudgetBytes".to_string(),
+                    "--cache-budget-bytes".to_string(),
+                    ket_core::ConfigValue::U64(bytes),
+                ));
+            }
+            if unsafe_unsandboxed_witnesses {
+                flag_overrides.push((
+                    "sandbox.allowUnsandboxed".to_string(),
+                    "--unsafe-unsandboxed-witnesses".to_string(),
+                    ket_core::ConfigValue::Bool(true),
+                ));
+            }
+            let cfg_paths = ket_core::ConfigPaths::discover(Some(&src_dir), None, |k| {
+                std::env::var(k).ok()
+            });
+            let resolved_cfg = ket_core::resolve_config_strict(&cfg_paths, &flag_overrides)?;
+            let effective_profile = resolved_cfg
+                .value("mcp.profile")
+                .and_then(ket_core::ConfigValue::as_str)
+                .unwrap_or("full");
+            let effective_unsandboxed = resolved_cfg
+                .value("sandbox.allowUnsandboxed")
+                .and_then(ket_core::ConfigValue::as_bool)
+                .unwrap_or(false);
+            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(effective_profile))?
+                .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+            ws.set_config_flag_overrides(flag_overrides);
+            if let Some(setting) = resolved_cfg.get("cache.totalBudgetBytes") {
+                if setting.effective_scope != ket_core::ConfigScope::Default {
+                    if let Some(bytes) = setting
+                        .effective_value
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                    {
+                        ws.set_cache_budgets(
+                            ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(bytes),
+                        );
+                    }
+                }
             }
             serve_stdio(&mut ws)?;
         }
+        Commands::Config(options) => return options.run(),
         Commands::Daemon(options) => return options.run(),
         Commands::Lease(options) => return options.run(),
         Commands::Remote(options) => return options.run(),

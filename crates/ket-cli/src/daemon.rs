@@ -1,7 +1,4 @@
-use crate::{
-    bridge, daily, parse_profile, unsafe_unsandboxed_env_enabled, DaemonClient, KetHttpDaemon,
-    KetWorkspaceServer,
-};
+use crate::{bridge, daily, parse_profile, DaemonClient, KetHttpDaemon, KetWorkspaceServer};
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -43,8 +40,8 @@ struct Start {
     managed: bool,
     #[arg(long, default_value_t = 0)]
     port: u16,
-    #[arg(long, value_parser = ["agent", "full"], default_value = "full")]
-    profile: String,
+    #[arg(long, value_parser = ["agent", "full"])]
+    profile: Option<String>,
     #[arg(long)]
     offline: bool,
     /// Idle lifetime in seconds before managed daemon process exit (default 1200, 0 disables)
@@ -127,10 +124,10 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
         .stderr(out);
     if let Some(opts) = options {
-        cmd.arg("--port")
-            .arg(opts.port.to_string())
-            .arg("--profile")
-            .arg(&opts.profile);
+        cmd.arg("--port").arg(opts.port.to_string());
+        if let Some(ref profile) = opts.profile {
+            cmd.arg("--profile").arg(profile);
+        }
         if let Some(timeout) = opts.idle_timeout_secs {
             cmd.arg("--idle-timeout-secs").arg(timeout.to_string());
         }
@@ -344,43 +341,101 @@ impl Start {
             }
             return Ok(());
         }
-        let policy = if self.foreground {
-            ket_daemon::WorkspaceLifecyclePolicy::foreground_default()
-        } else {
-            let mut policy = ket_daemon::WorkspaceLifecyclePolicy::from_env_managed()?;
-            if let Some(seconds) = self.idle_timeout_secs {
-                policy.idle_exit_after = Duration::from_secs(seconds);
-            }
-            if let Some(seconds) = self.workspace_unload_secs {
-                policy.idle_unload_after = Duration::from_secs(seconds);
-            }
-            if let Some(seconds) = self.pressure_idle_secs {
-                policy.pressure_unload_after = Duration::from_secs(seconds);
-            }
-            if let Some(raw_limit) = &self.pressure_live_bytes {
-                let trimmed = raw_limit.trim();
-                if trimmed == "0" || trimmed.is_empty() {
-                    policy.pressure_live_bytes_threshold = None;
-                } else {
-                    let bytes = ket_core::parse_byte_size_str(trimmed).ok_or_else(|| {
-                        format!("Invalid --pressure-live-bytes value '{raw_limit}'")
-                    })?;
-                    policy.pressure_live_bytes_threshold = Some(bytes);
+        let mut flag_overrides = Vec::new();
+        if let Some(ref profile) = self.profile {
+            flag_overrides.push((
+                "mcp.profile".to_string(),
+                "--profile".to_string(),
+                ket_core::ConfigValue::String(profile.clone()),
+            ));
+        }
+        if let Some(seconds) = self.idle_timeout_secs {
+            flag_overrides.push((
+                "daemon.idleTimeoutSecs".to_string(),
+                "--idle-timeout-secs".to_string(),
+                ket_core::ConfigValue::U64(seconds),
+            ));
+        }
+        if let Some(seconds) = self.workspace_unload_secs {
+            flag_overrides.push((
+                "daemon.workspaceUnloadSecs".to_string(),
+                "--workspace-unload-secs".to_string(),
+                ket_core::ConfigValue::U64(seconds),
+            ));
+        }
+        if let Some(seconds) = self.pressure_idle_secs {
+            flag_overrides.push((
+                "daemon.pressureIdleSecs".to_string(),
+                "--pressure-idle-secs".to_string(),
+                ket_core::ConfigValue::U64(seconds),
+            ));
+        }
+        if let Some(ref raw_limit) = self.pressure_live_bytes {
+            let trimmed = raw_limit.trim();
+            let val = if trimmed == "0" || trimmed.is_empty() {
+                ket_core::ConfigValue::Null
+            } else {
+                let bytes = ket_core::parse_byte_size_str(trimmed).ok_or_else(|| {
+                    format!("Invalid --pressure-live-bytes value '{raw_limit}'")
+                })?;
+                ket_core::ConfigValue::U64(bytes)
+            };
+            flag_overrides.push((
+                "daemon.pressureLiveBytes".to_string(),
+                "--pressure-live-bytes".to_string(),
+                val,
+            ));
+        }
+        if let Some(ref raw_budget) = self.cache_budget_bytes {
+            let bytes = ket_core::parse_byte_size_str(raw_budget)
+                .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
+            flag_overrides.push((
+                "cache.totalBudgetBytes".to_string(),
+                "--cache-budget-bytes".to_string(),
+                ket_core::ConfigValue::U64(bytes),
+            ));
+        }
+        if self.offline {
+            flag_overrides.push((
+                "plugins.offline".to_string(),
+                "--offline".to_string(),
+                ket_core::ConfigValue::Bool(true),
+            ));
+        }
+        if self.unsafe_unsandboxed_witnesses {
+            flag_overrides.push((
+                "sandbox.allowUnsandboxed".to_string(),
+                "--unsafe-unsandboxed-witnesses".to_string(),
+                ket_core::ConfigValue::Bool(true),
+            ));
+        }
+        let cfg_paths =
+            ket_core::ConfigPaths::discover(Some(root), None, |k| std::env::var(k).ok());
+        let resolved_cfg = ket_core::resolve_config_strict(&cfg_paths, &flag_overrides)?;
+        let policy = ket_daemon::lifecycle_policy_from_report(&resolved_cfg, self.foreground)?;
+        let effective_profile = resolved_cfg
+            .value("mcp.profile")
+            .and_then(ket_core::ConfigValue::as_str)
+            .unwrap_or("full");
+        let effective_unsandboxed = resolved_cfg
+            .value("sandbox.allowUnsandboxed")
+            .and_then(ket_core::ConfigValue::as_bool)
+            .unwrap_or(false);
+        let mut ws = KetWorkspaceServer::new(&src, store.clone(), parse_profile(effective_profile))?
+            .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+        ws.set_config_flag_overrides(flag_overrides);
+        if let Some(setting) = resolved_cfg.get("cache.totalBudgetBytes") {
+            if setting.effective_scope != ket_core::ConfigScope::Default {
+                if let Some(bytes) = setting
+                    .effective_value
+                    .as_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
+                        bytes,
+                    ));
                 }
             }
-            policy
-        };
-        let mut ws = KetWorkspaceServer::new(&src, store.clone(), parse_profile(&self.profile))?
-            .with_unsafe_unsandboxed_witnesses(
-                self.unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-            );
-        if let Some(raw_budget) = self.cache_budget_bytes {
-            let bytes = ket_core::parse_byte_size_str(&raw_budget)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
-            ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
-                bytes,
-            ));
         }
         if let Some(url) = self.webhook_url {
             if let Some(secret) = self
@@ -392,19 +447,24 @@ impl Start {
                 ws.add_proposal_webhook(url);
             }
         }
+        let effective_offline = resolved_cfg
+            .value("plugins.offline")
+            .and_then(ket_core::ConfigValue::as_bool)
+            .unwrap_or(self.offline);
         let origin = ws
             .remotes
             .get("origin")
-            .filter(|r| !self.offline && ket_daemon::remote::is_http_remote(&r.url))
+            .filter(|r| !effective_offline && ket_daemon::remote::is_http_remote(&r.url))
             .cloned();
         let (stop, stopped) = std::sync::mpsc::sync_channel(1);
         ctrlc::set_handler(move || {
             let _ = stop.try_send(());
         })
         .map_err(|e| e.to_string())?;
-        let event_replay_capacity = std::env::var("KET_EVENT_REPLAY_CAPACITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
+        let event_replay_capacity = resolved_cfg
+            .value("daemon.eventReplayCapacity")
+            .and_then(ket_core::ConfigValue::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
             .filter(|&c| c > 0)
             .unwrap_or(ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
         let idle_exit_after = policy.idle_exit_after;
