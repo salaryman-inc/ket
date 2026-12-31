@@ -5,11 +5,13 @@
 //! modules and assets while staying fail-closed with cold verification.
 
 use crate::cache::{
-    changed_touches_langs_or_assets, config_and_asset_digest, dirty_cone_for_langs,
+    changed_touches_langs_or_assets, config_and_asset_digest_checked, dirty_cone_for_langs,
     dirty_cone_requires_full_graph, full_language_subgraph_digest, hash_inline_witness,
-    hash_typecheck_spec, hash_witness_batch, sandbox_policy_is_cacheable,
-    verifier_fingerprint_for_adapter, verifier_fingerprint_for_lang, witness_subgraph_nodes,
-    CachedVerificationPayload, DeterminismTier, VerificationCache, VerificationCacheKey,
+    hash_typecheck_spec, hash_witness_batch, sandbox_policy_bypass_reason,
+    subgraph_nondeterminism_reason,
+    verifier_fingerprint_for_adapter_checked, verifier_fingerprint_for_lang_checked,
+    witness_subgraph_nodes, CacheLookupResult, CachedVerificationPayload, DeterminismTier,
+    VerificationCache, VerificationCacheKey,
 };
 use crate::files::{output_path, verify_canonical_parent_within_root};
 use crate::python::{
@@ -36,8 +38,9 @@ use crate::verification::{
     ancestors_in, clone_overlay_for_witness, configs_in, link_dependencies_in, Workspace,
 };
 use ket_core::{
-    resolve_template, EdgeKind, ModuleName, NodeId, NodeKind, SandboxTelemetry, SemanticGraph,
-    VerificationResult, VerificationTimings, Witness, WitnessResult,
+    resolve_template, CheckDeterminismClass, EdgeKind, EvidenceDecision, EvidenceOutcome,
+    EvidenceReason, ModuleName, NodeId, NodeKind, SandboxTelemetry, SemanticGraph,
+    VerificationEvidenceSummary, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -2706,6 +2709,7 @@ impl WarmVerifier {
         let mut wit_ms = 0.0;
         let mut cache_hits = 0u32;
         let mut cache_misses = 0u32;
+        let mut evidence = VerificationEvidenceSummary::default();
 
         let has_ts = present_langs.contains("ts") && registry.has_adapter("ts");
         let has_svelte = present_langs.contains("svelte") && registry.has_adapter("svelte");
@@ -2723,12 +2727,18 @@ impl WarmVerifier {
                     .to_owned(),
             );
         }
-        let force_bypass_typecheck = policy.force_unavailable_for_test
-            || policy.bypass_verification_cache
-            || policy.has_redactions();
+        let typecheck_bypass_reason = if policy.has_redactions() {
+            Some(EvidenceReason::ConfidentialOrSecretBypass)
+        } else if policy.bypass_verification_cache {
+            Some(EvidenceReason::FreshBypass)
+        } else if policy.force_unavailable_for_test {
+            Some(EvidenceReason::PolicyChanged)
+        } else {
+            None
+        };
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
-            let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
+            let cfg_digest = config_and_asset_digest_checked(graph, TsWarmState::MARKERS, None);
             let ts_ok = if skip_typecheck {
                 true
             } else {
@@ -2740,9 +2750,10 @@ impl WarmVerifier {
                     base_known_clean,
                     &changed_ids,
                     graph,
-                    &cfg_digest,
+                    cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                     salt.as_deref(),
-                    force_bypass_typecheck,
+                    policy,
+                    typecheck_bypass_reason,
                     || {
                         self.ensure_ts_state(graph)?;
                         let res = self
@@ -2769,6 +2780,7 @@ impl WarmVerifier {
                 type_ms += tc_outcome.type_ms;
                 cache_hits += tc_outcome.hits;
                 cache_misses += tc_outcome.misses;
+                evidence.record(tc_outcome.decision);
                 compiler_telemetry =
                     merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                 let ok = tc_outcome.type_errors.is_empty();
@@ -2784,7 +2796,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2801,6 +2813,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
                 if has_svelte {
@@ -2810,7 +2823,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2829,6 +2842,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
             }
@@ -2839,7 +2853,7 @@ impl WarmVerifier {
         if present_langs.contains("rs") {
             if registry.has_adapter("rs") {
                 let langs: &[&str] = &["rs"];
-                let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
+                let cfg_digest = config_and_asset_digest_checked(graph, RustWarmState::MARKERS, None);
                 let rs_ok = if skip_typecheck {
                     true
                 } else {
@@ -2851,9 +2865,10 @@ impl WarmVerifier {
                         base_known_clean,
                         &changed_ids,
                         graph,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
-                        force_bypass_typecheck,
+                        policy,
+                        typecheck_bypass_reason,
                         || {
                             self.ensure_rust_state(graph)?;
                             let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2876,6 +2891,7 @@ impl WarmVerifier {
                     type_ms += tc_outcome.type_ms;
                     cache_hits += tc_outcome.hits;
                     cache_misses += tc_outcome.misses;
+                    evidence.record(tc_outcome.decision);
                     compiler_telemetry =
                         merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                     let ok = tc_outcome.type_errors.is_empty();
@@ -2890,7 +2906,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2905,6 +2921,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     type_errors.extend(wit.extra_errors);
                     witness_results.extend(wit.results);
                 }
@@ -2923,7 +2940,7 @@ impl WarmVerifier {
         if present_langs.contains("py") {
             if registry.has_adapter("py") {
                 let langs: &[&str] = &["py"];
-                let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
+                let cfg_digest = config_and_asset_digest_checked(graph, PyWarmState::MARKERS, None);
                 let py_ok = if skip_typecheck {
                     true
                 } else {
@@ -2935,9 +2952,10 @@ impl WarmVerifier {
                         base_known_clean,
                         &changed_ids,
                         graph,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
-                        force_bypass_typecheck,
+                        policy,
+                        typecheck_bypass_reason,
                         || {
                             self.ensure_py_state(graph)?;
                             let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2960,6 +2978,7 @@ impl WarmVerifier {
                     type_ms += tc_outcome.type_ms;
                     cache_hits += tc_outcome.hits;
                     cache_misses += tc_outcome.misses;
+                    evidence.record(tc_outcome.decision);
                     compiler_telemetry =
                         merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                     let ok = tc_outcome.type_errors.is_empty();
@@ -2974,7 +2993,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2991,6 +3010,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
             } else {
@@ -3024,7 +3044,46 @@ impl WarmVerifier {
                     let langs_arr = [lang.as_str()];
                     let (sub_digest, has_net) =
                         full_language_subgraph_digest(graph, &lang, &langs_arr);
-                    if has_net || !sandbox_policy_is_cacheable(policy) {
+                    let lang_ids: BTreeSet<NodeId> = graph
+                        .nodes
+                        .values()
+                        .filter(|n| n.kind != NodeKind::Asset && n.language == lang)
+                        .map(|n| n.id.clone())
+                        .collect();
+                    let bypass_info = if has_net {
+                        Some((
+                            CheckDeterminismClass::NonDeterministic,
+                            EvidenceReason::NonDeterministicCheck,
+                        ))
+                    } else if let Some(r) = subgraph_nondeterminism_reason(graph, &lang_ids) {
+                        Some(r)
+                    } else {
+                        sandbox_policy_bypass_reason(policy)
+                    };
+                    let check_id = format!("adapter:{lang}");
+                    let key_res = if bypass_info.is_none() {
+                        let tier = DeterminismTier::DeterministicUnit;
+                        let fp = verifier_fingerprint_for_adapter_checked(
+                            "adapter",
+                            adapter.as_ref(),
+                            graph,
+                            tier,
+                            salt.as_deref(),
+                            policy,
+                        );
+                        let cfg = config_and_asset_digest_checked(graph, &[], None);
+                        fp.and_then(|verifier_fingerprint| {
+                            cfg.map(|config_and_asset_digest| VerificationCacheKey {
+                                verifier_fingerprint,
+                                witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
+                                transitive_subgraph_digest: sub_digest,
+                                config_and_asset_digest,
+                            })
+                        })
+                    } else {
+                        Err(EvidenceReason::UnknownInput)
+                    };
+                    if let Some((class, reason)) = bypass_info {
                         cache.record_bypass();
                         let res = self.verify_adapter(
                             registry,
@@ -3049,77 +3108,158 @@ impl WarmVerifier {
                         proj_ms += res.timings.projection_ms;
                         type_ms += res.timings.typecheck_ms;
                         wit_ms += res.timings.witnesses_ms;
-                    } else {
-                        let tier = DeterminismTier::DeterministicUnit;
-                        let key = VerificationCacheKey {
-                            verifier_fingerprint: verifier_fingerprint_for_adapter(
-                                "adapter",
-                                adapter.as_ref(),
-                                graph,
-                                tier,
-                                salt.as_deref(),
-                            ),
-                            witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
-                            transitive_subgraph_digest: sub_digest,
-                            config_and_asset_digest: config_and_asset_digest(graph, &[], None),
-                        };
-                        if let Some(CachedVerificationPayload::FullVerification {
-                            ok: cached_ok,
-                            type_errors: errs,
-                            witness_results: wrs,
-                            sandbox: cached_sandbox,
-                        }) = cache.get(&key, tier)
+                        evidence.record(EvidenceDecision {
+                            check_id,
+                            class,
+                            outcome: EvidenceOutcome::Bypassed,
+                            reason,
+                            actual_executed: true,
+                            detail: None,
+                        });
+                    } else if let Err(reason) = key_res {
+                        cache.record_bypass();
+                        let res = self.verify_adapter(
+                            registry,
+                            adapter.as_ref(),
+                            graph,
+                            witnesses,
+                            policy,
+                        )?;
+                        all_ok &= res.ok;
+                        if !res.ok
+                            && res.type_errors.is_empty()
+                            && res.witness_results.iter().all(|w| w.passed)
                         {
-                            cache_hits += 1;
-                            all_ok &= cached_ok;
-                            if !cached_ok
-                                && errs.is_empty()
-                                && wrs.iter().all(|w| w.passed)
+                            type_errors.push(format!(
+                                "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                            ));
+                        }
+                        type_errors.extend(res.type_errors);
+                        witness_results.extend(res.witness_results);
+                        compiler_telemetry =
+                            merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                        proj_ms += res.timings.projection_ms;
+                        type_ms += res.timings.typecheck_ms;
+                        wit_ms += res.timings.witnesses_ms;
+                        evidence.record(EvidenceDecision {
+                            check_id,
+                            class: CheckDeterminismClass::EnvironmentDependent,
+                            outcome: EvidenceOutcome::Bypassed,
+                            reason,
+                            actual_executed: true,
+                            detail: None,
+                        });
+                    } else if let Ok(key) = key_res {
+                        let tier = DeterminismTier::DeterministicUnit;
+                        match cache.get_detailed(&key, tier) {
+                            CacheLookupResult::Hit(payload)
+                                if matches!(
+                                    *payload,
+                                    CachedVerificationPayload::FullVerification { .. }
+                                ) =>
                             {
-                                type_errors.push(format!(
-                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
-                                ));
+                                let CachedVerificationPayload::FullVerification {
+                                    ok: cached_ok,
+                                    type_errors: errs,
+                                    witness_results: wrs,
+                                    sandbox: cached_sandbox,
+                                } = *payload
+                                else {
+                                    unreachable!();
+                                };
+                                cache_hits += 1;
+                                all_ok &= cached_ok;
+                                if !cached_ok
+                                    && errs.is_empty()
+                                    && wrs.iter().all(|w| w.passed)
+                                {
+                                    type_errors.push(format!(
+                                        "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                    ));
+                                }
+                                type_errors.extend(errs);
+                                witness_results.extend(wrs);
+                                compiler_telemetry =
+                                    merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
+                                evidence.record(EvidenceDecision {
+                                    check_id,
+                                    class: CheckDeterminismClass::EnvironmentDependent,
+                                    outcome: EvidenceOutcome::Reused,
+                                    reason: if cached_ok {
+                                        EvidenceReason::CacheHitFull
+                                    } else {
+                                        EvidenceReason::CacheHitNegative
+                                    },
+                                    actual_executed: false,
+                                    detail: None,
+                                });
                             }
-                            type_errors.extend(errs);
-                            witness_results.extend(wrs);
-                            compiler_telemetry =
-                                merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
-                        } else {
-                            cache_misses += 1;
-                            let res = self.verify_adapter(
-                                registry,
-                                adapter.as_ref(),
-                                graph,
-                                witnesses,
-                                policy,
-                            )?;
-                            let mut errs = res.type_errors;
-                            if !res.ok
-                                && errs.is_empty()
-                                && res.witness_results.iter().all(|w| w.passed)
-                            {
-                                errs.push(format!(
-                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
-                                ));
+                            lookup => {
+                                let (outcome, reason) = match lookup {
+                                    CacheLookupResult::Corrupt => {
+                                        cache_misses += 1;
+                                        (
+                                            EvidenceOutcome::Recomputed,
+                                            EvidenceReason::TamperedOrCorrupt,
+                                        )
+                                    }
+                                    CacheLookupResult::Expired => {
+                                        cache_misses += 1;
+                                        (EvidenceOutcome::Recomputed, EvidenceReason::ExpiredTtl)
+                                    }
+                                    CacheLookupResult::Bypassed(r) => {
+                                        (EvidenceOutcome::Bypassed, r)
+                                    }
+                                    CacheLookupResult::Miss | CacheLookupResult::Hit(_) => {
+                                        cache_misses += 1;
+                                        (EvidenceOutcome::Recomputed, EvidenceReason::CacheMiss)
+                                    }
+                                };
+                                let res = self.verify_adapter(
+                                    registry,
+                                    adapter.as_ref(),
+                                    graph,
+                                    witnesses,
+                                    policy,
+                                )?;
+                                let mut errs = res.type_errors;
+                                if !res.ok
+                                    && errs.is_empty()
+                                    && res.witness_results.iter().all(|w| w.passed)
+                                {
+                                    errs.push(format!(
+                                        "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                    ));
+                                }
+                                all_ok &= res.ok;
+                                if outcome != EvidenceOutcome::Bypassed {
+                                    cache.put(
+                                        &key,
+                                        tier,
+                                        CachedVerificationPayload::FullVerification {
+                                            ok: res.ok,
+                                            type_errors: errs.clone(),
+                                            witness_results: res.witness_results.clone(),
+                                            sandbox: res.sandbox.clone(),
+                                        },
+                                    );
+                                }
+                                type_errors.extend(errs);
+                                witness_results.extend(res.witness_results);
+                                compiler_telemetry =
+                                    merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                                proj_ms += res.timings.projection_ms;
+                                type_ms += res.timings.typecheck_ms;
+                                wit_ms += res.timings.witnesses_ms;
+                                evidence.record(EvidenceDecision {
+                                    check_id,
+                                    class: CheckDeterminismClass::EnvironmentDependent,
+                                    outcome,
+                                    reason,
+                                    actual_executed: true,
+                                    detail: None,
+                                });
                             }
-                            all_ok &= res.ok;
-                            cache.put(
-                                &key,
-                                tier,
-                                CachedVerificationPayload::FullVerification {
-                                    ok: res.ok,
-                                    type_errors: errs.clone(),
-                                    witness_results: res.witness_results.clone(),
-                                    sandbox: res.sandbox.clone(),
-                                },
-                            );
-                            type_errors.extend(errs);
-                            witness_results.extend(res.witness_results);
-                            compiler_telemetry =
-                                merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
-                            proj_ms += res.timings.projection_ms;
-                            type_ms += res.timings.typecheck_ms;
-                            wit_ms += res.timings.witnesses_ms;
                         }
                     }
                 }
@@ -3146,6 +3286,7 @@ impl WarmVerifier {
                 total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
                 cache_hits,
                 cache_misses,
+                evidence,
             },
             sandbox,
         };
@@ -3201,6 +3342,7 @@ struct CachedTypecheckOutcome {
     hits: u32,
     misses: u32,
     sandbox: Option<SandboxTelemetry>,
+    decision: EvidenceDecision,
 }
 
 type WarmTypecheckResult = Result<(Vec<String>, f64, f64, Option<SandboxTelemetry>), String>;
@@ -3214,13 +3356,15 @@ fn cached_typecheck_for_lang(
     base_known_clean: bool,
     changed_ids: &BTreeSet<NodeId>,
     graph: &SemanticGraph,
-    cfg_digest: &str,
+    cfg_digest: Result<&str, EvidenceReason>,
     salt: Option<&str>,
-    bypass_cache: bool,
+    policy: &SandboxPolicy,
+    bypass_reason: Option<EvidenceReason>,
     run_warm: impl FnOnce() -> WarmTypecheckResult,
 ) -> Result<CachedTypecheckOutcome, String> {
     let tier = DeterminismTier::DeterministicTypecheck;
-    if bypass_cache {
+    let check_id = format!("typecheck:{lang_group}");
+    if let Some(reason) = bypass_reason {
         cache.record_bypass();
         let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
         return Ok(CachedTypecheckOutcome {
@@ -3230,6 +3374,14 @@ fn cached_typecheck_for_lang(
             hits: 0,
             misses: 0,
             sandbox,
+            decision: EvidenceDecision {
+                check_id,
+                class: CheckDeterminismClass::EnvironmentDependent,
+                outcome: EvidenceOutcome::Bypassed,
+                reason,
+                actual_executed: true,
+                detail: None,
+            },
         });
     }
     if base_known_clean {
@@ -3244,13 +3396,74 @@ fn cached_typecheck_for_lang(
                     hits: 1,
                     misses: 0,
                     sandbox: None,
+                    decision: EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: EvidenceReason::CacheHitDirtyCone,
+                        actual_executed: false,
+                        detail: Some("unchanged language group on verified base".to_owned()),
+                    },
                 });
             }
         }
     }
 
+    let cfg_digest = match cfg_digest {
+        Ok(d) => d,
+        Err(reason) => {
+            cache.record_bypass();
+            let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
+            return Ok(CachedTypecheckOutcome {
+                type_errors: errs,
+                proj_ms,
+                type_ms,
+                hits: 0,
+                misses: 0,
+                sandbox,
+                decision: EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            });
+        }
+    };
+
     let (full_digest, full_has_net) = full_language_subgraph_digest(graph, lang_group, langs);
-    let fp = verifier_fingerprint_for_lang("typecheck", lang_group, graph, tier, salt);
+    let fp = match verifier_fingerprint_for_lang_checked(
+        "typecheck",
+        lang_group,
+        graph,
+        tier,
+        salt,
+        policy,
+    ) {
+        Ok(fp) => fp,
+        Err(reason) => {
+            cache.record_bypass();
+            let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
+            return Ok(CachedTypecheckOutcome {
+                type_errors: errs,
+                proj_ms,
+                type_ms,
+                hits: 0,
+                misses: 0,
+                sandbox,
+                decision: EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            });
+        }
+    };
     let full_key = VerificationCacheKey {
         verifier_fingerprint: fp.clone(),
         witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
@@ -3296,25 +3509,27 @@ fn cached_typecheck_for_lang(
             hits: 0,
             misses: 0,
             sandbox,
+            decision: EvidenceDecision {
+                check_id,
+                class: CheckDeterminismClass::NonDeterministic,
+                outcome: EvidenceOutcome::Bypassed,
+                reason: EvidenceReason::NonDeterministicCheck,
+                actual_executed: true,
+                detail: None,
+            },
         });
     }
 
-    if let Some(CachedVerificationPayload::Typecheck { type_errors }) = cache.get(&full_key, tier) {
-        return Ok(CachedTypecheckOutcome {
-            type_errors,
-            proj_ms: 0.0,
-            type_ms: 0.0,
-            hits: 1,
-            misses: 0,
-            sandbox: None,
-        });
-    }
-
-    if base_known_clean {
-        if let Some((ref cone_key, false)) = dirty_info {
-            if let Some(CachedVerificationPayload::Typecheck { type_errors }) =
-                cache.get(cone_key, tier)
-            {
+    let mut miss_reason = EvidenceReason::CacheMiss;
+    let mut cache_disabled = false;
+    match cache.get_detailed(&full_key, tier) {
+        CacheLookupResult::Hit(payload) => {
+            if let CachedVerificationPayload::Typecheck { type_errors } = *payload {
+                let reason = if type_errors.is_empty() {
+                    EvidenceReason::CacheHitFull
+                } else {
+                    EvidenceReason::CacheHitNegative
+                };
                 return Ok(CachedTypecheckOutcome {
                     type_errors,
                     proj_ms: 0.0,
@@ -3322,7 +3537,65 @@ fn cached_typecheck_for_lang(
                     hits: 1,
                     misses: 0,
                     sandbox: None,
+                    decision: EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason,
+                        actual_executed: false,
+                        detail: None,
+                    },
                 });
+            }
+        }
+        CacheLookupResult::Corrupt => {
+            miss_reason = EvidenceReason::TamperedOrCorrupt;
+        }
+        CacheLookupResult::Expired => {
+            miss_reason = EvidenceReason::ExpiredTtl;
+        }
+        CacheLookupResult::Bypassed(r) => {
+            miss_reason = r;
+            cache_disabled = true;
+        }
+        CacheLookupResult::Miss => {}
+    }
+
+    if !cache_disabled && base_known_clean {
+        if let Some((ref cone_key, false)) = dirty_info {
+            match cache.get_detailed(cone_key, tier) {
+                CacheLookupResult::Hit(payload) => {
+                    if let CachedVerificationPayload::Typecheck { type_errors } = *payload {
+                        let reason = if type_errors.is_empty() {
+                            EvidenceReason::CacheHitDirtyCone
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        };
+                        return Ok(CachedTypecheckOutcome {
+                            type_errors,
+                            proj_ms: 0.0,
+                            type_ms: 0.0,
+                            hits: 1,
+                            misses: 0,
+                            sandbox: None,
+                            decision: EvidenceDecision {
+                                check_id,
+                                class: CheckDeterminismClass::EnvironmentDependent,
+                                outcome: EvidenceOutcome::Reused,
+                                reason,
+                                actual_executed: false,
+                                detail: None,
+                            },
+                        });
+                    }
+                }
+                CacheLookupResult::Corrupt => {
+                    miss_reason = EvidenceReason::TamperedOrCorrupt;
+                }
+                CacheLookupResult::Expired if miss_reason == EvidenceReason::CacheMiss => {
+                    miss_reason = EvidenceReason::ExpiredTtl;
+                }
+                _ => {}
             }
         }
     }
@@ -3331,12 +3604,14 @@ fn cached_typecheck_for_lang(
     let payload = CachedVerificationPayload::Typecheck {
         type_errors: errs.clone(),
     };
-    if !full_has_net {
-        cache.put(&full_key, tier, payload.clone());
-    }
-    if let Some((ref cone_key, false)) = dirty_info {
-        if base_known_clean || errs.is_empty() {
-            cache.put(cone_key, tier, payload);
+    if !cache_disabled {
+        if !full_has_net {
+            cache.put(&full_key, tier, payload.clone());
+        }
+        if let Some((ref cone_key, false)) = dirty_info {
+            if base_known_clean || errs.is_empty() {
+                cache.put(cone_key, tier, payload);
+            }
         }
     }
     Ok(CachedTypecheckOutcome {
@@ -3344,8 +3619,20 @@ fn cached_typecheck_for_lang(
         proj_ms,
         type_ms,
         hits: 0,
-        misses: 1,
+        misses: u32::from(!cache_disabled),
         sandbox,
+        decision: EvidenceDecision {
+            check_id,
+            class: CheckDeterminismClass::EnvironmentDependent,
+            outcome: if cache_disabled {
+                EvidenceOutcome::Bypassed
+            } else {
+                EvidenceOutcome::Recomputed
+            },
+            reason: miss_reason,
+            actual_executed: true,
+            detail: None,
+        },
     })
 }
 
@@ -3356,11 +3643,12 @@ struct CachedWitnessOutcome {
     wit_ms: f64,
     hits: u32,
     misses: u32,
+    evidence: VerificationEvidenceSummary,
 }
 
 enum WitnessSlot {
     Hit(Box<WitnessResult>),
-    Miss(usize, Option<VerificationCacheKey>),
+    Miss(usize, Option<VerificationCacheKey>, EvidenceDecision),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3370,7 +3658,7 @@ fn cached_witnesses_for_lang(
     closure_langs: &[&str],
     graph: &SemanticGraph,
     witnesses: &[Witness],
-    cfg_digest: &str,
+    cfg_digest: Result<&str, EvidenceReason>,
     salt: Option<&str>,
     policy: &SandboxPolicy,
     run_missed: impl FnOnce(&[Witness]) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String>,
@@ -3392,40 +3680,134 @@ fn cached_witnesses_for_lang(
             wit_ms: 0.0,
             hits: 0,
             misses: 0,
+            evidence: VerificationEvidenceSummary::default(),
         });
     }
 
     let tier = DeterminismTier::DeterministicUnit;
-    let fp = verifier_fingerprint_for_lang("witness", sub_lang, graph, tier, salt);
+    let fp_res = verifier_fingerprint_for_lang_checked("witness", sub_lang, graph, tier, salt, policy);
+    let policy_bypass = sandbox_policy_bypass_reason(policy);
     let mut slots = Vec::with_capacity(relevant.len());
     let mut pending_witnesses = Vec::new();
     let mut hit_count = 0u32;
     let mut miss_count = 0u32;
+    let mut evidence = VerificationEvidenceSummary::default();
 
     for w in relevant {
+        let check_id = format!("witness:{}", w.id);
         let cone = witness_subgraph_nodes(graph, w, Some(closure_langs));
-        let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet);
-        if has_net || !sandbox_policy_is_cacheable(policy) {
+        let nondet_reason = subgraph_nondeterminism_reason(graph, &cone);
+        if let Some((class, reason)) = nondet_reason.or(policy_bypass) {
             cache.record_bypass();
             let idx = pending_witnesses.len();
             pending_witnesses.push(w.clone());
-            slots.push(WitnessSlot::Miss(idx, None));
+            slots.push(WitnessSlot::Miss(
+                idx,
+                None,
+                EvidenceDecision {
+                    check_id,
+                    class,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            ));
             continue;
         }
+        let (fp, cfg) = match (fp_res.as_deref().map_err(|r| *r), cfg_digest) {
+            (Ok(fp), Ok(cfg)) => (fp.to_owned(), cfg),
+            (Err(reason), _) | (_, Err(reason)) => {
+                cache.record_bypass();
+                let idx = pending_witnesses.len();
+                pending_witnesses.push(w.clone());
+                slots.push(WitnessSlot::Miss(
+                    idx,
+                    None,
+                    EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Bypassed,
+                        reason,
+                        actual_executed: true,
+                        detail: None,
+                    },
+                ));
+                continue;
+            }
+        };
         let key = VerificationCacheKey {
-            verifier_fingerprint: fp.clone(),
+            verifier_fingerprint: fp,
             witness_or_suite_hash: hash_inline_witness(sub_lang, w),
             transitive_subgraph_digest: graph.subgraph_digest(&cone),
-            config_and_asset_digest: cfg_digest.to_owned(),
+            config_and_asset_digest: cfg.to_owned(),
         };
-        if let Some(CachedVerificationPayload::InlineWitness { result }) = cache.get(&key, tier) {
-            hit_count += 1;
-            slots.push(WitnessSlot::Hit(Box::new(result)));
-        } else {
-            miss_count += 1;
-            let idx = pending_witnesses.len();
-            pending_witnesses.push(w.clone());
-            slots.push(WitnessSlot::Miss(idx, Some(key)));
+        match cache.get_detailed(&key, tier) {
+            CacheLookupResult::Hit(payload)
+                if matches!(*payload, CachedVerificationPayload::InlineWitness { .. }) =>
+            {
+                let CachedVerificationPayload::InlineWitness { result } = *payload else {
+                    unreachable!();
+                };
+                hit_count += 1;
+                let reason = if result.passed {
+                    EvidenceReason::CacheHitFull
+                } else {
+                    EvidenceReason::CacheHitNegative
+                };
+                evidence.record(EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Reused,
+                    reason,
+                    actual_executed: false,
+                    detail: None,
+                });
+                slots.push(WitnessSlot::Hit(Box::new(result)));
+            }
+            lookup => {
+                let (outcome, reason, key_opt) = match lookup {
+                    CacheLookupResult::Corrupt => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::TamperedOrCorrupt,
+                            Some(key),
+                        )
+                    }
+                    CacheLookupResult::Expired => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::ExpiredTtl,
+                            Some(key),
+                        )
+                    }
+                    CacheLookupResult::Bypassed(r) => (EvidenceOutcome::Bypassed, r, None),
+                    CacheLookupResult::Miss | CacheLookupResult::Hit(_) => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::CacheMiss,
+                            Some(key),
+                        )
+                    }
+                };
+                let idx = pending_witnesses.len();
+                pending_witnesses.push(w.clone());
+                slots.push(WitnessSlot::Miss(
+                    idx,
+                    key_opt,
+                    EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome,
+                        reason,
+                        actual_executed: true,
+                        detail: None,
+                    },
+                ));
+            }
         }
     }
 
@@ -3434,7 +3816,7 @@ fn cached_witnesses_for_lang(
             .into_iter()
             .filter_map(|s| match s {
                 WitnessSlot::Hit(r) => Some(*r),
-                WitnessSlot::Miss(_, _) => None,
+                WitnessSlot::Miss(_, _, _) => None,
             })
             .collect();
         return Ok(CachedWitnessOutcome {
@@ -3444,6 +3826,7 @@ fn cached_witnesses_for_lang(
             wit_ms: 0.0,
             hits: hit_count,
             misses: miss_count,
+            evidence,
         });
     }
 
@@ -3452,7 +3835,8 @@ fn cached_witnesses_for_lang(
     for slot in slots {
         match slot {
             WitnessSlot::Hit(r) => results.push(*r),
-            WitnessSlot::Miss(idx, key_opt) => {
+            WitnessSlot::Miss(idx, key_opt, decision) => {
+                evidence.record(decision);
                 if let Some(res) = fresh_results.get(idx).cloned() {
                     if extra_errors.is_empty() {
                         if let Some(key) = key_opt {
@@ -3477,12 +3861,19 @@ fn cached_witnesses_for_lang(
         wit_ms,
         hits: hit_count,
         misses: miss_count,
+        evidence,
     })
 }
 
-/// Returns `true` when every code language group present in `graph` already has a verified
-/// positive full-graph typecheck entry in `cache`.
-pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &VerificationCache) -> bool {
+fn is_graph_typecheck_cached_clean_with_salt(
+    graph: &SemanticGraph,
+    cache: &VerificationCache,
+    policy: &SandboxPolicy,
+    salt: &str,
+) -> bool {
+    if sandbox_policy_bypass_reason(policy).is_some() {
+        return false;
+    }
     let mut has_ts_or_svelte = false;
     let mut has_rs = false;
     let mut has_py = false;
@@ -3506,23 +3897,30 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         return false;
     }
     let tier = DeterminismTier::DeterministicTypecheck;
-    let salt = Some(cache.effective_salt_for_default_policy());
     let check_group = |lang_group: &str, langs: &[&str], markers: &[&str]| -> bool {
         let (full_digest, has_net) = full_language_subgraph_digest(graph, lang_group, langs);
         if has_net {
             return false;
         }
+        let Ok(verifier_fingerprint) = verifier_fingerprint_for_lang_checked(
+            "typecheck",
+            lang_group,
+            graph,
+            tier,
+            Some(salt),
+            policy,
+        ) else {
+            return false;
+        };
+        let Ok(config_and_asset_digest) = config_and_asset_digest_checked(graph, markers, None)
+        else {
+            return false;
+        };
         let key = VerificationCacheKey {
-            verifier_fingerprint: verifier_fingerprint_for_lang(
-                "typecheck",
-                lang_group,
-                graph,
-                tier,
-                salt.as_deref(),
-            ),
+            verifier_fingerprint,
             witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
             transitive_subgraph_digest: full_digest,
-            config_and_asset_digest: config_and_asset_digest(graph, markers, None),
+            config_and_asset_digest,
         };
         cache.has_positive_entry(&key, tier)
     };
@@ -3536,6 +3934,25 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         return false;
     }
     true
+}
+
+/// Returns `true` when every code language group present in `graph` already has a verified
+/// positive full-graph typecheck entry in `cache` for the explicit `policy`.
+pub fn is_graph_typecheck_cached_clean_for_policy(
+    graph: &SemanticGraph,
+    cache: &VerificationCache,
+    policy: &SandboxPolicy,
+) -> bool {
+    let salt = cache.effective_salt_for_policy(policy);
+    is_graph_typecheck_cached_clean_with_salt(graph, cache, policy, &salt)
+}
+
+/// Returns `true` when every code language group present in `graph` already has a verified
+/// positive full-graph typecheck entry in `cache`.
+pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &VerificationCache) -> bool {
+    let default_policy = SandboxPolicy::default();
+    let salt = cache.effective_salt_for_default_policy();
+    is_graph_typecheck_cached_clean_with_salt(graph, cache, &default_policy, &salt)
 }
 
 type SessionEntry = (u64, Arc<Mutex<WarmVerifier>>);

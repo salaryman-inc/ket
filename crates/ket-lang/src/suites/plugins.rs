@@ -3,8 +3,11 @@ use super::{
     BTreeSet, LanguageRegistry, SandboxPolicy, SemanticGraph, VerificationResult, Witness,
     WitnessResult,
 };
-use crate::cache::{self, CachedVerificationPayload, DeterminismTier, VerificationCacheKey};
+use crate::cache::{
+    self, CacheLookupResult, CachedVerificationPayload, DeterminismTier, VerificationCacheKey,
+};
 use crate::{LanguageAdapter, VerificationCache};
+use ket_core::{CheckDeterminismClass, EvidenceDecision, EvidenceOutcome, EvidenceReason};
 
 fn languages(graph: &SemanticGraph) -> BTreeSet<&str> {
     graph
@@ -43,43 +46,154 @@ fn report(
     policy: &SandboxPolicy,
     overlay: Option<&mut crate::blood::Overlay>,
     cache: Option<&VerificationCache>,
+    result_out: &mut VerificationResult,
 ) -> Result<WitnessResult, String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let slot = cache
-        .filter(|_| overlay.is_some() && cache::sandbox_policy_is_cacheable(policy))
-        .and_then(|cache| {
+    let check_id = witness.id.clone();
+    let slot = if overlay.is_none() {
+        Err((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        ))
+    } else if let Some(cache) = cache {
+        if let Some(bypass) = cache::sandbox_policy_bypass_reason(policy) {
+            cache.record_bypass();
+            Err(bypass)
+        } else {
             let (digest, net) = cache::full_language_subgraph_digest(graph, "blood", &["blood"]);
-            if net {
-                return None;
-            }
-            let salt = cache.effective_salt_for_policy(policy);
-            let key = VerificationCacheKey {
-                verifier_fingerprint: cache::verifier_fingerprint_for_adapter(
-                    "blood-case",
-                    adapter,
-                    graph,
-                    tier,
-                    Some(salt.as_str()),
-                ),
-                witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
-                transitive_subgraph_digest: digest,
-                config_and_asset_digest: cache::config_and_asset_digest(graph, &[], None),
+            let blood_ids: BTreeSet<ket_core::NodeId> = graph
+                .nodes
+                .values()
+                .filter(|n| n.language == "blood")
+                .map(|n| n.id.clone())
+                .collect();
+            let nondet = if net {
+                Some((
+                    CheckDeterminismClass::NonDeterministic,
+                    EvidenceReason::NonDeterministicCheck,
+                ))
+            } else {
+                cache::subgraph_nondeterminism_reason(graph, &blood_ids)
             };
-            Some((cache, key))
-        });
-    if let Some((store, key)) = &slot {
-        if let Some(CachedVerificationPayload::SuiteWitness { result }) = store.get(key, tier) {
-            if result.witness_id == witness.id {
-                return Ok(result);
+            if let Some(bypass) = nondet {
+                cache.record_bypass();
+                Err(bypass)
+            } else {
+                let salt = Some(cache.effective_salt_for_policy(policy));
+                match (
+                    cache::verifier_fingerprint_for_adapter_checked(
+                        "blood-case",
+                        adapter,
+                        graph,
+                        tier,
+                        salt.as_deref(),
+                        policy,
+                    ),
+                    cache::config_and_asset_digest_checked(graph, &[], None),
+                ) {
+                    (Ok(verifier_fingerprint), Ok(config_and_asset_digest)) => Ok((
+                        cache,
+                        VerificationCacheKey {
+                            verifier_fingerprint,
+                            witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
+                            transitive_subgraph_digest: digest,
+                            config_and_asset_digest,
+                        },
+                    )),
+                    (Err(r), _) | (_, Err(r)) => {
+                        cache.record_bypass();
+                        Err((CheckDeterminismClass::EnvironmentDependent, r))
+                    }
+                }
             }
         }
-    }
+    } else {
+        Err(cache::sandbox_policy_bypass_reason(policy).unwrap_or((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        )))
+    };
+    let (store_slot, miss_class, miss_outcome, miss_reason) = match slot {
+        Ok((store, key)) => match store.get_detailed(&key, tier) {
+            CacheLookupResult::Hit(payload) => match *payload {
+                CachedVerificationPayload::SuiteWitness { result }
+                    if result.witness_id == witness.id =>
+                {
+                    result_out.timings.cache_hits += 1;
+                    result_out.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if result.passed {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok(result);
+                }
+                _ => {
+                    result_out.timings.cache_misses += 1;
+                    (
+                        Some((store, key)),
+                        CheckDeterminismClass::EnvironmentDependent,
+                        EvidenceOutcome::Recomputed,
+                        EvidenceReason::CacheMiss,
+                    )
+                }
+            },
+            CacheLookupResult::Corrupt => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
+            }
+            CacheLookupResult::Expired => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
+            }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        Err((class, reason)) => (None, class, EvidenceOutcome::Bypassed, reason),
+    };
     let cases = std::slice::from_ref(witness);
     let mut result = if let Some(overlay) = overlay {
         overlay.verify(graph, cases, policy)
     } else {
         adapter.verify_with_sandbox(graph, cases, policy)?
     };
+    result_out.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
     if !result.type_errors.is_empty() || result.witness_results.len() != 1 {
         return Err(format!(
             "Expected one test outcome for {} without runner errors: {:?}",
@@ -90,7 +204,7 @@ fn report(
     if row.witness_id != witness.id || row.passed != result.ok {
         return Err(format!("Inconsistent test outcome for {}", witness.id));
     }
-    if let Some((store, key)) = slot {
+    if let Some((store, key)) = store_slot {
         store.put(
             &key,
             tier,
@@ -152,6 +266,7 @@ pub(super) fn verify(
                 policy,
                 green_overlay.as_deref_mut(),
                 cache,
+                result,
             )?;
             if let Some(base) = red_base.filter(|_| {
                 green.passed
@@ -175,6 +290,7 @@ pub(super) fn verify(
                     policy,
                     red_overlay.as_deref_mut(),
                     cache,
+                    result,
                 )?
                 .passed
                 {

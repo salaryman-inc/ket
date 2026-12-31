@@ -128,9 +128,10 @@ pub mod warm;
 pub mod suites;
 
 pub use cache::{
-    inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_fingerprint,
-    sandbox_policy_is_cacheable, CacheInspection, CachedVerificationPayload, DeterminismTier,
-    VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
+    inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_bypass_reason,
+    sandbox_policy_fingerprint, sandbox_policy_is_cacheable, CacheInspection, CacheLookupResult,
+    CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy, VerificationCache,
+    VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
 pub use contracts::{
     extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,

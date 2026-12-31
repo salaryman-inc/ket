@@ -101,6 +101,66 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
+    /// Evaluate external/hosted attestation requirements for `name`, returning both the
+    /// gate decision and a classified [`ket_core::EvidenceDecision`].
+    ///
+    /// Never treats a local verification cache hit as hosted (`RunnerAttested`) attestation,
+    /// and rejects revoked or un-enrolled verifiers fail-closed.
+    pub fn evaluate_external_attestation(
+        &self,
+        name: &str,
+        ids: &[String],
+        slug: Option<&str>,
+        result: Option<&VerificationResult>,
+    ) -> (Result<(), String>, ket_core::EvidenceDecision) {
+        let check_id = format!("attestation:{name}");
+        let make_decision = |outcome: ket_core::EvidenceOutcome,
+                             reason: ket_core::EvidenceReason,
+                             detail: Option<String>| ket_core::EvidenceDecision {
+            check_id: check_id.clone(),
+            class: ket_core::CheckDeterminismClass::ExternallyAttested,
+            outcome,
+            reason,
+            actual_executed: false,
+            detail,
+        };
+        let Some(track) = self.tracks.tracks.get(name) else {
+            return (
+                Err("Unknown Track".into()),
+                make_decision(
+                    ket_core::EvidenceOutcome::ExternalRequired,
+                    ket_core::EvidenceReason::UnknownInput,
+                    Some("unknown track".into()),
+                ),
+            );
+        };
+        if track.min_verification_tier.is_none() && track.allowed_builder_ids.is_empty() {
+            return (
+                Ok(()),
+                make_decision(
+                    ket_core::EvidenceOutcome::ExternalVerified,
+                    ket_core::EvidenceReason::ExternalAttestationValid,
+                    Some("no external attestation required for track".into()),
+                ),
+            );
+        }
+        let gate_res = self.attestation_gate_inner(name, track, ids, slug, result);
+        match gate_res {
+            Ok(()) => (
+                Ok(()),
+                make_decision(
+                    ket_core::EvidenceOutcome::ExternalVerified,
+                    ket_core::EvidenceReason::ExternalAttestationValid,
+                    None,
+                ),
+            ),
+            Err((err, reason)) => (
+                Err(err),
+                make_decision(ket_core::EvidenceOutcome::ExternalRequired, reason, None),
+            ),
+        }
+    }
+
     pub(super) fn attestation_gate(
         &self,
         name: &str,
@@ -108,18 +168,28 @@ impl KetWorkspaceServer {
         slug: Option<&str>,
         result: Option<&VerificationResult>,
     ) -> Result<(), String> {
-        let track = self.tracks.tracks.get(name).ok_or("Unknown Track")?;
-        if track.min_verification_tier.is_none() && track.allowed_builder_ids.is_empty() {
-            return Ok(());
-        }
-        let graph = self.tracks.materialize_graph_with(ids, |g, p| {
-            self.registry
-                .relink_incremental(
-                    g,
-                    &ket_lang::collect_touched_node_ids(std::slice::from_ref(p)),
-                )
-                .map(|_| ())
-        })?;
+        self.evaluate_external_attestation(name, ids, slug, result).0
+    }
+
+    fn attestation_gate_inner(
+        &self,
+        name: &str,
+        track: &ket_core::TrackState,
+        ids: &[String],
+        slug: Option<&str>,
+        result: Option<&VerificationResult>,
+    ) -> Result<(), (String, ket_core::EvidenceReason)> {
+        let graph = self
+            .tracks
+            .materialize_graph_with(ids, |g, p| {
+                self.registry
+                    .relink_incremental(
+                        g,
+                        &ket_lang::collect_touched_node_ids(std::slice::from_ref(p)),
+                    )
+                    .map(|_| ())
+            })
+            .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?;
         let mut witnesses = self
             .repo
             .registered_witnesses
@@ -155,19 +225,25 @@ impl KetWorkspaceServer {
                 &self.external_plugins,
                 &witnesses,
                 self.custom_verifier_fingerprint.clone(),
-            ))?,
+            ))
+            .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?,
         };
         let mut job = Job {
             subject,
             track: name.into(),
             graph,
-            base: self.tracks.materialize_graph(&track.patch_ids)?,
+            base: self
+                .tracks
+                .materialize_graph(&track.patch_ids)
+                .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?,
             tests: self.tests.clone(),
             witnesses: witnesses.into_values().collect(),
             lease: String::new(),
         };
         let dir = self.store_root.join(".ket/verification");
-        let id = job.id()?;
+        let id = job
+            .id()
+            .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?;
         let path = dir.join(format!("{id}.proof"));
         let validate = |a: &VerificationAttestation| -> Result<(), String> {
             let key = self
@@ -177,9 +253,10 @@ impl KetWorkspaceServer {
             if self.external_author(ids, key) {
                 return Err("External contributor cannot attest upstream".into());
             }
-            let enrolled = self
+            let effective_policy = self
                 .effective_actor_policy(&key.actor_id)
-                .is_some_and(|p| p.can_attest_verification);
+                .ok_or("Verifier actor is revoked or lacks active policy")?;
+            let enrolled = effective_policy.can_attest_verification;
             let tier = a.verify(
                 &job.subject,
                 &self.keys,
@@ -194,32 +271,47 @@ impl KetWorkspaceServer {
             }
             Ok(())
         };
-        if let Ok(bytes) = std::fs::read(&path) {
+        let saw_invalid_proof = if let Ok(bytes) = std::fs::read(&path) {
             if let Ok(a) = serde_json::from_slice(&bytes) {
                 if validate(&a).is_ok() {
                     return Ok(());
                 }
             }
-        }
+            true
+        } else {
+            false
+        };
         if let Some(r) = result {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| (e.to_string(), ket_core::EvidenceReason::UnknownInput))?;
             if track.min_verification_tier != VerificationTier::RunnerAttested {
                 if let Ok(a) = self.self_attest(job.subject.clone(), &job.graph, r) {
                     if validate(&a).is_ok() {
                         return crate::write_atomic(
                             &path,
-                            &serde_json::to_vec(&a).map_err(|e| e.to_string())?,
-                        );
+                            &serde_json::to_vec(&a)
+                                .map_err(|e| (e.to_string(), ket_core::EvidenceReason::UnknownInput))?,
+                        )
+                        .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput));
                     }
                 }
             }
-            job.validate()?;
-            job.lease = digest(&job)?;
+            job.validate()
+                .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?;
+            job.lease = digest(&job)
+                .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?;
             crate::write_atomic(
                 &dir.join(format!("{id}.job")),
-                &serde_json::to_vec(&job).map_err(|e| e.to_string())?,
-            )?;
+                &serde_json::to_vec(&job)
+                    .map_err(|e| (e.to_string(), ket_core::EvidenceReason::UnknownInput))?,
+            )
+            .map_err(|e| (e, ket_core::EvidenceReason::UnknownInput))?;
         }
-        Err("Missing verification attestation for this Track".into())
+        let reason = if saw_invalid_proof {
+            ket_core::EvidenceReason::ExternalAttestationRevokedOrUntrusted
+        } else {
+            ket_core::EvidenceReason::LocalCacheNotHostedAttestation
+        };
+        Err(("Missing verification attestation for this Track".into(), reason))
     }
 }
