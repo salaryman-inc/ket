@@ -1408,7 +1408,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
             );
             if report.is_fatal() {
-                return Err(CliError::verification_failed("offline scan failed").into_tagged_string());
+                return Err(CliError::new(ErrorCode::VerificationFailed, "offline scan failed").into_tagged_string());
             }
         }
         Commands::SuperpositionPolicy(args) => {

@@ -426,9 +426,12 @@ impl From<WorkspaceErrorCode> for ErrorCode {
     }
 }
 
-impl From<ErrorCode> for WorkspaceErrorCode {
-    fn from(code: ErrorCode) -> Self {
-        match code {
+impl TryFrom<ErrorCode> for WorkspaceErrorCode {
+    type Error = ErrorCode;
+
+    fn try_from(code: ErrorCode) -> Result<Self, Self::Error> {
+        Ok(match code {
+            ErrorCode::Cancelled => return Err(code),
             ErrorCode::General => Self::General,
             ErrorCode::InvalidInvocation => Self::InvalidInvocation,
             ErrorCode::InteractiveRequired => Self::InteractiveRequired,
@@ -442,7 +445,7 @@ impl From<ErrorCode> for WorkspaceErrorCode {
             ErrorCode::MissingDependency => Self::MissingDependency,
             ErrorCode::IntegrityError => Self::IntegrityError,
             ErrorCode::ResourceLimit => Self::ResourceLimit,
-        }
+        })
     }
 }
 
@@ -1322,7 +1325,7 @@ mod tests {
                 ExitCategory::from(ws_code.category()),
                 expected_code.category()
             );
-            assert_eq!(WorkspaceErrorCode::from(expected_code), ws_code);
+            assert_eq!(WorkspaceErrorCode::try_from(expected_code), Ok(ws_code));
         }
     }
 }
