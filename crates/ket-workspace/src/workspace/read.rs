@@ -499,7 +499,7 @@ pub fn filter_status_payload_for_policy(
     }
 
     if let Some(audit) = out.get_mut("secretAudit").and_then(Value::as_object_mut) {
-        for key in ["scopes", "secrets", "needsRotation"] {
+        for key in ["scopes", "secrets", "needsRotation", "lifecycle"] {
             if let Some(arr) = audit.get_mut(key).and_then(Value::as_array_mut) {
                 let before = arr.len();
                 arr.retain(|item| {

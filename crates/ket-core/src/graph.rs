@@ -2862,6 +2862,32 @@ impl SemanticGraph {
         files.into_iter().collect()
     }
 
+    /// Return sorted node IDs belonging to `module` without decoding metadata blocks when
+    /// file-backed.
+    pub fn get_node_ids_by_module(&self, module: &str) -> Vec<NodeId> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.into_iter().collect();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or_else(Vec::new, |ids| ids.keys_sorted().into_iter().collect())
+    }
+
+    /// Return the number of live nodes belonging to `module` without decoding metadata blocks
+    /// when file-backed.
+    pub fn module_node_count(&self, module: &str) -> usize {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.len();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or(0, PersistentSet::len)
+    }
+
     /// Return lightweight metadata for all nodes belonging to `module` in sorted ID order
     /// without decoding heavy node bodies when file-backed.
     pub fn get_node_metas_by_module(&self, module: &str) -> Vec<Arc<SemanticNodeMeta>> {
