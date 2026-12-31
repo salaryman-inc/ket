@@ -11,7 +11,8 @@ use clap::Subcommand;
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, ShortLivedCert};
 use ket_daemon::{
-    validate_external_key_path, KetWorkspaceServer, LocalLensManifest, McpProfile,
+    resolve_local_signer, validate_external_key_path, DaemonWorkspaceContext, KetWorkspaceServer,
+    LocalLensManifest, McpProfile,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -376,6 +377,72 @@ pub(crate) fn resolve_lens_credentials(
         }
     }
     let key = signer(ws)?;
+    let cert = explicit_cert_file.map(load_cert_from_file).transpose()?;
+    Ok((key, cert, false))
+}
+
+/// Resolve the default local ML-DSA-87 signer from lightweight daemon context
+/// without opening a second [`KetWorkspaceServer`] in the CLI process.
+pub(crate) fn local_signer_from_context(
+    ctx: &DaemonWorkspaceContext,
+) -> Result<ActorKeyPair, String> {
+    resolve_local_signer(
+        &ctx.store_root,
+        ctx.key_id.as_deref(),
+        None,
+        &ctx.revoked_actors,
+        &ctx.enrolled_actors,
+        &ctx.public_keys,
+    )
+}
+
+/// Resolve client signing key and optional certificate from lightweight daemon context
+/// without opening a second [`KetWorkspaceServer`] in the CLI process.
+pub(crate) fn resolve_lens_credentials_from_context(
+    ctx: &DaemonWorkspaceContext,
+    lens_root: Option<&Path>,
+    manifest: Option<&LocalLensManifest>,
+    explicit_key_file: Option<&Path>,
+    explicit_cert_file: Option<&Path>,
+) -> Result<(ActorKeyPair, Option<ShortLivedCert>, bool), String> {
+    if let Some(kp_path) = explicit_key_file {
+        if let Some(lr) = lens_root {
+            validate_external_key_path(kp_path, lr, &[&ctx.source_dir, &ctx.store_root])?;
+        }
+        let key = load_key_pair_from_file(kp_path)?;
+        let cert = match explicit_cert_file {
+            Some(cp) => Some(load_cert_from_file(cp)?),
+            None => None,
+        };
+        return Ok((key, cert, true));
+    }
+    if let Some(env_key) = std::env::var_os("KET_SIGNING_KEY") {
+        let kp_path = PathBuf::from(env_key);
+        let key = load_key_pair_from_file(&kp_path)?;
+        let cert = match explicit_cert_file {
+            Some(cp) => Some(load_cert_from_file(cp)?),
+            None => None,
+        };
+        return Ok((key, cert, true));
+    }
+    if let (Some(lr), Some(m)) = (lens_root, manifest) {
+        if let Some(ref kp_path) = m.key_file {
+            m.validate_bindings(lr, &[&ctx.source_dir, &ctx.store_root])?;
+            let key = load_key_pair_from_file(kp_path)?;
+            if let Some(ref bound_actor) = m.actor_id {
+                if bound_actor != &key.actor_id {
+                    return Err(format!(
+                        "Lens manifest actorId '{bound_actor}' does not match keyFile actor '{}'",
+                        key.actor_id
+                    ));
+                }
+            }
+            let cert_path = explicit_cert_file.or(m.cert_file.as_deref());
+            let cert = cert_path.map(load_cert_from_file).transpose()?;
+            return Ok((key, cert, false));
+        }
+    }
+    let key = local_signer_from_context(ctx)?;
     let cert = explicit_cert_file.map(load_cert_from_file).transpose()?;
     Ok((key, cert, false))
 }

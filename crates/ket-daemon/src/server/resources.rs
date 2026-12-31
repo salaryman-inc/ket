@@ -409,8 +409,8 @@ fn dispatch(
     let body = match uri {
         "ket://status" => {
             if let Some(ref pol) = policy {
-                let base_status = view.status_json_with_opaque();
-                crate::workspace::filter_status_payload_for_policy(&base_status, &view.graph, pol)
+                view.status_json_for_args(Some(pol), &Value::Null)
+                    .map_err(|e| (-32603, e))?
             } else {
                 (*view.status_json()).clone()
             }

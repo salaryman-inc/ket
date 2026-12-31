@@ -2,7 +2,7 @@
 use super::KetWorkspaceServer;
 use ket_core::{CausalPatch, GraphOp, NodeKind};
 use ket_crypto::{
-    allows_pattern, authorize_patch_with_context, cert_digest_sha256,
+    allows_pattern, authorize_patch_with_context, canonical_cert_payload, cert_digest_sha256,
     intersect_capability_policies, intersect_patterns, sign_cert, verify_cert_attenuation,
     verify_signed_cert_with_crl, ActorKeyPair, AuthDecision, CapabilityPolicy, CertDecision,
     CertScope, KeyRegistry, ShortLivedCert, SignedCrl,
@@ -1111,38 +1111,143 @@ impl KetWorkspaceServer {
                 &unsigned,
             )?;
             let cert = sign_cert(issuer, unsigned)?;
-            ws.add_trusted_ca(issuer);
-            ws.remember_signer(key);
-            ws.access
-                .cert_issuers
-                .insert(cert.cert_id.clone(), issuer_id.clone());
-            if let Some(parent_id) = &cert.issuer_cert_id {
-                ws.access
-                    .cert_parent_certs
-                    .insert(cert.cert_id.clone(), parent_id.clone());
-            }
-            ws.access
-                .issued_certs
-                .insert(cert.cert_id.clone(), cert.clone());
-            ws.security.send(
-                crate::security::Kind::CertLifecycle,
-                &cert.actor_id,
-                &ws.security_context(&cert.actor_id).certificate(Some(&cert)),
-                if cert.issuer_cert_id.is_some() {
-                    "delegated"
-                } else {
-                    "issued"
-                },
-            );
-            if let Some(old) = ws
-                .access
-                .active_certs
-                .insert(id.clone(), cert.cert_id.clone())
-            {
-                ws.revoke_cert(old);
-            }
-            Ok(cert)
+            Ok(ws.commit_issued_cert(issuer, key, cert))
         })
+    }
+
+    /// Validate and register a locally-signed short-lived agent certificate without requiring
+    /// either the issuer's or the subject's private key in the workspace process.
+    pub fn register_signed_cert(
+        &mut self,
+        issuer_public: &ActorKeyPair,
+        issuer_cert: Option<&ShortLivedCert>,
+        subject_public: &ActorKeyPair,
+        cert: &ShortLivedCert,
+        ttl: u64,
+    ) -> Result<ShortLivedCert, String> {
+        issuer_public.validate_public()?;
+        subject_public.validate_public()?;
+        if !(1..=86400).contains(&ttl) {
+            return Err("TTL must be 1 to 86400 seconds".into());
+        }
+        if cert.actor_id != subject_public.actor_id {
+            return Err("Certificate subject does not match public key".into());
+        }
+        if cert.subject_public_key_b64 != subject_public.public_key_b64 {
+            return Err("Certificate subject does not match public key".into());
+        }
+        if cert.issuer_id != issuer_public.actor_id {
+            return Err("Certificate issuer mismatch".into());
+        }
+        if cert.issuer_cert_id != issuer_cert.map(|c| c.cert_id.clone()) {
+            return Err("Certificate issuer_cert_id mismatch".into());
+        }
+        if cert.not_after.saturating_sub(cert.not_before) != ttl {
+            return Err("Certificate validity window does not match requested TTL".into());
+        }
+        let sig = cert
+            .issuer_signature
+            .as_deref()
+            .ok_or_else(|| "Certificate missing issuer signature".to_string())?;
+        let payload = canonical_cert_payload(cert)?;
+        if !issuer_public.verify_bytes(&payload, sig) {
+            return Err("Invalid ML-DSA-87 certificate signature".into());
+        }
+        self.mutate(false, |ws| {
+            let issuer_id = &issuer_public.actor_id;
+            if ws.access.revoked_actors.contains_key(issuer_id) {
+                return Err(format!("Issuer {issuer_id} is revoked"));
+            }
+            let issuer_eff = if let Some(ic) = issuer_cert {
+                if ic.actor_id != *issuer_id {
+                    return Err("Issuer certificate actor mismatch".into());
+                }
+                if ic.subject_public_key_b64 != issuer_public.public_key_b64 {
+                    return Err("Issuer key does not match issuer certificate public key".into());
+                }
+                ws.verify_agent_cert(ic)
+                    .map_err(|d| format!("Issuer certificate invalid: {}", d.as_oracle_str()))?;
+                ws.cert_policy(ic.clone())
+            } else {
+                if ws.access.active_certs.contains_key(issuer_id) {
+                    return Err(format!(
+                        "Issuer {issuer_id} requires its active certificate for sub-delegation"
+                    ));
+                }
+                let Some(reg) = ws.keys.get(issuer_id) else {
+                    return Err(format!("Unknown issuer {issuer_id}"));
+                };
+                if reg.public_key_b64 != issuer_public.public_key_b64 {
+                    return Err(format!("Issuer key mismatch for {issuer_id}"));
+                }
+                let Some(policy) = ws.policies.get(issuer_id).cloned() else {
+                    return Err(format!("No active policy for issuer {issuer_id}"));
+                };
+                EffectivePolicy { policy, cert: None }
+            };
+
+            let id = &subject_public.actor_id;
+            if ws.access.revoked_actors.contains_key(id)
+                || ws
+                    .keys
+                    .get(id)
+                    .is_some_and(|k| k.public_key_b64 != subject_public.public_key_b64)
+            {
+                return Err("Expected a non-revoked actor with a matching public key".into());
+            }
+            verify_cert_attenuation(
+                &issuer_eff.policy,
+                issuer_eff.requires_approval(ws, issuer_id),
+                issuer_cert,
+                cert,
+            )?;
+            Ok(ws.commit_issued_cert(
+                &issuer_public.public_only(),
+                &subject_public.public_only(),
+                cert.clone(),
+            ))
+        })
+    }
+
+    fn commit_issued_cert(
+        &mut self,
+        issuer: &ActorKeyPair,
+        key: &ActorKeyPair,
+        cert: ShortLivedCert,
+    ) -> ShortLivedCert {
+        let issuer_id = &issuer.actor_id;
+        let id = &key.actor_id;
+        self.add_trusted_ca(issuer);
+        self.remember_signer(key);
+        self.access
+            .cert_issuers
+            .insert(cert.cert_id.clone(), issuer_id.clone());
+        if let Some(parent_id) = &cert.issuer_cert_id {
+            self.access
+                .cert_parent_certs
+                .insert(cert.cert_id.clone(), parent_id.clone());
+        }
+        self.access
+            .issued_certs
+            .insert(cert.cert_id.clone(), cert.clone());
+        self.security.send(
+            crate::security::Kind::CertLifecycle,
+            &cert.actor_id,
+            &self.security_context(&cert.actor_id).certificate(Some(&cert)),
+            if cert.issuer_cert_id.is_some() {
+                "delegated"
+            } else {
+                "issued"
+            },
+        );
+        if let Some(old) = self
+            .access
+            .active_certs
+            .insert(id.clone(), cert.cert_id.clone())
+        {
+            self.revoke_cert(old);
+        }
+        cert
     }
 
     pub fn verify_agent_cert(&self, cert: &ShortLivedCert) -> Result<(), CertDecision> {

@@ -2120,9 +2120,71 @@ impl SemanticGraph {
         removed
     }
 
+    /// Remove a node from this graph snapshot without recording a tombstone or transferring
+    /// module source layout to siblings, for mirror synchronization across snapshots.
+    pub fn evict_node(&mut self, id: &str) -> bool {
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(id);
+        let Some(old) = self.nodes.get_arc_with_hash(id, &kh) else {
+            return false;
+        };
+        self.unindex_node(&old);
+        self.nodes.remove_with_hash(id, &kh)
+    }
+
     /// Returns `true` if `id` was previously removed and reserved as a tombstone.
     pub fn is_tombstoned(&self, id: &str) -> bool {
         self.tombstones.get(id).is_some()
+    }
+
+    /// Returns `true` when this graph snapshot contains at least one tombstoned node ID.
+    pub const fn has_tombstones(&self) -> bool {
+        !self.tombstones.is_empty()
+    }
+
+    /// Collect all tombstoned node IDs in sorted order.
+    pub fn tombstone_ids(&self) -> BTreeSet<String> {
+        self.tombstones.keys_sorted()
+    }
+
+    /// Record a tombstone for `id` in this graph snapshot without mutating live nodes.
+    pub fn mark_tombstone(&mut self, id: &str) {
+        self.tombstones.mutate_entry(id, |slot| {
+            if slot.is_none() {
+                *slot = Some(Arc::new(None));
+            }
+        });
+    }
+
+    /// Remove any tombstone entry for `id` from this graph snapshot.
+    pub fn clear_tombstone(&mut self, id: &str) {
+        self.tombstones.mutate_entry(id, |slot| *slot = None);
+    }
+
+    /// Share the tombstone set from `other` into this graph snapshot in `O(1)`.
+    pub fn copy_tombstones_from(&mut self, other: &Self) {
+        self.tombstones = other.tombstones.clone();
+    }
+
+    /// Compute sorted `(added, removed)` tombstone IDs when transitioning from `self` to `other`.
+    pub fn diff_tombstones(&self, other: &Self) -> (Vec<String>, Vec<String>) {
+        if self.tombstones.same_root(&other.tombstones) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut added = Vec::new();
+        other.tombstones.visit_keys(|id| {
+            if self.tombstones.get(id).is_none() {
+                added.push(id.to_owned());
+            }
+        });
+        let mut removed = Vec::new();
+        self.tombstones.visit_keys(|id| {
+            if other.tombstones.get(id).is_none() {
+                removed.push(id.to_owned());
+            }
+        });
+        added.sort();
+        removed.sort();
+        (added, removed)
     }
 
     pub(crate) fn reserve_migration_id(&mut self, id: &str, digest: &str) {
@@ -2860,6 +2922,32 @@ impl SemanticGraph {
             }
         }
         files.into_iter().collect()
+    }
+
+    /// Return sorted node IDs belonging to `module` without decoding metadata blocks when
+    /// file-backed.
+    pub fn get_node_ids_by_module(&self, module: &str) -> Vec<NodeId> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.into_iter().collect();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or_else(Vec::new, |ids| ids.keys_sorted().into_iter().collect())
+    }
+
+    /// Return the number of live nodes belonging to `module` without decoding metadata blocks
+    /// when file-backed.
+    pub fn module_node_count(&self, module: &str) -> usize {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.len();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or(0, PersistentSet::len)
     }
 
     /// Return lightweight metadata for all nodes belonging to `module` in sorted ID order
