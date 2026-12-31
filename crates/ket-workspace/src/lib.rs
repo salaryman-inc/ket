@@ -59,6 +59,8 @@ pub use workspace::{
     validate_external_key_path, verify_webhook_signature, CausalConflictDetail,
     ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning, DecryptedGraphView,
     FileMetadataStamp, GrantScopeReport, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer,
+    CandidateScopeMode, LensCheckOptions, dry_check_human_lens_with_options,
+    CandidateFingerprint,
     LensBinding, LensCheckEditReport, LensCheckEditRequest, LensCheckReport, LensConflictsSidecar,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,

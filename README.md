@@ -171,7 +171,12 @@ Use `--webhook-url` (and optional `--webhook-secret` or `KET_WEBHOOK_SECRET`) to
 
 ### Check a project
 
-Run `ket check <project-dir>` from a trusted checkout after installing its dependencies. The command checks a fresh projection of the directory. The daemon uses the same verifiers for proposed changes in `ket_check` and `ket_land`. Project build scripts and toolchains can execute code with your permissions.
+`ket check` is the sole dry-run command (`ket land` has no dry-run alias). Inside an initialized lens, `ket check [dir]` plans only changed paths, runs the exact same authority/policy preflight, conflict solver, and required verifiers on the reconciled candidate that `ket land` would submit at the same Frontier under the same actor and options (`--actor`, `--cert-file`, `--key-file`, `--goal`, `--session`, `--meta`), without signing or mutating history, Frontier, lens metadata, or working files.
+
+- Pass `--local` (or the legacy compatibility alias `--no-against-frontier`) to verify local working files without Frontier reconciliation.
+- `--against-frontier` remains supported as a compatibility flag and is the default inside an initialized lens.
+- Pass `--fresh` to `ket check` or `ket land` (or `fresh: true` in MCP `ket_check` / `ket_land`) to bypass cached verification results and rerun all required checks from scratch.
+- Outside an initialized Ket workspace, `ket check <project-dir>` verifies a fresh projection of the directory from a trusted checkout after installing its dependencies. The engine uses the same verifiers for CLI `ket check`/`ket land` and MCP `ket_check`/`ket_land`. Project build scripts and toolchains can execute code with your permissions.
 
 - TypeScript and Svelte scripts use the project's `tsconfig.json` and linked `node_modules`. ket prefers the installed TypeScript compiler. Set `KET_TSC_CMD` to override it.
 - Rust projects run `cargo check --workspace` with `--locked` when a lockfile exists. Standalone Rust fixtures still use `rustc`.

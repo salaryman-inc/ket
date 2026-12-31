@@ -179,6 +179,7 @@ try {
       { symbol: "pricing::price", code: "export function price() { return 42; }" },
       { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
     ],
+    baseFrontier: ctx.frontier,
   });
   if (!check.ok) throw new Error(String(check.summary ?? check.reason));
   const result = await agent.call("ket_land", {

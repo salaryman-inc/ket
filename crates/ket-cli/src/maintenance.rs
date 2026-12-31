@@ -62,6 +62,66 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: RecoverLegacy,
     },
+    /// Create, verify, or classify consistent portable repository backups (excludes signing secrets by default)
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Validate a portable backup snapshot and atomically restore it into a new directory
+    Restore {
+        /// Path to the portable backup directory created by `ket backup create`
+        backup_dir: PathBuf,
+        /// Target directory to atomically activate after validation
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional detached signed log tip attestation required to match the restored tip
+        #[arg(long)]
+        tip: Option<PathBuf>,
+        /// Restore only `.ket/` without materializing the working tree checkout
+        #[arg(long)]
+        no_checkout: bool,
+        /// Output structured JSON restore report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum BackupAction {
+    /// Create a lock-consistent, offline-verified portable backup excluding secrets, caches, and runtime files
+    Create {
+        root: Option<PathBuf>,
+        /// New or empty output directory outside the workspace
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional detached signed log tip attestation verified before backup
+        #[arg(long)]
+        tip: Option<PathBuf>,
+        /// Complete a pending `.ket/transaction.json` recovery before capturing the snapshot
+        #[arg(long)]
+        recover: bool,
+        /// Output structured JSON backup report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a portable backup manifest, file checksums, absence of secrets, and full cryptographic history read-only
+    Verify {
+        /// Path to the portable backup directory
+        backup_dir: PathBuf,
+        /// Optional detached signed log tip attestation verified against the backup
+        #[arg(long)]
+        tip: Option<PathBuf>,
+        /// Output structured JSON verification report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Classify `.ket/` entries into portable authoritative state, derived caches, runtime files, and secrets
+    Inventory {
+        root: Option<PathBuf>,
+        /// Output structured JSON inventory report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -311,6 +371,66 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 format!("Re-signed {entry} as {new_id} -> {frontier}")
             }
         },
+        Commands::Backup { action } => match action {
+            BackupAction::Create {
+                root,
+                out,
+                tip,
+                recover,
+                json,
+            } => {
+                let root = daily::work_dir(root)?;
+                let options = maintenance::BackupOptions {
+                    tip,
+                    recover_pending: recover,
+                };
+                let report = maintenance::backup_workspace(&root, &out, &options)?;
+                if json {
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                } else {
+                    format_backup_report(&report)
+                }
+            }
+            BackupAction::Verify {
+                backup_dir,
+                tip,
+                json,
+            } => {
+                let report = maintenance::verify_backup(&backup_dir, tip.as_deref())?;
+                if json {
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                } else {
+                    format_backup_verify_report(&report)
+                }
+            }
+            BackupAction::Inventory { root, json } => {
+                let root = daily::work_dir(root)?;
+                let report = maintenance::storage_inventory(&root)?;
+                if json {
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                } else {
+                    format_inventory_report(&report)
+                }
+            }
+        },
+        Commands::Restore {
+            backup_dir,
+            out,
+            tip,
+            no_checkout,
+            json,
+        } => {
+            let options = maintenance::RestoreOptions {
+                tip,
+                checkout: !no_checkout,
+            };
+            let report = maintenance::restore_workspace(&backup_dir, &out, &options)?;
+            if json {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            } else {
+                format_restore_report(&report)
+            }
+        }
     };
     if !quiet {
         println!("{report}");
@@ -392,6 +512,83 @@ fn format_gc_report(report: &GcReport) -> String {
             report.packed_loose_objects,
             report.pruned_cache_entries,
             report.pruned_cache_bytes,
+        );
+    }
+    out
+}
+
+fn format_backup_report(report: &maintenance::BackupReport) -> String {
+    format!(
+        "Portable backup created at {}\n  workspace: {}\n  frontier: {} (merkle {})\n  signed entries: {} (tip {})\n  portable files: {} ({} bytes)\n  contains secrets: {} (excluded: {} derived, {} runtime, {} secret)",
+        report.backup_dir,
+        report.manifest.workspace_id,
+        report.manifest.frontier_id,
+        report.manifest.merkle_root_hex,
+        report.manifest.log_entry_count,
+        report.manifest.log_tip_hash,
+        report.manifest.files.len(),
+        report.total_bytes,
+        report.manifest.contains_secrets,
+        report.manifest.excluded_counts.derived_rebuildable,
+        report.manifest.excluded_counts.machine_local_runtime,
+        report.manifest.excluded_counts.credential_secret,
+    )
+}
+
+fn format_backup_verify_report(report: &maintenance::BackupVerifyReport) -> String {
+    let tip = if report.tip_attested {
+        "verified"
+    } else {
+        "not supplied"
+    };
+    format!(
+        "Backup verified: {}\n  workspace: {}\n  frontier: {} (merkle {})\n  signed entries: {} (tip {})\n  files verified: {} ({} bytes)\n  tip attestation: {tip}\n  contains secrets: {}",
+        report.backup_dir,
+        report.workspace_id,
+        report.frontier_id,
+        report.merkle_root_hex,
+        report.log_entry_count,
+        report.log_tip_hash,
+        report.files_verified,
+        report.total_bytes,
+        report.contains_secrets,
+    )
+}
+
+fn format_restore_report(report: &maintenance::RestoreReport) -> String {
+    format!(
+        "Restored and verified workspace at {}\n  workspace: {}\n  frontier: {} (merkle {})\n  signed entries: {} (tip {})\n  portable files restored: {}, checked out files: {}\n  contains secrets: {}\n  credentials: {}",
+        report.target_dir,
+        report.workspace_id,
+        report.frontier_id,
+        report.merkle_root_hex,
+        report.log_entry_count,
+        report.log_tip_hash,
+        report.files_restored,
+        report.checked_out_files,
+        report.contains_secrets,
+        report.credential_recovery_hint,
+    )
+}
+
+fn format_inventory_report(report: &maintenance::StorageInventoryReport) -> String {
+    let mut out = format!(
+        "Storage inventory for {}\n  portable_authoritative: {} bytes\n  derived_rebuildable: {} bytes\n  machine_local_runtime: {} bytes\n  credential_secret: {} bytes\n",
+        report.store_root,
+        report.portable_authoritative_bytes,
+        report.derived_rebuildable_bytes,
+        report.machine_local_runtime_bytes,
+        report.credential_secret_bytes,
+    );
+    for entry in &report.entries {
+        let kind = if entry.is_dir { "dir" } else { "file" };
+        let _ = writeln!(
+            out,
+            "  [{:<22}] {:<4} {:>10} B  .ket/{}",
+            entry.class.as_str(),
+            kind,
+            entry.bytes,
+            entry.path,
         );
     }
     out
