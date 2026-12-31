@@ -57,6 +57,165 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum bytes read for a single line from an interactive sandboxed worker.
 const MAX_INTERACTIVE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+static STAGED_EXEC_FORK_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_ETXTBSY_BACKOFFS_MS: &[u64] = &[5, 10, 20, 40, 50];
+
+/// Write a staged executable and close its writable descriptor while coordinating
+/// with Linux process creation so sibling `fork`/`clone` calls cannot inherit an
+/// open writable file descriptor to the staged binary.
+pub(crate) fn write_staged_executable(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: u32,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let _stage_guard = STAGED_EXEC_FORK_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(unix_mode))?;
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Spawn a child process while holding the Linux staging/fork coordination gate
+/// so the child cannot inherit an open writable staged-executable descriptor.
+/// Retries only direct kernel `ETXTBSY` (`ExecutableFileBusy`) failures within
+/// the caller deadline because the target binary never executed.
+#[cfg(not(windows))]
+pub(crate) fn spawn_guarded_command_with_deadline(
+    cmd: &mut Command,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] deadline: Option<Instant>,
+) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut retry_idx = 0usize;
+        loop {
+            let result = {
+                let _fork_guard = STAGED_EXEC_FORK_LOCK
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cmd.spawn()
+            };
+            match result {
+                Ok(child) => return Ok(child),
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    let Some(&delay_ms) = LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx) else {
+                        return Err(err);
+                    };
+                    retry_idx += 1;
+                    let delay = Duration::from_millis(delay_ms);
+                    if let Some(limit) = deadline {
+                        let remaining = limit.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        thread::sleep(delay.min(remaining));
+                    } else {
+                        thread::sleep(delay);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
+/// Spawn a child process while holding the Linux staging/fork coordination gate.
+#[cfg(not(windows))]
+pub(crate) fn spawn_guarded_command(cmd: &mut Command) -> std::io::Result<Child> {
+    spawn_guarded_command_with_deadline(cmd, None)
+}
+
+/// Run a child command and collect its output while guarding only the fork/exec window.
+pub(crate) fn output_guarded_command(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "linux")]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_guarded_command(cmd)?;
+        child.wait_with_output()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.output()
+    }
+}
+
+/// Detect an exact single-line Linux sandbox wrapper `ETXTBSY` launch failure
+/// before the freshly staged executable ran any code.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_linux_launcher_etxtbsy(
+    staged_entry: &Path,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    if !stdout.is_empty() {
+        return false;
+    }
+    let Some(code) = exit_code else {
+        return false;
+    };
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let path = staged_entry.to_string_lossy();
+    let busy_desc = nix::errno::Errno::ETXTBSY.desc();
+    let has_busy_suffix = |reason: &str| reason == "Text file busy" || reason == busy_desc;
+
+    if code == 126 {
+        for prefix in ["prlimit: failed to execute ", "unshare: failed to execute "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                if let Some(reason) = rest
+                    .strip_prefix(path.as_ref())
+                    .and_then(|s| s.strip_prefix(": "))
+                {
+                    return has_busy_suffix(reason);
+                }
+            }
+        }
+        if let Some((_, rest)) = line.split_once(": exec: ") {
+            if let Some(reason) = rest
+                .strip_prefix(path.as_ref())
+                .and_then(|s| s.strip_prefix(": "))
+            {
+                return has_busy_suffix(reason);
+            }
+        }
+    }
+    if matches!(code, 1 | 126) {
+        if let Some(rest) = line.strip_prefix("bwrap: execvp ") {
+            if let Some(reason) = rest
+                .strip_prefix(path.as_ref())
+                .and_then(|s| s.strip_prefix(": "))
+            {
+                return has_busy_suffix(reason);
+            }
+        }
+    }
+    false
+}
+
 /// Bounded wait for child stdout/stderr pipes to reach EOF after a normal exit.
 const PIPE_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -667,6 +826,10 @@ pub struct SandboxedChild {
     stderr_reader: Option<BoundedPipeReader>,
     _reader_thread: Option<thread::JoinHandle<()>>,
     telemetry: SandboxTelemetry,
+    #[cfg(target_os = "linux")]
+    received_stdout: bool,
+    #[cfg(target_os = "linux")]
+    last_exit: Option<(Option<i32>, String)>,
 }
 
 struct WorkerWriter {
@@ -737,8 +900,22 @@ impl SandboxedChild {
         self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
     }
 
+    /// Report whether this interactive child exited before emitting any stdout
+    /// due to a Linux launcher `ETXTBSY` failure on `staged_entry`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exited_with_linux_etxtbsy(&self, staged_entry: &Path) -> bool {
+        if self.received_stdout {
+            return false;
+        }
+        self.last_exit.as_ref().is_some_and(|(code, stderr)| {
+            is_linux_launcher_etxtbsy(staged_entry, *code, "", stderr)
+        })
+    }
+
     fn unexpected_exit_error(&mut self, base: &str) -> String {
         let mut parts = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut exit_code = None;
         #[cfg(not(windows))]
         {
             let SandboxedChildInner::Unix { child, .. } = &mut self.inner;
@@ -752,6 +929,10 @@ impl SandboxedChild {
                             if let Some(sig) = status.signal() {
                                 parts.push(format!("signal {sig}"));
                             } else if let Some(code) = status.code() {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    exit_code = Some(code);
+                                }
                                 parts.push(format!("exit code {code}"));
                             }
                         }
@@ -768,6 +949,8 @@ impl SandboxedChild {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let mut raw_stderr = String::new();
         if let Some(reader) = self.stderr_reader.take() {
             let captured = reader.finish(Duration::from_millis(50));
             let snippet: String = captured
@@ -777,10 +960,18 @@ impl SandboxedChild {
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .take(256)
                 .collect();
+            #[cfg(target_os = "linux")]
+            {
+                raw_stderr = captured.text;
+            }
             let snippet = snippet.trim();
             if !snippet.is_empty() {
                 parts.push(snippet.to_string());
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.last_exit = Some((exit_code, raw_stderr));
         }
         if parts.is_empty() {
             base.to_string()
@@ -799,6 +990,10 @@ impl SandboxedChild {
                 if line.is_empty() {
                     Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
                 } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.received_stdout = true;
+                    }
                     Ok(line)
                 }
             }
@@ -1495,7 +1690,8 @@ fn run_command_with_limits(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    let mut child = spawn_guarded_command_with_deadline(cmd, Some(start + timeout))?;
     let child_pid = child.id();
     let in_writer = stdin_bytes
         .zip(child.stdin.take())
@@ -1509,7 +1705,6 @@ fn run_command_with_limits(
         .take()
         .map(|p| BoundedPipeReader::spawn(p, max_output_bytes));
 
-    let start = Instant::now();
     let mut timed_out = false;
     #[cfg(target_os = "macos")]
     let mut oom_killed: Option<u64> = None;
@@ -1908,19 +2103,17 @@ fn linux_true_bin() -> &'static str {
 #[cfg(target_os = "linux")]
 fn probe_linux_resource_limiter() -> LinuxResourceLimiter {
     let true_bin = linux_true_bin();
-    let has_prlimit = Command::new("prlimit")
-        .args(["--nofile=1024", "--", true_bin])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_prlimit = output_guarded_command(
+        Command::new("prlimit").args(["--nofile=1024", "--", true_bin]),
+    )
+    .is_ok_and(|o| o.status.success());
     if has_prlimit {
         return LinuxResourceLimiter::Prlimit;
     }
-    let has_ulimit = Command::new("/bin/sh")
-        .args(["-c", "ulimit -t 5 && ulimit -v 262144 && true"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_ulimit = output_guarded_command(
+        Command::new("/bin/sh").args(["-c", "ulimit -t 5 && ulimit -v 262144 && true"]),
+    )
+    .is_ok_and(|o| o.status.success());
     if has_ulimit {
         LinuxResourceLimiter::Ulimit
     } else {
@@ -1953,22 +2146,18 @@ fn probe_linux() -> SandboxCapabilities {
         }
     }
 
-    match Command::new("bwrap")
-        .args([
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-            true_bin,
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
+    match output_guarded_command(Command::new("bwrap").args([
+        "--unshare-net",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--",
+        true_bin,
+    ])) {
         Ok(out) if out.status.success() => {
             details.push("bubblewrap (bwrap) network + mount + pid namespaces active".to_string());
             return SandboxCapabilities {
@@ -1990,11 +2179,7 @@ fn probe_linux() -> SandboxCapabilities {
         }
     }
 
-    match Command::new("unshare")
-        .args(["-r", "-n", "--", true_bin])
-        .stdin(Stdio::null())
-        .output()
-    {
+    match output_guarded_command(Command::new("unshare").args(["-r", "-n", "--", true_bin])) {
         Ok(out) if out.status.success() => {
             details.push("unshare -r -n network namespace available (no FS mount isolation)".to_string());
             return SandboxCapabilities {
@@ -2407,7 +2592,8 @@ fn spawn_linux_interactive(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
+    let mut child = spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + policy.timeout))
+        .map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
     })?;
@@ -2430,6 +2616,8 @@ fn spawn_linux_interactive(
         stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
+        received_stdout: false,
+        last_exit: None,
     })
 }
 
@@ -2797,7 +2985,8 @@ fn spawn_macos_interactive(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
+    let mut child = spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + policy.timeout))
+        .map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
     })?;
@@ -2820,6 +3009,8 @@ fn spawn_macos_interactive(
         stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
+        received_stdout: false,
+        last_exit: None,
     })
 }
 
@@ -4627,5 +4818,172 @@ mod tests {
         assert!(!small_out.truncated);
         assert_eq!(small_out.text, "hello world");
         assert_eq!(small_out.total_bytes, 11);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_staging_lock_serializes_spawn_until_writable_fd_closes() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let stage_handle = thread::spawn(move || {
+            let guard = STAGED_EXEC_FORK_LOCK
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entered_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            let released_at = Instant::now();
+            drop(guard);
+            released_at
+        });
+
+        entered_rx.recv().unwrap();
+        let mut cmd = Command::new(linux_true_bin());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_guarded_command(&mut cmd).unwrap();
+        let spawned_at = Instant::now();
+        let released_at = stage_handle.join().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            spawned_at >= released_at,
+            "guarded spawn must wait until active executable staging releases its writable FD"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged-bin");
+        let (write_entered_tx, write_entered_rx) = mpsc::channel();
+        let staged_clone = staged.clone();
+        let fork_guard = STAGED_EXEC_FORK_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = thread::spawn(move || {
+            write_entered_tx.send(()).unwrap();
+            write_staged_executable(&staged_clone, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+        });
+        write_entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            !staged.exists(),
+            "staging must not open a writable executable FD while a guarded fork is in flight"
+        );
+        drop(fork_guard);
+        writer.join().unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"#!/bin/sh\nexit 0\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_launcher_etxtbsy_matcher_is_exact_and_rejects_other_failures() {
+        let staged = Path::new("/var/tmp/.tmp123456/ket-lang-python");
+
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "unshare: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "--: 1: exec: /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(1),
+            "",
+            "bwrap: execvp /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "{\"jsonrpc\":\"2.0\"}\n",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Permission denied\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/other-bin: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "plugin started\nprlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(127),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            None,
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_spawn_guarded_retries_direct_etxtbsy_and_respects_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged-true");
+        write_staged_executable(&staged, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+
+        let writer = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            drop(writer);
+        });
+        let mut cmd = Command::new(&staged);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child =
+            spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + Duration::from_secs(2)))
+                .expect("transient kernel ETXTBSY should recover once writer closes");
+        assert!(child.wait().unwrap().success());
+        releaser.join().unwrap();
+
+        let held_writer = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let started = Instant::now();
+        let mut blocked_cmd = Command::new(&staged);
+        blocked_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let err = spawn_guarded_command_with_deadline(
+            &mut blocked_cmd,
+            Some(started + Duration::from_millis(30)),
+        )
+        .expect_err("persistent writable FD must fail with ETXTBSY at deadline");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "deadline-bounded ETXTBSY retry must not hang"
+        );
+        drop(held_writer);
     }
 }

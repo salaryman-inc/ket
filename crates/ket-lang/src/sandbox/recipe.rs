@@ -1,8 +1,11 @@
 //! Binary filters have no workspace mount, network, inherited environment or writable files.
 
-use super::{unix_kill_process_group, BoundedStdinWriter, STDIN_JOIN_TIMEOUT};
+use super::{
+    spawn_guarded_command, unix_kill_process_group, write_staged_executable, BoundedStdinWriter,
+    STDIN_JOIN_TIMEOUT,
+};
 use std::io::Read;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -61,8 +64,7 @@ fn command(tool: &Path) -> Command {
 pub(crate) fn run(binary: &[u8], input: &[u8], args: &[String]) -> std::io::Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let tool = dir.path().canonicalize()?.join("filter");
-    std::fs::write(&tool, binary)?;
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o500))?;
+    write_staged_executable(&tool, binary, 0o500)?;
     let mut cmd = command(&tool);
     cmd.args(args)
         .current_dir("/")
@@ -74,7 +76,7 @@ pub(crate) fn run(binary: &[u8], input: &[u8], args: &[String]) -> std::io::Resu
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = cmd.spawn()?;
+    let mut child = spawn_guarded_command(&mut cmd)?;
     let writer = BoundedStdinWriter::spawn(child.stdin.take().unwrap(), input.to_vec());
     let mut reader = child.stdout.take().unwrap().take(MAX_OUTPUT + 1);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
