@@ -299,7 +299,13 @@ fn parallel_behavioral_probes_execute_concurrently_in_deterministic_order() {
     let _trust = TrustEnvGuard::set(Some("1"));
     let (_dir, _root, _home, mut ws, key) = setup_repo(&[("m.py", "def f():\n    return 1\n")]);
 
-    let sleep_script = "import time; time.sleep(0.5)";
+    let sleep_script = r"import json, time
+from m import f
+if f() == 0:
+    start = time.monotonic_ns()
+    time.sleep(0.5)
+    print(json.dumps({'passed': False, 'counterexample': {'minimalInput': f'{start} {time.monotonic_ns()}'}}))
+";
     for id in ["parallel-a", "parallel-b", "parallel-c"] {
         ws.tests.behavioral_probes.push(BehavioralProbeConfig {
             id: id.to_string(),
@@ -316,7 +322,36 @@ fn parallel_behavioral_probes_execute_concurrently_in_deterministic_order() {
     }
     ws.persist_all().unwrap();
 
-    let start = Instant::now();
+    let failed = signed_mcp_land(
+        &mut ws,
+        json!({"actorId": "dev", "symbol": "m::f", "code": "def f():\n    return 0\n"}),
+        &key,
+    );
+    assert_eq!(failed["ok"], false, "{failed}");
+    let blocked = ws.load_blocked_landings();
+    let intervals: Vec<_> = blocked[0]
+        .counterexamples
+        .iter()
+        .map(|trace| {
+            let (start, end) = trace
+                .minimal_input
+                .as_deref()
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            (start.parse::<u64>().unwrap(), end.parse::<u64>().unwrap())
+        })
+        .collect();
+    assert_eq!(intervals.len(), 3, "{failed}");
+    assert!(
+        intervals.iter().enumerate().any(|(i, &(start, end))| {
+            intervals[..i]
+                .iter()
+                .any(|&(other_start, other_end)| start < other_end && other_start < end)
+        }),
+        "probe execution intervals did not overlap: {intervals:?}"
+    );
+
     let res = signed_mcp_land(
         &mut ws,
         json!({
@@ -326,7 +361,6 @@ fn parallel_behavioral_probes_execute_concurrently_in_deterministic_order() {
         }),
         &key,
     );
-    let elapsed = start.elapsed();
     assert_eq!(res["ok"], true, "parallel probes must pass: {res}");
     assert_eq!(res["finality"]["state"], "settled");
     let witness_ids: Vec<&str> = res["verification"]["witnessResults"]
@@ -339,10 +373,6 @@ fn parallel_behavioral_probes_execute_concurrently_in_deterministic_order() {
     assert_eq!(
         witness_ids,
         vec!["probe:parallel-a", "probe:parallel-b", "probe:parallel-c"]
-    );
-    assert!(
-        elapsed < Duration::from_millis(1400),
-        "3 x 500ms probes must run in parallel (elapsed={elapsed:?})"
     );
 }
 
