@@ -2040,6 +2040,16 @@ impl Dispatcher {
         )
     }
 
+    pub(super) fn is_shutting_down(&self) -> bool {
+        matches!(
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            WorkspaceSlot::ShuttingDown
+        )
+    }
+
     pub(super) fn residency_state(&self) -> WorkspaceResidencyState {
         self.slot
             .lock()

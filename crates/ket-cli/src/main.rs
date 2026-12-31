@@ -170,9 +170,6 @@ struct LandArgs {
     /// Optional explicit idempotency key for uncertain-submission reconciliation
     #[arg(long)]
     operation_id: Option<String>,
-    /// Run directly against `.ket/` without starting a background daemon (still respects any active daemon owner)
-    #[arg(long)]
-    standalone: bool,
     /// Optional bounded retry count when racing concurrent standalone commits
     #[arg(long)]
     max_retries: Option<usize>,
@@ -208,9 +205,6 @@ struct SyncArgs {
     /// Maximum CAS retry attempts when racing concurrent remote pushes
     #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
     max_retries: usize,
-    /// Run directly against `.ket/` without starting a background daemon (still respects any active daemon owner)
-    #[arg(long)]
-    standalone: bool,
 }
 
 #[derive(clap::Args)]
@@ -315,7 +309,11 @@ enum Commands {
     Migration(Box<migration::Commands>),
     #[command(flatten)]
     Witness(Box<witness::Commands>),
-    /// Report saved lens edits and incoming Frontiers until interrupted
+    /// Report saved lens edits and incoming Frontiers standalone (or via active daemon SSE)
+    ///
+    /// Runs standalone by default without starting a daemon. Continuous watch
+    /// polls local changes and attaches to SSE automatically when a daemon is
+    /// active; `--once` performs a single standalone snapshot and exits.
     Watch(Box<watch::Watch>),
     /// Spawn, inspect, and close self-contained agent lens workspaces
     Lens(Box<lens::LensCommand>),
@@ -380,7 +378,12 @@ enum Commands {
     Sign(Box<SignArgs>),
     /// Inspect or edit layered configuration settings and policy constraints
     Config(Box<config::Options>),
-    /// Manage the shared local workspace daemon
+    /// Start, stop, or inspect the optional shared local workspace daemon
+    ///
+    /// Ordinary CLI commands run standalone by default without starting a
+    /// daemon, and automatically respect an active daemon when one is already
+    /// running. Start a daemon explicitly for shared HTTP/MCP access, origin
+    /// `/events` advisories, or the local Web Review UI.
     Daemon(Box<daemon::Options>),
     /// Configure named repository URLs and filesystem remotes
     Remote(Box<remotes::Options>),
@@ -425,15 +428,6 @@ fn parse_profile(s: &str) -> McpProfile {
     } else {
         McpProfile::Full
     }
-}
-
-fn env_flag_enabled(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
 }
 
 fn find_ket_workspace_root(start: &Path) -> Option<PathBuf> {
@@ -901,13 +895,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 key_file,
                 cert_file,
                 operation_id,
-                standalone,
                 max_retries,
                 fresh,
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let as_json = cli_contract::is_json();
-            let standalone = standalone || env_flag_enabled("KET_STANDALONE");
             let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
                 let discovered = match work_dir.as_deref() {
                     Some(dir) => daily::discover_lens_from(dir)?,
@@ -951,12 +943,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     .value("sandbox.allowUnsandboxed")
                     .and_then(ket_core::ConfigValue::as_bool)
                     .unwrap_or(false);
-                let store_root = effective_store.as_deref().unwrap_or(&effective_src);
-                let client = if standalone {
-                    daemon::active_owner(store_root)?
-                } else {
-                    daemon::ensure(&effective_src, store_root)?
-                };
+                let client =
+                    daemon::active_owner(effective_store.as_deref().unwrap_or(&effective_src))?;
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
                         .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
@@ -1085,9 +1073,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 trusted_keys,
                 trusted_cas,
                 max_retries,
-                standalone,
             } = *args;
-            let standalone = standalone || env_flag_enabled("KET_STANDALONE");
             let positional_remote = if remote.is_none() {
                 src_dir
                     .as_ref()
@@ -1138,12 +1124,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     (daily::work_dir(effective_src)?, store, work_dir)
                 };
-                let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
-                let active_client = if standalone {
-                    daemon::active_owner(store_root)?
-                } else {
-                    daemon::ensure(&resolved_src, store_root)?
-                };
+                let client =
+                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
                 bridge::load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
@@ -1158,8 +1140,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     auth.as_ref(),
                     max_retries,
                 )?;
-                if let Some(ref client) = active_client {
-                    client.sync()?;
+                if let Some(ref client) = client {
+                    if let Err(err) = client.sync() {
+                        eprintln!("warning: active daemon refresh failed: {err}");
+                    }
                 }
                 let lens_sync = if let Some(ref lens_dir) = resolved_lens {
                     let (registry, graph, frontier) = ws.with_snapshot(|ws| {
@@ -1251,12 +1235,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         (root, w, store)
                     }
                 };
-                let store_root = resolved_store.as_deref().unwrap_or(&resolved_src);
-                let client = if standalone {
-                    daemon::active_owner(store_root)?
-                } else {
-                    daemon::ensure(&resolved_src, store_root)?
-                };
+                let client =
+                    daemon::active_owner(resolved_store.as_deref().unwrap_or(&resolved_src))?;
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;

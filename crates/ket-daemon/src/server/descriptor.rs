@@ -145,9 +145,15 @@ impl DaemonClient {
             .get(format!("{}/api/daemon/ping", self.addr()))
             .header("Authorization", format!("Bearer {}", self.0.token))
             .call()
-            .map_err(|e| format!("Daemon unavailable: {e}"))?;
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(503) => "Daemon is shutting down".to_string(),
+                other => format!("Daemon unavailable: {other}"),
+            })?;
         if response.status() != 204 {
-            return Err("Unexpected daemon ping response".into());
+            return Err(format!(
+                "Unexpected daemon ping response ({})",
+                response.status()
+            ));
         }
         Ok(())
     }

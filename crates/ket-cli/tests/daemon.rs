@@ -88,7 +88,7 @@ fn concurrent_clients_reuse_private_registration_and_idle_after_disconnect() {
     fs::write(&path, "stale").unwrap();
     let children: Vec<_> = (0..4)
         .map(|_| {
-            repo.command(&["watch", "--once"])
+            repo.command(&["daemon", "ui"])
                 .env("KET_DAEMON_IDLE_TIMEOUT_SECS", "2")
                 .spawn()
                 .unwrap()
@@ -123,10 +123,17 @@ fn concurrent_clients_reuse_private_registration_and_idle_after_disconnect() {
 }
 
 #[test]
-fn land_starts_daemon_and_control_endpoints_fail_closed() {
+fn standalone_land_does_not_start_daemon_and_explicit_daemon_controls_fail_closed() {
     let repo = Repo::new();
     fs::write(repo.root.join("price.py"), "def price():\n    return 2\n").unwrap();
     repo.ok(&["land"]);
+    assert!(!repo.root.join(".ket/daemon.json").exists());
+    assert!(!repo.root.join(".ket/daemon.lock").exists());
+    assert!(!repo.root.join(".ket/daemon.start.lock").exists());
+    assert!(!repo.root.join(".ket/daemon.log").exists());
+    assert!(repo.ok(&["daemon", "status"]).contains("Stopped"));
+
+    repo.ok(&["daemon", "start"]);
     let desc = repo.descriptor();
     let addr = desc["addr"].as_str().unwrap();
     let token = desc["token"].as_str().unwrap();
@@ -296,6 +303,8 @@ fn default_sync_uses_filesystem_origin_and_preserves_pending_changes() {
     );
     repo.ok(&["sync", "--remote", "origin"]);
     repo.ok(&["land"]);
+    assert!(!repo.root.join(".ket/daemon.json").exists());
+    assert!(!repo.root.join(".ket/daemon.lock").exists());
     assert!(repo.ok(&["remote", "list"]).contains("origin"));
 }
 

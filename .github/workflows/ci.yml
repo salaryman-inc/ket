@@ -354,6 +354,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --profile ci --locked --no-fail-fast \
+            --test standalone_cli \
             -p ket-lang --test sandbox --test path_safety --test filesystem \
             -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants \
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test access --test maintenance --test packaging_and_ci
@@ -618,6 +619,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cargo nextest run --profile ci --locked --no-fail-fast `
+            --test standalone_cli `
             -p ket-lang --test sandbox --test path_safety --test filesystem `
             -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants `
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test access --test maintenance --test packaging_and_ci

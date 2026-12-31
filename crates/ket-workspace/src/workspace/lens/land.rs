@@ -2487,7 +2487,13 @@ pub fn land_human_lens_with_transport(
                 }
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
 
-                if let Some(job) = server.prepare_speculative_lens_locked_with_options(&patch, cert.as_ref(), options.fresh) {
+                let mut already_committed = false;
+                let job = server.prepare_speculative_lens_locked_with_options(
+                    &patch,
+                    cert.as_ref(),
+                    options.fresh,
+                );
+                let submitted = if let Some(job) = job {
                     drop(lock);
                     let preverified = job.execute();
 
@@ -2503,6 +2509,7 @@ pub fn land_human_lens_with_transport(
                             patch_id, frontier, ..
                         } => {
                             reconciled_any = true;
+                            already_committed = true;
                             Ok(LensPatchOutcome::Landed { patch_id, frontier })
                         }
                         SubmissionState::Superposition {
@@ -2511,6 +2518,7 @@ pub fn land_human_lens_with_transport(
                             frontier,
                         } => {
                             reconciled_any = true;
+                            already_committed = true;
                             let sups = server
                                 .repo
                                 .active_superpositions
@@ -2536,46 +2544,35 @@ pub fn land_human_lens_with_transport(
                                 break;
                             }
                             server.disk_revision.set(None);
-                            let commit_res =
-                                server.with_preverified_results(preverified.results, |ws| {
-                                    ws.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
-                                });
-                            if matches!(
-                                &commit_res,
-                                Ok(outcome)
-                                    if !matches!(
-                                        outcome,
-                                        LensPatchOutcome::NoOp { .. }
-                                            | LensPatchOutcome::VerificationFailed { .. }
-                                            | LensPatchOutcome::CausalConflict { .. }
-                                            | LensPatchOutcome::StructuralConflict { .. }
-                                    )
-                            ) {
-                                server.persist_metadata()?;
-                                server.persist_checkpoint()?;
-                            }
-                            commit_res
+                            server.with_preverified_results(preverified.results, |ws| {
+                                ws.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                            })
                         }
                     }
                 } else {
                     server.disk_revision.set(None);
-                    let res = server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh);
-                    if matches!(
-                        &res,
-                        Ok(outcome)
-                            if !matches!(
-                                outcome,
-                                LensPatchOutcome::NoOp { .. }
-                                    | LensPatchOutcome::VerificationFailed { .. }
-                                    | LensPatchOutcome::CausalConflict { .. }
-                                    | LensPatchOutcome::StructuralConflict { .. }
-                            )
-                    ) {
-                        server.persist_metadata()?;
-                        server.persist_checkpoint()?;
+                    server.submit_lens_patch_with_options(patch, cert.as_ref(), options.fresh)
+                };
+                if !already_committed && matches!(
+                    &submitted,
+                    Ok(outcome) if !matches!(
+                        outcome,
+                        LensPatchOutcome::NoOp { .. }
+                            | LensPatchOutcome::VerificationFailed { .. }
+                            | LensPatchOutcome::CausalConflict { .. }
+                            | LensPatchOutcome::StructuralConflict { .. }
+                    )
+                ) {
+                    let job = server.reconcile(false)?;
+                    server.persist_metadata()?;
+                    server.persist_checkpoint()?;
+                    if job.is_some() {
+                        drop(lock);
+                        server.run_decisions(job)?;
+                        lock = server.lock_current()?;
                     }
-                    res
                 }
+                submitted
             };
 
             match result {

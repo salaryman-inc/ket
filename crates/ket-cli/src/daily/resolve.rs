@@ -5,7 +5,6 @@ use ket_core::{
     GraphOp, NodeKind, SuperpositionNode, SuperpositionVariant,
 };
 use ket_crypto::sign_patch;
-use ket_daemon::server::DaemonClient;
 use ket_daemon::{refresh_lens_after_resolve, KetWorkspaceServer, LocalLensManifest};
 use ket_lang::LanguageBindRequest;
 use serde_json::{json, Value};
@@ -716,7 +715,7 @@ pub(super) fn run(
     let expected: Vec<_> = sup_cloned.variants.iter().map(|v| v.patch_id.clone()).collect();
     let node_id = sup_cloned.node_id;
     *ws = latest;
-    let daemon = DaemonClient::discover(&ws.store_root)?;
+    let daemon = crate::daemon::active_owner(&ws.store_root)?;
     let mut correlation = args.correlation.parse()?;
     if let Some(lens) = lens_hint {
         correlation = lens.manifest.patch_correlation(correlation)?;

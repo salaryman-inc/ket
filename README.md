@@ -120,7 +120,7 @@ Clone verifies the signed inventory and history, records `origin`, and projects 
 
 ### Manage the workspace daemon and origin
 
-In an initialized workspace, `ket land`, `ket sync`, `ket watch`, `ket lens spawn` and `ket agent-proxy` discover or start one daemon per store. From the workspace or a bound lens, use these commands.
+Ordinary commands (`ket land`, `ket sync`, `ket lens spawn`, `ket watch`) run standalone in-process by default without starting a background daemon, and release resources on completion. When a daemon is already running for the store, CLI commands automatically respect it and fail safely during startup or shutdown transitions. Start a local daemon explicitly when you want shared HTTP/MCP access, origin `/events` advisories, or the Web Review UI (`ket agent-proxy` without `--daemon` and `ket daemon ui` also start one on demand). From the workspace or a bound lens, use these commands.
 
 ```sh
 ket daemon status
@@ -130,7 +130,7 @@ ket daemon stop
 ket daemon start --profile agent --idle-timeout-secs 900
 ```
 
-`ui` starts the daemon if needed and prints a private URL with the bearer token in its fragment. Keep the link out of logs and chat. `logs` prints the latest background session from `.ket/daemon.log`. Background daemons exit after 20 idle minutes. Active requests and SSE streams, including MCP streams, keep them alive. Set `KET_DAEMON_IDLE_TIMEOUT_SECS` for automatic starts. Use `--idle-timeout-secs 0` or `--foreground` to disable idle shutdown.
+`ui` starts the daemon if needed and prints a private URL with the bearer token in its fragment. Keep the link out of logs and chat. `logs` prints the latest background session from `.ket/daemon.log`. Background daemons exit after 20 idle minutes. Active requests and SSE streams, including MCP streams, keep them alive. Set `KET_DAEMON_IDLE_TIMEOUT_SECS` for managed starts. Use `--idle-timeout-secs 0` or `--foreground` to disable idle shutdown.
 
 ```sh
 ket remote add origin https://ket.example.com/v1/repos/acme/app

@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use win_custody::Launch as Command;
 
+const OWNER_TRANSITION_GRACE: Duration = Duration::from_millis(250);
+
+/// Ordinary CLI commands run standalone by default and respect an active daemon
+/// when one is already running. Start a daemon explicitly for shared HTTP/MCP
+/// access, live SSE updates, or the local Web Review UI.
 #[derive(clap::Args)]
 pub(super) struct Options {
     #[command(subcommand)]
@@ -17,13 +22,13 @@ pub(super) struct Options {
 
 #[derive(clap::Subcommand)]
 enum Action {
-    /// Start a detached loopback daemon, or serve in this terminal
+    /// Explicitly start a detached loopback daemon, or serve in this terminal
     Start(Box<Start>),
     /// Stop the registered daemon
     Stop,
     /// Show the listening address without credentials
     Status,
-    /// Print a private authenticated Web Review link
+    /// Start the local daemon if needed and print a private authenticated Web Review link
     Ui,
     /// Print the most recent background daemon log
     Logs,
@@ -66,8 +71,6 @@ struct Start {
     #[arg(long)]
     unsafe_unsandboxed_witnesses: bool,
 }
-
-const OWNER_TRANSITION_GRACE: Duration = Duration::from_millis(250);
 
 fn context() -> Result<(PathBuf, PathBuf), String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -135,13 +138,6 @@ pub(super) fn active_owner(root: &Path) -> Result<Option<DaemonClient>, String> 
         )
     })?;
     Ok(Some(client))
-}
-
-pub(super) fn ensure(src: &Path, root: &Path) -> Result<Option<DaemonClient>, String> {
-    if !root.join(".ket/config.json").is_file() {
-        return DaemonClient::discover(root);
-    }
-    background(src, root, None).map(Some)
 }
 
 /// Windows must inherit only the log and null handles. Inheriting the caller's

@@ -57,7 +57,6 @@ impl Fixture {
     fn ket_cmd(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ket"));
         cmd.env("KET_HOME", &self.home)
-            .env("KET_STANDALONE", "1")
             .env_remove("KET_SIGNING_KEY")
             .env_remove("KET_DAEMON_ADDR")
             .env_remove("KET_DAEMON_TOKEN");
@@ -124,7 +123,7 @@ fn standalone_two_process_disjoint_lands_verify_concurrently_without_daemon_or_l
 
     let child_a = fx
         .ket_cmd()
-        .args(["land", "--standalone", "--json"])
+        .args(["land", "--json"])
         .arg(lens_a.path())
         .arg("--src")
         .arg(&fx.root)
@@ -134,7 +133,7 @@ fn standalone_two_process_disjoint_lands_verify_concurrently_without_daemon_or_l
         .unwrap();
     let child_b = fx
         .ket_cmd()
-        .args(["land", "--standalone", "--json"])
+        .args(["land", "--json"])
         .arg(lens_b.path())
         .arg("--src")
         .arg(&fx.root)
@@ -305,7 +304,7 @@ fn standalone_concurrent_incompatible_updates_surface_superposition_causal_and_s
         barrier.lock().unwrap();
         let ca = fx
             .ket_cmd()
-            .args(["land", "--standalone", "--json"])
+            .args(["land", "--json"])
             .arg(lens_a.path())
             .arg("--src")
             .arg(&fx.root)
@@ -315,7 +314,7 @@ fn standalone_concurrent_incompatible_updates_surface_superposition_causal_and_s
             .unwrap();
         let cb = fx
             .ket_cmd()
-            .args(["land", "--standalone", "--json"])
+            .args(["land", "--json"])
             .arg(lens_b.path())
             .arg("--src")
             .arg(&fx.root)
@@ -800,7 +799,7 @@ fn gc_and_sync_prevent_lost_updates_during_concurrent_standalone_lands() {
         fs::write(lens_shared.path().join("b.py"), "def b():\n    return 6\n").unwrap();
         let c_land = fx
             .ket_cmd()
-            .args(["land", "--standalone", "--json"])
+            .args(["land", "--json"])
             .arg(lens_shared.path())
             .arg("--src")
             .arg(&fx.root)
@@ -810,7 +809,7 @@ fn gc_and_sync_prevent_lost_updates_during_concurrent_standalone_lands() {
             .unwrap();
         let c_sync = fx
             .ket_cmd()
-            .args(["sync", "--standalone", "--local"])
+            .args(["sync", "--local"])
             .arg(&fx.root)
             .arg(lens_shared.path())
             .stdout(Stdio::piped())
@@ -857,7 +856,6 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
             .ket_cmd()
             .args([
                 "land",
-                "--standalone",
                 "--operation-id",
                 "op-killed-before-pub",
                 "--json",
@@ -887,7 +885,6 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
             .ket_cmd()
             .args([
                 "land",
-                "--standalone",
                 "--operation-id",
                 "op-killed-before-pub",
                 "--json",
@@ -929,7 +926,6 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
             .ket_cmd()
             .args([
                 "land",
-                "--standalone",
                 "--operation-id",
                 "op-after-pub-001",
                 "--json",
@@ -990,7 +986,7 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
 
         let recovered_retry = fx
             .ket_cmd()
-            .args(["land", "--standalone", "--json"])
+            .args(["land", "--json"])
             .arg(lens.path())
             .arg("--src")
             .arg(&fx.root)
@@ -1052,7 +1048,7 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
 
         let after_compact_retry = fx
             .ket_cmd()
-            .args(["land", "--standalone", "--json"])
+            .args(["land", "--json"])
             .arg(lens.path())
             .arg("--src")
             .arg(&fx.root)
@@ -1069,7 +1065,6 @@ fn uncertain_submissions_identifiable_and_idempotent_across_crash_before_during_
             .ket_cmd()
             .args([
                 "land",
-                "--standalone",
                 "--operation-id",
                 "op-after-pub-001",
                 "--json",
@@ -1171,7 +1166,7 @@ fn standalone_call_tool_ket_land_surfaces_contention_when_retries_exhausted() {
 }
 
 #[test]
-fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transitions() {
+fn standalone_default_respects_active_daemon_owner_and_fails_closed_on_owner_transitions() {
     let fx = Fixture::new(&[("owned.py", "def owned():\n    return 1\n")]);
     let ws = fx.open().unwrap();
     let lens_a = tempfile::tempdir().unwrap();
@@ -1189,7 +1184,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
     .unwrap();
     let land_out = fx
         .ket_cmd()
-        .args(["land", "--standalone", "--json"])
+        .args(["land", "--json"])
         .arg(lens_a.path())
         .arg("--src")
         .arg(&fx.root)
@@ -1207,7 +1202,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
 
     let sync_out = fx
         .ket_cmd()
-        .args(["sync", "--standalone", "--local", "--json"])
+        .args(["sync", "--local", "--json"])
         .arg(&fx.root)
         .arg(lens_b.path())
         .output()
@@ -1223,7 +1218,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
     let remote_dir = tempfile::tempdir().unwrap();
     let remote_sync_out = fx
         .ket_cmd()
-        .args(["sync", "--standalone", "--json", "--remote"])
+        .args(["sync", "--json", "--remote"])
         .arg(remote_dir.path())
         .arg(&fx.root)
         .output()
@@ -1257,7 +1252,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
 
     let blocked_land = fx
         .ket_cmd()
-        .args(["land", "--standalone", "--json"])
+        .args(["land", "--json"])
         .arg(lens_a.path())
         .arg("--src")
         .arg(&fx.root)
@@ -1271,7 +1266,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
 
     let blocked_sync = fx
         .ket_cmd()
-        .args(["sync", "--standalone", "--local", "--json"])
+        .args(["sync", "--local", "--json"])
         .arg(&fx.root)
         .arg(lens_b.path())
         .output()
@@ -1294,7 +1289,7 @@ fn standalone_flag_respects_active_daemon_owner_and_fails_closed_on_owner_transi
     start_lock.lock().unwrap();
     let starting_land = fx
         .ket_cmd()
-        .args(["land", "--standalone", "--json"])
+        .args(["land", "--json"])
         .arg(lens_a.path())
         .arg("--src")
         .arg(&fx.root)
