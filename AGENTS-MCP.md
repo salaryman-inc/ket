@@ -1,6 +1,6 @@
 # Connecting coding agents to Ket
 
-From an initialized workspace, `ket agent-proxy --cert <cert> --key <key>` starts or discovers the shared daemon. Omit `--daemon` for automatic discovery. The examples below pin a port and profile explicitly. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` as a stdio server. The proxy connects to the daemon and signs edits locally.
+From an initialized workspace, `ket agent-proxy --cert <cert> --key <key>` runs a **foreground stdio MCP session directly in-process** with warm session-local caches, scoped local signing, read tracking, cancellation, recoverable drafts, and clean exit on EOF — **without starting an HTTP daemon or opening any background listener**. When an explicit daemon is already running (e.g. `ket daemon start`), `--backend auto` (the default for `ket agent-proxy`) delegates to that active owner; pass `--backend embedded` to stay strictly in-process, `--backend service` to require an active daemon, or `--daemon http://127.0.0.1:4173` to pin an explicit loopback daemon. A second foreground client also runs in-process without causing live daemon promotion. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` (or `ket serve . --profile agent --cert <cert> --key <key>`) as a stdio server.
 
 ## Provision a client
 
@@ -10,29 +10,51 @@ From an initialized workspace, generate the key on the agent's machine. Store it
 ket actor keygen alice --key "$HOME/alice.key" --public-out "$HOME/alice.pub"
 ```
 
-The workspace operator (or an orchestrator agent granted `--can-issue-certs`) issues the certificate and starts the daemon. Replace `pricing` with the module the agent can edit. See [Keys and access](ACCESS.md) for delegating approval, proposal, sync, or sub-delegated certificate capabilities to specialized reviewer, release, or orchestrator agents.
+The workspace operator (or an orchestrator agent granted `--can-issue-certs`) issues the certificate. Replace `pricing` with the module the agent can edit. See [Keys and access](ACCESS.md) for delegating approval, proposal, sync, or sub-delegated certificate capabilities to specialized reviewer, release, or orchestrator agents.
 
 ```sh
 ket cert issue alice --public-key "$HOME/alice.pub" --out "$HOME/alice.cert" \
   --allowed-modules pricing --allowed-tracks dev --ttl 3600
-ket daemon start . --profile agent --port 4173
 ```
 
-Give the agent the signed certificate. Run the proxy from the workspace root or provide the matching bearer token via `KET_DAEMON_TOKEN` in its environment. Keep that token private. The proxy accepts a numeric IPv4 loopback origin, ignores ambient HTTP proxies and disables redirects.
+### Foreground stdio (no daemon or HTTP listener)
+
+Run directly against the initialized workspace with no installed service or background listener:
 
 ```sh
+ket agent-proxy --profile agent --cert "$HOME/alice.cert" --key "$HOME/alice.key"
+```
+
+Equivalent direct `ket serve` invocation with local signing:
+
+```sh
+ket serve . --profile agent --cert "$HOME/alice.cert" --key "$HOME/alice.key"
+```
+
+### Optional explicit daemon delegation
+
+Start a shared daemon explicitly only when you want shared HTTP `/mcp`, Web Review UI, or origin SSE subscriptions:
+
+```sh
+ket daemon start . --profile agent --port 4173
 ket agent-proxy --daemon http://127.0.0.1:4173 \
   --cert "$HOME/alice.cert" --key "$HOME/alice.key"
 ```
 
-For hosts that use a JSON server configuration, set the working directory or token as above and supply absolute file paths.
+When connecting to an explicit daemon, run the proxy from the workspace root or provide the matching bearer token via `KET_DAEMON_TOKEN` in its environment. Keep that token private. The proxy accepts a numeric IPv4 loopback origin, ignores ambient HTTP proxies and disables redirects. Use `--backend <embedded|auto|service>` (or `KET_SERVICE_MODE`) to control delegation:
+
+- `embedded` (aliases `foreground`, `standalone`): always run in-process foreground stdio; never probe or connect to a daemon. Default for `ket serve`.
+- `auto`: delegate to an already-running healthy daemon if one exists, otherwise run in-process foreground stdio without implicit HTTP startup or live promotion. Default for `ket agent-proxy`.
+- `service` (alias `daemon`): require an already-running daemon and fail closed if none is active.
+
+For hosts that use a JSON server configuration (foreground zero-HTTP default), set the working directory to the workspace root and supply absolute file paths:
 
 ```json
 {
   "mcpServers": {
     "ket": {
       "command": "ket",
-      "args": ["agent-proxy", "--daemon", "http://127.0.0.1:4173",
+      "args": ["agent-proxy", "--profile", "agent",
                "--cert", "/home/alice/alice.cert", "--key", "/home/alice/alice.key"]
     }
   }
@@ -86,6 +108,11 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 | `ket://track/{track}` | Track-scoped state, proposals, and push notifications for that Track |
 | `ket://releases` | Signed release summaries and withdrawal status. Use `ket_releases` with an optional `label` for inspection. |
 | `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
+| `ket://drafts` | Recoverable session drafts (`prepared`, `in_flight`, `checked`, `failed`, `cancelled`, `interrupted`) with credential redaction, actor/policy scoping, and `operationId` commit reconciliation (`alreadyCommitted`, `committedPatchId`) |
+
+### Session teardown and recoverable drafts
+
+When a foreground stdio session reaches EOF, encounters a broken pipe, or is killed (`SIGKILL`), Ket releases session-local caches and language workers immediately, escalates any unresolved superpositions owned by that session on clean disconnect, and preserves uncommitted or failed edit/check drafts under private `.ket/mcp-drafts/` files (`0600` on Unix / current-user ACL on Windows, credentials and signatures stripped). On reconnect, read `ket://drafts` to inspect recoverable edit payloads and verify whether an interrupted `operationId` already landed before retrying. Cleanly landed edits retire their drafts automatically.
 
 To resume after missed updates without reloading the repository on every event, subscribe to a scoped URI (`ket://goal/{goalId}`, `ket://track/{track}`, or `ket://symbol/{symbol}`) and call `ket_changes` with your last event `sinceCursor` and semantic `sinceFrontier` / `sinceMerkleRoot`. Event cursors advance on both Frontier changes and non-Frontier verification/Proposal updates (`frontierChanged: false`). On lag, reconnect gaps, cursor expiry, excision, incompatible history, or permission changes, `ket_changes` sets `stale: true` and `resetRequired: true`; reconcile to a fresh authorized snapshot with `includeSnapshot: true`. See [Resumable scoped subscriptions](docs/resumable-subscriptions.md) and the zero-poll headless example in [examples/resumable-scoped-watcher](examples/resumable-scoped-watcher/README.md).
 

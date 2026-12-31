@@ -26,7 +26,7 @@ use ket_daemon::server::DaemonClient;
 use ket_daemon::workspace::{dry_check_human_lens, land_human_lens_with_options, LensLandOptions};
 use ket_daemon::{
     export_frontier_to_git_with_options, init_ket_workspace_with_options, open_human_lens,
-    register_lens, serve_stdio, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
+    register_lens, sync_human_lens, GitExportOptions, InitKeyMode, KetHttpDaemon,
     KetWorkspaceServer, LensLandStatus, LensRegistryEntry, McpProfile, TracksConfig,
 };
 use ket_lang::{create_default_language_registry, unsafe_unsandboxed_env_enabled, SandboxPolicy};
@@ -247,19 +247,6 @@ struct OpenArgs {
 }
 
 #[derive(clap::Args)]
-struct ServeArgs {
-    src_dir: PathBuf,
-    #[arg(long, default_value = "full")]
-    profile: String,
-    /// Optional total evictable workspace cache byte budget (e.g. `16MiB` or `4194304`)
-    #[arg(long)]
-    cache_budget_bytes: Option<String>,
-    /// Allow witnesses to execute without full OS-level isolation if host primitives are unavailable
-    #[arg(long)]
-    unsafe_unsandboxed_witnesses: bool,
-}
-
-#[derive(clap::Args)]
 struct DeriveArgs {
     sidecar: String,
 }
@@ -347,9 +334,9 @@ enum Commands {
     Runner(Box<runner::Runner>),
     /// Manage hosted `ket-server` orgs, repos, actors, policies, tokens, and release trust roots
     Server(Box<server::ServerCommand>),
-    /// Run JSON-RPC 2.0 MCP server over stdio
-    Serve(Box<ServeArgs>),
-    /// Connect a stdio MCP host to a loopback daemon and sign edits locally
+    /// Run foreground JSON-RPC 2.0 MCP server over stdio (optional local signing or backend delegation)
+    Serve(Box<agent_proxy::ServeOptions>),
+    /// Run a locally signed stdio MCP session (in-process by default, or delegated to an active daemon)
     AgentProxy(Box<agent_proxy::Options>),
     /// Sign a base64-encoded canonical payload locally with an ML-DSA-87 private key
     Sign(Box<SignArgs>),
@@ -574,6 +561,7 @@ fn run(cli: Cli) -> Result<(), String> {
     if !matches!(
         cli.command,
         Commands::Serve(_)
+            | Commands::AgentProxy(_)
             | Commands::Daemon(_)
             | Commands::ProbeWorker { .. }
             | Commands::Scan { .. }
@@ -1415,28 +1403,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Runner(r) => return r.run(),
         Commands::Provenance { action } => return provenance::run(*action),
         Commands::Secret { action } => return secret::run(*action),
-        Commands::Serve(args) => {
-            ket_core::startup_profile_mark_epoch();
-            let ServeArgs {
-                src_dir,
-                profile,
-                cache_budget_bytes,
-                unsafe_unsandboxed_witnesses,
-            } = *args;
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(&profile))?
-                .with_unsafe_unsandboxed_witnesses(
-                    unsafe_unsandboxed_witnesses || unsafe_unsandboxed_env_enabled(),
-                );
-            if let Some(raw_budget) = cache_budget_bytes {
-                let bytes = ket_core::parse_byte_size_str(&raw_budget)
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| format!("Invalid --cache-budget-bytes value '{raw_budget}'"))?;
-                ws.set_cache_budgets(ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(
-                    bytes,
-                ));
-            }
-            serve_stdio(&mut ws)?;
-        }
+        Commands::Serve(options) => return options.run(),
         Commands::Daemon(options) => return options.run(),
         Commands::Lease(options) => return options.run(),
         Commands::Remote(options) => return options.run(),
