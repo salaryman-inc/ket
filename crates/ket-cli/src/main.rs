@@ -993,6 +993,7 @@ fn land_via_active_daemon(
         structural_conflicts,
         verification_failures,
         candidate: prepared.candidate,
+        evidence: None,
     })
 }
 
