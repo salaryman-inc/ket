@@ -45,6 +45,18 @@ pub const DEFAULT_CARGO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default per-request timeout for sandboxed warm compiler workers.
 pub const DEFAULT_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+static PROCESS_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Signal all in-flight sandboxed witnesses and workers to terminate promptly.
+pub fn request_cancel() {
+    PROCESS_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` after [`request_cancel`] has been invoked in this process.
+pub fn is_cancelled() -> bool {
+    PROCESS_CANCELLED.load(Ordering::SeqCst)
+}
+
 /// Default maximum committed memory per witness process/job (1 GiB).
 pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -349,7 +361,7 @@ impl CancelFlag {
 
     /// Returns `true` when cancellation has been signaled.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        is_cancelled() || self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -537,7 +549,7 @@ impl SandboxPolicy {
 
     /// Returns `true` when cooperative cancellation has been requested on this policy.
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
+        is_cancelled() || self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
     }
 
     /// Return a copy of this policy with additional secret byte sequences to scrub from diagnostics.
@@ -1071,28 +1083,40 @@ impl SandboxedChild {
     /// On timeout, terminates the sandboxed worker process tree immediately so no wedged
     /// child can leak or hold workspace locks.
     pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<String, String> {
-        match self.stdout_rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => {
-                if line.is_empty() {
-                    Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
-                } else {
-                    #[cfg(target_os = "linux")]
-                    {
-                        self.received_stdout = true;
-                    }
-                    Ok(line)
-                }
-            }
-            Ok(Err(e)) => Err(format!("sandboxed worker read failed: {e}")),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let start = std::time::Instant::now();
+        loop {
+            if is_cancelled() {
                 self.kill();
-                Err(format!(
+                return Err("Command cancelled by signal".into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.kill();
+                return Err(format!(
                     "sandboxed worker timed out after {}ms",
                     timeout.as_millis()
-                ))
+                ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly"))
+            let slice = remaining.min(Duration::from_millis(50));
+            match self.stdout_rx.recv_timeout(slice) {
+                Ok(Ok(line)) => {
+                    return if line.is_empty() {
+                        Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.received_stdout = true;
+                        }
+                        Ok(line)
+                    };
+                }
+                Ok(Err(e)) => return Err(format!("sandboxed worker read failed: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly")
+                    );
+                }
             }
         }
     }
@@ -1769,7 +1793,7 @@ fn run_command_with_limits(
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     mut telemetry: SandboxTelemetry,
 ) -> std::io::Result<WitnessExecOutput> {
-    if cancel.is_some_and(CancelFlag::is_cancelled) {
+    if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
         return Ok(WitnessExecOutput {
             success: false,
             exit_code: None,
@@ -1822,7 +1846,7 @@ fn run_command_with_limits(
         if let Some(st) = child.try_wait()? {
             break Some(st);
         }
-        if cancel.is_some_and(CancelFlag::is_cancelled) {
+        if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
             cancelled = true;
             #[cfg(unix)]
             unix_kill_process_group(child_pid);
@@ -4397,28 +4421,33 @@ mod win_impl {
         let setup_elapsed = setup_start.elapsed();
         let mut timed_out = false;
         let mut cancelled = false;
-        if policy.cancel.is_some() {
-            loop {
-                if policy.is_cancelled() {
-                    cancelled = true;
+        let mut wait_error = None;
+        loop {
+            if policy.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let remaining = policy.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match proc.wait(Some(slice)) {
+                Ok(WaitOutcome::Signaled) => break,
+                Ok(WaitOutcome::TimedOut) => {}
+                Ok(WaitOutcome::Abandoned) => {
+                    wait_error = Some("Wait for sandboxed child was abandoned".to_owned());
                     break;
                 }
-                let remaining = policy.timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    timed_out = true;
-                    break;
-                }
-                let step = remaining.min(Duration::from_millis(25));
-                if proc.wait(Some(step))? != WaitOutcome::TimedOut {
+                Err(error) => {
+                    wait_error = Some(format!("Wait for sandboxed child: {error}"));
                     break;
                 }
             }
-        } else {
-            let outcome = proc.wait(Some(policy.timeout))?;
-            timed_out = outcome == WaitOutcome::TimedOut;
         }
         let wait_elapsed = start.elapsed();
-        let exit_code = if timed_out || cancelled {
+        let exit_code = if timed_out || cancelled || wait_error.is_some() {
             if let Some(ref j) = job {
                 let _ = j.terminate(1);
             } else {
@@ -4440,13 +4469,17 @@ mod win_impl {
         if let Some(writer) = in_writer {
             writer.finish(STDIN_JOIN_TIMEOUT);
         }
-        let drain_timeout = if timed_out || cancelled {
+        let drain_timeout = if timed_out || cancelled || wait_error.is_some() {
             PIPE_DRAIN_AFTER_KILL_TIMEOUT
         } else {
             PIPE_DRAIN_AFTER_EXIT_TIMEOUT
         };
         let out_cap = out_reader.finish(drain_timeout);
         let err_cap = err_reader.finish(drain_timeout);
+
+        if let Some(error) = wait_error {
+            return Err(io::Error::other(error));
+        }
 
         let backend = if use_app_container {
             SandboxBackend::WindowsAppContainerJob
@@ -4675,7 +4708,7 @@ impl ManagedChild {
         cancel: Option<&AtomicBool>,
     ) -> Result<ManagedChildOutput, String> {
         loop {
-            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if is_cancelled() || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 self.terminate_and_reap();
                 return Err("Genesis worker cancelled".into());
             }

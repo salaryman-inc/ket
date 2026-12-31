@@ -353,6 +353,14 @@ fn lock_status(path: &Path) -> String {
     }
     let file = match File::options().read(true).write(true).open(path) {
         Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) && File::open(path).is_ok() =>
+        {
+            return "read-only (inspection mode)".into();
+        }
         Err(e) => return format!("WARN {e}. Check .ket/lock and workspace permissions."),
     };
     match file.try_lock() {

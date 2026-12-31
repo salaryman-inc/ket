@@ -179,14 +179,14 @@ pub use resource_structured::{
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{
-    aggregate_sandbox_telemetry, merge_sandbox_telemetry, probe_sandbox_capabilities,
-    probe_sandbox_capabilities_uncached, run_sandboxed_stdio_with_policy, run_sandboxed_witness,
-    run_sandboxed_witness_with_policy, safe_cargo_mount_paths, spawn_sandboxed_interactive,
-    unsafe_unsandboxed_env_enabled, CancelFlag, SandboxBackend, SandboxCapabilities,
-    SandboxPolicy, SandboxSpawnError, SandboxedChild, WitnessExecOutput, DEFAULT_CARGO_TIMEOUT,
-    DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
-    DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
+    aggregate_sandbox_telemetry, is_cancelled, merge_sandbox_telemetry, probe_sandbox_capabilities,
+    probe_sandbox_capabilities_uncached, request_cancel, run_sandboxed_stdio_with_policy,
+    run_sandboxed_witness, run_sandboxed_witness_with_policy, safe_cargo_mount_paths,
+    spawn_sandboxed_interactive, unsafe_unsandboxed_env_enabled, CancelFlag, SandboxBackend,
+    SandboxCapabilities, SandboxPolicy, SandboxSpawnError, SandboxedChild, WitnessExecOutput,
+    DEFAULT_CARGO_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES,
+    DEFAULT_WITNESS_TIMEOUT, DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
 };
 pub use secrets::{
     evaluate_secret_and_env_witnesses, evaluate_secret_and_env_witnesses_with_context,

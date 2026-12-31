@@ -292,7 +292,17 @@ fn inspect(root: &Path, mut plan: Plan, tip: Option<&Path>) -> Result<String> {
         return Err("Missing .ket store. Run ket init or specify the workspace root.".into());
     }
     exists(&dir.join("lock"))?;
-    let _lock = WorkspaceLock::acquire(&dir)?;
+    let _lock = match WorkspaceLock::acquire(&dir) {
+        Ok(lock) => Some(lock),
+        Err(err)
+            if !plan.repair
+                && !plan.migrate
+                && KetWorkspaceServer::is_readonly_lock_error(&err) =>
+        {
+            None
+        }
+        Err(err) => return Err(err),
+    };
     let summary = inspect_locked(root, &mut plan, tip)?;
     let tip_status = if summary.attested {
         "verified"

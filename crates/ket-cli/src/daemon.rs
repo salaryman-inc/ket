@@ -88,7 +88,7 @@ fn wait_for_start_lock(dir: &Path) -> Result<(), String> {
     if !start_lock.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
     }
-    let file = match File::options().read(true).write(true).open(&start_lock) {
+    let file = match File::open(&start_lock) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("Inspect daemon startup lock: {e}")),
@@ -533,11 +533,6 @@ impl Start {
             .get("origin")
             .filter(|r| !effective_offline && ket_daemon::remote::is_http_remote(&r.url))
             .cloned();
-        let (stop, stopped) = std::sync::mpsc::sync_channel(1);
-        ctrlc::set_handler(move || {
-            let _ = stop.try_send(());
-        })
-        .map_err(|e| e.to_string())?;
         let event_replay_capacity = resolved_cfg
             .value("daemon.eventReplayCapacity")
             .and_then(ket_core::ConfigValue::as_u64)
@@ -559,10 +554,11 @@ impl Start {
             })?;
         }
         println!("ket Rust daemon listening at {}", daemon.addr);
-        while !daemon.should_stop(idle_exit_after) && root.join(".ket/daemon.lock").exists() {
-            if stopped.recv_timeout(Duration::from_millis(100)).is_ok() {
-                break;
-            }
+        while !daemon.should_stop(idle_exit_after)
+            && !crate::cli_contract::is_cancelled()
+            && root.join(".ket/daemon.lock").exists()
+        {
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }

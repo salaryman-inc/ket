@@ -383,11 +383,11 @@ impl Watch {
             if let Some(ref mut server) = state.standalone_server {
                 server.refresh_if_stale()?;
             } else {
-                state.standalone_server = Some(KetWorkspaceServer::new(
-                    src_dir,
-                    store.cloned(),
-                    McpProfile::Full,
-                )?);
+                state.standalone_server = Some(if self.sync {
+                    KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?
+                } else {
+                    KetWorkspaceServer::open_for_inspection(src_dir.to_path_buf(), store.cloned())?
+                });
             }
             let server = state.standalone_server.as_mut().unwrap();
             state.frontier = server.repo.frontier_id();
@@ -555,8 +555,15 @@ impl Watch {
         spawn_sse_listener(store_root.clone(), tx, stop);
 
         let poll_interval = Duration::from_millis(self.interval_ms);
+        let mut last_poll = std::time::Instant::now();
         loop {
-            match rx.recv_timeout(poll_interval) {
+            if cli_contract::is_cancelled() {
+                return Err(cli_contract::CliError::cancelled("Command cancelled by signal")
+                    .into_tagged_string());
+            }
+            let remaining = poll_interval.saturating_sub(last_poll.elapsed());
+            let wait_slice = remaining.min(Duration::from_millis(50));
+            match rx.recv_timeout(wait_slice) {
                 Ok(first) => {
                     let mut force = signal_needs_reload(&first, &state.frontier);
                     while let Ok(next) = rx.try_recv() {
@@ -572,31 +579,28 @@ impl Watch {
                         &mut state,
                         force,
                     )?;
+                    last_poll = std::time::Instant::now();
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let current_daemon = crate::daemon::active_owner(&store_root)?;
-                    self.refresh_and_report(
-                        &src_dir,
-                        &work_dir,
-                        store.as_ref(),
-                        &store_root,
-                        current_daemon.as_ref(),
-                        &mut state,
-                        false,
-                    )?;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    thread::sleep(poll_interval);
-                    let current_daemon = crate::daemon::active_owner(&store_root)?;
-                    self.refresh_and_report(
-                        &src_dir,
-                        &work_dir,
-                        store.as_ref(),
-                        &store_root,
-                        current_daemon.as_ref(),
-                        &mut state,
-                        false,
-                    )?;
+                Err(reason) => {
+                    if cli_contract::is_cancelled() {
+                        return Err(cli_contract::CliError::cancelled("Command cancelled by signal")
+                            .into_tagged_string());
+                    }
+                    if last_poll.elapsed() >= poll_interval {
+                        let current_daemon = crate::daemon::active_owner(&store_root)?;
+                        self.refresh_and_report(
+                            &src_dir,
+                            &work_dir,
+                            store.as_ref(),
+                            &store_root,
+                            current_daemon.as_ref(),
+                            &mut state,
+                            false,
+                        )?;
+                        last_poll = std::time::Instant::now();
+                    } else if reason == mpsc::RecvTimeoutError::Disconnected {
+                        thread::sleep(wait_slice);
+                    }
                 }
             }
         }

@@ -993,7 +993,7 @@ fn inspect_cert_status(
 fn list(args: &ListArgs) -> Result<(), String> {
     let (src_dir, store_opt, _, _) =
         daily::resolve_workspace_context(args.src.clone(), args.store.clone())?;
-    let ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
+    let ws = KetWorkspaceServer::open_for_inspection(src_dir, store_opt)?;
     let registry = load_lens_registry(&ws.store_root)?;
     let now = now_secs();
     let mut rows = Vec::new();

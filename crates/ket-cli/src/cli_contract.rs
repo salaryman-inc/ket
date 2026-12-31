@@ -38,6 +38,28 @@ static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
 static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
+static CLI_CANCELLED: AtomicBool = AtomicBool::new(false);
+static CANCEL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Install the process-wide SIGINT/SIGTERM cancellation handler once per process.
+pub(crate) fn install_cancel_handler() {
+    if CANCEL_HANDLER_INSTALLED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = ctrlc::set_handler(|| {
+        CLI_CANCELLED.store(true, Ordering::SeqCst);
+        ket_lang::request_cancel();
+    });
+}
+
+/// Returns `true` when this CLI process received a cancellation signal (SIGINT/SIGTERM).
+pub(crate) fn is_cancelled() -> bool {
+    CLI_CANCELLED.load(Ordering::SeqCst) || ket_lang::is_cancelled()
+}
+
 static RUNTIME_SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 /// Register a runtime secret (such as a CLI `--token`, `--token-file` value, or `--token-value`)
@@ -232,7 +254,7 @@ fn decorations_disabled_by_env() -> bool {
         || std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"))
 }
 
-/// Stable semantic exit categories and process exit codes (`0..=10`).
+/// Stable semantic exit categories and process exit codes (`0..=10`, `130`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExitCategory {
@@ -247,6 +269,7 @@ pub(crate) enum ExitCategory {
     MissingDependency,
     IntegrityError,
     ResourceLimit,
+    Cancelled,
 }
 
 impl ExitCategory {
@@ -264,6 +287,7 @@ impl ExitCategory {
             Self::MissingDependency => 8,
             Self::IntegrityError => 9,
             Self::ResourceLimit => 10,
+            Self::Cancelled => 130,
         }
     }
 
@@ -281,6 +305,7 @@ impl ExitCategory {
             Self::MissingDependency => "missing_dependency",
             Self::IntegrityError => "integrity_error",
             Self::ResourceLimit => "resource_limit",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -331,6 +356,8 @@ pub(crate) enum ErrorCode {
     IntegrityError,
     #[serde(rename = "E_RESOURCE_LIMIT")]
     ResourceLimit,
+    #[serde(rename = "E_CANCELLED")]
+    Cancelled,
 }
 
 impl ErrorCode {
@@ -350,6 +377,7 @@ impl ErrorCode {
             Self::MissingDependency => "E_MISSING_DEPENDENCY",
             Self::IntegrityError => "E_INTEGRITY_ERROR",
             Self::ResourceLimit => "E_RESOURCE_LIMIT",
+            Self::Cancelled => "E_CANCELLED",
         }
     }
 
@@ -368,6 +396,7 @@ impl ErrorCode {
             Self::MissingDependency => ExitCategory::MissingDependency,
             Self::IntegrityError => ExitCategory::IntegrityError,
             Self::ResourceLimit => ExitCategory::ResourceLimit,
+            Self::Cancelled => ExitCategory::Cancelled,
         }
     }
 
@@ -397,9 +426,12 @@ impl From<WorkspaceErrorCode> for ErrorCode {
     }
 }
 
-impl From<ErrorCode> for WorkspaceErrorCode {
-    fn from(code: ErrorCode) -> Self {
-        match code {
+impl TryFrom<ErrorCode> for WorkspaceErrorCode {
+    type Error = ErrorCode;
+
+    fn try_from(code: ErrorCode) -> Result<Self, Self::Error> {
+        Ok(match code {
+            ErrorCode::Cancelled => return Err(code),
             ErrorCode::General => Self::General,
             ErrorCode::InvalidInvocation => Self::InvalidInvocation,
             ErrorCode::InteractiveRequired => Self::InteractiveRequired,
@@ -413,7 +445,7 @@ impl From<ErrorCode> for WorkspaceErrorCode {
             ErrorCode::MissingDependency => Self::MissingDependency,
             ErrorCode::IntegrityError => Self::IntegrityError,
             ErrorCode::ResourceLimit => Self::ResourceLimit,
-        }
+        })
     }
 }
 
@@ -473,10 +505,6 @@ impl CliError {
         Self::new(ErrorCode::ConfirmationRequired, message)
     }
 
-    pub(crate) fn verification_failed(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::VerificationFailed, message)
-    }
-
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Conflict, message)
     }
@@ -487,6 +515,10 @@ impl CliError {
 
     pub(crate) fn missing_dependency(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::MissingDependency, message)
+    }
+
+    pub(crate) fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Cancelled, message)
     }
 
     pub(crate) fn permission_denied(message: impl Into<String>) -> Self {
@@ -645,6 +677,7 @@ fn decode_tagged_error(raw: &str) -> Option<CliError> {
         "E_MISSING_DEPENDENCY" => ErrorCode::MissingDependency,
         "E_INTEGRITY_ERROR" => ErrorCode::IntegrityError,
         "E_RESOURCE_LIMIT" => ErrorCode::ResourceLimit,
+        "E_CANCELLED" => ErrorCode::Cancelled,
         _ => return None,
     };
     let message = parsed
@@ -945,8 +978,79 @@ pub(crate) fn from_clap_error(err: &clap::Error) -> CliError {
         .with_next_step("Run `ket --help` or `ket <subcommand> --help` to inspect valid flags and automation options.")
 }
 
+/// Classify a failed verification payload (from `ket check` or `ket land`) into its
+/// canonical [`ErrorCode`], distinguishing cancelled commands, missing external tools,
+/// resource limits, and verification/timeout failures.
+pub(crate) fn classify_verification_messages<'a>(
+    messages: impl Iterator<Item = &'a str>,
+) -> ErrorCode {
+    if is_cancelled() {
+        return ErrorCode::Cancelled;
+    }
+    let mut saw_resource_limit = false;
+    let mut saw_missing_dep = false;
+    for raw in messages {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("command cancelled by signal") || lower.contains("cancelled by signal") {
+            return ErrorCode::Cancelled;
+        }
+        if lower.contains("max_bytes") || lower.contains("byte budget") {
+            saw_resource_limit = true;
+        }
+        if is_missing_tool_message(&lower) {
+            saw_missing_dep = true;
+        }
+    }
+    if saw_resource_limit {
+        ErrorCode::ResourceLimit
+    } else if saw_missing_dep {
+        ErrorCode::MissingDependency
+    } else {
+        ErrorCode::VerificationFailed
+    }
+}
+
+fn is_missing_tool_message(lower: &str) -> bool {
+    contains_any(
+        lower,
+        &[
+            "compiler unavailable (fail-closed)",
+            "interpreter unavailable (fail-closed)",
+            "runtime unavailable (fail-closed)",
+            "missing language worker",
+            "unpinned language worker",
+            "os witness sandbox unavailable (fail-closed)",
+            "executable not found",
+            "no runner for",
+            "missing test command",
+        ],
+    ) || (lower.contains("cannot run ")
+        && contains_any(
+            lower,
+            &[
+                "no such file or directory",
+                "program not found",
+                "not found",
+                "cannot find the file",
+                "os error 2",
+                "os error 3",
+            ],
+        ))
+}
+
 fn classify_message(raw: &str) -> ErrorCode {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("cancelled by signal") {
+        return ErrorCode::Cancelled;
+    }
+    if is_missing_tool_message(&lower) {
+        return ErrorCode::MissingDependency;
+    }
     ErrorCode::from(classify_legacy_message(raw))
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 fn default_next_steps(code: ErrorCode, message: &str) -> Vec<String> {
@@ -1015,6 +1119,9 @@ fn default_next_steps(code: ErrorCode, message: &str) -> Vec<String> {
         ],
         ErrorCode::ResourceLimit => vec![
             "Inspect workspace sizes/locks with `ket doctor` or `ket gc --dry-run`, or adjust configured limits.".into(),
+        ],
+        ErrorCode::Cancelled => vec![
+            "Command was cancelled by signal; run `ket status` or `ket fsck` to confirm workspace state before retrying.".into(),
         ],
         ErrorCode::General => vec!["Run `ket doctor` to inspect workspace health.".into()],
     }
@@ -1218,7 +1325,7 @@ mod tests {
                 ExitCategory::from(ws_code.category()),
                 expected_code.category()
             );
-            assert_eq!(WorkspaceErrorCode::from(expected_code), ws_code);
+            assert_eq!(WorkspaceErrorCode::try_from(expected_code), Ok(ws_code));
         }
     }
 }
