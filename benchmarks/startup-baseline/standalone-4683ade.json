@@ -4,7 +4,7 @@
   "reference_latency": false,
   "environment": {
     "baseline_kind": "standalone-default",
-    "git_commit": "74da781",
+    "git_commit": "4683ade+397",
     "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
     "cpu": "AMD Ryzen 7 8845HS w/ Radeon 780M Graphics",
     "ram_gib": 58.7,
@@ -16,7 +16,7 @@
       "ket-lang-svelte": "87cd6545990df4088aabe902eb098420b99094f4d1f48b9f4276361fc6214aaa16e0c5952122cf7427318a95f4a974f256d3c5675f9fecb2ce5369c6fc09adfe",
       "ket-lang-ts": "77b3b3c194d5c1109127a15589cd21b1f6c9d3d8715366b44f2df923a64697f821b2b1471246df269459c01213f17164b609cb2e698ac7fedd75105c85f91362"
     },
-    "notes": "Standalone-default baseline on main 4683ade plus this PR's #397 tracing and lens-manifest loader fix (measured at 74da781), release build with pinned workers (ket-lang-python, ket-lang-ts, ket-lang-svelte, ket-lang-rust) on Linux x86_64. tsc is not installed on this host. Same host, harness and fixtures as PRE-CHANGE-c57dd8f.md. All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware)."
+    "notes": "Snapshot taken on main 4683ade plus this PR's #397 tracing and lens-manifest loader fix, before #400/#449 (single-owner daemon execution) landed; release build with pinned workers (ket-lang-python, ket-lang-ts, ket-lang-svelte, ket-lang-rust) on Linux x86_64. tsc is not installed on this host. Same host, harness and fixtures as PRE-CHANGE-c57dd8f.md. All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware)."
   },
   "fixtures": {
     "small": {

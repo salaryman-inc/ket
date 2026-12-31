@@ -166,6 +166,11 @@ class StartupBaselineTests(unittest.TestCase):
         validate_bundle(bundle)
         self.assertEqual(render(bundle) + "\n", baseline_md.read_text())
 
+    def test_committed_standalone_snapshot_matches_report(self):
+        bundle = json.loads((HERE / "standalone-4683ade.json").read_text())
+        validate_bundle(bundle)
+        self.assertEqual(render(bundle) + "\n", (HERE / "STANDALONE-4683ade.md").read_text())
+
     def test_committed_baseline_matches_report(self):
         baseline_json = HERE / "baseline.json"
         baseline_md = HERE / "BASELINE.md"

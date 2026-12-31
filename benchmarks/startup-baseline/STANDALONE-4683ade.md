@@ -4,11 +4,11 @@ Standalone-default baseline only — no new latency or memory limits are propose
 
 ## Environment
 
-- **Baseline commit:** `74da781`
+- **Baseline commit:** `4683ade+397`
 - **Host:** Linux-7.0.0-56-generic-x86_64-with-glibc2.43 · AMD Ryzen 7 8845HS w/ Radeon 780M Graphics · 58.7 GiB RAM
 - **Compiler:** `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - **Reference latency hardware:** `false (observational only)`
-- **Notes:** Standalone-default baseline on main 4683ade plus this PR's #397 tracing and lens-manifest loader fix (measured at 74da781), release build with pinned workers (ket-lang-python, ket-lang-ts, ket-lang-svelte, ket-lang-rust) on Linux x86_64. tsc is not installed on this host. Same host, harness and fixtures as PRE-CHANGE-c57dd8f.md. All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
+- **Notes:** Snapshot taken on main 4683ade plus this PR's #397 tracing and lens-manifest loader fix, before #400/#449 (single-owner daemon execution) landed; release build with pinned workers (ket-lang-python, ket-lang-ts, ket-lang-svelte, ket-lang-rust) on Linux x86_64. tsc is not installed on this host. Same host, harness and fixtures as PRE-CHANGE-c57dd8f.md. All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
 
 ## Fixture: `small` (8 files)
 
