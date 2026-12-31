@@ -305,7 +305,7 @@ impl ExternalPluginAdapter {
         }
     }
 
-    fn stage(&self) -> Result<(tempfile::TempDir, String, Vec<String>), String> {
+    fn stage(&self) -> Result<(tempfile::TempDir, PathBuf, String, Vec<String>), String> {
         let verified_bytes = self.verify_and_read_plugin_bytes()?;
         let scratch = tempfile::tempdir()
             .map_err(|e| format!("Failed to create plugin sandbox scratch dir: {e}"))?;
@@ -314,21 +314,11 @@ impl ExternalPluginAdapter {
             .and_then(|n| n.to_str())
             .unwrap_or("plugin_entry");
         let staged_entry = scratch.path().join(orig_name);
-        fs::write(&staged_entry, &verified_bytes)
+        crate::sandbox::write_staged_executable(&staged_entry, &verified_bytes, 0o700)
             .map_err(|e| format!("Failed to stage verified plugin entry: {e}"))?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&staged_entry)
-                .map_err(|e| e.to_string())?
-                .permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(&staged_entry, perms).map_err(|e| e.to_string())?;
-        }
-
         let (program, owned_args) = self.resolve_invocation(&staged_entry);
-        Ok((scratch, program, owned_args))
+        Ok((scratch, staged_entry, program, owned_args))
     }
 
     /// A migration worker may propose lineage only. The host validates both ends.
@@ -369,8 +359,9 @@ impl ExternalPluginAdapter {
         if self.capabilities.get().is_some_and(|c| c.protocol == V2) {
             return self.session.invoke(self, method, params, policy);
         }
-        let (scratch, program, owned_args) = self.stage()?;
+        let (scratch, staged_entry, program, owned_args) = self.stage()?;
         let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let executes_staged_directly = Path::new(&program) == staged_entry.as_path();
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -381,11 +372,16 @@ impl ExternalPluginAdapter {
         let mut payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         payload.push(b'\n');
 
-        let output =
-            run_sandboxed_stdio_with_policy(&program, &arg_refs, scratch.path(), &payload, policy)
-                .map_err(|e| {
-                    format!("Failed to launch external plugin \"{}\": {e}", self.pin.id)
-                })?;
+        let output = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &arg_refs,
+            scratch.path(),
+            &staged_entry,
+            executes_staged_directly,
+            &payload,
+            policy,
+        )
+        .map_err(|e| format!("Failed to launch external plugin \"{}\": {e}", self.pin.id))?;
 
         if output.timed_out {
             return Err(format!(
@@ -587,6 +583,80 @@ impl ExternalPluginAdapter {
             results.extend_from_slice(items);
         }
         Ok(results)
+    }
+}
+
+fn run_staged_stdio_with_etxtbsy_guard(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] staged_entry: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] executes_staged_directly: bool,
+    payload: &[u8],
+    policy: &SandboxPolicy,
+) -> std::io::Result<crate::sandbox::WitnessExecOutput> {
+    #[cfg(target_os = "linux")]
+    {
+        if !executes_staged_directly {
+            return run_sandboxed_stdio_with_policy(program, args, cwd, payload, policy);
+        }
+        let start = Instant::now();
+        let mut retry_idx = 0usize;
+        loop {
+            let effective_policy;
+            let active_policy = if retry_idx == 0 {
+                policy
+            } else {
+                let remaining = policy.timeout.saturating_sub(start.elapsed());
+                effective_policy = SandboxPolicy {
+                    timeout: remaining,
+                    ..policy.clone()
+                };
+                &effective_policy
+            };
+            match run_sandboxed_stdio_with_policy(program, args, cwd, payload, active_policy) {
+                Ok(output)
+                    if !output.success
+                        && !output.timed_out
+                        && output.telemetry.violations.is_empty()
+                        && crate::sandbox::is_linux_launcher_etxtbsy(
+                            staged_entry,
+                            output.exit_code,
+                            &output.stdout,
+                            &output.stderr,
+                        ) =>
+                {
+                    let Some(&delay_ms) = crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                    else {
+                        return Ok(output);
+                    };
+                    retry_idx += 1;
+                    let remaining = policy.timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Ok(output);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms).min(remaining));
+                }
+                Ok(output) => return Ok(output),
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    let Some(&delay_ms) = crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                    else {
+                        return Err(err);
+                    };
+                    retry_idx += 1;
+                    let remaining = policy.timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms).min(remaining));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_sandboxed_stdio_with_policy(program, args, cwd, payload, policy)
     }
 }
 
@@ -2108,5 +2178,90 @@ mod tests {
             }
         }
         assert!(ranges.contains(&(25, 26)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_staged_stdio_etxtbsy_guard_recovers_and_never_retries_executed_plugin() {
+        use super::run_staged_stdio_with_etxtbsy_guard;
+        use crate::sandbox::{write_staged_executable, SandboxPolicy};
+        use std::fs::OpenOptions;
+        use std::time::{Duration, Instant};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let staged = scratch.path().join("ket-lang-probe");
+        write_staged_executable(&staged, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+        let program = staged.to_string_lossy().into_owned();
+
+        let transient_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(transient_writer);
+        });
+        let output = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &[],
+            scratch.path(),
+            &staged,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(
+            output.success,
+            "transient staged ETXTBSY should recover cleanly: {} ({})",
+            output.status_desc,
+            output.stderr
+        );
+
+        let persistent_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let started = Instant::now();
+        let blocked = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &[],
+            scratch.path(),
+            &staged,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_millis(45)),
+        )
+        .unwrap();
+        assert!(!blocked.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "persistent ETXTBSY must respect the policy timeout"
+        );
+        drop(persistent_writer);
+
+        let marker = scratch.path().join("runs.log");
+        let run_once = scratch.path().join("run-once-plugin");
+        let script = format!(
+            "#!/bin/sh\necho ran >> \"{}\"\necho \"Text file busy\" >&2\nexit 126\n",
+            marker.display()
+        );
+        write_staged_executable(&run_once, script.as_bytes(), 0o700).unwrap();
+        let run_once_prog = run_once.to_string_lossy().into_owned();
+        let failed = run_staged_stdio_with_etxtbsy_guard(
+            &run_once_prog,
+            &[],
+            scratch.path(),
+            &run_once,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(!failed.success);
+        assert_eq!(failed.exit_code, Some(126));
+        let run_count = std::fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            run_count, 1,
+            "a plugin that already started executing must never be retried"
+        );
     }
 }
