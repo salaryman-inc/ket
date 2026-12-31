@@ -1214,6 +1214,21 @@ struct NodeBlobBatchResult {
     bytes_written: usize,
 }
 
+/// Staged genesis checkpoint artifacts ready for final atomic manifest publication.
+#[derive(Debug)]
+pub(crate) struct StagedGenesisCheckpoint {
+    pub(crate) checkpoint: FrontierCheckpoint,
+    encoded_manifest: Vec<u8>,
+    pub(crate) backed_graph: Option<SemanticGraph>,
+}
+
+struct CheckpointDeltaWriteOutput {
+    stats: CheckpointWriteStats,
+    checkpoint: FrontierCheckpoint,
+    backed_graph: Option<SemanticGraph>,
+    deferred_manifest: Option<Vec<u8>>,
+}
+
 impl ContentObjectStore {
     pub fn open(store_root: impl AsRef<Path>) -> Result<Self, String> {
         let store_root_buf = store_root.as_ref().to_path_buf();
@@ -2349,13 +2364,16 @@ impl ContentObjectStore {
         Ok(stats)
     }
 
-    /// Write a named genesis checkpoint and, when backed by a single public `.kpack`, construct
-    /// `.kgraph` directly from `graph` and return the opened verified file-backed [`SemanticGraph`].
-    pub(crate) fn write_genesis_checkpoint_locked(
+    /// Stage all genesis checkpoint blobs, pack, and `.kgraph` artifacts without yet
+    /// publishing `.ket/checkpoints/genesis.json`, allowing callers to finish companion
+    /// indexes before the single atomic commit point [`Self::commit_genesis_manifest_locked`].
+    pub(crate) fn stage_genesis_checkpoint_locked(
         &self,
         graph: &SemanticGraph,
-    ) -> Result<(FrontierCheckpoint, Option<SemanticGraph>), String> {
-        let (_, cp, backed) = self.write_checkpoint_delta_locked_inner(
+        return_backed_graph: bool,
+        strict_kgraph: bool,
+    ) -> Result<StagedGenesisCheckpoint, String> {
+        let out = self.write_checkpoint_delta_locked_inner(
             Some("genesis"),
             "F0",
             0,
@@ -2366,9 +2384,35 @@ impl ContentObjectStore {
             None,
             DEFAULT_MAX_DELTA_CHAIN_LEN,
             false,
+            return_backed_graph,
             true,
+            strict_kgraph,
         )?;
-        Ok((cp, backed))
+        Ok(StagedGenesisCheckpoint {
+            checkpoint: out.checkpoint,
+            encoded_manifest: out
+                .deferred_manifest
+                .ok_or_else(|| "Staged genesis checkpoint missing manifest bytes".to_string())?,
+            backed_graph: out.backed_graph,
+        })
+    }
+
+    /// Atomically publish `.ket/checkpoints/genesis.json` after all companion genesis
+    /// artifacts (`.kpack`, `.kgraph`, `genesis.pack`, witness index, search index) are durable.
+    pub(crate) fn commit_genesis_manifest_locked(
+        &self,
+        staged: &StagedGenesisCheckpoint,
+    ) -> Result<(), String> {
+        let manifest = self.checkpoints_dir.join("genesis.json");
+        if manifest.try_exists().map_err(|e| e.to_string())? {
+            let raw = fs::read(&manifest).map_err(|e| e.to_string())?;
+            if is_compact_checkpoint_bytes(&raw) {
+                check_compact_checkpoint_schema(&manifest, &raw)?;
+            } else {
+                schema::current(&raw).map_err(|e| format!("{}: {e}", manifest.display()))?;
+            }
+        }
+        write_atomic(&manifest, &staged.encoded_manifest)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2385,7 +2429,7 @@ impl ContentObjectStore {
         max_delta_chain_len: usize,
         retain_full_headers: bool,
     ) -> Result<(CheckpointWriteStats, FrontierCheckpoint), String> {
-        let (stats, cp, _) = self.write_checkpoint_delta_locked_inner(
+        let out = self.write_checkpoint_delta_locked_inner(
             name,
             frontier_id,
             frontier_index,
@@ -2397,8 +2441,10 @@ impl ContentObjectStore {
             max_delta_chain_len,
             retain_full_headers,
             false,
+            false,
+            false,
         )?;
-        Ok((stats, cp))
+        Ok((out.stats, out.checkpoint))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2415,7 +2461,9 @@ impl ContentObjectStore {
         max_delta_chain_len: usize,
         retain_full_headers: bool,
         return_backed_graph: bool,
-    ) -> Result<(CheckpointWriteStats, FrontierCheckpoint, Option<SemanticGraph>), String> {
+        defer_manifest_publish: bool,
+        strict_kgraph: bool,
+    ) -> Result<CheckpointDeltaWriteOutput, String> {
         let merkle_root_hex = graph.merkle_root_hex();
         let prefix_encoded = if name.is_none() {
             prefix_cache.map(schema::encode).transpose()?
@@ -2529,14 +2577,19 @@ impl ContentObjectStore {
                             delta_chain_len,
                             bytes_written,
                         };
-                        return Ok((stats, checkpoint, None));
+                        return Ok(CheckpointDeltaWriteOutput {
+                            stats,
+                            checkpoint,
+                            backed_graph: None,
+                            deferred_manifest: None,
+                        });
                     }
                 }
             }
         }
 
         let should_prebuild_kgraph = !self.read_only
-            && return_backed_graph
+            && (return_backed_graph || defer_manifest_publish)
             && graph.nodes.len() >= PACK_OBJECT_THRESHOLD
             && !graph.has_restricted_nodes()
             && !graph.has_secret_nodes();
@@ -2676,13 +2729,19 @@ impl ContentObjectStore {
             &format!("bytes={}", encoded_bytes.len()),
         );
         let t_pub = std::time::Instant::now();
-        bytes_written += self.publish_checkpoint_files(
-            name,
-            frontier_id,
-            &encoded_bytes,
-            &pack,
-            prefix_encoded.as_deref(),
-        )?;
+        let deferred_manifest = if defer_manifest_publish {
+            bytes_written += self.publish_checkpoint_pack_only(name.unwrap_or(frontier_id), &pack)?;
+            Some(encoded_bytes)
+        } else {
+            bytes_written += self.publish_checkpoint_files(
+                name,
+                frontier_id,
+                &encoded_bytes,
+                &pack,
+                prefix_encoded.as_deref(),
+            )?;
+            None
+        };
         ket_core::startup_profile_span("checkpoint.publish_files", t_pub, "");
 
         let mut backed_graph = None;
@@ -2721,7 +2780,12 @@ impl ContentObjectStore {
                             &merkle_root_hex,
                         ),
                     };
-                    if return_backed_graph {
+                    if strict_kgraph {
+                        let fb = built?;
+                        if return_backed_graph {
+                            backed_graph = Some(fb);
+                        }
+                    } else if return_backed_graph {
                         if let Ok(fb) = built {
                             backed_graph = Some(fb);
                         }
@@ -2731,8 +2795,8 @@ impl ContentObjectStore {
             }
         }
 
-        Ok((
-            CheckpointWriteStats {
+        Ok(CheckpointDeltaWriteOutput {
+            stats: CheckpointWriteStats {
                 total_nodes: graph.nodes.len(),
                 new_blobs_written,
                 deduplicated_blobs,
@@ -2743,7 +2807,8 @@ impl ContentObjectStore {
             },
             checkpoint,
             backed_graph,
-        ))
+            deferred_manifest,
+        })
     }
 
     /// Write a single cumulative delta checkpoint relative to `(base_graph, base_label)` so
@@ -2906,6 +2971,20 @@ impl ContentObjectStore {
             let _ = fs::remove_file(&manifest);
             let _ = fs::remove_file(&pack);
         }
+    }
+
+    fn publish_checkpoint_pack_only(
+        &self,
+        label: &str,
+        encoded_pack: &str,
+    ) -> Result<usize, String> {
+        let archive = self.checkpoints_dir.join(format!("{label}.pack"));
+        if archive.try_exists().map_err(|e| e.to_string())? {
+            let raw = fs::read(&archive).map_err(|e| e.to_string())?;
+            schema::current(&raw).map_err(|e| format!("{}: {e}", archive.display()))?;
+        }
+        write_atomic(&archive, encoded_pack.as_bytes())?;
+        Ok(encoded_pack.len())
     }
 
     fn publish_checkpoint_files(

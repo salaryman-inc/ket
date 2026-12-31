@@ -319,6 +319,8 @@ enum Commands {
     Ingest { dir: PathBuf },
     #[command(hide = true)]
     ProbeWorker { source: PathBuf, store: PathBuf },
+    #[command(hide = true)]
+    GenesisWorker { source: PathBuf, store: PathBuf },
     /// Typecheck the projected project and dry-solve local lens edits against the live Frontier
     Check(Box<CheckArgs>),
     /// Export unified `SemanticGraph` to disk
@@ -489,6 +491,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Sync(_) => "sync",
         Commands::Ingest { .. } => "ingest",
         Commands::ProbeWorker { .. } => "probe-worker",
+        Commands::GenesisWorker { .. } => "genesis-worker",
         Commands::Check(_) => "check",
         Commands::Export { .. } => "export",
         Commands::GitExport(_) => "git-export",
@@ -652,6 +655,7 @@ fn run(cli: Cli) -> Result<(), String> {
             | Commands::Daemon(_)
             | Commands::Config(_)
             | Commands::ProbeWorker { .. }
+            | Commands::GenesisWorker { .. }
             | Commands::Scan { .. }
     ) {
         ket_daemon::workspace::use_probe_process()?;
@@ -675,6 +679,9 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::ProbeWorker { source, store } => {
             return ket_daemon::workspace::run_probe_worker(&source, &store)
+        }
+        Commands::GenesisWorker { source, store } => {
+            return ket_daemon::workspace::run_genesis_worker_for_exit(&source, &store)
         }
         Commands::Access(command) => access::run(*command)?,
         Commands::Bridge(command) => bridge::run(*command)?,
@@ -1655,6 +1662,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 .value("sandbox.allowUnsandboxed")
                 .and_then(ket_core::ConfigValue::as_bool)
                 .unwrap_or(false);
+            ket_daemon::workspace::use_genesis_worker_process()?;
+            ket_daemon::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
             let mut ws = KetWorkspaceServer::new(&src_dir, None, parse_profile(effective_profile))?
                 .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
             ws.set_config_flag_overrides(flag_overrides);

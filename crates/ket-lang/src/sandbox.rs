@@ -4399,5 +4399,226 @@ mod tests {
     }
 }
 
+/// Output captured from a short-lived managed child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedChildOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+    pub stderr_truncated: bool,
+}
+
+enum ManagedChildInner {
+    #[cfg(not(windows))]
+    Unix {
+        child: Child,
+        stdin: Option<std::process::ChildStdin>,
+    },
+    #[cfg(windows)]
+    Windows {
+        proc: win_custody::Process,
+        job: Option<win_custody::Job>,
+        stdin: Option<std::fs::File>,
+    },
+}
+
+/// Cross-platform custody guard for a short-lived helper process tree.
+///
+/// Spawns with a scrubbed environment, null stdout, a parent-held stdin lifeline pipe
+/// (closing on parent exit/crash), bounded stderr capture, and process-group (Unix) or
+/// kill-on-close Job Object (Windows) containment so cancellation or drop reaps all descendants.
+pub struct ManagedChild {
+    inner: ManagedChildInner,
+    stderr_reader: Option<BoundedPipeReader>,
+    reaped: bool,
+}
+
+impl fmt::Debug for ManagedChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedChild")
+            .field("reaped", &self.reaped)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spawn a short-lived child process under cross-platform process-tree custody.
+pub fn spawn_managed_child(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    env_pairs: &[(std::ffi::OsString, std::ffi::OsString)],
+    max_stderr_bytes: usize,
+) -> std::io::Result<ManagedChild> {
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.env_clear();
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let stderr_reader = child
+            .stderr
+            .take()
+            .map(|r| BoundedPipeReader::spawn(r, max_stderr_bytes));
+        Ok(ManagedChild {
+            inner: ManagedChildInner::Unix { child, stdin },
+            stderr_reader,
+            reaped: false,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let limits = win_custody::JobLimits::new()
+            .kill_on_close(true)
+            .die_on_unhandled_exception(true);
+        let job = win_custody::Job::create(&limits)?;
+        let (stdin_read, stdin_write) = win_custody::anonymous_pipe()?;
+        let (stderr_read, stderr_write) = win_custody::anonymous_pipe()?;
+        let null_out = win_custody::null_device()?;
+        let mut launch = win_custody::Launch::new(exe);
+        launch.env_clear();
+        for (k, v) in env_pairs {
+            launch.env(k, v);
+        }
+        launch
+            .args(args)
+            .stdin(&stdin_read)
+            .stdout(&null_out)
+            .stderr(&stderr_write);
+        let proc = launch.spawn_in_job(&job)?;
+        drop(stdin_read);
+        drop(stderr_write);
+        let stderr_reader = Some(BoundedPipeReader::spawn(stderr_read, max_stderr_bytes));
+        Ok(ManagedChild {
+            inner: ManagedChildInner::Windows {
+                proc,
+                job: Some(job),
+                stdin: Some(stdin_write),
+            },
+            stderr_reader,
+            reaped: false,
+        })
+    }
+}
+
+impl ManagedChild {
+    /// Return the OS process identifier of the managed child.
+    #[cfg(not(windows))]
+    pub fn pid(&self) -> u32 {
+        match &self.inner {
+            ManagedChildInner::Unix { child, .. } => child.id(),
+        }
+    }
+
+    /// Wait for the child to exit while honouring an optional cooperative cancellation flag.
+    pub fn wait_with_cancel(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ManagedChildOutput, String> {
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.terminate_and_reap();
+                return Err("Genesis worker cancelled".into());
+            }
+            match &mut self.inner {
+                #[cfg(not(windows))]
+                ManagedChildInner::Unix { child, stdin } => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.reaped = true;
+                        *stdin = None;
+                        let captured = self
+                            .stderr_reader
+                            .take()
+                            .map(|r| r.finish(PIPE_DRAIN_AFTER_EXIT_TIMEOUT));
+                        return Ok(ManagedChildOutput {
+                            success: status.success(),
+                            exit_code: status.code(),
+                            stderr: captured.as_ref().map_or_else(String::new, |c| c.text.clone()),
+                            stderr_truncated: captured.is_some_and(|c| c.truncated),
+                        });
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(e) => {
+                        self.terminate_and_reap();
+                        return Err(format!("Wait for managed child: {e}"));
+                    }
+                },
+                #[cfg(windows)]
+                ManagedChildInner::Windows { proc, job, stdin } => {
+                    match proc.wait(Some(Duration::from_millis(20))) {
+                        Ok(win_custody::WaitOutcome::Signaled) => {
+                            let code = proc.exit_code().ok().flatten().map(|c| c as i32);
+                            self.reaped = true;
+                            *stdin = None;
+                            *job = None;
+                            let captured = self
+                                .stderr_reader
+                                .take()
+                                .map(|r| r.finish(PIPE_DRAIN_AFTER_EXIT_TIMEOUT));
+                            return Ok(ManagedChildOutput {
+                                success: code == Some(0),
+                                exit_code: code,
+                                stderr: captured
+                                    .as_ref()
+                                    .map_or_else(String::new, |c| c.text.clone()),
+                                stderr_truncated: captured.is_some_and(|c| c.truncated),
+                            });
+                        }
+                        Ok(win_custody::WaitOutcome::Timeout) => {}
+                        Err(e) => {
+                            self.terminate_and_reap();
+                            return Err(format!("Wait for managed child: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force-terminate the child and its entire process group / job tree and reap it.
+    pub fn terminate_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            ManagedChildInner::Unix { child, stdin } => {
+                *stdin = None;
+                #[cfg(unix)]
+                unix_kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            ManagedChildInner::Windows { proc, job, stdin } => {
+                *stdin = None;
+                if let Some(j) = job.as_ref() {
+                    let _ = j.terminate(1);
+                }
+                let _ = proc.terminate(1);
+                let _ = proc.wait(Some(Duration::from_secs(2)));
+                *job = None;
+            }
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.finish(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod recipe;

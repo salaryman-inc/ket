@@ -480,6 +480,27 @@ impl WorkspaceLock {
         Self::acquire_for(dir, Duration::from_secs(30))
     }
 
+    /// Attempt to acquire the workspace lock without blocking.
+    ///
+    /// Returns `Ok(None)` when another process currently holds `.ket/lock`.
+    pub fn try_acquire(dir: &Path) -> Result<Option<Self>, String> {
+        ensure_directory(dir)?;
+        let path = dir.join("lock");
+        let err = |e| format!("Cannot lock {}: {e}", path.display());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(err(e)),
+        }
+    }
+
     fn acquire_for(dir: &Path, timeout: Duration) -> Result<Self, String> {
         ensure_directory(dir)?;
         let path = dir.join("lock");
