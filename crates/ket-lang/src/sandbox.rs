@@ -3009,8 +3009,6 @@ fn spawn_macos_interactive(
         stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
-        received_stdout: false,
-        last_exit: None,
     })
 }
 
