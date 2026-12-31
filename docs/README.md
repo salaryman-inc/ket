@@ -13,6 +13,7 @@ Start here if you want to install Ket, adopt it on a real repository, or configu
 | Guide | What It Covers |
 | --- | --- |
 | [Quickstart on an Existing Git Repo](quickstart-existing-repo.md) | Install `ket` (`install.sh`, `install.ps1`, `cargo-binstall`, or source), initialize an existing repository, land semantic edits, and sync with GitHub in under 5 minutes. |
+| [Configuration Precedence & Policy Authority](configuration.md) | Understand scopes (`default`, `machine`, `user`, `repository`, `lens`, `env`, `flag`), authority classes, `ket config` inspection/editing, secret redaction, and backend parity. |
 | [Connecting Coding Agents](connecting-coding-agents.md) | Configure Claude Code, Cursor, and Codex via `ket agent-proxy` and `ket daemon start`, issue scoped short-lived certificates, and set up attenuated multi-agent sub-delegation. |
 | [Security & Capability Policy Playbook](security-capability-policy-guide.md) | Configure `.ket/config.json`, capability delegation and separation of duties (`approver != author`), OS-level witness sandboxing, surgical excision, and signed release verification. |
 | [Self-Hosting `ket-server`](self-hosting-ket-server.md) | Deploy `ket-server` with SQLite WAL or PostgreSQL + S3/MinIO, migrate from JSON metadata, and manage orgs/repos/actors/tokens via `ket server`. |

@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{self, IsTerminal, Write as _};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// Schema version for structured CLI error envelopes and plan previews.
 pub(crate) const CLI_CONTRACT_SCHEMA_VERSION: u32 = 1;
@@ -31,6 +31,79 @@ pub(crate) enum OutputMode {
 }
 
 static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
+static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Configured terminal color preference resolved from `output.color` and `NO_COLOR`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ColorPreference {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorPreference {
+    pub(crate) fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Always => 1,
+            Self::Never => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Always,
+            2 => Self::Never,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Configured human output verbosity resolved from `output.verbosity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OutputVerbosity {
+    Compact,
+    #[default]
+    Normal,
+    Verbose,
+}
+
+impl OutputVerbosity {
+    pub(crate) fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Self::Compact,
+            "verbose" => Self::Verbose,
+            _ => Self::Normal,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::Compact => 0,
+            Self::Normal => 1,
+            Self::Verbose => 2,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Compact,
+            2 => Self::Verbose,
+            _ => Self::Normal,
+        }
+    }
+}
 
 impl OutputMode {
     const fn to_u8(self) -> u8 {
@@ -57,6 +130,37 @@ pub(crate) fn set_output_mode(mode: OutputMode) {
     ACTIVE_OUTPUT_MODE.store(mode.to_u8(), Ordering::SeqCst);
 }
 
+/// Record whether `--json` was explicitly passed on the command line.
+pub(crate) fn set_explicit_json_flag(explicit: bool) {
+    EXPLICIT_JSON_FLAG.store(explicit, Ordering::SeqCst);
+}
+
+/// Returns `true` when `--json` was explicitly passed as a CLI flag.
+pub(crate) fn is_explicit_json() -> bool {
+    EXPLICIT_JSON_FLAG.load(Ordering::SeqCst)
+}
+
+/// Set the active terminal color preference resolved from configuration.
+pub(crate) fn set_color_preference(pref: ColorPreference) {
+    ACTIVE_COLOR_PREF.store(pref.to_u8(), Ordering::SeqCst);
+}
+
+/// Return the active terminal color preference.
+pub(crate) fn color_preference() -> ColorPreference {
+    ColorPreference::from_u8(ACTIVE_COLOR_PREF.load(Ordering::SeqCst))
+}
+
+/// Set the active human verbosity resolved from configuration.
+pub(crate) fn set_output_verbosity(verbosity: OutputVerbosity) {
+    ACTIVE_VERBOSITY.store(verbosity.to_u8(), Ordering::SeqCst);
+}
+
+/// Return the active human output verbosity.
+#[allow(dead_code)]
+pub(crate) fn output_verbosity() -> OutputVerbosity {
+    OutputVerbosity::from_u8(ACTIVE_VERBOSITY.load(Ordering::SeqCst))
+}
+
 /// Return the active CLI output mode.
 pub(crate) fn output_mode() -> OutputMode {
     OutputMode::from_u8(ACTIVE_OUTPUT_MODE.load(Ordering::SeqCst))
@@ -79,16 +183,26 @@ pub(crate) fn is_quiet() -> bool {
 
 /// Returns `true` when terminal decorations (colors, interactive tables) are permitted on stdout.
 pub(crate) fn stdout_decorations_enabled() -> bool {
-    output_mode() == OutputMode::Human
-        && io::stdout().is_terminal()
-        && !decorations_disabled_by_env()
+    if output_mode() != OutputMode::Human || !io::stdout().is_terminal() {
+        return false;
+    }
+    match color_preference() {
+        ColorPreference::Never => false,
+        ColorPreference::Always => true,
+        ColorPreference::Auto => !decorations_disabled_by_env(),
+    }
 }
 
 /// Returns `true` when terminal decorations are permitted on stderr.
 pub(crate) fn stderr_decorations_enabled() -> bool {
-    output_mode() == OutputMode::Human
-        && io::stderr().is_terminal()
-        && !decorations_disabled_by_env()
+    if output_mode() != OutputMode::Human || !io::stderr().is_terminal() {
+        return false;
+    }
+    match color_preference() {
+        ColorPreference::Never => false,
+        ColorPreference::Always => true,
+        ColorPreference::Auto => !decorations_disabled_by_env(),
+    }
 }
 
 fn decorations_disabled_by_env() -> bool {

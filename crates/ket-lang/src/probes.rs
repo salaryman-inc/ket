@@ -1088,7 +1088,7 @@ fn probe_cache_key_if_eligible(
         return None;
     }
     let tier = DeterminismTier::SeededBounded { seed };
-    let salt = cache.fingerprint_salt();
+    let salt = Some(cache.effective_salt_for_policy(policy));
     let mut spec_hasher = Sha256::new();
     spec_hasher.update(b"ket-behavioral-probe-v1:");
     if probe.kind.blood() {
