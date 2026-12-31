@@ -758,13 +758,27 @@ fn is_visible_bind_node(node: &SemanticNode, lang_id: &str) -> bool {
         && !node.is_opaque_scope()
 }
 
-fn include_occupied_deterministic_candidates_for_name(
+fn should_probe_deterministic_candidates(
+    graph: &SemanticGraph,
+    lang_id: &str,
+    input: &LanguageBindRequest,
+) -> bool {
+    !deterministic_id_prefixes(lang_id).is_empty()
+        && input.target_node_id.as_deref().is_none_or(|tid| {
+            !graph
+                .get_node(tid)
+                .is_some_and(|n| is_visible_bind_node(n, lang_id))
+        })
+}
+
+fn collect_occupied_deterministic_candidates_for_name(
     graph: &SemanticGraph,
     lang_id: &str,
     module: &str,
     name: &str,
     prefixes: &[&str],
-    selected: &mut BTreeMap<NodeId, SemanticNode>,
+    mut selected: Option<&mut BTreeMap<NodeId, SemanticNode>>,
+    reserved_hidden_ids: &mut BTreeSet<NodeId>,
 ) -> bool {
     let mut added_any = false;
     for prefix in prefixes {
@@ -773,10 +787,17 @@ fn include_occupied_deterministic_candidates_for_name(
             let candidate =
                 SemanticGraph::deterministic_id_candidate(prefix, module, name, attempt);
             if let Some(occupant) = graph.get_node(&candidate) {
-                if is_visible_bind_node(occupant, lang_id)
-                    && !selected.contains_key(&occupant.id)
+                if is_visible_bind_node(occupant, lang_id) {
+                    if let Some(selected_map) = selected.as_deref_mut() {
+                        if !selected_map.contains_key(&occupant.id) {
+                            selected_map.insert(occupant.id.clone(), occupant.clone());
+                            added_any = true;
+                        }
+                    }
+                } else if session::is_visible_tombstone_id(&occupant.id)
+                    && !graph.is_tombstoned(&occupant.id)
+                    && reserved_hidden_ids.insert(occupant.id.clone())
                 {
-                    selected.insert(occupant.id.clone(), occupant.clone());
                     added_any = true;
                 }
             } else if !graph.is_tombstoned(&candidate) {
@@ -932,21 +953,18 @@ fn build_minimal_bind_subgraph(
         }
     }
 
+    let mut reserved_hidden_ids = BTreeSet::new();
     let prefixes = deterministic_id_prefixes(lang_id);
-    if !prefixes.is_empty()
-        && input
-            .target_node_id
-            .as_deref()
-            .is_none_or(|tid| graph.get_node(tid).is_none())
-    {
+    if should_probe_deterministic_candidates(graph, lang_id, input) {
         for ident in &idents {
-            include_occupied_deterministic_candidates_for_name(
+            collect_occupied_deterministic_candidates_for_name(
                 graph,
                 lang_id,
                 &input.module,
                 ident,
                 prefixes,
-                &mut selected,
+                Some(&mut selected),
+                &mut reserved_hidden_ids,
             );
         }
     }
@@ -961,7 +979,52 @@ fn build_minimal_bind_subgraph(
 
     let mut subgraph = SemanticGraph::new(selected.into_values());
     subgraph.copy_tombstones_from(graph);
+    for id in reserved_hidden_ids {
+        subgraph.mark_tombstone(&id);
+    }
     subgraph
+}
+
+fn prepare_bind_graph<'a>(
+    graph: &'a SemanticGraph,
+    lang_id: &str,
+    input: &LanguageBindRequest,
+) -> (std::borrow::Cow<'a, SemanticGraph>, bool) {
+    if graph.nodes.len() > 256 && matches!(lang_id, "py" | "ts" | "rs" | "svelte") {
+        return (
+            std::borrow::Cow::Owned(build_minimal_bind_subgraph(graph, lang_id, input)),
+            true,
+        );
+    }
+
+    if !should_probe_deterministic_candidates(graph, lang_id, input)
+        || graph.nodes.values().all(|n| is_visible_bind_node(n, lang_id))
+    {
+        return (std::borrow::Cow::Borrowed(graph), false);
+    }
+
+    let idents = extract_code_identifiers(&input.code, lang_id);
+    let prefixes = deterministic_id_prefixes(lang_id);
+    let mut reserved_hidden_ids = BTreeSet::new();
+    for ident in &idents {
+        collect_occupied_deterministic_candidates_for_name(
+            graph,
+            lang_id,
+            &input.module,
+            ident,
+            prefixes,
+            None,
+            &mut reserved_hidden_ids,
+        );
+    }
+    if reserved_hidden_ids.is_empty() {
+        return (std::borrow::Cow::Borrowed(graph), false);
+    }
+    let mut effective = graph.clone();
+    for id in reserved_hidden_ids {
+        effective.mark_tombstone(&id);
+    }
+    (std::borrow::Cow::Owned(effective), false)
 }
 
 fn plan_staged_parse_chunks(
@@ -1395,14 +1458,26 @@ impl ExternalPluginAdapter {
                     .nodes
                     .values()
                     .filter(|n| {
-                        ((caps.protocol != V2 || caps.package_context)
-                            && n.language == self.pin.id)
-                            || n.module == input.module
-                            || input.target_node_id.as_deref() == Some(n.id.as_str())
-                            || n.kind.is_polyglot_resource()
+                        !n.kind.is_secret()
+                            && !n.is_opaque_scope()
+                            && (((caps.protocol != V2 || caps.package_context)
+                                && n.language == self.pin.id)
+                                || n.module == input.module
+                                || input.target_node_id.as_deref() == Some(n.id.as_str())
+                                || n.kind.is_polyglot_resource())
                     })
                     .collect();
                 req["nodes"] = json!(context_nodes);
+                if effective_graph.has_tombstones() {
+                    let tombstones: Vec<String> = effective_graph
+                        .tombstone_ids()
+                        .into_iter()
+                        .filter(|id| session::is_visible_tombstone_id(id))
+                        .collect();
+                    if !tombstones.is_empty() {
+                        req["tombstones"] = json!(tombstones);
+                    }
+                }
                 self.invoke_rpc("plugin/bind_edit", &req, None)?
             };
         serde_json::from_value(res_val).map_err(|e| {
@@ -1448,7 +1523,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let nodes = graph
             .nodes
             .values()
-            .filter(|n| n.language == self.pin.id)
+            .filter(|n| n.language == self.pin.id && !n.kind.is_secret() && !n.is_opaque_scope())
             .collect::<Vec<_>>();
         let (v, _) = self.invoke_rpc("plugin/discover_tests", &json!({"nodes":nodes}), None)?;
         let cases: Vec<TestCase> =
@@ -1570,67 +1645,74 @@ impl LanguageAdapter for ExternalPluginAdapter {
             "targetNodeId": input.target_node_id,
             "behaviorTags": input.behavior_tags
         });
-        let mut compact_subgraph = (graph.nodes.len() > 256
-            && matches!(self.pin.id.as_str(), "py" | "ts" | "rs" | "svelte"))
-        .then(|| build_minimal_bind_subgraph(graph, &self.pin.id, input));
+        let (mut effective_graph, is_minimal) = prepare_bind_graph(graph, &self.pin.id, input);
 
-        let mut bound = self.send_bind_edit(
-            &caps,
-            &request,
-            compact_subgraph.as_ref().unwrap_or(graph),
-            input,
-        )?;
+        let mut bound = self.send_bind_edit(&caps, &request, &effective_graph, input)?;
 
-        if let Some(subgraph) = compact_subgraph.as_mut() {
-            for _ in 0..4 {
-                let mut added_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
-                for op in &bound.ops {
-                    let GraphOp::AddNode { node } = op else {
-                        continue;
-                    };
-                    if !graph.nodes.contains_key(&node.id) {
-                        continue;
-                    }
-                    if let Some(occupant) = graph.get_node(&node.id) {
-                        if is_visible_bind_node(occupant, &self.pin.id)
-                            && !subgraph.nodes.contains_key(&occupant.id)
-                        {
+        for _ in 0..4 {
+            let mut added_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+            let mut added_reserved_ids: BTreeSet<NodeId> = BTreeSet::new();
+            for op in &bound.ops {
+                let GraphOp::AddNode { node } = op else {
+                    continue;
+                };
+                if !graph.nodes.contains_key(&node.id) {
+                    continue;
+                }
+                if let Some(occupant) = graph.get_node(&node.id) {
+                    if is_visible_bind_node(occupant, &self.pin.id) {
+                        if is_minimal && !effective_graph.nodes.contains_key(&occupant.id) {
                             added_nodes
                                 .entry(occupant.id.clone())
                                 .or_insert_with(|| occupant.clone());
                         }
-                    }
-                    let prefix_owned = node
-                        .id
-                        .rsplit_once('_')
-                        .map(|(prefix, _)| prefix.to_owned());
-                    let prefixes: Vec<&str> = match prefix_owned.as_deref() {
-                        Some(p) if !p.is_empty() => vec![p],
-                        _ => deterministic_id_prefixes(&self.pin.id).to_vec(),
-                    };
-                    let mut probed = BTreeMap::new();
-                    include_occupied_deterministic_candidates_for_name(
-                        graph,
-                        &self.pin.id,
-                        &input.module,
-                        &node.name,
-                        &prefixes,
-                        &mut probed,
-                    );
-                    for (id, occupant) in probed {
-                        if !subgraph.nodes.contains_key(&id) {
-                            added_nodes.entry(id).or_insert(occupant);
-                        }
+                    } else if session::is_visible_tombstone_id(&occupant.id)
+                        && !effective_graph.is_tombstoned(&occupant.id)
+                    {
+                        added_reserved_ids.insert(occupant.id.clone());
                     }
                 }
-                if added_nodes.is_empty() {
-                    break;
+                let prefix_owned = node
+                    .id
+                    .rsplit_once('_')
+                    .map(|(prefix, _)| prefix.to_owned());
+                let prefixes: Vec<&str> = match prefix_owned.as_deref() {
+                    Some(p) if !p.is_empty() => vec![p],
+                    _ => deterministic_id_prefixes(&self.pin.id).to_vec(),
+                };
+                let mut probed_nodes = BTreeMap::new();
+                let mut probed_reserved = BTreeSet::new();
+                collect_occupied_deterministic_candidates_for_name(
+                    graph,
+                    &self.pin.id,
+                    &input.module,
+                    &node.name,
+                    &prefixes,
+                    is_minimal.then_some(&mut probed_nodes),
+                    &mut probed_reserved,
+                );
+                for (id, occupant) in probed_nodes {
+                    if !effective_graph.nodes.contains_key(&id) {
+                        added_nodes.entry(id).or_insert(occupant);
+                    }
                 }
-                for (_, occupant) in added_nodes {
-                    subgraph.upsert_node(occupant);
+                for id in probed_reserved {
+                    if !effective_graph.is_tombstoned(&id) {
+                        added_reserved_ids.insert(id);
+                    }
                 }
-                bound = self.send_bind_edit(&caps, &request, subgraph, input)?;
             }
+            if added_nodes.is_empty() && added_reserved_ids.is_empty() {
+                break;
+            }
+            let effective = effective_graph.to_mut();
+            for (_, occupant) in added_nodes {
+                effective.upsert_node(occupant);
+            }
+            for id in added_reserved_ids {
+                effective.mark_tombstone(&id);
+            }
+            bound = self.send_bind_edit(&caps, &request, effective, input)?;
         }
 
         Ok(LanguageBindResult {
@@ -1694,7 +1776,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
             let mut mod_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == self.pin.id && !n.kind.is_polyglot_resource())
+                .filter(|n| {
+                    n.language == self.pin.id
+                        && !n.kind.is_polyglot_resource()
+                        && !n.kind.is_secret()
+                        && !n.is_opaque_scope()
+                })
                 .collect();
             if mod_nodes.is_empty() {
                 continue;
@@ -1864,7 +1951,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let nodes: Vec<&SemanticNode> = graph
             .nodes
             .values()
-            .filter(|n| n.language == self.pin.id || n.kind.is_polyglot_resource())
+            .filter(|n| is_visible_bind_node(n, &self.pin.id))
             .collect();
         let (res_val, _) =
             self.invoke_rpc("plugin/extract_resources", &json!({ "nodes": nodes }), None)?;
@@ -2032,9 +2119,16 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
 mod tests {
     use super::{
         build_minimal_bind_subgraph, extract_code_identifiers, plan_staged_parse_chunks,
+        prepare_bind_graph, session,
     };
     use crate::registry::LanguageBindRequest;
-    use ket_core::{Contract, NodeKind, SemanticGraph, SemanticNode, SharedStr};
+    use ket_core::{
+        ConfidentialityEnvelope, ConfidentialityMode, Contract, EncryptedEnvValue, NodeKind,
+        SemanticGraph, SemanticNode, SharedStr, OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE,
+        SECRET_ENVELOPE_ALGORITHM,
+    };
+    use serde_json::json;
+    use std::borrow::Cow;
 
     fn make_test_node(id: &str, module: &str, name: &str, lang: &str) -> SemanticNode {
         SemanticNode {
@@ -2065,6 +2159,246 @@ mod tests {
             secret_metadata: None,
             confidentiality: None,
             source_layout: None,
+        }
+    }
+
+    fn make_opaque_test_node(id: &str, module: &str, name: &str, lang: &str) -> SemanticNode {
+        let envelope = EncryptedEnvValue {
+            version: 1,
+            algorithm: SECRET_ENVELOPE_ALGORITHM.to_owned(),
+            workspace_id: "ws-test".to_owned(),
+            node_id: id.to_owned(),
+            patch_id: "p_1_alice".to_owned(),
+            scope_id: "scope-vault-alpha".to_owned(),
+            dek_epoch: 1,
+            contract_hash: "TOP_SECRET_CONTRACT_HASH".to_owned(),
+            author: "alice".to_owned(),
+            nonce_b64: "AAAAAAAAAAAAAAAA".to_owned(),
+            ciphertext_b64: "TOP_SECRET_CIPHERTEXT".to_owned(),
+            envelope_sha512: "deadbeef".repeat(16),
+            signature: None,
+            updated_at_unix: 1,
+        };
+        let conf = ConfidentialityEnvelope {
+            mode: ConfidentialityMode::OpaqueScope,
+            scope_id: "scope-vault-alpha".to_owned(),
+            envelope,
+        };
+        SemanticNode {
+            id: id.to_owned(),
+            module: SharedStr::new(module),
+            kind: NodeKind::Statement,
+            name: name.to_owned(),
+            language: SharedStr::new(lang),
+            file_path: Some(SharedStr::new("TOP_SECRET_PATH.ts")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "TOP_SECRET_CONTRACT".to_owned(),
+                behavior_tags: vec!["opaque_scope".to_owned()],
+                signature_spans: Vec::new(),
+            },
+            body: "TOP_SECRET_BODY".to_owned(),
+            edges: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: Some(Box::new(conf)),
+            source_layout: None,
+        }
+    }
+
+    #[test]
+    fn opaque_scope_id_reservation_preserves_confidentiality_and_bounds_payloads() {
+        let id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 0);
+        let id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 1);
+        let id2 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 2);
+        let id3 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 3);
+        let id4 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 4);
+
+        let build_fixture = |visible_bulk: usize| -> SemanticGraph {
+            let mut nodes = Vec::new();
+            for i in 0..visible_bulk {
+                nodes.push(make_test_node(
+                    &format!("fn_000_bulk_{i:03}"),
+                    "m",
+                    &format!("bulk_{i:03}"),
+                    "ts",
+                ));
+            }
+            nodes.push(make_opaque_test_node(
+                &id0,
+                OPAQUE_SCOPE_MODULE,
+                "TOP_SECRET_NAME_0",
+                OPAQUE_SCOPE_LANGUAGE,
+            ));
+            nodes.push(make_test_node(&id1, "m", "renamed_visible_g", "ts"));
+            nodes.push(make_opaque_test_node(
+                &id2,
+                "TOP_SECRET_MODULE",
+                "TOP_SECRET_NAME_2",
+                "ts",
+            ));
+            nodes.push(make_test_node(&id3, "m", "deleted_g", "ts"));
+            for i in 0..30 {
+                let unrelated_det = SemanticGraph::deterministic_id_candidate(
+                    "fn",
+                    "m",
+                    &format!("unrelated_secret_{i}"),
+                    0,
+                );
+                nodes.push(make_opaque_test_node(
+                    &unrelated_det,
+                    OPAQUE_SCOPE_MODULE,
+                    &format!("TOP_SECRET_UNRELATED_DET_{i}"),
+                    OPAQUE_SCOPE_LANGUAGE,
+                ));
+                nodes.push(make_opaque_test_node(
+                    &format!("opaque_{i:024x}"),
+                    OPAQUE_SCOPE_MODULE,
+                    &format!("TOP_SECRET_UNRELATED_OPQ_{i}"),
+                    OPAQUE_SCOPE_LANGUAGE,
+                ));
+            }
+            let mut graph = SemanticGraph::new(nodes);
+            assert!(graph.remove_node(&id3));
+            graph
+        };
+
+        let canaries = [
+            "TOP_SECRET_NAME",
+            "TOP_SECRET_BODY",
+            "TOP_SECRET_CONTRACT",
+            "TOP_SECRET_MODULE",
+            "TOP_SECRET_PATH",
+            "TOP_SECRET_CIPHERTEXT",
+            "scope-vault-alpha",
+            "opaque_",
+            OPAQUE_SCOPE_MODULE,
+        ];
+
+        let assert_no_leaks = |payload: &serde_json::Value, ctx: &str| {
+            let wire = serde_json::to_string(payload).unwrap();
+            for canary in canaries {
+                assert!(
+                    !wire.contains(canary),
+                    "{ctx}: leaked confidential token '{canary}' in payload: {wire}"
+                );
+            }
+        };
+
+        let create_g = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function g() { return 2; }".into(),
+        };
+        let create_k = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function k() { return 3; }".into(),
+        };
+
+        for (label, visible_bulk, expect_minimal) in [("full", 5usize, false), ("minimal", 270usize, true)] {
+            let graph = build_fixture(visible_bulk);
+            assert_eq!(graph.nodes.len() > 256, expect_minimal);
+
+            let (eff_g, is_minimal) = prepare_bind_graph(&graph, "ts", &create_g);
+            assert_eq!(is_minimal, expect_minimal, "{label}: mode mismatch");
+
+            let mut init_params = json!({});
+            session::populate_bind_graph_params(&mut init_params, "ts", None, &eff_g);
+            assert_no_leaks(&init_params, &format!("{label} initial"));
+
+            let sent_nodes: Vec<SemanticNode> =
+                serde_json::from_value(init_params["nodes"].clone()).unwrap();
+            assert!(sent_nodes.iter().all(|n| !n.is_opaque_scope() && !n.kind.is_secret()));
+            if expect_minimal {
+                assert!(
+                    sent_nodes.len() <= 4,
+                    "{label}: expected bounded minimal nodes, got {}",
+                    sent_nodes.len()
+                );
+            } else {
+                assert_eq!(
+                    sent_nodes.len(),
+                    visible_bulk + 1,
+                    "{label}: full bind must send only visible nodes"
+                );
+            }
+
+            let sent_tombstones: Vec<String> =
+                serde_json::from_value(init_params["tombstones"].clone()).unwrap();
+            let mut expected_tombstones = vec![id0.clone(), id2.clone(), id3.clone()];
+            expected_tombstones.sort();
+            assert_eq!(
+                sent_tombstones, expected_tombstones,
+                "{label}: must reserve only colliding opaque IDs plus existing real tombstones"
+            );
+
+            let mut worker_mirror = SemanticGraph::new(sent_nodes);
+            for tid in &sent_tombstones {
+                worker_mirror.mark_tombstone(tid);
+            }
+            assert_eq!(
+                worker_mirror.allocate_deterministic_id("fn", "m", "g"),
+                id4,
+                "{label}: worker mirror must allocate attempt 4"
+            );
+            assert_eq!(
+                worker_mirror.allocate_deterministic_id("fn", "m", "g"),
+                graph.allocate_deterministic_id("fn", "m", "g")
+            );
+
+            let (eff_k, _) = prepare_bind_graph(&graph, "ts", &create_k);
+            if !expect_minimal {
+                assert!(
+                    matches!(eff_k, Cow::Borrowed(_)),
+                    "full bind without colliding hidden IDs should borrow graph without cloning"
+                );
+            }
+            let mut delta_params = json!({});
+            session::populate_bind_graph_params(
+                &mut delta_params,
+                "ts",
+                Some(&eff_g),
+                &eff_k,
+            );
+            assert_no_leaks(&delta_params, &format!("{label} warm delta"));
+            assert!(
+                delta_params.get("addTombstones").is_none(),
+                "{label}: unrelated bind must not add opaque tombstones"
+            );
+            let removed_tombstones: Vec<String> =
+                serde_json::from_value(delta_params["removeTombstones"].clone()).unwrap();
+            let mut expected_removed = vec![id0.clone(), id2.clone()];
+            expected_removed.sort();
+            assert_eq!(
+                removed_tombstones, expected_removed,
+                "{label}: warm delta must clear transient opaque reservations"
+            );
+
+            let target_opaque = LanguageBindRequest {
+                module: "m".into(),
+                target_node_id: Some(id0.clone()),
+                behavior_tags: Vec::new(),
+                code: "export function g() { return 9; }".into(),
+            };
+            let (eff_target_opaque, _) = prepare_bind_graph(&graph, "ts", &target_opaque);
+            let mut target_params = json!({});
+            session::populate_bind_graph_params(&mut target_params, "ts", None, &eff_target_opaque);
+            assert_no_leaks(&target_params, &format!("{label} target opaque"));
+            let target_tombstones: Vec<String> =
+                serde_json::from_value(target_params["tombstones"].clone()).unwrap();
+            assert_eq!(target_tombstones, expected_tombstones);
         }
     }
 
