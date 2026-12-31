@@ -3,6 +3,10 @@ mod binding;
 pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod check;
+mod config_inspect;
+pub use config_inspect::{
+    apply_sandbox_config, EffectiveSandboxCaps,
+};
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
 pub use deps::DependencyConfig;
@@ -185,6 +189,7 @@ impl McpProfile {
                     | "ket_security_response"
                     | "ket_excise_actor"
                     | "ket_metrics"
+                    | "ket_config"
                     | "ket_migration_register"
                     | "ket_migration_verify"
                     | "ket_migration_status"
@@ -522,6 +527,10 @@ pub(crate) struct RemoteSyncAnchor {
     pub(crate) audit: Vec<String>,
     pub(crate) excision_epoch: u64,
     pub(crate) latest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frontier: Option<FrontierId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) synced_at_unix: Option<u64>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -855,7 +864,7 @@ fn run_custom_verifier_cached(
 ) -> VerificationResult {
     let t0 = Instant::now();
     let tier = DeterminismTier::DeterministicUnit;
-    let salt = cache.fingerprint_salt();
+    let salt = Some(cache.effective_salt_for_policy(policy));
     let cfg_digest = config_and_asset_digest(graph, CUSTOM_CACHE_MARKERS, None);
     let full_has_net = graph
         .nodes
@@ -1207,13 +1216,10 @@ fn compute_sandbox_policy(
     pending_certs: &BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
+    sandbox_caps: EffectiveSandboxCaps,
 ) -> SandboxPolicy {
     if bundles::external(patches) {
-        let mut strict = SandboxPolicy::default()
-            .with_unsafe_allow_unsandboxed(false)
-            .with_bypass_verification_cache(true);
-        strict.extra_env.clear();
-        return strict;
+        return sandbox_caps.apply_external_strict(SandboxPolicy::default());
     }
     let allow_network = if patches.is_empty() {
         false
@@ -1226,9 +1232,11 @@ fn compute_sandbox_policy(
         });
         has_net && all_authorized
     };
-    SandboxPolicy::default()
-        .with_allow_network(allow_network)
-        .with_unsafe_allow_unsandboxed(unsafe_unsandboxed)
+    sandbox_caps.apply_to_policy(
+        SandboxPolicy::default()
+            .with_allow_network(allow_network)
+            .with_unsafe_allow_unsandboxed(unsafe_unsandboxed),
+    )
 }
 
 pub type PreverifiedKey = (String, String, Vec<String>, Vec<String>);
@@ -1264,6 +1272,7 @@ pub(crate) struct DetachedVerifier {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
+    sandbox_caps: EffectiveSandboxCaps,
     bypass_cache: bool,
     injected_secrets: BTreeMap<String, String>,
     redaction: RedactionRegistry,
@@ -1287,6 +1296,7 @@ impl DetachedVerifier {
             pending_certs: &self.pending_certs,
             override_allow_network: self.override_allow_network,
             unsafe_unsandboxed: self.unsafe_unsandboxed,
+            sandbox_caps: self.sandbox_caps,
             bypass_cache: self.bypass_cache,
             injected_secrets: Some(&self.injected_secrets),
             redaction: Some(&self.redaction),
@@ -1538,6 +1548,7 @@ struct Checks<'a> {
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     override_allow_network: Option<bool>,
     unsafe_unsandboxed: bool,
+    sandbox_caps: EffectiveSandboxCaps,
     bypass_cache: bool,
     injected_secrets: Option<&'a BTreeMap<String, String>>,
     redaction: Option<&'a RedactionRegistry>,
@@ -1549,7 +1560,11 @@ impl Checks<'_> {
     }
 
     fn is_clean(&self, graph: &SemanticGraph) -> bool {
-        if self.bypass_cache || self.has_injected_secrets() {
+        if self.bypass_cache
+            || self.has_injected_secrets()
+            || self.unsafe_unsandboxed
+            || !self.sandbox_caps.require_isolation
+        {
             return false;
         }
         let root = graph.merkle_root_hex();
@@ -1571,6 +1586,7 @@ impl Checks<'_> {
             self.pending_certs,
             self.override_allow_network,
             self.unsafe_unsandboxed,
+            self.sandbox_caps,
         );
         if self.bypass_cache {
             policy = policy.with_bypass_verification_cache(true);
@@ -2013,6 +2029,8 @@ pub struct WorkspaceOpenSpec {
     pub hosted_mode: bool,
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
     pub unsafe_unsandboxed_witnesses: bool,
+    pub sandbox_caps: EffectiveSandboxCaps,
+    pub config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     pub webhook_urls: Vec<String>,
     pub webhook_secrets: BTreeMap<String, String>,
     pub webhook_config: WebhookConfig,
@@ -2114,9 +2132,11 @@ pub struct KetWorkspaceServer {
     hosted_mode: bool,
     key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
+    pub(crate) sandbox_caps: EffectiveSandboxCaps,
     pub last_phase_timings: ket_core::PhaseTimings,
     pub search_index: SearchIndexCache,
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
+    config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
 }
 
@@ -2315,7 +2335,14 @@ impl KetWorkspaceServer {
         let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
-        let cache_budgets = ket_core::WorkspaceCacheBudgets::from_env();
+        let effective_cfg =
+            config_inspect::resolve_workspace_config_strict(&store_root, None, &[])?;
+        let cache_budgets = config_inspect::cache_budgets_from_report(&effective_cfg);
+        let sandbox_caps = EffectiveSandboxCaps::from_report(&effective_cfg);
+        let initial_unsandboxed = effective_cfg
+            .value("sandbox.allowUnsandboxed")
+            .and_then(ket_core::ConfigValue::as_bool)
+            .unwrap_or_else(unsafe_unsandboxed_env_enabled);
         let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
         search_index.set_budgets(cache_budgets);
         object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
@@ -2591,6 +2618,7 @@ impl KetWorkspaceServer {
                 ..VerificationCacheConfig::default()
             },
         );
+        verification_cache.set_policy_salt(Some(sandbox_caps.policy_fingerprint()));
         let last_persisted_log = (log_append_state.byte_len > 0 || log.sealed_len() > 0).then(
             || PersistedLogDigest {
                 entry_count: log_append_state.entry_count,
@@ -2681,10 +2709,12 @@ impl KetWorkspaceServer {
             key_home_override: None,
             hosted_mode: false,
             key_id: None,
-            unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
+            unsafe_unsandboxed_witnesses: initial_unsandboxed,
+            sandbox_caps,
             last_phase_timings: ket_core::PhaseTimings::default(),
             search_index,
             cache_budgets,
+            config_flag_overrides: Vec::new(),
             frontier_snapshot_cache: RefCell::new(ket_core::BoundedArcLru::new(
                 cache_budgets.frontier_snapshot_bytes,
             )),
@@ -3065,6 +3095,7 @@ impl KetWorkspaceServer {
             pending_certs,
             override_allow_network,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
             bypass_cache: false,
             injected_secrets: BTreeMap::new(),
             redaction: self.redaction_snapshot(),
@@ -4042,6 +4073,9 @@ impl KetWorkspaceServer {
     }
 
     fn is_graph_known_clean(&self, graph: &SemanticGraph) -> bool {
+        if self.unsafe_unsandboxed_witnesses || !self.sandbox_caps.require_isolation {
+            return false;
+        }
         let root = graph.merkle_root_hex();
         if contains_verified_clean_root(&self.verified_clean_roots, &root) {
             return true;
@@ -4166,6 +4200,7 @@ impl KetWorkspaceServer {
             pending_certs: &self.pending_certs,
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
             bypass_cache,
             injected_secrets: None,
             redaction: Some(&redaction),
@@ -4379,9 +4414,8 @@ impl KetWorkspaceServer {
             return Ok((deps::failure("Verification failed (fail-closed): isolated runner unavailable".into()), true));
         }
         let policy = if bundles::external(&track_patches) {
-            ket_lang::SandboxPolicy::default()
-                .with_unsafe_allow_unsandboxed(false)
-                .with_bypass_verification_cache(true)
+            self.sandbox_caps
+                .apply_external_strict(ket_lang::SandboxPolicy::default())
         } else {
             compute_sandbox_policy(
                 candidate_graph,
@@ -4390,6 +4424,7 @@ impl KetWorkspaceServer {
                 &self.pending_certs,
                 None,
                 self.unsafe_unsandboxed_witnesses,
+                self.sandbox_caps,
             )
         };
         schema_change::check_pin_edit(base_graph, candidate_graph, &track_patches)?;
@@ -4636,6 +4671,7 @@ impl KetWorkspaceServer {
             pending_certs: &self.pending_certs,
             override_allow_network: None,
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
             bypass_cache: false,
             injected_secrets: None,
             redaction: Some(&redaction),
@@ -6958,6 +6994,8 @@ impl KetWorkspaceServer {
         audit: Vec<String>,
         excision_epoch: u64,
         latest: String,
+        frontier: Option<FrontierId>,
+        synced_at_unix: Option<u64>,
     ) {
         self.remote_sync_anchors.insert(
             remote_key.to_string(),
@@ -6965,6 +7003,8 @@ impl KetWorkspaceServer {
                 audit,
                 excision_epoch,
                 latest,
+                frontier,
+                synced_at_unix,
             },
         );
     }
@@ -7052,6 +7092,67 @@ impl KetWorkspaceServer {
     }
 
     /// Return the active evictable workspace cache byte budgets.
+    /// Return the resolved sandbox numeric ceilings enforced for workspace verification.
+    pub const fn sandbox_caps(&self) -> EffectiveSandboxCaps {
+        self.sandbox_caps
+    }
+
+    /// Update sandbox numeric ceilings, invalidating in-memory clean roots and updating
+    /// verification cache policy keys immediately.
+    pub fn set_sandbox_caps(&mut self, caps: EffectiveSandboxCaps) {
+        if self.sandbox_caps != caps {
+            self.sandbox_caps = caps;
+            self.verification_cache
+                .set_policy_salt(Some(caps.policy_fingerprint()));
+            if let Ok(mut roots) = self.verified_clean_roots.write() {
+                roots.clear();
+            }
+        }
+    }
+
+    /// Compute the exact [`SandboxPolicy`] that workspace verification uses for `(graph, patches)`.
+    pub fn effective_sandbox_policy(
+        &self,
+        graph: &SemanticGraph,
+        patches: &[CausalPatch],
+    ) -> SandboxPolicy {
+        compute_sandbox_policy(
+            graph,
+            patches,
+            &self.policies,
+            &self.pending_certs,
+            None,
+            self.unsafe_unsandboxed_witnesses,
+            self.sandbox_caps,
+        )
+    }
+
+    /// Record per-invocation CLI/service flag overrides for parity in config inspection.
+    pub fn set_config_flag_overrides(
+        &mut self,
+        overrides: Vec<(String, String, ket_core::ConfigValue)>,
+    ) {
+        self.config_flag_overrides = overrides;
+    }
+
+    /// Inspect effective configuration settings for this workspace without exposing secrets or restricted paths.
+    pub fn inspect_config(
+        &self,
+        action: &str,
+        key: Option<&str>,
+        scope_filter: Option<&str>,
+        lens_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        config_inspect::inspect_config_json(
+            &self.store_root,
+            lens_dir,
+            &self.config_flag_overrides,
+            action,
+            key,
+            scope_filter,
+        )
+    }
+
     pub const fn cache_budgets(&self) -> ket_core::WorkspaceCacheBudgets {
         self.cache_budgets
     }
@@ -7370,6 +7471,8 @@ impl KetWorkspaceServer {
             hosted_mode: self.hosted_mode,
             cache_budgets: self.cache_budgets,
             unsafe_unsandboxed_witnesses: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
+            config_flag_overrides: self.config_flag_overrides.clone(),
             webhook_urls: self
                 .webhook_urls
                 .lock()
@@ -7395,6 +7498,9 @@ impl KetWorkspaceServer {
             self.enter_hosted_mode();
         }
         self.unsafe_unsandboxed_witnesses = spec.unsafe_unsandboxed_witnesses;
+        self.set_sandbox_caps(spec.sandbox_caps);
+        self.config_flag_overrides
+            .clone_from(&spec.config_flag_overrides);
         self.set_cache_budgets(spec.cache_budgets);
         self.webhook_config = spec.webhook_config.clone();
         self.webhook_auto_dispatch = spec.webhook_auto_dispatch;
@@ -7932,6 +8038,7 @@ impl KetWorkspaceServer {
             | "ket_tracks"
             | "ket_track_show"
             | "ket_metrics"
+            | "ket_config"
             | "ket_list_nodes"
             | "ket_migration_status" => {
                 let _lock = self.lock_current()?;
@@ -11088,6 +11195,15 @@ impl KetWorkspaceServer {
                 "verificationCache": self.verification_cache.stats(),
                 "memoryAttribution": self.memory_attribution(),
             })),
+            "ket_config" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                let key = args.get("key").and_then(Value::as_str);
+                let scope_filter = args.get("scope").and_then(Value::as_str);
+                self.inspect_config(action, key, scope_filter, None)
+            }
             "ket_migration_register" => self.tool_migration_register(args),
             "ket_migration_verify" => self.tool_migration_verify(args),
             "ket_migration_status" => self.tool_migration_status(args),
@@ -12495,6 +12611,7 @@ pub use identity::InitKeyMode;
 pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
+    compute_lens_drift, compute_remote_freshness,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance, dry_check_human_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
@@ -12505,13 +12622,14 @@ pub use lens::{
     sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, CausalConflictDetail, ConcurrentChangeKind,
     ConcurrentModificationWarning, ContractDriftWarning, LensBinding, LensCheckEditReport,
-    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
-    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
-    LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, NodeChangeProvenance, PreservedBase, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, VerificationFailureDetail,
-    DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION,
-    MAX_PER_FILE_READ_ENTRIES,
+    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
+    LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
+    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
+    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
+    PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
+    StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
+    VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
+    LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
 };
 
 pub fn init_ket_workspace(

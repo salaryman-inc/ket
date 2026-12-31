@@ -2,7 +2,7 @@ use super::{digest, Hashes};
 use ket_core::{render_node_body, GraphOp, SemanticGraph};
 use ket_lang::source_merge;
 use ket_lang::{LanguageBindRequest, LanguageRegistry};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -165,6 +165,40 @@ pub(super) fn hashes(registry: &LanguageRegistry, lang: &str, code: &str) -> Opt
     )
 }
 
+/// Return `true` when every declaration in `local` is either unchanged from `base`
+/// or present in `landed_names`, with no unlanded local additions.
+pub(super) fn all_declarations_clean_or_landed(
+    registry: &LanguageRegistry,
+    lang: &str,
+    base: &Hashes,
+    local: &[u8],
+    landed_names: &BTreeSet<String>,
+) -> bool {
+    if landed_names.is_empty() {
+        return false;
+    }
+    let Ok(local_str) = std::str::from_utf8(local) else {
+        return false;
+    };
+    let Some(left) = declarations(registry, lang, local_str) else {
+        return false;
+    };
+    if left.is_empty() {
+        return false;
+    }
+    let mut saw_landed = false;
+    for (name, range) in &left {
+        if landed_names.contains(name) {
+            saw_landed = true;
+            continue;
+        }
+        if base.get(name) != Some(&digest(&local_str[range.clone()])) {
+            return false;
+        }
+    }
+    saw_landed
+}
+
 /// Only splice clean declarations. Keep local additions, deletions, comments and
 /// conflicting edits intact. An ambiguous parse leaves the entire file alone.
 pub(super) fn three_way(
@@ -174,6 +208,7 @@ pub(super) fn three_way(
     base: &Hashes,
     local: &[u8],
     remote: &[u8],
+    landed_names: &BTreeSet<String>,
 ) -> Option<Vec<u8>> {
     let local = std::str::from_utf8(local).ok()?;
     let remote = std::str::from_utf8(remote).ok()?;
@@ -184,7 +219,7 @@ pub(super) fn three_way(
     }
     let mut replacements = Vec::new();
     for (name, range) in &left {
-        if base.get(name) == Some(&digest(&local[range.clone()])) {
+        if base.get(name) == Some(&digest(&local[range.clone()])) || landed_names.contains(name) {
             let incoming = right.get(name).map_or("", |r| &remote[r.clone()]);
             replacements.push((range.clone(), incoming.to_owned()));
         } else if let (Some(ctx), Some(hash), Some(r)) = (&context, base.get(name), right.get(name))

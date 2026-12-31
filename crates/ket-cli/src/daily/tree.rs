@@ -1,7 +1,9 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
+use ket_daemon::server::DaemonClient;
 use ket_daemon::{
-    open_raw_lens, CausalConflictDetail, KetWorkspaceServer, LocalLensManifest, SuperpositionDetail,
+    compute_lens_drift, compute_remote_freshness, open_raw_lens, CausalConflictDetail,
+    KetWorkspaceServer, LocalLensManifest, RemoteFreshnessState, SuperpositionDetail,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -254,6 +256,17 @@ pub(super) fn inspect(
             }
         }
     }
+    let local_frontier = ws.repo.frontier_id();
+    let drift = compute_lens_drift(&m, &local_frontier, excision_warning);
+    let remote_freshness = if diff {
+        None
+    } else {
+        let observed_upstream = DaemonClient::discover(&ws.store_root)
+            .ok()
+            .flatten()
+            .and_then(|c| c.observed_upstream());
+        Some(compute_remote_freshness(ws, observed_upstream.as_ref())?)
+    };
     let quiet = crate::cli_contract::is_quiet();
     if !emit_json && !quiet {
         if excision_warning {
@@ -261,9 +274,17 @@ pub(super) fn inspect(
         }
         println!(
             "Frontier {}  working base {}",
-            ws.repo.frontier_id(),
+            local_frontier,
             m.base_frontier
         );
+        if !diff {
+            println!("{}", drift.format_human());
+            if let Some(ref rf) = remote_freshness {
+                for line in rf.format_human_lines() {
+                    println!("{line}");
+                }
+            }
+        }
     }
     let files = m.changed_paths(root)?;
     let mut ops = vec![];
@@ -507,9 +528,11 @@ pub(super) fn inspect(
             && superpositions.is_empty()
             && causal_conflicts.is_empty();
         let payload = json!({
-            "frontier": ws.repo.frontier_id(),
+            "frontier": local_frontier,
             "workingBase": m.base_frontier,
             "clean": clean,
+            "drift": drift,
+            "remoteFreshness": remote_freshness,
             "advisoryLeases": ket_daemon::advisory::cached(&ws.store_root),
             "excisionWarning": excision_warning,
             "files": json_files,
@@ -639,15 +662,25 @@ pub(super) fn inspect(
             println!(
                 "Next: run `ket diff` to inspect variants, then `ket resolve <target> --from-lens` or `--take <N>`."
             );
+        } else if changed > 0 && drift.drifted {
+            println!(
+                "Next: run `ket diff` to inspect changes, `ket check` to preview reconciliation against {local_frontier}, `ket sync` to update clean files while preserving local edits, or `ket land -m \"<summary>\"` to land."
+            );
         } else if changed > 0 {
             println!(
                 "Next: run `ket diff` to inspect changes, `ket check` to verify, or `ket land -m \"<summary>\"` to land."
             );
-        } else if m.base_frontier != ws.repo.frontier_id() {
+        } else if drift.incoming_changes_available {
             println!(
-                "Next: run `ket sync` to update working files to {}.",
-                ws.repo.frontier_id()
+                "Next: run `ket sync` to update working files to {local_frontier}."
             );
+        } else if remote_freshness.as_ref().is_some_and(|rf| {
+            matches!(
+                rf.state,
+                RemoteFreshnessState::Behind | RemoteFreshnessState::Diverged
+            )
+        }) {
+            println!("Next: run `ket sync` to reconcile known remote changes.");
         }
     }
     Ok(())

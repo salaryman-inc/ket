@@ -39,6 +39,7 @@ pub use object_store::{
 #[allow(deprecated)]
 pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use workspace::{
+    apply_sandbox_config, EffectiveSandboxCaps,
     canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     check_lens_edit_offline, clear_lens_reads, compute_node_provenance,
     compute_webhook_signature, deliver_webhook_json, dry_check_human_lens,
@@ -47,6 +48,9 @@ pub use workspace::{
     hydrate_lens_asset, hydrate_lens_cone, init_ket_workspace, init_ket_workspace_in,
     init_ket_workspace_with_mode, init_ket_workspace_with_options, land_human_lens,
     land_human_lens_detailed, land_human_lens_with_transport, load_lens_conflicts_sidecar,
+    compute_lens_drift, compute_remote_freshness, RemoteFreshnessReport,
+    ObservedUpstreamFrontier, LensDriftReport, LensDriftState,
+    RemoteFreshnessState, RemoteEndpointFreshness,
     load_lens_reads, load_lens_registry, load_pinned_release_trust_roots, open_agent_lens,
     open_human_lens, open_human_lens_with_mode, open_lens_for_actor, open_raw_lens,
     record_lens_file_read, refresh_lens_after_resolve, refresh_lens_conflicts_sidecar,

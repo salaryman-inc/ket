@@ -214,16 +214,37 @@ impl CachedVerificationPayload {
 
 /// Returns `true` when `policy` is safe for verification cache reads and writes.
 ///
-/// Requires deterministic network-isolated sandboxing and no decrypted secrets or confidential
-/// modules that mandate cache bypass.
+/// Requires deterministic full OS sandboxing (network, filesystem, and resource isolation)
+/// and no decrypted secrets or confidential modules that mandate cache bypass.
 pub const fn sandbox_policy_is_cacheable(policy: &SandboxPolicy) -> bool {
     !policy.unsafe_allow_unsandboxed
         && !policy.allow_network
         && policy.require_network_isolation
+        && policy.require_filesystem_isolation
+        && policy.require_resource_limits
         && !policy.force_unavailable_for_test
         && !policy.bypass_verification_cache
         && policy.secret_redaction_values.is_empty()
         && policy.opaque_redaction_identifiers.is_empty()
+}
+
+/// Deterministic canonical fingerprint of a [`SandboxPolicy`]'s numeric ceilings and isolation flags.
+///
+/// Mixed into [`VerificationCacheKey::verifier_fingerprint`] so tightening machine or workspace
+/// sandbox caps (memory, processes, CPU, output, timeout, isolation) automatically invalidates
+/// prior cached verdicts.
+pub fn sandbox_policy_fingerprint(policy: &SandboxPolicy) -> String {
+    format!(
+        "sandbox:mem={}:proc={}:cpu={}:out={}:timeout_ms={}:iso={}{}{}",
+        policy.max_memory_bytes,
+        policy.max_processes,
+        policy.max_cpu_secs,
+        policy.max_output_bytes,
+        policy.timeout.as_millis(),
+        u8::from(policy.require_network_isolation),
+        u8::from(policy.require_filesystem_isolation),
+        u8::from(policy.require_resource_limits),
+    )
 }
 
 fn is_cacheable_telemetry(telemetry: &ket_core::SandboxTelemetry) -> bool {
@@ -309,6 +330,7 @@ struct CacheInner {
     mac_key: Option<[u8; 32]>,
     config: VerificationCacheConfig,
     fingerprint_salt: Option<String>,
+    policy_salt: Option<String>,
     clock_override: Option<u64>,
     seq: u64,
     total_bytes: u64,
@@ -343,6 +365,7 @@ impl VerificationCache {
             mac_key,
             config,
             fingerprint_salt: None,
+            policy_salt: None,
             clock_override: None,
             seq: 0,
             total_bytes: 0,
@@ -363,6 +386,7 @@ impl VerificationCache {
                 mac_key: generate_random_mac_key().ok(),
                 config,
                 fingerprint_salt: None,
+                policy_salt: None,
                 clock_override: None,
                 seq: 0,
                 total_bytes: 0,
@@ -416,6 +440,41 @@ impl VerificationCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.fingerprint_salt.clone()
+    }
+
+    /// Set the workspace sandbox policy fingerprint salt used by policy-less cache probes.
+    pub fn set_policy_salt(&self, salt: Option<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.policy_salt = salt;
+    }
+
+    /// Return the combined verifier salt for `policy`, binding cache keys to sandbox numeric ceilings.
+    pub fn effective_salt_for_policy(&self, policy: &SandboxPolicy) -> String {
+        let base = self.fingerprint_salt();
+        let policy_fp = sandbox_policy_fingerprint(policy);
+        match base {
+            Some(ref s) if !s.is_empty() => format!("{s}|{policy_fp}"),
+            _ => policy_fp,
+        }
+    }
+
+    /// Return the combined verifier salt for policy-less cache clean probes, honoring [`Self::set_policy_salt`].
+    pub fn effective_salt_for_default_policy(&self) -> String {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy_fp = guard
+            .policy_salt
+            .clone()
+            .unwrap_or_else(|| sandbox_policy_fingerprint(&SandboxPolicy::default()));
+        match guard.fingerprint_salt.as_deref() {
+            Some(s) if !s.is_empty() => format!("{s}|{policy_fp}"),
+            _ => policy_fp,
+        }
     }
 
     /// Override the wall-clock Unix timestamp (seconds) used for TTL checks (for deterministic tests).

@@ -266,6 +266,46 @@ async fn snapshot(State(state): State<Shared>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
+struct ConfigQuery {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    explain: Option<bool>,
+}
+
+async fn effective_config(
+    State(state): State<Shared>,
+    Query(query): Query<ConfigQuery>,
+) -> Response {
+    let action = query.action.unwrap_or_else(|| {
+        if query.explain == Some(true) {
+            "explain".to_string()
+        } else if query.key.is_some() {
+            "get".to_string()
+        } else {
+            "list".to_string()
+        }
+    });
+    match state
+        .write(move |ws| {
+            ws.inspect_config(&action, query.key.as_deref(), query.scope.as_deref(), None)
+        })
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct MetricsQuery {
     #[serde(default)]
     format: Option<String>,
@@ -413,6 +453,7 @@ fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router
         .route("/api/lens/sync", post(sync))
         .route("/api/diff", get(range_diff))
         .route("/api/snapshot", get(snapshot))
+        .route("/api/config", get(effective_config))
         .route("/api/metrics", get(metrics))
         .route("/events", get(events))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
