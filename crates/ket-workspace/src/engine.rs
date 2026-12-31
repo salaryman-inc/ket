@@ -30,6 +30,25 @@ pub fn workspace_id_for_genesis(genesis_graph: &SemanticGraph) -> String {
     format!("ket-ws-v1:{}", genesis_graph.merkle_root_hex())
 }
 
+/// Read the canonical genesis workspace identifier (`ket-ws-v1:<merkle_root>`) in O(1).
+///
+/// Inspects `.ket/checkpoints/genesis.json` strictly read-only without hydrating node
+/// headers, acquiring `.ket/lock`, or mutating disk state.
+pub fn read_genesis_workspace_id(store_root: &Path) -> Result<Option<String>, String> {
+    let ket_dir = store_root.join(".ket");
+    if !ket_dir.is_dir() {
+        return Ok(None);
+    }
+    let object_store = crate::object_store::ContentObjectStore::open_readonly(store_root)?;
+    let Some(cp) = object_store.load_checkpoint_meta("genesis")? else {
+        return Ok(None);
+    };
+    if cp.merkle_root_hex.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!("ket-ws-v1:{}", cp.merkle_root_hex)))
+}
+
 /// Recover any pending `.ket/transaction.json` journal on disk using crash-safe
 /// idempotent redo/rollback semantics.
 pub fn recover_workspace_transaction(

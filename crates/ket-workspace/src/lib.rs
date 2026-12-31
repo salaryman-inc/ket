@@ -18,11 +18,11 @@ pub mod verifier;
 pub mod workspace;
 
 pub use engine::{
-    has_pending_transaction, recover_workspace_transaction, recover_workspace_transaction_typed,
-    workspace_id_for_genesis, workspace_revision, workspace_revision_id, HostedWorkspaceEngine,
-    ProposalReviewContext, WorkspaceAuthorizationApi, WorkspaceHistoryApi,
-    WorkspaceReconciliationApi, WorkspaceSubmissionTransport, WorkspaceTransactionApi,
-    WorkspaceVerificationApi,
+    has_pending_transaction, read_genesis_workspace_id, recover_workspace_transaction,
+    recover_workspace_transaction_typed, workspace_id_for_genesis, workspace_revision,
+    workspace_revision_id, HostedWorkspaceEngine, ProposalReviewContext,
+    WorkspaceAuthorizationApi, WorkspaceHistoryApi, WorkspaceReconciliationApi,
+    WorkspaceSubmissionTransport, WorkspaceTransactionApi, WorkspaceVerificationApi,
 };
 pub use error::{
     classify_legacy_message, IpcErrorPayload, IpcResultEnvelope, WorkspaceError,

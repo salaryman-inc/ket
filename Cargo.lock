@@ -1613,6 +1613,7 @@ dependencies = [
  "ket-crypto",
  "ket-lang",
  "ket-workspace",
+ "ket-workspace-host",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -1834,6 +1835,7 @@ dependencies = [
  "ket-daemon",
  "ket-lang",
  "ket-workspace",
+ "ket-workspace-host",
  "postgres",
  "rand_core 0.6.4",
  "ring",
@@ -1876,6 +1878,19 @@ dependencies = [
  "tracing",
  "ureq",
  "url",
+]
+
+[[package]]
+name = "ket-workspace-host"
+version = "0.2.0"
+dependencies = [
+ "ket-core",
+ "ket-crypto",
+ "ket-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

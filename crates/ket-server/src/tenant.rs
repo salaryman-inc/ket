@@ -138,7 +138,7 @@ pub struct IssuedTenantToken {
 
 /// Canonical workspace identifier bound into hosted proposal approval payloads for `<org>/<repo>`.
 pub fn hosted_workspace_id(org: &str, repo: &str) -> String {
-    format!("ket-tenant-v1:{org}/{repo}")
+    ket_workspace_host::hosted_store_id_string(org, repo)
 }
 
 /// Request to create a shared proposal inside a hosted repository.
@@ -981,6 +981,15 @@ impl TenantManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invalidate_tenant(&ns)
+    }
+
+    pub(crate) fn repo_active_subscriber_count(&self, org: &str, repo: &str) -> usize {
+        let ns = format!("{org}/{repo}");
+        self.repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ns)
+            .map_or(0, |hub| hub.active_subscriber_count())
     }
 
     /// Check whether a raw bearer token matches the server admin token.
