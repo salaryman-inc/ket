@@ -188,7 +188,7 @@ impl Runner {
             formatters,
         };
         let execute = |mut job: Job| -> Result<VerificationAttestation, String> {
-            let env = ket_daemon::verifier::environment(&job.graph, &tools);
+            let env = ket_daemon::verifier::environment(&job.graph, &tools)?;
             if let Some(dir) = &self.dependencies {
                 for graph in [&mut job.graph, &mut job.base] {
                     for (ecosystem, hash) in ket_daemon::workspace::dependency_fingerprints(graph) {

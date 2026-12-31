@@ -30,6 +30,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct TrustedRunnersGuard {
     _lock: MutexGuard<'static, ()>,
     prev: Option<std::ffi::OsString>,
@@ -37,9 +43,7 @@ struct TrustedRunnersGuard {
 
 impl TrustedRunnersGuard {
     fn enable() -> Self {
-        let lock = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = env_lock();
         let prev = std::env::var_os("KET_TRUST_PROJECT_RUNNERS");
         std::env::set_var("KET_TRUST_PROJECT_RUNNERS", "1");
         Self { _lock: lock, prev }
@@ -181,6 +185,7 @@ fn collect_cache_entry_files(cache_dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn unchanged_unrelated_affected_edits_and_cold_restart_count_real_checks() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[
         ("leaf.py", "def rate() -> int:\n    return 10\n"),
         (
@@ -539,6 +544,7 @@ fn fresh_bypass_policy_changes_and_non_determinism_policy_force_recomputation() 
 
 #[test]
 fn tampered_evidence_and_corrupt_mac_reject_fail_closed_and_recompute() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[(
         "calc.py",
         "def value() -> int:\n    return 1\n",
@@ -624,6 +630,7 @@ fn tampered_evidence_and_corrupt_mac_reject_fail_closed_and_recompute() {
 
 #[test]
 fn failed_checks_cache_negatively_across_restart_and_never_promote() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[(
         "service.py",
         "def compute() -> int:\n    return 1\n",
@@ -684,6 +691,7 @@ fn failed_checks_cache_negatively_across_restart_and_never_promote() {
 
 #[test]
 fn revocation_and_narrowed_permissions_block_land_despite_valid_cached_evidence() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[(
         "app.py",
         "def greet() -> str:\n    return 'hi'\n",
@@ -788,6 +796,7 @@ fn revocation_and_narrowed_permissions_block_land_despite_valid_cached_evidence(
 
 #[test]
 fn local_cache_hit_never_satisfies_hosted_runner_attestation_and_revoked_verifier_fails() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[(
         "lib.py",
         "def score() -> int:\n    return 1\n",
@@ -850,7 +859,8 @@ fn local_cache_hit_never_satisfies_hosted_runner_attestation_and_revoked_verifie
         subject: job.subject.clone(),
         verifier: "ci-runner".into(),
         builder_id: "ket-runner://ci/linux-1".into(),
-        env_fingerprint: ket_daemon::verifier::environment(&job.graph, env!("CARGO_PKG_VERSION")),
+        env_fingerprint: ket_daemon::verifier::environment(&job.graph, env!("CARGO_PKG_VERSION"))
+            .unwrap(),
         sandbox_mode: "os_network_denied".into(),
         verification_result: ket_crypto::verification::Checks::from_result(&v2, false),
         lease: job.lease.clone(),
@@ -1083,6 +1093,7 @@ sys.exit(1 if failures else 0)
 
 #[test]
 fn evidence_decisions_for_428_are_redacted_and_disk_memory_stay_bounded_per_377() {
+    let _env = env_lock();
     let repo_dir = make_repo(&[(
         "app.py",
         "def run() -> int:\n    return 1\n",
@@ -1161,4 +1172,342 @@ fn evidence_decisions_for_428_are_redacted_and_disk_memory_stay_bounded_per_377(
             .contains("SUPER_SECRET_TOKEN_402"),
         "secret value must be redacted from evidence detail: {d:?}"
     );
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
+fn absolute_python() -> String {
+    let out = std::process::Command::new(python_executable())
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn write_python_tool(path: &Path, version: u32, python: &str) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\n# ket-test-python-tool-v{version}\nexec {python} \"$@\"\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn py_typecheck_decision(res: &VerificationResult) -> ket_core::EvidenceDecision {
+    res.evidence()
+        .decisions
+        .iter()
+        .find(|d| d.check_id == "typecheck:py")
+        .cloned()
+        .unwrap_or_else(|| panic!("missing typecheck:py decision: {:?}", res.evidence()))
+}
+
+fn assert_py_group_reused(res: &VerificationResult, context: &str) {
+    assert!(res.ok, "{context}: {res:?}");
+    let d = py_typecheck_decision(res);
+    assert!(!d.actual_executed, "{context}: unchanged py group must reuse evidence: {d:?}");
+    assert_eq!(d.outcome, EvidenceOutcome::Reused, "{context}: {d:?}");
+}
+
+fn assert_py_group_recomputed(res: &VerificationResult, context: &str) {
+    let d = py_typecheck_decision(res);
+    assert!(
+        d.actual_executed,
+        "{context}: unchanged py group must actually re-execute after input change: {d:?}"
+    );
+    assert_ne!(d.outcome, EvidenceOutcome::Reused, "{context}: {d:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn in_process_tool_env_and_extra_read_changes_recompute_unchanged_language_group() {
+    let _lock = env_lock();
+    let python = absolute_python();
+    let tool_dir = tempfile::tempdir().unwrap();
+    let tool = tool_dir.path().join("ket-test-python");
+    write_python_tool(&tool, 1, &python);
+    let _tool_env = EnvVarGuard::set("KET_PYTHON_CMD", &tool);
+    let _seed_env = EnvVarGuard::unset("PYTHONHASHSEED");
+
+    let repo_dir = make_repo(&[
+        ("calc.py", "def add(a: int, b: int) -> int:\n    return a + b\n"),
+        (
+            "ui.ts",
+            "export function label(n: number): string {\n  return `n=${n}`;\n}\n",
+        ),
+    ]);
+    let key = ActorKeyPair::generate("alice").unwrap();
+    let mut ws = KetWorkspaceServer::new(repo_dir.path(), None, McpProfile::Full).unwrap();
+    ws.register_public_key_agent("alice", &key.public_key_b64, CapabilityPolicy::default());
+    ws.tests.runners.clear();
+
+    let base = ws.verify_graph(&ws.repo.graph, &[]);
+    assert!(base.ok, "{base:?}");
+
+    let lens = open_lens(&ws, Some("alice"));
+    let check_ts_edit = |ws: &KetWorkspaceServer, n: u32| {
+        fs::write(
+            lens.path().join("ui.ts"),
+            format!("export function label(n: number): string {{\n  return `n=${{n + {n}}}`;\n}}\n"),
+        )
+        .unwrap();
+        dry_check_human_lens_with_options(
+            lens.path(),
+            ws,
+            &LensCheckOptions {
+                scope: CandidateScopeMode::Frontier,
+                actor_id: Some("alice".into()),
+                ..LensCheckOptions::default()
+            },
+        )
+        .unwrap()
+        .verification
+    };
+
+    assert_py_group_reused(&check_ts_edit(&ws, 1), "baseline");
+
+    write_python_tool(&tool, 2, &python);
+    assert_py_group_recomputed(&check_ts_edit(&ws, 2), "in-place python tool change");
+
+    let rebase = ws.verify_graph(&ws.repo.graph, &[]);
+    assert!(rebase.ok, "{rebase:?}");
+    assert_py_group_reused(&check_ts_edit(&ws, 3), "re-verified base under new tool");
+
+    let seed_env = EnvVarGuard::set("PYTHONHASHSEED", "402");
+    assert_py_group_recomputed(&check_ts_edit(&ws, 4), "python environment change");
+    let rebase = ws.verify_graph(&ws.repo.graph, &[]);
+    assert!(rebase.ok, "{rebase:?}");
+    assert_py_group_reused(&check_ts_edit(&ws, 5), "re-verified base under new env");
+    drop(seed_env);
+    assert_py_group_reused(
+        &check_ts_edit(&ws, 6),
+        "environment reverted to one whose base evidence was already verified",
+    );
+
+    let base_graph = ws.repo.graph.clone();
+    let mut candidate = base_graph.clone();
+    let mut ts_node = candidate
+        .nodes
+        .values()
+        .find(|n| n.language == "ts" && n.name == "label")
+        .cloned()
+        .expect("ts label node");
+    ts_node.body = ts_node.body.replace("n=", "m=");
+    candidate.upsert_node(ts_node);
+
+    let extra = tool_dir.path().join("extra_input.txt");
+    fs::write(&extra, "extra-v1").unwrap();
+    let policy = SandboxPolicy::default().with_extra_read_path(&extra);
+    let cache = ket_lang::VerificationCache::in_memory(VerificationCacheConfig::default());
+    let pool = ket_lang::WarmVerificationPool::new();
+    let verify = |base: Option<&SemanticGraph>, known_clean: bool, g: &SemanticGraph, p: &SandboxPolicy| {
+        ws.registry
+            .verify_polyglot_graph_cached_with_sandbox_options(
+                &pool, "evidence-402", base, known_clean, g, &[], &cache, p, false,
+            )
+            .unwrap()
+    };
+    let warm_base = verify(None, false, &base_graph, &policy);
+    assert!(warm_base.ok, "{warm_base:?}");
+    assert!(ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(
+        &base_graph,
+        &cache,
+        &policy
+    ));
+    assert_py_group_reused(
+        &verify(Some(&base_graph), true, &candidate, &policy),
+        "warm baseline with extra read input",
+    );
+
+    fs::write(&extra, "extra-v2").unwrap();
+    let known_after_edit =
+        ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(&base_graph, &cache, &policy);
+    assert!(
+        !known_after_edit,
+        "editing an extra read input must invalidate the base clean verdict"
+    );
+    assert_py_group_recomputed(
+        &verify(Some(&base_graph), known_after_edit, &candidate, &policy),
+        "extra read input edit",
+    );
+
+    let gen_dir = repo_dir.path().join("generated");
+    fs::create_dir_all(&gen_dir).unwrap();
+    let gen_target = tool_dir.path().join("schema_target.py");
+    fs::write(&gen_target, "VERSION = 1\n").unwrap();
+    std::os::unix::fs::symlink(&gen_target, gen_dir.join("schema.gen.py")).unwrap();
+    let unknown = verify(Some(&base_graph), true, &candidate, &policy);
+    let d = py_typecheck_decision(&unknown);
+    assert!(
+        d.actual_executed,
+        "uncertain generated input must recompute even when the caller reports a clean base: {d:?}"
+    );
+    assert_eq!(d.outcome, EvidenceOutcome::Bypassed);
+    assert_eq!(d.reason, EvidenceReason::UnknownInput);
+    assert!(
+        !ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(&base_graph, &cache, &policy),
+        "uncertain generated input must never report a clean base"
+    );
+}
+
+#[test]
+fn missing_tool_and_unknown_plugin_runtime_never_yield_stable_fallback_identity() {
+    let _lock = env_lock();
+    let repo_dir = make_repo(&[("calc.py", "def add(a: int, b: int) -> int:\n    return a + b\n")]);
+    let ws = KetWorkspaceServer::new(repo_dir.path(), None, McpProfile::Full).unwrap();
+    let graph = ws.repo.graph.clone();
+
+    let ok_env = ket_daemon::verifier::environment(&graph, "toolchain");
+    assert!(ok_env.is_ok(), "{ok_env:?}");
+
+    {
+        let _tool = EnvVarGuard::set("KET_PYTHON_CMD", "/nonexistent/ket-missing-python-402");
+        let err = ket_daemon::verifier::environment(&graph, "toolchain");
+        assert!(
+            err.as_ref().is_err_and(|e| e.contains("unknown")),
+            "hosted attestation environment must fail closed for a missing tool: {err:?}"
+        );
+        assert_eq!(
+            ket_lang::cache::verifier_fingerprint_for_lang_checked(
+                "typecheck",
+                "py",
+                &graph,
+                ket_lang::DeterminismTier::DeterministicTypecheck,
+                None,
+                &SandboxPolicy::default(),
+            ),
+            Err(EvidenceReason::UnknownInput)
+        );
+        let r1 = ws.verify_graph(&graph, &[]);
+        let r2 = ws.verify_graph(&graph, &[]);
+        for r in [&r1, &r2] {
+            let d = py_typecheck_decision(r);
+            assert!(d.actual_executed, "{d:?}");
+            assert_eq!(d.reason, EvidenceReason::UnknownInput, "{d:?}");
+        }
+    }
+
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let entry = plugin_dir.path().join("toy_plugin.bin");
+    fs::write(&entry, b"toy").unwrap();
+    let pin = ket_lang::ExternalLanguagePluginPin {
+        id: "toy".into(),
+        extensions: vec![".toy".into()],
+        entry_path: entry.to_string_lossy().into_owned(),
+        expected_sha512: ket_lang::sha512_hex(b"toy"),
+    };
+    let missing_rt = ket_lang::ExternalPluginAdapter::new(pin.clone(), SandboxPolicy::default())
+        .unwrap()
+        .with_runtime("/nonexistent/ket-missing-runtime-402", vec![]);
+    assert_eq!(
+        ket_lang::LanguageAdapter::verifier_fingerprint_identity_checked(&missing_rt),
+        Err(EvidenceReason::UnknownInput)
+    );
+    assert_eq!(
+        ket_lang::LanguageAdapter::verifier_fingerprint_identity(&missing_rt),
+        None,
+        "unknown plugin runtime must not produce a stable cacheable identity"
+    );
+    assert_eq!(
+        ket_lang::cache::verifier_fingerprint_for_adapter_checked(
+            "adapter",
+            &missing_rt,
+            &graph,
+            ket_lang::DeterminismTier::DeterministicUnit,
+            None,
+            &SandboxPolicy::default(),
+        ),
+        Err(EvidenceReason::UnknownInput)
+    );
+    let present_rt = ket_lang::ExternalPluginAdapter::new(pin, SandboxPolicy::default())
+        .unwrap()
+        .with_runtime(absolute_python(), vec!["-I".into()]);
+    assert!(ket_lang::LanguageAdapter::verifier_fingerprint_identity_checked(&present_rt)
+        .is_ok_and(|id| id.is_some()));
+}
+
+#[test]
+fn custom_verifier_short_circuits_rebind_to_tool_environment() {
+    let _lock = env_lock();
+    let _cc = EnvVarGuard::unset("CC");
+    let repo_dir = make_repo(&[
+        ("pricing.py", "def tax(x: int) -> int:\n    return x // 10\n"),
+        ("shipping.py", "def ship(w: int) -> int:\n    return w * 5\n"),
+    ]);
+    let key = ActorKeyPair::generate("alice").unwrap();
+    let mut ws = KetWorkspaceServer::new(repo_dir.path(), None, McpProfile::Full).unwrap();
+    ws.register_public_key_agent("alice", &key.public_key_b64, CapabilityPolicy::default());
+    ws.tests.runners.clear();
+    let calls = attach_counting_verifier(&mut ws);
+
+    assert!(ws.verify_graph(&ws.repo.graph, &[]).ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let lens = open_lens(&ws, Some("alice"));
+    fs::write(
+        lens.path().join("pricing.py"),
+        "def tax(x: int) -> int:\n    return x // 20\n",
+    )
+    .unwrap();
+    let check = |ws: &KetWorkspaceServer| {
+        dry_check_human_lens_with_options(
+            lens.path(),
+            ws,
+            &LensCheckOptions {
+                scope: CandidateScopeMode::Frontier,
+                actor_id: Some("alice".into()),
+                ..LensCheckOptions::default()
+            },
+        )
+        .unwrap()
+        .verification
+    };
+    assert!(check(&ws).ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let reused = check(&ws);
+    assert!(reused.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "identical environment reuses evidence");
+    assert_eq!(reused.evidence().checks_reused, 1);
+
+    let cc = EnvVarGuard::set("CC", "ket-402-cc");
+    let after_env = check(&ws);
+    assert!(after_env.ok);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "native toolchain environment change must re-execute the custom verifier"
+    );
+    assert_eq!(after_env.evidence().checks_executed, 1);
+    drop(cc);
 }

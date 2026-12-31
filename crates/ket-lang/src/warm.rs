@@ -3384,31 +3384,6 @@ fn cached_typecheck_for_lang(
             },
         });
     }
-    if base_known_clean {
-        if let Some(prev) = base {
-            if !changed_ids.is_empty()
-                && !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
-            {
-                return Ok(CachedTypecheckOutcome {
-                    type_errors: Vec::new(),
-                    proj_ms: 0.0,
-                    type_ms: 0.0,
-                    hits: 1,
-                    misses: 0,
-                    sandbox: None,
-                    decision: EvidenceDecision {
-                        check_id,
-                        class: CheckDeterminismClass::EnvironmentDependent,
-                        outcome: EvidenceOutcome::Reused,
-                        reason: EvidenceReason::CacheHitDirtyCone,
-                        actual_executed: false,
-                        detail: Some("unchanged language group on verified base".to_owned()),
-                    },
-                });
-            }
-        }
-    }
-
     let cfg_digest = match cfg_digest {
         Ok(d) => d,
         Err(reason) => {
@@ -3464,6 +3439,31 @@ fn cached_typecheck_for_lang(
             });
         }
     };
+    if base_known_clean {
+        if let Some(prev) = base {
+            if !changed_ids.is_empty()
+                && !changed_touches_langs_or_assets(prev, graph, changed_ids, langs)
+            {
+                return Ok(CachedTypecheckOutcome {
+                    type_errors: Vec::new(),
+                    proj_ms: 0.0,
+                    type_ms: 0.0,
+                    hits: 1,
+                    misses: 0,
+                    sandbox: None,
+                    decision: EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: EvidenceReason::CacheHitDirtyCone,
+                        actual_executed: false,
+                        detail: Some("unchanged language group on verified base".to_owned()),
+                    },
+                });
+            }
+        }
+    }
+
     let full_key = VerificationCacheKey {
         verifier_fingerprint: fp.clone(),
         witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
@@ -3934,6 +3934,55 @@ fn is_graph_typecheck_cached_clean_with_salt(
         return false;
     }
     true
+}
+
+/// Compute a token binding an in-process "verified clean" memo to the current environment.
+///
+/// Covers the toolchain, environment variables, extra read inputs, generated/native inputs, and
+/// official adapter identities of every code language group present in `graph`.
+///
+/// Fails closed with [`EvidenceReason::UnknownInput`] whenever any input cannot be fingerprinted,
+/// so callers never memoize or trust a clean verdict under an uncertain environment.
+pub fn graph_verification_environment_token(
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+    salt: &str,
+) -> Result<String, EvidenceReason> {
+    use sha2::Digest as _;
+    let mut groups: BTreeSet<(String, &'static [&'static str])> = BTreeSet::new();
+    for node in graph.nodes.values() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
+        {
+            continue;
+        }
+        let group: (String, &'static [&'static str]) = match node.language.as_str() {
+            "ts" | "svelte" => ("ts+svelte".to_owned(), TsWarmState::MARKERS),
+            "rs" => ("rs".to_owned(), RustWarmState::MARKERS),
+            "py" => ("py".to_owned(), PyWarmState::MARKERS),
+            other => (other.to_owned(), &[]),
+        };
+        groups.insert(group);
+    }
+    let mut h = sha2::Sha256::new();
+    h.update(b"ket-clean-root-env-v1:");
+    for (group, markers) in &groups {
+        for (kind, tier) in [
+            ("typecheck", DeterminismTier::DeterministicTypecheck),
+            ("witness", DeterminismTier::DeterministicUnit),
+        ] {
+            let fp =
+                verifier_fingerprint_for_lang_checked(kind, group, graph, tier, Some(salt), policy)?;
+            h.update((fp.len() as u64).to_be_bytes());
+            h.update(fp.as_bytes());
+        }
+        let cfg = config_and_asset_digest_checked(graph, markers, None)?;
+        h.update((cfg.len() as u64).to_be_bytes());
+        h.update(cfg.as_bytes());
+    }
+    Ok(hex::encode(h.finalize()))
 }
 
 /// Returns `true` when every code language group present in `graph` already has a verified

@@ -1760,22 +1760,6 @@ pub(crate) fn probe_tool_fingerprint_checked(
     Ok(fp)
 }
 
-pub(crate) fn probe_tool_fingerprint(
-    program: &str,
-    version_args: &[&str],
-    cwd: Option<&Path>,
-) -> String {
-    probe_tool_fingerprint_checked(program, version_args, cwd).unwrap_or_else(|_| {
-        let mut h = Sha256::new();
-        h.update(b"ket-tool-fp-unresolved-v1:");
-        feed_str(&mut h, program);
-        for arg in version_args {
-            feed_str(&mut h, arg);
-        }
-        hex::encode(h.finalize())
-    })
-}
-
 fn relevant_env_keys_for_lang(lang: &str) -> &'static [&'static str] {
     match lang {
         "ts" | "svelte" | "ts+svelte" => &[
@@ -2064,13 +2048,10 @@ pub fn verifier_fingerprint_for_lang_checked(
 ) -> Result<String, EvidenceReason> {
     let env_fp = environment_fingerprint_for_lang(lang, policy)?;
     let mut h = Sha256::new();
-    h.update(b"ket-verifier-fp-v2:");
+    h.update(b"ket-verifier-fp-v3:");
     for id in lang.split('+') {
         if let Some(adapter) = crate::official::host(id) {
-            feed_str(
-                &mut h,
-                &adapter.verifier_fingerprint_identity().unwrap_or_default(),
-            );
+            feed_str(&mut h, &official_host_identity_checked(adapter)?);
         }
     }
     feed_str(&mut h, kind);
@@ -2157,41 +2138,10 @@ pub fn verifier_fingerprint_for_lang_checked(
     Ok(hex::encode(h.finalize()))
 }
 
-/// Compute a deterministic verifier fingerprint for a language typecheck or inline witness runner.
-pub fn verifier_fingerprint_for_lang(
-    kind: &str,
-    lang: &str,
-    graph: &SemanticGraph,
-    tier: DeterminismTier,
-    salt: Option<&str>,
-) -> String {
-    let default_policy = SandboxPolicy::default();
-    if let Ok(fp) =
-        verifier_fingerprint_for_lang_checked(kind, lang, graph, tier, salt, &default_policy)
-    {
-        return fp;
-    }
-    let mut h = Sha256::new();
-    h.update(b"ket-verifier-fp-v1:");
-    for id in lang.split('+') {
-        if let Some(adapter) = crate::official::host(id) {
-            feed_str(
-                &mut h,
-                &adapter.verifier_fingerprint_identity().unwrap_or_default(),
-            );
-        }
-    }
-    feed_str(&mut h, kind);
-    feed_str(&mut h, lang);
-    feed_str(&mut h, &tier.tag());
-    feed_str(&mut h, SANDBOX_TIER_TAG);
-    if let Some(s) = salt {
-        h.update([1u8]);
-        feed_str(&mut h, s);
-    } else {
-        h.update([0u8]);
-    }
-    hex::encode(h.finalize())
+fn official_host_identity_checked(adapter: &dyn LanguageAdapter) -> Result<String, EvidenceReason> {
+    adapter
+        .verifier_fingerprint_identity_checked()?
+        .ok_or(EvidenceReason::UnknownInput)
 }
 
 /// Compute a checked verifier fingerprint for a [`LanguageAdapter`].
@@ -2209,7 +2159,7 @@ pub fn verifier_fingerprint_for_adapter_checked(
     h.update(b"ket-adapter-verifier-fp-v1:");
     feed_str(&mut h, &base_fp);
     feed_str(&mut h, adapter.id());
-    if let Some(identity) = adapter.verifier_fingerprint_identity() {
+    if let Some(identity) = adapter.verifier_fingerprint_identity_checked()? {
         h.update([1u8]);
         feed_str(&mut h, &identity);
     } else {
@@ -2226,27 +2176,6 @@ pub fn verifier_fingerprint_for_adapter_checked(
         }
     }
     Ok(hex::encode(h.finalize()))
-}
-
-/// Compute a deterministic verifier fingerprint for a `LanguageAdapter` (including Tier-2
-/// external plugins' pinned `SHA-512` digest, ABI protocol version, runtime, and args).
-pub fn verifier_fingerprint_for_adapter(
-    kind: &str,
-    adapter: &dyn LanguageAdapter,
-    graph: &SemanticGraph,
-    tier: DeterminismTier,
-    salt: Option<&str>,
-) -> String {
-    let default_policy = SandboxPolicy::default();
-    verifier_fingerprint_for_adapter_checked(kind, adapter, graph, tier, salt, &default_policy)
-        .unwrap_or_else(|_| {
-            let base_fp = verifier_fingerprint_for_lang(kind, adapter.id(), graph, tier, salt);
-            let mut h = Sha256::new();
-            h.update(b"ket-adapter-verifier-fp-v1:");
-            feed_str(&mut h, &base_fp);
-            feed_str(&mut h, adapter.id());
-            hex::encode(h.finalize())
-        })
 }
 
 fn feed_default_ts_fingerprint_checked(
@@ -2312,12 +2241,9 @@ pub fn verifier_fingerprint_for_suite_checked(
 ) -> Result<String, EvidenceReason> {
     let env_fp = environment_fingerprint_for_lang(runner.language(), policy)?;
     let mut h = Sha256::new();
-    h.update(b"ket-suite-verifier-fp-v2:");
+    h.update(b"ket-suite-verifier-fp-v3:");
     if let Some(adapter) = crate::official::host(runner.language()) {
-        feed_str(
-            &mut h,
-            &adapter.verifier_fingerprint_identity().unwrap_or_default(),
-        );
+        feed_str(&mut h, &official_host_identity_checked(adapter)?);
     }
     feed_str(&mut h, &format!("{runner:?}"));
     feed_str(&mut h, &tier.tag());
@@ -2364,31 +2290,6 @@ pub fn verifier_fingerprint_for_suite_checked(
         );
     }
     Ok(hex::encode(h.finalize()))
-}
-
-/// Compute a deterministic verifier fingerprint for a configured project test suite runner.
-pub fn verifier_fingerprint_for_suite(
-    runner: Runner,
-    cmd: &[String],
-    graph: &SemanticGraph,
-    tier: DeterminismTier,
-    salt: Option<&str>,
-) -> String {
-    let default_policy = SandboxPolicy::default();
-    verifier_fingerprint_for_suite_checked(runner, cmd, graph, tier, salt, &default_policy)
-        .unwrap_or_else(|_| {
-            let mut h = Sha256::new();
-            h.update(b"ket-suite-verifier-fp-v1:");
-            feed_str(&mut h, &format!("{runner:?}"));
-            feed_str(&mut h, &tier.tag());
-            if let Some(s) = salt {
-                feed_str(&mut h, s);
-            }
-            for arg in cmd {
-                feed_str(&mut h, arg);
-            }
-            hex::encode(h.finalize())
-        })
 }
 
 /// Compute a checked verifier fingerprint for a behavioral probe command, binding the resolved
@@ -2808,24 +2709,6 @@ pub fn config_and_asset_digest_checked(
     }
 
     Ok(hex::encode(h.finalize()))
-}
-
-/// Compute the canonical SHA-256 digest of relevant config/lockfile/asset files in `graph`
-/// and its external `project_root` (if any).
-///
-/// When `active_suite_node` is `Some(node_id)`, unrelated standalone test files are excluded
-/// so editing test file B does not invalidate test file A's cache entries.
-pub fn config_and_asset_digest(
-    graph: &SemanticGraph,
-    markers: &[&str],
-    active_suite_node: Option<&str>,
-) -> String {
-    config_and_asset_digest_checked(graph, markers, active_suite_node).unwrap_or_else(|_| {
-        let mut h = Sha256::new();
-        h.update(b"ket-config-assets-uncertain-v1:");
-        feed_str(&mut h, &graph.merkle_root_hex());
-        hex::encode(h.finalize())
-    })
 }
 
 fn venv_root_from_interpreter(interpreter: &str) -> Option<PathBuf> {
@@ -4135,19 +4018,19 @@ mod tests {
         .unwrap();
 
         let graph = SemanticGraph::new(vec![]).with_project_root(root);
-        let d_initial = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_initial = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
 
         let dist_info = root.join(".venv/lib/python3.12/site-packages/demo-1.0.0.dist-info");
         fs::create_dir_all(&dist_info).unwrap();
         fs::write(dist_info.join("METADATA"), "Name: demo\nVersion: 1.0.0\n").unwrap();
-        let d_after_pip = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_pip = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_initial, d_after_pip,
             "pip install inside .venv must invalidate config_and_asset_digest"
         );
 
         fs::write(dist_info.join("METADATA"), "Name: demo\nVersion: 2.0.0\n").unwrap();
-        let d_after_upgrade = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_upgrade = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_after_pip, d_after_upgrade,
             "upgrading dist-info metadata must invalidate config_and_asset_digest"
@@ -4156,7 +4039,7 @@ mod tests {
         let win_site = root.join(".venv/Lib/site-packages");
         fs::create_dir_all(&win_site).unwrap();
         fs::write(win_site.join("editable.pth"), "/workspace/src\n").unwrap();
-        let d_after_pth = config_and_asset_digest(&graph, &["pyproject.toml", ".venv"], None);
+        let d_after_pth = config_and_asset_digest_checked(&graph, &["pyproject.toml", ".venv"], None).unwrap();
         assert_ne!(
             d_after_upgrade, d_after_pth,
             "Windows site-packages .pth install must invalidate config_and_asset_digest"
@@ -4168,13 +4051,13 @@ mod tests {
             r#"{"name":"@types/node","version":"22.0.0"}"#,
         )
         .unwrap();
-        let d_after_nm = config_and_asset_digest(&graph, &["package.json"], None);
+        let d_after_nm = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
         fs::write(
             root.join("node_modules/@types/node/package.json"),
             r#"{"name":"@types/node","version":"22.1.0"}"#,
         )
         .unwrap();
-        let d_after_nm_bump = config_and_asset_digest(&graph, &["package.json"], None);
+        let d_after_nm_bump = config_and_asset_digest_checked(&graph, &["package.json"], None).unwrap();
         assert_ne!(
             d_after_nm, d_after_nm_bump,
             "updating scoped node_modules package must invalidate config_and_asset_digest"

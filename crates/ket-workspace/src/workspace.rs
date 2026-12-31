@@ -857,29 +857,90 @@ const CUSTOM_CACHE_MARKERS: &[&str] = &[
 
 const MAX_VERIFIED_CLEAN_ROOTS: usize = 1_024;
 
-fn clean_root_cache_key(root: &str, policy_salt: &str) -> String {
-    format!("{root}|{policy_salt}")
+fn clean_root_cache_key(root: &str, policy_salt: &str, env_token: &str) -> String {
+    format!("{root}|{policy_salt}|{env_token}")
 }
 
-fn record_verified_clean_root(roots: &RwLock<BTreeSet<String>>, root: &str, policy_salt: &str) {
+fn record_verified_clean_root(
+    roots: &RwLock<BTreeSet<String>>,
+    root: &str,
+    policy_salt: &str,
+    env_token: Option<&str>,
+) {
+    let Some(env_token) = env_token else {
+        return;
+    };
     let mut guard = roots
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.len() >= MAX_VERIFIED_CLEAN_ROOTS {
         guard.clear();
     }
-    guard.insert(clean_root_cache_key(root, policy_salt));
+    guard.insert(clean_root_cache_key(root, policy_salt, env_token));
 }
 
 fn contains_verified_clean_root(
     roots: &RwLock<BTreeSet<String>>,
     root: &str,
     policy_salt: &str,
+    env_token: Option<&str>,
 ) -> bool {
+    let Some(env_token) = env_token else {
+        return false;
+    };
     roots
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains(&clean_root_cache_key(root, policy_salt))
+        .contains(&clean_root_cache_key(root, policy_salt, env_token))
+}
+
+fn language_clean_root_token(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+    policy_salt: &str,
+) -> Option<String> {
+    let lang_token =
+        ket_lang::warm::graph_verification_environment_token(graph, policy, policy_salt).ok()?;
+    let adapters = registry.witness_registry_fingerprints().ok()?;
+    if adapters.values().any(|fp| fp == "uncacheable") {
+        return None;
+    }
+    let mut h = Sha512::new();
+    h.update(b"ket-lang-clean-root-v1:");
+    h.update(lang_token.as_bytes());
+    for (id, fp) in &adapters {
+        h.update([0u8]);
+        h.update(id.as_bytes());
+        h.update([0u8]);
+        h.update(fp.as_bytes());
+    }
+    Some(hex::encode(&h.finalize()[..32]))
+}
+
+fn custom_clean_root_token(custom_fp: &str, env_fp: &str, cfg_digest: &str) -> String {
+    let mut h = Sha512::new();
+    h.update(b"ket-custom-clean-root-v1:");
+    for part in [custom_fp, env_fp, cfg_digest] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    hex::encode(&h.finalize()[..32])
+}
+
+fn custom_clean_root_token_for(
+    custom_fp: &str,
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+) -> Option<String> {
+    if sandbox_policy_bypass_reason(policy).is_some()
+        || graph_nondeterminism_reason(graph).is_some()
+    {
+        return None;
+    }
+    let cfg = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None).ok()?;
+    let env = environment_fingerprint_for_lang("*", policy).ok()?;
+    Some(custom_clean_root_token(custom_fp, &env, &cfg))
 }
 
 fn compute_workspace_policy_salt(
@@ -986,6 +1047,8 @@ fn run_custom_verifier_cached(
     };
     let effective_salt = format!("{policy_salt}|env={env_fp}");
     let fp = verifier_fingerprint_for_custom(custom_fp, tier, Some(&effective_salt));
+    let clean_token = (policy_bypass.is_none() && full_nondet.is_none())
+        .then(|| custom_clean_root_token(custom_fp, &env_fp, &cfg_digest));
 
     let full_key = VerificationCacheKey {
         verifier_fingerprint: fp.clone(),
@@ -1049,6 +1112,7 @@ fn run_custom_verifier_cached(
                 verified_clean_roots,
                 &graph.merkle_root_hex(),
                 &policy_salt,
+                clean_token.as_deref(),
             );
         }
         res.timings.evidence.record(ket_core::EvidenceDecision {
@@ -1079,6 +1143,7 @@ fn run_custom_verifier_cached(
                         verified_clean_roots,
                         &graph.merkle_root_hex(),
                         &policy_salt,
+                        clean_token.as_deref(),
                     );
                 }
                 let mut evidence = ket_core::VerificationEvidenceSummary::default();
@@ -1141,6 +1206,7 @@ fn run_custom_verifier_cached(
                                 verified_clean_roots,
                                 &graph.merkle_root_hex(),
                                 &policy_salt,
+                                clean_token.as_deref(),
                             );
                         }
                         let mut evidence = ket_core::VerificationEvidenceSummary::default();
@@ -1204,7 +1270,12 @@ fn run_custom_verifier_cached(
         }
     }
     if res.ok {
-        record_verified_clean_root(verified_clean_roots, &graph.merkle_root_hex(), &policy_salt);
+        record_verified_clean_root(
+            verified_clean_roots,
+            &graph.merkle_root_hex(),
+            &policy_salt,
+            clean_token.as_deref(),
+        );
     }
     res.timings.evidence.record(ket_core::EvidenceDecision {
         check_id,
@@ -1335,10 +1406,15 @@ fn run_verifier_with_options(
                 && !policy.has_redactions()
             {
                 let policy_salt = cache.effective_salt_for_policy(policy);
+                let token = (sandbox_policy_bypass_reason(policy).is_none()
+                    && graph_nondeterminism_reason(graph).is_none())
+                .then(|| language_clean_root_token(registry, graph, policy, &policy_salt))
+                .flatten();
                 record_verified_clean_root(
                     verified_clean_roots,
                     &graph.merkle_root_hex(),
                     &policy_salt,
+                    token.as_deref(),
                 );
             }
             res
@@ -1797,18 +1873,32 @@ impl Checks<'_> {
         self.sync_policy_to_cache();
         let root = graph.merkle_root_hex();
         let policy_salt = self.cache.effective_salt_for_policy(policy);
-        if contains_verified_clean_root(self.verified_clean_roots, &root, &policy_salt) {
+        let token = if self.custom.is_some() {
+            custom_clean_root_token_for(self.custom_fp, graph, policy)
+        } else {
+            language_clean_root_token(self.registry, graph, policy, &policy_salt)
+        };
+        let Some(token) = token else {
+            return false;
+        };
+        if contains_verified_clean_root(self.verified_clean_roots, &root, &policy_salt, Some(&token))
+        {
             return true;
         }
         if self.custom.is_some() {
             if is_custom_graph_cached_clean(graph, self.custom_fp, self.cache, policy) {
-                record_verified_clean_root(self.verified_clean_roots, &root, &policy_salt);
+                record_verified_clean_root(
+                    self.verified_clean_roots,
+                    &root,
+                    &policy_salt,
+                    Some(&token),
+                );
                 return true;
             }
             return false;
         }
         if ket_lang::warm::is_graph_typecheck_cached_clean_for_policy(graph, self.cache, policy) {
-            record_verified_clean_root(self.verified_clean_roots, &root, &policy_salt);
+            record_verified_clean_root(self.verified_clean_roots, &root, &policy_salt, Some(&token));
             return true;
         }
         false
@@ -4383,7 +4473,20 @@ impl KetWorkspaceServer {
         let root = graph.merkle_root_hex();
         let default_policy = SandboxPolicy::default();
         let policy_salt = self.verification_cache.effective_salt_for_default_policy();
-        if contains_verified_clean_root(&self.verified_clean_roots, &root, &policy_salt) {
+        let token = if self.custom_verifier.is_some() {
+            custom_clean_root_token_for(&self.custom_verifier_fingerprint, graph, &default_policy)
+        } else {
+            language_clean_root_token(&self.registry, graph, &default_policy, &policy_salt)
+        };
+        let Some(token) = token else {
+            return false;
+        };
+        if contains_verified_clean_root(
+            &self.verified_clean_roots,
+            &root,
+            &policy_salt,
+            Some(&token),
+        ) {
             return true;
         }
         if self.custom_verifier.is_some() {
@@ -4393,13 +4496,23 @@ impl KetWorkspaceServer {
                 &self.verification_cache,
                 &default_policy,
             ) {
-                record_verified_clean_root(&self.verified_clean_roots, &root, &policy_salt);
+                record_verified_clean_root(
+                    &self.verified_clean_roots,
+                    &root,
+                    &policy_salt,
+                    Some(&token),
+                );
                 return true;
             }
             return false;
         }
         if is_graph_typecheck_cached_clean(graph, &self.verification_cache) {
-            record_verified_clean_root(&self.verified_clean_roots, &root, &policy_salt);
+            record_verified_clean_root(
+                &self.verified_clean_roots,
+                &root,
+                &policy_salt,
+                Some(&token),
+            );
             return true;
         }
         false
@@ -4934,10 +5047,20 @@ impl KetWorkspaceServer {
             && graph_nondeterminism_reason(candidate_graph).is_none()
         {
             let policy_salt = self.verification_cache.effective_salt_for_policy(&policy);
+            let token = if self.custom_verifier.is_some() {
+                custom_clean_root_token_for(
+                    &self.custom_verifier_fingerprint,
+                    candidate_graph,
+                    &policy,
+                )
+            } else {
+                language_clean_root_token(registry, candidate_graph, &policy, &policy_salt)
+            };
             record_verified_clean_root(
                 &self.verified_clean_roots,
                 &candidate_graph.merkle_root_hex(),
                 &policy_salt,
+                token.as_deref(),
             );
         }
         let mut redaction = self.redaction_snapshot();

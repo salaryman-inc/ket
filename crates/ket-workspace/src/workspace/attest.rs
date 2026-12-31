@@ -29,7 +29,7 @@ impl KetWorkspaceServer {
             subject,
             verifier: key.actor_id.clone(),
             builder_id: format!("ket-local://{}", key.actor_id),
-            env_fingerprint: crate::verifier::environment(graph, env!("CARGO_PKG_VERSION")),
+            env_fingerprint: crate::verifier::environment(graph, env!("CARGO_PKG_VERSION"))?,
             sandbox_mode: sandbox_mode.into(),
             verification_result: Checks::from_result(result, false),
             lease: String::new(),
