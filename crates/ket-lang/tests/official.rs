@@ -622,3 +622,330 @@ fn oversized_projection_paginates_and_chunks_within_tight_output_limit() {
     assert_eq!(ts_proj.len(), 1);
     assert_eq!(ts_proj[0].code, large_ts_source);
 }
+
+fn assert_bind_eq(
+    large: &ket_lang::LanguageBindResult,
+    small: &ket_lang::LanguageBindResult,
+    ctx: &str,
+) {
+    assert_eq!(large.ops, small.ops, "{ctx}: ops mismatch");
+    assert_eq!(large.assumes, small.assumes, "{ctx}: assumes mismatch");
+    assert_eq!(
+        serde_json::to_value(&large.bound_symbols).unwrap(),
+        serde_json::to_value(&small.bound_symbols).unwrap(),
+        "{ctx}: bound_symbols mismatch"
+    );
+}
+
+#[test]
+fn minimal_bind_subgraph_avoids_renamed_id_collisions_and_matches_full_bind() {
+    struct LangCase {
+        id: &'static str,
+        worker: &'static str,
+        ext: &'static str,
+        file_name: &'static str,
+        base_src: &'static str,
+        filler_tpl: &'static str,
+        create_g_1: &'static str,
+        rename_g_to_h: &'static str,
+        create_g_2: &'static str,
+        rename_g_to_h2: &'static str,
+        create_g_3: &'static str,
+    }
+
+    let cases = [
+        LangCase {
+            id: "ts",
+            worker: "ts",
+            ext: ".ts",
+            file_name: "000m.ts",
+            base_src: "export function f() { return 0; }\n",
+            filler_tpl: "export function fillerNUM() { return NUM; }\n",
+            create_g_1: "export function g() { return f() + 1; }",
+            rename_g_to_h: "export function h() { return f() + 1; }",
+            create_g_2: "export function g() { return g() + 2; }",
+            rename_g_to_h2: "export function h2() { return h2() + 2; }",
+            create_g_3: "export function g() { return f() + 3; }",
+        },
+        LangCase {
+            id: "py",
+            worker: "python",
+            ext: ".py",
+            file_name: "000m.py",
+            base_src: "def f():\n    return 0\n",
+            filler_tpl: "def fillerNUM():\n    return NUM\n",
+            create_g_1: "def g():\n    return f() + 1",
+            rename_g_to_h: "def h():\n    return f() + 1",
+            create_g_2: "def g():\n    return g() + 2",
+            rename_g_to_h2: "def h2():\n    return h2() + 2",
+            create_g_3: "def g():\n    return f() + 3",
+        },
+        LangCase {
+            id: "rs",
+            worker: "rust",
+            ext: ".rs",
+            file_name: "000m.rs",
+            base_src: "pub fn f() -> usize { 0 }\n",
+            filler_tpl: "pub fn fillerNUM() -> usize { NUM }\n",
+            create_g_1: "pub fn g() -> usize { f() + 1 }",
+            rename_g_to_h: "pub fn h() -> usize { f() + 1 }",
+            create_g_2: "pub fn g() -> usize { g() + 2 }",
+            rename_g_to_h2: "pub fn h2() -> usize { h2() + 2 }",
+            create_g_3: "pub fn g() -> usize { f() + 3 }",
+        },
+        LangCase {
+            id: "svelte",
+            worker: "svelte",
+            ext: ".svelte",
+            file_name: "000m.svelte",
+            base_src: "<script lang=\"ts\">export const anchor = 0; export function f() { return 0; }</script>\n",
+            filler_tpl: "<script lang=\"ts\">export function fillerNUM() { return NUM; }</script>\n",
+            create_g_1: "<script lang=\"ts\">export function g() { return f() + 1; }</script>",
+            rename_g_to_h: "<script lang=\"ts\">export function h() { return f() + 1; }</script>",
+            create_g_2: "<script lang=\"ts\">export function g() { return g() + 2; }</script>",
+            rename_g_to_h2: "<script lang=\"ts\">export function h2() { return h2() + 2; }</script>",
+            create_g_3: "<script lang=\"ts\">export function g() { return f() + 3; }</script>",
+        },
+    ];
+
+    let apply_all = |graph: &mut ket_core::SemanticGraph, ops: &[ket_core::GraphOp]| {
+        for op in ops {
+            graph.apply_op(op).unwrap();
+        }
+    };
+
+    for case in cases {
+        let small_dir = tempfile::tempdir().unwrap();
+        std::fs::write(small_dir.path().join(case.file_name), case.base_src).unwrap();
+
+        let large_dir = tempfile::tempdir().unwrap();
+        std::fs::write(large_dir.path().join(case.file_name), case.base_src).unwrap();
+        for i in 0..270 {
+            let filler_name = format!("z_{i:03}{}", case.ext);
+            std::fs::write(
+                large_dir.path().join(filler_name),
+                case.filler_tpl.replace("NUM", &i.to_string()),
+            )
+            .unwrap();
+        }
+
+        let small_adapter =
+            official_adapter_with_policy(case.id, case.worker, &[case.ext], SandboxPolicy::default());
+        let large_adapter =
+            official_adapter_with_policy(case.id, case.worker, &[case.ext], SandboxPolicy::default());
+
+        let mut small_graph = small_adapter.ingest(small_dir.path()).unwrap().graph;
+        let mut large_graph = large_adapter.ingest(large_dir.path()).unwrap().graph;
+        assert!(small_graph.nodes.len() <= 256);
+        assert!(large_graph.nodes.len() > 256);
+
+        let module = small_graph.find_by_name("f")[0].module.to_string();
+
+        let create_req_1 = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: case.create_g_1.into(),
+        };
+        let small_created_1 = small_adapter.bind_edit(&small_graph, &create_req_1).unwrap();
+        let large_created_1 = large_adapter.bind_edit(&large_graph, &create_req_1).unwrap();
+        assert_bind_eq(
+            &large_created_1,
+            &small_created_1,
+            &format!("{}: create g", case.id),
+        );
+        let id_g0 = match &large_created_1.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        apply_all(&mut small_graph, &small_created_1.ops);
+        apply_all(&mut large_graph, &large_created_1.ops);
+
+        let rename_req_1 = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: Some(id_g0.clone()),
+            behavior_tags: Vec::new(),
+            code: case.rename_g_to_h.into(),
+        };
+        let small_renamed_1 = small_adapter.bind_edit(&small_graph, &rename_req_1).unwrap();
+        let large_renamed_1 = large_adapter.bind_edit(&large_graph, &rename_req_1).unwrap();
+        assert_bind_eq(
+            &large_renamed_1,
+            &small_renamed_1,
+            &format!("{}: rename g->h", case.id),
+        );
+        apply_all(&mut small_graph, &small_renamed_1.ops);
+        apply_all(&mut large_graph, &large_renamed_1.ops);
+        assert_eq!(large_graph.get_node(&id_g0).unwrap().name, "h");
+        assert_ne!(
+            large_graph.get_nodes_by_module(&module)[0].id,
+            id_g0,
+            "{}: renamed node must not be accidentally selected as the first module sibling",
+            case.id
+        );
+
+        small_adapter.retire_idle_worker();
+        large_adapter.retire_idle_worker();
+
+        let create_req_2 = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: case.create_g_2.into(),
+        };
+        let small_created_2 = small_adapter.bind_edit(&small_graph, &create_req_2).unwrap();
+        let large_created_2 = large_adapter.bind_edit(&large_graph, &create_req_2).unwrap();
+        assert_bind_eq(
+            &large_created_2,
+            &small_created_2,
+            &format!("{}: recreate g on cold worker", case.id),
+        );
+        let id_g1 = match &large_created_2.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        assert_ne!(id_g1, id_g0, "{}: recreated g must get distinct ID", case.id);
+        apply_all(&mut small_graph, &small_created_2.ops);
+        apply_all(&mut large_graph, &large_created_2.ops);
+        assert_eq!(large_graph.get_node(&id_g0).unwrap().name, "h");
+        assert_ne!(
+            large_graph.get_nodes_by_module(&module)[0].id,
+            id_g0,
+            "{}: renamed node must not be accidentally selected as the first module sibling",
+            case.id
+        );
+        assert_eq!(large_graph.get_node(&id_g1).unwrap().name, "g");
+
+        let rename_req_2 = LanguageBindRequest {
+            module: module.clone(),
+            target_node_id: Some(id_g1.clone()),
+            behavior_tags: Vec::new(),
+            code: case.rename_g_to_h2.into(),
+        };
+        let small_renamed_2 = small_adapter.bind_edit(&small_graph, &rename_req_2).unwrap();
+        let large_renamed_2 = large_adapter.bind_edit(&large_graph, &rename_req_2).unwrap();
+        assert_bind_eq(
+            &large_renamed_2,
+            &small_renamed_2,
+            &format!("{}: second rename", case.id),
+        );
+        apply_all(&mut small_graph, &small_renamed_2.ops);
+        apply_all(&mut large_graph, &large_renamed_2.ops);
+
+        small_adapter.retire_idle_worker();
+        large_adapter.retire_idle_worker();
+
+        let create_req_3 = LanguageBindRequest {
+            module,
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: case.create_g_3.into(),
+        };
+        let small_created_3 = small_adapter.bind_edit(&small_graph, &create_req_3).unwrap();
+        let large_created_3 = large_adapter.bind_edit(&large_graph, &create_req_3).unwrap();
+        assert_bind_eq(
+            &large_created_3,
+            &small_created_3,
+            &format!("{}: third create g across two renamed occupants", case.id),
+        );
+        let id_g2 = match &large_created_3.ops[0] {
+            ket_core::GraphOp::AddNode { node } => node.id.clone(),
+            other => panic!("{}: expected AddNode, got {other:?}", case.id),
+        };
+        assert_ne!(id_g2, id_g0);
+        assert_ne!(id_g2, id_g1);
+        apply_all(&mut large_graph, &large_created_3.ops);
+        assert_eq!(large_graph.get_node(&id_g0).unwrap().name, "h");
+        assert_eq!(large_graph.get_node(&id_g1).unwrap().name, "h2");
+        assert_eq!(large_graph.get_node(&id_g2).unwrap().name, "g");
+    }
+}
+
+#[test]
+fn minimal_bind_safety_net_handles_synthesized_rust_impl_collision_over_256_nodes() {
+    let small_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        small_dir.path().join("000m.rs"),
+        "pub fn f() -> usize { 0 }\npub struct Foo;\n",
+    )
+    .unwrap();
+
+    let large_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        large_dir.path().join("000m.rs"),
+        "pub fn f() -> usize { 0 }\npub struct Foo;\n",
+    )
+    .unwrap();
+    for i in 0..270 {
+        std::fs::write(
+            large_dir.path().join(format!("z_{i:03}.rs")),
+            format!("pub fn filler_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+
+    let small_adapter =
+        official_adapter_with_policy("rs", "rust", &[".rs"], SandboxPolicy::default());
+    let large_adapter =
+        official_adapter_with_policy("rs", "rust", &[".rs"], SandboxPolicy::default());
+    let mut small_graph = small_adapter.ingest(small_dir.path()).unwrap().graph;
+    let mut large_graph = large_adapter.ingest(large_dir.path()).unwrap().graph;
+    assert!(small_graph.nodes.len() <= 256);
+    assert!(large_graph.nodes.len() > 256);
+
+    let module = small_graph.find_by_name("Foo")[0].module.to_string();
+    let create_impl = LanguageBindRequest {
+        module: module.clone(),
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+        code: "impl Foo { pub fn a(&self) -> usize { 1 } }".into(),
+    };
+    let small_c1 = small_adapter.bind_edit(&small_graph, &create_impl).unwrap();
+    let large_c1 = large_adapter.bind_edit(&large_graph, &create_impl).unwrap();
+    assert_bind_eq(&large_c1, &small_c1, "rs impl create 1");
+    let id_impl0 = match &large_c1.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    for op in &small_c1.ops {
+        small_graph.apply_op(op).unwrap();
+    }
+    for op in &large_c1.ops {
+        large_graph.apply_op(op).unwrap();
+    }
+
+    let rename_op = ket_core::GraphOp::RenameSymbol {
+        node_id: id_impl0.clone(),
+        new_name: "impl_old_foo".into(),
+    };
+    small_graph.apply_op(&rename_op).unwrap();
+    large_graph.apply_op(&rename_op).unwrap();
+    assert_ne!(
+        large_graph.get_nodes_by_module(&module)[0].id,
+        id_impl0,
+        "renamed impl node must not be accidentally selected as the first module sibling"
+    );
+
+    small_adapter.retire_idle_worker();
+    large_adapter.retire_idle_worker();
+
+    let create_impl_2 = LanguageBindRequest {
+        module,
+        target_node_id: None,
+        behavior_tags: Vec::new(),
+        code: "impl Foo { pub fn b(&self) -> usize { 2 } }".into(),
+    };
+    let small_c2 = small_adapter.bind_edit(&small_graph, &create_impl_2).unwrap();
+    let large_c2 = large_adapter.bind_edit(&large_graph, &create_impl_2).unwrap();
+    assert_bind_eq(&large_c2, &small_c2, "rs impl create 2");
+    let id_impl1 = match &large_c2.ops[0] {
+        ket_core::GraphOp::AddNode { node } => node.id.clone(),
+        other => panic!("expected AddNode, got {other:?}"),
+    };
+    assert_ne!(id_impl1, id_impl0);
+    for op in &large_c2.ops {
+        large_graph.apply_op(op).unwrap();
+    }
+    assert_eq!(large_graph.get_node(&id_impl0).unwrap().name, "impl_old_foo");
+    assert_eq!(large_graph.get_node(&id_impl1).unwrap().name, "impl_Foo");
+}
