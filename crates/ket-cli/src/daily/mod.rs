@@ -542,10 +542,15 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             Some(path) => path,
             None => work_dir(None)?,
         };
+        crate::service::fail_closed_if_service_enabled(
+            "resolve",
+            Some(store.as_deref().unwrap_or(&root)),
+            lens_hint.as_ref().map(|l| l.lens_root.as_path()),
+        )?;
         let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
         return resolve::run(&mut ws, &args, lens_hint.as_ref());
     }
-    let (src, store, lens_dir, _manifest) = {
+    let (src, store, lens_dir, manifest) = {
         let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
             let cmd = if matches!(command, Command::Status) {
                 "status"
@@ -556,6 +561,71 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         });
         resolve_workspace_context(None, None)?
     };
+    let effective_store_root = store.as_deref().unwrap_or(&src);
+    if matches!(command, Command::Status) {
+        if let crate::service::SelectedStoreBackend::PerUserService {
+            client,
+            store: canonical_store,
+            signer,
+        } = crate::service::select_backend_for_store(
+            effective_store_root,
+            Some(&lens_dir),
+            manifest.as_ref(),
+            None,
+            None,
+        )? {
+            let status = client
+                .workspace_status(
+                    &canonical_store,
+                    &signer,
+                    json!({}),
+                    &ket_daemon::SystemClock::new(),
+                )
+                .map_err(crate::cli_contract::map_workspace_err)?;
+            if crate::cli_contract::is_json() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+                );
+            } else if !crate::cli_contract::is_quiet() {
+                let frontier = status["frontier"].as_str().unwrap_or("F0");
+                let nodes = status["nodeCount"].as_u64().unwrap_or(0);
+                let pending = status["pendingPatches"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                let superpositions = status["activeSuperpositions"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                println!(
+                    "Frontier {frontier} (nodes={nodes}, pending={pending}, superpositions={superpositions}, backend=per-user-service)"
+                );
+            }
+            return Ok(());
+        }
+    }
+    if !matches!(command, Command::Status) {
+        let cmd_name = match &command {
+            Command::Goal { .. } => "goal",
+            Command::Diff(_) => "diff",
+            Command::Inventory { .. } => "inventory",
+            Command::Log => "log",
+            Command::Show { .. } => "show",
+            Command::Resolve(_) => "resolve",
+            Command::Revert { .. } => "revert",
+            Command::Checkout(_) => "checkout",
+            Command::Track { .. } => "track",
+            Command::Proposal { .. } => "proposal",
+            Command::Integrate(_) => "integrate",
+            Command::Security(_) => "security",
+            Command::Excise(_) => "excise",
+            Command::Status => "status",
+        };
+        crate::service::fail_closed_if_service_enabled(
+            cmd_name,
+            Some(effective_store_root),
+            Some(&lens_dir),
+        )?;
+    }
     let inspection = match &command {
         Command::Diff(_)
         | Command::Inventory { .. }

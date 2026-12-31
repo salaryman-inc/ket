@@ -675,6 +675,11 @@ impl AgentSigner {
         self.credentials.current_cert()
     }
 
+    /// Borrow the local ML-DSA-87 signing key strictly for in-process client-side proofs.
+    pub fn signing_key(&self) -> &ActorKeyPair {
+        &self.key
+    }
+
     /// Return the currently active delegation chain (if any).
     pub fn current_cert_chain(&self) -> Vec<ShortLivedCert> {
         self.credentials.current_chain()

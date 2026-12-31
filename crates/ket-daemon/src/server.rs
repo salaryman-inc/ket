@@ -33,6 +33,7 @@ pub use lifecycle::{
     DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
 };
 pub use stdio::ForegroundMcpSession;
+pub(crate) use state::CallbackRemoteSyncSigner;
 
 /// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
 pub fn set_bench_timings_enabled(enabled: bool) {
@@ -54,7 +55,7 @@ use std::time::{Duration, Instant};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-fn handle_json_rpc(
+pub(crate) fn handle_json_rpc(
     req: &Value,
     tools: &[Value],
     call: impl FnOnce(&str, &Value) -> Result<Value, String>,

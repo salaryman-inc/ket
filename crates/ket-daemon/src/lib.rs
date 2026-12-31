@@ -6,6 +6,8 @@ pub use ket_workspace::{
     security, verifier,
 };
 pub mod server;
+pub mod service_ipc;
+pub mod user_service;
 
 pub mod workspace {
     pub use ket_workspace::workspace::*;

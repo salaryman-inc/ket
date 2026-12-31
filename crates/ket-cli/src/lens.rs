@@ -756,6 +756,11 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             spawned.files,
         )
     } else {
+        crate::service::fail_closed_if_service_enabled(
+            "lens spawn",
+            Some(store_opt.as_deref().unwrap_or(&src_dir)),
+            None,
+        )?;
         let mut ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
         let canon_source = ws
             .source_dir
@@ -1000,6 +1005,11 @@ fn inspect_cert_status(
 fn list(args: &ListArgs) -> Result<(), String> {
     let (src_dir, store_opt, _, _) =
         daily::resolve_workspace_context(args.src.clone(), args.store.clone())?;
+    crate::service::fail_closed_if_service_enabled(
+        "lens list",
+        Some(store_opt.as_deref().unwrap_or(&src_dir)),
+        None,
+    )?;
     let ws = KetWorkspaceServer::open_for_inspection(src_dir, store_opt)?;
     let registry = load_lens_registry(&ws.store_root)?;
     let now = now_secs();
@@ -1176,6 +1186,11 @@ fn close(args: &CloseArgs) -> Result<(), String> {
         let (s, st, _, _) = daily::resolve_workspace_context(None, resolved_store)?;
         (s, st)
     };
+    crate::service::fail_closed_if_service_enabled(
+        "lens close",
+        Some(store_opt.as_deref().unwrap_or(&src_dir)),
+        None,
+    )?;
     let mut ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
     let canon_source = ws
         .source_dir

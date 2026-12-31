@@ -18,6 +18,11 @@ enum Action {
 impl Options {
     pub(super) fn run(self) -> Result<(), String> {
         let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+        crate::service::fail_closed_if_service_enabled(
+            "remote",
+            Some(store.as_deref().unwrap_or(&src)),
+            None,
+        )?;
         let mut ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
         if !ws.store_root.join(".ket/config.json").is_file() {
             return Err("Run ket init first".into());

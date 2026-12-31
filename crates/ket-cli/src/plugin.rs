@@ -244,6 +244,7 @@ impl Args {
                 Command::Sync { .. } | Command::Verify | Command::Bundle { .. }
             )
         {
+            crate::service::fail_closed_if_service_enabled("plugin", Some(root), None)?;
             let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
             if let Some(active) = Contract::read(&ws.repo.graph)? {
                 if let Command::Sync { path, discover } = &self.command {
@@ -281,6 +282,7 @@ impl Args {
                 if !workspace {
                     return Err("Expected an initialized workspace".into());
                 }
+                crate::service::fail_closed_if_service_enabled("plugin history", Some(root), None)?;
                 let ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
                 let rows = ws.plugin_history(
                     args.at.as_deref().or(args.from.as_deref()),
@@ -298,6 +300,7 @@ impl Args {
                 if !workspace {
                     return Err("Expected an initialized workspace".into());
                 }
+                crate::service::fail_closed_if_service_enabled("plugin migrate", Some(root), None)?;
                 let mut ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
                 let proposal = if args.rollback.is_none() {
                     let mut c = read_contract(root)?;
@@ -328,6 +331,7 @@ impl Args {
                 since,
                 track,
             } => {
+                crate::service::fail_closed_if_service_enabled("plugin show", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 let graph = if let Some(name) = track {
                     ket_daemon::plugins::track_graph(&ws, &name)?
@@ -344,6 +348,7 @@ impl Args {
                 path,
                 frontier,
             } => {
+                crate::service::fail_closed_if_service_enabled("plugin resolve", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 let graph = selected_graph(&ws, frontier.as_deref())?;
                 let op = serde_json::from_value(serde_json::Value::String(operation))
@@ -358,6 +363,7 @@ impl Args {
                 return Ok(());
             }
             Command::Import => {
+                crate::service::fail_closed_if_service_enabled("plugin import", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 for pin in ws.external_plugins {
                     let req = manager.select(&pin.id, Some(&pin.expected_sha512))?;

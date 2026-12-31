@@ -2190,6 +2190,21 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
+    ) -> Result<(bool, Vec<RepoSseEvent>), StorageError> {
+        self.revoke_tenant_token_if_current(
+            org, repo, token_id_or_sha256, None, revoked_at, events, retention,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
+        revoked_at: u64,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
     ) -> Result<(bool, Vec<RepoSseEvent>), StorageError>;
     fn list_tenant_tokens(
         &self,
@@ -2796,11 +2811,13 @@ impl MetadataStore for LocalJsonMetadataStore {
         Self::read_json_optional(&path)
     }
 
-    fn revoke_tenant_token_with_events(
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
@@ -2832,6 +2849,9 @@ impl MetadataStore for LocalJsonMetadataStore {
                 && (record.token_sha256 == token_id_or_sha256
                     || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
             {
+                if expected.is_some_and(|snapshot| snapshot != &record) {
+                    return Err(StorageError::Conflict("tenant token changed since preview".into()));
+                }
                 record.revoked = true;
                 record.revoked_at = Some(revoked_at);
                 Self::write_json_atomic(&path, &record)?;
@@ -3895,11 +3915,13 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             .transpose()
     }
 
-    fn revoke_tenant_token_with_events(
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
@@ -3914,6 +3936,9 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
                 && (record.token_sha256 == token_id_or_sha256
                     || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
             {
+                if expected.is_some_and(|snapshot| snapshot != &record) {
+                    return Err(StorageError::Conflict("tenant token changed since preview".into()));
+                }
                 record.revoked = true;
                 record.revoked_at = Some(revoked_at);
                 let json = serde_json::to_string(&record)

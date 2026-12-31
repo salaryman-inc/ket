@@ -1,0 +1,819 @@
+//! Typed operation catalog, server-defined operation policy classification, client-side
+//! caller signing helpers, and wire payloads for the optional per-user local service (`#408`).
+
+use crate::service_ipc::{
+    sign_dispatch_agent_credential, sign_dispatch_human_credential,
+    sign_reconcile_agent_credential, sign_reconcile_human_credential,
+    sign_resume_agent_credential, sign_resume_human_credential, AgentOperation,
+    BoundSubscriptionCursor, BoundServiceRequest, CallerCredential, CanonicalStoreIdentity,
+    DrainOutcome, DrainReason, ServerOperationPolicy,
+};
+use crate::server::LifecycleClock;
+use crate::workspace::{CandidateScopeMode, LensCheckOptions};
+use crate::{WorkspaceError, WorkspaceResult};
+use ket_core::{CausalPatch, FrontierId};
+use ket_crypto::{ActorKeyPair, ShortLivedCert};
+use ket_workspace_host::{DiscoveryTrigger, HostTelemetryReport};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Fetch lightweight workspace context (`DaemonWorkspaceContext`).
+pub const OP_WORKSPACE_CONTEXT: &str = "workspace.context";
+/// Fetch workspace status (`ket_status` JSON payload).
+pub const OP_WORKSPACE_STATUS: &str = "workspace.status";
+/// Evaluate fast single-file check-edit query (`LensCheckEditRequest`).
+pub const OP_WORKSPACE_CHECK_EDIT: &str = "workspace.check_edit";
+/// Run dry-run candidate verification (`ket check`).
+pub const OP_WORKSPACE_DRY_CHECK: &str = "workspace.dry_check";
+/// Prepare unsigned lens landing batches (`DaemonLandPrepareRequest`).
+pub const OP_LENS_LAND_PREPARE: &str = "lens.land.prepare";
+/// Build next unsigned lens patch (`DaemonLandPatchRequest`).
+pub const OP_LENS_LAND_PATCH: &str = "lens.land.patch";
+/// Submit client-signed lens patch (`LandSubmitRequest`, mutating + durable receipt).
+pub const OP_LENS_LAND_SUBMIT: &str = "lens.land.submit";
+/// Prepare clean auto-resolution candidate (`DaemonCleanResolutionRequest`).
+pub const OP_LENS_LAND_CLEAN_RESOLUTION: &str = "lens.land.clean_resolution";
+/// Reconcile local lens directory against committed Frontier (`DaemonLandReconcileRequest`).
+pub const OP_LENS_LAND_RECONCILE: &str = "lens.land.reconcile";
+/// Sync local lens working directory (`DaemonSyncWorktreeRequest`).
+pub const OP_LENS_SYNC_WORKTREE: &str = "lens.sync_worktree";
+/// Register client-signed agent cert and project scoped lens (`DaemonLensSpawnRequest`).
+pub const OP_LENS_SPAWN: &str = "lens.spawn";
+/// Execute remote sync using client-side signing callback (`DaemonRemoteSyncRequest`).
+pub const OP_REMOTE_SYNC: &str = "remote.sync";
+/// Execute a JSON-RPC 2.0 MCP request (`Value`).
+pub const OP_MCP_RPC: &str = "mcp.rpc";
+/// Invoke a single workspace MCP tool (`McpToolCallRequest`).
+pub const OP_MCP_TOOL_CALL: &str = "mcp.tool_call";
+/// Open a bound subscription cursor for incremental event replay (`SubscribeRequest`).
+pub const OP_SUBSCRIPTION_SUBSCRIBE: &str = "subscription.subscribe";
+
+/// Client-side cryptographic identity used strictly inside the caller process to sign
+/// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
+#[derive(Clone)]
+pub enum CallerSigner {
+    /// Enrolled human principal authenticating with its registered ML-DSA-87 actor key.
+    Human(ActorKeyPair),
+    /// Independent scoped agent authenticating with its short-lived ML-DSA-87 certificate and key.
+    Agent {
+        key: ActorKeyPair,
+        cert: Box<ShortLivedCert>,
+    },
+}
+
+impl std::fmt::Debug for CallerSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Human(key) => f
+                .debug_struct("CallerSigner::Human")
+                .field("actor_id", &key.actor_id)
+                .finish(),
+            Self::Agent { key, cert } => f
+                .debug_struct("CallerSigner::Agent")
+                .field("actor_id", &key.actor_id)
+                .field("cert_id", &cert.cert_id)
+                .finish(),
+        }
+    }
+}
+
+impl CallerSigner {
+    /// Construct a human caller signer (fails closed if `key` lacks private key material).
+    pub fn human(key: ActorKeyPair) -> WorkspaceResult<Self> {
+        if key.private_key_b64.is_none() {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Human caller key '{}' lacks ML-DSA-87 private key material",
+                key.actor_id
+            )));
+        }
+        Ok(Self::Human(key))
+    }
+
+    /// Construct an independent agent caller signer (fails closed on actor mismatch or missing private key).
+    pub fn agent(key: ActorKeyPair, cert: ShortLivedCert) -> WorkspaceResult<Self> {
+        if key.private_key_b64.is_none() {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Agent caller key '{}' lacks ML-DSA-87 private key material",
+                key.actor_id
+            )));
+        }
+        if key.actor_id != cert.actor_id {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Agent key actor '{}' does not match certificate actor '{}'",
+                key.actor_id, cert.actor_id
+            )));
+        }
+        Ok(Self::Agent {
+            key,
+            cert: Box::new(cert),
+        })
+    }
+
+    /// Return the authenticated actor identifier pinned to the IPC session.
+    pub fn actor_id(&self) -> &str {
+        match self {
+            Self::Human(key) => &key.actor_id,
+            Self::Agent { cert, .. } => &cert.actor_id,
+        }
+    }
+
+    /// Sign a route-bound [`CallerCredential`] for `POST /v1/request` (`CallerProofRoute::Dispatch`).
+    pub fn sign_dispatch(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<CallerCredential> {
+        match self {
+            Self::Human(key) => sign_dispatch_human_credential(key, store, request, clock),
+            Self::Agent { key, cert } => {
+                sign_dispatch_agent_credential(key, (**cert).clone(), store, request, clock)
+            }
+        }
+    }
+
+    /// Sign a route-bound [`CallerCredential`] for `POST /v1/receipts/reconcile`.
+    pub fn sign_reconcile(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+        payload_digest_sha512: &str,
+        expected_patch_digest_sha512: Option<&str>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<CallerCredential> {
+        match self {
+            Self::Human(key) => sign_reconcile_human_credential(
+                key,
+                store,
+                request,
+                payload_digest_sha512,
+                expected_patch_digest_sha512,
+                clock,
+            ),
+            Self::Agent { key, cert } => sign_reconcile_agent_credential(
+                key,
+                (**cert).clone(),
+                store,
+                request,
+                payload_digest_sha512,
+                expected_patch_digest_sha512,
+                clock,
+            ),
+        }
+    }
+
+    /// Sign a route-bound [`CallerCredential`] for `POST /v1/subscriptions/resume`.
+    pub fn sign_resume(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+        cursor_token: &str,
+        module_filter: Option<&str>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<CallerCredential> {
+        match self {
+            Self::Human(key) => sign_resume_human_credential(
+                key,
+                store,
+                request,
+                cursor_token,
+                module_filter,
+                clock,
+            ),
+            Self::Agent { key, cert } => sign_resume_agent_credential(
+                key,
+                (**cert).clone(),
+                store,
+                request,
+                cursor_token,
+                module_filter,
+                clock,
+            ),
+        }
+    }
+}
+
+/// Derive the canonical logical repository name for `store` (used for `CertScope::allowed_repos`).
+pub fn canonical_repo_name_for_store(store: &CanonicalStoreIdentity) -> Option<String> {
+    store
+        .canonical_store_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+/// Classify `(store, operation, payload)` strictly server-side into `#410`'s
+/// [`ServerOperationPolicy`], denying any unknown or unsupported operation fail-closed.
+pub fn classify_service_operation(
+    store: &CanonicalStoreIdentity,
+    operation: &str,
+    payload: &Value,
+) -> WorkspaceResult<ServerOperationPolicy> {
+    let canonical_repo_name = canonical_repo_name_for_store(store);
+    match operation {
+        OP_WORKSPACE_CONTEXT | OP_WORKSPACE_STATUS | OP_WORKSPACE_DRY_CHECK => {
+            Ok(ServerOperationPolicy {
+                mutates_state: false,
+                required_operation: AgentOperation::ReadStatus,
+                canonical_repo_name,
+            })
+        }
+        OP_WORKSPACE_CHECK_EDIT => {
+            let required_operation = payload
+                .get("filePath")
+                .or_else(|| payload.get("file"))
+                .and_then(Value::as_str)
+                .and_then(infer_module_from_file_path)
+                .map_or(AgentOperation::ReadStatus, |module| {
+                    AgentOperation::ReadModule { module }
+                });
+            Ok(ServerOperationPolicy {
+                mutates_state: false,
+                required_operation,
+                canonical_repo_name,
+            })
+        }
+        OP_LENS_LAND_PREPARE
+        | OP_LENS_LAND_PATCH
+        | OP_LENS_LAND_CLEAN_RESOLUTION => Ok(ServerOperationPolicy {
+            mutates_state: false,
+            required_operation: AgentOperation::LandLens,
+            canonical_repo_name,
+        }),
+        OP_LENS_LAND_SUBMIT | OP_LENS_LAND_RECONCILE | OP_LENS_SYNC_WORKTREE => {
+            Ok(ServerOperationPolicy {
+                mutates_state: true,
+                required_operation: AgentOperation::LandLens,
+                canonical_repo_name,
+            })
+        }
+        OP_LENS_SPAWN => Ok(ServerOperationPolicy {
+            mutates_state: true,
+            required_operation: AgentOperation::ManagePolicy,
+            canonical_repo_name,
+        }),
+        OP_REMOTE_SYNC => Ok(ServerOperationPolicy {
+            mutates_state: true,
+            required_operation: AgentOperation::SyncRemote,
+            canonical_repo_name,
+        }),
+        OP_SUBSCRIPTION_SUBSCRIBE => Ok(ServerOperationPolicy {
+            mutates_state: false,
+            required_operation: AgentOperation::SubscribeEvents {
+                module: payload
+                    .get("moduleFilter")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+            canonical_repo_name,
+        }),
+        OP_MCP_TOOL_CALL => {
+            let tool = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    WorkspaceError::invalid_invocation("mcp.tool_call requires a non-empty 'name'")
+                })?;
+            let args = payload.get("arguments").unwrap_or(&Value::Null);
+            classify_mcp_tool(tool, args, canonical_repo_name)
+        }
+        OP_MCP_RPC => {
+            let method = payload
+                .get("method")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    WorkspaceError::invalid_invocation("mcp.rpc requires a non-empty 'method'")
+                })?;
+            match method {
+                "tools/call" => {
+                    let params = payload.get("params").ok_or_else(|| {
+                        WorkspaceError::invalid_invocation("mcp.rpc tools/call requires params")
+                    })?;
+                    if !params.is_object() {
+                        return Err(WorkspaceError::invalid_invocation(
+                            "mcp.rpc tools/call params must be a JSON object",
+                        ));
+                    }
+                    let tool = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            WorkspaceError::invalid_invocation(
+                                "mcp.rpc tools/call requires params.name",
+                            )
+                        })?;
+                    let args = params.get("arguments").unwrap_or(&Value::Null);
+                    classify_mcp_tool(tool, args, canonical_repo_name)
+                }
+                "initialize" | "ping" | "tools/list" | "prompts/list" | "prompts/get" => {
+                    Ok(ServerOperationPolicy {
+                        mutates_state: false,
+                        required_operation: AgentOperation::ReadStatus,
+                        canonical_repo_name,
+                    })
+                }
+                other => Err(WorkspaceError::invalid_invocation(format!(
+                    "Unsupported MCP JSON-RPC method '{other}'"
+                ))
+                .with_details(json!({
+                    "kind": "unknown_operation",
+                    "method": other,
+                }))),
+            }
+        }
+        other => Err(WorkspaceError::invalid_invocation(format!(
+            "Unknown or unsupported per-user service operation '{other}'"
+        ))
+        .with_details(json!({
+            "kind": "unknown_operation",
+            "operation": other,
+        }))),
+    }
+}
+
+/// Return `true` when `(operation, payload)` is a workspace mutation that MUST be admitted
+/// through [`crate::service_ipc::DurableReceiptStore::begin_or_reconcile_with_workspace`].
+pub fn operation_records_receipt(operation: &str, payload: &Value) -> bool {
+    match operation {
+        OP_LENS_LAND_SUBMIT | OP_LENS_SPAWN | OP_REMOTE_SYNC => true,
+        OP_MCP_TOOL_CALL => {
+            let Some(tool) = payload.get("name").and_then(Value::as_str) else {
+                return false;
+            };
+            let args = payload.get("arguments").unwrap_or(&Value::Null);
+            classify_mcp_tool(tool, args, None).is_ok_and(|p| p.mutates_state)
+        }
+        OP_MCP_RPC => {
+            if payload.get("method").and_then(Value::as_str) != Some("tools/call") {
+                return false;
+            }
+            let Some(tool) = payload.pointer("/params/name").and_then(Value::as_str) else {
+                return false;
+            };
+            let args = payload
+                .pointer("/params/arguments")
+                .unwrap_or(&Value::Null);
+            classify_mcp_tool(tool, args, None).is_ok_and(|p| p.mutates_state)
+        }
+        _ => false,
+    }
+}
+
+/// Explicit allowlist classification of Ket MCP tools supported over the per-user service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpToolKind {
+    /// Strictly read-only inspection tool; never accepts `prepareOnly` or `reconcileOnly`.
+    ReadOnly,
+    /// Read-only signed-RPC inspection tool (`ket_proposal_inspect`); accepts `prepareOnly`.
+    ReadPrepareCapable,
+    /// Patch-editing tool supporting both `prepareOnly` and `reconcileOnly`.
+    MutatePatch,
+    /// Track approval tool supporting `prepareOnly` only.
+    ApproveTrack,
+    /// Policy, track, security-response, or excision tool supporting `prepareOnly` only.
+    ManagePolicy,
+    /// Workspace-mutating workflow tool supporting `prepareOnly` only.
+    MutateWorkspace,
+}
+
+impl McpToolKind {
+    pub(crate) const fn supports_prepare_only(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    pub(crate) const fn supports_reconcile_only(self) -> bool {
+        matches!(self, Self::MutatePatch)
+    }
+}
+
+pub(crate) fn lookup_mcp_tool_kind(tool: &str) -> Option<McpToolKind> {
+    match tool {
+        "ket_status"
+        | "ket_explore"
+        | "ket_list_nodes"
+        | "ket_search"
+        | "ket_read"
+        | "ket_changes"
+        | "ket_diff"
+        | "ket_story"
+        | "ket_releases"
+        | "ket_tracks"
+        | "ket_track_show"
+        | "ket_metrics"
+        | "ket_config"
+        | "ket_check"
+        | "ket_migration_status" => Some(McpToolKind::ReadOnly),
+        "ket_proposal_inspect" => Some(McpToolKind::ReadPrepareCapable),
+        "ket_edit" | "ket_land" | "ket_resolve" | "ket_resolve_superposition" => {
+            Some(McpToolKind::MutatePatch)
+        }
+        "ket_proposal_approve" => Some(McpToolKind::ApproveTrack),
+        "ket_track_create"
+        | "ket_track_update"
+        | "ket_track_set_default"
+        | "ket_track_delete"
+        | "ket_security_response"
+        | "ket_excise_actor" => Some(McpToolKind::ManagePolicy),
+        "ket_solve"
+        | "ket_withdraw"
+        | "ket_goal_create"
+        | "ket_goal_complete"
+        | "ket_goal_revert"
+        | "ket_proposal_create"
+        | "ket_proposal_combine"
+        | "ket_proposal_revise"
+        | "ket_proposal_review"
+        | "ket_proposal_withdraw"
+        | "ket_proposal_verify"
+        | "ket_integrate"
+        | "ket_migration_register"
+        | "ket_migration_verify"
+        | "ket_migration_cutover"
+        | "ket_pin_counterexample" => Some(McpToolKind::MutateWorkspace),
+        _ => None,
+    }
+}
+
+fn parse_optional_bool_flag(args: &Value, key: &str, tool: &str) -> WorkspaceResult<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(WorkspaceError::invalid_invocation(format!(
+            "MCP tool '{tool}' field '{key}' must be a boolean"
+        ))
+        .with_details(json!({
+            "kind": "invalid_argument_type",
+            "tool": tool,
+            "field": key,
+        }))),
+    }
+}
+
+pub(crate) fn mcp_check_has_edit_payload(args: &Value) -> bool {
+    ["code", "edits", "patch", "changes"]
+        .iter()
+        .any(|key| args.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+pub(crate) fn infer_module_from_file_path(file: &str) -> Option<String> {
+    let trimmed = file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = ket_lang::surgical::normalize_rel_path(trimmed);
+    let inferred = ket_lang::surgical::infer_file_language(&normalized).map_or_else(
+        || "__assets__".to_owned(),
+        |lang| {
+            if lang == "asset" || lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX) {
+                "__assets__".to_owned()
+            } else {
+                ket_lang::surgical::infer_module_name(&normalized, lang)
+            }
+        },
+    );
+    Some(inferred)
+}
+
+fn extract_stateless_target_hint(args: &Value) -> (Option<String>, Option<String>) {
+    let primary = args
+        .get("changes")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .unwrap_or(args);
+    let node_id = primary
+        .get("nodeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let symbol = primary
+        .get("symbol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let module = primary
+        .get("module")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            symbol
+                .as_deref()
+                .and_then(|sym| sym.split_once("::").map(|(m, _)| m.to_owned()))
+        })
+        .or_else(|| {
+            primary
+                .get("file")
+                .and_then(Value::as_str)
+                .and_then(infer_module_from_file_path)
+        });
+    (node_id.or(symbol), module)
+}
+
+fn classify_mcp_tool(
+    tool: &str,
+    args: &Value,
+    canonical_repo_name: Option<String>,
+) -> WorkspaceResult<ServerOperationPolicy> {
+    if !args.is_null() && !args.is_object() {
+        return Err(WorkspaceError::invalid_invocation(format!(
+            "MCP tool '{tool}' arguments must be a JSON object"
+        ))
+        .with_details(json!({
+            "kind": "invalid_argument_type",
+            "tool": tool,
+        })));
+    }
+    let Some(kind) = lookup_mcp_tool_kind(tool) else {
+        return Err(WorkspaceError::invalid_invocation(format!(
+            "Unsupported MCP tool '{tool}'"
+        ))
+        .with_details(json!({
+            "kind": "unknown_operation",
+            "tool": tool,
+        })));
+    };
+
+    let prepare_only = parse_optional_bool_flag(args, "prepareOnly", tool)?;
+    let reconcile_only = parse_optional_bool_flag(args, "reconcileOnly", tool)?;
+    let dry_run = tool == "ket_excise_actor" && parse_optional_bool_flag(args, "dryRun", tool)?;
+
+    if prepare_only && !kind.supports_prepare_only() {
+        return Err(WorkspaceError::invalid_invocation(format!(
+            "MCP tool '{tool}' does not support prepareOnly"
+        ))
+        .with_details(json!({
+            "kind": "unsupported_prepare_only",
+            "tool": tool,
+        })));
+    }
+    if reconcile_only && !kind.supports_reconcile_only() {
+        return Err(WorkspaceError::invalid_invocation(format!(
+            "MCP tool '{tool}' does not support reconcileOnly"
+        ))
+        .with_details(json!({
+            "kind": "unsupported_reconcile_only",
+            "tool": tool,
+        })));
+    }
+
+    let (target_node_opt, target_module_opt) = extract_stateless_target_hint(args);
+
+    match kind {
+        McpToolKind::ReadOnly | McpToolKind::ReadPrepareCapable => {
+            if tool == "ket_check" && mcp_check_has_edit_payload(args) {
+                return Ok(ServerOperationPolicy {
+                    mutates_state: false,
+                    required_operation: AgentOperation::MutateNode {
+                        node_id: target_node_opt.unwrap_or_else(|| "*".to_owned()),
+                        module: target_module_opt.unwrap_or_else(|| "*".to_owned()),
+                    },
+                    canonical_repo_name,
+                });
+            }
+            let read_module = target_module_opt
+                .or_else(|| {
+                    args.get("symbols")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .and_then(|sym| sym.split_once("::").map(|(m, _)| m.to_owned()))
+                })
+                .or_else(|| {
+                    args.get("callersOf")
+                        .or_else(|| args.get("calleesOf"))
+                        .and_then(Value::as_str)
+                        .and_then(|sym| sym.split_once("::").map(|(m, _)| m.to_owned()))
+                });
+            let required_operation = if let Some(module) = read_module {
+                AgentOperation::ReadModule { module }
+            } else if tool == "ket_read" {
+                AgentOperation::ReadModule {
+                    module: "*".to_owned(),
+                }
+            } else {
+                AgentOperation::ReadStatus
+            };
+            Ok(ServerOperationPolicy {
+                mutates_state: false,
+                required_operation,
+                canonical_repo_name,
+            })
+        }
+        McpToolKind::ManagePolicy => Ok(ServerOperationPolicy {
+            mutates_state: !(prepare_only || (tool == "ket_excise_actor" && dry_run)),
+            required_operation: AgentOperation::ManagePolicy,
+            canonical_repo_name,
+        }),
+        McpToolKind::ApproveTrack => {
+            let track = args
+                .get("targetTrack")
+                .or_else(|| args.get("track"))
+                .or_else(|| args.get("baseTrack"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main")
+                .to_owned();
+            Ok(ServerOperationPolicy {
+                mutates_state: !prepare_only,
+                required_operation: AgentOperation::ApproveTrack { track },
+                canonical_repo_name,
+            })
+        }
+        McpToolKind::MutatePatch => Ok(ServerOperationPolicy {
+            mutates_state: !(prepare_only || reconcile_only),
+            required_operation: AgentOperation::MutateNode {
+                node_id: target_node_opt.unwrap_or_else(|| "*".to_owned()),
+                module: target_module_opt.unwrap_or_else(|| "*".to_owned()),
+            },
+            canonical_repo_name,
+        }),
+        McpToolKind::MutateWorkspace => Ok(ServerOperationPolicy {
+            mutates_state: !prepare_only,
+            required_operation: AgentOperation::MutateNode {
+                node_id: target_node_opt.unwrap_or_else(|| "*".to_owned()),
+                module: target_module_opt.unwrap_or_else(|| "*".to_owned()),
+            },
+            canonical_repo_name,
+        }),
+    }
+}
+
+/// Request payload for [`OP_LENS_LAND_SUBMIT`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandSubmitRequest {
+    /// Client-signed causal patch (private signing key never leaves the caller).
+    pub patch: CausalPatch,
+    /// Optional short-lived agent certificate authorizing the patch author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
+    /// Bypass cached verification results when `true`.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// Request payload for [`OP_WORKSPACE_DRY_CHECK`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DryCheckRequest {
+    /// Target lens directory to verify.
+    pub lens_dir: PathBuf,
+    /// Candidate scope mode (`true` = live frontier, `false` = local only).
+    pub against_frontier: bool,
+    /// Bypass cached verification results when `true`.
+    #[serde(default)]
+    pub fresh: bool,
+    /// Optional actor ID for authority/policy preflight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    /// Optional short-lived certificate for authority/policy preflight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
+    /// Optional goal correlation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Optional session correlation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Additional public signed metadata.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    /// Optional target track name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track: Option<String>,
+}
+
+impl DryCheckRequest {
+    /// Convert into `(lens_dir, LensCheckOptions)`.
+    pub fn into_options(self) -> (PathBuf, LensCheckOptions) {
+        let lens_dir = self.lens_dir;
+        let options = LensCheckOptions {
+            scope: if self.against_frontier {
+                CandidateScopeMode::Frontier
+            } else {
+                CandidateScopeMode::LocalOnly
+            },
+            fresh: self.fresh,
+            actor_id: self.actor_id,
+            cert: self.cert,
+            goal_id: self.goal_id,
+            session_id: self.session_id,
+            metadata: self.metadata,
+            target_track: self.target_track,
+        };
+        (lens_dir, options)
+    }
+}
+
+/// Request payload for [`OP_MCP_TOOL_CALL`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolCallRequest {
+    /// Workspace tool name (for example `"ket_status"`, `"ket_read"`, `"ket_land"`).
+    pub name: String,
+    /// Tool JSON arguments (must never contain private key material).
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+/// Request payload for [`OP_SUBSCRIPTION_SUBSCRIBE`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeRequest {
+    /// Optional module scope filter enforced against live read authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_filter: Option<String>,
+}
+
+/// Response payload for [`OP_SUBSCRIPTION_SUBSCRIBE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeResponse {
+    /// Encoded `ket-cur-v1.<base64url>` cursor token bound to this store, epoch, actor, and scope.
+    pub cursor_token: String,
+    /// Decoded bound cursor metadata.
+    pub cursor: BoundSubscriptionCursor,
+    /// Current workspace frontier at subscription open.
+    pub current_frontier: FrontierId,
+    /// Earliest event sequence retained in the store's replay window.
+    pub earliest_available_seq: u64,
+    /// Latest event sequence published in the store's replay window.
+    pub latest_seq: u64,
+}
+
+/// Authenticated control request registering a local store in Cold state without opening it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterStoreRequest {
+    /// Local path, alias, symlink, subdirectory, or detached lens directory.
+    pub path: PathBuf,
+    /// Discovery trigger (`clone`, `first_access`, or `explicit_register`).
+    pub trigger: DiscoveryTrigger,
+}
+
+/// Response returned after cold local store registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisterStoreResponse {
+    /// Canonical store identity for subsequent multiplexed IPC requests.
+    pub identity: CanonicalStoreIdentity,
+    /// Whether the store was resolved through an alias, symlink, subdirectory, or detached lens.
+    pub resolved_from_alias: bool,
+    /// Whether the store was already resident (always `false` for newly registered cold stores).
+    pub was_resident: bool,
+}
+
+/// Authenticated control request entering bounded drain fencing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainControlRequest {
+    /// Reason for draining (`restart`, `upgrade`, `disable`, `uninstall`).
+    pub reason: DrainReason,
+    /// Maximum milliseconds to wait for active mutations to finish draining.
+    #[serde(default = "default_drain_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+const fn default_drain_timeout_ms() -> u64 {
+    crate::service_ipc::DEFAULT_HANDOFF_DRAIN_TIMEOUT_MS
+}
+
+/// Response returned after bounded drain completes cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainControlResponse {
+    /// Drain outcome produced by `#410` [`crate::service_ipc::ServiceIpcServer::begin_drain`].
+    pub drain: DrainOutcome,
+}
+
+/// Live status report returned by `GET /control/status` without waking any cold repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatusReport {
+    /// Active service instance ID.
+    pub service_id: String,
+    /// Active monotonic fencing epoch.
+    pub service_epoch: u64,
+    /// Active service OS PID.
+    pub pid: u32,
+    /// Loopback IPC endpoint origin (`http://127.0.0.1:<port>`).
+    pub addr: String,
+    /// Software version string.
+    pub software_version: String,
+    /// Whether the service is currently draining mutations.
+    pub draining: bool,
+    /// Current count of in-flight mutating operations.
+    pub in_flight_mutations: usize,
+    /// Multi-repository host telemetry (never wakes cold stores).
+    pub host: HostTelemetryReport,
+}

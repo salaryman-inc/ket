@@ -14,6 +14,11 @@ use ket_agent::{
 use ket_core::PhaseTimings;
 use ket_crypto::{canonical_cert_payload, ActorKeyPair, ShortLivedCert, SignedCrl};
 use ket_daemon::server::{DaemonClient, ForegroundMcpSession};
+use ket_daemon::service_ipc::{CanonicalStoreIdentity, ServiceModePolicy};
+use ket_daemon::user_service::{
+    resolve_local_store_identity, CallerSigner, UserServiceClient,
+};
+use ket_daemon::SystemClock;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -41,16 +46,24 @@ fn parse_backend(raw: &str) -> Result<McpBackend, String> {
     }
 }
 
-fn resolve_backend(explicit: Option<&str>, default: McpBackend) -> Result<McpBackend, String> {
+fn resolve_backend(
+    explicit: Option<&str>,
+    default: McpBackend,
+    repo_root: Option<&Path>,
+) -> Result<(McpBackend, ServiceModePolicy), String> {
+    let policy = crate::service::effective_service_mode(repo_root, None)?;
     if let Some(raw) = explicit {
-        return parse_backend(raw);
+        return Ok((parse_backend(raw)?, policy));
+    }
+    if policy == ServiceModePolicy::Enabled {
+        return Ok((McpBackend::Service, policy));
     }
     if let Ok(env_val) = std::env::var("KET_SERVICE_MODE") {
         if !env_val.trim().is_empty() {
-            return parse_backend(&env_val);
+            return Ok((parse_backend(&env_val)?, policy));
         }
     }
-    Ok(default)
+    Ok((default, policy))
 }
 
 #[derive(clap::Args)]
@@ -642,6 +655,122 @@ fn run_delegated_daemon(
     )
 }
 
+/// Authenticated per-user service transport (`#408` / `#410`) preserving strictly client-side
+/// [`AgentSigner`] signing and per-request ML-DSA-87 certificate `PoP`.
+struct UserServiceMcpTransport {
+    client: UserServiceClient,
+    store: CanonicalStoreIdentity,
+    signer: Arc<AgentSigner>,
+    clock: SystemClock,
+}
+
+impl UserServiceMcpTransport {
+    fn new(
+        client: UserServiceClient,
+        store: CanonicalStoreIdentity,
+        signer: AgentSigner,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            client,
+            store,
+            signer: Arc::new(signer),
+            clock: SystemClock::new(),
+        })
+    }
+}
+
+impl ProxyTransport for UserServiceMcpTransport {
+    fn request(
+        &self,
+        request: Value,
+        _timeout: Option<Duration>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<(Value, PhaseTimings), String> {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Ok((
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": { "code": -32800, "message": "Request cancelled" }
+                }),
+                PhaseTimings::default(),
+            ));
+        }
+        let signer = Arc::clone(&self.signer);
+        let store = self.store.clone();
+        let (resp, timings) = self.signer.forward_with_timings(request, |msg| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": { "code": -32800, "message": "Request cancelled" }
+                }));
+            }
+            let caller_signer = CallerSigner::agent(
+                signer.signing_key().clone(),
+                signer.current_cert(),
+            )
+            .map_err(crate::cli_contract::map_workspace_err)?;
+            self.client
+                .call_mcp_rpc(&store, &caller_signer, None, msg.clone(), &self.clock)
+                .map_err(crate::cli_contract::map_workspace_err)
+        })?;
+        Ok((resp, timings))
+    }
+
+    fn send_notification(&self, _notification: &Value) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn current_cert_id(&self) -> String {
+        self.signer.current_cert().cert_id
+    }
+
+    fn needs_renewal_now(&self) -> bool {
+        self.signer.needs_renewal_now()
+    }
+
+    fn ensure_fresh_cert(&self) -> Result<String, String> {
+        self.signer.ensure_fresh_cert().map(|cert| cert.cert_id)
+    }
+
+    fn terminal_renewal_error(&self) -> Option<String> {
+        self.signer
+            .terminal_renewal_error()
+            .map(|err| err.format_diagnostic())
+    }
+
+    fn clear_cache(&self) {
+        self.signer.clear_cache();
+    }
+
+    fn close_session(&self) {}
+}
+
+fn run_per_user_service_mcp(
+    store_root: &Path,
+    signer: AgentSigner,
+    dispatch_cfg: &DispatchConfig,
+) -> Result<(), String> {
+    let store = resolve_local_store_identity(store_root)
+        .map_err(crate::cli_contract::map_workspace_err)?;
+    let caller_signer = CallerSigner::agent(signer.signing_key().clone(), signer.current_cert())
+        .map_err(crate::cli_contract::map_workspace_err)?;
+    let client = crate::service::connect_service_for_signer(&caller_signer, None)?;
+    let outbound = OutboundHub::new(
+        dispatch_cfg.max_outbound_messages,
+        dispatch_cfg.max_outbound_bytes,
+    );
+    let transport = UserServiceMcpTransport::new(client, store, signer);
+    run_dispatch_loop(
+        || io::stdin().lock(),
+        io::stdout(),
+        &transport,
+        &outbound,
+        dispatch_cfg,
+    )
+}
+
 fn run_foreground_stdio(
     ws: KetWorkspaceServer,
     signer: Option<AgentSigner>,
@@ -727,9 +856,29 @@ impl Options {
             timings_env: "KET_BENCH_PROXY_TIMINGS_LOG",
         }
         .build()?;
-        let backend = resolve_backend(self.backend.as_deref(), McpBackend::Auto)?;
+        let (backend, service_policy) = resolve_backend(
+            self.backend.as_deref(),
+            McpBackend::Auto,
+            self.store.as_deref().or(self.src.as_deref()),
+        )?;
         if self.daemon.is_some() && backend == McpBackend::Embedded {
             return Err("--daemon cannot be combined with --backend embedded".into());
+        }
+        if service_policy == ServiceModePolicy::Enabled && self.daemon.is_some() {
+            return Err(crate::cli_contract::map_workspace_err(
+                ket_daemon::WorkspaceError::conflict(
+                    "`--daemon` cannot be used with `ket agent-proxy` while per-user service mode is enabled",
+                )
+                .with_next_step("Omit `--daemon` to route through the per-user service, or run `ket service disable` first."),
+            ));
+        }
+        if service_policy == ServiceModePolicy::Enabled && backend != McpBackend::Service {
+            return Err(crate::cli_contract::map_workspace_err(
+                ket_daemon::WorkspaceError::service_unavailable(
+                    "Per-user service mode is enabled; refusing embedded/auto fallback for `ket agent-proxy`",
+                )
+                .with_next_step("Use `--backend service` or run `ket service disable` to restore standalone mode."),
+            ));
         }
 
         let workspace_hint = self.src.as_deref().unwrap_or_else(|| Path::new("."));
@@ -795,8 +944,11 @@ impl Options {
                 run_foreground_stdio(ws, Some(signer), &dispatch_cfg)
             }
             McpBackend::Service => {
+                if service_policy == ServiceModePolicy::Enabled {
+                    return run_per_user_service_mcp(&root, signer, &dispatch_cfg);
+                }
                 let active = crate::daemon::active_owner(&root)?.ok_or_else(|| {
-                    "No active workspace daemon/service found for --backend service. Start one explicitly with `ket daemon start` or use `--backend embedded` / `--backend auto`."
+                    "No active workspace daemon/service found for --backend service. Start one explicitly with `ket service enable` or `ket daemon start`, or use `--backend embedded` / `--backend auto`."
                         .to_owned()
                 })?;
                 let (daemon_url, token) = resolve_daemon_token(None, Some(&active), &root)?;
@@ -822,9 +974,33 @@ impl ServeOptions {
             timings_env: "KET_BENCH_STDIO_TIMINGS_LOG",
         }
         .build()?;
-        let backend = resolve_backend(self.backend.as_deref(), McpBackend::Embedded)?;
+        let store_root = self
+            .store
+            .clone()
+            .unwrap_or_else(|| self.src_dir.clone());
+        let (backend, service_policy) = resolve_backend(
+            self.backend.as_deref(),
+            McpBackend::Embedded,
+            Some(&store_root),
+        )?;
         if self.daemon.is_some() && backend == McpBackend::Embedded {
             return Err("--daemon cannot be combined with --backend embedded".into());
+        }
+        if service_policy == ServiceModePolicy::Enabled && self.daemon.is_some() {
+            return Err(crate::cli_contract::map_workspace_err(
+                ket_daemon::WorkspaceError::conflict(
+                    "`--daemon` cannot be used with `ket serve` while per-user service mode is enabled",
+                )
+                .with_next_step("Omit `--daemon` to route through the per-user service, or run `ket service disable` first."),
+            ));
+        }
+        if service_policy == ServiceModePolicy::Enabled && backend != McpBackend::Service {
+            return Err(crate::cli_contract::map_workspace_err(
+                ket_daemon::WorkspaceError::service_unavailable(
+                    "Per-user service mode is enabled; refusing embedded/auto fallback for `ket serve`",
+                )
+                .with_next_step("Pass `--cert` and `--key` with `--backend service`, or run `ket service disable` to restore standalone mode."),
+            ));
         }
 
         let renewal = RenewalInputs {
@@ -853,11 +1029,6 @@ impl ServeOptions {
             }
             _ => return Err("Specify both --cert and --key for locally signed foreground MCP".into()),
         };
-
-        let store_root = self
-            .store
-            .clone()
-            .unwrap_or_else(|| self.src_dir.clone());
 
         if let Some(ref explicit_daemon) = self.daemon {
             let signer = signer.ok_or_else(|| {
@@ -902,8 +1073,11 @@ impl ServeOptions {
                     "Delegating `ket serve --backend service` requires --cert and --key; use `--backend embedded` for direct unsigned foreground stdio."
                         .to_owned()
                 })?;
+                if service_policy == ServiceModePolicy::Enabled {
+                    return run_per_user_service_mcp(&store_root, signer, &dispatch_cfg);
+                }
                 let active = crate::daemon::active_owner(&store_root)?.ok_or_else(|| {
-                    "No active workspace daemon/service found for --backend service. Start one explicitly with `ket daemon start` or use `--backend embedded` / `--backend auto`."
+                    "No active workspace daemon/service found for --backend service. Start one explicitly with `ket service enable` or `ket daemon start`, or use `--backend embedded` / `--backend auto`."
                         .to_owned()
                 })?;
                 let (daemon_url, token) = resolve_daemon_token(None, Some(&active), &store_root)?;
