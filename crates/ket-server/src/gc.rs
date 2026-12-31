@@ -9,8 +9,8 @@ use crate::storage::{
 use crate::tenant::{TenantCaller, TenantError, TenantManager};
 use ket_core::{validate_scope_id, BlobRef, CausalPatch, SemanticNode};
 use ket_crypto::{KeyringManifest, LogEntry, ShreddedScopeRecord};
-use ket_daemon::gc::{GcCategory, GcCategoryBreakdown};
-use ket_daemon::object_store::FrontierCheckpoint;
+use ket_workspace::gc::{GcCategory, GcCategoryBreakdown};
+use ket_workspace::object_store::FrontierCheckpoint;
 use ket_lang::{legacy_binary_asset_digest, validate_sha512_hex, ChunkManifest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

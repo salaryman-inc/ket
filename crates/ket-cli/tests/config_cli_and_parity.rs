@@ -442,6 +442,8 @@ fn effective_config_parity_across_cli_stdio_mcp_and_http_daemon() {
     let prev_home = std::env::var_os("KET_HOME");
     let prev_machine = std::env::var_os("KET_MACHINE_CONFIG");
     let prev_idle = std::env::var_os("KET_DAEMON_IDLE_TIMEOUT_SECS");
+    let prev_color = std::env::var_os("NO_COLOR");
+    std::env::remove_var("NO_COLOR");
     std::env::set_var("KET_HOME", &home);
     std::env::set_var("KET_MACHINE_CONFIG", &machine);
     std::env::set_var("KET_DAEMON_IDLE_TIMEOUT_SECS", "300");
@@ -510,6 +512,9 @@ fn effective_config_parity_across_cli_stdio_mcp_and_http_daemon() {
     match prev_machine {
         Some(v) => std::env::set_var("KET_MACHINE_CONFIG", v),
         None => std::env::remove_var("KET_MACHINE_CONFIG"),
+    }
+    if let Some(color) = prev_color {
+        std::env::set_var("NO_COLOR", color);
     }
     match prev_idle {
         Some(v) => std::env::set_var("KET_DAEMON_IDLE_TIMEOUT_SECS", v),

@@ -1,0 +1,2494 @@
+use super::reads::{
+    clear_lens_reads, load_lens_reads, select_read_deps_for_patch, LensReadsLog,
+    DEFAULT_MAX_LENS_READ_ENTRIES,
+};
+use super::{
+    digest, language, merge, reconcile, FrontierId, Hashes, KetWorkspaceServer,
+    LensMaterializationMode, LocalLensManifest, NodeKind, SemanticGraph,
+};
+use ket_core::{
+    extract_contract_refs, extract_span_refs, ActorId, ActorType, Assumption, CausalConflict,
+    CausalPatch, ComponentOutcome, GraphOp, NodeId, PatchId, Principal, SemanticNode, SolveReport,
+    StructuralConflict, StructuralConflictKind, SuperpositionNode, VerificationResult,
+    WitnessResult,
+};
+use ket_crypto::{ActorKeyPair, ShortLivedCert};
+use ket_lang::{
+    try_asset_node, try_asset_node_from_file, try_asset_node_with_store, ChunkStore,
+    LanguageBindRequest, LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+/// Compact summary of one competing variant inside a [`SuperpositionDetail`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperpositionVariantSummary {
+    #[serde(flatten)]
+    pub correlation: ket_core::PatchCorrelation,
+    pub patch_id: PatchId,
+    pub author: ActorId,
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_frontier: Option<FrontierId>,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_ids: Vec<String>,
+}
+
+/// Structured summary of an active or prospective superposition on a symbol or file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuperpositionDetail {
+    #[serde(flatten, default)]
+    pub resolution: Option<ket_core::ResolutionOwnership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_secs: Option<u64>,
+    pub node_id: NodeId,
+    pub module: String,
+    pub name: String,
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_reason: Option<String>,
+    pub variants: Vec<SuperpositionVariantSummary>,
+}
+
+impl SuperpositionDetail {
+    /// Construct structured superposition details from a core [`SuperpositionNode`].
+    pub fn from_node(node: &SuperpositionNode) -> Self {
+        let symbol = if node.base.module.is_empty() {
+            node.base.name.clone()
+        } else {
+            format!("{}::{}", node.base.module, node.base.name)
+        };
+        let variants = node
+            .variants
+            .iter()
+            .map(|v| SuperpositionVariantSummary {
+                correlation: ket_core::PatchCorrelation {
+                    goal_id: v.goal_id.clone(),
+                    session_id: v.session_id.clone(),
+                    metadata: v.metadata.clone(),
+                },
+                patch_id: v.patch_id.clone(),
+                author: v.author.clone(),
+                intent: v.intent.clone(),
+                base_frontier: v.base_frontier.clone(),
+                signature: v.contract.signature.clone(),
+                witness_ids: v.witnesses.iter().map(|w| w.id.clone()).collect(),
+            })
+            .collect();
+        Self {
+            merge_reason: None,
+            resolution: node.resolution.clone(),
+            age_secs: node
+                .resolution
+                .as_ref()
+                .map(|r| crate::workspace::unix_now_secs().saturating_sub(r.created_at)),
+            node_id: node.node_id.clone(),
+            module: node.base.module.to_string(),
+            name: node.base.name.clone(),
+            symbol,
+            file_path: node.base.file_path.as_deref().map(str::to_owned),
+            variants,
+        }
+    }
+
+    fn cli_target(&self) -> &str {
+        if self.name.is_empty() {
+            &self.node_id
+        } else {
+            &self.name
+        }
+    }
+}
+
+/// Structured summary of a causal assumption conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalConflictDetail {
+    pub patch_id: PatchId,
+    pub caused_by_patch_ids: Vec<PatchId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub reason: String,
+    pub old_reality: String,
+    pub new_reality: String,
+    pub assumption: Assumption,
+}
+
+fn classify_causal_change_kind(conflict: &CausalConflict) -> &'static str {
+    if conflict.new_reality == "<deleted>" {
+        return "deleted";
+    }
+    match &conflict.assumption {
+        Assumption::Contract { .. } => "contract_changed",
+        Assumption::BehaviorTag { .. } => "behavior_changed",
+        Assumption::Query { .. } => "query_changed",
+    }
+}
+
+fn format_node_symbol_name(node: &SemanticNode) -> String {
+    if node.module.is_empty() {
+        node.name.clone()
+    } else {
+        format!("{}::{}", node.module, node.name)
+    }
+}
+
+impl CausalConflictDetail {
+    /// Construct structured causal conflict details with resolved symbol name when available.
+    pub fn from_conflict(conflict: &CausalConflict, graph: &SemanticGraph) -> Self {
+        Self::from_conflict_with_base(conflict, graph, None)
+    }
+
+    /// Construct structured causal conflict details, falling back to `base_graph` to resolve
+    /// symbol names when the target node was deleted on the live Frontier.
+    pub fn from_conflict_with_base(
+        conflict: &CausalConflict,
+        graph: &SemanticGraph,
+        base_graph: Option<&SemanticGraph>,
+    ) -> Self {
+        let node_id = match &conflict.assumption {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                Some(node_id.clone())
+            }
+            Assumption::Query { target, .. } => graph
+                .get_node(target)
+                .or_else(|| base_graph.and_then(|bg| bg.get_node(target)))
+                .map(|n| n.id.clone()),
+        };
+        let symbol = node_id
+            .as_deref()
+            .and_then(|id| {
+                graph
+                    .get_node(id)
+                    .or_else(|| base_graph.and_then(|bg| bg.get_node(id)))
+            })
+            .map(format_node_symbol_name);
+        Self {
+            patch_id: conflict.patch_id.clone(),
+            caused_by_patch_ids: conflict.caused_by_patch_ids.clone(),
+            node_id,
+            symbol,
+            change_kind: Some(classify_causal_change_kind(conflict).to_owned()),
+            source: None,
+            reason: conflict.reason.clone(),
+            old_reality: conflict.old_reality.clone(),
+            new_reality: conflict.new_reality.clone(),
+            assumption: conflict.assumption.clone(),
+        }
+    }
+
+    fn cli_target(&self) -> Option<&str> {
+        self.symbol
+            .as_deref()
+            .map(|s| s.rsplit_once("::").map_or(s, |(_, name)| name))
+            .filter(|s| !s.is_empty())
+            .or(self.node_id.as_deref())
+    }
+}
+
+fn enrich_causal_conflicts(
+    conflicts: &mut [CausalConflictDetail],
+    read_dep_only_nodes: &BTreeSet<NodeId>,
+    static_assumed_nodes: &BTreeSet<NodeId>,
+    base_graph: Option<&SemanticGraph>,
+) {
+    for c in conflicts {
+        if c.symbol.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                c.symbol = base_graph
+                    .and_then(|bg| bg.get_node(id))
+                    .map(format_node_symbol_name);
+            }
+        }
+        if c.source.is_none() {
+            if let Some(id) = c.node_id.as_deref() {
+                if read_dep_only_nodes.contains(id) {
+                    c.source = Some("read_dep".to_owned());
+                } else if static_assumed_nodes.contains(id) {
+                    c.source = Some("static_assumption".to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Structured summary of a structural conflict (concurrent rename/move, delete vs modify, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuralConflictDetail {
+    pub kind: StructuralConflictKind,
+    pub node_id: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub patch_ids: Vec<PatchId>,
+    pub reason: String,
+}
+
+impl StructuralConflictDetail {
+    /// Construct structured structural conflict details with resolved symbol name when available.
+    pub fn from_conflict(conflict: &StructuralConflict, graph: &SemanticGraph) -> Self {
+        let symbol = graph.get_node(&conflict.node_id).map(|n| {
+            if n.module.is_empty() {
+                n.name.clone()
+            } else {
+                format!("{}::{}", n.module, n.name)
+            }
+        });
+        Self {
+            kind: conflict.kind.clone(),
+            node_id: conflict.node_id.clone(),
+            symbol,
+            patch_ids: conflict.patch_ids.clone(),
+            reason: conflict.reason.clone(),
+        }
+    }
+}
+
+/// Structured verification failure diagnostics captured during landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationFailureDetail {
+    pub type_errors: Vec<String>,
+    pub witness_results: Vec<WitnessResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl VerificationFailureDetail {
+    /// Build verification failure details from a failed [`VerificationResult`].
+    pub fn from_result(res: &VerificationResult) -> Self {
+        let detail = res.sandbox.as_ref().and_then(|s| s.detail.clone());
+        Self {
+            type_errors: res.type_errors.clone(),
+            witness_results: res.witness_results.clone(),
+            detail,
+        }
+    }
+
+    /// Render a human-readable summary of type errors, failed witnesses, and sandbox details.
+    pub fn format_lines(&self) -> Vec<String> {
+        let mut errors = self.type_errors.clone();
+        for check in self.witness_results.iter().filter(|w| !w.passed) {
+            errors.push(format!(
+                "{}: {}",
+                check.witness_id,
+                check.error.as_deref().unwrap_or("failed")
+            ));
+        }
+        if errors.is_empty() {
+            if let Some(ref detail) = self.detail {
+                errors.push(detail.clone());
+            }
+        }
+        errors
+    }
+}
+
+/// Typed solver outcome returned by lens patch submission and `/api/lens/land`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LensPatchOutcome {
+    /// No operations were submitted.
+    NoOp { frontier: FrontierId },
+    /// The patch verified and collapsed cleanly into the Frontier.
+    Landed {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+    },
+    /// The patch collided with a concurrent edit on the same symbol and formed a superposition.
+    Superposition {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        superpositions: Vec<SuperpositionDetail>,
+    },
+    /// The patch's causal assumptions were invalidated by a competing Frontier change.
+    CausalConflict {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "causalConflicts")]
+        causal_conflicts: Vec<CausalConflictDetail>,
+    },
+    /// The patch encountered a structural conflict (delete vs modify, concurrent rename/move, etc.).
+    StructuralConflict {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "structuralConflicts")]
+        structural_conflicts: Vec<StructuralConflictDetail>,
+    },
+    /// The patch failed typechecking, behavioral witness execution, or sandbox verification.
+    VerificationFailed {
+        #[serde(rename = "patchId")]
+        patch_id: PatchId,
+        frontier: FrontierId,
+        #[serde(rename = "typeErrors")]
+        type_errors: Vec<String>,
+        #[serde(rename = "witnessResults")]
+        witness_results: Vec<WitnessResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+impl LensPatchOutcome {
+    /// Classify a [`SolveReport`] for `patch_id` into a typed [`LensPatchOutcome`].
+    pub fn from_solve_report(
+        patch_id: &str,
+        report: &SolveReport,
+        graph: &SemanticGraph,
+    ) -> Self {
+        if report.advanced_patch_ids.iter().any(|id| id == patch_id) {
+            return Self::Landed {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+            };
+        }
+        let component = report
+            .components
+            .iter()
+            .find(|c| c.patch_ids.iter().any(|id| id == patch_id));
+        if let Some(comp) = component {
+            if !comp.superpositions.is_empty() || comp.outcome == ComponentOutcome::Superposition {
+                let sups = if comp.superpositions.is_empty() {
+                    &report.active_superpositions
+                } else {
+                    &comp.superpositions
+                };
+                return Self::Superposition {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    superpositions: sups.iter().map(SuperpositionDetail::from_node).collect(),
+                };
+            }
+            if !comp.causal_conflicts.is_empty()
+                || comp.outcome == ComponentOutcome::CausalConflict
+            {
+                let conflicts = if comp.causal_conflicts.is_empty() {
+                    &report.active_causal_conflicts
+                } else {
+                    &comp.causal_conflicts
+                };
+                return Self::CausalConflict {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    causal_conflicts: conflicts
+                        .iter()
+                        .map(|c| CausalConflictDetail::from_conflict(c, graph))
+                        .collect(),
+                };
+            }
+            if !comp.structural_conflicts.is_empty()
+                || comp.outcome == ComponentOutcome::StructuralConflict
+            {
+                return Self::StructuralConflict {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    structural_conflicts: comp
+                        .structural_conflicts
+                        .iter()
+                        .map(|sc| StructuralConflictDetail::from_conflict(sc, graph))
+                        .collect(),
+                };
+            }
+            if comp.outcome == ComponentOutcome::VerificationFailed
+                || comp.verification.as_ref().is_some_and(|v| !v.ok)
+            {
+                let (type_errors, witness_results, detail) =
+                    comp.verification.as_ref().map_or_else(
+                        || {
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                (!comp.notes.is_empty()).then(|| comp.notes.join("; ")),
+                            )
+                        },
+                        |v| {
+                            let vf = VerificationFailureDetail::from_result(v);
+                            (vf.type_errors, vf.witness_results, vf.detail)
+                        },
+                    );
+                return Self::VerificationFailed {
+                    patch_id: patch_id.to_owned(),
+                    frontier: report.new_frontier.clone(),
+                    type_errors,
+                    witness_results,
+                    detail,
+                };
+            }
+        }
+        if !report.active_superpositions.is_empty() {
+            return Self::Superposition {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+                superpositions: report
+                    .active_superpositions
+                    .iter()
+                    .map(SuperpositionDetail::from_node)
+                    .collect(),
+            };
+        }
+        if !report.active_causal_conflicts.is_empty() {
+            return Self::CausalConflict {
+                patch_id: patch_id.to_owned(),
+                frontier: report.new_frontier.clone(),
+                causal_conflicts: report
+                    .active_causal_conflicts
+                    .iter()
+                    .map(|c| CausalConflictDetail::from_conflict(c, graph))
+                    .collect(),
+            };
+        }
+        let detail = component
+            .filter(|c| !c.notes.is_empty())
+            .map(|c| c.notes.join("; "));
+        Self::VerificationFailed {
+            patch_id: patch_id.to_owned(),
+            frontier: report.new_frontier.clone(),
+            type_errors: Vec::new(),
+            witness_results: Vec::new(),
+            detail,
+        }
+    }
+
+    /// Return the landed patch ID if this outcome advanced the Frontier.
+    pub const fn landed_patch_id(&self) -> Option<&str> {
+        match self {
+            Self::Landed { patch_id, .. } => Some(patch_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this outcome advanced the Frontier.
+    pub const fn is_landed(&self) -> bool {
+        matches!(self, Self::Landed { .. })
+    }
+}
+
+/// Top-level status classification for [`LensLandReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensLandStatus {
+    Landed,
+    Superposition,
+    CausalConflict,
+    StructuralConflict,
+    VerificationFailed,
+    DepsChanged,
+}
+
+/// Structured result of landing all local edits from a human/agent lens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensLandReport {
+    #[serde(flatten)]
+    pub correlation: ket_core::PatchCorrelation,
+    pub ok: bool,
+    pub status: LensLandStatus,
+    pub partial: bool,
+    pub frontier: FrontierId,
+    pub landed_patches: Vec<PatchId>,
+    pub files: Vec<String>,
+    pub outcomes: Vec<LensPatchOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_conflicts: Vec<StructuralConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_failures: Vec<VerificationFailureDetail>,
+}
+
+fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
+    for sup in superpositions {
+        let loc = sup
+            .file_path
+            .as_deref()
+            .map_or_else(String::new, |p| format!(" in {p}"));
+        let _ = writeln!(out, "{label} on {} ({}){loc}:", sup.symbol, sup.node_id);
+        if let Some(state) = &sup.resolution {
+            let _ = writeln!(out, "  {state}");
+        }
+        if let Some(reason) = &sup.merge_reason {
+            let _ = writeln!(out, "  {reason}");
+        }
+        for (idx, v) in sup.variants.iter().enumerate() {
+            let base = v
+                .base_frontier
+                .as_deref()
+                .map_or_else(String::new, |f| format!(" @ {f}"));
+            let _ = writeln!(
+                out,
+                "  [{}] {} by {}{base}: {}",
+                idx + 1,
+                v.patch_id,
+                v.author,
+                v.intent
+            );
+        }
+        let target = sup.cli_target();
+        let _ = writeln!(out, "  Next:");
+        let _ = writeln!(out, "    ket diff {target}");
+        let _ = writeln!(out, "    ket resolve {target} --from-lens");
+    }
+}
+
+fn format_causal_conflicts_human(
+    out: &mut String,
+    conflicts: &[CausalConflictDetail],
+    label: &str,
+) {
+    for c in conflicts {
+        let subject = match (c.symbol.as_deref(), c.node_id.as_deref()) {
+            (Some(sym), Some(id)) => format!("{sym} ({id})"),
+            (Some(sym), None) => sym.to_owned(),
+            (None, Some(id)) => id.to_owned(),
+            (None, None) => c.patch_id.clone(),
+        };
+        let mut tags = Vec::new();
+        if let Some(ref ck) = c.change_kind {
+            tags.push(ck.as_str());
+        }
+        if let Some(ref src) = c.source {
+            tags.push(src.as_str());
+        }
+        let tag_suffix = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
+        let caused_by = if c.caused_by_patch_ids.is_empty() {
+            "live frontier".to_string()
+        } else {
+            c.caused_by_patch_ids.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "{label} on {subject}{tag_suffix} (caused by [{caused_by}]):"
+        );
+        let _ = writeln!(out, "  reason:   {}", c.reason);
+        let _ = writeln!(out, "  expected: {}", c.old_reality);
+        let _ = writeln!(out, "  actual:   {}", c.new_reality);
+        if let Some(target) = c.cli_target() {
+            let _ = writeln!(
+                out,
+                "  Next: inspect with `ket diff {target}`, run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  Next: run `ket sync` to pull updated contracts, update callers, then re-run `ket check` / `ket land`."
+            );
+        }
+    }
+}
+
+fn format_structural_conflicts_human(
+    out: &mut String,
+    conflicts: &[StructuralConflictDetail],
+    label: &str,
+) {
+    for sc in conflicts {
+        let subject = sc.symbol.as_deref().unwrap_or(&sc.node_id);
+        let _ = writeln!(
+            out,
+            "{label} ({:?}) on {subject} (patches: [{}]):",
+            sc.kind,
+            sc.patch_ids.join(", ")
+        );
+        let _ = writeln!(out, "  reason: {}", sc.reason);
+        let _ = writeln!(
+            out,
+            "  Next: run `ket sync` to reconcile structural changes, then re-run `ket check` / `ket land`."
+        );
+    }
+}
+
+impl LensLandReport {
+    /// Render actionable, concise human-readable diagnostics for conflicts or verification failures.
+    pub fn format_human(&self) -> String {
+        if self.ok {
+            return format!(
+                "Landed {} patch(es) from {} file(s) -> {}",
+                self.landed_patches.len(),
+                self.files.len(),
+                self.frontier
+            );
+        }
+        let mut out = String::new();
+        if self.partial {
+            let _ = writeln!(
+                out,
+                "Partially landed {} patch(es) ({}) -> {}; unresolved conflict(s) remain:",
+                self.landed_patches.len(),
+                self.landed_patches.join(", "),
+                self.frontier
+            );
+        }
+        format_superpositions_human(&mut out, &self.superpositions, "Superposition");
+        format_causal_conflicts_human(&mut out, &self.causal_conflicts, "Causal conflict");
+        format_structural_conflicts_human(
+            &mut out,
+            &self.structural_conflicts,
+            "Structural conflict",
+        );
+        for vf in &self.verification_failures {
+            let lines = vf.format_lines();
+            if lines.is_empty() {
+                let _ = writeln!(out, "Lens verification failed");
+            } else {
+                let _ = writeln!(out, "Lens verification failed: {}", lines.join("\n"));
+            }
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+/// Structured non-mutating check result combining local verification and live-Frontier dry-solve.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensCheckReport {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub dry_run: bool,
+    pub checked_against_frontier: bool,
+    pub frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_base: Option<FrontierId>,
+    pub clean: bool,
+    pub files: Vec<String>,
+    pub verification: VerificationResult,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prospective_superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_superpositions: Vec<SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prospective_causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_causal_conflicts: Vec<CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_conflicts: Vec<StructuralConflictDetail>,
+}
+
+impl LensCheckReport {
+    /// Returns `true` if any active or prospective frontier conflict was detected.
+    pub const fn has_conflicts(&self) -> bool {
+        !self.prospective_superpositions.is_empty()
+            || !self.active_superpositions.is_empty()
+            || !self.prospective_causal_conflicts.is_empty()
+            || !self.active_causal_conflicts.is_empty()
+            || !self.structural_conflicts.is_empty()
+    }
+
+    /// Format detected active and prospective conflicts for human-readable CLI output.
+    pub fn format_conflicts_human(&self) -> String {
+        let mut out = String::new();
+        format_superpositions_human(
+            &mut out,
+            &self.prospective_superpositions,
+            "Prospective superposition",
+        );
+        format_superpositions_human(&mut out, &self.active_superpositions, "Active superposition");
+        format_causal_conflicts_human(
+            &mut out,
+            &self.prospective_causal_conflicts,
+            "Prospective causal conflict",
+        );
+        format_causal_conflicts_human(
+            &mut out,
+            &self.active_causal_conflicts,
+            "Active causal conflict",
+        );
+        format_structural_conflicts_human(
+            &mut out,
+            &self.structural_conflicts,
+            "Prospective structural conflict",
+        );
+        out.trim_end().to_owned()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Edit {
+    pub(super) rel: Option<String>,
+    pub(super) ops: Vec<GraphOp>,
+    pub(super) assumes: Vec<Assumption>,
+}
+
+struct PlannedBatch {
+    base_frontier: Option<FrontierId>,
+    ops: Vec<GraphOp>,
+    assumes: Vec<Assumption>,
+    read_deps: Vec<NodeId>,
+    read_dep_only_nodes: BTreeSet<NodeId>,
+    static_assumed_nodes: BTreeSet<NodeId>,
+}
+
+fn module_name(rel: &str, lang: &str) -> String {
+    let stem = rel.rsplit_once('.').map_or(rel, |(stem, _)| stem);
+    let stem = if lang == "rs" {
+        stem.strip_prefix("src-tauri/src/")
+            .or_else(|| stem.strip_prefix("src/"))
+            .unwrap_or(stem)
+    } else {
+        stem
+    };
+    let mut module = stem.replace('/', "__");
+    if lang != "py" {
+        module = module.replace(
+            |c: char| !(c.is_ascii_alphanumeric() || c == '_' || (c == '-' && lang != "rs")),
+            "_",
+        );
+    }
+    if lang == "svelte" {
+        format!("svelte__{module}")
+    } else {
+        module
+    }
+}
+
+fn asset_edit_from_node(
+    graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
+    manifest: &LocalLensManifest,
+    rel: &str,
+    mut node: SemanticNode,
+    existing: Option<&SemanticNode>,
+) -> Edit {
+    let op = if let Some(old) = existing {
+        let matches_live = manifest.has_preserved_for(rel)
+            && live_graph
+                .and_then(|live| live.get_node(&old.id))
+                .is_some_and(|live_node| {
+                    node.body == live_node.body && node.blob_ref == live_node.blob_ref
+                });
+        if (node.body == old.body && node.blob_ref == old.blob_ref) || matches_live {
+            return Edit {
+                rel: Some(rel.to_owned()),
+                ..Edit::default()
+            };
+        }
+        GraphOp::MutateBody {
+            node_id: old.id.clone(),
+            new_body: node.body,
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
+            new_blob_ref: node.blob_ref.map(|b| *b),
+        }
+    } else {
+        if graph.is_tombstoned(&node.id) || graph.get_node(&node.id).is_some() {
+            node.id = graph.allocate_unique_id("asset", &node.module, rel);
+        }
+        GraphOp::AddNode { node }
+    };
+    Edit {
+        rel: Some(rel.to_owned()),
+        ops: vec![op],
+        assumes: vec![],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn asset_edit(
+    graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
+    manifest: &LocalLensManifest,
+    rel: &str,
+    bytes: &[u8],
+    existing: Option<&SemanticNode>,
+    chunk_store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
+) -> Result<Edit, String> {
+    let node = if let Some(store) = chunk_store {
+        try_asset_node_with_store(
+            rel,
+            bytes,
+            store,
+            existing.and_then(|n| n.blob_ref.as_deref()),
+            codecs,
+        )?
+    } else {
+        try_asset_node(rel, bytes)?
+    };
+    Ok(asset_edit_from_node(
+        graph, live_graph, manifest, rel, node, existing,
+    ))
+}
+
+pub(super) fn node_matches_op(
+    node: &SemanticNode,
+    graph: &SemanticGraph,
+    new_body: &str,
+    new_symbol_spans: Option<&[ket_core::SymbolSpanRef]>,
+    new_contract: Option<&ket_core::Contract>,
+    new_blob_ref: Option<&ket_core::BlobRef>,
+) -> bool {
+    if let Some(contract) = new_contract {
+        if node.contract != *contract {
+            return false;
+        }
+    }
+    if node.blob_ref.as_deref() != new_blob_ref {
+        return false;
+    }
+    if node.body == new_body {
+        return true;
+    }
+    ket_core::render_node_body(node, graph)
+        .ok()
+        .zip(
+            new_symbol_spans
+                .map(|spans| {
+                    ket_core::render_span_indexed(new_body, spans, graph, Some(&node.name))
+                })
+                .transpose()
+                .ok()
+                .flatten(),
+        )
+        .is_some_and(|(old_r, new_r)| old_r == new_r)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_file_with_store(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    live_graph: Option<&SemanticGraph>,
+    manifest: &LocalLensManifest,
+    rel: &str,
+    bytes: Option<&[u8]>,
+    chunk_store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
+) -> Result<Edit, String> {
+    ket_core::validate_relative_path(rel)
+        .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+    let nodes = manifest.effective_file_nodes(rel);
+    let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
+        (manifest.file_hashes.contains_key(rel) || manifest.preserved_file_bases.contains_key(rel))
+            .then(|| graph.find_asset_by_path(rel))
+            .flatten()
+    });
+    let Some(bytes) = bytes else {
+        if let Some(id) = first.and_then(|n| ket_lang::adapter_id_from_language(&n.language)) {
+            registry.resources().get_adapter(id)?;
+        }
+        let mut ids: BTreeSet<_> = nodes.keys().cloned().collect();
+        if let Some(node) = first {
+            ids.insert(node.id.clone());
+        }
+        return Ok(Edit {
+            rel: Some(rel.to_owned()),
+            ops: ids
+                .into_iter()
+                .filter(|id| graph.get_node(id).is_some())
+                .map(|node_id| GraphOp::RemoveNode { node_id })
+                .collect(),
+            assumes: vec![],
+        });
+    };
+    if first.is_some_and(|n| n.kind.is_resource_semantic())
+        || (first.is_none()
+            && registry.allows_resource(rel)
+            && registry.language_for_content(rel, bytes)?.is_none()
+            && registry.resources().claims_input(rel, bytes)?)
+    {
+        let bound = registry
+            .resources()
+            .bind_edit(graph, rel, bytes, chunk_store, codecs)?;
+        return Ok(Edit {
+            rel: Some(rel.to_owned()),
+            ops: bound.ops,
+            assumes: bound.assumes,
+        });
+    }
+    let handler = match first {
+        Some(n) if n.kind == NodeKind::Asset || n.kind.is_resource_semantic() => None,
+        Some(n) if registry.has_adapter(&n.language) => Some(n.language.as_str()),
+        Some(n) => return Err(format!("Missing pinned handler {} for {rel}", n.language)),
+        None => registry.language_for_content(rel, bytes)?,
+    };
+    let Some(lang) = handler.filter(|_| {
+        first.map_or_else(
+            || {
+                bytes.len() < BINARY_INLINE_THRESHOLD
+                    && !bytes.contains(&0)
+                    && std::str::from_utf8(bytes).is_ok()
+            },
+            |n| n.kind != NodeKind::Asset,
+        )
+    }) else {
+        let effective;
+        let codecs = if registry.allows_resource(rel) {
+            effective = registry.resources().asset_codecs(rel, bytes, codecs)?;
+            &effective
+        } else {
+            codecs
+        };
+        return asset_edit(
+            graph,
+            live_graph,
+            manifest,
+            rel,
+            bytes,
+            first,
+            chunk_store,
+            codecs,
+        );
+    };
+    let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
+    let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
+    let module = first.map_or_else(|| module_name(rel, lang), |n| n.module.to_string());
+    let bound = registry.get_adapter(lang)?.bind_edit(
+        graph,
+        &LanguageBindRequest {
+            module,
+            code: source[script].to_owned(),
+            target_node_id: None,
+            behavior_tags: vec![],
+        },
+    )?;
+    let previous = manifest.effective_base_declarations(rel);
+    let local = merge::hashes(registry, lang, source);
+    let mut seen = BTreeSet::new();
+    let mut ops = vec![];
+    for mut op in bound.ops {
+        seen.insert(op.target_node_id().to_owned());
+        match &mut op {
+            GraphOp::MutateBody {
+                node_id,
+                new_body,
+                new_symbol_spans,
+                new_blob_ref,
+                ..
+            } => {
+                let unchanged = graph.get_node(node_id).is_some_and(|n| {
+                    node_matches_op(
+                        n,
+                        graph,
+                        new_body,
+                        new_symbol_spans.as_deref(),
+                        None,
+                        new_blob_ref.as_ref(),
+                    ) || previous
+                        .as_ref()
+                        .and_then(|p| p.get(&n.name))
+                        .is_some_and(|hash| {
+                            local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
+                        })
+                });
+                let matches_live = manifest.preserved_node_bases.contains_key(node_id)
+                    && live_graph
+                        .and_then(|live| live.get_node(node_id).map(|n| (live, n)))
+                        .is_some_and(|(live, n)| {
+                            node_matches_op(
+                                n,
+                                live,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                None,
+                                new_blob_ref.as_ref(),
+                            )
+                        });
+                if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
+                    continue;
+                }
+            }
+            GraphOp::ChangeContract {
+                node_id,
+                new_contract,
+                new_body,
+                new_symbol_spans,
+                new_blob_ref,
+                ..
+            } => {
+                let unchanged = graph.get_node(node_id).is_some_and(|n| {
+                    node_matches_op(
+                        n,
+                        graph,
+                        new_body,
+                        new_symbol_spans.as_deref(),
+                        Some(new_contract),
+                        new_blob_ref.as_ref(),
+                    ) || previous
+                        .as_ref()
+                        .and_then(|p| p.get(&n.name))
+                        .is_some_and(|hash| {
+                            local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
+                        })
+                });
+                let matches_live = manifest.preserved_node_bases.contains_key(node_id)
+                    && live_graph
+                        .and_then(|live| live.get_node(node_id).map(|n| (live, n)))
+                        .is_some_and(|(live, n)| {
+                            node_matches_op(
+                                n,
+                                live,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                Some(new_contract),
+                                new_blob_ref.as_ref(),
+                            )
+                        });
+                if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
+                    continue;
+                }
+            }
+            GraphOp::AddNode { node } => node.file_path = Some(ket_core::SharedStr::new(rel)),
+            _ => {}
+        }
+        ops.push(op);
+    }
+    for id in nodes.keys() {
+        if !seen.contains(id)
+            && graph.get_node(id).is_some_and(|node| {
+                !matches!(
+                    node.name.as_str(),
+                    "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                )
+            })
+        {
+            ops.push(GraphOp::RemoveNode {
+                node_id: id.clone(),
+            });
+        }
+    }
+    Ok(Edit {
+        rel: Some(rel.to_owned()),
+        ops,
+        assumes: bound.assumes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_lens_path_streaming(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    live_graph: &SemanticGraph,
+    manifest: &LocalLensManifest,
+    work_dir: &Path,
+    rel: &str,
+    exists_on_disk: bool,
+    chunk_store: Option<&ChunkStore>,
+    codecs: &StorageCodecRegistry,
+) -> Result<Edit, String> {
+    if !exists_on_disk {
+        return plan_file_with_store(
+            registry,
+            graph,
+            Some(live_graph),
+            manifest,
+            rel,
+            None,
+            chunk_store,
+            codecs,
+        );
+    }
+    ket_core::validate_relative_path(rel)
+        .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+    let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let nodes = manifest.effective_file_nodes(rel);
+    let first = nodes.keys().find_map(|id| graph.get_node(id)).or_else(|| {
+        (manifest.file_hashes.contains_key(rel) || manifest.preserved_file_bases.contains_key(rel))
+            .then(|| graph.find_asset_by_path(rel))
+            .flatten()
+    });
+    let resource = if let Some(node) = first {
+        node.kind.is_resource_semantic()
+    } else {
+        registry.allows_resource(rel) && registry.resources().claims_file(&path, rel)?
+    };
+    let treat_as_asset = !resource
+        && (meta.len() >= BINARY_INLINE_THRESHOLD as u64
+            || (first.is_none()
+                && language(registry, rel).is_none()
+                && !registry.has_format_matchers())
+            || first.is_some_and(|n| n.kind == NodeKind::Asset));
+    if treat_as_asset {
+        let effective;
+        let codecs =
+            if registry.allows_resource(rel) && meta.len() <= BINARY_INLINE_THRESHOLD as u64 {
+                effective = registry.resources().asset_codecs(rel, &[], codecs)?;
+                &effective
+            } else {
+                codecs
+            };
+        let node = try_asset_node_from_file(
+            &path,
+            rel,
+            chunk_store,
+            first.and_then(|n| n.blob_ref.as_deref()),
+            codecs,
+        )?;
+        return Ok(asset_edit_from_node(
+            graph,
+            Some(live_graph),
+            manifest,
+            rel,
+            node,
+            first,
+        ));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    plan_file_with_store(
+        registry,
+        graph,
+        Some(live_graph),
+        manifest,
+        rel,
+        Some(&bytes),
+        chunk_store,
+        codecs,
+    )
+}
+
+impl LocalLensManifest {
+    /// Preview one file with the same language, asset and deletion handling as landing.
+    pub fn file_ops(
+        &self,
+        registry: &LanguageRegistry,
+        base: &SemanticGraph,
+        rel: &str,
+        bytes: Option<&[u8]>,
+    ) -> Result<Vec<GraphOp>, String> {
+        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = base
+            .store_root()
+            .map(|root| ChunkStore::open_readonly(root).preview(scratch.path()));
+        let codecs = StorageCodecRegistry::default();
+        Ok(plan_file_with_store(
+            registry,
+            base,
+            None,
+            self,
+            rel,
+            bytes,
+            store.as_ref(),
+            &codecs,
+        )?
+        .ops)
+    }
+}
+
+fn same_symbol(old: &SemanticNode, new: &SemanticNode) -> bool {
+    if old.kind == NodeKind::Asset && new.kind == NodeKind::Asset {
+        let old_path = old.file_path.as_deref().unwrap_or(&old.name);
+        let new_path = new.file_path.as_deref().unwrap_or(&new.name);
+        if old_path == new_path {
+            return false;
+        }
+        return match (&old.blob_ref, &new.blob_ref) {
+            (Some(a), Some(b)) => a.sha512 == b.sha512 && a.byte_len == b.byte_len,
+            (None, None) => !old.body.is_empty() && old.body == new.body,
+            _ => false,
+        };
+    }
+    old.module != new.module
+        && old.name == new.name
+        && old.kind == new.kind
+        && old.language == new.language
+        && matches!(
+            old.kind,
+            NodeKind::Function | NodeKind::Class | NodeKind::Const | NodeKind::Type
+        )
+        && (old.body.split_whitespace().eq(new.body.split_whitespace())
+            || old
+                .contract
+                .signature
+                .split_whitespace()
+                .eq(new.contract.signature.split_whitespace()))
+}
+
+/// Only pair unique matches in both directions. Submit moves and their accompanying
+/// edits together so no intermediate graph can have a dangling caller.
+fn detect_moves(edits: &mut Vec<Edit>, graph: &SemanticGraph) {
+    let (replaced, changes) = ket_lang::plugin::resource::plan_media_moves(
+        graph,
+        &edits.iter().flat_map(|e| &e.ops).collect::<Vec<_>>(),
+    );
+    if !changes.is_empty() {
+        for edit in &mut *edits {
+            edit.ops
+                .retain(|op| !replaced.contains(op.target_node_id()));
+        }
+        edits.retain(|e| !e.ops.is_empty());
+        edits.push(Edit {
+            ops: changes,
+            ..Edit::default()
+        });
+    }
+    let ops = edits.iter().flat_map(|e| &e.ops);
+    let removed: Vec<_> = ops
+        .clone()
+        .filter_map(|op| match op {
+            GraphOp::RemoveNode { node_id } => graph.get_node(node_id),
+            _ => None,
+        })
+        .collect();
+    let added: Vec<_> = ops
+        .filter_map(|op| match op {
+            GraphOp::AddNode { node } => Some(node),
+            _ => None,
+        })
+        .collect();
+    let mut moves = BTreeMap::new();
+    let mut retained_ids = BTreeSet::new();
+    for new in &added {
+        let mut candidates = removed.iter().filter(|old| same_symbol(old, new));
+        let Some(old) = candidates.next() else {
+            continue;
+        };
+        if candidates.next().is_none() && added.iter().filter(|n| same_symbol(old, n)).count() == 1
+        {
+            moves.insert(new.id.clone(), *old);
+            retained_ids.insert(old.id.clone());
+        }
+    }
+    if moves.is_empty() {
+        return;
+    }
+    let mut batch = Edit::default();
+    for edit in edits.drain(..) {
+        batch.assumes.extend(edit.assumes);
+        for op in edit.ops {
+            match op {
+                GraphOp::RemoveNode { node_id } if retained_ids.contains(&node_id) => {}
+                GraphOp::AddNode { node } if moves.contains_key(&node.id) => {
+                    let old = moves[&node.id];
+                    let is_span = node.is_span_indexed();
+                    batch.ops.push(GraphOp::MoveNode {
+                        node_id: old.id.clone(),
+                        target_module: node.module.to_string(),
+                        target_file_path: node.file_path.as_deref().map(str::to_owned),
+                    });
+                    if old.kind == NodeKind::Asset {
+                        if old.name != node.name {
+                            batch.ops.push(GraphOp::RenameSymbol {
+                                node_id: old.id.clone(),
+                                new_name: node.name,
+                            });
+                        }
+                        if old.body != node.body || old.blob_ref != node.blob_ref {
+                            batch.ops.push(GraphOp::MutateBody {
+                                node_id: old.id.clone(),
+                                new_body: node.body,
+                                new_edges: node.edges,
+                                new_symbol_spans: is_span.then_some(node.symbol_spans),
+                                new_blob_ref: node.blob_ref.map(|b| *b),
+                            });
+                        }
+                    } else if old.contract.signature != node.contract.signature {
+                        let mut new_contract = old.contract.clone();
+                        new_contract.signature = node.contract.signature;
+                        new_contract.signature_spans = node.contract.signature_spans;
+                        let new_spans = is_span.then_some(node.symbol_spans);
+                        batch.ops.push(GraphOp::ChangeContract {
+                            node_id: old.id.clone(),
+                            new_contract,
+                            new_body: node.body,
+                            new_edges: node.edges,
+                            new_symbol_spans: new_spans,
+                            new_blob_ref: node.blob_ref.map(|b| *b),
+                        });
+                    } else if old.body != node.body
+                        || old.edges != node.edges
+                        || old.blob_ref != node.blob_ref
+                    {
+                        let new_spans = is_span.then_some(node.symbol_spans);
+                        batch.ops.push(GraphOp::MutateBody {
+                            node_id: old.id.clone(),
+                            new_body: node.body,
+                            new_edges: node.edges,
+                            new_symbol_spans: new_spans,
+                            new_blob_ref: node.blob_ref.map(|b| *b),
+                        });
+                    }
+                }
+                other => batch.ops.push(other),
+            }
+        }
+    }
+    edits.push(batch);
+}
+
+pub(super) fn effective_op_base_frontier(
+    manifest: &LocalLensManifest,
+    rel_hint: Option<&str>,
+    op: &GraphOp,
+) -> FrontierId {
+    if let GraphOp::AddNode { node } = op {
+        return node
+            .file_path
+            .as_deref()
+            .or(rel_hint)
+            .map_or_else(
+                || manifest.base_frontier.clone(),
+                |rel| manifest.effective_file_base_frontier(rel).to_owned(),
+            );
+    }
+    let id = op.target_node_id();
+    if let Some(preserved) = manifest.preserved_node_bases.get(id) {
+        return preserved.base_frontier.clone();
+    }
+    if let Some(rel) = rel_hint {
+        if let Some(preserved) = manifest.preserved_file_bases.get(rel) {
+            return preserved.base_frontier.clone();
+        }
+    }
+    manifest.base_frontier.clone()
+}
+
+pub(super) fn filter_assumes_for_ops(assumes: &[Assumption], ops: &[GraphOp]) -> Vec<Assumption> {
+    let mut referenced = BTreeSet::new();
+    for op in ops {
+        match op {
+            GraphOp::AddNode { node } => {
+                for edge in &node.edges {
+                    referenced.insert(edge.to.as_str());
+                }
+            }
+            GraphOp::MutateBody { new_edges, .. }
+            | GraphOp::ChangeContract { new_edges, .. }
+            | GraphOp::ResolveSuperposition {
+                unified_edges: new_edges,
+                ..
+            } => {
+                for edge in new_edges {
+                    referenced.insert(edge.to.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    assumes
+        .iter()
+        .filter(|assumption| match assumption {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                referenced.contains(node_id.as_str())
+            }
+            Assumption::Query { .. } => true,
+        })
+        .cloned()
+        .collect()
+}
+
+fn contains_ident_token(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(ident).any(|(start, m)| {
+        let end = start + m.len();
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        left_ok && right_ok
+    })
+}
+
+fn collect_op_direct_refs(op: &GraphOp) -> BTreeSet<NodeId> {
+    let mut refs: BTreeSet<NodeId> = BTreeSet::new();
+    match op {
+        GraphOp::AddNode { node } => {
+            for edge in &node.edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.to_string());
+                }
+            }
+            for id in extract_span_refs(&node.symbol_spans) {
+                refs.insert(id);
+            }
+            for id in extract_contract_refs(&node.contract, node.is_span_indexed()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::MutateBody {
+            new_edges,
+            new_symbol_spans,
+            ..
+        } => {
+            for edge in new_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.to_string());
+                }
+            }
+            if let Some(spans) = new_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+        }
+        GraphOp::ChangeContract {
+            new_contract,
+            new_edges,
+            new_symbol_spans,
+            ..
+        } => {
+            for edge in new_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.to_string());
+                }
+            }
+            if let Some(spans) = new_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+            for id in extract_contract_refs(new_contract, new_symbol_spans.is_some()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::ResolveSuperposition {
+            unified_contract,
+            unified_edges,
+            unified_symbol_spans,
+            ..
+        } => {
+            for edge in unified_edges {
+                if !edge.to.starts_with("effect:") {
+                    refs.insert(edge.to.to_string());
+                }
+            }
+            if let Some(spans) = unified_symbol_spans {
+                for id in extract_span_refs(spans) {
+                    refs.insert(id);
+                }
+            }
+            for id in extract_contract_refs(unified_contract, unified_symbol_spans.is_some()) {
+                refs.insert(id);
+            }
+        }
+        GraphOp::RemoveNode { .. }
+        | GraphOp::RenameSymbol { .. }
+        | GraphOp::MoveNode { .. }
+        | GraphOp::SetProjection { .. } => {}
+    }
+    refs.remove(op.target_node_id());
+    refs
+}
+
+fn op_body_text(op: &GraphOp) -> Option<&str> {
+    match op {
+        GraphOp::AddNode { node } => Some(&node.body),
+        GraphOp::MutateBody { new_body, .. }
+        | GraphOp::ChangeContract { new_body, .. }
+        | GraphOp::ResolveSuperposition {
+            unified_body: new_body,
+            ..
+        } => Some(new_body.as_str()),
+        GraphOp::RemoveNode { .. }
+        | GraphOp::RenameSymbol { .. }
+        | GraphOp::MoveNode { .. }
+        | GraphOp::SetProjection { .. } => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_pinned_assumptions(
+    ops: &[GraphOp],
+    raw_assumes: &[Assumption],
+    rel_hint: Option<&str>,
+    manifest: &LocalLensManifest,
+    frontier_graphs: &BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: &SemanticGraph,
+    live_graph: &SemanticGraph,
+) -> (Vec<Assumption>, BTreeSet<NodeId>) {
+    let own_targets: BTreeSet<&str> = ops.iter().map(GraphOp::target_node_id).collect();
+    let mut assumes: Vec<Assumption> = Vec::new();
+    let mut static_assumed_nodes: BTreeSet<NodeId> = BTreeSet::new();
+
+    for op in ops {
+        let op_base = effective_op_base_frontier(manifest, rel_hint, op);
+        let base_graph = frontier_graphs.get(&op_base).unwrap_or(planning_graph);
+        let mut referenced = collect_op_direct_refs(op);
+
+        for a in filter_assumes_for_ops(raw_assumes, std::slice::from_ref(op)) {
+            if let Assumption::Contract { node_id, .. } = a {
+                referenced.insert(node_id);
+            }
+        }
+
+        if op_base != manifest.base_frontier {
+            if let (Some(base_node), Some(body)) =
+                (base_graph.get_node(op.target_node_id()), op_body_text(op))
+            {
+                for edge in &base_node.edges {
+                    if edge.to.starts_with("effect:") {
+                        continue;
+                    }
+                    if let Some(old_callee) = base_graph.get_node(&edge.to) {
+                        let vanished_or_renamed = live_graph
+                            .get_node(&edge.to)
+                            .is_none_or(|live_c| live_c.name != old_callee.name);
+                        if vanished_or_renamed && contains_ident_token(body, &old_callee.name) {
+                            referenced.insert(edge.to.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for target_id in referenced {
+            if own_targets.contains(target_id.as_str()) {
+                continue;
+            }
+            if let Ok(pinned) = base_graph.assume_contract(&target_id) {
+                static_assumed_nodes.insert(target_id);
+                if !assumes.contains(&pinned) {
+                    assumes.push(pinned);
+                }
+            }
+        }
+    }
+
+    for assumption in filter_assumes_for_ops(raw_assumes, ops) {
+        match &assumption {
+            Assumption::Contract { node_id, .. } => {
+                if own_targets.contains(node_id.as_str()) {
+                    continue;
+                }
+                if !static_assumed_nodes.contains(node_id) {
+                    static_assumed_nodes.insert(node_id.clone());
+                    if !assumes.contains(&assumption) {
+                        assumes.push(assumption);
+                    }
+                }
+            }
+            Assumption::BehaviorTag { node_id, .. } => {
+                if !own_targets.contains(node_id.as_str()) && !assumes.contains(&assumption) {
+                    static_assumed_nodes.insert(node_id.clone());
+                    assumes.push(assumption);
+                }
+            }
+            Assumption::Query { .. } => {
+                if !assumes.contains(&assumption) {
+                    assumes.push(assumption);
+                }
+            }
+        }
+    }
+
+    (assumes, static_assumed_nodes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_planned_batches(
+    work_dir: &Path,
+    edits: Vec<Edit>,
+    manifest: &LocalLensManifest,
+    frontier_graphs: &BTreeMap<FrontierId, SemanticGraph>,
+    planning_graph: &SemanticGraph,
+    live_graph: &SemanticGraph,
+    live_frontier: &str,
+    reads_log: Option<&LensReadsLog>,
+    combine_clean: bool,
+) -> Result<Vec<PlannedBatch>, String> {
+    let mut clean_batches: Vec<(Option<FrontierId>, PlannedBatch)> = Vec::new();
+    let mut diverged_batches: Vec<PlannedBatch> = Vec::new();
+
+    for edit in edits {
+        let mut grouped: BTreeMap<Option<FrontierId>, (BTreeSet<FrontierId>, Vec<GraphOp>)> =
+            BTreeMap::new();
+        for op in edit.ops {
+            let op_base = effective_op_base_frontier(manifest, edit.rel.as_deref(), &op);
+            let id = op.target_node_id();
+            let target_unchanged = frontier_graphs
+                .get(&op_base)
+                .is_some_and(|bg| bg.get_node(id) == live_graph.get_node(id));
+            let key = if target_unchanged {
+                None
+            } else {
+                Some(op_base.clone())
+            };
+            let entry = grouped.entry(key).or_default();
+            entry.0.insert(op_base);
+            entry.1.push(op);
+        }
+        for (base_frontier, (op_bases, ops)) in grouped {
+            let (assumes, static_assumed_nodes) = synthesize_pinned_assumptions(
+                &ops,
+                &edit.assumes,
+                edit.rel.as_deref(),
+                manifest,
+                frontier_graphs,
+                planning_graph,
+                live_graph,
+            );
+            let single_clean_op_base = (op_bases.len() == 1)
+                .then(|| op_bases.into_iter().next())
+                .flatten();
+            let batch = PlannedBatch {
+                base_frontier,
+                ops,
+                assumes,
+                read_deps: Vec::new(),
+                read_dep_only_nodes: BTreeSet::new(),
+                static_assumed_nodes,
+            };
+            if batch.base_frontier.is_none() {
+                clean_batches.push((single_clean_op_base, batch));
+            } else {
+                diverged_batches.push(batch);
+            }
+        }
+    }
+
+    let mut ordered_batches: Vec<(Option<FrontierId>, PlannedBatch)> = Vec::new();
+    if combine_clean && clean_batches.len() > 1 {
+        let mut combined_op_bases: BTreeSet<FrontierId> = BTreeSet::new();
+        let mut combined = PlannedBatch {
+            base_frontier: None,
+            ops: Vec::new(),
+            assumes: Vec::new(),
+            read_deps: Vec::new(),
+            read_dep_only_nodes: BTreeSet::new(),
+            static_assumed_nodes: BTreeSet::new(),
+        };
+        for (op_base, batch) in clean_batches {
+            if let Some(ob) = op_base {
+                combined_op_bases.insert(ob);
+            }
+            for a in batch.assumes {
+                if !combined.assumes.contains(&a) {
+                    combined.assumes.push(a);
+                }
+            }
+            combined
+                .static_assumed_nodes
+                .extend(batch.static_assumed_nodes);
+            combined.ops.extend(batch.ops);
+        }
+        let own_targets: BTreeSet<&str> = combined
+            .ops
+            .iter()
+            .map(GraphOp::target_node_id)
+            .collect();
+        combined.assumes.retain(|a| match a {
+            Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+                !own_targets.contains(node_id.as_str())
+            }
+            Assumption::Query { .. } => true,
+        });
+        combined
+            .static_assumed_nodes
+            .retain(|id| !own_targets.contains(id.as_str()));
+        let single_op_base = (combined_op_bases.len() == 1)
+            .then(|| combined_op_bases.into_iter().next())
+            .flatten();
+        ordered_batches.push((single_op_base, combined));
+    } else {
+        ordered_batches.extend(clean_batches);
+    }
+
+    for batch in diverged_batches {
+        let base_hint = batch.base_frontier.clone();
+        ordered_batches.push((base_hint, batch));
+    }
+
+    let mut finalized = Vec::with_capacity(ordered_batches.len());
+    for (op_base_hint, mut batch) in ordered_batches {
+        if let Some(reads) = reads_log {
+            let own_targets: BTreeSet<&str> =
+                batch.ops.iter().map(GraphOp::target_node_id).collect();
+            let selected = select_read_deps_for_patch(
+                work_dir,
+                reads,
+                &own_targets,
+                frontier_graphs,
+                planning_graph,
+                DEFAULT_MAX_LENS_READ_ENTRIES,
+            )?;
+            if !selected.is_empty() {
+                if batch.base_frontier.is_none() {
+                    if let Some(ref ob) = op_base_hint {
+                        if ob != live_frontier
+                            && selected.iter().any(|entry| entry.base_frontier == *ob)
+                        {
+                            batch.base_frontier = Some(ob.clone());
+                        }
+                    }
+                }
+                let effective_batch_base = batch
+                    .base_frontier
+                    .as_deref()
+                    .unwrap_or(live_frontier)
+                    .to_owned();
+                for entry in &selected {
+                    if !batch.static_assumed_nodes.contains(&entry.node_id) {
+                        batch.read_dep_only_nodes.insert(entry.node_id.clone());
+                    }
+                    if entry.base_frontier != effective_batch_base {
+                        let dep_graph = frontier_graphs
+                            .get(&entry.base_frontier)
+                            .unwrap_or(planning_graph);
+                        if let Ok(pinned) = dep_graph.assume_contract(&entry.node_id) {
+                            if !batch.assumes.contains(&pinned) {
+                                batch.assumes.push(pinned);
+                            }
+                        }
+                    }
+                    batch.read_deps.push(entry.node_id.clone());
+                }
+            }
+        }
+        finalized.push(batch);
+    }
+
+    Ok(finalized)
+}
+
+fn reconcile_after_land(
+    server: &KetWorkspaceServer,
+    work_dir: &Path,
+    manifest: &LocalLensManifest,
+    processed: &[String],
+    accepted: &Hashes,
+    landed_nodes: &BTreeSet<NodeId>,
+) -> Result<(), String> {
+    let frontier = server.repo.frontier_id();
+    let mode = if manifest.lazy_assets.is_empty() {
+        LensMaterializationMode::Eager
+    } else {
+        let mut hydrate_paths = BTreeSet::new();
+        for rel in manifest.file_hashes.keys() {
+            if !manifest.lazy_assets.contains_key(rel) {
+                hydrate_paths.insert(rel.clone());
+            }
+        }
+        for rel in processed {
+            hydrate_paths.insert(rel.clone());
+        }
+        LensMaterializationMode::Selective {
+            hydrate_node_ids: BTreeSet::new(),
+            hydrate_paths,
+        }
+    };
+    reconcile(
+        &server.registry,
+        &server.repo.graph,
+        work_dir,
+        &frontier,
+        manifest,
+        accepted,
+        landed_nodes,
+        &mode,
+    )?;
+    Ok(())
+}
+
+pub fn land_human_lens(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<(Vec<String>, Vec<String>, FrontierId), String> {
+    let report = land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )?;
+    if report.ok {
+        Ok((report.landed_patches, report.files, report.frontier))
+    } else {
+        Err(report.format_human())
+    }
+}
+
+/// Land local lens edits directly into `server` and return the structured [`LensLandReport`].
+pub fn land_human_lens_detailed(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+) -> Result<LensLandReport, String> {
+    land_human_lens_with_transport(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        None,
+        &LensLandOptions::default(),
+    )
+}
+
+/// Optional signing, certificate, and narrative goal overrides for lens landing.
+#[derive(Debug, Clone, Default)]
+pub struct LensLandOptions {
+    pub goal_id: Option<String>,
+    pub session_id: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub signer: Option<ActorKeyPair>,
+    pub cert: Option<ShortLivedCert>,
+}
+
+fn load_key_pair_file(path: &Path) -> Result<ActorKeyPair, String> {
+    let raw = fs::read(path).map_err(|e| format!("Read key file {}: {e}", path.display()))?;
+    let key: ActorKeyPair = ket_crypto::schema::decode(&raw)?;
+    if key.private_key_b64.is_none() {
+        return Err(format!(
+            "Key file {} does not contain a private ML-DSA-87 signing key",
+            path.display()
+        ));
+    }
+    Ok(key)
+}
+
+fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
+    let raw = fs::read(path).map_err(|e| format!("Read cert file {}: {e}", path.display()))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("Invalid cert file {}: {e}", path.display()))
+}
+
+/// Land local lens edits with optional `goalId`, client signing key, and short-lived certificate,
+/// working both directly against `.ket/` and through any [`crate::engine::WorkspaceSubmissionTransport`].
+pub fn land_human_lens_with_transport(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
+    options: &LensLandOptions,
+) -> Result<LensLandReport, String> {
+    let _submission = if let Some(lock_name) =
+        transport.and_then(crate::engine::WorkspaceSubmissionTransport::submission_lock_name)
+    {
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(server.store_root.join(".ket").join(lock_name))
+            .map_err(|e| format!("Open submission lock: {e}"))?;
+        file.lock().map_err(|e| format!("Serialize submissions: {e}"))?;
+        Some(file)
+    } else {
+        None
+    };
+    let mut lock = server.lock_current()?;
+    let manifest = LocalLensManifest::load(work_dir)?;
+    manifest.validate_bindings(work_dir, &[&server.source_dir, &server.store_root])?;
+    if manifest.metadata.contains_key("privateRevision") {
+        return Err("Use ket private-lens checkpoint or integrate for private work".into());
+    }
+    let correlation = manifest.patch_correlation(ket_core::PatchCorrelation {
+        goal_id: options.goal_id.clone(),
+        session_id: options.session_id.clone(),
+        metadata: options.metadata.clone(),
+    })?;
+    let reads_log = load_lens_reads(work_dir)?;
+    let mut referenced_frontiers = manifest.referenced_base_frontiers();
+    if let Some(ref reads) = reads_log {
+        for entry in &reads.entries {
+            referenced_frontiers.insert(entry.base_frontier.clone());
+        }
+    }
+    let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
+    for fid in referenced_frontiers {
+        if let Some(graph) = server.ensure_frontier_snapshot(&fid)? {
+            frontier_graphs.insert(fid, graph);
+        }
+    }
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
+    let codecs = StorageCodecRegistry::default();
+    let mut edits = Vec::new();
+    let mut processed = Vec::new();
+    let mut accepted = Hashes::new();
+    let mut submitted = Hashes::new();
+    let live_frontier = server.repo.frontier_id();
+    let current = manifest.base_frontier == live_frontier;
+    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            &planning_graph,
+            &server.repo.graph,
+            &manifest,
+            work_dir,
+            &rel,
+            file_hash.is_some(),
+            Some(server.object_store.chunk_store()),
+            &codecs,
+        )?;
+        if !edit.ops.is_empty() {
+            if let Some(hash) = &file_hash {
+                submitted.insert(rel.clone(), hash.clone());
+            }
+            if current && !manifest.has_preserved_for(&rel) {
+                if let Some(hash) = file_hash {
+                    accepted.insert(rel.clone(), hash);
+                }
+            }
+            processed.push(rel);
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, &planning_graph);
+    let batches = build_planned_batches(
+        work_dir,
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &planning_graph,
+        &server.repo.graph,
+        &live_frontier,
+        reads_log.as_ref(),
+        !server.tests.runners.is_empty()
+            || processed
+                .iter()
+                .any(|path| {
+                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+                }),
+    )?;
+    let (signer, cert) = if let Some(ref explicit_signer) = options.signer {
+        if explicit_signer.actor_id != actor_id {
+            return Err(format!(
+                "Signing key belongs to '{}', not '{actor_id}'",
+                explicit_signer.actor_id
+            ));
+        }
+        if explicit_signer.private_key_b64.is_none() {
+            return Err(format!(
+                "Signing key for '{actor_id}' does not contain a private key"
+            ));
+        }
+        (Some(explicit_signer.clone()), options.cert.clone())
+    } else if server.keys.has_private_key(actor_id) {
+        (None, options.cert.clone())
+    } else if std::env::var_os("KET_SIGNING_KEY").is_none()
+        && manifest.key_file.is_some()
+    {
+        let key_path = manifest.key_file.as_ref().unwrap();
+        let loaded_key = load_key_pair_file(key_path)?;
+        if loaded_key.actor_id != actor_id {
+            return Err(format!(
+                "Lens keyFile belongs to '{}', not '{actor_id}'",
+                loaded_key.actor_id
+            ));
+        }
+        let loaded_cert = match (&options.cert, &manifest.cert_file) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(cf)) => Some(load_cert_file(cf)?),
+            (None, None) => None,
+        };
+        (Some(loaded_key), loaded_cert)
+    } else {
+        let local = server.local_signer()?;
+        if local.actor_id != actor_id {
+            return Err(format!(
+                "Local signing key belongs to '{}', not '{actor_id}'",
+                local.actor_id
+            ));
+        }
+        (Some(local), options.cert.clone())
+    };
+    let mut landed = Vec::new();
+    let mut landed_nodes = BTreeSet::new();
+    let mut outcomes = Vec::new();
+    let mut superpositions_by_node: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
+    let mut causal_conflicts = Vec::new();
+    let mut structural_conflicts = Vec::new();
+    let mut verification_failures = Vec::new();
+    let mut unresolved_status: Option<LensLandStatus> = None;
+
+    for batch in batches {
+        let parent = batch
+            .base_frontier
+            .unwrap_or_else(|| server.repo.frontier_id());
+        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
+        let batch_node_ids: Vec<NodeId> = batch
+            .ops
+            .iter()
+            .map(|op| op.target_node_id().to_owned())
+            .collect();
+        let read_dep_only_nodes = batch.read_dep_only_nodes;
+        let static_assumed_nodes = batch.static_assumed_nodes;
+        let result = if let Some(client) = transport {
+            let signer = signer
+                .as_ref()
+                .ok_or("A local signing key is required for transport landing")?;
+            let mut patch = server.lens_patch(
+                actor_id,
+                intent,
+                correlation.clone(),
+                parent,
+                batch.assumes,
+                batch.ops,
+                batch.read_deps,
+            )?;
+            ket_crypto::sign_patch(&mut patch, signer)?;
+            drop(lock);
+            let result = client.land_signed_patch(&patch, cert.as_ref());
+            lock = server.lock_current()?;
+            result
+        } else {
+            server.disk_revision.set(None);
+            let result = server.land_ops_locked_with_options(
+                actor_id,
+                intent,
+                correlation.clone(),
+                parent,
+                batch.assumes,
+                batch.ops,
+                batch.read_deps,
+                signer.as_ref(),
+                cert.as_ref(),
+            );
+            if matches!(
+                &result,
+                Ok(outcome)
+                    if !matches!(
+                        outcome,
+                        LensPatchOutcome::NoOp { .. }
+                            | LensPatchOutcome::VerificationFailed { .. }
+                            | LensPatchOutcome::CausalConflict { .. }
+                            | LensPatchOutcome::StructuralConflict { .. }
+                    )
+            ) {
+                server.persist_metadata()?;
+                server.persist_checkpoint()?;
+            }
+            result
+        };
+        match result {
+            Ok(mut outcome) => {
+                if let Some((mut request, code)) =
+                    server.clean_resolution(&mut outcome, actor_id, &correlation)
+                {
+                    if let Some(key) = signer
+                        .as_ref()
+                        .or_else(|| server.keys.get(actor_id))
+                        .cloned()
+                    {
+                        if let Some(cert) = &cert {
+                            request["cert"] = serde_json::json!(cert);
+                        }
+                        let merged_path = request["nodeId"]
+                            .as_str()
+                            .and_then(|id| server.repo.graph.get_node(id))
+                            .and_then(|n| n.file_path.as_deref().map(str::to_owned));
+                        drop(lock);
+                        let resolved = server.submit_clean_resolution(transport, &key, request, &code);
+                        lock = server.lock_current()?;
+                        if let Some(patch_id) = resolved? {
+                            if let Some(path) = merged_path {
+                                if let Some(hash) = submitted.remove(&path) {
+                                    accepted.insert(path, hash);
+                                }
+                            }
+                            if let LensPatchOutcome::Superposition { patch_id, .. } = &outcome {
+                                landed.push(patch_id.clone());
+                            }
+                            outcome = LensPatchOutcome::Landed {
+                                patch_id,
+                                frontier: server.repo.frontier_id(),
+                            };
+                        }
+                    }
+                }
+                if let LensPatchOutcome::CausalConflict {
+                    causal_conflicts: ref mut cc,
+                    ..
+                } = outcome
+                {
+                    enrich_causal_conflicts(
+                        cc,
+                        &read_dep_only_nodes,
+                        &static_assumed_nodes,
+                        batch_base_graph,
+                    );
+                }
+                match &outcome {
+                    LensPatchOutcome::NoOp { .. } => {}
+                    LensPatchOutcome::Landed { patch_id, .. } => {
+                        landed.push(patch_id.clone());
+                        landed_nodes.extend(batch_node_ids);
+                    }
+                    LensPatchOutcome::Superposition { superpositions, .. } => {
+                        unresolved_status.get_or_insert(LensLandStatus::Superposition);
+                        for sup in superpositions {
+                            superpositions_by_node.insert(sup.node_id.clone(), sup.clone());
+                        }
+                    }
+                    LensPatchOutcome::CausalConflict {
+                        causal_conflicts: cc,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert(LensLandStatus::CausalConflict);
+                        causal_conflicts.extend(cc.iter().cloned());
+                    }
+                    LensPatchOutcome::StructuralConflict {
+                        structural_conflicts: sc,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                        structural_conflicts.extend(sc.iter().cloned());
+                    }
+                    LensPatchOutcome::VerificationFailed {
+                        type_errors,
+                        witness_results,
+                        detail,
+                        ..
+                    } => {
+                        unresolved_status.get_or_insert_with(|| {
+                            if super::super::deps::diagnostic(type_errors).is_some() {
+                                LensLandStatus::DepsChanged
+                            } else {
+                                LensLandStatus::VerificationFailed
+                            }
+                        });
+                        verification_failures.push(VerificationFailureDetail {
+                            type_errors: type_errors.clone(),
+                            witness_results: witness_results.clone(),
+                            detail: detail.clone(),
+                        });
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            Err(err) => {
+                if !landed.is_empty() {
+                    reconcile_after_land(
+                        server,
+                        work_dir,
+                        &manifest,
+                        &processed,
+                        &Hashes::new(),
+                        &landed_nodes,
+                    )?;
+                }
+                return Err(err);
+            }
+        }
+    }
+    let frontier = server.repo.frontier_id();
+    let ok = unresolved_status.is_none();
+    if ok {
+        if !landed.is_empty() || !current || manifest.has_preserved_bases() {
+            reconcile_after_land(
+                server,
+                work_dir,
+                &manifest,
+                &processed,
+                &accepted,
+                &landed_nodes,
+            )?;
+        }
+        if !landed.is_empty() {
+            clear_lens_reads(work_dir)?;
+        }
+    } else if !landed.is_empty() {
+        reconcile_after_land(
+            server,
+            work_dir,
+            &manifest,
+            &processed,
+            &Hashes::new(),
+            &landed_nodes,
+        )?;
+    }
+    Ok(LensLandReport {
+        correlation,
+        ok,
+        status: unresolved_status.unwrap_or(LensLandStatus::Landed),
+        partial: !ok && !landed.is_empty(),
+        frontier,
+        landed_patches: landed,
+        files: processed,
+        outcomes,
+        superpositions: superpositions_by_node.into_values().collect(),
+        causal_conflicts,
+        structural_conflicts,
+        verification_failures,
+    })
+}
+
+/// Bind local lens edits (respecting preserved per-symbol base frontiers) and run a
+/// non-mutating `KetRepo` dry-solve plus local verification. Authorized dependency sync may populate the local cache.
+pub fn dry_check_human_lens(
+    work_dir: &Path,
+    server: &KetWorkspaceServer,
+    actor_id: Option<&str>,
+    against_frontier: bool,
+) -> Result<LensCheckReport, String> {
+    let manifest_path = work_dir.join(".ket-lens/manifest.json");
+    let has_manifest = manifest_path.try_exists().map_err(|e| e.to_string())?;
+    let verification = server.check_dir_for_actor(work_dir, actor_id)?;
+    let status = super::super::deps::diagnostic(&verification.type_errors);
+    let frontier = server.repo.frontier_id();
+    if !against_frontier || !has_manifest {
+        let active_superpositions: Vec<SuperpositionDetail> = if against_frontier {
+            server
+                .repo
+                .active_superpositions
+                .iter()
+                .map(SuperpositionDetail::from_node)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active_causal_conflicts: Vec<CausalConflictDetail> = if against_frontier {
+            server
+                .repo
+                .active_causal_conflicts
+                .iter()
+                .map(|c| CausalConflictDetail::from_conflict(c, &server.repo.graph))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let ok = verification.ok
+            && active_superpositions.is_empty()
+            && active_causal_conflicts.is_empty();
+        return Ok(LensCheckReport {
+            ok,
+            status,
+            dry_run: true,
+            checked_against_frontier: against_frontier,
+            frontier,
+            working_base: None,
+            clean: true,
+            files: Vec::new(),
+            verification,
+            prospective_superpositions: Vec::new(),
+            active_superpositions,
+            prospective_causal_conflicts: Vec::new(),
+            active_causal_conflicts,
+            structural_conflicts: Vec::new(),
+        });
+    }
+
+    let manifest = LocalLensManifest::load(work_dir)?;
+    let reads_log = load_lens_reads(work_dir)?;
+    let working_base = Some(manifest.base_frontier.clone());
+    let mut referenced_frontiers = manifest.referenced_base_frontiers();
+    if let Some(ref reads) = reads_log {
+        for entry in &reads.entries {
+            referenced_frontiers.insert(entry.base_frontier.clone());
+        }
+    }
+    let mut frontier_graphs: BTreeMap<FrontierId, SemanticGraph> = BTreeMap::new();
+    for fid in referenced_frontiers {
+        if let Some(graph) = server.load_frontier_snapshot_readonly(&fid)? {
+            frontier_graphs.insert(fid, graph);
+        }
+    }
+    let mut planning_graph = frontier_graphs
+        .get(&manifest.base_frontier)
+        .cloned()
+        .unwrap_or_else(|| server.repo.graph.clone());
+    for (node_id, pb) in &manifest.preserved_node_bases {
+        if let Some(pb_node) = frontier_graphs
+            .get(&pb.base_frontier)
+            .and_then(|g| g.get_node(node_id))
+        {
+            planning_graph.upsert_node(pb_node.clone());
+        }
+    }
+    let codecs = StorageCodecRegistry::default();
+    let mut edits = Vec::new();
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let preview = server.object_store.chunk_store().preview(scratch.path());
+    let mut processed = Vec::new();
+    for (rel, file_hash) in manifest.changed_paths(work_dir)? {
+        let edit = plan_lens_path_streaming(
+            &server.registry,
+            &planning_graph,
+            &server.repo.graph,
+            &manifest,
+            work_dir,
+            &rel,
+            file_hash.is_some(),
+            Some(&preview),
+            &codecs,
+        )?;
+        if !edit.ops.is_empty() {
+            processed.push(rel);
+            edits.push(edit);
+        }
+    }
+    detect_moves(&mut edits, &planning_graph);
+    let batches = build_planned_batches(
+        work_dir,
+        edits,
+        &manifest,
+        &frontier_graphs,
+        &planning_graph,
+        &server.repo.graph,
+        &frontier,
+        reads_log.as_ref(),
+        !server.tests.runners.is_empty()
+            || processed
+                .iter()
+                .any(|path| {
+                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+                }),
+    )?;
+    let active_superpositions: Vec<SuperpositionDetail> = server
+        .repo
+        .active_superpositions
+        .iter()
+        .map(SuperpositionDetail::from_node)
+        .collect();
+    let active_causal_conflicts: Vec<CausalConflictDetail> = server
+        .repo
+        .active_causal_conflicts
+        .iter()
+        .map(|c| CausalConflictDetail::from_conflict(c, &server.repo.graph))
+        .collect();
+    let existing_sup_nodes: BTreeSet<NodeId> = active_superpositions
+        .iter()
+        .map(|s| s.node_id.clone())
+        .collect();
+
+    let mut dry_repo = server.repo.clone();
+    for (fid, g) in &frontier_graphs {
+        dry_repo
+            .frontier_snapshots
+            .entry(fid.clone())
+            .or_insert_with(|| g.clone());
+    }
+
+    let dry_actor = actor_id.unwrap_or("local-lens");
+    let mut prospective_sups: BTreeMap<NodeId, SuperpositionDetail> = BTreeMap::new();
+    let mut prospective_causal: Vec<CausalConflictDetail> = Vec::new();
+    let mut structural: Vec<StructuralConflictDetail> = Vec::new();
+
+    for (idx, batch) in batches.into_iter().enumerate() {
+        let parent = batch
+            .base_frontier
+            .unwrap_or_else(|| dry_repo.frontier_id());
+        let batch_base_graph = frontier_graphs.get(&parent).or(Some(&planning_graph));
+        let read_dep_only_nodes = batch.read_dep_only_nodes;
+        let static_assumed_nodes = batch.static_assumed_nodes;
+        let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
+        let parents = dry_repo.tip_patch_ids_at(&parent);
+        let dry_patch = CausalPatch {
+            metadata: std::collections::BTreeMap::new(),
+            id: dry_patch_id.clone(),
+            author: dry_actor.to_owned(),
+            intent: "Local lens dry-run check".to_owned(),
+            goal_id: None,
+            base_frontier: parent,
+            parents,
+            assumes: batch.assumes,
+            mutates: batch.ops,
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: dry_actor.to_owned(),
+                actor_type: ActorType::Human,
+                delegated_by: "ket-operator".to_owned(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: batch.read_deps,
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+        };
+        dry_repo.submit_patch(dry_patch);
+        let report = dry_repo.solve(None);
+        match LensPatchOutcome::from_solve_report(&dry_patch_id, &report, &dry_repo.graph) {
+            LensPatchOutcome::Superposition { superpositions, .. } => {
+                for sup in superpositions {
+                    if !existing_sup_nodes.contains(&sup.node_id)
+                        || sup.variants.iter().any(|v| v.patch_id == dry_patch_id)
+                    {
+                        prospective_sups.insert(sup.node_id.clone(), sup);
+                    }
+                }
+            }
+            LensPatchOutcome::CausalConflict {
+                mut causal_conflicts,
+                ..
+            } => {
+                enrich_causal_conflicts(
+                    &mut causal_conflicts,
+                    &read_dep_only_nodes,
+                    &static_assumed_nodes,
+                    batch_base_graph,
+                );
+                for cc in causal_conflicts {
+                    if cc.patch_id == dry_patch_id {
+                        prospective_causal.push(cc);
+                    }
+                }
+            }
+            LensPatchOutcome::StructuralConflict {
+                structural_conflicts,
+                ..
+            } => {
+                structural.extend(structural_conflicts);
+            }
+            LensPatchOutcome::Landed { .. }
+            | LensPatchOutcome::NoOp { .. }
+            | LensPatchOutcome::VerificationFailed { .. } => {}
+        }
+    }
+
+    for stale in dry_repo.graph.collect_stale_assumption_conflicts(&[]) {
+        if let Assumption::Contract { node_id, .. } = &stale.assumption {
+            if planning_graph.get_node(node_id).is_some_and(|n| {
+                n.language.starts_with(ket_lang::plugin::resource::PREFIX)
+                    && planning_graph.check_assumption(&stale.assumption).is_ok()
+            }) {
+                prospective_causal
+                    .push(CausalConflictDetail::from_conflict(&stale, &dry_repo.graph));
+            }
+        }
+    }
+
+    let prospective_superpositions: Vec<SuperpositionDetail> =
+        prospective_sups.into_values().collect();
+    let ok = verification.ok
+        && prospective_superpositions.is_empty()
+        && active_superpositions.is_empty()
+        && prospective_causal.is_empty()
+        && active_causal_conflicts.is_empty()
+        && structural.is_empty();
+
+    Ok(LensCheckReport {
+        ok,
+        status,
+        dry_run: true,
+        checked_against_frontier: true,
+        frontier,
+        working_base,
+        clean: processed.is_empty(),
+        files: processed,
+        verification,
+        prospective_superpositions,
+        active_superpositions,
+        prospective_causal_conflicts: prospective_causal,
+        active_causal_conflicts,
+        structural_conflicts: structural,
+    })
+}

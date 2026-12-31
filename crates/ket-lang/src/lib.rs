@@ -161,8 +161,8 @@ pub use resource::{
     evaluate_resource_witnesses, link_resource_contracts, normalize_media_type,
     resource_language_for_adapter, OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter,
     ResourceBindResult, ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
-    ResourceRegistry, RESOURCE_ADAPTER_MARKDOWN, RESOURCE_ADAPTER_OPAQUE,
-    RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
+    ResourceRegistry, ResourceRegistryRelationshipProvider, RESOURCE_ADAPTER_MARKDOWN,
+    RESOURCE_ADAPTER_OPAQUE, RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
 };
 pub use resource_markdown::{
     bind_markdown_links_in_graph, extract_markdown_code_symbol_mentions, extract_markdown_link_edges,

@@ -20,11 +20,11 @@ use ket_crypto::{
     CapabilityPolicy, LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot,
     RepoCapabilityOverride, ShortLivedCert, ShreddedScopeRecord, SignedCrl,
 };
-use ket_daemon::gc::{
+use ket_workspace::gc::{
     GcCategory, DEFAULT_GC_GRACE_SECS, DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
     DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
-use ket_daemon::remote::{SyncHead, SyncInventory};
+use ket_workspace::remote::{SyncHead, SyncInventory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1914,17 +1914,17 @@ pub struct RepoTipVerificationState {
 #[serde(rename_all = "camelCase")]
 pub struct RepoRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub advisory_leases: BTreeMap<String, ket_daemon::advisory::Lease>,
+    pub advisory_leases: BTreeMap<String, ket_workspace::advisory::Lease>,
     #[serde(default)]
     pub(crate) intake: crate::tenant::intake::Intake,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) private_lenses: BTreeMap<String, ket_daemon::workspace::private_lens::PrivateLens>,
+    pub(crate) private_lenses: BTreeMap<String, ket_workspace::workspace::private_lens::PrivateLens>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) retired_lenses: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub verifier: crate::tenant::verifier::Queue,
     #[serde(default)]
-    pub restrictions: ket_daemon::security::Restrictions,
+    pub restrictions: ket_workspace::security::Restrictions,
     pub org: String,
     pub repo: String,
     #[serde(default)]
@@ -4164,7 +4164,7 @@ mod tests {
             intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_daemon::security::Restrictions::default(),
+            restrictions: ket_workspace::security::Restrictions::default(),
             org: org.to_string(),
             repo: repo.to_string(),
             version: 0,

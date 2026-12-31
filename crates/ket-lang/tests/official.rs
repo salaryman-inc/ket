@@ -388,3 +388,69 @@ fn deeply_nested_rust_files_do_not_crash_parallel_worker() {
     assert!(!out.graph.find_by_name("deep_expr").is_empty());
     assert!(!out.graph.find_by_name("extreme_expr").is_empty());
 }
+
+#[test]
+fn sandboxed_rust_large_batch_stays_within_tight_memory_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir(&src_dir).unwrap();
+
+    std::fs::write(
+        src_dir.join("m000.rs"),
+        "use crate::m599::fn_m599_0;\npub fn entry_first() -> usize { fn_m599_0(1) }\n",
+    )
+    .unwrap();
+
+    let pad = "x".repeat(320);
+    let mut total_bytes = 0usize;
+    for i in 1..599 {
+        let mut content = String::new();
+        let fn_count = if i % 20 == 0 { 160 } else { 12 };
+        for j in 0..fn_count {
+            let _ = writeln!(
+                content,
+                "pub fn fn_m{i:03}_{j}(x: usize, y: usize) -> usize {{\n    let _tag = \"{pad}\";\n    let a = x.wrapping_add({i});\n    let b = y.wrapping_mul({j} + 1);\n    a.rotate_left(({j} % 17) as u32) ^ b\n}}"
+            );
+        }
+        total_bytes += content.len();
+        std::fs::write(src_dir.join(format!("m{i:03}.rs")), content).unwrap();
+    }
+    assert!(
+        total_bytes > 4 * 1024 * 1024,
+        "synthetic batch should exceed 4 MiB staged chunk cap ({total_bytes} bytes)"
+    );
+
+    std::fs::write(
+        src_dir.join("m599.rs"),
+        "use crate::m000::entry_first;\npub fn fn_m599_0(x: usize) -> usize { x + entry_first() }\n",
+    )
+    .unwrap();
+
+    let policy = SandboxPolicy::default().with_max_memory_bytes(384 * 1024 * 1024);
+    let rs = official_adapter_with_policy("rs", "rust", &[".rs"], policy);
+    let out1 = rs.ingest(dir.path()).unwrap();
+    let out2 = rs.ingest(dir.path()).unwrap();
+
+    assert_eq!(out1.files_ingested, 600);
+    assert_eq!(out1.graph, out2.graph);
+    let first_id = out1.graph.find_by_name("entry_first")[0].id.clone();
+    let last_id = out1.graph.find_by_name("fn_m599_0")[0].id.clone();
+    assert!(
+        out1.graph
+            .get_node(&first_id)
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.to == last_id),
+        "cross-chunk Rust reference from first file to final file must resolve"
+    );
+    assert!(
+        out1.graph
+            .get_node(&last_id)
+            .unwrap()
+            .edges
+            .iter()
+            .any(|e| e.to == first_id),
+        "cross-chunk Rust reference from final file to first file must resolve"
+    );
+}
