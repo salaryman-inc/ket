@@ -1,3 +1,4 @@
+use crate::cli_contract::{self, CliError};
 use crate::daily;
 use clap::Subcommand;
 use ket_daemon::gc::{
@@ -6,8 +7,9 @@ use ket_daemon::gc::{
 };
 use ket_daemon::workspace::maintenance;
 use ket_daemon::{KetWorkspaceServer, McpProfile};
+use serde_json::json;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod doctor;
 
@@ -46,9 +48,12 @@ pub(super) enum Commands {
         /// Retention window in seconds for retired proposals before expiration
         #[arg(long, default_value_t = DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS)]
         retired_proposal_retention_secs: u64,
-        /// Output full JSON GC report
-        #[arg(long)]
-        json: bool,
+        /// Authorize destructive GC (required for `--shred-scope`) bound to the exact plan ID from `--dry-run`
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
+        /// Prompt for interactive plan confirmation in a TTY for `--shred-scope`
+        #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
+        interactive: bool,
     },
     /// Diagnose tools, isolation, private keys, workspace lock and daemon
     Doctor { root: Option<PathBuf> },
@@ -122,11 +127,7 @@ pub(super) enum BackupAction {
 #[derive(Subcommand)]
 pub(super) enum RecoverLegacy {
     /// Read-only diagnostic identifying legacy request-signed and dependent entries
-    Inspect {
-        root: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    Inspect { root: Option<PathBuf> },
     /// Back up the immutable original store and create a clean workspace at the last verified prefix
     Prepare {
         root: Option<PathBuf>,
@@ -150,11 +151,84 @@ pub(super) enum RecoverLegacy {
     },
 }
 
+fn compute_gc_plan(root: &Path, options: &GcOptions) -> Result<(String, GcReport), String> {
+    let mut preview_opts = options.clone();
+    preview_opts.dry_run = true;
+    let preview = run_local_gc(root, &preview_opts)?;
+    let log_digest = std::fs::read(root.join(".ket/log.jsonl")).ok().map(|bytes| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&bytes))
+    });
+    let state_digest = std::fs::read(root.join(".ket/state.json")).ok().map(|bytes| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&bytes))
+    });
+    let keyring_digest = std::fs::read(root.join(".ket/keyring.json")).ok().map(|bytes| {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(&bytes))
+    });
+    let mut sorted_scopes = options.shred_scopes.clone();
+    sorted_scopes.sort();
+    let canonical = json!({
+        "logDigest": log_digest,
+        "stateDigest": state_digest,
+        "keyringDigest": keyring_digest,
+        "graceSecs": options.grace_secs,
+        "compact": options.compact,
+        "shredScopes": sorted_scopes,
+        "retiredProposalRetentionSecs": options.retired_proposal_retention_secs,
+        "liveObjects": preview.live_objects,
+        "liveBytes": preview.live_bytes,
+        "reclaimableObjects": preview.reclaimable.total_objects(),
+        "reclaimableBytes": preview.reclaimable.total_bytes(),
+    });
+    let plan_id = cli_contract::compute_plan_digest("gc", &canonical);
+    Ok((plan_id, preview))
+}
+
+fn gc_command_hint(options: &GcOptions, mode_flag: &str) -> String {
+    let mut parts = vec!["ket".to_owned(), "gc".to_owned()];
+    if options.grace_secs != DEFAULT_GC_GRACE_SECS {
+        parts.push("--grace-secs".to_owned());
+        parts.push(options.grace_secs.to_string());
+    }
+    if options.compact {
+        parts.push("--compact".to_owned());
+    }
+    for scope in &options.shred_scopes {
+        parts.push("--shred-scope".to_owned());
+        parts.push(scope.clone());
+    }
+    parts.push(mode_flag.to_owned());
+    parts.join(" ")
+}
+
 pub(super) fn run(command: Commands) -> Result<(), String> {
+    let as_json = cli_contract::is_json();
+    let quiet = cli_contract::is_quiet();
     let report = match command {
-        Commands::Migrate { root } => maintenance::migrate(&daily::work_dir(root)?)?,
+        Commands::Migrate { root } => {
+            let text = maintenance::migrate(&daily::work_dir(root)?)?;
+            if as_json {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "summary": text,
+                }))?;
+                return Ok(());
+            }
+            text
+        }
         Commands::Fsck { root, repair, tip } => {
-            maintenance::fsck(&daily::work_dir(root)?, repair, tip.as_deref())?
+            let text = maintenance::fsck(&daily::work_dir(root)?, repair, tip.as_deref())?;
+            if as_json {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "repaired": repair,
+                    "summary": text,
+                }))?;
+                return Ok(());
+            }
+            text
         }
         Commands::Gc {
             root,
@@ -164,7 +238,8 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             shred_scopes,
             reason,
             retired_proposal_retention_secs,
-            json,
+            plan,
+            interactive,
         } => {
             let root = daily::work_dir(root)?;
             let options = GcOptions {
@@ -176,29 +251,93 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 retired_proposal_retention_secs,
                 now_unix: None,
             };
-            let report = if !options.dry_run && !options.shred_scopes.is_empty() {
-                let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
-                ws.run_gc(&options, None)?
+            let (plan_id, preview) = compute_gc_plan(&root, &options)?;
+            let preview_cmd = gc_command_hint(&options, "--dry-run");
+            let apply_cmd = gc_command_hint(&options, &format!("--plan {plan_id}"));
+
+            if dry_run {
+                if as_json {
+                    let mut val = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(plan_id));
+                        obj.insert("nextSteps".into(), json!([apply_cmd]));
+                    }
+                    cli_contract::emit_json_value(&val)?;
+                    return Ok(());
+                }
+                if quiet {
+                    return Ok(());
+                }
+                let mut text = format_gc_report(&preview);
+                let _ = write!(text, "\n  planId: {plan_id}\nNext: run `{apply_cmd}` to execute this reviewed GC plan.");
+                text
             } else {
-                run_local_gc(&root, &options)?
-            };
-            if json {
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            } else {
+                if let Some(ref supplied) = plan {
+                    cli_contract::verify_plan_digest("gc", supplied, &plan_id, &preview_cmd)?;
+                } else if !options.shred_scopes.is_empty() {
+                    if interactive {
+                        cli_contract::require_interactive_tty("gc --shred-scope", &apply_cmd)?;
+                        eprintln!(
+                            "Crypto-shred impact: scopes=[{}], reclaimable={} object(s) ({} bytes)",
+                            options.shred_scopes.join(", "),
+                            preview.reclaimable.total_objects(),
+                            preview.reclaimable.total_bytes()
+                        );
+                        cli_contract::confirm_destructive_plan_tty(
+                            "gc --shred-scope",
+                            &plan_id,
+                            &apply_cmd,
+                        )?;
+                        let (fresh_plan, _) = compute_gc_plan(&root, &options)?;
+                        cli_contract::verify_plan_digest(
+                            "gc --shred-scope",
+                            &plan_id,
+                            &fresh_plan,
+                            &preview_cmd,
+                        )?;
+                    } else {
+                        return Err(CliError::confirmation_required(format!(
+                            "Refusing irreversible crypto-shredding of scope(s) [{}] without explicit plan authorization",
+                            options.shred_scopes.join(", ")
+                        ))
+                        .with_next_step(format!("Preview impact: `{preview_cmd}`"))
+                        .with_next_step(format!("Authorize reviewed plan: `{apply_cmd}`"))
+                        .with_details(json!({
+                            "planId": plan_id,
+                            "shredScopes": options.shred_scopes,
+                            "reclaimableObjects": preview.reclaimable.total_objects(),
+                            "reclaimableBytes": preview.reclaimable.total_bytes(),
+                        }))
+                        .into_tagged_string());
+                    }
+                }
+                let report = if options.shred_scopes.is_empty() {
+                    run_local_gc(&root, &options)?
+                } else {
+                    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
+                    ws.run_gc(&options, None)?
+                };
+                if as_json {
+                    let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(plan_id));
+                    }
+                    cli_contract::emit_json_value(&val)?;
+                    return Ok(());
+                }
                 format_gc_report(&report)
             }
         }
         Commands::Doctor { root } => {
             let root = daily::work_dir(root)
                 .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?;
-            doctor::run(&root);
-            return Ok(());
+            return doctor::run(&root);
         }
         Commands::RecoverLegacy { action } => match action {
-            RecoverLegacy::Inspect { root, json } => {
+            RecoverLegacy::Inspect { root } => {
                 let root = daily::work_dir(root)?;
                 let report = maintenance::inspect_legacy_history(&root)?;
-                if json {
+                if as_json {
                     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 } else {
                     format_legacy_report(&report)
@@ -293,7 +432,9 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             }
         }
     };
-    println!("{report}");
+    if !quiet {
+        println!("{report}");
+    }
     Ok(())
 }
 

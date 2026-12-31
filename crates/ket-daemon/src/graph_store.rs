@@ -1458,6 +1458,10 @@ impl GraphIndexBacking for FileBackedGraphStore {
         Ok(self.find_node_record(node_id)?.map(|rec| rec.meta))
     }
 
+    fn meta_block_id(&self, node_id: &str) -> Option<usize> {
+        self.node_meta_blocks.find_block(node_id)
+    }
+
     fn file_node_ids(&self, file_path: &str) -> Result<Vec<NodeId>, String> {
         self.lookup_key_list(&self.file_blocks, GraphIndexCacheKey::FileBlock, file_path)
     }

@@ -119,10 +119,6 @@ pub(super) struct Options {
     #[arg(long)]
     #[serde(skip)]
     out: Option<PathBuf>,
-    /// Print JSON instead of Markdown to stdout
-    #[arg(long)]
-    #[serde(skip)]
-    json: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -356,7 +352,11 @@ impl Options {
             fs::write(dir.join("bench.json"), &json)?;
             fs::write(dir.join("bench.md"), &markdown)?;
         }
-        println!("{}", if self.json { json } else { markdown });
+        if crate::cli_contract::is_json() {
+            println!("{json}");
+        } else if !crate::cli_contract::is_quiet() {
+            println!("{markdown}");
+        }
         if self.check_regressions {
             if let Some(checks) = &report.projection_checks {
                 if !checks["passed"].as_bool().unwrap_or(false) {

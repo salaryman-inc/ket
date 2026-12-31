@@ -123,6 +123,8 @@ pub(super) fn print(
     revision: Option<&str>,
     json: bool,
 ) -> Result<(), String> {
+    let jsonl = crate::cli_contract::is_jsonl();
+    let quiet = crate::cli_contract::is_quiet();
     let history = History::read(ws)?;
     let mut labels = BTreeMap::new();
     for (n, group) in history.groups.iter().enumerate() {
@@ -148,7 +150,7 @@ pub(super) fn print(
         } else {
             "INVALID"
         };
-        if json {
+        if json || jsonl {
             let mut entry = serde_json::json!({
                 "frontier": label, "patchId": p.id, "author": p.author, "intent": p.intent,
                 "goalId": p.goal_id, "sessionId": p.session_id(), "metadata": p.metadata,
@@ -160,7 +162,19 @@ pub(super) fn print(
                     serde_json::json!({"kind": operation(op), "nodeId": op.target_node_id()})
                 ).collect::<Vec<_>>());
             }
-            entries.push(entry);
+            if jsonl {
+                let mut record = entry;
+                if let Some(obj) = record.as_object_mut() {
+                    obj.insert("type".into(), serde_json::json!("entry"));
+                }
+                crate::cli_contract::emit_jsonl_value(&record)?;
+            } else {
+                entries.push(entry);
+            }
+            continue;
+        }
+        if quiet {
+            println!("{label}\t{}\t{}\t{}", p.id, p.author, p.intent);
             continue;
         }
         println!(
@@ -181,13 +195,22 @@ pub(super) fn print(
         }
     }
     if revision.is_none_or(|s| s == "F0") {
-        if !json {
+        if !json && !jsonl && !quiet {
             println!("F0  genesis  {} nodes", ws.genesis_graph.nodes.len());
         }
     } else if !found {
         return Err(format!("Unknown patch or frontier {}", revision.unwrap()));
     }
     verified(ws)?;
+    if jsonl {
+        crate::cli_contract::emit_jsonl_value(&serde_json::json!({
+            "type": "summary",
+            "auditVerified": true,
+            "entryCount": ws.log.entries.len(),
+            "genesisNodes": ws.genesis_graph.nodes.len(),
+        }))?;
+        return Ok(());
+    }
     if json {
         println!(
             "{}",
@@ -195,10 +218,12 @@ pub(super) fn print(
         );
         return Ok(());
     }
-    println!(
-        "Audit verified: {} entries, SHA-512 chain and ML-DSA-87 signatures",
-        ws.log.entries.len()
-    );
+    if !quiet {
+        println!(
+            "Audit verified: {} entries, SHA-512 chain and ML-DSA-87 signatures",
+            ws.log.entries.len()
+        );
+    }
     Ok(())
 }
 
@@ -219,11 +244,15 @@ pub(super) fn checkout(
             None => graph_at(ws, frontier)?,
         }
     };
-    println!(
-        "{frontier}  {} nodes  root {}",
-        graph.nodes.len(),
-        graph.merkle_root_hex()
-    );
+    let as_json = crate::cli_contract::is_json();
+    let quiet = crate::cli_contract::is_quiet();
+    if !as_json && !quiet {
+        println!(
+            "{frontier}  {} nodes  root {}",
+            graph.nodes.len(),
+            graph.merkle_root_hex()
+        );
+    }
     if let Some(dir) = out {
         for node in graph.nodes.values() {
             ket_core::validate_node_paths(node)
@@ -271,8 +300,37 @@ pub(super) fn checkout(
         } else {
             registry.export_selected(&graph, dir, &selected)?
         };
-        println!("Exported {} files to {}", files.len(), dir.display());
-    } else {
+        if as_json {
+            crate::cli_contract::emit_json_value(&serde_json::json!({
+                "ok": true,
+                "frontier": frontier,
+                "nodes": graph.nodes.len(),
+                "merkleRoot": graph.merkle_root_hex(),
+                "outDir": dir,
+                "exportedFiles": files,
+            }))?;
+        } else if !quiet {
+            println!("Exported {} files to {}", files.len(), dir.display());
+        }
+    } else if as_json {
+        let nodes: Vec<_> = graph
+            .nodes
+            .values()
+            .map(|node| {
+                serde_json::json!({
+                    "nodeId": node.id,
+                    "module": node.module,
+                    "name": node.name,
+                })
+            })
+            .collect();
+        crate::cli_contract::emit_json_value(&serde_json::json!({
+            "ok": true,
+            "frontier": frontier,
+            "merkleRoot": graph.merkle_root_hex(),
+            "nodes": nodes,
+        }))?;
+    } else if !quiet {
         for node in graph.nodes.values() {
             println!("  {}::{}  {}", node.module, node.name, node.id);
         }
@@ -410,9 +468,19 @@ pub(super) fn revert(ws: &mut KetWorkspaceServer, id: &str) -> Result<(), String
             Some(&key),
         )?
         .ok_or("Inverse patch failed verification or conflicts with remaining work")?;
-    println!(
-        "Reverted {id} with {landed} -> {}. Run 'ket sync' to update files.",
-        ws.repo.frontier_id()
-    );
+    if crate::cli_contract::is_json() {
+        crate::cli_contract::emit_json_value(&serde_json::json!({
+            "ok": true,
+            "revertedPatchId": id,
+            "inversePatchId": landed,
+            "frontier": ws.repo.frontier_id(),
+            "nextSteps": ["ket sync"],
+        }))?;
+    } else if !crate::cli_contract::is_quiet() {
+        println!(
+            "Reverted {id} with {landed} -> {}. Run 'ket sync' to update files.",
+            ws.repo.frontier_id()
+        );
+    }
     Ok(())
 }

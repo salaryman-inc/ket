@@ -1,4 +1,6 @@
+use crate::cli_contract::{self, OutputMode};
 use ket_crypto::schema;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
@@ -6,7 +8,29 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(super) fn run(root: &Path) {
+pub(super) fn run(root: &Path) -> Result<(), String> {
+    let mode = cli_contract::output_mode();
+    let mut checks: Vec<Value> = Vec::new();
+    let mut emit_check = |name: &str, status: &str, detail: String| -> Result<(), String> {
+        let entry = json!({
+            "type": "check",
+            "name": name,
+            "status": status,
+            "detail": detail,
+        });
+        match mode {
+            OutputMode::Jsonl => cli_contract::emit_jsonl_value(&entry)?,
+            OutputMode::Json => checks.push(entry),
+            OutputMode::Quiet => {
+                if status == "warn" {
+                    println!("WARN {name}: {detail}");
+                }
+            }
+            OutputMode::Human => {}
+        }
+        Ok(())
+    };
+
     for (name, package) in [
         ("tsc", "TypeScript"),
         ("cargo", "Rust via rustup"),
@@ -14,41 +38,138 @@ pub(super) fn run(root: &Path) {
         ("git", "Git"),
     ] {
         if let Some(path) = tool(root, name) {
-            println!("OK {name} found at {}", path.display());
+            if mode == OutputMode::Human {
+                println!("OK {name} found at {}", path.display());
+            }
+            emit_check(name, "ok", format!("found at {}", path.display()))?;
         } else {
-            println!("WARN {name} missing. Install {package} and add it to PATH.");
+            if mode == OutputMode::Human {
+                println!("WARN {name} missing. Install {package} and add it to PATH.");
+            }
+            emit_check(
+                name,
+                "warn",
+                format!("missing. Install {package} and add it to PATH."),
+            )?;
         }
     }
-    isolation();
+    let caps = ket_lang::probe_sandbox_capabilities_uncached();
+    if mode == OutputMode::Human {
+        isolation(&caps);
+    }
+    emit_check(
+        "sandbox",
+        if caps.full_isolation() { "ok" } else { "warn" },
+        format!(
+            "backend={} os={} full_isolation={}",
+            caps.backend,
+            caps.os,
+            caps.full_isolation()
+        ),
+    )?;
     let dir = root.join(".ket");
     if !dir.is_dir() {
-        println!("No .ket store. Run ket init at the project root.");
-        return;
+        if mode == OutputMode::Human {
+            println!("No .ket store. Run ket init at the project root.");
+        }
+        emit_check(
+            "workspace",
+            "warn",
+            "No .ket store. Run ket init at the project root.".into(),
+        )?;
+        return finalize_doctor(mode, &checks);
     }
-    println!("Workspace lock: {}", lock_status(&dir.join("lock")));
+    let lock_msg = lock_status(&dir.join("lock"));
+    if mode == OutputMode::Human {
+        println!("Workspace lock: {lock_msg}");
+    }
+    emit_check(
+        "workspace_lock",
+        if lock_msg.starts_with("WARN") { "warn" } else { "ok" },
+        lock_msg,
+    )?;
     if dir.join("keyring.json").is_file() {
         match super::maintenance::fsck(root, false, None) {
-            Ok(_) => println!("OK offline store and keyring verification"),
-            Err(err) => println!("WARN offline store or keyring verification failed: {err}"),
+            Ok(_) => {
+                if mode == OutputMode::Human {
+                    println!("OK offline store and keyring verification");
+                }
+                emit_check(
+                    "store_integrity",
+                    "ok",
+                    "offline store and keyring verification passed".into(),
+                )?;
+            }
+            Err(err) => {
+                if mode == OutputMode::Human {
+                    println!("WARN offline store or keyring verification failed: {err}");
+                }
+                emit_check("store_integrity", "warn", err)?;
+            }
         }
     }
     for name in ["signer-key.json", "lms-release-key.json"] {
         let path = key_path(root, name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => println!("{name}: {}", key_permissions(&path, &meta)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!(
-                "{name}: no local key. Check your signing key configuration before signing."
+        let (st, msg) = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {
+                let perms = key_permissions(&path, &meta);
+                (if perms.starts_with("WARN") { "warn" } else { "ok" }, perms)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                "info",
+                "no local key. Check your signing key configuration before signing.".into(),
             ),
-            _ => println!(
-                "WARN {name}: cannot inspect regular file. Check access and remove any symlink."
+            _ => (
+                "warn",
+                "WARN cannot inspect regular file. Check access and remove any symlink.".into(),
             ),
+        };
+        if mode == OutputMode::Human {
+            if msg.starts_with("WARN") {
+                println!("WARN {name}: {}", msg.trim_start_matches("WARN "));
+            } else {
+                println!("{name}: {msg}");
+            }
         }
+        emit_check(name, st, msg)?;
     }
     match daemon(&dir.join("daemon.json")) {
-        Ok(message) => println!("Daemon: {message}"),
-        Err(e) => {
-            println!("WARN daemon: {e}. Check ket daemon status and refresh stale daemon metadata.");
+        Ok(message) => {
+            if mode == OutputMode::Human {
+                println!("Daemon: {message}");
+            }
+            emit_check("daemon", "ok", message)?;
         }
+        Err(e) => {
+            let msg = format!(
+                "{e}. Check ket daemon status and refresh stale daemon metadata."
+            );
+            if mode == OutputMode::Human {
+                println!("WARN daemon: {msg}");
+            }
+            emit_check("daemon", "warn", msg)?;
+        }
+    }
+    finalize_doctor(mode, &checks)
+}
+
+fn finalize_doctor(mode: OutputMode, checks: &[Value]) -> Result<(), String> {
+    let warnings = checks
+        .iter()
+        .filter(|c| c["status"].as_str() == Some("warn"))
+        .count();
+    match mode {
+        OutputMode::Json => cli_contract::emit_json_value(&json!({
+            "ok": warnings == 0,
+            "warnings": warnings,
+            "checks": checks,
+        })),
+        OutputMode::Jsonl => cli_contract::emit_jsonl_value(&json!({
+            "type": "summary",
+            "ok": warnings == 0,
+            "warnings": warnings,
+        })),
+        OutputMode::Human | OutputMode::Quiet => Ok(()),
     }
 }
 
@@ -164,8 +285,7 @@ fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn isolation() {
-    let caps = ket_lang::probe_sandbox_capabilities_uncached();
+fn isolation(caps: &ket_lang::SandboxCapabilities) {
     let status = |ok: bool| if ok { "available" } else { "unavailable" };
     println!(
         "Witness sandbox backend: {} (os={}, full_isolation={})",
