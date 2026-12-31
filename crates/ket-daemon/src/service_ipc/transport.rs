@@ -1,9 +1,13 @@
 //! Reusable loopback HTTP transport primitives for `#408` service integration.
 //!
 //! Wires mutual authentication, version/capability negotiation, canonical store routing,
-//! independent agent authorization, durable receipts, cursor binding, and drain/handoff fencing.
+//! server-side operation policy enforcement, independent human/agent authorization,
+//! durable receipts, cursor binding, and bounded drain/handoff fencing.
 
-use super::agent_auth::{AgentAccessRequest, AgentCredentialPresentation, AgentOperation, VerifiedAgentAuthority};
+use super::agent_auth::{
+    AgentAccessRequest, AgentOperation, CallerCredential, ServerOperationPolicy,
+    VerifiedCallerAuthority,
+};
 use super::auth::{
     accept_handshake, build_handshake_request, is_allowed_loopback_host,
     is_allowed_loopback_origin, random_hex, validate_loopback_origin, verify_handshake_response,
@@ -18,11 +22,13 @@ use super::fencing::{
     wait_until_ready, BackendSelection, BoundedWaitPolicy, DrainReason, OwnershipCoordinator,
     OwnershipFenceRecord, ProbeOutcome, ServiceModePolicy, ServiceOwnerLease,
 };
-use super::protocol::{NegotiatedContract, NegotiationOffer, ProtocolVersionRange, ServiceCapability};
+use super::protocol::{
+    NegotiatedContract, NegotiationOffer, ProtocolVersionRange, ServiceCapability,
+};
 use super::receipts::ReconciliationOutcome;
 use super::routing::{
     reject_private_key_material, validate_bound_request, BoundServiceRequest,
-    CanonicalStoreIdentity,
+    CanonicalStoreIdentity, StoreRequestBinding,
 };
 use crate::server::LifecycleClock;
 use crate::{
@@ -42,10 +48,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const MAX_ACTIVE_SESSIONS: usize = 512;
@@ -64,59 +69,67 @@ pub struct ServiceHealthResponse {
     pub software_version: String,
     /// Whether the service is currently draining mutations for restart, upgrade, or disable.
     pub draining: bool,
+    /// Number of active in-flight mutations currently executing on this service instance.
+    pub in_flight_mutations: usize,
     /// Supported protocol version range.
     pub protocol_range: ProtocolVersionRange,
     /// Advertised service capabilities.
     pub capabilities: BTreeSet<ServiceCapability>,
 }
 
+/// Summary returned after entering drain mode and waiting for in-flight mutations to finish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainOutcome {
+    /// Persisted ownership fence record after entering drain.
+    pub fence: OwnershipFenceRecord,
+    /// Remaining in-flight mutations when drain completed (`0` on success).
+    pub remaining_in_flight: usize,
+    /// Elapsed wall-clock milliseconds spent draining.
+    pub elapsed_ms: u64,
+}
+
 /// Wire envelope accepted by `POST /v1/request`.
+///
+/// Carries only the canonical bound request and cryptographic [`CallerCredential`]. Operation
+/// classification, mutation fencing, and required capabilities are derived strictly server-side.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticatedDispatchEnvelope {
     /// Caller-bound and canonical store-bound request payload.
     pub request: BoundServiceRequest<Value>,
-    /// Optional independent per-agent certificate + `PoP` presentation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_credential: Option<AgentCredentialPresentation>,
-    /// Optional scoped agent operation descriptor checked against Ket workspace authority.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_operation: Option<AgentOperation>,
-    /// Optional logical repository name checked against `CertScope::allowed_repos`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_name: Option<String>,
+    /// Mandatory cryptographic credential proving caller authority (`Human` or `Agent`).
+    pub credential: CallerCredential,
 }
 
 /// Wire request accepted by `POST /v1/receipts/reconcile`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileReceiptRequest {
-    /// Bound request envelope identifying workspace, caller, and durable `request_id`.
+    /// Bound request envelope identifying canonical store, caller, and durable `request_id`.
     pub request: BoundServiceRequest<Value>,
     /// Semantic payload SHA-512 digest of the uncertain mutation being reconciled.
     pub payload_digest_sha512: String,
     /// Optional exact patch digest SHA-512 for commit-journal conflict checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_patch_digest_sha512: Option<String>,
-    /// Optional independent per-agent credential presentation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_credential: Option<AgentCredentialPresentation>,
+    /// Mandatory cryptographic credential proving caller authority (`Human` or `Agent`).
+    pub credential: CallerCredential,
 }
 
 /// Wire request accepted by `POST /v1/subscriptions/resume`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeSubscriptionRequest {
-    /// Bound request envelope identifying workspace, caller, and durable `request_id`.
+    /// Bound request envelope identifying canonical store, caller, and durable `request_id`.
     pub request: BoundServiceRequest<Value>,
     /// Encoded `ket-cur-v1.<base64url>` cursor token to validate and resume.
     pub cursor_token: String,
     /// Optional module filter enforced against live read authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_filter: Option<String>,
-    /// Optional independent per-agent credential presentation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_credential: Option<AgentCredentialPresentation>,
+    /// Mandatory cryptographic credential proving caller authority (`Human` or `Agent`).
+    pub credential: CallerCredential,
 }
 
 /// Wire response returned by `POST /v1/subscriptions/resume`.
@@ -157,49 +170,78 @@ pub enum ResumeSubscriptionResponse {
 }
 
 /// Verified context supplied to [`ServiceIpcHandler`] after all transport, mutual auth,
-/// canonical store, fencing, and optional agent authority checks succeed.
+/// canonical store, server-side operation policy, fencing, and caller authority checks succeed.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedRequestContext {
     /// Authenticated session ID.
     pub session_id: String,
     /// Authenticated client ID.
     pub client_id: String,
+    /// Pinned caller / actor ID verified against both session and cryptographic credential.
+    pub caller_id: String,
     /// Active service instance ID.
     pub service_id: String,
     /// Active service fencing epoch.
     pub service_epoch: u64,
     /// Negotiated protocol contract.
     pub contract: NegotiatedContract,
-    /// Canonical store identity validated for this request.
+    /// Canonical store identity resolved from the full authenticated [`StoreRequestBinding`].
     pub store: CanonicalStoreIdentity,
-    /// Verified independent agent authority, when presented.
-    pub verified_agent: Option<VerifiedAgentAuthority>,
+    /// Live-verified caller authority (`Human` or `Agent`).
+    pub verified_caller: VerifiedCallerAuthority,
+    /// Server-derived operation policy enforced for this request.
+    pub operation_policy: ServerOperationPolicy,
 }
 
 /// Integration trait implemented by `#408`'s multi-store per-user service to plug into
 /// [`ServiceIpcServer`].
 pub trait ServiceIpcHandler: Send + Sync + 'static {
-    /// Resolve `workspace_id` to its [`CanonicalStoreIdentity`] without scanning the filesystem.
-    fn resolve_store(&self, workspace_id: &str) -> WorkspaceResult<CanonicalStoreIdentity>;
+    /// Resolve or lazily register the canonical store from the full authenticated
+    /// [`StoreRequestBinding`] (`workspace_id`, `store_root`, `store_fingerprint`) without
+    /// scanning the machine, distinguishing separate clones that share a genesis `workspace_id`.
+    fn resolve_store(
+        &self,
+        binding: &StoreRequestBinding,
+    ) -> WorkspaceResult<CanonicalStoreIdentity>;
 
-    /// Verify an independent per-agent credential presentation live against `store`'s workspace.
-    #[allow(clippy::too_many_arguments)]
-    fn verify_agent(
+    /// Derive the authoritative [`ServerOperationPolicy`] solely from the resolved store,
+    /// `request.operation`, and `request.payload`.
+    ///
+    /// Unknown or unsupported operations MUST fail closed (the default rejects every operation).
+    fn classify_operation(
         &self,
         _store: &CanonicalStoreIdentity,
-        _presentation: &AgentCredentialPresentation,
+        request: &BoundServiceRequest<Value>,
+    ) -> WorkspaceResult<ServerOperationPolicy> {
+        Err(WorkspaceError::invalid_invocation(format!(
+            "Unknown or unsupported service IPC operation '{}'",
+            request.operation
+        ))
+        .with_details(json!({
+            "kind": "unknown_operation",
+            "operation": request.operation,
+        })))
+    }
+
+    /// Verify a mandatory human or independent agent [`CallerCredential`] live against `store`'s
+    /// workspace authority using the server-derived [`AgentAccessRequest`].
+    #[allow(clippy::too_many_arguments)]
+    fn verify_caller(
+        &self,
+        _store: &CanonicalStoreIdentity,
+        _credential: &CallerCredential,
         _access: &AgentAccessRequest,
         _method: &str,
         _body: &[u8],
         _clock: &dyn LifecycleClock,
         _replay_window: &NonceReplayWindow,
-    ) -> WorkspaceResult<VerifiedAgentAuthority> {
+    ) -> WorkspaceResult<VerifiedCallerAuthority> {
         Err(WorkspaceError::permission_denied(
-            "Agent credential verification is not configured for this service handler",
+            "Caller credential verification is not configured for this service handler",
         ))
     }
 
-    /// Execute an authenticated, validated multiplexed store operation.
+    /// Execute an authenticated, policy-checked, multiplexed store operation.
     fn handle_request(
         &self,
         ctx: &AuthenticatedRequestContext,
@@ -255,6 +297,112 @@ impl SessionTable {
     }
 }
 
+#[derive(Debug, Default)]
+struct DrainGateState {
+    draining: bool,
+    in_flight_mutations: usize,
+}
+
+#[derive(Debug, Default)]
+struct DrainGate {
+    state: Mutex<DrainGateState>,
+    drained_cv: Condvar,
+}
+
+impl DrainGate {
+    fn try_admit_mutation(self: &Arc<Self>) -> WorkspaceResult<InFlightMutationGuard> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.draining {
+            return Err(WorkspaceError::service_unavailable(
+                "Per-user service is draining for restart, upgrade, or disable; new mutations are fenced",
+            )
+            .with_next_step("Wait for drain/restart completion, reconnect, and reconcile via requestId.")
+            .with_details(json!({ "kind": "service_draining" })));
+        }
+        guard.in_flight_mutations = guard.in_flight_mutations.saturating_add(1);
+        drop(guard);
+        Ok(InFlightMutationGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    fn is_draining(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .draining
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight_mutations
+    }
+
+    fn set_draining(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .draining = true;
+    }
+
+    fn mark_draining_and_wait(&self, timeout: Duration) -> WorkspaceResult<u64> {
+        let start = Instant::now();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.draining = true;
+        while guard.in_flight_mutations > 0 {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                let remaining = guard.in_flight_mutations;
+                return Err(WorkspaceError::service_unavailable(format!(
+                    "Timed out draining {remaining} in-flight mutation(s) after {} ms",
+                    elapsed.as_millis()
+                ))
+                .with_next_step(
+                    "Wait for active mutations to finish, inspect `ket service status`, or reconcile via durable requestId.",
+                )
+                .with_details(json!({
+                    "kind": "drain_timeout",
+                    "remainingInFlight": remaining,
+                    "timeoutMs": timeout.as_millis(),
+                })));
+            }
+            let remaining_wait = timeout.saturating_sub(elapsed);
+            let (next_guard, _) = self
+                .drained_cv
+                .wait_timeout(guard, remaining_wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+        }
+        Ok(start.elapsed().as_millis() as u64)
+    }
+}
+
+struct InFlightMutationGuard {
+    gate: Arc<DrainGate>,
+}
+
+impl Drop for InFlightMutationGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_mutations = guard.in_flight_mutations.saturating_sub(1);
+        if guard.in_flight_mutations == 0 {
+            self.gate.drained_cv.notify_all();
+        }
+    }
+}
+
 struct ServerShared {
     bound_addr: SocketAddr,
     identity: ServiceIdentity,
@@ -262,12 +410,12 @@ struct ServerShared {
     clock: Arc<dyn LifecycleClock>,
     replay_window: NonceReplayWindow,
     sessions: Mutex<SessionTable>,
-    draining: AtomicBool,
+    drain_gate: Arc<DrainGate>,
     handler: Arc<dyn ServiceIpcHandler>,
 }
 
 /// Reusable loopback HTTP server enforcing `#410` mutual auth, negotiation, store binding,
-/// agent authorization, drain fencing, and response MAC signing.
+/// server-side operation policy, caller authorization, bounded drain fencing, and response MACs.
 pub struct ServiceIpcServer {
     descriptor: ServiceEndpointDescriptor,
     coordinator: OwnershipCoordinator,
@@ -283,6 +431,7 @@ impl fmt::Debug for ServiceIpcServer {
         f.debug_struct("ServiceIpcServer")
             .field("descriptor", &self.descriptor)
             .field("draining", &self.is_draining())
+            .field("in_flight_mutations", &self.in_flight_mutations())
             .finish_non_exhaustive()
     }
 }
@@ -338,7 +487,7 @@ impl ServiceIpcServer {
             clock,
             replay_window: NonceReplayWindow::default_window(),
             sessions: Mutex::new(SessionTable::default()),
-            draining: AtomicBool::new(false),
+            drain_gate: Arc::new(DrainGate::default()),
             handler,
         });
 
@@ -392,26 +541,49 @@ impl ServiceIpcServer {
 
     /// Return `true` when this server has entered drain mode and is rejecting new mutations.
     pub fn is_draining(&self) -> bool {
-        self.shared.draining.load(Ordering::SeqCst)
+        self.shared.drain_gate.is_draining()
     }
 
-    /// Stop admitting new mutations and record drain fencing in `ownership.json`.
+    /// Return the current count of executing in-flight mutations.
+    pub fn in_flight_mutations(&self) -> usize {
+        self.shared.drain_gate.in_flight_count()
+    }
+
+    /// Stop admitting new mutations, persist drain fencing in `ownership.json`, and wait
+    /// up to `policy.handoff_drain_timeout()` for all in-flight mutations to finish.
     pub fn begin_drain(
         &self,
         reason: DrainReason,
         policy: BoundedWaitPolicy,
-    ) -> WorkspaceResult<OwnershipFenceRecord> {
+    ) -> WorkspaceResult<DrainOutcome> {
         let lease = self.lease.as_ref().ok_or_else(|| {
             WorkspaceError::stale_state("Service owner lease has already been released")
         })?;
-        self.shared.draining.store(true, Ordering::SeqCst);
-        self.coordinator
-            .begin_drain(lease, reason, policy, self.shared.clock.as_ref())
+        self.shared.drain_gate.set_draining();
+        let fence =
+            self.coordinator
+                .begin_drain(lease, reason, policy, self.shared.clock.as_ref())?;
+        let elapsed_ms = self
+            .shared
+            .drain_gate
+            .mark_draining_and_wait(policy.handoff_drain_timeout())?;
+        Ok(DrainOutcome {
+            fence,
+            remaining_in_flight: 0,
+            elapsed_ms,
+        })
     }
 
-    /// Record an intentional stop (`ket service stop`) and shut down the listener cleanly.
-    pub fn stop_intentionally(mut self) -> WorkspaceResult<OwnershipFenceRecord> {
-        self.shared.draining.store(true, Ordering::SeqCst);
+    /// Drain in-flight mutations within `policy`, record an intentional stop (`ket service stop`),
+    /// and shut down the listener cleanly.
+    pub fn stop_intentionally(
+        mut self,
+        policy: BoundedWaitPolicy,
+    ) -> WorkspaceResult<OwnershipFenceRecord> {
+        let _ = self
+            .shared
+            .drain_gate
+            .mark_draining_and_wait(policy.handoff_drain_timeout())?;
         self.shutdown_listener();
         self.registration.take();
         let lease = self.lease.take().ok_or_else(|| {
@@ -421,9 +593,13 @@ impl ServiceIpcServer {
             .record_intentional_stop(lease, self.shared.clock.as_ref())
     }
 
-    /// Complete a fenced `disable` handoff back to standalone execution and shut down cleanly.
-    pub fn disable_and_release(mut self) -> WorkspaceResult<OwnershipFenceRecord> {
-        self.shared.draining.store(true, Ordering::SeqCst);
+    /// Drain in-flight mutations within `policy`, complete a fenced `disable` handoff back to
+    /// standalone execution, and shut down cleanly.
+    pub fn disable_and_release(
+        mut self,
+        policy: BoundedWaitPolicy,
+    ) -> WorkspaceResult<OwnershipFenceRecord> {
+        let _ = self.begin_drain(DrainReason::Disable, policy)?;
         self.shutdown_listener();
         self.registration.take();
         let lease = self.lease.take().ok_or_else(|| {
@@ -681,6 +857,17 @@ fn verify_session_headers(
             shared.identity.service_epoch()
         )));
     }
+    if caller_id != session.caller_id {
+        return Err(WorkspaceError::permission_denied(format!(
+            "Caller relabeling blocked: header callerId '{caller_id}' does not match session-pinned callerId '{}'",
+            session.caller_id
+        ))
+        .with_details(json!({
+            "kind": "caller_relabeling_blocked",
+            "headerCallerId": caller_id,
+            "sessionCallerId": session.caller_id,
+        })));
+    }
 
     let mac_input = RequestMacInput {
         method,
@@ -761,7 +948,8 @@ async fn handle_health(State(shared): State<Arc<ServerShared>>, headers: HeaderM
         service_id: desc.service_id.clone(),
         service_epoch: desc.service_epoch,
         software_version: desc.software_version.clone(),
-        draining: shared.draining.load(Ordering::SeqCst),
+        draining: shared.drain_gate.is_draining(),
+        in_flight_mutations: shared.drain_gate.in_flight_count(),
         protocol_range: desc.protocol_range,
         capabilities: desc.capabilities.clone(),
     };
@@ -805,10 +993,7 @@ async fn handle_dispatch(
             &verified.nonce,
         );
     }
-    let store = match shared
-        .handler
-        .resolve_store(&envelope.request.store.workspace_id)
-    {
+    let store = match shared.handler.resolve_store(&envelope.request.store) {
         Ok(store) => store,
         Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
     };
@@ -820,78 +1005,81 @@ async fn handle_dispatch(
     ) {
         return signed_error_response(&err, &verified.session, &verified.nonce);
     }
-    if shared.draining.load(Ordering::SeqCst) && envelope.request.mutates_state {
+
+    let operation_policy = match shared.handler.classify_operation(&store, &envelope.request) {
+        Ok(policy) => policy,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
+
+    let payload_bytes = serde_json::to_vec(&envelope.request.payload).unwrap_or_default();
+    let access = AgentAccessRequest {
+        claimed_actor_id: envelope.request.caller.caller_id.clone(),
+        workspace_id: store.workspace_id.clone(),
+        repo_name: operation_policy.canonical_repo_name.clone(),
+        operation_name: envelope.request.operation.clone(),
+        request_id: envelope.request.request_id.clone(),
+        operation: operation_policy.required_operation.clone(),
+    };
+    let verified_caller = match shared.handler.verify_caller(
+        &store,
+        &envelope.credential,
+        &access,
+        "POST",
+        &payload_bytes,
+        shared.clock.as_ref(),
+        &shared.replay_window,
+    ) {
+        Ok(auth) => auth,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
+
+    if verified_caller.actor_id() != verified.caller_id {
         return signed_error_response(
-            &WorkspaceError::service_unavailable(
-                "Per-user service is draining for restart/upgrade; new mutations are fenced",
-            )
-            .with_next_step("Wait for restart completion, reconnect, and reconcile via requestId.")
-            .with_details(json!({ "kind": "service_draining" })),
+            &WorkspaceError::permission_denied(
+                "Verified credential actor does not match session-pinned callerId",
+            ),
             &verified.session,
             &verified.nonce,
         );
     }
 
-    let verified_agent = match (
-        envelope.agent_credential.as_ref(),
-        envelope.request.caller.requires_agent_credential,
-    ) {
-        (Some(presentation), _) => {
-            let Some(operation) = envelope.agent_operation.clone() else {
-                return signed_error_response(
-                    &WorkspaceError::invalid_invocation(
-                        "agentOperation is required when agentCredential is presented",
-                    ),
-                    &verified.session,
-                    &verified.nonce,
-                );
-            };
-            let payload_bytes = serde_json::to_vec(&envelope.request.payload).unwrap_or_default();
-            let access = AgentAccessRequest {
-                claimed_actor_id: envelope.request.caller.caller_id.clone(),
-                workspace_id: store.workspace_id.clone(),
-                repo_name: envelope.repo_name.clone(),
-                operation_name: envelope.request.operation.clone(),
-                request_id: envelope.request.request_id.clone(),
-                operation,
-            };
-            match shared.handler.verify_agent(
-                &store,
-                presentation,
-                &access,
-                "POST",
-                &payload_bytes,
-                shared.clock.as_ref(),
-                &shared.replay_window,
-            ) {
-                Ok(auth) => Some(auth),
-                Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
-            }
+    let mutation_guard = if operation_policy.mutates_state {
+        match shared.drain_gate.try_admit_mutation() {
+            Ok(guard) => Some(guard),
+            Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
         }
-        (None, true) => {
-            return signed_error_response(
-                &WorkspaceError::permission_denied(
-                    "Independent agent credential is required; OS account access alone is insufficient",
-                )
-                .with_details(json!({ "kind": "missing_agent_credential" })),
-                &verified.session,
-                &verified.nonce,
-            );
-        }
-        (None, false) => None,
+    } else {
+        None
     };
 
     let ctx = AuthenticatedRequestContext {
         session_id: verified.session.session_id.clone(),
         client_id: verified.session.client_id.clone(),
+        caller_id: verified.caller_id.clone(),
         service_id: shared.identity.service_id().to_owned(),
         service_epoch: shared.identity.service_epoch(),
         contract: verified.session.contract.clone(),
         store,
-        verified_agent,
+        verified_caller,
+        operation_policy,
     };
 
-    match shared.handler.handle_request(&ctx, &envelope.request) {
+    let handler = Arc::clone(&shared.handler);
+    let request = envelope.request;
+    let exec_result = tokio::task::spawn_blocking(move || {
+        let _guard = mutation_guard;
+        handler.handle_request(&ctx, &request)
+    })
+    .await;
+
+    let result = match exec_result {
+        Ok(inner) => inner,
+        Err(e) => Err(WorkspaceError::general(format!(
+            "Service IPC request task failed: {e}"
+        ))),
+    };
+
+    match result {
         Ok(value) => {
             if let Err(err) = reject_private_key_material(&value) {
                 return signed_error_response(&err, &verified.session, &verified.nonce);
@@ -945,7 +1133,7 @@ async fn handle_reconcile(
             &verified.nonce,
         );
     }
-    let store = match shared.handler.resolve_store(&req.request.store.workspace_id) {
+    let store = match shared.handler.resolve_store(&req.request.store) {
         Ok(store) => store,
         Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
     };
@@ -958,48 +1146,54 @@ async fn handle_reconcile(
         return signed_error_response(&err, &verified.session, &verified.nonce);
     }
 
-    let verified_agent = if let Some(ref presentation) = req.agent_credential {
-        let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
-        let access = AgentAccessRequest {
-            claimed_actor_id: req.request.caller.caller_id.clone(),
-            workspace_id: store.workspace_id.clone(),
-            repo_name: None,
-            operation_name: req.request.operation.clone(),
-            request_id: req.request.request_id.clone(),
-            operation: AgentOperation::ReconcileReceipt {
-                receipt_actor_id: req.request.caller.caller_id.clone(),
-            },
-        };
-        match shared.handler.verify_agent(
-            &store,
-            presentation,
-            &access,
-            "POST",
-            &payload_bytes,
-            shared.clock.as_ref(),
-            &shared.replay_window,
-        ) {
-            Ok(auth) => Some(auth),
-            Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
-        }
-    } else if req.request.caller.requires_agent_credential {
+    let operation_policy = ServerOperationPolicy {
+        mutates_state: false,
+        required_operation: AgentOperation::ReconcileReceipt {
+            receipt_actor_id: req.request.caller.caller_id.clone(),
+        },
+        canonical_repo_name: None,
+    };
+    let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
+    let access = AgentAccessRequest {
+        claimed_actor_id: req.request.caller.caller_id.clone(),
+        workspace_id: store.workspace_id.clone(),
+        repo_name: None,
+        operation_name: req.request.operation.clone(),
+        request_id: req.request.request_id.clone(),
+        operation: operation_policy.required_operation.clone(),
+    };
+    let verified_caller = match shared.handler.verify_caller(
+        &store,
+        &req.credential,
+        &access,
+        "POST",
+        &payload_bytes,
+        shared.clock.as_ref(),
+        &shared.replay_window,
+    ) {
+        Ok(auth) => auth,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
+    if verified_caller.actor_id() != verified.caller_id {
         return signed_error_response(
-            &WorkspaceError::permission_denied("Agent credential required for receipt reconciliation"),
+            &WorkspaceError::permission_denied(
+                "Verified credential actor does not match session-pinned callerId",
+            ),
             &verified.session,
             &verified.nonce,
         );
-    } else {
-        None
-    };
+    }
 
     let ctx = AuthenticatedRequestContext {
         session_id: verified.session.session_id.clone(),
         client_id: verified.session.client_id.clone(),
+        caller_id: verified.caller_id.clone(),
         service_id: shared.identity.service_id().to_owned(),
         service_epoch: shared.identity.service_epoch(),
         contract: verified.session.contract.clone(),
         store,
-        verified_agent,
+        verified_caller,
+        operation_policy,
     };
     match shared.handler.reconcile_receipt(&ctx, &req) {
         Ok(outcome) => {
@@ -1035,7 +1229,9 @@ async fn handle_resume(
         Ok(r) => r,
         Err(e) => {
             return signed_error_response(
-                &WorkspaceError::invalid_invocation(format!("Invalid subscription resume JSON: {e}")),
+                &WorkspaceError::invalid_invocation(format!(
+                    "Invalid subscription resume JSON: {e}"
+                )),
                 &verified.session,
                 &verified.nonce,
             );
@@ -1052,7 +1248,7 @@ async fn handle_resume(
             &verified.nonce,
         );
     }
-    let store = match shared.handler.resolve_store(&req.request.store.workspace_id) {
+    let store = match shared.handler.resolve_store(&req.request.store) {
         Ok(store) => store,
         Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
     };
@@ -1065,50 +1261,54 @@ async fn handle_resume(
         return signed_error_response(&err, &verified.session, &verified.nonce);
     }
 
-    let verified_agent = if let Some(ref presentation) = req.agent_credential {
-        let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
-        let access = AgentAccessRequest {
-            claimed_actor_id: req.request.caller.caller_id.clone(),
-            workspace_id: store.workspace_id.clone(),
-            repo_name: None,
-            operation_name: req.request.operation.clone(),
-            request_id: req.request.request_id.clone(),
-            operation: AgentOperation::SubscribeEvents {
-                module: req.module_filter.clone(),
-            },
-        };
-        match shared.handler.verify_agent(
-            &store,
-            presentation,
-            &access,
-            "POST",
-            &payload_bytes,
-            shared.clock.as_ref(),
-            &shared.replay_window,
-        ) {
-            Ok(auth) => Some(auth),
-            Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
-        }
-    } else if req.request.caller.requires_agent_credential {
+    let operation_policy = ServerOperationPolicy {
+        mutates_state: false,
+        required_operation: AgentOperation::SubscribeEvents {
+            module: req.module_filter.clone(),
+        },
+        canonical_repo_name: None,
+    };
+    let payload_bytes = serde_json::to_vec(&req.request.payload).unwrap_or_default();
+    let access = AgentAccessRequest {
+        claimed_actor_id: req.request.caller.caller_id.clone(),
+        workspace_id: store.workspace_id.clone(),
+        repo_name: None,
+        operation_name: req.request.operation.clone(),
+        request_id: req.request.request_id.clone(),
+        operation: operation_policy.required_operation.clone(),
+    };
+    let verified_caller = match shared.handler.verify_caller(
+        &store,
+        &req.credential,
+        &access,
+        "POST",
+        &payload_bytes,
+        shared.clock.as_ref(),
+        &shared.replay_window,
+    ) {
+        Ok(auth) => auth,
+        Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
+    };
+    if verified_caller.actor_id() != verified.caller_id {
         return signed_error_response(
             &WorkspaceError::permission_denied(
-                "Independent agent credential is required to resume an agent subscription",
+                "Verified credential actor does not match session-pinned callerId",
             ),
             &verified.session,
             &verified.nonce,
         );
-    } else {
-        None
-    };
+    }
 
     let ctx = AuthenticatedRequestContext {
         session_id: verified.session.session_id.clone(),
         client_id: verified.session.client_id.clone(),
+        caller_id: verified.caller_id.clone(),
         service_id: shared.identity.service_id().to_owned(),
         service_epoch: shared.identity.service_epoch(),
         contract: verified.session.contract.clone(),
         store,
-        verified_agent,
+        verified_caller,
+        operation_policy,
     };
 
     match shared.handler.resume_subscription(
@@ -1157,18 +1357,20 @@ pub enum SelectedBackendClient {
 }
 
 impl ServiceIpcClient {
-    /// Perform the mutual challenge-response handshake against `descriptor` and verify the
-    /// service's HMAC-SHA256 + ML-DSA-87 proof and negotiated contract.
+    /// Perform the mutual challenge-response handshake pinned to `(client_id, caller_id)` and
+    /// verify the service's HMAC-SHA256 + ML-DSA-87 proof and negotiated contract.
     pub fn connect(
         descriptor: &ServiceEndpointDescriptor,
         client_id: impl Into<String>,
+        caller_id: impl Into<String>,
         offer: NegotiationOffer,
         clock: &dyn LifecycleClock,
         timeout: Option<Duration>,
     ) -> WorkspaceResult<Self> {
         let _ = validate_loopback_origin(&descriptor.addr)?;
-        let timeout = timeout.unwrap_or_else(|| Duration::from_secs(DEFAULT_CLIENT_HTTP_TIMEOUT_SECS));
-        let request = build_handshake_request(descriptor, client_id, offer, clock)?;
+        let timeout =
+            timeout.unwrap_or_else(|| Duration::from_secs(DEFAULT_CLIENT_HTTP_TIMEOUT_SECS));
+        let request = build_handshake_request(descriptor, client_id, caller_id, offer, clock)?;
         let body = serde_json::to_vec(&request)
             .map_err(|e| WorkspaceError::general(format!("Encode handshake request: {e}")))?;
         let agent = Self::build_agent(timeout);
@@ -1190,11 +1392,12 @@ impl ServiceIpcClient {
             return Err(decode_http_error(resp.headers(), status, &resp_bytes));
         }
 
-        let handshake_resp: HandshakeResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
-            WorkspaceError::permission_denied(format!(
-                "Invalid handshake response from endpoint (possible spoofed listener): {e}"
-            ))
-        })?;
+        let handshake_resp: HandshakeResponse =
+            serde_json::from_slice(&resp_bytes).map_err(|e| {
+                WorkspaceError::permission_denied(format!(
+                    "Invalid handshake response from endpoint (possible spoofed listener): {e}"
+                ))
+            })?;
         let session = verify_handshake_response(descriptor, &request, &handshake_resp, clock)?;
         Ok(Self {
             addr: descriptor.addr.clone(),
@@ -1214,7 +1417,7 @@ impl ServiceIpcClient {
             "GET",
             "/v1/health",
             "",
-            &self.session.client_id,
+            &self.session.caller_id,
             &[],
             clock,
         )
@@ -1428,13 +1631,16 @@ fn decode_http_error(
     )
 }
 
-/// Select the sole execution backend for `mode` and, when enabled, perform a bounded readiness
-/// wait + mutual handshake + health verification with zero silent fallback to standalone mode.
+/// Select the sole execution backend for `mode` with zero silent fallback.
+///
+/// When enabled, performs a bounded readiness wait, mutual handshake pinned to
+/// `(client_id, caller_id)`, and authenticated health verification.
 #[allow(clippy::too_many_arguments)]
 pub fn connect_or_select_backend(
     coordinator: &OwnershipCoordinator,
     mode: ServiceModePolicy,
     client_id: &str,
+    caller_id: &str,
     offer: &NegotiationOffer,
     clock: &dyn LifecycleClock,
     wait_policy: BoundedWaitPolicy,
@@ -1456,6 +1662,7 @@ pub fn connect_or_select_backend(
                 match ServiceIpcClient::connect(
                     &descriptor,
                     client_id,
+                    caller_id,
                     offer.clone(),
                     clock,
                     Some(timeout),

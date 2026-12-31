@@ -791,15 +791,17 @@ pub struct HandshakeRequest {
     pub service_id: String,
     /// Expected fencing epoch read from `service.json`.
     pub service_epoch: u64,
-    /// Client process / caller identifier bound to this session.
+    /// Client process identifier bound to this session.
     pub client_id: String,
+    /// Caller / actor identity pinned to this session to prevent cross-caller relabeling.
+    pub caller_id: String,
     /// Fresh 16-byte hex client challenge nonce.
     pub client_nonce: String,
     /// Client timestamp in Unix seconds.
     pub timestamp_unix: u64,
     /// Version range and capability offer.
     pub offer: NegotiationOffer,
-    /// HMAC-SHA256 client proof binding descriptor identity, nonce, timestamp, and offer.
+    /// HMAC-SHA256 client proof binding descriptor identity, caller, nonce, timestamp, and offer.
     pub client_proof_hex: String,
 }
 
@@ -815,6 +817,8 @@ pub struct HandshakeResponse {
     pub session_id: String,
     /// Echoed client identifier.
     pub client_id: String,
+    /// Echoed pinned caller / actor identifier.
+    pub caller_id: String,
     /// Echoed client challenge nonce.
     pub client_nonce: String,
     /// Fresh 16-byte hex server challenge nonce.
@@ -829,11 +833,13 @@ pub struct HandshakeResponse {
     pub server_signature_b64: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn client_hello_transcript(
     addr: &str,
     service_id: &str,
     service_epoch: u64,
     client_id: &str,
+    caller_id: &str,
     client_nonce: &str,
     timestamp_unix: u64,
     offer: &NegotiationOffer,
@@ -843,6 +849,7 @@ fn client_hello_transcript(
         "serviceId": service_id,
         "serviceEpoch": service_epoch,
         "clientId": client_id,
+        "callerId": caller_id,
         "clientNonce": client_nonce,
         "timestampUnix": timestamp_unix,
         "offer": offer,
@@ -857,6 +864,7 @@ fn server_hello_transcript(
     service_epoch: u64,
     session_id: &str,
     client_id: &str,
+    caller_id: &str,
     client_nonce: &str,
     server_nonce: &str,
     timestamp_unix: u64,
@@ -868,6 +876,7 @@ fn server_hello_transcript(
         "serviceEpoch": service_epoch,
         "sessionId": session_id,
         "clientId": client_id,
+        "callerId": caller_id,
         "clientNonce": client_nonce,
         "serverNonce": server_nonce,
         "timestampUnix": timestamp_unix,
@@ -876,16 +885,18 @@ fn server_hello_transcript(
     canonical_domain_payload(SERVER_HELLO_DOMAIN, &body).map_err(WorkspaceError::integrity_error)
 }
 
-/// Build an authenticated [`HandshakeRequest`] for `descriptor`.
+/// Build an authenticated [`HandshakeRequest`] pinned to `(client_id, caller_id)` for `descriptor`.
 pub fn build_handshake_request(
     descriptor: &ServiceEndpointDescriptor,
     client_id: impl Into<String>,
+    caller_id: impl Into<String>,
     offer: NegotiationOffer,
     clock: &dyn LifecycleClock,
 ) -> WorkspaceResult<HandshakeRequest> {
     descriptor.validate()?;
     offer.validate()?;
     let client_id = client_id.into();
+    let caller_id = caller_id.into();
     if client_id.trim().is_empty()
         || client_id.len() > 128
         || client_id.chars().any(char::is_control)
@@ -895,6 +906,15 @@ pub fn build_handshake_request(
             "Handshake clientId must be 1..=128 non-control characters without outer whitespace",
         ));
     }
+    if caller_id.trim().is_empty()
+        || caller_id.len() > 128
+        || caller_id.chars().any(char::is_control)
+        || caller_id.trim() != caller_id
+    {
+        return Err(WorkspaceError::invalid_invocation(
+            "Handshake callerId must be 1..=128 non-control characters without outer whitespace",
+        ));
+    }
     let client_nonce = random_hex(16)?;
     let timestamp_unix = clock.now_unix_secs();
     let transcript = client_hello_transcript(
@@ -902,6 +922,7 @@ pub fn build_handshake_request(
         &descriptor.service_id,
         descriptor.service_epoch,
         &client_id,
+        &caller_id,
         &client_nonce,
         timestamp_unix,
         &offer,
@@ -914,6 +935,7 @@ pub fn build_handshake_request(
         service_id: descriptor.service_id.clone(),
         service_epoch: descriptor.service_epoch,
         client_id,
+        caller_id,
         client_nonce,
         timestamp_unix,
         offer,
@@ -932,6 +954,8 @@ pub struct AuthenticatedSession {
     pub service_epoch: u64,
     /// Bound client identifier.
     pub client_id: String,
+    /// Pinned caller / actor identifier for this session (cannot be relabeled mid-session).
+    pub caller_id: String,
     /// Negotiated protocol version and capabilities.
     pub contract: NegotiatedContract,
     /// Derived HKDF-SHA256 per-session MAC key.
@@ -947,6 +971,7 @@ impl fmt::Debug for AuthenticatedSession {
             .field("service_id", &self.service_id)
             .field("service_epoch", &self.service_epoch)
             .field("client_id", &self.client_id)
+            .field("caller_id", &self.caller_id)
             .field("contract", &self.contract)
             .field("established_at_unix", &self.established_at_unix)
             .finish_non_exhaustive()
@@ -996,6 +1021,13 @@ pub fn accept_handshake(
     {
         return Err(WorkspaceError::permission_denied("Malformed clientId in handshake"));
     }
+    if request.caller_id.trim().is_empty()
+        || request.caller_id.len() > 128
+        || request.caller_id.chars().any(char::is_control)
+        || request.caller_id.trim() != request.caller_id
+    {
+        return Err(WorkspaceError::permission_denied("Malformed callerId in handshake"));
+    }
     let _ = validate_hex_token("clientNonce", &request.client_nonce, 16)?;
     let client_proof = validate_hex_token("clientProofHex", &request.client_proof_hex, 32)?;
 
@@ -1004,6 +1036,7 @@ pub fn accept_handshake(
         &desc.service_id,
         desc.service_epoch,
         &request.client_id,
+        &request.caller_id,
         &request.client_nonce,
         request.timestamp_unix,
         &request.offer,
@@ -1034,6 +1067,7 @@ pub fn accept_handshake(
         desc.service_epoch,
         &session_id,
         &request.client_id,
+        &request.caller_id,
         &request.client_nonce,
         &server_nonce,
         now,
@@ -1056,6 +1090,7 @@ pub fn accept_handshake(
         service_id: desc.service_id.clone(),
         service_epoch: desc.service_epoch,
         client_id: request.client_id.clone(),
+        caller_id: request.caller_id.clone(),
         contract: contract.clone(),
         key,
         established_at_unix: now,
@@ -1066,6 +1101,7 @@ pub fn accept_handshake(
         service_epoch: desc.service_epoch,
         session_id,
         client_id: request.client_id.clone(),
+        caller_id: request.caller_id.clone(),
         client_nonce: request.client_nonce.clone(),
         server_nonce,
         timestamp_unix: now,
@@ -1107,9 +1143,12 @@ pub fn verify_handshake_response(
             "actualEpoch": response.service_epoch,
         })));
     }
-    if response.client_id != request.client_id || response.client_nonce != request.client_nonce {
+    if response.client_id != request.client_id
+        || response.caller_id != request.caller_id
+        || response.client_nonce != request.client_nonce
+    {
         return Err(WorkspaceError::permission_denied(
-            "Service handshake response did not echo client identity and challenge nonce",
+            "Service handshake response did not echo client identity, caller identity, and challenge nonce",
         )
         .with_details(json!({ "kind": "handshake_challenge_mismatch" })));
     }
@@ -1129,6 +1168,7 @@ pub fn verify_handshake_response(
         descriptor.service_epoch,
         &response.session_id,
         &response.client_id,
+        &response.caller_id,
         &response.client_nonce,
         &response.server_nonce,
         response.timestamp_unix,
@@ -1173,6 +1213,7 @@ pub fn verify_handshake_response(
         service_id: descriptor.service_id.clone(),
         service_epoch: descriptor.service_epoch,
         client_id: request.client_id.clone(),
+        caller_id: request.caller_id.clone(),
         contract: response.contract.clone(),
         key,
         established_at_unix: now,

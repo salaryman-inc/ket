@@ -182,6 +182,28 @@ pub enum ReconciliationOutcome {
     },
 }
 
+/// Result of attempting to begin a mutating request under [`DurableReceiptStore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum BeginMutationDecision {
+    /// Receipt was durably recorded as `InFlight`; the caller is the sole admitted executor.
+    Admitted {
+        receipt: MutationReceipt,
+        #[serde(rename = "recoveredFromCrash")]
+        recovered_from_crash: bool,
+    },
+    /// Mutation already completed (either from `#405` commit journal or a prior terminal receipt);
+    /// callers MUST NOT re-execute it.
+    AlreadyCompleted {
+        receipt: MutationReceipt,
+        #[serde(rename = "fromCommitJournal")]
+        from_commit_journal: bool,
+    },
+    /// Identical request is already actively executing in the current live service epoch;
+    /// duplicate concurrent execution MUST NOT be admitted.
+    AlreadyInFlight { receipt: MutationReceipt },
+}
+
 /// Parameters describing a mutation to record or reconcile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptLookupKey {
@@ -377,21 +399,28 @@ impl DurableReceiptStore {
         self.load_unlocked(workspace_id, actor_id, request_id)
     }
 
-    /// Record an `InFlight` intent receipt before executing a mutation.
+    /// Record an `InFlight` intent receipt before executing a mutation without a workspace handle.
     ///
-    /// Rejects conflicting payload reuse with `E_CONFLICT`. If an identical receipt already exists
-    /// for a terminal outcome, returns the existing receipt without overwriting it.
+    /// Fail-closed invariants:
+    /// - Conflicting payload or operation reuse returns `Err(E_CONFLICT)`.
+    /// - A repeated `InFlight` in the same `(service_id, service_epoch)` returns `Err(E_CONFLICT)`
+    ///   (`kind: "duplicate_in_flight"`) so concurrent duplicate execution is never admitted.
+    /// - A leftover `InFlight` from a different `(service_id, service_epoch)` returns
+    ///   `Err(E_STALE_STATE)` (`kind: "reconciliation_required"`) so callers must reconcile the
+    ///   `#405` commit journal first (or call [`Self::begin_or_reconcile_with_workspace`]).
+    /// - A terminal non-retryable receipt returns [`BeginMutationDecision::AlreadyCompleted`].
     pub fn begin_in_flight(
         &self,
         key: &ReceiptLookupKey,
         service_id: &str,
         service_epoch: u64,
         clock: &dyn LifecycleClock,
-    ) -> WorkspaceResult<MutationReceipt> {
+    ) -> WorkspaceResult<BeginMutationDecision> {
         key.validate()?;
         let _lock = self.acquire_leaf_lock()?;
         let now = clock.now_unix_secs();
-        if let Some(existing) = self.load_unlocked(&key.workspace_id, &key.actor_id, &key.request_id)?
+        if let Some(existing) =
+            self.load_unlocked(&key.workspace_id, &key.actor_id, &key.request_id)?
         {
             if existing.payload_digest_sha512 != key.payload_digest_sha512
                 || existing.operation != key.operation
@@ -408,7 +437,38 @@ impl DurableReceiptStore {
                 })));
             }
             if existing.status.is_terminal_non_retryable() {
-                return Ok(existing);
+                return Ok(BeginMutationDecision::AlreadyCompleted {
+                    receipt: existing,
+                    from_commit_journal: false,
+                });
+            }
+            if matches!(existing.status, MutationReceiptStatus::InFlight) {
+                if existing.service_id == service_id && existing.service_epoch == service_epoch {
+                    return Err(WorkspaceError::conflict(format!(
+                        "Mutation requestId '{}' is already in-flight on service '{}' (epoch {service_epoch}); refusing duplicate concurrent execution",
+                        key.request_id, service_id
+                    ))
+                    .with_next_step("Wait for the active mutation to finish or query `/v1/receipts/reconcile`.")
+                    .with_details(json!({
+                        "kind": "duplicate_in_flight",
+                        "requestId": key.request_id,
+                        "serviceId": service_id,
+                        "serviceEpoch": service_epoch,
+                    })));
+                }
+                return Err(WorkspaceError::stale_state(format!(
+                    "Prior in-flight receipt for requestId '{}' from service '{}' (epoch {}) must be reconciled against the commit journal before retry",
+                    key.request_id, existing.service_id, existing.service_epoch
+                ))
+                .with_next_step("Call `begin_or_reconcile_with_workspace` or `/v1/receipts/reconcile` before retrying.")
+                .with_details(json!({
+                    "kind": "reconciliation_required",
+                    "requestId": key.request_id,
+                    "priorServiceId": existing.service_id,
+                    "priorServiceEpoch": existing.service_epoch,
+                    "activeServiceId": service_id,
+                    "activeServiceEpoch": service_epoch,
+                })));
             }
             let updated = MutationReceipt {
                 service_id: service_id.to_owned(),
@@ -419,7 +479,10 @@ impl DurableReceiptStore {
                 ..existing
             };
             self.save_unlocked(&updated)?;
-            return Ok(updated);
+            return Ok(BeginMutationDecision::Admitted {
+                receipt: updated,
+                recovered_from_crash: false,
+            });
         }
 
         let receipt = MutationReceipt {
@@ -437,7 +500,232 @@ impl DurableReceiptStore {
             outcome_json: None,
         };
         self.save_unlocked(&receipt)?;
-        Ok(receipt)
+        Ok(BeginMutationDecision::Admitted {
+            receipt,
+            recovered_from_crash: false,
+        })
+    }
+
+    /// Reconcile against the `#405` commit journal FIRST (Level 3 `.ket/lock`), then atomically
+    /// admit or deduplicate under the Level 4 receipt lock (`receipts.lock`).
+    ///
+    /// Guarantees:
+    /// - Never admits duplicate concurrent execution when already `InFlight` in the active epoch.
+    /// - Never re-executes a mutation that already committed before a crash.
+    /// - Safely recovers and re-admits an abandoned prior-epoch `InFlight` ONLY after verifying
+    ///   `SubmissionState::NotFound` in the recovered `#405` commit journal.
+    pub fn begin_or_reconcile_with_workspace(
+        &self,
+        workspace: &mut KetWorkspaceServer,
+        key: &ReceiptLookupKey,
+        active_service_id: &str,
+        active_service_epoch: u64,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<BeginMutationDecision> {
+        key.validate()?;
+        let live_ws_id = workspace.workspace_id();
+        if key.workspace_id != live_ws_id {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Receipt workspaceId '{}' does not match target workspace '{live_ws_id}'",
+                key.workspace_id
+            )));
+        }
+
+        let journal_state = workspace
+            .inspect_submission(
+                &key.actor_id,
+                &key.request_id,
+                key.expected_patch_digest_sha512.as_deref(),
+            )
+            .map_err(WorkspaceError::from_legacy_message)?;
+
+        let _lock = self.acquire_leaf_lock()?;
+        let now = clock.now_unix_secs();
+        let existing = self.load_unlocked(&key.workspace_id, &key.actor_id, &key.request_id)?;
+
+        if let Some(ref rec) = existing {
+            if rec.payload_digest_sha512 != key.payload_digest_sha512
+                || rec.operation != key.operation
+            {
+                return Err(WorkspaceError::conflict(format!(
+                    "Conflicting reuse of requestId '{}' for actor '{}' with different payload or operation",
+                    key.request_id, key.actor_id
+                ))
+                .with_details(json!({
+                    "kind": "operation_id_conflict",
+                    "requestId": key.request_id,
+                    "existingOperation": rec.operation,
+                    "requestedOperation": key.operation,
+                })));
+            }
+        }
+
+        match journal_state {
+            SubmissionState::Conflict {
+                operation_id,
+                existing_patch_id,
+                reason,
+            } => Err(WorkspaceError::conflict(reason).with_details(json!({
+                "kind": "operation_id_conflict",
+                "requestId": operation_id,
+                "existingPatchId": existing_patch_id,
+            }))),
+            SubmissionState::Committed {
+                patch_id,
+                frontier,
+                log_index,
+                patch_digest_sha512,
+            } => {
+                let status = MutationReceiptStatus::Committed {
+                    patch_id: Some(patch_id),
+                    frontier,
+                    log_index: Some(log_index),
+                    patch_digest_sha512,
+                };
+                let promoted = promote_receipt(
+                    existing,
+                    key,
+                    active_service_id,
+                    active_service_epoch,
+                    now,
+                    status,
+                );
+                self.save_unlocked(&promoted)?;
+                Ok(BeginMutationDecision::AlreadyCompleted {
+                    receipt: promoted,
+                    from_commit_journal: true,
+                })
+            }
+            SubmissionState::Superposition {
+                patch_id,
+                node_id,
+                frontier,
+            } => {
+                let status = MutationReceiptStatus::Superposition {
+                    patch_id,
+                    node_id,
+                    frontier,
+                };
+                let promoted = promote_receipt(
+                    existing,
+                    key,
+                    active_service_id,
+                    active_service_epoch,
+                    now,
+                    status,
+                );
+                self.save_unlocked(&promoted)?;
+                Ok(BeginMutationDecision::AlreadyCompleted {
+                    receipt: promoted,
+                    from_commit_journal: true,
+                })
+            }
+            SubmissionState::Queued { patch_id, frontier } => {
+                let status = MutationReceiptStatus::Queued { patch_id, frontier };
+                let promoted = promote_receipt(
+                    existing,
+                    key,
+                    active_service_id,
+                    active_service_epoch,
+                    now,
+                    status,
+                );
+                self.save_unlocked(&promoted)?;
+                Ok(BeginMutationDecision::AlreadyCompleted {
+                    receipt: promoted,
+                    from_commit_journal: true,
+                })
+            }
+            SubmissionState::Quarantined {
+                patch_id,
+                reason,
+                frontier,
+            } => {
+                let status = MutationReceiptStatus::Quarantined {
+                    patch_id,
+                    reason,
+                    frontier,
+                };
+                let promoted = promote_receipt(
+                    existing,
+                    key,
+                    active_service_id,
+                    active_service_epoch,
+                    now,
+                    status,
+                );
+                self.save_unlocked(&promoted)?;
+                Ok(BeginMutationDecision::AlreadyCompleted {
+                    receipt: promoted,
+                    from_commit_journal: true,
+                })
+            }
+            SubmissionState::NotFound { .. } => match existing {
+                Some(rec) if rec.status.is_terminal_non_retryable() => {
+                    Ok(BeginMutationDecision::AlreadyCompleted {
+                        receipt: rec,
+                        from_commit_journal: false,
+                    })
+                }
+                Some(rec) if matches!(rec.status, MutationReceiptStatus::InFlight) => {
+                    if rec.service_id == active_service_id
+                        && rec.service_epoch == active_service_epoch
+                    {
+                        Ok(BeginMutationDecision::AlreadyInFlight { receipt: rec })
+                    } else {
+                        let recovered = MutationReceipt {
+                            service_id: active_service_id.to_owned(),
+                            service_epoch: active_service_epoch,
+                            updated_at_unix: now,
+                            status: MutationReceiptStatus::InFlight,
+                            outcome_json: None,
+                            ..rec
+                        };
+                        self.save_unlocked(&recovered)?;
+                        Ok(BeginMutationDecision::Admitted {
+                            receipt: recovered,
+                            recovered_from_crash: true,
+                        })
+                    }
+                }
+                Some(rec) => {
+                    let retried = MutationReceipt {
+                        service_id: active_service_id.to_owned(),
+                        service_epoch: active_service_epoch,
+                        updated_at_unix: now,
+                        status: MutationReceiptStatus::InFlight,
+                        outcome_json: None,
+                        ..rec
+                    };
+                    self.save_unlocked(&retried)?;
+                    Ok(BeginMutationDecision::Admitted {
+                        receipt: retried,
+                        recovered_from_crash: false,
+                    })
+                }
+                None => {
+                    let receipt = MutationReceipt {
+                        schema_version: RECEIPT_SCHEMA_VERSION,
+                        request_id: key.request_id.clone(),
+                        workspace_id: key.workspace_id.clone(),
+                        actor_id: key.actor_id.clone(),
+                        operation: key.operation.clone(),
+                        payload_digest_sha512: key.payload_digest_sha512.clone(),
+                        service_id: active_service_id.to_owned(),
+                        service_epoch: active_service_epoch,
+                        created_at_unix: now,
+                        updated_at_unix: now,
+                        status: MutationReceiptStatus::InFlight,
+                        outcome_json: None,
+                    };
+                    self.save_unlocked(&receipt)?;
+                    Ok(BeginMutationDecision::Admitted {
+                        receipt,
+                        recovered_from_crash: false,
+                    })
+                }
+            },
+        }
     }
 
     /// Record a terminal outcome for `key` atomically under the Level 4 receipt lock.
