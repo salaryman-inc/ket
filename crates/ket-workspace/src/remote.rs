@@ -2397,6 +2397,9 @@ fn is_retryable_sync_push_error(err: &str) -> bool {
         || lower.contains("rewrite remote history")
         || lower.contains("concurrent")
         || lower.contains("remote lock")
+        || lower.contains("stale workspace")
+        || lower.contains("workspace busy")
+        || lower.contains("contention")
 }
 
 fn local_audit_hashes(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
@@ -2469,6 +2472,7 @@ pub fn sync_with_retries(
     let mut total = Transfer::default();
 
     for attempt in 0..retries {
+        drop(ws.lock_current()?);
         let head_exists = remote.join("HEAD").try_exists().map_err(err)?;
         if !head_exists {
             match push(ws, remote) {
@@ -2600,6 +2604,7 @@ pub fn sync_url_with_options(
     let mut total = Transfer::default();
 
     for attempt in 0..retries {
+        drop(ws.lock_current()?);
         let resolved_auth = resolve_auth_with_workspace(ws, auth);
         let store = HttpStore::new_with_timeouts(
             remote_url,

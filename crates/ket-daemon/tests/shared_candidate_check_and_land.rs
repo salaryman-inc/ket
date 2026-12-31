@@ -1000,6 +1000,12 @@ fn lens_check_avoids_full_reingestion_preserves_lazy_assets_and_leaves_state_unt
     assert!(direct_land.ok, "{direct_land:?}");
     assert_eq!(ws.repo.frontier_id(), "F1");
     assert!(direct_land.candidate.is_some());
+    let unchanged =
+        land_human_lens_detailed(direct_lens.path(), &mut ws, "dev", "No further changes").unwrap();
+    assert!(unchanged.landed_patches.is_empty());
+    let candidate = unchanged.candidate.unwrap();
+    assert_eq!(candidate.live_frontier, "F1");
+    assert!(candidate.patch_digests.is_empty());
     let _ = sync_human_lens(&ws.registry, &ws.repo.graph, lens.path(), &ws.repo.frontier_id())
         .unwrap();
 }

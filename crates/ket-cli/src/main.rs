@@ -167,6 +167,12 @@ struct LandArgs {
     /// Optional explicit short-lived certificate file (overrides lens manifest certFile)
     #[arg(long)]
     cert_file: Option<PathBuf>,
+    /// Optional explicit idempotency key for uncertain-submission reconciliation
+    #[arg(long)]
+    operation_id: Option<String>,
+    /// Optional bounded retry count when racing concurrent standalone commits
+    #[arg(long)]
+    max_retries: Option<usize>,
     /// Bypass cached verification results and rerun all required checks from scratch
     #[arg(long)]
     fresh: bool,
@@ -793,7 +799,9 @@ fn run(cli: Cli) -> Result<(), String> {
             )?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                ws.with_snapshot(daily::initialize)?;
+                let _lens_lock = ket_daemon::LensLock::acquire(&src_dir)?;
+                ws.with_snapshot(|_| Ok(()))?;
+                daily::initialize(&ws)?;
             }
             if cli_contract::is_json() {
                 cli_contract::emit_json_value(&json!({
@@ -822,26 +830,26 @@ fn run(cli: Cli) -> Result<(), String> {
                 store,
             } = *args;
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
-            let manifest = ws.with_snapshot(|ws| {
-                let mut manifest = open_human_lens(
-                    &ws.registry,
-                    &ws.repo.graph,
-                    &work_dir,
-                    &ws.repo.frontier_id(),
-                )?;
-                manifest.store_root = Some(
+            let (registry, graph, frontier, store_root, source_dir) = ws.with_snapshot(|ws| {
+                Ok((
+                    std::sync::Arc::clone(&ws.registry),
+                    ws.repo.graph.clone(),
+                    ws.repo.frontier_id(),
                     ws.store_root
                         .canonicalize()
                         .unwrap_or_else(|_| ws.store_root.clone()),
-                );
-                manifest.source_dir = Some(
                     ws.source_dir
                         .canonicalize()
                         .unwrap_or_else(|_| ws.source_dir.clone()),
-                );
-                manifest.save(&work_dir)?;
-                Ok(manifest)
+                ))
             })?;
+            let mut manifest = open_human_lens(&registry, &graph, &work_dir, &frontier)?;
+            manifest.store_root = Some(store_root);
+            manifest.source_dir = Some(source_dir);
+            {
+                let _lens_lock = ket_daemon::LensLock::acquire(&work_dir)?;
+                manifest.save(&work_dir)?;
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -886,6 +894,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 correlation,
                 key_file,
                 cert_file,
+                operation_id,
+                max_retries,
                 fresh,
                 unsafe_unsandboxed_witnesses,
             } = *args;
@@ -957,12 +967,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let correlation = correlation.parse()?;
                 daily::prepare_land(&mut ws, &effective_work_dir)?;
+                let retry_policy = max_retries.map(|m| ket_daemon::CommitRetryPolicy {
+                    max_retries: m,
+                    ..ket_daemon::CommitRetryPolicy::default()
+                });
                 let options = LensLandOptions {
                     goal_id: correlation.goal_id,
                     session_id: correlation.session_id,
                     metadata: correlation.metadata,
                     signer: Some(signer_key),
                     cert,
+                    operation_id,
+                    retry_policy,
                     target_track: None,
                     fresh,
                 };
@@ -986,6 +1002,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         LensLandStatus::Superposition
                         | LensLandStatus::CausalConflict
                         | LensLandStatus::StructuralConflict => Some(ErrorCode::Conflict),
+                        LensLandStatus::Contention => Some(ErrorCode::StaleState),
                         LensLandStatus::VerificationFailed => Some(ErrorCode::VerificationFailed),
                         LensLandStatus::DepsChanged => Some(ErrorCode::MissingDependency),
                     };
@@ -996,6 +1013,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         ],
                         LensLandStatus::CausalConflict | LensLandStatus::StructuralConflict => vec![
                             "Run `ket diff` and `ket sync` to inspect and reconcile concurrent changes, then retry `ket land`.".into(),
+                        ],
+                        LensLandStatus::Contention => vec![
+                            "Concurrent writers advanced the frontier during verification; retry `ket land` (or raise `--max-retries`).".into(),
                         ],
                         LensLandStatus::VerificationFailed => vec![
                             "Fix the verification errors and re-run `ket check` before `ket land`.".into(),
@@ -1126,15 +1146,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 let lens_sync = if let Some(ref lens_dir) = resolved_lens {
-                    Some(ws.with_snapshot(|ws| {
-                        daily::ensure_lens(ws, lens_dir)?;
-                        sync_human_lens(
-                            &ws.registry,
-                            &ws.repo.graph,
-                            lens_dir,
-                            &ws.repo.frontier_id(),
-                        )
-                    })?)
+                    let (registry, graph, frontier) = ws.with_snapshot(|ws| {
+                        Ok((
+                            std::sync::Arc::clone(&ws.registry),
+                            ws.repo.graph.clone(),
+                            ws.repo.frontier_id(),
+                        ))
+                    })?;
+                    daily::ensure_lens(&ws, lens_dir)?;
+                    Some(sync_human_lens(&registry, &graph, lens_dir, &frontier)?)
                 } else {
                     None
                 };
@@ -1220,26 +1240,27 @@ fn run(cli: Cli) -> Result<(), String> {
                 let revision = client.as_ref().map(DaemonClient::sync).transpose()?;
                 let mut ws =
                     KetWorkspaceServer::new(&resolved_src, resolved_store, McpProfile::Full)?;
-                let (updated, preserved) = ws.with_snapshot(|ws| {
+                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
                     if let Some(expected) = revision {
                         if expected != ws.revision_id()? {
                             return Err("Workspace advanced during sync. Retry ket sync.".into());
                         }
                     }
-                    daily::ensure_lens(ws, &resolved_work)?;
-                    sync_human_lens(
-                        &ws.registry,
-                        &ws.repo.graph,
-                        &resolved_work,
-                        &ws.repo.frontier_id(),
-                    )
+                    Ok((
+                        std::sync::Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                    ))
                 })?;
+                daily::ensure_lens(&ws, &resolved_work)?;
+                let (updated, preserved) =
+                    sync_human_lens(&registry, &graph, &resolved_work, &frontier)?;
                 if cli_contract::is_json() {
                     cli_contract::emit_json_value(&json!({
                         "ok": true,
                         "mode": "local",
                         "workDir": resolved_work,
-                        "frontier": ws.repo.frontier_id(),
+                        "frontier": frontier,
                         "updatedCount": updated.len(),
                         "preservedLocalCount": preserved.len(),
                         "updatedFiles": updated,
@@ -1249,36 +1270,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!(
                         "Synced {} -> {} (updated={}, preservedLocal={})",
                         resolved_work.display(),
-                        ws.repo.frontier_id(),
+                        frontier,
                         updated.len(),
                         preserved.len()
                     );
                 }
             }
         }
-        Commands::Deps(args) => {
-            let DepsArgs {
-                command,
-                src,
-                store,
-            } = *args;
-            let lens = daily::discover_lens_cwd()?;
-            let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
-            let root = src
-                .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
-                .or_else(|| store.clone())
-                .or_else(|| find_ket_workspace_root(Path::new(".")))
-                .ok_or("No Ket workspace found. Run ket init first.")?;
-            let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
-            let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
-            let sync = matches!(command, DepsCommand::Sync { .. });
-            let frontier = matches!(command, DepsCommand::Sync { frontier: true });
-            let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
-            );
-        }
+        Commands::Deps(args) => return args.run(),
         Commands::Derive(args) => ket_lang::derived::regenerate(Path::new("."), &args.sidecar)?,
         Commands::Check(args) => {
             let CheckArgs {
@@ -1694,6 +1693,33 @@ fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
+impl DepsArgs {
+    fn run(self) -> Result<(), String> {
+        let Self {
+            command,
+            src,
+            store,
+        } = self;
+        let lens = daily::discover_lens_cwd()?;
+        let store = store.or_else(|| lens.as_ref()?.manifest.store_root.clone());
+        let root = src
+            .or_else(|| lens.as_ref()?.manifest.source_dir.clone())
+            .or_else(|| store.clone())
+            .or_else(|| find_ket_workspace_root(Path::new(".")))
+            .ok_or("No Ket workspace found. Run ket init first.")?;
+        let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
+        let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+        let sync = matches!(command, DepsCommand::Sync { .. });
+        let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+        let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1752,7 +1778,8 @@ mod tests {
                     McpProfile::Full,
                     Some(key_home),
                 )?;
-                ws.with_snapshot(daily::initialize)?;
+                ws.with_snapshot(|_| Ok(()))?;
+                daily::initialize(&ws)?;
                 let _ = std::fs::remove_dir_all(&tmp);
                 Ok(())
             })
