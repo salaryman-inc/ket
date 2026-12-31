@@ -80,7 +80,7 @@ pub use ket_workspace::{
     DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
     DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
     DaemonLandReconcileRequest, DaemonLandReconcileResponse, DecryptedGraphView,
-    FileMetadataStamp, FrontierCheckpoint, GcCategory, GcCategoryBreakdown, GcCategorySummary,
+    FileMetadataStamp, FileStatFingerprint, FrontierCheckpoint, GcCategory, GcCategoryBreakdown, GcCategorySummary,
     GcOptions, GcReport, GitExportOptions, GrantScopeReport, HostedWorkspaceEngine,
     HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding, LensCheckEditReport,
     LensCheckEditRequest, LensCheckOptions, LensCheckReport, LensConflictsSidecar, LensDriftReport,

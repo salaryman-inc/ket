@@ -65,7 +65,7 @@ pub use workspace::{
     ConcurrentModificationWarning, ContractDriftWarning, DaemonCleanResolutionCandidate,
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
-    DaemonLandReconcileResponse, DecryptedGraphView, EffectiveSandboxCaps, FileMetadataStamp,
+    DaemonLandReconcileResponse, DecryptedGraphView, EffectiveSandboxCaps, FileMetadataStamp, FileStatFingerprint,
     GrantScopeReport, HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding,
     LensCheckEditReport, LensCheckEditRequest, LensCheckOptions, LensCheckReport,
     LensConflictsSidecar, LensDriftReport, LensDriftState, LensFileConflicts, LensLandOptions,

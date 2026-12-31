@@ -5,10 +5,11 @@ use ket_lang::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::thread;
 
 mod check_edit;
 mod drift;
@@ -111,11 +112,38 @@ pub struct PreservedBase {
     pub file_hash: Option<String>,
 }
 
+/// Cached filesystem stat fingerprint for clean-file fast-path checks in [`LocalLensManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStatFingerprint {
+    pub len: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_prefix: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
     pub file_hashes: Hashes,
+    /// Cached filesystem stat fingerprints for clean files matching `file_hashes`,
+    /// allowing `changed_paths` to skip full-file `SHA-512` hashing when unforgeable metadata matches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_stats: BTreeMap<String, FileStatFingerprint>,
+    /// Filesystem clock timestamp `(secs, nanos)` observed after recording `file_stats`,
+    /// used to guard against racy same-tick edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_recorded_at: Option<(i64, u32)>,
     /// Unformatted projection digests for files with a separate disk representation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projection_hashes: Hashes,
@@ -196,6 +224,194 @@ pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha512::digest(bytes))
 }
 
+fn hash_prefix_u64(hash: &str) -> Option<u64> {
+    hash.get(..16)
+        .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
+}
+
+#[cfg(unix)]
+fn stat_from_metadata(meta: &fs::Metadata, expected_hash: &str) -> Option<FileStatFingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mtime_nanos = u32::try_from(meta.mtime_nsec()).ok()?;
+    let ctime_nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    Some(FileStatFingerprint {
+        len: meta.len(),
+        mtime_secs: meta.mtime(),
+        mtime_nanos,
+        ctime_secs: Some(meta.ctime()),
+        ctime_nanos: Some(ctime_nanos),
+        ino: Some(meta.ino()),
+        dev: Some(meta.dev()),
+        hash_prefix: hash_prefix_u64(expected_hash),
+    })
+}
+
+#[cfg(not(unix))]
+const fn stat_from_metadata(
+    _meta: &fs::Metadata,
+    _expected_hash: &str,
+) -> Option<FileStatFingerprint> {
+    None
+}
+
+#[cfg(unix)]
+fn probe_fs_clock(root: &Path) -> Option<(i64, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let ket_lens = root.join(".ket-lens");
+    if ket_lens.is_symlink() {
+        return None;
+    }
+    if !ket_lens.exists() && fs::create_dir_all(&ket_lens).is_err() {
+        return None;
+    }
+    let probe = tempfile::NamedTempFile::new_in(&ket_lens).ok()?;
+    let meta = probe.as_file().metadata().ok()?;
+    let ctime_nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    Some((meta.ctime(), ctime_nanos))
+}
+
+#[cfg(not(unix))]
+const fn probe_fs_clock(_root: &Path) -> Option<(i64, u32)> {
+    None
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+const fn same_file_identity(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+fn stat_is_clean_match(
+    cached: &FileStatFingerprint,
+    current: &FileStatFingerprint,
+    expected_hash: &str,
+    recorded_at: Option<(i64, u32)>,
+) -> bool {
+    let Some(recorded) = recorded_at else {
+        return false;
+    };
+    let Some(expected_prefix) = hash_prefix_u64(expected_hash) else {
+        return false;
+    };
+    let (Some(change_secs), Some(change_nanos), Some(_), Some(_)) = (
+        cached.ctime_secs,
+        cached.ctime_nanos,
+        cached.ino,
+        cached.dev,
+    ) else {
+        return false;
+    };
+    if cached.hash_prefix != Some(expected_prefix) {
+        return false;
+    }
+    if cached != current {
+        return false;
+    }
+    let change_ts = (change_secs, change_nanos);
+    let modified_ts = (cached.mtime_secs, cached.mtime_nanos);
+    change_ts < recorded && modified_ts < recorded
+}
+
+enum DiskFileChange {
+    Clean,
+    Changed(Option<String>),
+}
+
+fn hash_opened_file(file: &mut File, path: &Path, buf: &mut [u8]) -> Result<String, String> {
+    let mut hasher = Sha512::new();
+    loop {
+        let n = file
+            .read(buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn check_disk_file(
+    manifest: &LocalLensManifest,
+    root: &Path,
+    rel: &str,
+    abs_path: &Path,
+    buf: &mut [u8],
+) -> Result<DiskFileChange, String> {
+    let expected = manifest.file_hashes.get(rel);
+    let meta = match fs::symlink_metadata(abs_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if expected.is_some() && !manifest.lazy_assets.contains_key(rel) {
+                return Ok(DiskFileChange::Changed(None));
+            }
+            return Ok(DiskFileChange::Clean);
+        }
+        Err(e) => return Err(format!("{}: {e}", abs_path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let current_hash = file_sha512_streaming(root, rel)?;
+        if current_hash.is_none() && manifest.lazy_assets.contains_key(rel) {
+            return Ok(DiskFileChange::Clean);
+        }
+        return Ok(if current_hash.as_ref() == expected {
+            DiskFileChange::Clean
+        } else {
+            DiskFileChange::Changed(current_hash)
+        });
+    }
+    if let (Some(expected_hash), Some(cached_stat)) = (expected, manifest.file_stats.get(rel)) {
+        if let Some(current_stat) = stat_from_metadata(&meta, expected_hash) {
+            if stat_is_clean_match(
+                cached_stat,
+                &current_stat,
+                expected_hash,
+                manifest.stats_recorded_at,
+            ) {
+                return Ok(DiskFileChange::Clean);
+            }
+        }
+    }
+    let mut file = match File::open(abs_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if expected.is_some() && !manifest.lazy_assets.contains_key(rel) {
+                return Ok(DiskFileChange::Changed(None));
+            }
+            return Ok(DiskFileChange::Clean);
+        }
+        Err(e) => return Err(format!("{}: {e}", abs_path.display())),
+    };
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", abs_path.display()))?;
+    if !opened_meta.file_type().is_file() || !same_file_identity(&meta, &opened_meta) {
+        let current_hash = file_sha512_streaming(root, rel)?;
+        if current_hash.is_none() && manifest.lazy_assets.contains_key(rel) {
+            return Ok(DiskFileChange::Clean);
+        }
+        return Ok(if current_hash.as_ref() == expected {
+            DiskFileChange::Clean
+        } else {
+            DiskFileChange::Changed(current_hash)
+        });
+    }
+    let current_hash = hash_opened_file(&mut file, abs_path, buf)?;
+    Ok(if Some(&current_hash) == expected {
+        DiskFileChange::Clean
+    } else {
+        DiskFileChange::Changed(Some(current_hash))
+    })
+}
+
 pub(crate) fn file_sha512_streaming(work_dir: &Path, rel: &str) -> Result<Option<String>, String> {
     let path = ket_lang::resolve_output_file(work_dir, rel)?;
     let mut file = match File::open(&path) {
@@ -203,18 +419,8 @@ pub(crate) fn file_sha512_streaming(work_dir: &Path, rel: &str) -> Result<Option
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let mut hasher = Sha512::new();
     let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(Some(hex::encode(hasher.finalize())))
+    hash_opened_file(&mut file, &path, &mut buf).map(Some)
 }
 
 fn offline_registry(root: &Path) -> Result<LanguageRegistry, String> {
@@ -360,33 +566,183 @@ impl LocalLensManifest {
         crate::write_atomic(&path, ket_crypto::schema::encode(self)?.as_bytes())
     }
 
-    /// Compute changed or deleted paths using bounded-memory streaming `SHA-512` hashing
+    /// Record a cached filesystem stat fingerprint for `rel` when its disk metadata
+    /// was observed matching `expected_hash`.
+    pub fn record_file_stat(&mut self, rel: &str, meta: &fs::Metadata, expected_hash: &str) {
+        if let Some(fp) = stat_from_metadata(meta, expected_hash) {
+            self.file_stats.insert(rel.to_owned(), fp);
+        } else {
+            self.file_stats.remove(rel);
+        }
+    }
+
+    /// Record a cached filesystem stat fingerprint only when metadata observed before
+    /// and after hashing matches, preventing TOCTOU drift during initialization.
+    pub fn record_verified_file_stat(
+        &mut self,
+        rel: &str,
+        before: &fs::Metadata,
+        after: &fs::Metadata,
+        expected_hash: &str,
+    ) {
+        if let (Some(fp_before), Some(fp_after)) = (
+            stat_from_metadata(before, expected_hash),
+            stat_from_metadata(after, expected_hash),
+        ) {
+            if fp_before == fp_after {
+                self.file_stats.insert(rel.to_owned(), fp_after);
+                return;
+            }
+        }
+        self.file_stats.remove(rel);
+    }
+
+    /// Capture the filesystem clock after recording `file_stats` so racy same-tick edits
+    /// always fall back to streaming `SHA-512` hashing.
+    pub fn finalize_file_stats(&mut self, root: &Path) {
+        self.stats_recorded_at = if self.file_stats.is_empty() {
+            None
+        } else {
+            probe_fs_clock(root)
+        };
+    }
+
+    /// Populate cached stat fingerprints for all non-lazy files tracked in `file_hashes`
+    /// that were just verified or materialized cleanly under `root`.
+    pub fn record_clean_stats_for_all(&mut self, root: &Path) {
+        self.file_stats.clear();
+        self.stats_recorded_at = None;
+        let mut stats = BTreeMap::new();
+        for (rel, expected_hash) in &self.file_hashes {
+            if self.lazy_assets.contains_key(rel) {
+                continue;
+            }
+            if let Ok(meta) = fs::symlink_metadata(root.join(rel)) {
+                if let Some(fp) = stat_from_metadata(&meta, expected_hash) {
+                    stats.insert(rel.clone(), fp);
+                }
+            }
+        }
+        if !stats.is_empty() {
+            self.file_stats = stats;
+            self.stats_recorded_at = probe_fs_clock(root);
+        }
+    }
+
+    fn record_clean_stats_for_paths(&mut self, root: &Path, clean_paths: &BTreeSet<String>) {
+        self.file_stats.clear();
+        self.stats_recorded_at = None;
+        let mut stats = BTreeMap::new();
+        for rel in clean_paths {
+            if self.lazy_assets.contains_key(rel) {
+                continue;
+            }
+            let Some(expected_hash) = self.file_hashes.get(rel) else {
+                continue;
+            };
+            if let Ok(meta) = fs::symlink_metadata(root.join(rel)) {
+                if let Some(fp) = stat_from_metadata(&meta, expected_hash) {
+                    stats.insert(rel.clone(), fp);
+                }
+            }
+        }
+        if !stats.is_empty() {
+            self.file_stats = stats;
+            self.stats_recorded_at = probe_fs_clock(root);
+        }
+    }
+
+    /// Compute changed or deleted paths using a racy-safe stat fast-path with
+    /// parallel bounded-memory streaming `SHA-512` hashing fallback
     /// (ignoring unmaterialized lazy binary assets unless the user creates a file there).
     pub fn changed_paths(&self, root: &Path) -> Result<BTreeMap<String, Option<String>>, String> {
-        let mut paths: BTreeSet<_> = self.file_hashes.keys().cloned().collect();
+        let mut disk_entries = Vec::new();
         for path in project_files(root)? {
             let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
-            paths.insert(
-                relative
-                    .to_str()
-                    .ok_or("Non-UTF-8 lens path")?
-                    .replace('\\', "/"),
-            );
-        }
-        let mut changes = BTreeMap::new();
-        let mut ignores = ProjectIgnores::new(root);
-        for rel in paths {
+            let rel = relative
+                .to_str()
+                .ok_or("Non-UTF-8 lens path")?
+                .replace('\\', "/");
             ket_core::validate_relative_path(&rel)
                 .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
-            if ignores.ignored(Path::new(&rel), false)? {
+            disk_entries.push((rel, path));
+        }
+
+        let disk_set: HashSet<&str> = disk_entries.iter().map(|(rel, _)| rel.as_str()).collect();
+        let mut changes = BTreeMap::new();
+        let mut ignores: Option<ProjectIgnores> = None;
+
+        for rel in self.file_hashes.keys() {
+            if disk_set.contains(rel.as_str()) {
                 continue;
             }
-            let current_hash = file_sha512_streaming(root, &rel)?;
-            if current_hash.is_none() && self.lazy_assets.contains_key(&rel) {
+            ket_core::validate_relative_path(rel)
+                .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+            let ign = ignores.get_or_insert_with(|| ProjectIgnores::new(root));
+            if ign.ignored(Path::new(rel), false)? {
                 continue;
             }
-            if current_hash.as_ref() != self.file_hashes.get(&rel) {
-                changes.insert(rel, current_hash);
+            let current_hash = file_sha512_streaming(root, rel)?;
+            if current_hash.is_none() && self.lazy_assets.contains_key(rel) {
+                continue;
+            }
+            if current_hash.as_ref() != self.file_hashes.get(rel) {
+                changes.insert(rel.clone(), current_hash);
+            }
+        }
+
+        let worker_count = if disk_entries.len() < 32 {
+            1
+        } else {
+            thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .min(8)
+                .min(disk_entries.len())
+        };
+
+        if worker_count <= 1 {
+            let mut buf = vec![0u8; 64 * 1024];
+            for (rel, abs_path) in &disk_entries {
+                if let DiskFileChange::Changed(changed) =
+                    check_disk_file(self, root, rel, abs_path, &mut buf)?
+                {
+                    changes.insert(rel.clone(), changed);
+                }
+            }
+            return Ok(changes);
+        }
+
+        let chunk_size = disk_entries.len().div_ceil(worker_count);
+        let chunk_results = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for chunk in disk_entries.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    let mut local = Vec::new();
+                    for (rel, abs_path) in chunk {
+                        if let DiskFileChange::Changed(changed) =
+                            check_disk_file(self, root, rel, abs_path, &mut buf)?
+                        {
+                            local.push((rel.clone(), changed));
+                        }
+                    }
+                    Ok::<_, String>(local)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                out.push(
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Lens status scan worker panicked".into())),
+                );
+            }
+            out
+        });
+
+        for res in chunk_results {
+            for (rel, changed) in res? {
+                changes.insert(rel, changed);
             }
         }
         Ok(changes)
@@ -536,6 +892,8 @@ fn project(
     let mut manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
         file_hashes: Hashes::new(),
+        file_stats: BTreeMap::new(),
+        stats_recorded_at: None,
         projection_hashes: Hashes::new(),
         base_file_nodes: BTreeMap::new(),
         base_node_names: BTreeMap::new(),
@@ -721,6 +1079,7 @@ pub fn open_agent_lens(
             write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
         }
     }
+    manifest.record_clean_stats_for_all(work_dir);
     manifest.save(work_dir)?;
     Ok(manifest)
 }
@@ -897,6 +1256,9 @@ fn materialize_lens(
             write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
         }
     }
+    if format {
+        manifest.record_clean_stats_for_all(work_dir);
+    }
     manifest.save(work_dir)?;
     Ok(manifest)
 }
@@ -949,9 +1311,15 @@ pub fn hydrate_lens_asset(
     };
     let chunk_store = ChunkStore::open_readonly(store_root);
     write_blob_file(work_dir, rel_path, &blob_ref, &chunk_store)?;
+    if let Ok(meta) = fs::symlink_metadata(work_dir.join(rel_path)) {
+        manifest.record_file_stat(rel_path, &meta, &blob_ref.sha512);
+    } else {
+        manifest.file_stats.remove(rel_path);
+    }
     manifest
         .file_hashes
         .insert(rel_path.to_string(), blob_ref.sha512);
+    manifest.finalize_file_stats(work_dir);
     manifest.save(work_dir)?;
     Ok(true)
 }
@@ -978,6 +1346,11 @@ pub fn hydrate_lens_cone(
         let rel = node.file_path.as_deref().unwrap_or(&node.name);
         if let Some(blob_ref) = manifest.lazy_assets.remove(rel) {
             write_blob_file(work_dir, rel, &blob_ref, &chunk_store)?;
+            if let Ok(meta) = fs::symlink_metadata(work_dir.join(rel)) {
+                manifest.record_file_stat(rel, &meta, &blob_ref.sha512);
+            } else {
+                manifest.file_stats.remove(rel);
+            }
             manifest
                 .file_hashes
                 .insert(rel.to_string(), blob_ref.sha512);
@@ -985,6 +1358,7 @@ pub fn hydrate_lens_cone(
         }
     }
     if !hydrated.is_empty() {
+        manifest.finalize_file_stats(work_dir);
         manifest.save(work_dir)?;
     }
     Ok(hydrated)
@@ -1289,6 +1663,7 @@ fn reconcile(
     let chunk_store = graph.store_root().map(ChunkStore::open_readonly);
     let mut updated = Vec::new();
     let mut preserved = Vec::new();
+    let mut clean_paths = BTreeSet::new();
     let paths: BTreeSet<String> = old
         .file_hashes
         .keys()
@@ -1313,6 +1688,7 @@ fn reconcile(
         let local_hash = file_sha512_streaming(work_dir, rel)?;
         if let Some((_, blob_ref)) = blob_assets.get(rel) {
             if local_hash.as_deref() == Some(blob_ref.sha512.as_str()) {
+                clean_paths.insert(rel.clone());
                 continue;
             }
             let base = old.effective_file_hash(rel);
@@ -1330,6 +1706,7 @@ fn reconcile(
                 })?;
                 write_blob_file(work_dir, rel, blob_ref, cs)?;
                 updated.push(rel.clone());
+                clean_paths.insert(rel.clone());
             } else {
                 preserved.push(rel.clone());
                 preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
@@ -1356,8 +1733,29 @@ fn reconcile(
             None
         };
         let remote = files.get(rel);
+        if remote.is_none()
+            && !old.base_file_nodes.contains_key(rel)
+            && !old.lazy_assets.contains_key(rel)
+            && !old.has_preserved_for(rel)
+            && rel != ".env.example"
+            && rel != ".env"
+        {
+            if let Some(local_h) = local_hash {
+                if Some(&local_h) == accepted.get(rel)
+                    || Some(local_h.as_str()) == old.effective_file_hash(rel)
+                {
+                    next.file_hashes.insert(rel.clone(), local_h);
+                    clean_paths.insert(rel.clone());
+                } else if let Some(old_h) = old.file_hashes.get(rel) {
+                    next.file_hashes.insert(rel.clone(), old_h.clone());
+                    preserved.push(rel.clone());
+                }
+            }
+            continue;
+        }
         if unchanged.contains(rel) && next.projection_hashes.contains_key(rel) {
             if local_hash.as_ref() == next.file_hashes.get(rel) {
+                clean_paths.insert(rel.clone());
                 continue;
             }
             preserved.push(rel.clone());
@@ -1381,6 +1779,9 @@ fn reconcile(
             continue;
         }
         if local.as_ref() == remote {
+            if remote.is_some() {
+                clean_paths.insert(rel.clone());
+            }
             continue;
         }
         let base = old.effective_file_hash(rel);
@@ -1391,6 +1792,7 @@ fn reconcile(
             {
                 write_file(work_dir, rel, remote)?;
                 updated.push(rel.clone());
+                clean_paths.insert(rel.clone());
                 continue;
             }
             if local_hash.as_ref() == Some(hash)
@@ -1402,6 +1804,7 @@ fn reconcile(
                         .filter(|s| !s.is_empty()))
             {
                 next.file_hashes.insert(rel.clone(), hash.clone());
+                clean_paths.insert(rel.clone());
                 continue;
             }
         }
@@ -1409,6 +1812,7 @@ fn reconcile(
         {
             if let Some(bytes) = remote {
                 write_file(work_dir, rel, bytes)?;
+                clean_paths.insert(rel.clone());
             } else {
                 remove_file(work_dir, rel)?;
             }
@@ -1446,6 +1850,7 @@ fn reconcile(
                     ) {
                         if let Some(bytes) = remote {
                             write_file(work_dir, rel, bytes)?;
+                            clean_paths.insert(rel.clone());
                         } else {
                             remove_file(work_dir, rel)?;
                         }
@@ -1496,6 +1901,7 @@ fn reconcile(
             };
             if final_local == *remote_bytes {
                 preserved.pop();
+                clean_paths.insert(rel.clone());
                 continue;
             }
             if let Some(local_decls) = std::str::from_utf8(&final_local)
@@ -1517,6 +1923,7 @@ fn reconcile(
         preserve_whole_file(old, &mut next, graph, frontier, rel, landed_nodes);
     }
     next.copy_bindings_from(old);
+    next.record_clean_stats_for_paths(work_dir, &clean_paths);
     merge::cache_sources(work_dir, graph, &next)?;
     next.save(work_dir)?;
     Ok((updated, preserved))
@@ -1582,12 +1989,84 @@ pub(super) fn advance_schema(
         );
         manifest.projection_hashes.remove(path);
         manifest.lazy_assets.remove(path);
+        manifest.file_stats.remove(path);
     }
     match files.get(file) {
         Some(bytes) => write_file(root, file, bytes)?,
         None if reviewed.is_some() => remove_file(root, file)?,
         None => {}
     }
+    for path in receipt.content.keys().map(String::as_str).chain([file]) {
+        if let Some(expected_hash) = manifest.file_hashes.get(path).cloned() {
+            if let Ok(meta) = fs::symlink_metadata(root.join(path)) {
+                manifest.record_file_stat(path, &meta, &expected_hash);
+            }
+        }
+    }
+    manifest.finalize_file_stats(root);
     manifest.base_frontier = frontier;
     manifest.save(root)
+}
+
+#[cfg(test)]
+mod stat_fast_path_tests {
+    use super::*;
+
+    fn sample_stat(hash: &str) -> FileStatFingerprint {
+        FileStatFingerprint {
+            len: 42,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 100,
+            ctime_secs: Some(1_700_000_000),
+            ctime_nanos: Some(100),
+            ino: Some(99),
+            dev: Some(7),
+            hash_prefix: hash_prefix_u64(hash),
+        }
+    }
+
+    #[test]
+    fn stat_match_accepts_older_unmodified_and_rejects_every_mutation_and_racy_tick() {
+        let hash = digest(b"hello world");
+        let cached = sample_stat(&hash);
+        let recorded = Some((1_700_000_000, 200));
+
+        assert!(stat_is_clean_match(&cached, &cached, &hash, recorded));
+        assert!(!stat_is_clean_match(&cached, &cached, &hash, None));
+        assert!(!stat_is_clean_match(
+            &cached,
+            &cached,
+            &hash,
+            Some((1_700_000_000, 100))
+        ));
+        assert!(!stat_is_clean_match(
+            &cached,
+            &cached,
+            &hash,
+            Some((1_700_000_000, 50))
+        ));
+
+        let mut ctime_changed = cached.clone();
+        ctime_changed.ctime_nanos = Some(101);
+        assert!(!stat_is_clean_match(&cached, &ctime_changed, &hash, recorded));
+
+        let mut len_changed = cached.clone();
+        len_changed.len = 43;
+        assert!(!stat_is_clean_match(&cached, &len_changed, &hash, recorded));
+
+        let mut ino_changed = cached.clone();
+        ino_changed.ino = Some(100);
+        assert!(!stat_is_clean_match(&cached, &ino_changed, &hash, recorded));
+
+        let mut no_ctime = cached.clone();
+        no_ctime.ctime_secs = None;
+        assert!(!stat_is_clean_match(&no_ctime, &no_ctime, &hash, recorded));
+
+        let other_hash = digest(b"hello worle");
+        assert!(!stat_is_clean_match(&cached, &cached, &other_hash, recorded));
+
+        let mut no_prefix = cached;
+        no_prefix.hash_prefix = None;
+        assert!(!stat_is_clean_match(&no_prefix, &no_prefix, "short", recorded));
+    }
 }

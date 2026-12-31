@@ -42,21 +42,66 @@ fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
     )
 }
 
+fn hash_file_streaming(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Generate node metadata in isolation. The source may differ from a projection
 /// in trivia, import order or line endings and must never be rewritten at init.
 pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
     let dir = &ws.source_dir;
     let mut m = projected(ws)?;
-    for (rel, raw) in std::mem::take(&mut m.file_hashes) {
-        if dir.join(&rel).is_file() {
-            let bytes = fs::read(dir.join(&rel)).map_err(|e| e.to_string())?;
-            let disk = remember(dir, &bytes)?;
-            if disk != raw && m.base_node_names.contains_key(&rel) {
-                m.projection_hashes.insert(rel.clone(), raw);
+    let raw_hashes = std::mem::take(&mut m.file_hashes);
+    m.file_stats.clear();
+    m.stats_recorded_at = None;
+    for path in ket_lang::project_files(dir)? {
+        let relative = path.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let rel = relative
+            .to_str()
+            .ok_or("Non-UTF-8 lens path")?
+            .replace('\\', "/");
+        ket_core::validate_relative_path(&rel)
+            .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+        let meta_before =
+            fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta_before.file_type().is_file() {
+            continue;
+        }
+        let disk = if meta_before.len() <= ket_lang::text_merge::MAX_BYTES as u64 {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            remember(dir, &bytes)?
+        } else {
+            hash_file_streaming(&path)?
+        };
+        if let Some(raw) = raw_hashes.get(&rel) {
+            if disk != *raw && m.base_node_names.contains_key(&rel) {
+                m.projection_hashes.insert(rel.clone(), raw.clone());
             }
-            m.file_hashes.insert(rel, disk);
+        }
+        if let Ok(meta_after) = fs::symlink_metadata(&path) {
+            m.record_verified_file_stat(&rel, &meta_before, &meta_after, &disk);
+        }
+        m.file_hashes.insert(rel, disk);
+    }
+    for (rel, raw) in raw_hashes {
+        if !m.file_hashes.contains_key(&rel) && m.lazy_assets.contains_key(&rel) {
+            m.file_hashes.insert(rel, raw);
         }
     }
+    m.finalize_file_stats(dir);
     m.save(dir)
 }
 
