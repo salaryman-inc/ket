@@ -1,11 +1,11 @@
 use ket_core::FinalityState;
-use ket_daemon::{workspace::finality_events, KetWorkspaceServer, McpProfile};
+use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::Path,
     process::{Command, Output},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 fn invoke(root: &Path, args: &[&str], trust: bool) -> Output {
@@ -344,60 +344,66 @@ fn inline_evidence_must_fail_on_base_and_pass_on_candidate() {
     assert_eq!(result["finality"]["state"], "settled");
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !condition() {
-        assert!(start.elapsed() < Duration::from_secs(25), "Loop-2 timeout");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 #[test]
-fn asynchronous_rollback_preserves_concurrent_land_and_audit_after_restart() {
+fn probe_blocks_before_publication_preserves_edits_and_allows_clean_land() {
     let (_dir, root) = project_dir();
     let root = root.as_path();
     let gate = root.join("node_modules");
     fs::create_dir_all(&gate).unwrap();
     fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 1\n").unwrap();
+    let py = if cfg!(windows) { "python" } else { "python3" };
     let probe = r"from pathlib import Path
 import time
-while not Path('node_modules/continue').exists(): time.sleep(.02)
 from a import price
+if price() != 1:
+    while not Path('node_modules/continue').exists(): time.sleep(.02)
 assert price() == 1";
     setup(
         root,
-        json!({"probes":[["python","-c",probe]],"timeoutSeconds":45}),
+        json!({"probes":[[py,"-c",probe]],"timeoutSeconds":45}),
     );
     fs::write(root.join("a.py"), "def price():\n    return 0\n").unwrap();
-    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
-    wait_until(|| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(root.join(".ket/probes.lock"))
-            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
-    });
-    let mut observer = open(root);
-    let old = observer.finality.clone();
-    assert_eq!(old.records["p_1_alice"].state, FinalityState::Tentative);
+    let home = root.parent().unwrap().join("ket-home");
+    let mut failing_land = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args(["land", "--unsafe-unsandboxed-witnesses"])
+        .current_dir(root)
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
+        .env("KET_TRUST_PROJECT_RUNNERS", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        failing_land.try_wait().unwrap().is_none(),
+        "landing must still be paused on probe gate"
+    );
+    let observer = open(root);
+    assert_eq!(observer.repo.frontier_id(), "F0");
+    assert!(observer.finality.records.is_empty());
+    assert!(observer.repo.graph.find_by_name("price")[0]
+        .body
+        .contains("return 1"));
+    fs::write(gate.join("continue"), "").unwrap();
+    let failed_out = failing_land.wait_with_output().unwrap();
+    assert!(!failed_out.status.success(), "{failed_out:?}");
+    assert!(
+        String::from_utf8_lossy(&failed_out.stderr).contains("Probe 1 failed"),
+        "{failed_out:?}"
+    );
+    assert!(fs::read_to_string(root.join("a.py"))
+        .unwrap()
+        .contains("return 0"));
+    let before = fs::read(root.join(".ket/log.jsonl")).unwrap_or_default();
+    assert!(before.is_empty());
+    assert!(open(root).log.entries.is_empty());
+
+    fs::write(root.join("a.py"), "def price():\n    return 1\n").unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 2\n").unwrap();
     ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
-    let before = fs::read(root.join(".ket/log.jsonl")).unwrap();
-    fs::write(gate.join("continue"), "").unwrap();
-    wait_until(|| {
-        let status = observer.call_tool("ket_status", &json!({})).unwrap();
-        status["finality"]["p_2_alice"]["state"] == "settled"
-    });
-    let events = finality_events(&old, &observer.finality);
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0].0, "finality.excised");
-    let data: Value = serde_json::from_str(&events[0].1).unwrap();
-    assert_eq!(data["state"], "excised");
-    assert_eq!(data["patchId"], "p_1_alice");
-    assert!(data["reason"].as_str().unwrap().contains("probe 1 failed"));
     let ws = open(root);
-    assert_eq!(before, fs::read(root.join(".ket/log.jsonl")).unwrap());
     assert!(ws.log.verify_integrity(Some(&ws.keys)).ok);
     assert_eq!(ws.tracks.tracks["dev"].patch_ids, ["p_2_alice"]);
     assert!(ws.repo.graph.find_by_name("price")[0]
@@ -406,13 +412,6 @@ assert price() == 1";
     assert!(ws.repo.graph.find_by_name("tax")[0]
         .body
         .contains("return 2"));
-    assert!(fs::read_to_string(root.join("a.py"))
-        .unwrap()
-        .contains("return 0"));
-    assert_eq!(
-        ws.finality.records["p_1_alice"].state,
-        FinalityState::Excised
-    );
     assert_eq!(
         ws.finality.records["p_2_alice"].state,
         FinalityState::Settled
@@ -476,32 +475,36 @@ fn ts_suite_imports_and_reverse_call_edges_select_only_dirty_files() {
 }
 
 #[test]
-fn unavailable_probe_remains_tentative_and_retries_on_trusted_reopen() {
+fn unavailable_probe_blocks_publication_preserves_edits_and_succeeds_when_fixed() {
     let (_dir, root) = project_dir();
     let root = root.as_path();
     fs::write(root.join("a.py"), "def amount():\n    return 1\n").unwrap();
     setup(root, json!({"probes":[["ket-no-such-probe-executable"]]}));
     fs::write(root.join("a.py"), "def amount():\n    return 2\n").unwrap();
-    ket(root, &["land"]);
-    let mut observer = open(root);
-    wait_until(|| {
-        let status = observer.call_tool("ket_status", &json!({})).unwrap();
-        status["finality"]["p_1_alice"]["reason"]
-            .as_str()
-            .is_some_and(|s| s.contains("Cannot run"))
-    });
-    assert_eq!(
-        observer.finality.records["p_1_alice"].state,
-        FinalityState::Tentative
+    let blocked = invoke(root, &["land", "--unsafe-unsandboxed-witnesses"], true);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("Cannot run") || stderr.contains("ket-no-such-probe-executable"),
+        "{stderr}"
     );
+    let mut observer = open(root);
+    assert_eq!(observer.repo.frontier_id(), "F0");
+    assert!(observer.finality.records.is_empty());
     assert!(observer.excised_patch_ids.is_empty());
-    observer.tests.probes = vec![vec!["python".into(), "-c".into(), "pass".into()]];
+    assert!(fs::read_to_string(root.join("a.py"))
+        .unwrap()
+        .contains("return 2"));
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    observer.tests.probes = vec![vec![py.into(), "-c".into(), "pass".into()]];
     observer.persist_all().unwrap();
-    ket(root, &["status"]);
-    wait_until(|| {
-        let status = observer.call_tool("ket_status", &json!({})).unwrap();
-        status["finality"]["p_1_alice"]["state"] == "settled"
-    });
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+    let settled = open(root);
+    assert_eq!(settled.repo.frontier_id(), "F1");
+    assert_eq!(
+        settled.finality.records["p_2_alice"].state,
+        FinalityState::Settled
+    );
 }
 
 #[test]

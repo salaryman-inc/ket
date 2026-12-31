@@ -945,9 +945,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap_or(false);
                 let client =
                     daemon::active_owner(effective_store.as_deref().unwrap_or(&effective_src))?;
+                let cancel_flag = ket_lang::CancelFlag::new();
+                let cancel_for_signal = cancel_flag.clone();
+                let _ = ctrlc::set_handler(move || {
+                    cancel_for_signal.cancel();
+                });
                 let mut ws =
                     KetWorkspaceServer::new(&effective_src, effective_store, McpProfile::Full)?
-                        .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+                        .with_unsafe_unsandboxed_witnesses(effective_unsandboxed)
+                        .with_verification_cancel_flag(cancel_flag);
                 let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials(
                     &ws,
                     Some(&effective_work_dir),

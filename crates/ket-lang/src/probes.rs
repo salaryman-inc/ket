@@ -1130,14 +1130,236 @@ fn execute_probe_process(
     command: &[String],
     policy: &SandboxPolicy,
 ) -> Result<WitnessExecOutput, String> {
+    if policy.is_cancelled() {
+        return Err("Verification cancelled".to_string());
+    }
     let (program, rest_args) = command.split_first().ok_or("Missing probe command")?;
     let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
     let out = run_sandboxed_witness_with_policy(program, &arg_refs, root, policy)
-        .map_err(|e| format!("Cannot run {program}: {e}"))?;
+        .map_err(|e| format!("Missing or unexecutable runner '{program}': Cannot run {program}: {e}"))?;
+    if out.cancelled {
+        return Err(format!("{program}: Verification cancelled"));
+    }
     if out.timed_out || out.exit_code.is_none() {
         return Err(format!("{program}: {}", out.status_desc));
     }
     Ok(out)
+}
+
+/// Execute a single configured behavioral probe for pre-publication landing verification.
+///
+/// Unlike [`execute_behavioral_probe`], infrastructure errors (timeout, cancellation, missing
+/// runner, or sandbox denial) are converted into explicit failing [`WitnessResult`] entries so
+/// parallel pre-publication verification blocks publication deterministically with full telemetry.
+pub fn execute_behavioral_probe_for_landing(
+    workspace_root: &Path,
+    graph: &SemanticGraph,
+    probe: &BehavioralProbeConfig,
+    base_policy: &SandboxPolicy,
+    fallback_timeout: Duration,
+    cache: Option<&VerificationCache>,
+) -> (WitnessResult, bool) {
+    let probe_policy = probe.sandbox_policy(base_policy, fallback_timeout);
+    if probe_policy.is_cancelled() {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' cancelled before execution",
+                    probe.id
+                )),
+                sandbox: None,
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    let argv = match probe.resolved_command() {
+        Ok(argv) => argv,
+        Err(err) => {
+            return (
+                WitnessResult {
+                    witness_id: format!("probe:{}", probe.id),
+                    description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    passed: false,
+                    error: Some(format!("Behavioral probe '{}' misconfigured: {err}", probe.id)),
+                    sandbox: None,
+                    counterexample: None,
+                },
+                false,
+            );
+        }
+    };
+    let cache_slot =
+        probe_cache_key_if_eligible(cache, probe, &argv, graph, &probe_policy, false);
+    if let (Some(c), Some((key, tier))) = (cache, cache_slot.as_ref()) {
+        if let Some(CachedVerificationPayload::SuiteWitness { result }) = c.get(key, *tier) {
+            return (result, true);
+        }
+    }
+
+    let output = if probe.kind.blood() {
+        match crate::blood::run_probe(graph, &argv, &probe_policy) {
+            Ok(out) => out,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' blocked publication: {err}",
+                            probe.id
+                        )),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
+    } else {
+        let Some((program, rest_args)) = argv.split_first() else {
+            return (
+                WitnessResult {
+                    witness_id: format!("probe:{}", probe.id),
+                    description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    passed: false,
+                    error: Some(format!("Behavioral probe '{}' has empty command", probe.id)),
+                    sandbox: None,
+                    counterexample: None,
+                },
+                false,
+            );
+        };
+        let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
+        match run_sandboxed_witness_with_policy(program, &arg_refs, workspace_root, &probe_policy) {
+            Ok(out) => out,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' runner unavailable (Cannot run {program}: {err})",
+                            probe.id
+                        )),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
+    };
+
+    if output.cancelled {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!("Behavioral probe '{}' cancelled", probe.id)),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    if output.timed_out {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' timed out: {}",
+                    probe.id, output.status_desc
+                )),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    if output.exit_code.is_none() {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' did not complete cleanly: {}",
+                    probe.id, output.status_desc
+                )),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+
+    let (passed, failure) = if probe.kind.blood() {
+        match crate::blood::verdict(&output, &probe.id, &probe.spec_files[0]) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' blocked publication: {err}",
+                            probe.id
+                        )),
+                        sandbox: Some(output.telemetry),
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
+    } else {
+        let json_passed =
+            parse_json_value(&output.stdout).and_then(|v| v.get("passed").and_then(Value::as_bool));
+        (output.success && json_passed != Some(false), None)
+    };
+    let (error, counterexample) = if passed {
+        (None, None)
+    } else {
+        let mut trace = failure
+            .unwrap_or_else(|| parse_counterexample(probe.kind, &output.stdout, &output.stderr));
+        if probe.kind.blood() {
+            trace.runner_kind = probe.kind.as_str().into();
+        }
+        let trace = enrich_trace(trace, probe, graph);
+        let summary = format_counterexample_summary(&probe.id, &trace, &output.status_desc);
+        (Some(summary), Some(trace))
+    };
+
+    let result = WitnessResult {
+        witness_id: format!("probe:{}", probe.id),
+        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+        passed,
+        error,
+        sandbox: Some(output.telemetry),
+        counterexample,
+    };
+
+    if let (Some(c), Some((key, tier))) = (cache, cache_slot.as_ref()) {
+        c.put(
+            key,
+            *tier,
+            CachedVerificationPayload::SuiteWitness {
+                result: result.clone(),
+            },
+        );
+    }
+
+    (result, false)
 }
 
 /// Execute a single configured behavioral probe inside the projected workspace under `policy`.

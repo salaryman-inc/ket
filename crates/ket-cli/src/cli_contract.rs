@@ -907,6 +907,7 @@ fn classify_message(raw: &str) -> ErrorCode {
             "workspace advanced during sync",
             "changed since",
             "predates excision",
+            "concurrent frontier updates",
         ],
     ) {
         return if lower.contains("plan") {
@@ -1037,6 +1038,9 @@ fn classify_message(raw: &str) -> ErrorCode {
             "offline scan failed",
             "derived",
             "resolution rejected",
+            "legacy tentative",
+            "behavioral probe",
+            "verification cancelled",
         ],
     ) {
         return ErrorCode::VerificationFailed;
