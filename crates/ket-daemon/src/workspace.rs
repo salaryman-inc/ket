@@ -3,6 +3,8 @@ mod binding;
 mod bundles;
 pub use bundles::ReviewedOffer;
 mod check;
+mod config_inspect;
+pub use config_inspect::{apply_sandbox_config, lifecycle_policy_from_report};
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
 pub use deps::DependencyConfig;
@@ -184,6 +186,7 @@ impl McpProfile {
                     | "ket_security_response"
                     | "ket_excise_actor"
                     | "ket_metrics"
+                    | "ket_config"
                     | "ket_migration_register"
                     | "ket_migration_verify"
                     | "ket_migration_status"
@@ -1980,6 +1983,7 @@ pub(crate) struct WorkspaceOpenSpec {
     pub(crate) key_home_override: Option<PathBuf>,
     pub(crate) cache_budgets: ket_core::WorkspaceCacheBudgets,
     pub(crate) unsafe_unsandboxed_witnesses: bool,
+    pub(crate) config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     pub(crate) webhook_urls: Vec<String>,
     pub(crate) webhook_secrets: BTreeMap<String, String>,
     pub(crate) webhook_config: WebhookConfig,
@@ -2083,6 +2087,7 @@ pub struct KetWorkspaceServer {
     pub last_phase_timings: ket_core::PhaseTimings,
     pub(crate) search_index: SearchIndexCache,
     cache_budgets: ket_core::WorkspaceCacheBudgets,
+    config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
 }
 
@@ -2215,7 +2220,13 @@ impl KetWorkspaceServer {
         let migrations_rev = migrations_bytes.as_deref().map(bytes_digest);
         timings.revision_us = elapsed_us(rev_start);
 
-        let cache_budgets = ket_core::WorkspaceCacheBudgets::from_env();
+        let effective_cfg =
+            config_inspect::resolve_workspace_config_strict(&store_root, None, &[])?;
+        let cache_budgets = config_inspect::cache_budgets_from_report(&effective_cfg);
+        let initial_unsandboxed = effective_cfg
+            .value("sandbox.allowUnsandboxed")
+            .and_then(ket_core::ConfigValue::as_bool)
+            .unwrap_or_else(unsafe_unsandboxed_env_enabled);
         let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
         search_index.set_budgets(cache_budgets);
         object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
@@ -2580,10 +2591,11 @@ impl KetWorkspaceServer {
             custom_verifier_fingerprint: "custom-verifier-v1".to_string(),
             key_home_override: None,
             key_id: None,
-            unsafe_unsandboxed_witnesses: unsafe_unsandboxed_env_enabled(),
+            unsafe_unsandboxed_witnesses: initial_unsandboxed,
             last_phase_timings: ket_core::PhaseTimings::default(),
             search_index,
             cache_budgets,
+            config_flag_overrides: Vec::new(),
             frontier_snapshot_cache: RefCell::new(ket_core::BoundedArcLru::new(
                 cache_budgets.frontier_snapshot_bytes,
             )),
@@ -6947,6 +6959,32 @@ impl KetWorkspaceServer {
     }
 
     /// Return the active evictable workspace cache byte budgets.
+    /// Record per-invocation CLI/service flag overrides for parity in config inspection.
+    pub fn set_config_flag_overrides(
+        &mut self,
+        overrides: Vec<(String, String, ket_core::ConfigValue)>,
+    ) {
+        self.config_flag_overrides = overrides;
+    }
+
+    /// Inspect effective configuration settings for this workspace without exposing secrets or restricted paths.
+    pub fn inspect_config(
+        &self,
+        action: &str,
+        key: Option<&str>,
+        scope_filter: Option<&str>,
+        lens_dir: Option<&Path>,
+    ) -> Result<Value, String> {
+        config_inspect::inspect_config_json(
+            &self.store_root,
+            lens_dir,
+            &self.config_flag_overrides,
+            action,
+            key,
+            scope_filter,
+        )
+    }
+
     pub const fn cache_budgets(&self) -> ket_core::WorkspaceCacheBudgets {
         self.cache_budgets
     }
@@ -7264,6 +7302,7 @@ impl KetWorkspaceServer {
             key_home_override: self.key_home_override.clone(),
             cache_budgets: self.cache_budgets,
             unsafe_unsandboxed_witnesses: self.unsafe_unsandboxed_witnesses,
+            config_flag_overrides: self.config_flag_overrides.clone(),
             webhook_urls: self
                 .webhook_urls
                 .lock()
@@ -7286,6 +7325,8 @@ impl KetWorkspaceServer {
     /// Re-apply captured runtime configuration after reopening a dormant workspace from disk.
     pub(crate) fn apply_open_spec(&mut self, spec: &WorkspaceOpenSpec) {
         self.unsafe_unsandboxed_witnesses = spec.unsafe_unsandboxed_witnesses;
+        self.config_flag_overrides
+            .clone_from(&spec.config_flag_overrides);
         self.set_cache_budgets(spec.cache_budgets);
         self.webhook_config = spec.webhook_config.clone();
         self.webhook_auto_dispatch = spec.webhook_auto_dispatch;
@@ -7823,6 +7864,7 @@ impl KetWorkspaceServer {
             | "ket_tracks"
             | "ket_track_show"
             | "ket_metrics"
+            | "ket_config"
             | "ket_list_nodes"
             | "ket_migration_status" => {
                 let _lock = self.lock_current()?;
@@ -10979,6 +11021,15 @@ impl KetWorkspaceServer {
                 "verificationCache": self.verification_cache.stats(),
                 "memoryAttribution": self.memory_attribution(),
             })),
+            "ket_config" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                let key = args.get("key").and_then(Value::as_str);
+                let scope_filter = args.get("scope").and_then(Value::as_str);
+                self.inspect_config(action, key, scope_filter, None)
+            }
             "ket_migration_register" => self.tool_migration_register(args),
             "ket_migration_verify" => self.tool_migration_verify(args),
             "ket_migration_status" => self.tool_migration_status(args),

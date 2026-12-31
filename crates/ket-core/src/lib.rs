@@ -1,6 +1,7 @@
 pub mod algebra;
 pub mod binding;
 pub mod cache;
+pub mod config;
 pub mod events;
 pub mod finality;
 pub mod diff;
@@ -28,6 +29,20 @@ pub use binding::{
 pub use cache::{
     parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru, CacheMetricsSnapshot,
     HostedCacheBudgets, TenantBoundedArcLru, WorkspaceCacheBudgets, WorkspaceMemoryReport,
+};
+pub use config::{
+    default_machine_config_path, default_user_settings_path, default_value as config_default_value,
+    effective_values_map, find_descriptor as find_config_descriptor, format_byte_size,
+    is_forbidden_secret_key, load_all_layers, load_settings_file, looks_like_restricted_path,
+    parse_json_value as parse_config_json_value, parse_str_value as parse_config_str_value,
+    parse_strict_bool, resolve_config, resolve_config_strict, resolve_config_strict_with,
+    resolve_config_with, resolve_layers, resolve_layers_strict, sanitize_config_value,
+    sanitize_diagnostic_message, sanitize_display_string, save_settings_file,
+    set_scoped_config_with, unknown_key_diagnostic, unset_scoped_config_with, ActiveConstraint,
+    ConfigPaths, ConfigScope, ConfigValue, ConfigViolation, ConstraintRule, EffectiveConfigReport,
+    LayerStatus, LayerTrace, LoadedLayers, PolicyAuthority, ScopeEntry, SettingDescriptor,
+    SettingExplanation, ValueKind, CATALOG as CONFIG_CATALOG, CONFIG_FILE_SCHEMA_VERSION,
+    REDACTED_RESTRICTED_PATH_MARKER,
 };
 pub use tracks::{
     proposal_patch_ids_digest, validate_track_name, ComposedProposalResult,
