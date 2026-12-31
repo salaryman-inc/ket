@@ -105,6 +105,26 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 target/release/ket bench --suite history --edits 20,100,1000 --out target/history-bench --check-regressions
 ```
 
+## Suite Change-Set Signing (`#388`)
+
+[Change-set signing savings study and `#387` alignment notes](docs/change-set-signing-benchmark.md) and [change-set signing harness docs](benchmarks/change-set-signing/README.md) compare identical retained histories under current per-patch `ML-DSA-87` signing vs `#387` (`ket-change-set-v1`, `d6848f3`) single-author signed change sets — accounting for Base64 wire/JSONL vs compacted raw-signature `KETL2` storage — across `1, 5, 10, 20, 100` patch landings, five separate agent workflows (`pure-mcp-batched`, `pure-mcp-fine-grained`, `filesystem-lens`, `mixed-agent-handoff`, `review-correction`), and `standalone`/`foreground_mcp`/`service` execution modes with `#402` evidence reuse isolated independently and `benchmarks/resources/v1.json` preserved untouched:
+
+```sh
+# Fast deterministic PR CI accounting and invariant checks
+python3 -B -m unittest discover -s benchmarks/change-set-signing
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 TMPDIR=/var/tmp \
+  cargo test --locked -p ket-cli --test bench_change_set_signing
+
+# Manual / nightly isolated release run (idle host, pinned workers)
+python3 -B benchmarks/change-set-signing/run.py \
+  --ket-bin target/release/ket \
+  --patch-counts 1,5,10,20,100 \
+  --landings 10 \
+  --workflow-rounds 5 \
+  --require-release-pinned \
+  --out target/bench-388-release
+```
+
 ## Suite Cache Memory (Bounded Workspace Caches & Concurrent Churn, `#349`)
 
 [Workspace cache bounds and concurrent memory benchmark study](docs/cache-bounds-and-memory-benchmark.md) and [cache-memory runner docs](benchmarks/cache-memory/README.md) measure baseline-vs-evictable cache attribution, separate main-process vs language-worker RSS, peak/idle RSS vs live attributed allocations, warm search latency (`< 1 ms` median goal), and multi-workspace concurrent hot/cold churn plateaus across configurable byte budgets (`KET_WORKSPACE_CACHE_BUDGET_BYTES` / `--cache-budget-bytes`) on pinned release workers (`rust-lang/rust`, `elastic/kibana`, `rs0`, `ts0`):
