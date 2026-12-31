@@ -144,10 +144,16 @@ pub enum RemoteSignRequest {
         timestamp: u64,
         nonce: String,
     },
-    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest for remote push.
-    SyncHead { manifest: String },
-    /// Sign an algebraically reconciled [`CausalPatch`] during a diverged remote pull.
-    ReconciledPatch { patch: Box<CausalPatch> },
+    /// Sign a `ket-sync-v1:<manifest>` `SyncHead` digest for remote push with full manifest
+    /// and sync provenance context for client-side verification.
+    SyncHead {
+        context: Box<crate::remote::SyncHeadSignContext>,
+    },
+    /// Sign an algebraically reconciled [`CausalPatch`] during a diverged remote pull,
+    /// bound to the source local patch and verified remote snapshot.
+    ReconciledPatch {
+        context: Box<crate::remote::ReconciledPatchSignContext>,
+    },
 }
 
 /// Signed ML-DSA-87 signature returned by the CLI's ephemeral [`DaemonSignerCallback`].
