@@ -236,8 +236,14 @@ impl Session {
         {
             return Ok(old);
         }
+        let t_spawn = Instant::now();
         let (scratch, staged_entry, program, args) = adapter.stage()?;
         let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
+        ket_core::startup_profile_span(
+            "worker.spawn",
+            t_spawn,
+            &format!("lang={}", adapter.pin.id),
+        );
         #[cfg(target_os = "linux")]
         let staged_launch = (std::path::Path::new(&program) == staged_entry.as_path()).then_some(
             StagedLaunch {
