@@ -10,19 +10,24 @@
 //!   diagnostics.
 //! - [`auth`]: Mutual authentication using established primitives (`ring::hmac` HMAC-SHA256,
 //!   `ring::hkdf` HKDF-SHA256, `ket_crypto::ActorKeyPair` ML-DSA-87, `rand_core::OsRng`),
-//!   lock-verified endpoint descriptors, and bounded anti-replay windows.
+//!   session caller pinning, lock-verified endpoint descriptors, and bounded anti-replay windows.
 //! - [`routing`]: Canonical store identity, caller/store request envelope binding, and strict
 //!   private-key boundary guards preserving client-side signing.
-//! - [`agent_auth`]: Independent per-agent short-lived certificate, ML-DSA-87 proof-of-possession,
-//!   workspace scope, and live revocation checks backed directly by [`crate::KetWorkspaceServer`].
+//! - [`agent_auth`]: Server-side [`ServerOperationPolicy`], separate human ML-DSA-87 `PoP`
+//!   authentication, and independent per-agent short-lived certificate, `PoP`, workspace scope,
+//!   and live revocation checks backed directly by [`crate::KetWorkspaceServer`].
 //! - [`receipts`]: Durable idempotence and uncertain-outcome reconciliation receipts integrated
-//!   with `#405`'s commit journal (`inspect_submission`, `SubmissionState`, `ket.operationId`).
+//!   with `#405`'s commit journal (`inspect_submission`, `SubmissionState`, `ket.operationId`),
+//!   blocking concurrent duplicate `InFlight` execution and requiring journal reconciliation
+//!   after crashes.
 //! - [`cursor`]: Store-, epoch-, actor-, and scope-bound subscription cursors with graceful
 //!   `#409` upgrade rollover reset planning.
 //! - [`fencing`]: Exclusive backend ownership selection (zero silent fallback when enabled),
 //!   monotonic handoff fencing, competing-owner detection, and bounded readiness waits.
 //! - [`transport`]: Reusable loopback Axum server and `ureq` client primitives implementing the
-//!   complete protocol for `#408` integration.
+//!   complete protocol with full store-binding resolution, server-side policy enforcement,
+//!   mandatory caller credentials on dispatch/reconcile/resume, and bounded in-flight mutation
+//!   drain fencing for `#408` integration.
 
 pub mod agent_auth;
 pub mod auth;
@@ -35,7 +40,8 @@ pub mod transport;
 
 pub use agent_auth::{
     AgentAccessRequest, AgentAuthorizer, AgentCredentialPresentation, AgentOperation,
-    VerifiedAgentAuthority,
+    CallerCredential, HumanProofOfPossession, ServerOperationPolicy, VerifiedAgentAuthority,
+    VerifiedCallerAuthority, VerifiedHumanAuthority,
 };
 pub use auth::{
     accept_handshake, build_handshake_request, discover_service_descriptor,
@@ -66,8 +72,8 @@ pub use protocol::{
     SERVICE_IPC_PROTOCOL_V1,
 };
 pub use receipts::{
-    compute_payload_digest_sha512, DurableReceiptStore, MutationReceipt, MutationReceiptStatus,
-    ReceiptLookupKey, ReconciliationOutcome, DEFAULT_MAX_RETAINED_RECEIPTS,
+    compute_payload_digest_sha512, BeginMutationDecision, DurableReceiptStore, MutationReceipt,
+    MutationReceiptStatus, ReceiptLookupKey, ReconciliationOutcome, DEFAULT_MAX_RETAINED_RECEIPTS,
     DEFAULT_RECEIPT_LOCK_TIMEOUT_MS, DEFAULT_RECEIPT_TTL_SECS, RECEIPT_SCHEMA_VERSION,
 };
 pub use routing::{
@@ -76,7 +82,7 @@ pub use routing::{
 };
 pub use transport::{
     connect_or_select_backend, AuthenticatedDispatchEnvelope, AuthenticatedRequestContext,
-    ReconcileReceiptRequest, ResumeSubscriptionRequest, ResumeSubscriptionResponse,
+    DrainOutcome, ReconcileReceiptRequest, ResumeSubscriptionRequest, ResumeSubscriptionResponse,
     SelectedBackendClient, ServiceHealthResponse, ServiceIpcClient, ServiceIpcHandler,
     ServiceIpcServer,
 };

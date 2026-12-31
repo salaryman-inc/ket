@@ -194,20 +194,20 @@ impl From<&CanonicalStoreIdentity> for StoreRequestBinding {
 }
 
 /// Caller identity metadata bound to an authenticated IPC session.
+///
+/// Both `client_id` and `caller_id` are pinned to the session established during mutual
+/// handshake; authorization is never controlled by client-supplied flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallerBinding {
-    /// Actor or caller identity making the request.
+    /// Actor or caller identity making the request (must match pinned session `caller_id`).
     pub caller_id: String,
     /// Session client identifier authenticated during the mutual handshake.
     pub client_id: String,
-    /// Whether this request requires independent scoped agent credential verification.
-    #[serde(default)]
-    pub requires_agent_credential: bool,
 }
 
 impl CallerBinding {
-    /// Validate caller identity fields and ensure consistency with `session`.
+    /// Validate caller identity fields and ensure strict pinning against `session`.
     pub fn verify_against_session(&self, session: &AuthenticatedSession) -> WorkspaceResult<()> {
         validate_caller_id(&self.caller_id)?;
         validate_caller_id(&self.client_id)?;
@@ -222,12 +222,26 @@ impl CallerBinding {
                 "authenticatedClientId": session.client_id,
             })));
         }
+        if self.caller_id != session.caller_id {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Caller relabeling blocked: request callerId '{}' does not match session-pinned callerId '{}'",
+                self.caller_id, session.caller_id
+            ))
+            .with_details(json!({
+                "kind": "caller_relabeling_blocked",
+                "claimedCallerId": self.caller_id,
+                "sessionCallerId": session.caller_id,
+            })));
+        }
         Ok(())
     }
 }
 
 /// Generic multiplexed service request envelope binding protocol, fencing epoch,
 /// durable request ID, canonical store identity, caller identity, and operation payload.
+///
+/// Mutation classification and authorization requirements are always derived server-side from
+/// the resolved store, `operation`, and `payload` rather than client-declared flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoundServiceRequest<T> {
@@ -237,18 +251,15 @@ pub struct BoundServiceRequest<T> {
     pub service_epoch: u64,
     /// Durable request / operation ID used for reconciliation and idempotence.
     pub request_id: String,
-    /// Logical operation name (for example `"lens.land"`, `"workspace.status"`).
+    /// Logical operation name classified server-side (unknown operations fail closed).
     pub operation: String,
     /// Canonical store target binding.
     pub store: StoreRequestBinding,
-    /// Bound caller identity.
+    /// Bound caller identity pinned to the authenticated session.
     pub caller: CallerBinding,
     /// Optional optimistic frontier precondition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_frontier: Option<FrontierId>,
-    /// Whether this request mutates workspace state (subject to upgrade/disable drain fencing).
-    #[serde(default)]
-    pub mutates_state: bool,
     /// Operation-specific payload (must never contain private key material).
     pub payload: T,
 }
