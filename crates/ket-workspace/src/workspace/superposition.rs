@@ -215,7 +215,7 @@ pub(crate) fn serialize_raw_superpositions(
 
 /// Render active superpositions for MCP responses (compact rendered view by default, or
 /// ACL-filtered raw AST nodes when `raw` is `true`).
-pub(crate) fn format_superpositions_for_mcp(
+pub fn format_superpositions_for_mcp(
     superpositions: &[SuperpositionNode],
     graph: &SemanticGraph,
     policy: Option<&CapabilityPolicy>,
@@ -275,7 +275,7 @@ impl KetWorkspaceServer {
         Ok(())
     }
 
-    pub(crate) fn escalate_closed_session(
+    pub fn escalate_closed_session(
         &mut self,
         owned: &BTreeSet<String>,
     ) -> Result<(), String> {
@@ -426,7 +426,7 @@ impl KetWorkspaceServer {
         changed
     }
 
-    pub(crate) fn escalation_bundle(&self, sup: &SuperpositionNode) -> Option<Value> {
+    pub fn escalation_bundle(&self, sup: &SuperpositionNode) -> Option<Value> {
         let mut bundle =
             render_superposition(sup, &self.repo.graph, None, None, Some(&self.finality))?;
         if bundle["redacted"] != true {
@@ -465,7 +465,7 @@ impl KetWorkspaceServer {
     }
 }
 
-pub(crate) fn add_ownership(out: &mut Value, sup: &SuperpositionNode) {
+pub fn add_ownership(out: &mut Value, sup: &SuperpositionNode) {
     if let Some(state) = &sup.resolution {
         if let (Some(obj), Value::Object(fields)) = (out.as_object_mut(), json!(state)) {
             obj.extend(fields);

@@ -259,11 +259,11 @@ pub(crate) fn effective_file_path_meta(meta: &SemanticNodeMeta) -> Option<String
 
 /// Derive the canonical workspace-relative file path for `node`, falling back to its module
 /// projection path when `file_path` is unset on a code node.
-pub(crate) fn effective_file_path(node: &SemanticNode) -> Option<String> {
+pub fn effective_file_path(node: &SemanticNode) -> Option<String> {
     ket_core::effective_file_path_for_node(node)
 }
 
-pub(crate) const fn node_kind_str(kind: &NodeKind) -> &'static str {
+pub const fn node_kind_str(kind: &NodeKind) -> &'static str {
     match kind {
         NodeKind::Function => "function",
         NodeKind::Type => "type",
@@ -644,7 +644,7 @@ fn parse_cursor(args: &Value) -> Result<Option<usize>, String> {
 
 /// Returns `true` when `args` requests filtered, paginated, or summary-only `ket_explore` output
 /// that can be computed directly from the graph without materializing a full `ket_status` payload.
-pub(crate) fn has_explore_options(args: &Value) -> bool {
+pub fn has_explore_options(args: &Value) -> bool {
     let has_str = |k: &str| args[k].as_str().map(str::trim).is_some_and(|s| !s.is_empty());
     has_str("module")
         || has_str("file")
@@ -656,17 +656,18 @@ pub(crate) fn has_explore_options(args: &Value) -> bool {
 }
 
 /// Borrowed workspace state for direct filtered or summary-only `ket_explore` evaluation.
-pub(crate) struct DirectExploreInput<'a> {
-    pub(crate) frontier: &'a str,
-    pub(crate) graph: &'a SemanticGraph,
-    pub(crate) pending_patch_ids: &'a [String],
-    pub(crate) quarantined_patch_count: usize,
-    pub(crate) active_superpositions: &'a [SuperpositionNode],
-    pub(crate) active_causal_conflicts: &'a [CausalConflict],
-    pub(crate) finality: &'a FinalityController,
-    pub(crate) registered_witnesses: RegisteredWitnesses<'a>,
-    pub(crate) discovered_witnesses: Option<&'a DiscoveredWitnessIndex>,
-    pub(crate) secret_audit_filtered: bool,
+#[derive(Debug)]
+pub struct DirectExploreInput<'a> {
+    pub frontier: &'a str,
+    pub graph: &'a SemanticGraph,
+    pub pending_patch_ids: &'a [String],
+    pub quarantined_patch_count: usize,
+    pub active_superpositions: &'a [SuperpositionNode],
+    pub active_causal_conflicts: &'a [CausalConflict],
+    pub finality: &'a FinalityController,
+    pub registered_witnesses: RegisteredWitnesses<'a>,
+    pub discovered_witnesses: Option<&'a DiscoveredWitnessIndex>,
+    pub secret_audit_filtered: bool,
 }
 
 fn causal_conflict_allowed(
@@ -743,7 +744,7 @@ fn collect_filtered_node_metas(
 
 /// Build filtered, paginated, or `summaryOnly` `ket_explore` output directly from the graph and
 /// factored witness index without materializing all nodes or decoding heavy node bodies.
-pub(crate) fn build_explore_direct(
+pub fn build_explore_direct(
     input: &DirectExploreInput<'_>,
     policy: Option<&CapabilityPolicy>,
     args: &Value,
@@ -1004,11 +1005,12 @@ pub(crate) fn build_explore_direct(
     Ok(out)
 }
 
-/// Build the `ket_explore` response from a base status payload and graph, applying read
-/// capabilities, optional filters (`module`, `file`, `kind`, `query`), deterministic pagination
-/// (`limit`, `cursor`), and `summaryOnly` compaction while staying backwards compatible when
-/// called with no filter arguments.
-pub(crate) fn build_explore_response(
+/// Build the `ket_explore` response from a base status payload and graph.
+///
+/// Applies read capabilities, optional filters (`module`, `file`, `kind`, `query`),
+/// deterministic pagination (`limit`, `cursor`), and `summaryOnly` compaction while staying
+/// backwards compatible when called with no filter arguments.
+pub fn build_explore_response(
     raw_status: &Value,
     graph: &SemanticGraph,
     active_superpositions_source: &[SuperpositionNode],
@@ -1605,10 +1607,11 @@ pub(crate) fn collect_code_context_lines(
     (matched_line_numbers, context_lines)
 }
 
-/// Execute `ket_search` using an optional [`super::search_index::SearchIndexCache`] for
-/// indexed candidate lookup, falling back to direct execution for graph queries (`callersOf` /
-/// `calleesOf`) and pinned historical snapshots.
-pub(crate) fn execute_search_with_index<'a, S, M>(
+/// Execute `ket_search` using an optional [`super::search_index::SearchIndexCache`].
+///
+/// Uses indexed candidate lookup and falls back to direct execution for graph queries
+/// (`callersOf` / `calleesOf`) and pinned historical snapshots.
+pub fn execute_search_with_index<'a, S, M>(
     live_graph: &'a SemanticGraph,
     live_frontier: &'a str,
     policy: Option<&CapabilityPolicy>,

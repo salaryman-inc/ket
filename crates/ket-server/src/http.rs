@@ -33,7 +33,7 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
     ShortLivedCert,
 };
-use ket_daemon::remote::{MissingChunksRequest, SyncPushRequest};
+use ket_workspace::remote::{MissingChunksRequest, SyncPushRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1690,7 +1690,7 @@ async fn sync_pack(
 ) -> Response {
     let app = state.clone();
     match run_blocking(&state, move || {
-        use ket_daemon::remote::pack;
+        use ket_workspace::remote::pack;
         let caller = authenticate_repo(&app, &org, &repo, &method, &uri, &headers, &body, true)?;
         let manager = &app.manager;
         let s3 = manager
@@ -2544,7 +2544,7 @@ async fn dependency_inventory(
     uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Query(query): Query<ket_daemon::range::inventory::Query>,
+    Query(query): Query<ket_workspace::range::inventory::Query>,
 ) -> Response {
     let state_clone = state.clone();
     let mut response = match run_blocking(&state, move || {
@@ -3223,7 +3223,7 @@ async fn advisory_leases(
 ) -> Response {
     let app = state.clone();
     match run_blocking(&state, move || {
-        let request: ket_daemon::advisory::Request = parse_json_body(&body)?;
+        let request: ket_workspace::advisory::Request = parse_json_body(&body)?;
         let caller = authenticate_repo(
             &app,
             &org,
