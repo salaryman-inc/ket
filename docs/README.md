@@ -37,6 +37,7 @@ Every design document below describes **how Ket actually works today** (honestly
 If you want command-by-command usage instructions rather than architecture explanations, see the root guides:
 
 - [Quick start & CLI overview](../README.md)
+- [CLI Contract: Non-Interactive Behavior, Structured Output, Safety & Errors](cli-contract.md)
 - [Keys, certificates, capabilities, and delegation](../ACCESS.md)
 - [Connecting coding agents via MCP & `ket agent-proxy`](../AGENTS-MCP.md)
 - [Resumable scoped agent subscriptions (`ket_changes`, event cursors vs Frontiers)](resumable-subscriptions.md)

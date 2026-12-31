@@ -254,7 +254,8 @@ pub(super) fn inspect(
             }
         }
     }
-    if !emit_json {
+    let quiet = crate::cli_contract::is_quiet();
+    if !emit_json && !quiet {
         if excision_warning {
             println!("Working base predates excision. Run 'ket sync' to refresh it.");
         }
@@ -527,7 +528,7 @@ pub(super) fn inspect(
         );
         return Ok(());
     }
-    if !diff {
+    if !diff && !quiet {
         for lease in ket_daemon::advisory::cached(&ws.store_root) {
             println!(
                 "Advisory lease {} by {} until {} UTC (Unix)",
@@ -535,14 +536,18 @@ pub(super) fn inspect(
             );
         }
     }
-    for (line, _) in summary_entries {
-        println!("{line}");
+    if !quiet {
+        for (line, _) in summary_entries {
+            println!("{line}");
+        }
     }
-    if changed == 0 && target.is_none() {
+    if changed == 0 && target.is_none() && !quiet {
         println!("Working tree clean");
     }
     for p in &ws.repo.pending_patches {
-        println!("Pending {} by {}: {}", p.id, p.author, p.intent);
+        if !quiet {
+            println!("Pending {} by {}: {}", p.id, p.author, p.intent);
+        }
     }
     for conflict in &ws.repo.active_causal_conflicts {
         println!(
@@ -563,13 +568,15 @@ pub(super) fn inspect(
     for rec in ws.finality.records.values() {
         match rec.state {
             ket_core::FinalityState::Tentative => {
-                println!(
-                    "Finality {} [tentative]{}",
-                    rec.patch_id,
-                    rec.reason
-                        .as_deref()
-                        .map_or_default(|r| format!(": {r}"))
-                );
+                if !quiet {
+                    println!(
+                        "Finality {} [tentative]{}",
+                        rec.patch_id,
+                        rec.reason
+                            .as_deref()
+                            .map_or_default(|r| format!(": {r}"))
+                    );
+                }
             }
             ket_core::FinalityState::RolledBack => {
                 println!(
@@ -610,8 +617,10 @@ pub(super) fn inspect(
                 }
             }
             ket_core::FinalityState::Excised => {
-                if let Some(ref reason) = rec.reason {
-                    println!("Finality {} [excised]: {reason}", rec.patch_id);
+                if !quiet {
+                    if let Some(ref reason) = rec.reason {
+                        println!("Finality {} [excised]: {reason}", rec.patch_id);
+                    }
                 }
             }
             ket_core::FinalityState::Settled => {}
@@ -622,6 +631,22 @@ pub(super) fn inspect(
             println!(
                 "Secret {} ({} / {}) [{}]: {}",
                 item.key_name, item.scope_id, item.env_name, item.status, item.reason
+            );
+        }
+    }
+    if !diff && !quiet {
+        if !ws.repo.active_superpositions.is_empty() {
+            println!(
+                "Next: run `ket diff` to inspect variants, then `ket resolve <target> --from-lens` or `--take <N>`."
+            );
+        } else if changed > 0 {
+            println!(
+                "Next: run `ket diff` to inspect changes, `ket check` to verify, or `ket land -m \"<summary>\"` to land."
+            );
+        } else if m.base_frontier != ws.repo.frontier_id() {
+            println!(
+                "Next: run `ket sync` to update working files to {}.",
+                ws.repo.frontier_id()
             );
         }
     }

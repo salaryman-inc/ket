@@ -53,9 +53,6 @@ pub(super) enum MigrationAction {
     Status {
         /// Optional single node ID or `module::name` symbol
         source: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Perform bottom-up safe cutover once equivalence and dependency prerequisites hold
     Cutover {
@@ -221,10 +218,10 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 }
                 Ok(())
             }
-            MigrationAction::Status { source, json } => {
+            MigrationAction::Status { source } => {
                 let mut ws = open_workspace(store, unsafe_unsandboxed_env_enabled())?;
                 let payload = ws.migration_status(source.as_deref())?;
-                if json {
+                if crate::cli_contract::is_json() {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
