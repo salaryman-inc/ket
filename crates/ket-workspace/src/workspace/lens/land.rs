@@ -291,15 +291,26 @@ impl VerificationFailureDetail {
         }
     }
 
-    /// Render a human-readable summary of type errors, failed witnesses, and sandbox details.
+    /// Render a human-readable summary of type errors, failed witnesses, counterexamples, and sandbox details.
     pub fn format_lines(&self) -> Vec<String> {
         let mut errors = self.type_errors.clone();
         for check in self.witness_results.iter().filter(|w| !w.passed) {
-            errors.push(format!(
+            let mut line = format!(
                 "{}: {}",
                 check.witness_id,
                 check.error.as_deref().unwrap_or("failed")
-            ));
+            );
+            if let Some(ref ce) = check.counterexample {
+                if let Some(ref prop) = ce.property_name {
+                    let _ = write!(line, " [property: {prop}]");
+                }
+                if let Some(ref input) = ce.minimal_input {
+                    if !line.contains(input) {
+                        let _ = write!(line, " [input: {input}]");
+                    }
+                }
+            }
+            errors.push(line);
         }
         if errors.is_empty() {
             if let Some(ref detail) = self.detail {
@@ -2967,6 +2978,10 @@ pub fn land_human_lens_with_transport(
         generate_operation_id("lensop")?
     };
 
+    if transport.is_none() {
+        server.ensure_legacy_tentative_resolved_before_land()?;
+    }
+
     let _submission = if let Some(lock_name) =
         transport.and_then(crate::engine::WorkspaceSubmissionTransport::submission_lock_name)
     {
@@ -3212,6 +3227,7 @@ pub fn land_human_lens_with_transport(
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
 
                 let mut already_committed = false;
+                let mut saved_disk_rev = None;
                 let job = server.prepare_speculative_lens_locked_with_options(
                     &patch,
                     cert.as_ref(),
@@ -3270,6 +3286,7 @@ pub fn land_human_lens_with_transport(
                                 retry_needed = true;
                                 break;
                             }
+                            saved_disk_rev = server.disk_revision.get();
                             server.disk_revision.set(None);
                             server.with_preverified_results(preverified.results, |ws| {
                                 ws.submit_lens_patch_with_evidence(
@@ -3281,10 +3298,11 @@ pub fn land_human_lens_with_transport(
                         }
                     }
                 } else {
+                    saved_disk_rev = server.disk_revision.get();
                     server.disk_revision.set(None);
                     server.submit_lens_patch_with_evidence(patch, cert.as_ref(), options.fresh)
                 };
-                if !already_committed
+                let should_persist = !already_committed
                     && matches!(
                         &submitted,
                         Ok((outcome, _)) if !matches!(
@@ -3294,8 +3312,8 @@ pub fn land_human_lens_with_transport(
                                 | LensPatchOutcome::CausalConflict { .. }
                                 | LensPatchOutcome::StructuralConflict { .. }
                         )
-                    )
-                {
+                    );
+                if should_persist {
                     let job = server.reconcile(false)?;
                     server.persist_metadata()?;
                     server.persist_checkpoint()?;
@@ -3304,10 +3322,17 @@ pub fn land_human_lens_with_transport(
                         server.run_decisions(job)?;
                         lock = server.lock_current()?;
                     }
+                } else if !already_committed {
+                    if let (Some(rev), Ok(_)) = (saved_disk_rev, &submitted) {
+                        server.disk_revision.set(Some(rev));
+                    }
+                    server.clear_staged_webhooks();
+                    if matches!(&submitted, Ok((LensPatchOutcome::VerificationFailed { .. }, _))) {
+                        server.persist_metadata()?;
+                    }
                 }
                 submitted
             };
-
             match result {
                 Ok((mut outcome, batch_evidence)) => {
                     if let Some(ev) = batch_evidence {

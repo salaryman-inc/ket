@@ -838,7 +838,31 @@ impl Snapshot {
         policy: Option<&ket_crypto::CapabilityPolicy>,
         args: &Value,
     ) -> Result<Value, String> {
-        self.with_status_input(|input| build_status_response(input, policy, args))
+        let mut status = self.with_status_input(|input| build_status_response(input, policy, args))?;
+        if policy.is_none() {
+            self.append_blocked_counterexamples(&mut status);
+        }
+        Ok(status)
+    }
+
+    fn append_blocked_counterexamples(&self, status: &mut Value) {
+        let Some(counterexamples) = status["counterexamples"].as_object_mut() else {
+            return;
+        };
+        if let Ok(raw) = std::fs::read(self.store_root.join(".ket/recovery/blocked-landings.json")) {
+            if let Ok(blocked) =
+                serde_json::from_slice::<Vec<crate::workspace::BlockedLandingRecord>>(&raw)
+            {
+                for rec in blocked {
+                    if self.finality.records.contains_key(&rec.patch_id) {
+                        continue;
+                    }
+                    if let Some(ce) = rec.counterexamples.into_iter().next() {
+                        counterexamples.entry(rec.patch_id).or_insert_with(|| json!(ce));
+                    }
+                }
+            }
+        }
     }
 
     fn explore_unfiltered(
@@ -2910,6 +2934,12 @@ impl Dispatcher {
         match prepared {
             PreparedCheck::Immediate(val) => Ok((val, timings)),
             PreparedCheck::NeedsVerification(job) => {
+                let job = match cancel.as_ref() {
+                    Some(flag) => {
+                        job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag)))
+                    }
+                    None => *job,
+                };
                 let ver_start = Instant::now();
                 let res = tokio::task::spawn_blocking(move || job.execute())
                     .await
@@ -3342,7 +3372,12 @@ impl Dispatcher {
                         return Ok((None, ws.repo.frontier_id()));
                     }
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens_with_lock(lock, patch_for_commit, cert_for_commit.as_ref(), fresh)
+                        ws.land_signed_lens_with_lock(
+                            lock,
+                            patch_for_commit,
+                            cert_for_commit.as_ref(),
+                            fresh,
+                        )
                     });
                     let _lock = ws.lock_current()?;
                     let frontier = ws.repo.frontier_id();
@@ -3468,6 +3503,10 @@ impl Dispatcher {
                 return Ok((resp, timings));
             };
 
+            let job = match cancel.as_ref() {
+                Some(flag) => job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag))),
+                None => job,
+            };
             let ver_start = Instant::now();
             let preverified = tokio::task::spawn_blocking(move || job.execute())
                 .await

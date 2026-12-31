@@ -102,6 +102,7 @@ pub use ket_workspace::{
     WorkspaceHistoryApi, WorkspaceOpenCounts, WorkspaceReconciliationApi,
     WorkspaceSubmissionTransport, WorkspaceTransactionApi, WorkspaceVerificationApi,
     DEFAULT_COMMIT_INITIAL_BACKOFF_MS, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    BlockedLandingRecord,
     DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, DEFAULT_GC_GRACE_SECS,
     DEFAULT_MAX_DELTA_CHAIN_LEN, DEFAULT_MAX_LENS_READ_ENTRIES,
     WorkspaceError, WorkspaceErrorCategory, WorkspaceErrorCode, WorkspaceResult,

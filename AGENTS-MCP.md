@@ -84,9 +84,9 @@ The proxy requests a preparation including the binding graph. It runs the langua
 
 To force strict serialized execution for hosts that require FIFO responses, pass `--serialized` (equivalent to `--max-concurrent-reads 1`) or set `KET_PROXY_SERIALIZED=1` in the MCP server environment. See [Authenticated MCP Latency & Concurrency Study](docs/mcp-latency-benchmark.md) for release-mode throughput and tail latency by concurrency level.
 
-## Waiting for behavioral verification
+## Behavioral verification and finality
 
-When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, a successful `ket_land` can return `status: "collapsed"` with `finality.state: "tentative"`. Subscribe to `ket://status` before landing. Read it after the response and again on each update. Look up the returned patch ID in `finality`. A `settled` entry passed verification. An `excised` entry has been removed from the active graph, so refresh the affected nodes before continuing. If a worker cannot run, the record stays tentative and its reason describes the problem.
+When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, `ket_land` runs all required checks and configured behavioral probes in isolation **before** advancing the authoritative Frontier, revalidating both the candidate and actor authority at commit. A successful `ket_land` returns `status: "collapsed"` with `finality.state: "settled"` immediately across standalone, MCP, and daemon/service modes. If any probe fails, times out, is cancelled, or has a missing/untrusted runner, publication is blocked (`ok: false`), the Frontier does not advance, other readers never observe the candidate, and the response reports the exact reason and any parsed counterexample trace (which can be pinned via `ket_pin_counterexample`). Workspaces upgraded from older Ket versions resolve legacy `tentative` records safely on open before permitting new landings; independent asynchronous hosted proposal verification gates continue to report progress on `ket://status` and `proposal.verification` events.
 
 ## Resources and subscriptions
 

@@ -3,7 +3,7 @@ mod binding;
 pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod candidate;
-pub use candidate::{CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
+pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
 mod check;
 pub mod commit;
 pub use commit::{
@@ -1533,7 +1533,7 @@ fn compute_sandbox_policy(
     )
 }
 
-pub type PreverifiedKey = (String, String, Vec<String>, Vec<String>);
+pub type PreverifiedKey = (String, String, Vec<String>, Vec<String>, Option<String>);
 pub type PreverifiedResults = BTreeMap<PreverifiedKey, VerificationResult>;
 
 fn preverified_key(
@@ -1541,12 +1541,33 @@ fn preverified_key(
     graph: &SemanticGraph,
     witnesses: &[Witness],
     patches: &[CausalPatch],
+    target_track: Option<&str>,
 ) -> PreverifiedKey {
+    let witness_digests = witnesses
+        .iter()
+        .map(|w| {
+            let mut h = Sha512::new();
+            h.update(w.id.as_bytes());
+            h.update([0]);
+            h.update(w.code.as_bytes());
+            h.update([0]);
+            for tid in &w.target_nodes {
+                h.update(tid.as_bytes());
+                h.update([0]);
+            }
+            hex::encode(h.finalize())
+        })
+        .collect();
+    let patch_digests = patches
+        .iter()
+        .map(|p| patch_digest_sha512(p).unwrap_or_else(|_| p.id.clone()))
+        .collect();
     (
         repo.graph.merkle_root_hex(),
         graph.merkle_root_hex(),
-        witnesses.iter().map(|w| w.id.clone()).collect(),
-        patches.iter().map(|p| p.id.clone()).collect(),
+        witness_digests,
+        patch_digests,
+        target_track.map(str::to_owned),
     )
 }
 
@@ -1568,6 +1589,7 @@ pub(crate) struct DetachedVerifier {
     unsafe_unsandboxed: bool,
     sandbox_caps: EffectiveSandboxCaps,
     bypass_cache: bool,
+    cancel: Option<ket_lang::CancelFlag>,
     injected_secrets: BTreeMap<String, String>,
     redaction: RedactionRegistry,
 }
@@ -1592,6 +1614,7 @@ impl DetachedVerifier {
             unsafe_unsandboxed: self.unsafe_unsandboxed,
             sandbox_caps: self.sandbox_caps,
             bypass_cache: self.bypass_cache,
+            cancel: self.cancel.as_ref(),
             injected_secrets: Some(&self.injected_secrets),
             redaction: Some(&self.redaction),
         }
@@ -1665,6 +1688,14 @@ pub struct DetachedOnDemandCheckJob {
 }
 
 impl DetachedCheckJob {
+    pub fn with_cancel(mut self, cancel: ket_lang::CancelFlag) -> Self {
+        match &mut self {
+            Self::Edit(job) => job.verifier.cancel = Some(cancel),
+            Self::OnDemand(job) => job.verifier.cancel = Some(cancel),
+        }
+        self
+    }
+
     pub fn execute(self) -> Value {
         let mut out = match self {
             Self::Edit(job) => job.execute(),
@@ -1802,6 +1833,11 @@ impl DetachedOnDemandCheckJob {
 #[derive(Debug)]
 pub struct SpeculativeSolveJob {
     pub snapshot: SnapshotToken,
+    pub base_merkle_root: String,
+    pub tests_fingerprint: String,
+    pub unsafe_unsandboxed: bool,
+    pub sandbox_caps: EffectiveSandboxCaps,
+    pub target_track: Option<String>,
     verifier: DetachedVerifier,
     repo: KetRepo,
 }
@@ -1809,23 +1845,37 @@ pub struct SpeculativeSolveJob {
 #[derive(Debug)]
 pub struct PreverifiedSolve {
     pub snapshot: SnapshotToken,
+    pub base_merkle_root: String,
+    pub tests_fingerprint: String,
+    pub unsafe_unsandboxed: bool,
+    pub sandbox_caps: EffectiveSandboxCaps,
     pub results: PreverifiedResults,
 }
 
 impl SpeculativeSolveJob {
+    pub fn with_cancel(mut self, cancel: ket_lang::CancelFlag) -> Self {
+        self.verifier.cancel = Some(cancel);
+        self
+    }
+
     pub fn execute(mut self) -> PreverifiedSolve {
         let checks = self.verifier.as_checks();
+        let target_track = self.target_track.as_deref();
         let results = RefCell::new(PreverifiedResults::new());
         let _ = self
             .repo
             .solve_with_context(Some(&|repo, graph, witnesses, patches| {
-                let key = preverified_key(repo, graph, witnesses, patches);
-                let res = checks.verify(repo, graph, witnesses, patches);
+                let key = preverified_key(repo, graph, witnesses, patches, target_track);
+                let res = checks.verify_for_track(repo, graph, witnesses, patches, target_track);
                 results.borrow_mut().insert(key, res.clone());
                 res
             }));
         PreverifiedSolve {
             snapshot: self.snapshot,
+            base_merkle_root: self.base_merkle_root,
+            tests_fingerprint: self.tests_fingerprint,
+            unsafe_unsandboxed: self.unsafe_unsandboxed,
+            sandbox_caps: self.sandbox_caps,
             results: results.into_inner(),
         }
     }
@@ -1849,6 +1899,7 @@ struct Checks<'a> {
     unsafe_unsandboxed: bool,
     sandbox_caps: EffectiveSandboxCaps,
     bypass_cache: bool,
+    cancel: Option<&'a ket_lang::CancelFlag>,
     injected_secrets: Option<&'a BTreeMap<String, String>>,
     redaction: Option<&'a RedactionRegistry>,
 }
@@ -1921,6 +1972,9 @@ impl Checks<'_> {
         if self.bypass_cache {
             policy = policy.with_bypass_verification_cache(true);
         }
+        if let Some(cancel) = self.cancel {
+            policy = policy.with_cancel(cancel.clone());
+        }
         if let Some(secrets) = self.injected_secrets {
             for (key, value) in secrets {
                 policy = policy.with_secret_env(key.clone(), value.clone());
@@ -1956,6 +2010,9 @@ impl Checks<'_> {
     ) -> VerificationResult {
         self.sync_policy_to_cache();
         let mut policy = self.sandbox_policy(graph, patches);
+        if policy.is_cancelled() {
+            return deps::failure("Verification cancelled".into());
+        }
         if bundles::external(patches)
             && (self.custom.is_some()
                 || !ket_lang::sandbox::probe_sandbox_capabilities().full_isolation()
@@ -2049,17 +2106,102 @@ impl Checks<'_> {
         } else {
             Some(self.cache)
         };
-        if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
-            registry,
-            &repo.graph,
-            base,
-            graph,
-            suite_cache,
-            &policy,
-            &mut result,
-        ) {
-            result.ok = false;
-            result.type_errors.push(error);
+        let run_landing_probes = result.ok && self.tests.has_any_landing_probes(target_track);
+        let run_suites_parallel = run_landing_probes && !self.tests.runners.is_empty();
+        if run_suites_parallel {
+            let mut suite_res = VerificationResult {
+                ok: true,
+                type_errors: Vec::new(),
+                witness_results: Vec::new(),
+                timings: VerificationTimings::default(),
+                sandbox: None,
+            };
+            let mut probe_res = VerificationResult {
+                ok: true,
+                type_errors: Vec::new(),
+                witness_results: Vec::new(),
+                timings: VerificationTimings::default(),
+                sandbox: None,
+            };
+            let (suite_err, probe_err) = std::thread::scope(|scope| {
+                let suite_handle = scope.spawn(|| {
+                    self.tests.verify_suites_cached_with_sandbox(
+                        registry,
+                        &repo.graph,
+                        base,
+                        graph,
+                        suite_cache,
+                        &policy,
+                        &mut suite_res,
+                    )
+                });
+                let probe_err = self.tests.verify_landing_probes_with_sandbox(
+                    registry,
+                    graph,
+                    target_track,
+                    suite_cache,
+                    &policy,
+                    &mut probe_res,
+                );
+                let suite_err = suite_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("Project suite verification panicked".into()));
+                (suite_err, probe_err)
+            });
+            if let Err(error) = suite_err {
+                suite_res.ok = false;
+                suite_res.type_errors.push(error);
+            }
+            if let Err(error) = probe_err {
+                probe_res.ok = false;
+                probe_res.type_errors.push(error);
+            }
+            result.ok &= suite_res.ok && probe_res.ok;
+            result.type_errors.extend(suite_res.type_errors);
+            result.type_errors.extend(probe_res.type_errors);
+            result.witness_results.extend(suite_res.witness_results);
+            result.witness_results.extend(probe_res.witness_results);
+            result.timings.witnesses_ms +=
+                suite_res.timings.witnesses_ms.max(probe_res.timings.witnesses_ms);
+            result.timings.total_ms +=
+                suite_res.timings.total_ms.max(probe_res.timings.total_ms);
+            result.timings.cache_hits = result
+                .timings
+                .cache_hits
+                .saturating_add(suite_res.timings.cache_hits)
+                .saturating_add(probe_res.timings.cache_hits);
+            result.timings.cache_misses = result
+                .timings
+                .cache_misses
+                .saturating_add(suite_res.timings.cache_misses)
+                .saturating_add(probe_res.timings.cache_misses);
+            result.sandbox = ket_lang::aggregate_sandbox_telemetry(&result.witness_results);
+        } else {
+            if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
+                registry,
+                &repo.graph,
+                base,
+                graph,
+                suite_cache,
+                &policy,
+                &mut result,
+            ) {
+                result.ok = false;
+                result.type_errors.push(error);
+            }
+            if result.ok && self.tests.has_any_landing_probes(target_track) {
+                if let Err(error) = self.tests.verify_landing_probes_with_sandbox(
+                    registry,
+                    graph,
+                    target_track,
+                    suite_cache,
+                    &policy,
+                    &mut result,
+                ) {
+                    result.ok = false;
+                    result.type_errors.push(error);
+                }
+            }
         }
         let secret_witnesses = ket_lang::evaluate_secret_and_env_witnesses(graph, target_track);
         for w in secret_witnesses {
@@ -2373,6 +2515,7 @@ pub struct WorkspaceOpenSpec {
     pub max_metrics_bytes: usize,
     custom_verifier: Option<VerifierHook>,
     custom_verifier_fingerprint: String,
+    verification_cancel: Option<ket_lang::CancelFlag>,
 }
 
 fn probe_lock_held(ket_dir: &Path) -> bool {
@@ -2417,7 +2560,6 @@ pub struct KetWorkspaceServer {
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
     pub git_export_policy: GitExportPolicy,
     redaction: Arc<Mutex<RedactionRegistry>>,
-    wake_probes: Cell<bool>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
     pub releases: crate::releases::Releases,
@@ -2468,6 +2610,7 @@ pub struct KetWorkspaceServer {
     pub key_id: Option<String>,
     pub unsafe_unsandboxed_witnesses: bool,
     pub(crate) sandbox_caps: EffectiveSandboxCaps,
+    verification_cancel: Option<ket_lang::CancelFlag>,
     pub last_phase_timings: ket_core::PhaseTimings,
     pub search_index: SearchIndexCache,
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
@@ -2714,7 +2857,7 @@ impl KetWorkspaceServer {
         )?;
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
-        server.schedule_probes();
+        server.resolve_legacy_tentative_records()?;
         Ok(server)
     }
 
@@ -3135,7 +3278,6 @@ impl KetWorkspaceServer {
             external_plugins: Vec::new(),
             git_export_policy: GitExportPolicy::default(),
             redaction: Arc::new(Mutex::new(RedactionRegistry::new())),
-            wake_probes: Cell::new(false),
             excised_patch_ids: BTreeSet::new(),
             excision_records: Vec::new(),
             releases: BTreeMap::new(),
@@ -3192,6 +3334,7 @@ impl KetWorkspaceServer {
             key_id: None,
             unsafe_unsandboxed_witnesses: initial_unsandboxed,
             sandbox_caps,
+            verification_cancel: None,
             last_phase_timings: ket_core::PhaseTimings::default(),
             search_index,
             cache_budgets,
@@ -3588,6 +3731,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
             bypass_cache: false,
+            cancel: self.verification_cancel.clone(),
             injected_secrets: BTreeMap::new(),
             redaction: self.redaction_snapshot(),
         }
@@ -3707,6 +3851,10 @@ impl KetWorkspaceServer {
 
     pub fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
         self.matches_snapshot_token(&preverified.snapshot)
+            && self.repo.graph.merkle_root_hex() == preverified.base_merkle_root
+            && candidate::tests_policy_fingerprint(&self.tests) == preverified.tests_fingerprint
+            && self.unsafe_unsandboxed_witnesses == preverified.unsafe_unsandboxed
+            && self.sandbox_caps == preverified.sandbox_caps
     }
 
     pub fn with_preverified_results<T>(
@@ -3718,6 +3866,75 @@ impl KetWorkspaceServer {
         let outcome = operation(self);
         self.preverified_solve.replace(None);
         outcome
+    }
+
+    /// Revalidate `preverified` under `.ket/lock` and run `operation` + atomic publication in
+    /// the same lock critical section (zero TOCTOU gap). Returns `Ok(None)` when concurrent
+    /// state, authority, or verification policy changed so the caller can retry cleanly.
+    pub fn commit_if_preverified<T>(
+        &mut self,
+        checkpoint: bool,
+        preverified: PreverifiedSolve,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        self.commit_if_preverified_when(checkpoint, preverified, operation, |_| true)
+    }
+
+    /// Variant of [`Self::commit_if_preverified`] that only persists authoritative state when
+    /// `should_persist(&value)` returns `true` (leaving `.ket/state.json` and `.ket/log.jsonl`
+    /// byte-for-byte untouched on blocked verification or no-op outcomes).
+    pub fn commit_if_preverified_when<T>(
+        &mut self,
+        checkpoint: bool,
+        preverified: PreverifiedSolve,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+        should_persist: impl FnOnce(&T) -> bool,
+    ) -> Result<Option<T>, String> {
+        let (value, job) = {
+            let _lock = self.lock_current()?;
+            if !self.matches_preverified(&preverified) {
+                return Ok(None);
+            }
+            let before = self.log.entries.len();
+            let before_auth_fp = self.authority_fingerprint();
+            let before_merkle = self.repo.graph.merkle_root_hex();
+            let saved_disk_rev = self.disk_revision.get();
+            self.clear_staged_webhooks();
+            self.disk_revision.set(None);
+            self.capture_legacy_proposals();
+            let value = match self.with_preverified_results(preverified.results, operation) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.clear_staged_webhooks();
+                    return Err(err);
+                }
+            };
+            if !should_persist(&value) {
+                self.disk_revision.set(saved_disk_rev);
+                self.clear_staged_webhooks();
+                return Ok(Some(value));
+            }
+            let job = self.reconcile(false)?;
+            self.enforce_metrics_bounds();
+            let storage_start = Instant::now();
+            if let Err(err) = self.persist_metadata() {
+                self.clear_staged_webhooks();
+                return Err(err);
+            }
+            if checkpoint || self.log.entries.len() > before + 1 {
+                self.persist_checkpoint()?;
+            }
+            self.last_phase_timings.storage_us += ket_core::PhaseTimings::elapsed_us(storage_start);
+            if self.authority_fingerprint() != before_auth_fp {
+                self.verified_certs.clear();
+            }
+            if self.repo.graph.merkle_root_hex() != before_merkle {
+                self.enforce_frontier_snapshot_budget();
+            }
+            (value, job)
+        };
+        self.run_decisions(job)?;
+        Ok(Some(value))
     }
 
     fn clone_speculative_repo_without_stale_pending(&self) -> KetRepo {
@@ -4104,6 +4321,9 @@ impl KetWorkspaceServer {
         args: &Value,
     ) -> Option<SpeculativeSolveJob> {
         let snapshot = self.snapshot_token()?;
+        if !self.unresolved_legacy_tentative_ids().is_empty() {
+            return None;
+        }
         if args["prepareOnly"].as_bool() == Some(true)
             || args["reconcileOnly"].as_bool() == Some(true)
         {
@@ -4275,6 +4495,11 @@ impl KetWorkspaceServer {
                 speculative_repo.submit_patch(patch);
                 Some(SpeculativeSolveJob {
                     snapshot,
+                    base_merkle_root: self.repo.graph.merkle_root_hex(),
+                    tests_fingerprint: candidate::tests_policy_fingerprint(&self.tests),
+                    unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+                    sandbox_caps: self.sandbox_caps,
+                    target_track: Some(target_track.to_string()),
                     verifier,
                     repo: speculative_repo,
                 })
@@ -4315,6 +4540,11 @@ impl KetWorkspaceServer {
                 }
                 Some(SpeculativeSolveJob {
                     snapshot,
+                    base_merkle_root: self.repo.graph.merkle_root_hex(),
+                    tests_fingerprint: candidate::tests_policy_fingerprint(&self.tests),
+                    unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+                    sandbox_caps: self.sandbox_caps,
+                    target_track: None,
                     verifier: self.detached_verifier("repo", None, None),
                     repo: speculative_repo,
                 })
@@ -4477,11 +4707,16 @@ impl KetWorkspaceServer {
                 let extra_cert = policy
                     .cert
                     .clone()
-                    .map(|c| (synth_id, c, default_track));
+                    .map(|c| (synth_id, c, default_track.clone()));
                 let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
                 speculative_repo.submit_patch(synth_patch);
                 Some(SpeculativeSolveJob {
                     snapshot,
+                    base_merkle_root: self.repo.graph.merkle_root_hex(),
+                    tests_fingerprint: candidate::tests_policy_fingerprint(&self.tests),
+                    unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+                    sandbox_caps: self.sandbox_caps,
+                    target_track: Some(default_track),
                     verifier: self.detached_verifier("repo", None, extra_cert),
                     repo: speculative_repo,
                 })
@@ -4490,7 +4725,8 @@ impl KetWorkspaceServer {
         }
     }
 
-    /// Build a speculative solve job for `/api/lens/land` so lens verification runs without locks.
+    /// Build a speculative solve job for `/api/lens/land` and standalone lens landing so
+    /// candidate verification runs completely outside workspace and `.ket/lock` locks.
     pub fn prepare_speculative_lens_locked_with_options(
         &self,
         patch: &CausalPatch,
@@ -4498,7 +4734,7 @@ impl KetWorkspaceServer {
         fresh: bool,
     ) -> Option<SpeculativeSolveJob> {
         let snapshot = self.snapshot_token()?;
-        if patch.mutates.is_empty() {
+        if patch.mutates.is_empty() || !self.unresolved_legacy_tentative_ids().is_empty() {
             return None;
         }
         let default_track = self.default_landing_track();
@@ -4545,6 +4781,11 @@ impl KetWorkspaceServer {
         speculative_repo.submit_patch(patch.clone());
         Some(SpeculativeSolveJob {
             snapshot,
+            base_merkle_root: self.repo.graph.merkle_root_hex(),
+            tests_fingerprint: candidate::tests_policy_fingerprint(&self.tests),
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
+            target_track: Some(patch_track.to_string()),
             verifier,
             repo: speculative_repo,
         })
@@ -4641,6 +4882,17 @@ impl KetWorkspaceServer {
 
     pub const fn set_unsafe_unsandboxed_witnesses(&mut self, allow: bool) {
         self.unsafe_unsandboxed_witnesses = allow;
+    }
+
+    /// Attach a cooperative cancellation flag observed by pre-publication verification and probes.
+    pub fn set_verification_cancel_flag(&mut self, cancel: Option<ket_lang::CancelFlag>) {
+        self.verification_cancel = cancel;
+    }
+
+    /// Builder variant attaching a cooperative cancellation flag to this workspace server.
+    pub fn with_verification_cancel_flag(mut self, cancel: ket_lang::CancelFlag) -> Self {
+        self.verification_cancel = Some(cancel);
+        self
     }
 
     /// A fresh ingest may assign different IDs to declarations added through a lens.
@@ -4753,6 +5005,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
             bypass_cache,
+            cancel: self.verification_cancel.as_ref(),
             injected_secrets: None,
             redaction: Some(&redaction),
         }
@@ -4761,6 +5014,38 @@ impl KetWorkspaceServer {
 
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
         self.verify_with_options(graph, witnesses, false, None)
+    }
+
+    fn verify_witnesses_only(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> VerificationResult {
+        let empty_tests = TestPolicy::default();
+        let redaction = self.redaction_snapshot();
+        Checks {
+            security: &self.security,
+            registry: &self.registry,
+            warm: &self.warm_verifiers,
+            cache: &self.verification_cache,
+            verified_clean_roots: &self.verified_clean_roots,
+            scope: "repo",
+            custom: self.custom_verifier.as_ref(),
+            custom_fp: &self.custom_verifier_fingerprint,
+            tests: &empty_tests,
+            deps: &self.deps,
+            local: None,
+            policies: &self.policies,
+            pending_certs: &self.pending_certs,
+            override_allow_network: None,
+            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+            sandbox_caps: self.sandbox_caps,
+            bypass_cache: false,
+            cancel: self.verification_cancel.as_ref(),
+            injected_secrets: None,
+            redaction: Some(&redaction),
+        }
+        .verify(&self.repo, graph, witnesses, &[])
     }
 
     fn verify_with_options(
@@ -4789,6 +5074,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
             bypass_cache,
+            cancel: self.verification_cancel.as_ref(),
             injected_secrets: None,
             redaction: Some(&redaction),
         }
@@ -5242,17 +5528,22 @@ impl KetWorkspaceServer {
 
     fn solve_repo_after_quarantine_with_options(
         &mut self,
+        target_track: Option<&str>,
         bypass_cache: bool,
     ) -> Result<SolveReport, String> {
         let (held, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.repo.pending_patches)
             .into_iter()
             .partition(|patch| self.paused(patch));
         self.repo.pending_patches = ready;
-        let result = self.solve_unheld_with_options(bypass_cache);
+        let result = self.solve_unheld_with_options(target_track, bypass_cache);
         self.repo.pending_patches.extend(held);
         result
     }
-    fn solve_unheld_with_options(&mut self, bypass_cache: bool) -> Result<SolveReport, String> {
+    fn solve_unheld_with_options(
+        &mut self,
+        target_track: Option<&str>,
+        bypass_cache: bool,
+    ) -> Result<SolveReport, String> {
         for patch in &self.repo.pending_patches {
             if self.has_committed_patch(&patch.id) {
                 return Err(format!("Duplicate committed patch ID {}", patch.id));
@@ -5279,6 +5570,7 @@ impl KetWorkspaceServer {
             unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
             bypass_cache,
+            cancel: self.verification_cancel.as_ref(),
             injected_secrets: None,
             redaction: Some(&redaction),
         };
@@ -5287,12 +5579,12 @@ impl KetWorkspaceServer {
             .repo
             .solve_with_context(Some(&|repo, graph, witnesses, patches| {
                 if let Some(ref map) = preverified {
-                    let key = preverified_key(repo, graph, witnesses, patches);
+                    let key = preverified_key(repo, graph, witnesses, patches, target_track);
                     if let Some(res) = map.get(&key) {
                         return res.clone();
                     }
                 }
-                checks.verify(repo, graph, witnesses, patches)
+                checks.verify_for_track(repo, graph, witnesses, patches, target_track)
             }));
         if !report.advanced_patch_ids.is_empty() {
             self.relink_after_patch_ids(&report.advanced_patch_ids)?;
@@ -5330,7 +5622,8 @@ impl KetWorkspaceServer {
         let quarantined = self.quarantine_stale_pending_patches();
         let repo_before = self.repo.clone();
         let migrations_before = self.migrations.clone();
-        let mut report = match self.solve_repo_after_quarantine_with_options(bypass_cache) {
+        let mut report =
+            match self.solve_repo_after_quarantine_with_options(trigger_env, bypass_cache) {
             Ok(report) => report,
             Err(err) => {
                 self.repo = repo_before;
@@ -5549,7 +5842,6 @@ impl KetWorkspaceServer {
                 );
             }
             self.log.stage(landed_patch.clone())?;
-            self.finality.mark_tentative(&pid);
             let verified_ms = report.components.iter().find_map(|cr| {
                 if cr.advanced_patch_ids.contains(&pid) {
                     cr.verification
@@ -5560,15 +5852,18 @@ impl KetWorkspaceServer {
                     None
                 }
             });
-            if let Some(ms) = verified_ms {
-                if self.tests.has_background_probes() {
-                    self.wake_probes.set(true);
-                } else {
-                    self.finality
-                        .settle_with_reason(&pid, "Loop-1 passed, no probes configured");
-                }
-                self.metrics.record("verify", Some(ms), &pid);
-            }
+            let Some(ms) = verified_ms else {
+                return Err(format!(
+                    "Refusing to publish unverified patch {pid} to authoritative frontier"
+                ));
+            };
+            let settle_reason = if self.tests.has_any_landing_probes(Some(&track_name)) {
+                "All required checks and behavioral probes passed before publication"
+            } else {
+                "All required checks passed before publication"
+            };
+            self.finality.settle_with_reason(&pid, settle_reason);
+            self.metrics.record("verify", Some(ms), &pid);
             self.pending_certs.remove(&pid);
             self.pending_cosigner_certs.remove(&pid);
             if let Some(ref gid) = landed_patch.goal_id {
@@ -6025,7 +6320,9 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
-        self.mutate(true, |ws| ws.land_signed_lens_inner(patch, cert, fresh))
+        self.ensure_legacy_tentative_resolved_before_land()?;
+        let lock = self.lock_current()?;
+        self.land_signed_lens_with_lock(lock, patch, cert, fresh)
     }
 
     /// Commit a locally signed lens edit under an already-held, refreshed
@@ -6038,9 +6335,23 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
-        let (value, job) = self.commit_with_decisions_locked(&lock, true, |ws| {
-            ws.land_signed_lens_inner(patch, cert, fresh)
-        })?;
+        let (value, job) = self.commit_with_decisions_locked_when(
+            &lock,
+            true,
+            |ws| ws.land_signed_lens_inner(patch, cert, fresh),
+            |outcome| {
+                !matches!(
+                    outcome,
+                    LensPatchOutcome::NoOp { .. }
+                        | LensPatchOutcome::VerificationFailed { .. }
+                        | LensPatchOutcome::CausalConflict { .. }
+                        | LensPatchOutcome::StructuralConflict { .. }
+                )
+            },
+        )?;
+        if matches!(value, LensPatchOutcome::VerificationFailed { .. }) {
+            self.persist_metadata()?;
+        }
         drop(lock);
         self.run_decisions(job)?;
         Ok(value)
@@ -6072,6 +6383,10 @@ impl KetWorkspaceServer {
         if !eff.policy.can_land_lens {
             return Err("Expected a signed lens edit from an authorized principal".into());
         }
+        let target_track = patch
+            .authorization
+            .as_ref()
+            .map(|a| a.target_track.as_str());
         let mut expected = self.lens_patch_for_track(
             &patch.author,
             &patch.intent,
@@ -6080,7 +6395,7 @@ impl KetWorkspaceServer {
             patch.assumes.clone(),
             patch.mutates.clone(),
             patch.read_deps.clone(),
-            patch.authorization.as_ref().map(|a| a.target_track.as_str()),
+            target_track,
         )?;
         if patch.id != expected.id || patch.parents != expected.parents {
             return Err("Stale or invalid lens patch. Sync and retry.".into());
@@ -6146,7 +6461,7 @@ impl KetWorkspaceServer {
         self.submit_lens_patch_with_options(patch, cert, false)
     }
 
-    fn submit_lens_patch_with_options(
+    pub(crate) fn submit_lens_patch_with_options(
         &mut self,
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
@@ -6162,6 +6477,18 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<(LensPatchOutcome, Option<ket_core::VerificationEvidenceSummary>), String> {
+        let unresolved_legacy = self.unresolved_legacy_tentative_ids();
+        if !unresolved_legacy.is_empty() {
+            let detail = unresolved_legacy
+                .first()
+                .and_then(|id| self.finality.records.get(id))
+                .and_then(|rec| rec.reason.as_deref())
+                .unwrap_or("legacy tentative verification did not complete");
+            return Err(format!(
+                "Cannot advance authoritative frontier while legacy tentative patch(es) remain unresolved ({}): {detail}",
+                unresolved_legacy.join(", ")
+            ));
+        }
         let patch_id = patch.id.clone();
         self.ensure_frontier_snapshot(&patch.base_frontier)?;
         let default_track = self.default_landing_track();
@@ -6187,6 +6514,7 @@ impl KetWorkspaceServer {
             return Err("Invalid ML-DSA-87 signature from local client keypair".into());
         }
 
+        let submitted_patch = patch.clone();
         let repo_before = self.repo.clone();
         let counter_before = self.patch_counter;
         let had_track_patch = self.tracks.patch_catalog.contains_key(&patch_id);
@@ -6215,13 +6543,24 @@ impl KetWorkspaceServer {
                 | LensPatchOutcome::CausalConflict { .. }
                 | LensPatchOutcome::StructuralConflict { .. }
         ) {
+            if let Some(ver) = report
+                .components
+                .iter()
+                .find(|c| c.patch_ids.contains(&patch_id))
+                .and_then(|c| c.verification.as_ref())
+                .filter(|v| !v.ok)
+            {
+                self.record_blocked_landing(&submitted_patch, &target_track, ver);
+            }
             self.pending_certs.remove(&patch_id);
             if !had_track_patch {
                 self.tracks.patch_catalog.remove(&patch_id);
             }
             if report.advanced_patch_ids.is_empty() {
                 self.repo = repo_before;
-                self.patch_counter = counter_before;
+                if !matches!(outcome, LensPatchOutcome::VerificationFailed { .. }) {
+                    self.patch_counter = counter_before;
+                }
             } else {
                 self.repo.withdraw_patch(&patch_id);
             }
@@ -6855,6 +7194,7 @@ impl KetWorkspaceServer {
             fresh.security = self.security.clone();
             fresh.commit_retry_policy = self.commit_retry_policy;
             fresh.unsafe_unsandboxed_witnesses = self.unsafe_unsandboxed_witnesses;
+            fresh.verification_cancel.clone_from(&self.verification_cancel);
             if self.cache_budgets != fresh.cache_budgets {
                 fresh.set_cache_budgets(self.cache_budgets);
             }
@@ -6964,13 +7304,24 @@ impl KetWorkspaceServer {
 
     pub(crate) fn commit_with_decisions_locked<T>(
         &mut self,
+        lock: &WorkspaceLock,
+        checkpoint: bool,
+        operation: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Option<(Proposal, u64)>), String> {
+        self.commit_with_decisions_locked_when(lock, checkpoint, operation, |_| true)
+    }
+
+    pub(crate) fn commit_with_decisions_locked_when<T>(
+        &mut self,
         _lock: &WorkspaceLock,
         checkpoint: bool,
         operation: impl FnOnce(&mut Self) -> Result<T, String>,
+        should_persist: impl FnOnce(&T) -> bool,
     ) -> Result<(T, Option<(Proposal, u64)>), String> {
         let before = self.log.entries.len();
         let before_auth_fp = self.authority_fingerprint();
         let before_merkle = self.repo.graph.merkle_root_hex();
+        let saved_disk_rev = self.disk_revision.get();
         self.clear_staged_webhooks();
         self.disk_revision.set(None);
         self.capture_legacy_proposals();
@@ -6981,6 +7332,11 @@ impl KetWorkspaceServer {
                 return Err(err);
             }
         };
+        if !should_persist(&value) {
+            self.disk_revision.set(saved_disk_rev);
+            self.clear_staged_webhooks();
+            return Ok((value, None));
+        }
         let job = self.reconcile(false)?;
         self.enforce_metrics_bounds();
         let storage_start = Instant::now();
@@ -7383,9 +7739,6 @@ impl KetWorkspaceServer {
                 self.webhook_config.clone(),
                 self.redaction.clone(),
             );
-        }
-        if self.wake_probes.replace(false) {
-            self.schedule_probes();
         }
         Ok(())
     }
@@ -8235,13 +8588,9 @@ impl KetWorkspaceServer {
         {
             reasons.push("webhook_outbox");
         }
-        let has_pending_probes = self.wake_probes.get()
-            || (self.tests.has_background_probes()
-                && self.tests.require_trust().is_ok()
-                && self.finality.records.iter().any(|(id, rec)| {
-                    rec.state == ket_core::FinalityState::Tentative
-                        && !self.excised_patch_ids.contains(id)
-                }))
+        let has_pending_probes = (self.tests.has_local_landing_probes()
+            && self.tests.require_trust().is_ok()
+            && !self.unresolved_legacy_tentative_ids().is_empty())
             || probe_lock_held(&ket_dir);
         if has_pending_probes {
             reasons.push("background_probes");
@@ -8280,6 +8629,7 @@ impl KetWorkspaceServer {
             max_metrics_bytes: self.max_metrics_bytes,
             custom_verifier: self.custom_verifier.clone(),
             custom_verifier_fingerprint: self.custom_verifier_fingerprint.clone(),
+            verification_cancel: self.verification_cancel.clone(),
         }
     }
 
@@ -8306,6 +8656,8 @@ impl KetWorkspaceServer {
         self.custom_verifier.clone_from(&spec.custom_verifier);
         self.custom_verifier_fingerprint
             .clone_from(&spec.custom_verifier_fingerprint);
+        self.verification_cancel
+            .clone_from(&spec.verification_cancel);
     }
 
     /// Clear pooled warm verifiers and retire any idle language worker processes owned by
@@ -8849,6 +9201,7 @@ impl KetWorkspaceServer {
     /// `.ket/lock`, rechecking snapshot, frontier, assumptions, and authority
     /// under lock with bounded retries and structured contention reporting.
     fn call_tool_optimistic_commit(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        self.ensure_legacy_tentative_resolved_before_land()?;
         let policy = self.commit_retry_policy;
         let max_attempts = policy.max_attempts();
         let mut initial_frontier: Option<FrontierId> = None;
@@ -9450,6 +9803,16 @@ impl KetWorkspaceServer {
         )
     }
 
+    fn blocked_traces(&self) -> BTreeMap<String, CounterexampleTrace> {
+        self.load_blocked_landings()
+            .into_iter()
+            .filter_map(|blocked| {
+                let trace = blocked.counterexamples.into_iter().next()?;
+                Some((blocked.patch_id, trace))
+            })
+            .collect()
+    }
+
     pub fn call_tool_locked(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match name {
             "ket_status" => {
@@ -9494,7 +9857,22 @@ impl KetWorkspaceServer {
                     ),
                     discovered_witnesses: Some(discovered.as_ref()),
                 };
-                discovery::build_status_response(&input, actor_policy.as_ref(), args)
+                let blocked = if actor_policy.is_none() {
+                    self.blocked_traces()
+                } else {
+                    BTreeMap::new()
+                };
+                let mut status = discovery::build_status_with_blocked(
+                    &input, actor_policy.as_ref(), args, &blocked,
+                )?;
+                if status.get("section").is_none() {
+                    discovery::merge_status_counterexamples(
+                        &mut status,
+                        blocked,
+                        args["includeDetails"].as_bool().unwrap_or(false),
+                    );
+                }
+                Ok(status)
             }
             "ket_explore" => {
                 let actor_policy = if let Some(actor_id) = args["actorId"]
@@ -9598,6 +9976,13 @@ impl KetWorkspaceServer {
                 };
                 let mut result =
                     discovery::build_explore_unfiltered(&input, actor_policy.as_ref(), args)?;
+                if actor_policy.is_none() {
+                    discovery::merge_status_counterexamples(
+                        &mut result,
+                        self.blocked_traces(),
+                        args["includeDetails"].as_bool().unwrap_or(false),
+                    );
+                }
                 add_goals(
                     &mut result,
                     &json!(self.goal_views(None, None)),
@@ -10039,6 +10424,20 @@ impl KetWorkspaceServer {
                     rejection["retryPreparation"] = json!(true);
                     return Ok(rejection);
                 }
+                let unresolved_legacy = self.unresolved_legacy_tentative_ids();
+                if !unresolved_legacy.is_empty() {
+                    let detail = unresolved_legacy
+                        .first()
+                        .and_then(|id| self.finality.records.get(id))
+                        .and_then(|rec| rec.reason.as_deref())
+                        .unwrap_or("legacy tentative verification did not complete");
+                    return Err(format!(
+                        "Cannot advance authoritative frontier while legacy tentative patch(es) remain unresolved ({}): {detail}",
+                        unresolved_legacy.join(", ")
+                    ));
+                }
+                let repo_before = self.repo.clone();
+                let submitted_patch = patch.clone();
                 self.patch_counter += 1;
                 self.remember_signer(&key);
                 if let Some((cosigner_kp, cosigner_cert)) = cosigner_grant {
@@ -10095,6 +10494,22 @@ impl KetWorkspaceServer {
                     .iter()
                     .find(|cr| cr.patch_ids.contains(&patch_id));
                 let verification = component.and_then(|cr| cr.verification.clone());
+                let verification_failed = !landed
+                    && (component
+                        .is_some_and(|cr| cr.outcome == ket_core::ComponentOutcome::VerificationFailed)
+                        || verification.as_ref().is_some_and(|v| !v.ok));
+                if verification_failed {
+                    if let Some(ref ver) = verification {
+                        self.record_blocked_landing(&submitted_patch, &target_track, ver);
+                    }
+                    self.pending_certs.remove(&patch_id);
+                    self.pending_cosigner_certs.remove(&patch_id);
+                    if report.advanced_patch_ids.is_empty() {
+                        self.repo = repo_before;
+                    } else {
+                        self.repo.withdraw_patch(&patch_id);
+                    }
+                }
                 if let Some(ref ver) = verification {
                     if self.last_phase_timings.verification_us == 0.0 && ver.timings.total_ms > 0.0
                     {
@@ -12242,33 +12657,74 @@ impl KetWorkspaceServer {
                 }
             }
         }
+        let blocked = self.load_blocked_landings();
+        for rec in blocked.iter().rev() {
+            if rec.patch_id == query {
+                if let Some(trace) = rec.counterexamples.first() {
+                    return Ok((rec.patch_id.clone(), trace.clone()));
+                }
+            }
+        }
+        for rec in blocked.iter().rev() {
+            for trace in &rec.counterexamples {
+                if trace.probe_id.as_deref() == Some(stripped)
+                    || trace.property_name.as_deref() == Some(query)
+                {
+                    return Ok((rec.patch_id.clone(), trace.clone()));
+                }
+            }
+        }
         Err(format!(
             "No captured counterexample trace found for '{query}'"
         ))
     }
 
     fn reconstruct_failing_graph_for_patch(&self, patch_id: &str) -> Option<SemanticGraph> {
-        let target_idx = self
+        if let Some(target_idx) = self
             .log
             .entries
             .iter()
-            .position(|entry| entry.patch.id == patch_id)?;
-        let try_replay = |include_all_excised: bool| -> Option<SemanticGraph> {
-            let mut failing = KetRepo::new(self.genesis_graph.clone(), vec![]);
-            for entry in &self.log.entries[..=target_idx] {
-                let is_target = entry.patch.id == patch_id;
-                if include_all_excised || is_target || !self.excised_patch_ids.contains(&entry.patch.id) {
-                    replay_frontier_batch_on_repo(
-                        &self.registry,
-                        &mut failing,
-                        std::slice::from_ref(&entry.patch),
-                    )
-                    .ok()?;
+            .position(|entry| entry.patch.id == patch_id)
+        {
+            let try_replay = |include_all_excised: bool| -> Option<SemanticGraph> {
+                let mut failing = KetRepo::new(self.genesis_graph.clone(), vec![]);
+                for entry in &self.log.entries[..=target_idx] {
+                    let is_target = entry.patch.id == patch_id;
+                    if include_all_excised
+                        || is_target
+                        || !self.excised_patch_ids.contains(&entry.patch.id)
+                    {
+                        replay_frontier_batch_on_repo(
+                            &self.registry,
+                            &mut failing,
+                            std::slice::from_ref(&entry.patch),
+                        )
+                        .ok()?;
+                    }
                 }
+                Some(failing.graph)
+            };
+            let failing_graph = try_replay(false).or_else(|| try_replay(true))?;
+            if failing_graph.merkle_root_hex() != self.repo.graph.merkle_root_hex() {
+                return Some(failing_graph);
             }
-            Some(failing.graph)
-        };
-        let failing_graph = try_replay(false).or_else(|| try_replay(true))?;
+        }
+        let blocked = self.load_blocked_landings();
+        let rec = blocked
+            .into_iter()
+            .rev()
+            .find(|r| r.patch_id == patch_id)?;
+        let patch = rec.patch?;
+        let base_graph = self
+            .repo
+            .graph_at_frontier(&rec.base_frontier)
+            .cloned()
+            .or_else(|| self.load_frontier_snapshot_readonly(&rec.base_frontier).ok().flatten())
+            .unwrap_or_else(|| self.repo.graph.clone());
+        let applied = apply_patch_set(&base_graph, std::slice::from_ref(&patch));
+        let mut failing_graph = applied.graph;
+        let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(&patch));
+        let _ = self.registry.relink_incremental(&mut failing_graph, &touched);
         if failing_graph.merkle_root_hex() == self.repo.graph.merkle_root_hex() {
             return None;
         }
@@ -12386,7 +12842,8 @@ impl KetWorkspaceServer {
             ));
         }
 
-        let verification = self.verify_graph(&self.repo.graph, std::slice::from_ref(&witness));
+        let verification =
+            self.verify_witnesses_only(&self.repo.graph, std::slice::from_ref(&witness));
         if !verification.ok && !allow_failing {
             let mut reasons = verification.type_errors.clone();
             for wr in verification.witness_results.iter().filter(|w| !w.passed) {
@@ -12413,8 +12870,12 @@ impl KetWorkspaceServer {
             if let Some(failing_graph) = self.reconstruct_failing_graph_for_patch(failing_patch_id)
             {
                 let failing_verification =
-                    self.verify_graph(&failing_graph, std::slice::from_ref(&witness));
-                if failing_verification.ok {
+                    self.verify_witnesses_only(&failing_graph, std::slice::from_ref(&witness));
+                let witness_failed_on_failing = failing_verification
+                    .witness_results
+                    .iter()
+                    .any(|w| w.witness_id == witness.id && !w.passed);
+                if failing_verification.ok || !witness_failed_on_failing {
                     return Ok(json!({
                         "ok": false,
                         "status": "verification_failed",
@@ -12427,7 +12888,7 @@ impl KetWorkspaceServer {
                         "failingVerification": failing_verification,
                     }));
                 }
-                verification.ok && !failing_verification.ok
+                verification.ok && witness_failed_on_failing
             } else {
                 false
             };

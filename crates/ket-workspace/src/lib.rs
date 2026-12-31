@@ -82,6 +82,7 @@ pub use workspace::{
     PendingLensBatch, PendingLensSubmission, PersistedKetConfig, PreparedLandBatch, PreservedBase,
     QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RemoteEndpointFreshness, RemoteFreshnessReport,
     RemoteFreshnessState, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
+    BlockedLandingRecord,
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
     SetSecretRequest, ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail,
     SubmissionState, SuperpositionDetail, SuperpositionVariantSummary, TracksConfig,
