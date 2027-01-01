@@ -407,7 +407,7 @@ impl TenantManager {
         let excised: BTreeSet<String> = inventory
             .excision_records
             .iter()
-            .flat_map(|r| r.excised_patch_ids.iter().cloned())
+            .flat_map(ket_workspace::remote::ExcisionSyncRecord::all_removed_patch_ids)
             .collect();
 
         let mut frontier_graphs: BTreeMap<String, SemanticGraph> = BTreeMap::new();
@@ -644,7 +644,7 @@ impl TenantManager {
                         req.inventory
                             .excision_records
                             .iter()
-                            .any(|r| r.excised_patch_ids.contains(pid))
+                            .any(|r| r.removes_patch(pid))
                     });
                 if is_historical {
                     let recorded_at = recorded_at_by_index

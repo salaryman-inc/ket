@@ -87,17 +87,14 @@ pub(super) fn run(ws: &mut KetWorkspaceServer, dir: &Path, action: Action) -> Re
             plan,
             interactive,
         } => {
-            return track::excise(
-                ws,
-                None,
-                Some(&slug),
-                false,
-                None,
-                None,
+            let args = super::ExciseArgs {
+                goal: Some(slug),
                 dry_run,
-                plan.as_deref(),
+                plan,
                 interactive,
-            )
+                ..Default::default()
+            };
+            return track::excise(ws, &args);
         }
         Action::Revert { slug, track } => ("ket_goal_revert", json!({"goalId":slug,"track":track})),
         Action::Complete { slug } => ("ket_goal_complete", json!({"goalId":slug})),

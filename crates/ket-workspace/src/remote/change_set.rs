@@ -1090,14 +1090,17 @@ pub fn filter_excision_records_for_partial(
 ) -> Result<Vec<ExcisionSyncRecord>> {
     let mut out = Vec::new();
     for rec in records {
-        let touches_restricted = rec
+        let mut all_ref_ids = rec
             .excised_patch_ids
             .iter()
+            .chain(rec.selected_patch_ids.iter())
+            .chain(rec.additional_excised_patch_ids.iter())
+            .chain(rec.quarantined_dependent_ids.iter())
+            .chain(rec.excised_patch_digests.keys());
+        let touches_restricted = all_ref_ids
+            .clone()
             .any(|pid| restricted_patch_ids.contains(pid));
-        let touches_visible = rec
-            .excised_patch_ids
-            .iter()
-            .any(|pid| visible_patch_ids.contains(pid));
+        let touches_visible = all_ref_ids.any(|pid| visible_patch_ids.contains(pid));
         if touches_restricted {
             if touches_visible && !disclosure_policy.allow_partial_excision_metadata {
                 return Err(
@@ -1893,13 +1896,7 @@ fn verify_partial_entries_and_nodes(
                 ));
             }
         }
-        let mut target = serde_json::json!({ "actorId": rec.excised_actor });
-        if let Some(id) = &rec.goal_id {
-            target["goalId"] = serde_json::json!(id);
-        }
-        if rec.whole_goals {
-            target["wholeGoals"] = serde_json::json!(true);
-        }
+        let target = rec.canonical_rpc_target();
         let payload = ket_crypto::canonical_rpc_action_payload(
             "ket_excise_actor",
             &rec.workspace_id,
@@ -2927,13 +2924,7 @@ fn verify_excision_record_for_subset(
             ));
         }
     }
-    let mut target = serde_json::json!({ "actorId": rec.excised_actor });
-    if let Some(id) = &rec.goal_id {
-        target["goalId"] = serde_json::json!(id);
-    }
-    if rec.whole_goals {
-        target["wholeGoals"] = serde_json::json!(true);
-    }
+    let target = rec.canonical_rpc_target();
     let payload = ket_crypto::canonical_rpc_action_payload(
         "ket_excise_actor",
         &rec.workspace_id,
@@ -3226,7 +3217,12 @@ pub fn apply_verified_change_set_entry_with_gate(
             let mut matched_record = false;
             for rec in excision_records {
                 verify_excision_record_for_subset(rec, &expected_repo, ws, &revoked_actors)?;
-                if rec.excised_actor == excised_actor && rec.signer_id == excision_authorized_by {
+                if rec.signer_id == excision_authorized_by
+                    && (rec.excised_actor == excised_actor
+                        || (rec.is_selected_scope()
+                            && (!rec.excised_patch_ids.is_empty()
+                                || !rec.selected_patch_ids.is_empty())))
+                {
                     matched_record = true;
                 }
             }

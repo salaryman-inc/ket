@@ -2510,7 +2510,8 @@ fn build_expected_rpc_action_target(
             let bad_actor = args["actorId"]
                 .as_str()
                 .ok_or("Missing target actorId in ket_excise_actor request")?;
-            let mut target = if args["dryRun"] == true {
+            let dry_run = args["dryRun"] == true;
+            let mut target = if dry_run {
                 json!({ "actorId": bad_actor, "dryRun": true })
             } else {
                 json!({ "actorId": bad_actor })
@@ -2520,6 +2521,123 @@ fn build_expected_rpc_action_target(
             }
             if args["wholeGoals"] == true {
                 target["wholeGoals"] = json!(true);
+            }
+            let parse_sorted = |key: &str| -> Result<Vec<String>, String> {
+                let Some(val) = args.get(key) else {
+                    return Ok(Vec::new());
+                };
+                if val.is_null() {
+                    return Ok(Vec::new());
+                }
+                let arr = val
+                    .as_array()
+                    .ok_or_else(|| format!("Invalid {key} array in ket_excise_actor request"))?;
+                let mut set = std::collections::BTreeSet::new();
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("Invalid {key} entry in ket_excise_actor request"))?;
+                    set.insert(s.to_string());
+                }
+                Ok(set.into_iter().collect())
+            };
+            let patch_ids = parse_sorted("patchIds")?;
+            let change_set_ids = parse_sorted("changeSetIds")?;
+            let additional_patch_ids = parse_sorted("additionalPatchIds")?;
+            let reason = args
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let unsafe_policy = args
+                .get("unsafeDependentPolicy")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let plan_id = args
+                .get("planId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let has_selected = !patch_ids.is_empty() || !change_set_ids.is_empty();
+            let is_extended = has_selected
+                || reason.is_some()
+                || !additional_patch_ids.is_empty()
+                || unsafe_policy.is_some()
+                || plan_id.is_some();
+            if is_extended {
+                if has_selected {
+                    let scope = if !change_set_ids.is_empty() && patch_ids.is_empty() {
+                        "change_sets"
+                    } else {
+                        "selected_patches"
+                    };
+                    target["scope"] = json!(scope);
+                }
+                if let Some(r) = reason {
+                    target["reason"] = json!(r);
+                }
+                if !patch_ids.is_empty() {
+                    target["patchIds"] = json!(patch_ids);
+                }
+                if !change_set_ids.is_empty() {
+                    target["changeSetIds"] = json!(change_set_ids);
+                }
+                if !additional_patch_ids.is_empty() {
+                    target["additionalPatchIds"] = json!(additional_patch_ids);
+                }
+                if !dry_run {
+                    if let Some(digests_val) = prepared_target.get("excisedPatchDigests") {
+                        let map = digests_val.as_object().ok_or(
+                            "Prepared ket_excise_actor excisedPatchDigests must be an object",
+                        )?;
+                        let mut validated = serde_json::Map::new();
+                        for (pid, dval) in map {
+                            let d = dval
+                                .as_str()
+                                .filter(|s| is_sha512_hex(s))
+                                .ok_or("Prepared ket_excise_actor patch digest is not valid SHA-512 hex")?;
+                            validated.insert(pid.clone(), json!(d));
+                        }
+                        if !validated.is_empty() {
+                            target["excisedPatchDigests"] = serde_json::Value::Object(validated);
+                        }
+                    }
+                    if let Some(q_val) = prepared_target.get("quarantinedDependentIds") {
+                        if unsafe_policy != Some("quarantine") {
+                            return Err("Prepared ket_excise_actor unexpectedly includes quarantinedDependentIds".into());
+                        }
+                        let arr = q_val.as_array().ok_or(
+                            "Prepared ket_excise_actor quarantinedDependentIds must be an array",
+                        )?;
+                        let mut qset = std::collections::BTreeSet::new();
+                        for item in arr {
+                            let qid = item
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .ok_or("Invalid quarantinedDependentIds entry")?;
+                            qset.insert(qid.to_string());
+                        }
+                        if !qset.is_empty() {
+                            target["quarantinedDependentIds"] =
+                                json!(qset.into_iter().collect::<Vec<_>>());
+                        }
+                    }
+                }
+                if let Some(pol) = unsafe_policy {
+                    target["unsafeDependentPolicy"] = json!(pol);
+                }
+                if let Some(pid) = plan_id {
+                    target["planId"] = json!(pid);
+                }
+                let audit_tip = prepared_target["auditTipHash"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Prepared ket_excise_actor target missing auditTipHash")?;
+                target["auditTipHash"] = json!(audit_tip);
             }
             Ok(target)
         }
