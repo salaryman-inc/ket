@@ -205,14 +205,28 @@ fn print_superposition_detail(sup: &Value, detail: bool, format: resolve::DiffFo
     Ok(())
 }
 
-fn render_status(mut payload: Value) -> Result<(), String> {
+fn render_status(mut payload: Value, service_diag: Option<Value>, elapsed_ms: f64) -> Result<(), String> {
     let as_json = cli_contract::is_json();
     let quiet = cli_contract::is_quiet();
+    let diag_opts = cli_contract::diagnostic_options();
     if as_json {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("semanticOpLines");
             obj.remove("remoteBehindOrDiverged");
             obj.remove("blockedLandings");
+        }
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = cli_contract::build_status_explanation_and_diagnostics(
+                &payload,
+                "per_user_service",
+                elapsed_ms,
+                service_diag,
+            );
+            cli_contract::attach_json_diagnostics_and_explanation(
+                &mut payload,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
         }
         println!(
             "{}",
@@ -221,6 +235,17 @@ fn render_status(mut payload: Value) -> Result<(), String> {
         return Ok(());
     }
     if quiet {
+        if diag_opts.wants_explain() {
+            let (exp, _) = cli_contract::build_status_explanation_and_diagnostics(
+                &payload,
+                "per_user_service",
+                elapsed_ms,
+                service_diag,
+            );
+            if let Some(ref exp) = exp {
+                cli_contract::emit_human_explanation(exp, false);
+            }
+        }
         return Ok(());
     }
     let local_frontier = payload["frontier"].as_str().unwrap_or("F0");
@@ -309,6 +334,20 @@ fn render_status(mut payload: Value) -> Result<(), String> {
         println!("Next: run `ket sync` to update working files to {local_frontier}.");
     } else if payload["remoteBehindOrDiverged"].as_bool() == Some(true) {
         println!("Next: run `ket sync` to reconcile known remote changes.");
+    }
+    if !diag_opts.is_disabled() {
+        let (exp, diag) = cli_contract::build_status_explanation_and_diagnostics(
+            &payload,
+            "per_user_service",
+            elapsed_ms,
+            service_diag,
+        );
+        if let Some(ref exp) = exp {
+            cli_contract::emit_human_explanation(exp, false);
+        }
+        if let Some(ref diag) = diag {
+            cli_contract::emit_human_diagnostics(diag);
+        }
     }
     Ok(())
 }
@@ -514,6 +553,21 @@ fn render_log(payload: &Value, revision: Option<&str>) -> Result<(), String> {
             "entryCount": entry_count,
             "genesisNodes": genesis_nodes,
         }))?;
+        let diag_opts = cli_contract::diagnostic_options();
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = cli_contract::build_log_explanation_and_diagnostics(
+                entry_count as usize,
+                genesis_nodes as usize,
+                "per_user_service",
+                0.0,
+            );
+            if let Some(ref exp) = exp {
+                cli_contract::emit_jsonl_explanation(exp)?;
+            }
+            if let Some(ref diag) = diag {
+                cli_contract::emit_jsonl_diagnostics(diag)?;
+            }
+        }
         return Ok(());
     }
     if as_json {
@@ -527,14 +581,26 @@ fn render_log(payload: &Value, revision: Option<&str>) -> Result<(), String> {
                 item
             })
             .collect();
-        println!(
-            "{}",
-            json!({
-                "entries": cleaned,
-                "auditVerified": true,
-                "genesisNodes": genesis_nodes,
-            })
-        );
+        let mut doc = json!({
+            "entries": cleaned,
+            "auditVerified": true,
+            "genesisNodes": genesis_nodes,
+        });
+        let diag_opts = cli_contract::diagnostic_options();
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = cli_contract::build_log_explanation_and_diagnostics(
+                entry_count as usize,
+                genesis_nodes as usize,
+                "per_user_service",
+                0.0,
+            );
+            cli_contract::attach_json_diagnostics_and_explanation(
+                &mut doc,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
+        }
+        println!("{doc}");
         return Ok(());
     }
     for e in entries {
@@ -4339,6 +4405,8 @@ pub(super) fn run_daily_command(
     let clock = SystemClock::new();
     match command {
         Command::Status => {
+            let diag_opts = cli_contract::diagnostic_options();
+            let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
             let payload = client
                 .lens_inspect(
                     store,
@@ -4351,7 +4419,16 @@ pub(super) fn run_daily_command(
                     &clock,
                 )
                 .map_err(cli_contract::map_workspace_err)?;
-            render_status(payload)
+            let svc_diag = if diag_opts.wants_deep_diagnostics() {
+                client
+                    .workspace_diagnostics(store, signer, &clock)
+                    .ok()
+                    .and_then(|d| serde_json::to_value(d).ok())
+            } else {
+                None
+            };
+            let elapsed_ms = diag_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+            render_status(payload, svc_diag, elapsed_ms)
         }
         Command::Diff(args) => {
             if cli_contract::is_json() && args.stat {

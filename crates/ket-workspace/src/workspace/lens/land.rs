@@ -529,7 +529,7 @@ const fn is_zero_attempts(v: &usize) -> bool {
 }
 
 /// Structured result of landing all local edits from a human/agent lens.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LensLandReport {
     #[serde(flatten)]
@@ -567,6 +567,10 @@ pub struct LensLandReport {
     pub candidate: Option<CandidateFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<ket_core::VerificationEvidenceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<ket_core::DecisionExplanation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<ket_core::VerboseDiagnostics>,
 }
 
 fn format_superpositions_human(out: &mut String, superpositions: &[SuperpositionDetail], label: &str) {
@@ -752,6 +756,10 @@ pub struct LensCheckReport {
     pub candidate: Option<CandidateFingerprint>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<ket_core::DecisionExplanation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<ket_core::VerboseDiagnostics>,
 }
 
 impl LensCheckReport {
@@ -4476,6 +4484,7 @@ pub struct LensLandOptions {
     pub retry_policy: Option<CommitRetryPolicy>,
     pub target_track: Option<String>,
     pub fresh: bool,
+    pub diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 struct PlannedLensCandidate {
@@ -4780,6 +4789,84 @@ pub fn land_human_lens_with_transport(
     transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
     options: &LensLandOptions,
 ) -> Result<LensLandReport, String> {
+    let diag_opts = options.diagnostic_options;
+    let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
+    let base_frontier_before = diag_opts
+        .wants_explain()
+        .then(|| server.repo.frontier_id());
+    let landed_len_before = if diag_opts.wants_explain() {
+        server.repo.landed_patches.len()
+    } else {
+        0
+    };
+    let mut report = land_human_lens_with_transport_inner(
+        work_dir,
+        server,
+        actor_id,
+        intent,
+        transport,
+        options,
+    )?;
+    if let Some(start) = diag_start {
+        let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let base_graph = base_frontier_before
+            .as_deref()
+            .and_then(|f| server.repo.frontier_snapshots.get(f))
+            .unwrap_or(&server.repo.graph);
+        let patches: Vec<CausalPatch> = if server.repo.landed_patches.len() > landed_len_before {
+            server.repo.landed_patches[landed_len_before..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let selected_witnesses = if patches.is_empty() {
+            Vec::new()
+        } else {
+            server
+                .repo
+                .select_witnesses_for_patches(&server.repo.graph, &patches)
+        };
+        let actor_policy = server
+            .effective_policy_for_actor(actor_id, options.cert.as_ref())
+            .ok()
+            .map(|p| p.policy);
+        let target_track = options
+            .target_track
+            .clone()
+            .unwrap_or_else(|| server.default_landing_track());
+        let redaction = server.redaction_snapshot();
+        super::super::explain::attach_lens_land_diagnostics(
+            &mut report,
+            diag_opts,
+            if transport.is_some() {
+                "active_daemon"
+            } else {
+                "standalone"
+            },
+            total_ms,
+            &server.repo,
+            base_graph,
+            &server.repo.graph,
+            &patches,
+            &selected_witnesses,
+            None,
+            options.fresh,
+            actor_policy.as_ref(),
+            Some(actor_id),
+            Some(&target_track),
+            &redaction,
+        );
+    }
+    Ok(report)
+}
+
+fn land_human_lens_with_transport_inner(
+    work_dir: &Path,
+    server: &mut KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    transport: Option<&dyn crate::engine::WorkspaceSubmissionTransport>,
+    options: &LensLandOptions,
+) -> Result<LensLandReport, String> {
     let retry_policy = options
         .retry_policy
         .unwrap_or_else(|| server.commit_retry_policy());
@@ -4913,6 +5000,8 @@ pub fn land_human_lens_with_transport(
                 structural_conflicts: Vec::new(),
                 verification_failures: Vec::new(),
                 evidence: None,
+                explanation: None,
+                diagnostics: None,
             });
         }
 
@@ -5103,6 +5192,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: Vec::new(),
                         verification_failures: Vec::new(),
                         evidence,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::Superposition {
@@ -5199,6 +5290,8 @@ pub fn land_human_lens_with_transport(
                                             structural_conflicts: Vec::new(),
                                             verification_failures: Vec::new(),
                                             evidence: None,
+                                            explanation: None,
+                                            diagnostics: None,
                                         });
                                     }
                                 }
@@ -5227,6 +5320,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: Vec::new(),
                         verification_failures: Vec::new(),
                         evidence: None,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::CausalConflict {
@@ -5275,6 +5370,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: Vec::new(),
                         verification_failures: Vec::new(),
                         evidence: None,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::StructuralConflict {
@@ -5317,6 +5414,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: details,
                         verification_failures: Vec::new(),
                         evidence: None,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::VerificationFailed {
@@ -5363,6 +5462,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: Vec::new(),
                         verification_failures: vec![vf],
                         evidence: None,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::Cancelled { reason, .. } => {
@@ -5399,6 +5500,8 @@ pub fn land_human_lens_with_transport(
                         structural_conflicts: Vec::new(),
                         verification_failures: Vec::new(),
                         evidence: None,
+                        explanation: None,
+                        diagnostics: None,
                     });
                 }
                 crate::workspace::ChangeSetPublicationOutcome::Queued { .. } => {
@@ -5815,6 +5918,8 @@ pub fn land_human_lens_with_transport(
                 structural_conflicts,
                 verification_failures,
                 evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
+                explanation: None,
+                diagnostics: None,
             });
         }
 
@@ -5872,6 +5977,8 @@ pub fn land_human_lens_with_transport(
             structural_conflicts,
             verification_failures,
             evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
+            explanation: None,
+            diagnostics: None,
         });
     }
 
@@ -5930,6 +6037,10 @@ struct DetachedNoManifestCheckJob {
     active_superpositions: Vec<SuperpositionDetail>,
     active_causal_conflicts: Vec<CausalConflictDetail>,
     log_integrity_error: Option<String>,
+    diagnostic_options: ket_core::DiagnosticOptions,
+    target_track: String,
+    effective_actor: Option<String>,
+    actor_policy: Option<ket_crypto::CapabilityPolicy>,
 }
 
 struct DetachedManifestLensCheckJob {
@@ -5943,6 +6054,8 @@ struct DetachedManifestLensCheckJob {
     v2_active: bool,
     against_frontier: bool,
     fresh: bool,
+    diagnostic_options: ket_core::DiagnosticOptions,
+    actor_policy: Option<ket_crypto::CapabilityPolicy>,
     target_track: String,
     live_frontier: FrontierId,
     working_base: Option<FrontierId>,
@@ -6152,6 +6265,7 @@ impl DetachedLensDryCheckJob {
 
 impl DetachedNoManifestCheckJob {
     fn execute(self) -> Result<LensCheckReport, String> {
+        let diag_start = (!self.diagnostic_options.is_disabled()).then(std::time::Instant::now);
         let verification = check_dir_detached(
             &self.registry,
             &self.repo,
@@ -6163,7 +6277,7 @@ impl DetachedNoManifestCheckJob {
         let ok = verification.ok
             && self.active_superpositions.is_empty()
             && self.active_causal_conflicts.is_empty();
-        Ok(LensCheckReport {
+        let mut report = LensCheckReport {
             ok,
             status,
             dry_run: true,
@@ -6183,7 +6297,27 @@ impl DetachedNoManifestCheckJob {
             auth_decision: None,
             candidate: None,
             fresh: self.fresh,
-        })
+            explanation: None,
+            diagnostics: None,
+        };
+        if let Some(start) = diag_start {
+            super::super::explain::attach_lens_check_diagnostics(
+                &mut report,
+                self.diagnostic_options,
+                "standalone",
+                start.elapsed().as_secs_f64() * 1000.0,
+                &self.repo,
+                &self.repo.graph,
+                &self.repo.graph,
+                &[],
+                &[],
+                self.actor_policy.as_ref(),
+                self.effective_actor.as_deref(),
+                Some(&self.target_track),
+                &self.verifier.redaction,
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -6200,6 +6334,8 @@ impl DetachedManifestLensCheckJob {
             v2_active,
             against_frontier,
             fresh,
+            diagnostic_options,
+            actor_policy,
             target_track,
             live_frontier,
             working_base,
@@ -6222,6 +6358,7 @@ impl DetachedManifestLensCheckJob {
             log_integrity_error,
         } = self;
 
+        let diag_start = (!diagnostic_options.is_disabled()).then(std::time::Instant::now);
         let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
         let base_chunk_store = ChunkStore::open_readonly(&store_root);
         let preview = open_preview_chunk_store(&base_chunk_store, scratch.path());
@@ -6266,7 +6403,7 @@ impl DetachedManifestLensCheckJob {
                     log_integrity_error.as_deref(),
                 )?;
                 let status = super::super::deps::diagnostic(&verification.type_errors);
-                return Ok(LensCheckReport {
+                let mut report = LensCheckReport {
                     drift,
                     ok: verification.ok,
                     status,
@@ -6286,7 +6423,27 @@ impl DetachedManifestLensCheckJob {
                     auth_decision: None,
                     candidate: None,
                     fresh,
-                });
+                    explanation: None,
+                    diagnostics: None,
+                };
+                if let Some(start) = diag_start {
+                    super::super::explain::attach_lens_check_diagnostics(
+                        &mut report,
+                        diagnostic_options,
+                        "standalone",
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        fallback_repo,
+                        &fallback_repo.graph,
+                        &fallback_repo.graph,
+                        &[],
+                        &[],
+                        actor_policy.as_ref(),
+                        effective_actor.as_deref(),
+                        Some(&target_track),
+                        &local_verifier.redaction,
+                    );
+                }
+                return Ok(report);
             }
             let mut local_graph = planning_graph.clone();
             let mut local_patches = Vec::new();
@@ -6359,14 +6516,16 @@ impl DetachedManifestLensCheckJob {
                 &workspace_id,
                 manifest.base_frontier,
                 live_frontier.clone(),
-                target_track,
-                effective_actor.unwrap_or_else(|| "local-lens".to_string()),
+                target_track.clone(),
+                effective_actor
+                    .clone()
+                    .unwrap_or_else(|| "local-lens".to_string()),
                 &local_graph,
                 &local_patches,
                 fresh,
             )
             .ok();
-            return Ok(LensCheckReport {
+            let mut report = LensCheckReport {
                 drift,
                 ok: verification.ok,
                 status,
@@ -6386,7 +6545,27 @@ impl DetachedManifestLensCheckJob {
                 auth_decision: None,
                 candidate,
                 fresh,
-            });
+                explanation: None,
+                diagnostics: None,
+            };
+            if let Some(start) = diag_start {
+                super::super::explain::attach_lens_check_diagnostics(
+                    &mut report,
+                    diagnostic_options,
+                    "standalone",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    &base_repo,
+                    &base_repo.graph,
+                    &local_graph,
+                    &local_patches,
+                    &witnesses,
+                    actor_policy.as_ref(),
+                    effective_actor.as_deref(),
+                    Some(&target_track),
+                    &patch_verifier.redaction,
+                );
+            }
+            return Ok(report);
         }
 
         let existing_sup_nodes: BTreeSet<NodeId> = active_superpositions
@@ -6414,7 +6593,7 @@ impl DetachedManifestLensCheckJob {
                 &workspace_id,
                 manifest.base_frontier,
                 live_frontier.clone(),
-                target_track,
+                target_track.clone(),
                 effective_actor
                     .clone()
                     .unwrap_or_else(|| "local-lens".to_string()),
@@ -6426,7 +6605,7 @@ impl DetachedManifestLensCheckJob {
             let ok = verification.ok
                 && active_superpositions.is_empty()
                 && active_causal_conflicts.is_empty();
-            return Ok(LensCheckReport {
+            let mut report = LensCheckReport {
                 drift,
                 ok,
                 status,
@@ -6446,7 +6625,27 @@ impl DetachedManifestLensCheckJob {
                 auth_decision: effective_actor.is_some().then_some(AuthDecision::Allowed),
                 candidate,
                 fresh,
-            });
+                explanation: None,
+                diagnostics: None,
+            };
+            if let Some(start) = diag_start {
+                super::super::explain::attach_lens_check_diagnostics(
+                    &mut report,
+                    diagnostic_options,
+                    "standalone",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    &dry_repo,
+                    &dry_repo.graph,
+                    &dry_repo.graph,
+                    &[],
+                    &[],
+                    actor_policy.as_ref(),
+                    effective_actor.as_deref(),
+                    Some(&target_track),
+                    &verifier.redaction,
+                );
+            }
+            return Ok(report);
         }
 
         let dry_actor = effective_actor.as_deref().unwrap_or("local-lens");
@@ -6495,7 +6694,7 @@ impl DetachedManifestLensCheckJob {
                     &dry_repo,
                     &registry,
                 ) {
-                    return Ok(LensCheckReport {
+                    let mut report = LensCheckReport {
                         drift,
                         ok: false,
                         status: Some("security_rejected".to_string()),
@@ -6515,7 +6714,27 @@ impl DetachedManifestLensCheckJob {
                         auth_decision: denial.auth_decision,
                         candidate: None,
                         fresh,
-                    });
+                        explanation: None,
+                        diagnostics: None,
+                    };
+                    if let Some(start) = diag_start {
+                        super::super::explain::attach_lens_check_diagnostics(
+                            &mut report,
+                            diagnostic_options,
+                            "standalone",
+                            start.elapsed().as_secs_f64() * 1000.0,
+                            &dry_repo,
+                            batch_base_graph,
+                            &dry_repo.graph,
+                            std::slice::from_ref(&dry_patch),
+                            &[],
+                            actor_policy.as_ref(),
+                            effective_actor.as_deref(),
+                            Some(&target_track),
+                            &verifier.redaction,
+                        );
+                    }
+                    return Ok(report);
                 }
             }
 
@@ -6653,7 +6872,7 @@ impl DetachedManifestLensCheckJob {
             &workspace_id,
             manifest.base_frontier,
             live_frontier.clone(),
-            target_track,
+            target_track.clone(),
             dry_actor.to_owned(),
             &dry_repo.graph,
             &checked_patches,
@@ -6667,7 +6886,7 @@ impl DetachedManifestLensCheckJob {
             && active_causal_conflicts.is_empty()
             && structural.is_empty();
 
-        Ok(LensCheckReport {
+        let mut report = LensCheckReport {
             ok,
             status,
             dry_run: true,
@@ -6687,7 +6906,29 @@ impl DetachedManifestLensCheckJob {
             auth_decision: effective_actor.is_some().then_some(AuthDecision::Allowed),
             candidate,
             fresh,
-        })
+            explanation: None,
+            diagnostics: None,
+        };
+        if let Some(start) = diag_start {
+            let selected_witnesses =
+                dry_repo.select_witnesses_for_patches(&dry_repo.graph, &checked_patches);
+            super::super::explain::attach_lens_check_diagnostics(
+                &mut report,
+                diagnostic_options,
+                "standalone",
+                start.elapsed().as_secs_f64() * 1000.0,
+                &dry_repo,
+                &planning_graph,
+                &dry_repo.graph,
+                &checked_patches,
+                &selected_witnesses,
+                actor_policy.as_ref(),
+                effective_actor.as_deref(),
+                Some(&target_track),
+                &verifier.redaction,
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -6704,6 +6945,7 @@ fn prepare_dry_check_human_lens_locked(
         .clone()
         .unwrap_or_else(|| server.default_landing_track());
 
+    let diag_opts = super::super::explain::check_diagnostic_options(options);
     match preloaded {
         PreloadedLensCheckInputs::NoManifest => {
             if against_frontier {
@@ -6711,7 +6953,7 @@ fn prepare_dry_check_human_lens_locked(
                     if let Err(denial) =
                         server.preflight_lens_actor(actor, options.cert.as_ref(), &target_track)
                     {
-                        return Ok(PreparedLensDryCheck::Immediate(Box::new(LensCheckReport {
+                        let mut report = LensCheckReport {
                             drift: None,
                             ok: false,
                             status: Some("security_rejected".to_string()),
@@ -6731,7 +6973,31 @@ fn prepare_dry_check_human_lens_locked(
                             auth_decision: denial.auth_decision,
                             candidate: None,
                             fresh: options.fresh,
-                        })));
+                            explanation: None,
+                            diagnostics: None,
+                        };
+                        if !diag_opts.is_disabled() {
+                            let actor_policy = server
+                                .effective_policy_for_actor(actor, options.cert.as_ref())
+                                .ok()
+                                .map(|p| p.policy);
+                            super::super::explain::attach_lens_check_diagnostics(
+                                &mut report,
+                                diag_opts,
+                                "standalone",
+                                0.0,
+                                &server.repo,
+                                &server.repo.graph,
+                                &server.repo.graph,
+                                &[],
+                                &[],
+                                actor_policy.as_ref(),
+                                Some(actor),
+                                Some(&target_track),
+                                &server.redaction_snapshot(),
+                            );
+                        }
+                        return Ok(PreparedLensDryCheck::Immediate(Box::new(report)));
                     }
                 }
             }
@@ -6766,6 +7032,15 @@ fn prepare_dry_check_human_lens_locked(
                 options.cert.as_ref(),
                 options.fresh,
             );
+            let actor_policy = if diag_opts.is_disabled() {
+                None
+            } else {
+                options
+                    .actor_id
+                    .as_deref()
+                    .and_then(|a| server.effective_policy_for_actor(a, options.cert.as_ref()).ok())
+                    .map(|p| p.policy)
+            };
             Ok(PreparedLensDryCheck::NeedsVerification(Box::new(
                 DetachedLensDryCheckJob {
                     inner: DetachedLensDryCheckKind::NoManifest(Box::new(
@@ -6780,6 +7055,10 @@ fn prepare_dry_check_human_lens_locked(
                             active_superpositions,
                             active_causal_conflicts,
                             log_integrity_error,
+                            diagnostic_options: diag_opts,
+                            target_track,
+                            effective_actor: options.actor_id.clone(),
+                            actor_policy,
                         },
                     )),
                 },
@@ -6810,7 +7089,7 @@ fn prepare_dry_check_human_lens_locked(
                         Ok(snap) => Some(snap),
                         Err(denial) => {
                             let files: Vec<String> = changed_paths.keys().cloned().collect();
-                            return Ok(PreparedLensDryCheck::Immediate(Box::new(LensCheckReport {
+                            let mut report = LensCheckReport {
                                 drift,
                                 ok: false,
                                 status: Some("security_rejected".to_string()),
@@ -6830,7 +7109,31 @@ fn prepare_dry_check_human_lens_locked(
                                 auth_decision: denial.auth_decision,
                                 candidate: None,
                                 fresh: options.fresh,
-                            })));
+                                explanation: None,
+                                diagnostics: None,
+                            };
+                            if !diag_opts.is_disabled() {
+                                let actor_policy = server
+                                    .effective_policy_for_actor(actor, effective_cert.as_ref())
+                                    .ok()
+                                    .map(|p| p.policy);
+                                super::super::explain::attach_lens_check_diagnostics(
+                                    &mut report,
+                                    diag_opts,
+                                    "standalone",
+                                    0.0,
+                                    &server.repo,
+                                    &server.repo.graph,
+                                    &server.repo.graph,
+                                    &[],
+                                    &[],
+                                    actor_policy.as_ref(),
+                                    Some(actor),
+                                    Some(&target_track),
+                                    &server.redaction_snapshot(),
+                                );
+                            }
+                            return Ok(PreparedLensDryCheck::Immediate(Box::new(report)));
                         }
                     }
                 } else {
@@ -6881,6 +7184,14 @@ fn prepare_dry_check_human_lens_locked(
             );
             let dry_repo = server.clone_speculative_repo_without_stale_pending();
             let full_repo_for_local_fallback = (!against_frontier).then(|| server.repo.clone());
+            let actor_policy = if diag_opts.is_disabled() {
+                None
+            } else {
+                effective_actor
+                    .as_deref()
+                    .and_then(|a| server.effective_policy_for_actor(a, effective_cert.as_ref()).ok())
+                    .map(|p| p.policy)
+            };
             Ok(PreparedLensDryCheck::NeedsVerification(Box::new(
                 DetachedLensDryCheckJob {
                     inner: DetachedLensDryCheckKind::Lens(Box::new(DetachedManifestLensCheckJob {
@@ -6894,6 +7205,8 @@ fn prepare_dry_check_human_lens_locked(
                         v2_active: server.change_set_publication_active(),
                         against_frontier,
                         fresh: options.fresh,
+                        diagnostic_options: diag_opts,
+                        actor_policy,
                         target_track,
                         live_frontier: frontier,
                         working_base,

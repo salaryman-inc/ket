@@ -572,7 +572,7 @@ pub(super) fn inspect(
             && pending_patches.is_empty()
             && superpositions.is_empty()
             && causal_conflicts.is_empty();
-        let payload = json!({
+        let mut payload = json!({
             "frontier": local_frontier,
             "workingBase": m.base_frontier,
             "clean": clean,
@@ -590,6 +590,20 @@ pub(super) fn inspect(
             "finality": finality,
             "secretsNeedingRotation": secrets_needing_rotation,
         });
+        let diag_opts = crate::cli_contract::diagnostic_options();
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = crate::cli_contract::build_status_explanation_and_diagnostics(
+                &payload,
+                "standalone",
+                0.0,
+                None,
+            );
+            crate::cli_contract::attach_json_diagnostics_and_explanation(
+                &mut payload,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
@@ -605,7 +619,7 @@ pub(super) fn inspect(
         }
     }
     if !quiet {
-        for (line, _) in summary_entries {
+        for (line, _) in &summary_entries {
             println!("{line}");
         }
     }
@@ -769,6 +783,44 @@ pub(super) fn inspect(
             )
         }) {
             println!("Next: run `ket sync` to reconcile known remote changes.");
+        }
+    }
+    let diag_opts = crate::cli_contract::diagnostic_options();
+    if !diff && !diag_opts.is_disabled() {
+        let superpositions: Vec<SuperpositionDetail> = ws
+            .repo
+            .active_superpositions
+            .iter()
+            .map(SuperpositionDetail::from_node)
+            .collect();
+        let clean = changed == 0
+            && ws.repo.pending_patches.is_empty()
+            && superpositions.is_empty()
+            && ws.repo.active_causal_conflicts.is_empty();
+        let semantic_ops: Vec<Value> = summary_entries.into_iter().map(|(_, v)| v).collect();
+        let status_snap = json!({
+            "frontier": local_frontier,
+            "workingBase": m.base_frontier,
+            "clean": clean,
+            "drift": drift,
+            "remoteFreshness": remote_freshness,
+            "files": json_files,
+            "semanticOps": semantic_ops,
+            "pendingPatches": ws.repo.pending_patches.len(),
+            "superpositions": superpositions,
+            "causalConflicts": Vec::<Value>::new(),
+        });
+        let (exp, diag) = crate::cli_contract::build_status_explanation_and_diagnostics(
+            &status_snap,
+            "standalone",
+            0.0,
+            None,
+        );
+        if let Some(ref exp) = exp {
+            crate::cli_contract::emit_human_explanation(exp, false);
+        }
+        if let Some(ref diag) = diag {
+            crate::cli_contract::emit_human_diagnostics(diag);
         }
     }
     Ok(())

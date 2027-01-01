@@ -175,6 +175,7 @@ pub struct LensCheckOptions {
     pub session_id: Option<String>,
     pub metadata: BTreeMap<String, String>,
     pub target_track: Option<String>,
+    pub diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 /// Structured authority or policy denial shared between `ket check` and `ket land`.

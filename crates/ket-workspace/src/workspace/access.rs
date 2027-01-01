@@ -1593,4 +1593,19 @@ impl KetWorkspaceServer {
             cert: Some(cert),
         }
     }
+
+    /// Resolve the live [`EffectivePolicy`] for `actor_id` with optional short-lived certificate.
+    pub(crate) fn effective_policy_for_actor(
+        &self,
+        actor_id: &str,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<EffectivePolicy, String> {
+        let cert_val = match cert {
+            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
+            None => Value::Null,
+        };
+        self.resolve_actor_authority(actor_id, &cert_val)
+            .map(|(_, eff)| eff)
+            .map_err(|(reason, _)| reason)
+    }
 }
