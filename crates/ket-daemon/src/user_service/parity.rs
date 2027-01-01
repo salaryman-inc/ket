@@ -3,19 +3,27 @@
 
 use crate::service_ipc::VerifiedCallerAuthority;
 use crate::workspace::{
-    build_next_lens_patch, compute_lens_drift, compute_remote_freshness, ensure_in_place_lens,
-    load_lens_registry, open_human_lens, open_raw_lens, refresh_lens_after_resolve, register_lens,
-    unregister_lens, CausalConflictDetail, DaemonLandPatchRequest, KetWorkspaceServer, LensLock,
-    LensRegistryEntry, LocalLensManifest, RemoteFreshnessState, SuperpositionDetail,
+    compute_lens_drift, compute_remote_freshness, ensure_in_place_lens, load_lens_registry,
+    open_human_lens, open_raw_lens, refresh_lens_after_resolve, register_lens, unregister_lens,
+    CausalConflictDetail, ChangeSetPublicationOptions, KetWorkspaceServer, LensLock,
+    LensRegistryEntry, LocalLensManifest, PreparedRevertPayload, RemoteFreshnessState,
+    RevertExecutionOutcome, RevertPrepareOptions, RevertPreview, RevertPreviewRequest,
+    RevertSelection, SuperpositionDetail,
 };
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::diff::DiffQuery;
 use ket_core::{
-    apply_patch_set, render_node_body, render_span_indexed, render_variant_body, CausalPatch,
-    FinalityState, GraphOp, MerkleInclusionProof, NodeId, NodeKind, PatchCorrelation,
-    SemanticGraph, SemanticNode, SuperpositionNode, SuperpositionVariant,
+    apply_patch_set, render_node_body, render_span_indexed, render_variant_body, ActorId,
+    CausalPatch, FinalityState, GraphOp, MerkleInclusionProof, NodeId, NodeKind, SemanticGraph,
+    SemanticNode, SuperpositionNode, SuperpositionVariant,
 };
-use ket_crypto::{allows_pattern, verify_patch_signature, CapabilityPolicy, CertDecision, CertScope, LogEntry, ShortLivedCert};
+use ket_crypto::change_set::{
+    verify_mixed_audit_log_integrity, AuditLogEntry, PreparedChangeSetCandidate, SignedChangeSet,
+};
+use ket_crypto::{
+    allows_pattern, verify_patch_signature, CapabilityPolicy, CertDecision, CertScope, LogEntry,
+    ShortLivedCert,
+};
 use ket_lang::LanguageBindRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -198,35 +206,72 @@ pub struct LensRefreshAfterResolveRequest {
     pub rel_path: Option<String>,
 }
 
-/// Request payload for `workspace.revert.prepare` (`ket revert <patch>`).
+const fn default_true() -> bool {
+    true
+}
+
+/// Request payload for `workspace.revert.preview` (`ket revert --dry-run`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertPreviewIpcRequest {
+    pub selection: RevertSelection,
+    pub actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default = "default_true")]
+    pub run_isolated_verification: bool,
+}
+
+/// Request payload for `workspace.revert.prepare` (`ket revert <patch|patches|--change-set>`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevertPrepareRequest {
-    /// Patch ID to invert.
+    /// Legacy single patch ID to invert (when `selection` is omitted).
+    #[serde(default)]
     pub patch_id: String,
-    /// Authenticated author ID that will sign the inverse patch locally.
+    /// Authenticated author ID that will sign the inverse locally.
     pub actor_id: String,
-    /// Optional durable `ket.operationId` to embed in patch metadata.
+    /// Optional durable `ket.operationId` to embed in metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Extended revert selection (selected patch IDs or whole change set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<RevertSelection>,
+    /// Optional destination landing track override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_track: Option<String>,
+    /// Optional custom intent message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    /// Optional frontier-pinned preview plan ID from `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_preview_id: Option<String>,
+    /// Optional pinned frontier ID from `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_frontier: Option<String>,
+    /// Optional pinned audit log tip hash from `--dry-run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_log_tip: Option<String>,
 }
 
 /// Response payload for `workspace.revert.prepare` carrying bounded authenticated history evidence
-/// so the thin CLI client can independently validate the inverse patch before signing locally.
+/// so the thin CLI client can independently validate the inverse patch or change set before signing locally.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevertPrepareResponse {
     /// Canonical genesis workspace identity (`ket-ws-v1:<merkle-root>`).
     pub workspace_id: String,
-    /// Unsigned inverse patch ready for local client verification and ML-DSA-87 signing.
+    /// Unsigned inverse patch ready for local client verification and ML-DSA-87 signing (v1 compatibility).
     pub unsigned_patch: CausalPatch,
-    /// Reverted patch ID.
+    /// Primary reverted patch ID (or requested changeSetId for whole change-set reverts).
     pub reverted_patch_id: String,
     /// Current workspace frontier when prepared.
     pub frontier: String,
-    /// Target landing track bound in `unsigned_patch.authorization`.
+    /// Target landing track bound in authorization context.
     pub target_track: String,
-    /// Bounded contiguous SHA-512 hash-chained audit-log entries `0..log_entry_count`.
+    /// Bounded contiguous v1 SHA-512 hash-chained audit-log entries `0..log_entry_count` (empty when v2 entries exist).
     pub audit_entries: Vec<LogEntry>,
     /// Excised patch IDs skipped during deterministic history replay.
     #[serde(default)]
@@ -238,6 +283,37 @@ pub struct RevertPrepareResponse {
     /// `genesis_preimages` to `workspace_id`.
     #[serde(default)]
     pub genesis_proofs: BTreeMap<NodeId, MerkleInclusionProof>,
+    /// Frontier-pinned revert preview summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<RevertPreview>,
+    /// Unsigned `ket-change-set-v1` candidate when v2 writes are active on the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_change_set: Option<PreparedChangeSetCandidate>,
+    /// Unsigned v1 inverse patch(es) when v2 writes remain gated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_v1_patches: Option<Vec<CausalPatch>>,
+    /// Canonical JSONL lines of bounded mixed v1+v2 audit entries for independent client verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audit_jsonl_lines: Vec<String>,
+}
+
+/// Request payload for `workspace.revert.submit` submitting a client-signed inverse change set or v1 patch(es).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevertSubmitRequest {
+    pub selection: RevertSelection,
+    pub target_track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_preview_id: Option<String>,
+    pub expected_frontier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_log_tip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_change_set: Option<SignedChangeSet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_v1_patches: Vec<CausalPatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cosigner_certs: BTreeMap<ActorId, ShortLivedCert>,
 }
 
 /// Action kind for `proposal.bundle` (`ket proposal export/import/review-bundle/reject-bundle/admit/submit`).
@@ -354,17 +430,110 @@ fn caller_can_read_module(verified: &VerifiedCallerAuthority, module: &str) -> b
         && cert_scope.is_none_or(|s| allows_module_pattern(&s.allowed_read_modules, module))
 }
 
-struct HistoryView<'a> {
-    groups: Vec<Vec<&'a LogEntry>>,
+#[derive(Clone)]
+struct HistoryPatchItem {
+    log_index: usize,
+    entry_hash: String,
+    change_set_id: Option<String>,
+    member_index: Option<u32>,
+    patch: CausalPatch,
+    signature_verified: bool,
 }
 
-impl<'a> HistoryView<'a> {
-    fn read(ws: &'a KetWorkspaceServer) -> Result<Self, String> {
-        let entries: Vec<_> = ws
-            .log
-            .entries
+struct HistoryView {
+    groups: Vec<Vec<HistoryPatchItem>>,
+    all_items: Vec<HistoryPatchItem>,
+    total_audit_entries: usize,
+}
+
+impl HistoryView {
+    fn read(ws: &KetWorkspaceServer) -> Result<Self, String> {
+        let audit_entries = ws.audit_entries()?;
+        let total_audit_entries = audit_entries.len();
+        let mut all_items = Vec::new();
+        for entry in &audit_entries {
+            match entry {
+                AuditLogEntry::V1(v1) => {
+                    let sig_ok = ws
+                        .keys
+                        .get(&v1.patch.author)
+                        .is_some_and(|k| verify_patch_signature(&v1.patch, k));
+                    all_items.push(HistoryPatchItem {
+                        log_index: v1.index,
+                        entry_hash: v1.entry_hash.clone(),
+                        change_set_id: None,
+                        member_index: None,
+                        patch: v1.patch.clone(),
+                        signature_verified: sig_ok,
+                    });
+                }
+                AuditLogEntry::V2(v2) => {
+                    let expected_repo = ws.repository_binding().map_err(|e| e.to_string())?;
+                    let author_cert = v2
+                        .envelope
+                        .header
+                        .authorization_context
+                        .cert_id
+                        .as_deref()
+                        .and_then(|cid| ws.access.issued_certs.get(cid));
+                    let env_ok = ket_crypto::change_set::verify_envelope_crypto(
+                        &v2.envelope,
+                        &expected_repo,
+                        &ws.keys,
+                        author_cert,
+                        &ws.access.issued_certs,
+                        false,
+                        None,
+                    )
+                    .is_ok();
+                    for (idx, member) in v2.members.iter().enumerate() {
+                        all_items.push(HistoryPatchItem {
+                            log_index: v2.index,
+                            entry_hash: v2.entry_hash.clone(),
+                            change_set_id: Some(v2.envelope.change_set_id.clone()),
+                            member_index: Some(idx as u32),
+                            patch: member.to_causal_patch(),
+                            signature_verified: env_ok,
+                        });
+                    }
+                }
+                AuditLogEntry::V2Shredded(shredded) => {
+                    let expected_repo = ws.repository_binding().map_err(|e| e.to_string())?;
+                    let author_cert = shredded
+                        .envelope
+                        .header
+                        .authorization_context
+                        .cert_id
+                        .as_deref()
+                        .and_then(|cid| ws.access.issued_certs.get(cid));
+                    let env_ok = ket_crypto::change_set::verify_envelope_crypto(
+                        &shredded.envelope,
+                        &expected_repo,
+                        &ws.keys,
+                        author_cert,
+                        &ws.access.issued_certs,
+                        false,
+                        None,
+                    )
+                    .is_ok();
+                    for (slot, member) in &shredded.retained_members {
+                        all_items.push(HistoryPatchItem {
+                            log_index: shredded.index,
+                            entry_hash: shredded.entry_hash.clone(),
+                            change_set_id: Some(shredded.envelope.change_set_id.clone()),
+                            member_index: Some(*slot),
+                            patch: member.to_causal_patch(),
+                            signature_verified: env_ok,
+                        });
+                    }
+                }
+            }
+        }
+
+        let active_items: Vec<HistoryPatchItem> = all_items
             .iter()
-            .filter(|e| !ws.excised_patch_ids.contains(&e.patch.id))
+            .filter(|item| !ws.excised_patch_ids.contains(&item.patch.id))
+            .cloned()
             .collect();
         let count = ws.repo.frontier_index;
         let mut groups = vec![vec![]];
@@ -374,24 +543,29 @@ impl<'a> HistoryView<'a> {
             let tips = ws.repo.tip_patch_ids_at(&frontier);
             let end = if !tips.is_empty() {
                 start + tips.len()
-            } else if entries.len() == count {
+            } else if active_items.len() == count {
                 n
             } else if let Some(cp) = ws.object_store.load_named_checkpoint(&frontier)? {
-                entries.partition_point(|e| e.index < cp.log_entry_count)
+                active_items.partition_point(|e| e.log_index < cp.log_entry_count)
             } else {
                 return Err(format!("Missing audit boundary for {frontier}"));
             };
             if end <= start
-                || end > entries.len()
-                || (n == count && end != entries.len())
-                || (!tips.is_empty() && !entries[start..end].iter().map(|e| &e.patch.id).eq(&tips))
+                || end > active_items.len()
+                || (n == count && end != active_items.len())
+                || (!tips.is_empty()
+                    && !active_items[start..end].iter().map(|e| &e.patch.id).eq(&tips))
             {
                 return Err(format!("Cannot identify audit entries for {frontier}"));
             }
-            groups.push(entries[start..end].to_vec());
+            groups.push(active_items[start..end].to_vec());
             start = end;
         }
-        Ok(Self { groups })
+        Ok(Self {
+            groups,
+            all_items,
+            total_audit_entries,
+        })
     }
 
     fn index(&self, frontier: &str) -> Result<usize, String> {
@@ -409,15 +583,9 @@ impl<'a> HistoryView<'a> {
         if index == ws.repo.frontier_index {
             return Ok(ws.repo.graph.clone());
         }
-        if ws.excised_patch_ids.is_empty() {
-            if let Some(cp) = ws
-                .object_store
-                .load_named_checkpoint(&format!("F{index}"))?
-            {
-                if cp.log_entry_count == self.groups[index].last().unwrap().index + 1 {
-                    return ws.object_store.hydrate_graph(&cp);
-                }
-            }
+        let frontier = format!("F{index}");
+        if let Some(graph) = ws.load_frontier_snapshot_readonly(&frontier)? {
+            return Ok(graph);
         }
         let mut graph = ws.genesis_graph.clone();
         for (n, group) in self.groups.iter().enumerate().take(index + 1).skip(1) {
@@ -454,7 +622,15 @@ const fn op_name(op: &GraphOp) -> &'static str {
 }
 
 fn verify_audit(ws: &KetWorkspaceServer) -> Result<(), String> {
-    let report = ws.log.verify_integrity(Some(&ws.keys));
+    let entries = ws.audit_entries()?;
+    let expected_repo = ws.repository_binding().map_err(|e| e.to_string())?;
+    let report = verify_mixed_audit_log_integrity(
+        &entries,
+        Some(&expected_repo),
+        Some(&ws.keys),
+        Some(&ws.access.issued_certs),
+        ws.format_activation.as_ref(),
+    );
     if !report.ok {
         return Err(format!(
             "Audit verification failed: {}",
@@ -1121,30 +1297,26 @@ pub(crate) fn execute_log(
     let history = HistoryView::read(ws).map_err(WorkspaceError::from_legacy_message)?;
     let mut labels = BTreeMap::new();
     for (n, group) in history.groups.iter().enumerate() {
-        for e in group {
-            labels.insert(e.index, format!("F{n}"));
+        for item in group {
+            labels.insert(item.patch.id.clone(), format!("F{n}"));
         }
     }
     let mut entries = Vec::new();
     let mut found = false;
-    for e in ws.log.entries.iter().rev() {
-        let p = &e.patch;
-        let label = labels.get(&e.index).map_or("excised", String::as_str);
-        if req
-            .revision
-            .as_deref()
-            .is_some_and(|s| s != p.id && s != label)
-        {
+    for item in history.all_items.iter().rev() {
+        let p = &item.patch;
+        let label = labels.get(&p.id).map_or("excised", String::as_str);
+        if req.revision.as_deref().is_some_and(|s| {
+            s != p.id && s != label && item.change_set_id.as_deref() != Some(s)
+        }) {
             continue;
         }
         found = true;
-        let signature_verified = ws
-            .keys
-            .get(&p.author)
-            .is_some_and(|k| verify_patch_signature(p, k));
         let mut entry = json!({
             "frontier": label,
             "patchId": p.id,
+            "changeSetId": item.change_set_id,
+            "memberIndex": item.member_index,
             "author": p.author,
             "intent": p.intent,
             "goalId": p.goal_id,
@@ -1153,9 +1325,9 @@ pub(crate) fn execute_log(
             "baseFrontier": p.base_frontier,
             "parents": p.parents,
             "witnessesCount": p.witnesses.len(),
-            "index": e.index,
-            "entryHash": e.entry_hash,
-            "signatureVerified": signature_verified,
+            "index": item.log_index,
+            "entryHash": item.entry_hash,
+            "signatureVerified": item.signature_verified,
         });
         if req.revision.is_some() {
             entry["operations"] = json!(p
@@ -1168,7 +1340,7 @@ pub(crate) fn execute_log(
     }
     if req.revision.as_deref().is_some_and(|s| s != "F0") && !found {
         return Err(WorkspaceError::missing_dependency(format!(
-            "Unknown patch or frontier {}",
+            "Unknown patch, change set, or frontier {}",
             req.revision.as_deref().unwrap_or_default()
         )));
     }
@@ -1176,7 +1348,7 @@ pub(crate) fn execute_log(
     Ok(json!({
         "entries": entries,
         "auditVerified": true,
-        "entryCount": ws.log.entries.len(),
+        "entryCount": history.total_audit_entries,
         "genesisNodes": ws.genesis_graph.nodes.len(),
     }))
 }
@@ -1945,61 +2117,43 @@ pub(crate) fn execute_lens_refresh_after_resolve(
     }))
 }
 
-fn inverse_ops(before: &SemanticGraph, patch: &CausalPatch) -> Result<Vec<GraphOp>, String> {
-    let mut ops = Vec::new();
-    for op in patch.mutates.iter().rev() {
-        let node_id = op.target_node_id().to_owned();
-        if matches!(op, GraphOp::AddNode { .. }) {
-            ops.push(GraphOp::RemoveNode { node_id });
-            continue;
-        }
-        let old = before
-            .get_node(&node_id)
-            .ok_or_else(|| format!("Missing preimage for {node_id}"))?;
-        ops.push(match op {
-            GraphOp::RemoveNode { .. } => {
-                let mut node = old.clone();
-                node.id = before.allocate_unique_id("restored", &old.module, &old.name);
-                GraphOp::AddNode { node }
-            }
-            GraphOp::RenameSymbol { .. } => GraphOp::RenameSymbol {
-                node_id,
-                new_name: old.name.clone(),
-            },
-            GraphOp::SetProjection { .. } => GraphOp::SetProjection {
-                node_id,
-                projection: old.projection(),
-            },
-            GraphOp::MoveNode { .. } => GraphOp::MoveNode {
-                node_id,
-                target_module: old.module.to_string(),
-                target_file_path: old.file_path.as_deref().map(str::to_owned),
-            },
-            GraphOp::MutateBody { .. } => GraphOp::MutateBody {
-                node_id,
-                new_body: old.body.clone(),
-                new_edges: old.edges.clone(),
-                new_symbol_spans: old.is_span_indexed().then(|| old.symbol_spans.clone()),
-                new_blob_ref: old.blob_ref.as_deref().cloned(),
-            },
-            GraphOp::ChangeContract { .. } | GraphOp::ResolveSuperposition { .. } => {
-                GraphOp::ChangeContract {
-                    node_id,
-                    new_contract: old.contract.clone(),
-                    new_body: old.body.clone(),
-                    new_edges: old.edges.clone(),
-                    new_symbol_spans: old.is_span_indexed().then(|| old.symbol_spans.clone()),
-                    new_blob_ref: old.blob_ref.as_deref().cloned(),
-                }
-            }
-            GraphOp::AddNode { .. } => unreachable!(),
-        });
-    }
-    ops.sort_by_key(|op| matches!(op, GraphOp::SetProjection { .. }));
-    Ok(ops)
+fn verified_caller_cert<'a>(
+    ws: &'a KetWorkspaceServer,
+    verified: &VerifiedCallerAuthority,
+) -> Option<&'a ShortLivedCert> {
+    verified
+        .as_agent()
+        .and_then(|agent| ws.access.issued_certs.get(&agent.cert_id))
 }
 
-/// Execute `workspace.revert.prepare` (`ket revert <patch>`).
+/// Execute `workspace.revert.preview` (`ket revert --dry-run`).
+pub(crate) fn execute_revert_preview(
+    ws: &mut KetWorkspaceServer,
+    verified: &VerifiedCallerAuthority,
+    req: &RevertPreviewIpcRequest,
+) -> WorkspaceResult<Value> {
+    if req.actor_id != verified.actor_id() {
+        return Err(WorkspaceError::permission_denied(format!(
+            "Revert preview actor '{}' does not match authenticated caller '{}'",
+            req.actor_id,
+            verified.actor_id()
+        )));
+    }
+    let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+    let actor_cert = verified_caller_cert(ws, verified);
+    let preview = ws.preview_revert(&RevertPreviewRequest {
+        selection: req.selection.clone(),
+        actor_id: &req.actor_id,
+        actor_cert,
+        target_track: req.target_track.as_deref(),
+        intent: req.intent.as_deref(),
+        run_isolated_verification: req.run_isolated_verification,
+    })?;
+    serde_json::to_value(preview)
+        .map_err(|e| WorkspaceError::general(format!("Encode revert preview: {e}")))
+}
+
+/// Execute `workspace.revert.prepare` (`ket revert <patch|patches|--change-set>`).
 pub(crate) fn execute_revert_prepare(
     ws: &mut KetWorkspaceServer,
     verified: &VerifiedCallerAuthority,
@@ -2013,111 +2167,67 @@ pub(crate) fn execute_revert_prepare(
         )));
     }
     let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
-    verify_audit(ws).map_err(WorkspaceError::from_legacy_message)?;
-    if !ws.repo.pending_patches.is_empty() {
-        return Err(WorkspaceError::conflict(
-            "Resolve pending patches before reverting",
-        ));
-    }
-    let history = HistoryView::read(ws).map_err(WorkspaceError::from_legacy_message)?;
-    let (n, entry) = history
-        .groups
-        .iter()
-        .enumerate()
-        .find_map(|(n, group)| {
-            group
-                .iter()
-                .find(|e| e.patch.id == req.patch_id)
-                .map(|e| (n, *e))
-        })
-        .ok_or_else(|| {
-            WorkspaceError::missing_dependency(format!("Unknown or excised patch {}", req.patch_id))
-        })?;
-    let touched: BTreeSet<_> = entry
-        .patch
-        .mutates
-        .iter()
-        .map(GraphOp::target_node_id)
-        .collect();
-    for other in history.groups[n..].iter().flatten() {
-        if other.patch.id != req.patch_id
-            && other
-                .patch
-                .mutates
-                .iter()
-                .any(|op| touched.contains(op.target_node_id()))
-        {
-            return Err(WorkspaceError::conflict(format!(
-                "Cannot revert {}: overlapping changes in {}",
-                req.patch_id, other.patch.id
-            )));
-        }
-    }
-    let before = history
-        .graph(ws, n - 1)
-        .map_err(WorkspaceError::from_legacy_message)?;
-    let ops = inverse_ops(&before, &entry.patch).map_err(WorkspaceError::from_legacy_message)?;
-    let mut candidate = entry.patch.clone();
-    candidate.mutates.clone_from(&ops);
-    candidate.assumes.clear();
-    candidate.signature = None;
-    let trial = apply_patch_set(&ws.repo.graph, std::slice::from_ref(&candidate));
-    if !trial.structural_conflicts.is_empty()
-        || !trial.causal_conflicts.is_empty()
-        || !trial.superpositions.is_empty()
-    {
-        return Err(WorkspaceError::conflict(format!(
-            "Cannot revert {} cleanly",
-            req.patch_id
-        )));
-    }
-    for other in history.groups[n..]
-        .iter()
-        .flatten()
-        .filter(|e| e.index > entry.index)
-    {
-        for assumption in &other.patch.assumes {
-            if ws.repo.graph.check_assumption(assumption).is_ok()
-                && trial.graph.check_assumption(assumption).is_err()
-            {
-                return Err(WorkspaceError::conflict(format!(
-                    "Revert would break an assumption of {}",
-                    other.patch.id
-                )));
+    let actor_cert = verified_caller_cert(ws, verified);
+    let selection = req.selection.clone().unwrap_or_else(|| {
+        if req.patch_id.starts_with("cs1_") {
+            RevertSelection::ChangeSet {
+                change_set_id: req.patch_id.clone(),
+            }
+        } else {
+            RevertSelection::Patches {
+                patch_ids: vec![req.patch_id.clone()],
             }
         }
-    }
-    let witnesses = ws.repo.registered_witnesses.to_vec();
-    if !ws.verify_graph(&trial.graph, &witnesses).ok {
-        return Err(WorkspaceError::verification_failed(format!(
-            "Revert of {} failed verification",
-            req.patch_id
-        )));
-    }
-    let entry_index = entry.index;
-    let total_entries = ws.log.entries.len();
+    });
+    let op_id = req.operation_id.as_deref().unwrap_or("");
+    let prepared = ws.prepare_revert_execution(&RevertPrepareOptions {
+        selection,
+        actor_id: &req.actor_id,
+        actor_cert,
+        target_track: req.target_track.as_deref(),
+        intent: req.intent.as_deref(),
+        operation_id: op_id,
+        expected_preview_id: req.expected_preview_id.as_deref(),
+        expected_frontier: req.expected_frontier.as_deref(),
+        expected_log_tip: req.expected_log_tip.as_deref(),
+    })?;
+
+    let all_entries = ws
+        .audit_entries()
+        .map_err(WorkspaceError::from_legacy_message)?;
+    let total_entries = all_entries.len();
     if total_entries > MAX_REVERT_EVIDENCE_ENTRIES {
         return Err(WorkspaceError::resource_limit(format!(
-            "Audit log length {} for revert of {} exceeds bounded client verification limit {}",
-            total_entries,
-            req.patch_id,
-            MAX_REVERT_EVIDENCE_ENTRIES
+            "Audit log length {total_entries} for revert exceeds bounded client verification limit {MAX_REVERT_EVIDENCE_ENTRIES}"
         )));
     }
-    let audit_entries: Vec<LogEntry> = ws.log.entries.iter().cloned().collect();
-    if audit_entries.len() != total_entries
-        || audit_entries
-            .get(entry_index)
-            .is_none_or(|e| e.index != entry_index || e.patch.id != req.patch_id)
-    {
-        return Err(WorkspaceError::integrity_error(format!(
-            "Inconsistent audit log entries for patch {}",
-            req.patch_id
-        )));
+    let mut v1_entries = Vec::new();
+    let mut all_v1 = true;
+    let mut audit_jsonl_lines = Vec::with_capacity(all_entries.len());
+    for entry in &all_entries {
+        let line = entry
+            .encode_jsonl_line()
+            .map_err(|e| WorkspaceError::integrity_error(format!("Encode audit entry: {e}")))?;
+        audit_jsonl_lines.push(line);
+        if let AuditLogEntry::V1(v1) = entry {
+            v1_entries.push(v1.clone());
+        } else {
+            all_v1 = false;
+        }
     }
+    if !all_v1 {
+        v1_entries.clear();
+    }
+
     let mut genesis_preimages = BTreeMap::new();
     let mut genesis_proofs = BTreeMap::new();
-    for node_id in &touched {
+    let touched: BTreeSet<&str> = prepared
+        .preview
+        .selected_patches
+        .iter()
+        .flat_map(|p| p.touched_nodes.iter().map(String::as_str))
+        .collect();
+    for node_id in touched {
         if let Some(node) = ws.genesis_graph.get_node(node_id) {
             let proof = ws
                 .genesis_graph
@@ -2127,44 +2237,114 @@ pub(crate) fn execute_revert_prepare(
                         "Failed to construct genesis Merkle proof for node '{node_id}'"
                     ))
                 })?;
-            genesis_preimages.insert((*node_id).to_owned(), node.clone());
-            genesis_proofs.insert((*node_id).to_owned(), proof);
+            genesis_preimages.insert(node_id.to_owned(), node.clone());
+            genesis_proofs.insert(node_id.to_owned(), proof);
         }
     }
-    let workspace_id = ws.workspace_id();
-    let target_track = ws.default_landing_track();
-    let excised_patch_ids = ws.excised_patch_ids.clone();
-    let mut correlation = PatchCorrelation::default();
-    if let Some(ref op_id) = req.operation_id {
-        correlation
-            .metadata
-            .insert(crate::OPERATION_ID_METADATA_KEY.to_owned(), op_id.clone());
-    }
-    let frontier = ws.repo.frontier_id();
-    let patch_req = DaemonLandPatchRequest {
-        actor_id: req.actor_id.clone(),
-        intent: format!("Revert {}: {}", req.patch_id, entry.patch.intent),
-        correlation,
-        base_frontier: Some(frontier.clone()),
-        assumes: Vec::new(),
-        ops,
-        read_deps: Vec::new(),
-        target_track: Some(target_track.clone()),
+
+    let (unsigned_patch, prepared_change_set, prepared_v1_patches) = match prepared.payload {
+        PreparedRevertPayload::ChangeSet { candidate } => {
+            let compat_patch = candidate
+                .members
+                .first()
+                .map(ket_crypto::change_set::MemberPatchPayload::to_causal_patch)
+                .ok_or_else(|| {
+                    WorkspaceError::integrity_error(
+                        "Prepared change-set revert has zero members",
+                    )
+                })?;
+            (compat_patch, Some(*candidate), None)
+        }
+        PreparedRevertPayload::LegacyV1 { patches } => {
+            let first = patches.first().cloned().ok_or_else(|| {
+                WorkspaceError::integrity_error("Prepared v1 revert has zero patches")
+            })?;
+            (first, None, Some(patches))
+        }
     };
-    let unsigned_patch =
-        build_next_lens_patch(ws, &patch_req).map_err(WorkspaceError::from_legacy_message)?;
+
+    let reverted_patch_id = if !req.patch_id.is_empty() {
+        req.patch_id.clone()
+    } else if let Some(ref cs_id) = prepared.preview.requested_change_set_id {
+        cs_id.clone()
+    } else {
+        prepared
+            .preview
+            .selected_patches
+            .first()
+            .map_or_default(|p| p.patch_id.clone())
+    };
+
     serde_json::to_value(RevertPrepareResponse {
-        workspace_id,
+        workspace_id: ws.workspace_id(),
         unsigned_patch,
-        reverted_patch_id: req.patch_id.clone(),
-        frontier,
-        target_track,
-        audit_entries,
-        excised_patch_ids,
+        reverted_patch_id,
+        frontier: prepared.preview.pinned_frontier.clone(),
+        target_track: prepared.preview.target_track.clone(),
+        audit_entries: v1_entries,
+        excised_patch_ids: ws.excised_patch_ids.clone(),
         genesis_preimages,
         genesis_proofs,
+        preview: Some(prepared.preview),
+        prepared_change_set,
+        prepared_v1_patches,
+        audit_jsonl_lines,
     })
     .map_err(|e| WorkspaceError::general(format!("Encode revert prepare: {e}")))
+}
+
+/// Execute `workspace.revert.submit` publishing a client-signed inverse change set or v1 patch(es).
+pub(crate) fn execute_revert_submit(
+    ws: &mut KetWorkspaceServer,
+    verified: &VerifiedCallerAuthority,
+    req: &RevertSubmitRequest,
+) -> WorkspaceResult<RevertExecutionOutcome> {
+    let actor_cert = verified_caller_cert(ws, verified).cloned();
+    if let Some(ref signed) = req.signed_change_set {
+        if signed.envelope.header.author != verified.actor_id() {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Inverse change set author '{}' does not match authenticated caller '{}'",
+                signed.envelope.header.author,
+                verified.actor_id()
+            )));
+        }
+        let mut pub_opts = ChangeSetPublicationOptions::new(&req.cosigner_certs);
+        pub_opts.verify.author_cert = actor_cert.as_ref();
+        pub_opts.verify.expected_target_track = Some(&req.target_track);
+        pub_opts.remote = true;
+        return ws.execute_signed_revert_change_set(
+            signed,
+            &req.selection,
+            req.expected_preview_id.as_deref(),
+            &req.expected_frontier,
+            req.expected_log_tip.as_deref(),
+            &pub_opts,
+        );
+    }
+
+    if req.signed_v1_patches.is_empty() {
+        return Err(WorkspaceError::invalid_invocation(
+            "Revert submit requires either signedChangeSet or signedV1Patches",
+        ));
+    }
+    for patch in &req.signed_v1_patches {
+        if patch.author != verified.actor_id() {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Inverse patch author '{}' does not match authenticated caller '{}'",
+                patch.author,
+                verified.actor_id()
+            )));
+        }
+    }
+    ws.execute_signed_v1_revert(
+        &req.signed_v1_patches,
+        &req.selection,
+        &req.target_track,
+        actor_cert.as_ref(),
+        req.expected_preview_id.as_deref(),
+        &req.expected_frontier,
+        req.expected_log_tip.as_deref(),
+    )
 }
 
 /// Execute `proposal.bundle` operations.

@@ -43,7 +43,8 @@ pub use operations::{
     OP_LENS_OPEN,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
-    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_REVERT_PREPARE, OP_REVERT_PREVIEW, OP_REVERT_SUBMIT, OP_SUBSCRIPTION_SUBSCRIBE,
+    OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
     OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
@@ -51,7 +52,8 @@ pub use operations::{
 pub use parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
     LensOpenRequest, LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
-    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, RevertPreviewIpcRequest,
+    RevertSubmitRequest, SuperpositionInspectRequest,
     WorkspaceCheckoutRequest, WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
     WorkspaceRemotesRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };

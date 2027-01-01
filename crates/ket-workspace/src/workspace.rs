@@ -44,6 +44,16 @@ mod probes;
 mod read;
 mod readonly;
 mod response;
+pub(crate) mod revert;
+pub use revert::{
+    AffectedRevertNode, DownstreamDependentInfo, OriginChangeSetSummary, PersistentInvariantCheck,
+    PreparedRevertExecution, PreparedRevertPayload, RevertAuthorizationPreview, RevertBlocker,
+    RevertExecutionOutcome, RevertOverlapInfo, RevertPrepareOptions, RevertPreview,
+    RevertPreviewRequest, RevertSelection, RevertSiblingInfo, RevertVerificationScope,
+    SelectedRevertPatch, REVERT_DIGEST_METADATA_KEY, REVERT_OF_METADATA_KEY,
+    REVERT_ORIGIN_CHANGE_SET_METADATA_KEY, REVERT_ORIGIN_ROOT_METADATA_KEY,
+    REVERT_PREVIEW_ID_METADATA_KEY, REVERT_SCOPE_METADATA_KEY,
+};
 pub(crate) mod schema_change;
 mod search_index;
 mod search_index_v3;
