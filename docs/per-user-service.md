@@ -32,6 +32,7 @@ Installing Ket (`packaging/install.sh`, `packaging/install.ps1`, Homebrew `packa
 | `ket service status` | Report registration health (`unregistered`, `registered`, `partial`), native platform, login startup state, running state, health (`healthy`, `draining`, `intentionally_stopped`, `crashed`, `incompatible_version`, `standalone`), client vs daemon versions, resource use, and actionable next steps. Works even when `ket-daemon` is stopped, crashed, or unavailable. |
 | `ket service logs` | Display per-user service diagnostic logs (`<state_dir>/service.log`) with service secrets, bearer tokens, private keys, and sensitive environment values redacted. Supports `-n <N>` and `--json` / `--jsonl`. |
 | `ket service workspaces` | List lazily registered managed workspaces and their residency (`resident` / `cold`) without warming cold stores. Alias: `ket service stores`. |
+| `ket service sync <enroll\|disable\|status\|list\|trigger\|offline>` | Manage explicitly enrolled per-repository KetKeep background synchronization (`#416`). Opt-in per `(repository, remote)` pair only; automatic publishing and working-file updates default to off. |
 | `ket service uninstall` | Drain and stop, release ownership, disable startup, remove the native OS unit/plist/task and service runtime metadata, and restore standalone mode. Preserves repositories, lenses, user configuration (non-service keys), and credentials (`$KET_HOME/keys`). |
 
 ## Ownership, Fail-Closed Semantics, and Crash vs. Intentional Stop
@@ -73,7 +74,7 @@ Ket prefers strictly unprivileged per-user installation on all three platforms:
 - `execution_mode`: `standalone` or `service`.
 - `service_state`: registration health, platform, login startup status, running state, crash vs intentional stop health, and client/daemon version compatibility.
 - `verification_mode`: `synchronous` (required landing verification stays synchronous in both modes) alongside OS witness sandbox isolation status.
-- `background_sync`: `disabled` (explicit opt-in per repository; installing the service never enables background remote sync).
+- `background_sync`: `disabled` by default (explicit opt-in per `(repository, remote)` pair via `ket service sync enroll`; installing or starting the service never enables background remote sync, and standalone commands never start ongoing remote connections). When explicitly enrolled, reports enrolled remotes, freshness, offline state, and durable cursor status without dialing remotes.
 - `service_resources` (when `ket-daemon` is live): shared cache usage and limit (`service.aggregateCacheBytes`), active/registered/cold workspace counts, connected agent count, and memory use (attributed live bytes and OS process RSS when available).
 
 ## Safe Upgrades, Compatibility Checks, and Rollback

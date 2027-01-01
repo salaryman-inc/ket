@@ -29,6 +29,9 @@ pub const SERVICE_LIFECYCLE_LOCK_FILE: &str = "lifecycle.lock";
 /// Private background service log file (`0600`).
 pub const SERVICE_LOG_FILE: &str = "service.log";
 
+/// Persisted explicit background `KetKeep` synchronization enrollments and cursors (`0600`).
+pub const SERVICE_BACKGROUND_SYNC_FILE: &str = "background-sync.json";
+
 /// Resolve the per-user service state directory from environment overrides or user home.
 ///
 /// Priority:

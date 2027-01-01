@@ -76,6 +76,9 @@ struct RunArgs {
     /// Optional diagnostic log file path (defaults to `<state_dir>/service.log` when running headless)
     #[arg(long)]
     log_file: Option<PathBuf>,
+    /// Start in offline mode (pauses any enrolled background `KetKeep` sync without dialing remotes)
+    #[arg(long)]
+    offline: bool,
 }
 
 fn install_signal_handler() {
@@ -184,6 +187,14 @@ fn build_server_config(state_dir: PathBuf, args: &RunArgs) -> Result<UserService
     cfg.clock = Arc::new(SystemClock::new());
     cfg.event_replay_capacity = event_replay_capacity;
     cfg.auto_stop_legacy_daemons = !args.no_auto_stop_legacy;
+    if args.offline
+        || resolved_cfg
+            .value("plugins.offline")
+            .and_then(ConfigValue::as_bool)
+            .unwrap_or(false)
+    {
+        cfg.offline = Some(true);
+    }
     Ok(cfg)
 }
 

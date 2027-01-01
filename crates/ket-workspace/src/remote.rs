@@ -10,7 +10,7 @@ use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceSe
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use ket_core::{
-    apply_patch_set, ActorType, BlobRef, CausalPatch, FinalityState, GraphOp, KetRepo,
+    apply_patch_set, ActorType, BlobRef, CausalPatch, FinalityState, FrontierId, GraphOp, KetRepo,
     LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode, TrackManager,
     TracksConfig,
 };
@@ -3792,6 +3792,498 @@ fn pull_url_with_timeouts_and_signing_mode(
             signing_mode,
         )
     })
+}
+
+/// Outcome of one non-destructive, fast-forward-only background sync pass against `KetKeep`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundPullOutcome {
+    /// Remote repository has no published Frontier head yet.
+    EmptyRemote {
+        event_seq: Option<u64>,
+        crl_imported: bool,
+        local_ahead_entries: usize,
+    },
+    /// Local and remote audit logs match (verified up-to-date at the time of the check).
+    UpToDate {
+        frontier: FrontierId,
+        event_seq: Option<u64>,
+        crl_imported: bool,
+    },
+    /// Local repository has unpushed commits ahead of the remote tip; preserved untouched.
+    LocalAhead {
+        local_frontier: FrontierId,
+        remote_frontier: FrontierId,
+        local_ahead_entries: usize,
+        event_seq: Option<u64>,
+        crl_imported: bool,
+    },
+    /// Remote advanced cleanly ahead of local history and was fast-forward pulled into `.ket`
+    /// without modifying working files.
+    FastForwarded {
+        transfer: Transfer,
+        event_seq: Option<u64>,
+        crl_imported: bool,
+    },
+    /// Both local and remote have diverged commits; local edits and history were preserved untouched.
+    Diverged {
+        local_frontier: FrontierId,
+        remote_frontier: FrontierId,
+        local_ahead_entries: usize,
+        remote_ahead_entries: usize,
+        event_seq: Option<u64>,
+        crl_imported: bool,
+    },
+}
+
+/// Typed classification of errors from a remote `KetKeep` probe, pull, or intake submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundRemoteError {
+    /// HTTP 401 Unauthorized (credential expired, invalid, or revoked).
+    Unauthorized { message: String, revoked: bool },
+    /// HTTP 403 Forbidden (access revoked or denied).
+    Forbidden { message: String },
+    /// HTTP 404 Not Found or 410 Gone (repository unavailable).
+    NotFound { message: String },
+    /// HTTP 3xx redirect rejected by hardened transport policy.
+    RedirectBlocked { status: u16, message: String },
+    /// Retryable HTTP status (429 / 5xx) or transient network/timeout failure.
+    Retryable {
+        status: Option<u16>,
+        message: String,
+    },
+    /// Cryptographic, verification, or policy integrity failure (non-retryable).
+    Integrity { message: String },
+}
+
+impl BackgroundRemoteError {
+    /// Return a human-readable diagnostic message.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unauthorized { message, .. }
+            | Self::Forbidden { message }
+            | Self::NotFound { message }
+            | Self::RedirectBlocked { message, .. }
+            | Self::Retryable { message, .. }
+            | Self::Integrity { message } => message,
+        }
+    }
+
+    /// Return a stable machine-readable error kind identifier.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Unauthorized { revoked: true, .. } | Self::Forbidden { .. } => "revoked",
+            Self::Unauthorized { revoked: false, .. } => "credential_expired",
+            Self::NotFound { .. } => "remote_not_found",
+            Self::RedirectBlocked { .. } => "redirect_blocked",
+            Self::Retryable { .. } => "transient_connectivity",
+            Self::Integrity { .. } => "integrity_error",
+        }
+    }
+}
+
+fn classify_remote_http_status(
+    status: u16,
+    ctx: &str,
+    body: &str,
+) -> std::result::Result<(), BackgroundRemoteError> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let message = format!("{ctx} failed with HTTP {status}: {body}");
+    let lower = body.to_ascii_lowercase();
+    match status {
+        401 => Err(BackgroundRemoteError::Unauthorized {
+            revoked: lower.contains("revok"),
+            message,
+        }),
+        403 => Err(BackgroundRemoteError::Forbidden { message }),
+        404 | 410 => Err(BackgroundRemoteError::NotFound { message }),
+        300..=399 => Err(BackgroundRemoteError::RedirectBlocked { status, message }),
+        429 | 500..=599 => Err(BackgroundRemoteError::Retryable {
+            status: Some(status),
+            message,
+        }),
+        _ => Err(BackgroundRemoteError::Integrity { message }),
+    }
+}
+
+fn remote_frontier_from_inventory(inventory: &SyncInventory) -> FrontierId {
+    inventory
+        .frontier_tips
+        .keys()
+        .filter_map(|k| k.strip_prefix('F').and_then(|n| n.parse::<usize>().ok()))
+        .max()
+        .map_or_else(|| "F0".to_owned(), |n| format!("F{n}"))
+}
+
+/// Fetch `GET {remote_url}/sync/refs` with classified HTTP/transport error reporting.
+///
+/// Runs without holding workspace locks.
+pub fn fetch_sync_refs_classified(
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    allow_insecure_http: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> std::result::Result<SyncRefsResponse, BackgroundRemoteError> {
+    if !is_http_remote(remote_url) {
+        return Err(BackgroundRemoteError::Integrity {
+            message: format!("Expected http:// or https:// remote URL, got '{remote_url}'"),
+        });
+    }
+    let effective_insecure = allow_insecure_http || allow_insecure_http_from_env();
+    validate_remote_http_url(remote_url, effective_insecure)
+        .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let base_url = trimmed.strip_suffix("/sync").unwrap_or(trimmed);
+    let url = format!("{base_url}/sync/refs");
+    let agent = build_remote_http_agent(connect_timeout, request_timeout);
+    let mut req = agent.get(&url);
+    if let Some(auth) = auth {
+        req = auth
+            .apply_headers("GET", &url, &[], req)
+            .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    }
+    let mut resp = req.call().map_err(|e| BackgroundRemoteError::Retryable {
+        status: None,
+        message: format!("GET {url}: {e}"),
+    })?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_else(|_| String::new());
+        classify_remote_http_status(status, "GET sync/refs", &body)?;
+    }
+    let header_seq = resp
+        .headers()
+        .get("x-ket-event-seq")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let mut refs: SyncRefsResponse = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| BackgroundRemoteError::Integrity {
+            message: format!("Invalid sync/refs JSON: {e}"),
+        })?;
+    if refs.event_seq.is_none() {
+        refs.event_seq = header_seq;
+    }
+    Ok(refs)
+}
+
+/// Apply an already-fetched [`SyncRefsResponse`] to `ws` using strict fast-forward-only rules:
+///
+/// - Imports verified signed CRLs from trusted CAs even when local history is ahead or diverged.
+/// - Never rewrites, rebases, or drops diverged local commits or edits.
+/// - Never modifies working-tree files.
+/// - Never activates v2 change-set writes unless the verified remote inventory already activated v2.
+pub fn apply_background_refs_fast_forward(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    refs: SyncRefsResponse,
+    allow_insecure_http: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> std::result::Result<BackgroundPullOutcome, BackgroundRemoteError> {
+    enum Plan {
+        UpToDate(FrontierId),
+        LocalAhead {
+            local_frontier: FrontierId,
+            remote_frontier: FrontierId,
+            local_ahead_entries: usize,
+        },
+        Diverged {
+            local_frontier: FrontierId,
+            remote_frontier: FrontierId,
+            local_ahead_entries: usize,
+            remote_ahead_entries: usize,
+        },
+        FastForward,
+    }
+
+    if !is_http_remote(remote_url) {
+        return Err(BackgroundRemoteError::Integrity {
+            message: format!("Expected http:// or https:// remote URL, got '{remote_url}'"),
+        });
+    }
+    let effective_insecure = allow_insecure_http || allow_insecure_http_from_env();
+    validate_remote_http_url(remote_url, effective_insecure)
+        .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    let remote_key = remote_anchor_key_url(remote_url);
+    let event_seq = refs.event_seq;
+    let store = HttpStore::new_with_timeouts(
+        remote_url,
+        auth,
+        effective_insecure,
+        connect_timeout,
+        request_timeout,
+    )
+    .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+
+    let mut crl_imported = false;
+    if let Some(ref crl) = refs.crl {
+        let should_import = ws
+            .with_snapshot(|ws| {
+                let trusted = ws.trusted_cas.contains_key(&crl.issuer_id);
+                let newer = ws
+                    .signed_crls
+                    .iter()
+                    .filter(|existing| existing.issuer_id == crl.issuer_id)
+                    .map(|existing| existing.sequence)
+                    .max()
+                    .is_none_or(|seq| crl.sequence > seq);
+                Ok(trusted && newer)
+            })
+            .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+        if should_import {
+            ws.mutate(true, |ws| {
+                if ws.trusted_cas.contains_key(&crl.issuer_id) {
+                    ws.import_signed_crl_locked(crl)?;
+                    crl_imported = true;
+                }
+                Ok(())
+            })
+            .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+        }
+    }
+
+    let (Some(head), Some(raw_inventory)) = (refs.head, refs.inventory) else {
+        let local_ahead_entries = ws
+            .with_snapshot(|ws| Ok(local_audit_hashes(ws)?.len()))
+            .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+        return Ok(BackgroundPullOutcome::EmptyRemote {
+            event_seq,
+            crl_imported,
+            local_ahead_entries,
+        });
+    };
+
+    let plan = ws
+        .with_snapshot(|ws| {
+            let (inventory, _, _) =
+                verify_head_and_inventory(ws, &head, &raw_inventory, refs.crl.as_ref())?;
+            let local_audit = local_audit_hashes(ws)?;
+            let local_len = local_audit.len();
+            let remote_len = inventory.audit.len();
+            let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+            let common_prefix_len = local_audit
+                .iter()
+                .zip(inventory.audit.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let local_frontier = ws.repo.frontier_id();
+            let remote_frontier = remote_frontier_from_inventory(&inventory);
+            let has_new_excision = inventory.excision_epoch > local_excision_epoch;
+            if inventory.excision_epoch < local_excision_epoch {
+                return Ok(Plan::Diverged {
+                    local_frontier,
+                    remote_frontier,
+                    local_ahead_entries: local_len.saturating_sub(common_prefix_len),
+                    remote_ahead_entries: remote_len.saturating_sub(common_prefix_len),
+                });
+            }
+            let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
+            if common_prefix_len == local_len
+                && common_prefix_len == remote_len
+                && !has_new_excision
+                && merged_releases == ws.releases
+            {
+                return Ok(Plan::UpToDate(local_frontier));
+            }
+            if common_prefix_len == remote_len
+                && local_len > remote_len
+                && !has_new_excision
+                && merged_releases == ws.releases
+            {
+                return Ok(Plan::LocalAhead {
+                    local_frontier,
+                    remote_frontier,
+                    local_ahead_entries: local_len - remote_len,
+                });
+            }
+            if common_prefix_len < local_len {
+                return Ok(Plan::Diverged {
+                    local_frontier,
+                    remote_frontier,
+                    local_ahead_entries: local_len - common_prefix_len,
+                    remote_ahead_entries: remote_len.saturating_sub(common_prefix_len),
+                });
+            }
+            Ok(Plan::FastForward)
+        })
+        .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+
+    match plan {
+        Plan::UpToDate(frontier) => Ok(BackgroundPullOutcome::UpToDate {
+            frontier,
+            event_seq,
+            crl_imported,
+        }),
+        Plan::LocalAhead {
+            local_frontier,
+            remote_frontier,
+            local_ahead_entries,
+        } => Ok(BackgroundPullOutcome::LocalAhead {
+            local_frontier,
+            remote_frontier,
+            local_ahead_entries,
+            event_seq,
+            crl_imported,
+        }),
+        Plan::Diverged {
+            local_frontier,
+            remote_frontier,
+            local_ahead_entries,
+            remote_ahead_entries,
+        } => Ok(BackgroundPullOutcome::Diverged {
+            local_frontier,
+            remote_frontier,
+            local_ahead_entries,
+            remote_ahead_entries,
+            event_seq,
+            crl_imported,
+        }),
+        Plan::FastForward => {
+            let mut outcome: Option<BackgroundPullOutcome> = None;
+            ws.mutate(true, |ws| {
+                ready(ws)?;
+                let (inventory, keys, verified_certs) =
+                    verify_head_and_inventory(ws, &head, &raw_inventory, refs.crl.as_ref())?;
+                let local_audit = local_audit_hashes(ws)?;
+                let common_prefix_len = local_audit
+                    .iter()
+                    .zip(inventory.audit.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common_prefix_len < local_audit.len() {
+                    outcome = Some(BackgroundPullOutcome::Diverged {
+                        local_frontier: ws.repo.frontier_id(),
+                        remote_frontier: remote_frontier_from_inventory(&inventory),
+                        local_ahead_entries: local_audit.len() - common_prefix_len,
+                        remote_ahead_entries: inventory.audit.len().saturating_sub(common_prefix_len),
+                        event_seq,
+                        crl_imported,
+                    });
+                    return Ok(());
+                }
+                let remote_snapshot = VerifiedRemoteSnapshot {
+                    head: head.clone(),
+                    inventory,
+                    crl: refs.crl.clone(),
+                };
+                let transfer = pull_from_store_locked(
+                    ws,
+                    &store,
+                    &remote_key,
+                    &remote_snapshot,
+                    &keys,
+                    &verified_certs,
+                    &SyncSigningMode::ExternalOnly(None),
+                )?;
+                outcome = Some(BackgroundPullOutcome::FastForwarded {
+                    transfer,
+                    event_seq,
+                    crl_imported,
+                });
+                Ok(())
+            })
+            .map_err(|message| {
+                let lower = message.to_ascii_lowercase();
+                if lower.contains("http 401") {
+                    BackgroundRemoteError::Unauthorized {
+                        revoked: lower.contains("revok"),
+                        message,
+                    }
+                } else if lower.contains("http 403") {
+                    BackgroundRemoteError::Forbidden { message }
+                } else if lower.contains("http 429")
+                    || lower.contains("http 5")
+                    || lower.contains("timed out")
+                    || lower.contains("connection refused")
+                    || lower.contains("connection reset")
+                {
+                    BackgroundRemoteError::Retryable {
+                        status: None,
+                        message,
+                    }
+                } else {
+                    BackgroundRemoteError::Integrity { message }
+                }
+            })?;
+            outcome.ok_or_else(|| BackgroundRemoteError::Integrity {
+                message: "Background pull did not produce an outcome".to_owned(),
+            })
+        }
+    }
+}
+
+/// Submit an already-signed proposal bundle to `KetKeep`'s hosted intake endpoint.
+///
+/// Uses explicit timeouts and classified error reporting so authoritative hosted integration
+/// stays in `KetKeep`.
+pub fn submit_proposal_classified(
+    repo_url: &str,
+    auth: Option<&RemoteAuth>,
+    target: &str,
+    bundle: &str,
+    allow_insecure_http: bool,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> std::result::Result<serde_json::Value, BackgroundRemoteError> {
+    let config = remote_config(repo_url.into())
+        .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    let repo_url = config.url;
+    if !is_http_remote(&repo_url) {
+        return Err(BackgroundRemoteError::Integrity {
+            message: "Expected hosted repository URL".to_owned(),
+        });
+    }
+    let effective_insecure = allow_insecure_http || allow_insecure_http_from_env();
+    validate_remote_http_url(&repo_url, effective_insecure)
+        .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    let (_, repository) =
+        repo_url
+            .rsplit_once("/v1/repos/")
+            .ok_or_else(|| BackgroundRemoteError::Integrity {
+                message: "Expected hosted repository URL".to_owned(),
+            })?;
+    let url = format!("{repo_url}/intake/submit");
+    let body = serde_json::to_vec(&serde_json::json!({
+        "repository": repository,
+        "target": target,
+        "bundle": bundle,
+    }))
+    .map_err(|e| BackgroundRemoteError::Integrity {
+        message: e.to_string(),
+    })?;
+    let agent = build_remote_http_agent(connect_timeout, request_timeout);
+    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(auth) = auth {
+        req = auth
+            .apply_headers("POST", &url, &body, req)
+            .map_err(|message| BackgroundRemoteError::Integrity { message })?;
+    }
+    let mut response = req.send(&body[..]).map_err(|e| BackgroundRemoteError::Retryable {
+        status: None,
+        message: format!("POST {url}: {e}"),
+    })?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body_text = response
+            .body_mut()
+            .read_to_string()
+            .unwrap_or_else(|_| String::new());
+        classify_remote_http_status(status, "proposal submission", &body_text)?;
+    }
+    response
+        .body_mut()
+        .read_json()
+        .map_err(|e| BackgroundRemoteError::Integrity {
+            message: format!("Invalid proposal submission JSON: {e}"),
+        })
 }
 
 /// Pull from either a local filesystem Ket remote or an HTTP(S) `ket-server` URL.

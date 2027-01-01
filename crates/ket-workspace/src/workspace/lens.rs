@@ -26,7 +26,8 @@ pub use check_edit::{
     NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use drift::{
-    compute_lens_drift, compute_remote_freshness, LensDriftReport, LensDriftState,
+    compute_lens_drift, compute_remote_freshness, compute_remote_freshness_multi, LensDriftReport,
+    LensDriftState,
     ObservedUpstreamFrontier, RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
 };
 pub use land::{

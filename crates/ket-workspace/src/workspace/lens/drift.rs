@@ -86,6 +86,8 @@ pub struct ObservedUpstreamFrontier {
     pub frontier: FrontierId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diverged: bool,
 }
 
 /// Known remote freshness classification derived strictly from local state without implicit fetching.
@@ -289,6 +291,17 @@ pub fn compute_remote_freshness(
     ws: &KetWorkspaceServer,
     observed_upstream: Option<&ObservedUpstreamFrontier>,
 ) -> Result<RemoteFreshnessReport, String> {
+    let slice = observed_upstream.map_or(&[][..], std::slice::from_ref);
+    compute_remote_freshness_multi(ws, slice)
+}
+
+/// Compute known remote freshness from local metadata and already-observed upstream frontiers.
+///
+/// Supports multiple enrolled `KetKeep` remotes and never performs implicit fetching or network I/O.
+pub fn compute_remote_freshness_multi(
+    ws: &KetWorkspaceServer,
+    observed_upstreams: &[ObservedUpstreamFrontier],
+) -> Result<RemoteFreshnessReport, String> {
     if ws.remotes.is_empty() {
         return Ok(RemoteFreshnessReport {
             state: RemoteFreshnessState::Unconfigured,
@@ -306,14 +319,16 @@ pub fn compute_remote_freshness(
     for (name, cfg) in &ws.remotes {
         let anchor_key = crate::remote::remote_anchor_key(&cfg.url);
         let anchor = ws.remote_sync_anchors.get(&anchor_key);
-        let observed = observed_upstream.filter(|u| u.remote == *name);
+        let observed = observed_upstreams.iter().find(|u| u.remote == *name);
         let observed_frontier = observed.map(|u| u.frontier.clone());
 
         let endpoint = match anchor {
             None => {
                 let (state, known_remote_frontier) = match observed {
                     Some(obs) => {
-                        let state = if obs.frontier == local_frontier {
+                        let state = if obs.diverged {
+                            RemoteFreshnessState::Diverged
+                        } else if obs.frontier == local_frontier {
                             RemoteFreshnessState::Unverified
                         } else if local_audit.is_empty() {
                             RemoteFreshnessState::Behind
@@ -355,7 +370,10 @@ pub fn compute_remote_freshness(
                         .map_or(obs.frontier != local_frontier, |sf| obs.frontier != sf)
                         && obs.frontier != local_frontier
                 });
-                let state = if local_diverged_from_last_sync || (has_local_unpushed && remote_moved)
+                let observed_diverged = observed.is_some_and(|obs| obs.diverged);
+                let state = if local_diverged_from_last_sync
+                    || observed_diverged
+                    || (has_local_unpushed && remote_moved)
                 {
                     RemoteFreshnessState::Diverged
                 } else if remote_moved {

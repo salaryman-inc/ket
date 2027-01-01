@@ -13,16 +13,18 @@ use ket_daemon::service_ipc::{
 };
 use ket_daemon::user_service::{
     connect_or_select_user_service, default_user_service_state_dir, ensure_private_state_dir,
-    redact_diagnostic_text, LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest,
-    LandSubmitRequest, McpToolCallRequest, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET,
-    OP_MCP_TOOL_CALL,
-    evaluate_registration_health, probe_daemon_binary, process_rss_bytes, redact_service_log_text,
-    refuse_symlink, resolve_bundled_daemon_binary, resolve_local_store_identity,
-    transition_legacy_daemon, verify_daemon_compatibility, CallerSigner, DaemonBinaryMetadata,
-    DiscoveryTrigger, DisposableRegistry, HostEvictionPolicy, LocalOpenOptions,
+    evaluate_registration_health, load_background_sync_state, probe_daemon_binary,
+    process_rss_bytes, redact_diagnostic_text, redact_service_log_text, refuse_symlink,
+    resolve_bundled_daemon_binary, resolve_local_store_identity, transition_legacy_daemon,
+    verify_daemon_compatibility, BackgroundSyncCredentialSource, BackgroundSyncDisableRequest,
+    BackgroundSyncEnrollRequest, BackgroundSyncPolicy, BackgroundSyncStatusEntry,
+    BackgroundSyncStatusRequest, BackgroundSyncTriggerRequest, CallerSigner, DaemonBinaryMetadata,
+    DiscoveryTrigger, DisposableRegistry, HostEvictionPolicy, LandChangeSetOutcomeResponse,
+    LandChangeSetSubmitRequest, LandSubmitRequest, LocalOpenOptions, McpToolCallRequest,
     NativeManagerState, NativeServiceAdapter, PreviousVersionSnapshot, RegistrationHealth,
     ServiceLaunchSpec, ServiceRegistrationRecord, ServiceStatusReport, UserServiceBackend,
-    UserServiceClient, UserServiceConfig, UserServiceServer, SERVICE_CONTROL_FILE,
+    UserServiceClient, UserServiceConfig, UserServiceServer, OP_LENS_LAND_SUBMIT,
+    OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_MCP_TOOL_CALL, SERVICE_CONTROL_FILE,
     SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE, SERVICE_REGISTRY_FILE,
 };
 use ket_daemon::service_ipc::{MutationReceiptStatus, ReconciliationOutcome};
@@ -147,8 +149,103 @@ enum Action {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Manage explicitly enrolled background `KetKeep` synchronization (`#416`)
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
     /// Drain, stop, disable startup, unregister the OS service, and restore standalone operation
     Uninstall {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum SyncAction {
+    /// Explicitly enroll one repository and `KetKeep` remote pair for background synchronization
+    Enroll {
+        /// Configured HTTP(S) remote name (for example `origin`)
+        remote: String,
+        /// Explicit opt-in to automatic submission of queued signed proposals (default off)
+        #[arg(long)]
+        auto_publish: bool,
+        /// Explicit opt-in to updating untouched working files in `--lens-dir` after clean pulls (default off)
+        #[arg(long)]
+        update_working_files: bool,
+        /// Lens working directory updated only when `--update-working-files` is set
+        #[arg(long)]
+        lens_dir: Option<PathBuf>,
+        /// Resolve bearer token from named environment variable (for example `KET_REMOTE_TOKEN`)
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Resolve bearer token (or JSON with `expiresAtUnix`) from a private `0600` file
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        /// Resolve short-lived ML-DSA-87 certificate JSON file for remote authentication
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// Resolve ML-DSA-87 subject key JSON file paired with `--cert`
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Optional delegation certificate chain JSON array file paired with `--cert`
+        #[arg(long)]
+        cert_chain: Option<PathBuf>,
+        /// Use no remote credentials (anonymous local/test endpoint only)
+        #[arg(long)]
+        no_auth: bool,
+        /// Maximum consecutive retry attempts before entering bounded pause
+        #[arg(long)]
+        max_retries: Option<u32>,
+        /// Initial exponential retry backoff in milliseconds
+        #[arg(long)]
+        initial_backoff_ms: Option<u64>,
+        /// Maximum exponential retry backoff in milliseconds
+        #[arg(long)]
+        max_backoff_ms: Option<u64>,
+        /// Periodic freshness reconciliation interval in milliseconds
+        #[arg(long)]
+        poll_interval_ms: Option<u64>,
+        /// Disable SSE `/events` subscription and rely only on periodic `/sync/refs` reconciliation
+        #[arg(long)]
+        no_sse: bool,
+        /// Allow plaintext `http://` for non-loopback remotes (dev/test only)
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
+    /// Disable background synchronization for a repository remote and stop active connections
+    Disable {
+        /// Configured remote name to unenroll/disable
+        remote: String,
+        /// Also reset the persisted durable event cursor and freshness history
+        #[arg(long)]
+        clear_cursor: bool,
+    },
+    /// Show visible background synchronization status, durable cursors, and freshness for this repository
+    Status {
+        /// Optional remote name filter
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List all enrolled background sync pairs across the per-user service without waking cold stores
+    List {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Trigger one immediate bounded reconciliation pass for an enrolled remote
+    Trigger {
+        /// Enrolled remote name
+        remote: String,
+        /// Reset an exhausted retry budget before attempting reconciliation
+        #[arg(long)]
+        reset_retries: bool,
+    },
+    /// Pause or resume all enrolled background `KetKeep` synchronization globally (`on` / `off`)
+    Offline {
+        /// Set offline mode `on` or `off`
+        mode: String,
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -239,6 +336,7 @@ impl Options {
             Action::Status { state_dir } => run_status(state_dir.as_deref()),
             Action::Logs { state_dir, lines } => run_logs(state_dir.as_deref(), lines),
             Action::Workspaces { state_dir } => run_workspaces(state_dir.as_deref()),
+            Action::Sync { action } => run_sync_action(action),
             Action::Uninstall { state_dir } => run_uninstall(state_dir.as_deref()),
         }
     }
@@ -2144,6 +2242,304 @@ fn run_workspaces(state_dir_override: Option<&Path>) -> Result<(), String> {
                     "{}  residency=cold  workspaceId={}",
                     entry.store_id.as_key(),
                     entry.workspace_id.as_deref().unwrap_or("<unknown>")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_per_user_service_for_sync(
+    store_root: &Path,
+) -> Result<(Box<UserServiceClient>, CanonicalStoreIdentity, CallerSigner), String> {
+    match select_backend_for_store(store_root, None, None, None, None)? {
+        SelectedStoreBackend::PerUserService {
+            client,
+            store,
+            signer,
+        } => Ok((client, store, signer)),
+        SelectedStoreBackend::Embedded => Err(cli_contract::map_workspace_err(
+            WorkspaceError::service_unavailable(
+                "Background KetKeep synchronization requires the optional per-user service; standalone mode never maintains ongoing remote connections",
+            )
+            .with_next_step(
+                "Enable the per-user service first with `ket service install` or `ket service enable`, then enroll the remote explicitly.",
+            ),
+        )),
+    }
+}
+
+fn run_sync_action(action: SyncAction) -> Result<(), String> {
+    match action {
+        SyncAction::Enroll {
+            remote,
+            auto_publish,
+            update_working_files,
+            lens_dir,
+            token_env,
+            token_file,
+            cert,
+            key,
+            cert_chain,
+            no_auth,
+            max_retries,
+            initial_backoff_ms,
+            max_backoff_ms,
+            poll_interval_ms,
+            no_sse,
+            allow_insecure_http,
+        } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) = require_per_user_service_for_sync(store_root)?;
+            let mut policy = BackgroundSyncPolicy {
+                auto_publish,
+                update_working_files,
+                target_lens_dir: lens_dir,
+                use_sse: !no_sse,
+                allow_insecure_http,
+                ..BackgroundSyncPolicy::default()
+            };
+            if let Some(n) = max_retries {
+                policy.max_consecutive_retries = n;
+            }
+            if let Some(ms) = initial_backoff_ms {
+                policy.initial_backoff_ms = ms;
+            }
+            if let Some(ms) = max_backoff_ms {
+                policy.max_backoff_ms = ms;
+            }
+            if let Some(ms) = poll_interval_ms {
+                policy.poll_interval_ms = ms;
+            }
+            let credential_source = if no_auth {
+                BackgroundSyncCredentialSource::None
+            } else if let Some(var) = token_env {
+                BackgroundSyncCredentialSource::EnvBearer { env_var: var }
+            } else if let Some(path) = token_file {
+                let abs = if path.is_absolute() {
+                    path
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(path)
+                };
+                BackgroundSyncCredentialSource::TokenFile { path: abs }
+            } else if let (Some(cert_path), Some(key_path)) = (cert, key) {
+                let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                let abs = |p: PathBuf| if p.is_absolute() { p } else { cwd.join(p) };
+                BackgroundSyncCredentialSource::CertFiles {
+                    cert_path: abs(cert_path),
+                    subject_key_path: abs(key_path),
+                    cert_chain_path: cert_chain.map(abs),
+                }
+            } else {
+                BackgroundSyncCredentialSource::KetLoginSession { ket_home: None }
+            };
+            let req = BackgroundSyncEnrollRequest {
+                remote,
+                policy,
+                credential_source,
+            };
+            let entry = client
+                .background_sync_enroll(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "enrollment": entry,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Enrolled background sync for remote '{}' (state={:?}, autoPublish={}, updateWorkingFiles={})",
+                    entry.remote_name,
+                    entry.state,
+                    entry.auto_publish,
+                    entry.update_working_files
+                );
+            }
+            Ok(())
+        }
+        SyncAction::Disable {
+            remote,
+            clear_cursor,
+        } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) = require_per_user_service_for_sync(store_root)?;
+            let req = BackgroundSyncDisableRequest {
+                remote,
+                clear_cursor,
+            };
+            let entry = client
+                .background_sync_disable(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "enrollment": entry,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Disabled background sync for remote '{}' (state={:?})",
+                    entry.remote_name, entry.state
+                );
+            }
+            Ok(())
+        }
+        SyncAction::Status { remote, state_dir } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            if let SelectedStoreBackend::PerUserService {
+                client,
+                store: canonical_store,
+                signer,
+            } = select_backend_for_store(store_root, None, None, None, None)?
+            {
+                let resp = client
+                    .background_sync_status(
+                        &canonical_store,
+                        &signer,
+                        &BackgroundSyncStatusRequest { remote },
+                        &SystemClock::new(),
+                    )
+                    .map_err(cli_contract::map_workspace_err)?;
+                return emit_sync_status_list(true, resp.offline, &resp.enrollments);
+            }
+            let resolved_state_dir = resolve_state_dir(state_dir.as_deref())?;
+            let persisted = load_background_sync_state(&resolved_state_dir)
+                .map_err(cli_contract::map_workspace_err)?;
+            let canon = fs::canonicalize(store_root).unwrap_or_else(|_| store_root.to_path_buf());
+            let entries: Vec<BackgroundSyncStatusEntry> = persisted
+                .enrollments
+                .values()
+                .filter(|r| r.store_root == canon)
+                .filter(|r| remote.as_deref().is_none_or(|name| r.remote_name == name))
+                .map(BackgroundSyncStatusEntry::from_record)
+                .collect();
+            emit_sync_status_list(false, persisted.offline, &entries)
+        }
+        SyncAction::List { state_dir } => {
+            let resolved_state_dir = resolve_state_dir(state_dir.as_deref())?;
+            if let Some(client) = try_connect_live_control(&resolved_state_dir) {
+                let resp = client
+                    .control_background_sync_status()
+                    .map_err(cli_contract::map_workspace_err)?;
+                return emit_sync_status_list(true, resp.offline, &resp.enrollments);
+            }
+            let persisted = load_background_sync_state(&resolved_state_dir)
+                .map_err(cli_contract::map_workspace_err)?;
+            let entries: Vec<BackgroundSyncStatusEntry> = persisted
+                .enrollments
+                .values()
+                .map(BackgroundSyncStatusEntry::from_record)
+                .collect();
+            emit_sync_status_list(false, persisted.offline, &entries)
+        }
+        SyncAction::Trigger {
+            remote,
+            reset_retries,
+        } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) = require_per_user_service_for_sync(store_root)?;
+            let req = BackgroundSyncTriggerRequest {
+                remote,
+                reset_retry_budget: reset_retries,
+            };
+            let entry = client
+                .background_sync_trigger(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "enrollment": entry,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Background sync '{}' state={:?} freshness={:?} remoteFrontier={} cursorSeq={}",
+                    entry.remote_name,
+                    entry.state,
+                    entry.cursor.freshness_state,
+                    entry.cursor.remote_frontier.as_deref().unwrap_or("-"),
+                    entry
+                        .cursor
+                        .last_event_seq
+                        .map_or_else(|| "-".to_owned(), |s| s.to_string())
+                );
+            }
+            Ok(())
+        }
+        SyncAction::Offline { mode, state_dir } => {
+            let offline = match mode.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                other => {
+                    return Err(cli_contract::map_workspace_err(
+                        WorkspaceError::invalid_invocation(format!(
+                            "Expected `on` or `off`, got '{other}'"
+                        )),
+                    ));
+                }
+            };
+            let resolved_state_dir = resolve_state_dir(state_dir.as_deref())?;
+            let client = try_connect_live_control(&resolved_state_dir).ok_or_else(|| {
+                cli_contract::map_workspace_err(
+                    WorkspaceError::service_unavailable(
+                        "Per-user service is not running; start it with `ket service start` before toggling live offline mode",
+                    ),
+                )
+            })?;
+            let summary = client
+                .control_set_background_sync_offline(offline)
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "offline": summary.offline,
+                    "summary": summary,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Background sync offline mode: {}",
+                    if summary.offline { "on" } else { "off" }
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_sync_status_list(
+    live: bool,
+    offline: bool,
+    entries: &[BackgroundSyncStatusEntry],
+) -> Result<(), String> {
+    if cli_contract::is_json() {
+        cli_contract::emit_json_value(&json!({
+            "ok": true,
+            "live": live,
+            "offline": offline,
+            "enrolledCount": entries.iter().filter(|e| e.enabled).count(),
+            "enrollments": entries,
+        }))?;
+    } else if !cli_contract::is_quiet() {
+        if entries.is_empty() {
+            println!("No background KetKeep sync pairs enrolled (explicit opt-in required)");
+        } else {
+            for e in entries {
+                println!(
+                    "{}  remote={}  enabled={}  state={:?}  freshness={:?}  remoteFrontier={}  cursorSeq={}  retries={}",
+                    e.workspace_id,
+                    e.remote_name,
+                    e.enabled,
+                    e.state,
+                    e.cursor.freshness_state,
+                    e.cursor.remote_frontier.as_deref().unwrap_or("-"),
+                    e.cursor
+                        .last_event_seq
+                        .map_or_else(|| "-".to_owned(), |s| s.to_string()),
+                    e.cursor.consecutive_failures
                 );
             }
         }

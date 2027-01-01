@@ -3,10 +3,11 @@
 
 use crate::service_ipc::VerifiedCallerAuthority;
 use crate::workspace::{
-    build_next_lens_patch, compute_lens_drift, compute_remote_freshness, ensure_in_place_lens,
-    load_lens_registry, open_human_lens, open_raw_lens, refresh_lens_after_resolve, register_lens,
-    unregister_lens, CausalConflictDetail, DaemonLandPatchRequest, KetWorkspaceServer, LensLock,
-    LensRegistryEntry, LocalLensManifest, RemoteFreshnessState, SuperpositionDetail,
+    build_next_lens_patch, compute_lens_drift, compute_remote_freshness_multi,
+    ensure_in_place_lens, load_lens_registry, open_human_lens, open_raw_lens,
+    refresh_lens_after_resolve, register_lens, unregister_lens, CausalConflictDetail,
+    DaemonLandPatchRequest, KetWorkspaceServer, LensLock, LensRegistryEntry, LocalLensManifest,
+    ObservedUpstreamFrontier, RemoteFreshnessState, SuperpositionDetail,
 };
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::diff::DiffQuery;
@@ -740,6 +741,7 @@ pub(crate) fn execute_lens_inspect(
     ws: &mut KetWorkspaceServer,
     verified: &VerifiedCallerAuthority,
     req: &LensInspectRequest,
+    observed_upstreams: &[ObservedUpstreamFrontier],
 ) -> WorkspaceResult<Value> {
     ws.refresh_superpositions()
         .map_err(WorkspaceError::from_legacy_message)?;
@@ -785,7 +787,7 @@ pub(crate) fn execute_lens_inspect(
         None
     } else {
         Some(
-            compute_remote_freshness(ws, None)
+            compute_remote_freshness_multi(ws, observed_upstreams)
                 .map_err(WorkspaceError::from_legacy_message)?,
         )
     };

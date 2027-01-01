@@ -768,6 +768,7 @@ impl DaemonClient {
             remote,
             frontier,
             seq,
+            diverged: false,
         })
     }
 

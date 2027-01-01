@@ -55,6 +55,7 @@ pub use ket_workspace::{
     canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
     check_lens_edit_offline, clear_lens_reads, clear_pending_lens_submission, compute_lens_drift,
     compute_lens_submission_fingerprint, compute_node_provenance, compute_remote_freshness,
+    compute_remote_freshness_multi,
     compute_webhook_signature, deliver_webhook_json, dry_check_human_lens,
     dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, export_frontier_to_git, export_frontier_to_git_with_options,

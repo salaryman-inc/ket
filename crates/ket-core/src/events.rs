@@ -63,6 +63,11 @@ pub mod event_types {
 
     pub const CRL_EXCISION: &str = "crl.excision";
     pub const CRL_UPDATED: &str = "crl.updated";
+
+    pub const SYNC_DRIFT: &str = "sync.drift";
+    pub const SYNC_CONFLICT: &str = "sync.conflict";
+    pub const SYNC_UPDATED: &str = "sync.updated";
+    pub const SYNC_STATUS: &str = "sync.status";
 }
 
 /// Top-level event family derived from the prefix before `.` in [`KetEvent::event_type`].
@@ -84,6 +89,7 @@ pub enum KetEventFamily {
     Attestation,
     Security,
     Crl,
+    Sync,
 }
 
 impl KetEventFamily {
@@ -105,6 +111,7 @@ impl KetEventFamily {
             Self::Attestation => "attestation",
             Self::Security => "security",
             Self::Crl => "crl",
+            Self::Sync => "sync",
         }
     }
 
@@ -127,6 +134,7 @@ impl KetEventFamily {
             "attestation" => Some(Self::Attestation),
             "security" => Some(Self::Security),
             "crl" => Some(Self::Crl),
+            "sync" => Some(Self::Sync),
             _ => None,
         }
     }

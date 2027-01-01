@@ -1,6 +1,10 @@
 //! Typed operation catalog, server-defined operation policy classification, client-side
 //! caller signing helpers, and wire payloads for the optional per-user local service (`#408`).
 
+use super::background_sync::{
+    BackgroundSyncCredentialSource, BackgroundSyncPolicy, BackgroundSyncStatusEntry,
+    BackgroundSyncSummary,
+};
 use crate::service_ipc::{
     sign_dispatch_agent_credential, sign_dispatch_human_credential,
     sign_reconcile_agent_credential, sign_reconcile_human_credential,
@@ -90,6 +94,16 @@ pub const OP_WORKSPACE_DEPS: &str = "workspace.deps";
 pub const OP_WORKSPACE_REMOTES: &str = "workspace.remotes";
 /// Fetch lightweight plan preflight state for `ket track delete` / `ket excise`.
 pub const OP_WORKSPACE_PLAN_STATE: &str = "workspace.plan_state";
+/// Explicitly enroll one `(repository, remote)` pair for background `KetKeep` synchronization (`#416`).
+pub const OP_BACKGROUND_SYNC_ENROLL: &str = "background_sync.enroll";
+/// Disable background `KetKeep` synchronization for one `(repository, remote)` pair (`#416`).
+pub const OP_BACKGROUND_SYNC_DISABLE: &str = "background_sync.disable";
+/// Query visible background synchronization status and freshness for one repository (`#416`).
+pub const OP_BACKGROUND_SYNC_STATUS: &str = "background_sync.status";
+/// Trigger one bounded background synchronization reconciliation cycle for an enrolled pair (`#416`).
+pub const OP_BACKGROUND_SYNC_TRIGGER: &str = "background_sync.trigger";
+/// Stage/submit an explicit signed proposal bundle with durable deduplication (`#416`).
+pub const OP_BACKGROUND_SYNC_QUEUE_SUBMISSION: &str = "background_sync.queue_submission";
 
 /// Client-side cryptographic identity used strictly inside the caller process to sign
 /// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
@@ -308,7 +322,8 @@ pub fn classify_service_operation(
         | OP_WORKSPACE_GOALS
         | OP_LENS_LIST
         | OP_SUPERPOSITION_INSPECT
-        | OP_WORKSPACE_PLAN_STATE => Ok(ServerOperationPolicy {
+        | OP_WORKSPACE_PLAN_STATE
+        | OP_BACKGROUND_SYNC_STATUS => Ok(ServerOperationPolicy {
             mutates_state: false,
             required_operation: AgentOperation::ReadStatus,
             canonical_repo_name,
@@ -428,7 +443,11 @@ pub fn classify_service_operation(
                 canonical_repo_name,
             })
         }
-        OP_REMOTE_SYNC => Ok(ServerOperationPolicy {
+        OP_REMOTE_SYNC
+        | OP_BACKGROUND_SYNC_ENROLL
+        | OP_BACKGROUND_SYNC_DISABLE
+        | OP_BACKGROUND_SYNC_TRIGGER
+        | OP_BACKGROUND_SYNC_QUEUE_SUBMISSION => Ok(ServerOperationPolicy {
             mutates_state: true,
             required_operation: AgentOperation::SyncRemote,
             canonical_repo_name,
@@ -1128,6 +1147,72 @@ pub struct ServiceStatusReport {
     pub process_rss_bytes: Option<u64>,
     /// Multi-repository host telemetry (never wakes cold stores).
     pub host: HostTelemetryReport,
+    /// Opt-in background `KetKeep` synchronization summary (never wakes cold stores).
+    #[serde(default)]
+    pub background_sync: BackgroundSyncSummary,
+}
+
+/// Request payload for `background_sync.enroll`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncEnrollRequest {
+    pub remote: String,
+    #[serde(default)]
+    pub policy: BackgroundSyncPolicy,
+    #[serde(default)]
+    pub credential_source: BackgroundSyncCredentialSource,
+}
+
+/// Request payload for `background_sync.disable`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncDisableRequest {
+    pub remote: String,
+    #[serde(default)]
+    pub clear_cursor: bool,
+}
+
+/// Request payload for `background_sync.status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncStatusRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+}
+
+/// Response payload for `background_sync.status` and `GET /control/sync/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncStatusResponse {
+    pub offline: bool,
+    pub enrollments: Vec<BackgroundSyncStatusEntry>,
+}
+
+/// Request payload for `background_sync.trigger`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncTriggerRequest {
+    pub remote: String,
+    #[serde(default)]
+    pub reset_retry_budget: bool,
+}
+
+/// Request payload for `background_sync.queue_submission`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncQueueSubmissionRequest {
+    pub remote: String,
+    pub target_track: String,
+    pub bundle: String,
+    #[serde(default)]
+    pub publish_now: bool,
+}
+
+/// Authenticated control request toggling global service offline mode (`POST /control/sync/offline`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSyncOfflineControlRequest {
+    pub offline: bool,
 }
 
 const fn default_storage_schema_version() -> u32 {

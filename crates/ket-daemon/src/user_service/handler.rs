@@ -3,6 +3,9 @@
 //! Uses `#410` hardened authenticated IPC primitives (`classify_operation`, `verify_caller`, full
 //! [`StoreRequestBinding`] resolution, `begin_or_reconcile_with_workspace`, and bound cursors).
 
+use super::background_sync::{
+    BackgroundSyncEventNotification, BackgroundSyncManager, BackgroundSyncPauseReason,
+};
 use super::events::{
     capture_committed_workspace, enforce_subscription_filter_scope, issue_subscription_response,
     resume_bounded_events, StoreEventStream,
@@ -15,15 +18,18 @@ use super::mcp_scope::{
     refine_mcp_operation_policy_with_workspace, refine_mcp_resource_policy_with_workspace,
 };
 use super::operations::{
-    classify_service_operation, operation_records_receipt, DryCheckRequest,
+    classify_service_operation, operation_records_receipt, BackgroundSyncDisableRequest,
+    BackgroundSyncEnrollRequest, BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
+    BackgroundSyncStatusResponse, BackgroundSyncTriggerRequest, DryCheckRequest,
     LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, OP_GOAL_POLICY,
-    OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
-    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT,
-    OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST, OP_LENS_OPEN,
-    OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
-    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
-    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, OP_BACKGROUND_SYNC_DISABLE,
+    OP_BACKGROUND_SYNC_ENROLL, OP_BACKGROUND_SYNC_QUEUE_SUBMISSION, OP_BACKGROUND_SYNC_STATUS,
+    OP_BACKGROUND_SYNC_TRIGGER, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
+    OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL,
+    OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF,
+    OP_REMOTE_SYNC, OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
     OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
@@ -55,13 +61,14 @@ use crate::service_ipc::{
     SubscriptionFilter, VerifiedCallerAuthority,
 };
 use crate::workspace::{
-    build_next_lens_patch, compute_node_provenance, compute_remote_freshness,
+    build_next_lens_patch, compute_node_provenance, compute_remote_freshness_multi,
     dry_check_human_lens_with_options, ensure_in_place_lens, evaluate_lens_check_edit,
     human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
     reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, replay_frontier_graph_readonly,
     sync_human_lens, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandReconcileRequest, KetWorkspaceServer,
-    LensCheckEditRequest, LensLock, LensPatchOutcome, OPERATION_ID_METADATA_KEY,
+    LensCheckEditRequest, LensLock, LensPatchOutcome, ObservedUpstreamFrontier,
+    OPERATION_ID_METADATA_KEY,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
@@ -90,6 +97,7 @@ pub struct UserServiceHandler {
     store_streams: Mutex<HashMap<String, StoreEventStream>>,
     cursor_mac_key: Mutex<Option<[u8; 32]>>,
     pre_mutation_hook: Mutex<Option<PreMutationHook>>,
+    background_sync: Mutex<Option<Arc<BackgroundSyncManager>>>,
 }
 
 impl std::fmt::Debug for UserServiceHandler {
@@ -119,7 +127,83 @@ impl UserServiceHandler {
             store_streams: Mutex::new(HashMap::new()),
             cursor_mac_key: Mutex::new(None),
             pre_mutation_hook: Mutex::new(None),
+            background_sync: Mutex::new(None),
         }
+    }
+
+    /// Bind the per-user service's [`BackgroundSyncManager`] once initialized.
+    pub fn set_background_sync(&self, manager: Arc<BackgroundSyncManager>) {
+        *self
+            .background_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manager);
+    }
+
+    fn background_sync_manager(&self) -> WorkspaceResult<Arc<BackgroundSyncManager>> {
+        self.background_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                WorkspaceError::service_unavailable(
+                    "Background synchronization manager is not initialized",
+                )
+            })
+    }
+
+    fn observed_upstreams_for_store(
+        &self,
+        store: &CanonicalStoreIdentity,
+    ) -> Vec<ObservedUpstreamFrontier> {
+        self.background_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(Vec::new, |mgr| mgr.observed_upstreams_for_store(store))
+    }
+
+    /// Publish a background synchronization semantic event (`sync.*`) into the store's durable
+    /// `#415` event journal and live MCP [`crate::server::EventHub`].
+    pub(crate) fn publish_background_sync_event(
+        &self,
+        notification: BackgroundSyncEventNotification,
+    ) {
+        let store_key =
+            CanonicalStoreId::local(notification.store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !streams.contains_key(&store_key) {
+            let Ok(loaded) = StoreEventStream::open_or_load(
+                &notification.store.canonical_store_root,
+                &notification.store.workspace_id,
+                self.event_replay_capacity,
+            ) else {
+                return;
+            };
+            streams.insert(store_key.clone(), loaded);
+        }
+        if let Some(stream) = streams.get_mut(&store_key) {
+            let _ = stream.append_external_sync_event(
+                notification.event_type,
+                notification.category,
+                notification.frontier,
+                notification.merkle_root,
+                notification.payload,
+                self.clock.as_ref(),
+            );
+        }
+    }
+
+    /// Synchronize committed workspace transitions into the store's `#415` event stream after a
+    /// verified background remote pull updates the local `.ket` store.
+    pub(crate) fn sync_store_events_from_background_pull(
+        &self,
+        store: &CanonicalStoreIdentity,
+        ws: &mut KetWorkspaceServer,
+    ) {
+        let _ = self.sync_store_events_from_workspace(store, ws);
     }
 
     /// Borrow the underlying `#407` [`LocalWorkspaceHost`].
@@ -492,7 +576,8 @@ impl UserServiceHandler {
                     .collect();
                 let enrolled_actors = ws.policies.keys().cloned().collect();
                 let active_certs = ws.access.active_certs.clone();
-                let remote_freshness = compute_remote_freshness(ws, None).ok();
+                let observed = self.observed_upstreams_for_store(&ctx.store);
+                let remote_freshness = compute_remote_freshness_multi(ws, &observed).ok();
                 let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
                 let payload = DaemonWorkspaceContext {
                     source_dir: ws.source_dir.clone(),
@@ -790,7 +875,8 @@ impl UserServiceHandler {
                                 );
                             }
                         }
-                        let remote_freshness = compute_remote_freshness(ws, None).ok();
+                        let observed = self.observed_upstreams_for_store(&ctx.store);
+                        let remote_freshness = compute_remote_freshness_multi(ws, &observed).ok();
                         Ok((
                             Arc::clone(&ws.registry),
                             ws.repo.graph.clone(),
@@ -1170,7 +1256,8 @@ impl UserServiceHandler {
                             "Invalid lens.inspect request: {e}"
                         ))
                     })?;
-                let val = execute_lens_inspect(ws, &ctx.verified_caller, &req)?;
+                let observed = self.observed_upstreams_for_store(&ctx.store);
+                let val = execute_lens_inspect(ws, &ctx.verified_caller, &req, &observed)?;
                 Ok((val, None, None))
             }
             OP_RANGE_DIFF => {
@@ -1583,6 +1670,109 @@ impl ServiceIpcHandler for UserServiceHandler {
         ctx: &AuthenticatedRequestContext,
         request: &BoundServiceRequest<Value>,
     ) -> WorkspaceResult<Value> {
+        match request.operation.as_str() {
+            OP_BACKGROUND_SYNC_ENROLL => {
+                let req: BackgroundSyncEnrollRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid background_sync.enroll request: {e}"
+                        ))
+                    })?;
+                let remote_url = {
+                    let leased = self.acquire_store_lease(
+                        &ctx.store,
+                        LeaseKind::ReadSession,
+                        OP_BACKGROUND_SYNC_ENROLL,
+                        false,
+                    )?;
+                    let url_res = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let _lock = ws.lock_current()?;
+                            Ok(ws.remotes.get(&req.remote).map(|r| r.url.clone()))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    drop(leased);
+                    url_res.ok_or_else(|| {
+                        WorkspaceError::missing_dependency(format!(
+                            "Unknown remote '{}'; configure it with `ket remote add` first",
+                            req.remote
+                        ))
+                    })?
+                };
+                let bg = self.background_sync_manager()?;
+                let entry = bg.enroll(
+                    &ctx.store,
+                    &req.remote,
+                    &remote_url,
+                    ctx.verified_caller.actor_id(),
+                    req.policy,
+                    req.credential_source,
+                )?;
+                return serde_json::to_value(entry).map_err(|e| {
+                    WorkspaceError::general(format!("Encode background sync enroll: {e}"))
+                });
+            }
+            OP_BACKGROUND_SYNC_DISABLE => {
+                let req: BackgroundSyncDisableRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid background_sync.disable request: {e}"
+                        ))
+                    })?;
+                let bg = self.background_sync_manager()?;
+                let entry = bg.disable(&ctx.store, &req.remote, req.clear_cursor, None)?;
+                return serde_json::to_value(entry).map_err(|e| {
+                    WorkspaceError::general(format!("Encode background sync disable: {e}"))
+                });
+            }
+            OP_BACKGROUND_SYNC_STATUS => {
+                let req: BackgroundSyncStatusRequest =
+                    serde_json::from_value(request.payload.clone()).unwrap_or_default();
+                let bg = self.background_sync_manager()?;
+                let resp = BackgroundSyncStatusResponse {
+                    offline: bg.is_offline(),
+                    enrollments: bg.status_for_store(&ctx.store, req.remote.as_deref()),
+                };
+                return serde_json::to_value(resp).map_err(|e| {
+                    WorkspaceError::general(format!("Encode background sync status: {e}"))
+                });
+            }
+            OP_BACKGROUND_SYNC_TRIGGER => {
+                let req: BackgroundSyncTriggerRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid background_sync.trigger request: {e}"
+                        ))
+                    })?;
+                let bg = self.background_sync_manager()?;
+                let entry = bg.trigger_sync_once(&ctx.store, &req.remote, req.reset_retry_budget)?;
+                return serde_json::to_value(entry).map_err(|e| {
+                    WorkspaceError::general(format!("Encode background sync trigger: {e}"))
+                });
+            }
+            OP_BACKGROUND_SYNC_QUEUE_SUBMISSION => {
+                let req: BackgroundSyncQueueSubmissionRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid background_sync.queue_submission request: {e}"
+                        ))
+                    })?;
+                let bg = self.background_sync_manager()?;
+                let outcome = bg.queue_submission(
+                    &ctx.store,
+                    &req.remote,
+                    &req.target_track,
+                    &req.bundle,
+                    req.publish_now,
+                )?;
+                return serde_json::to_value(outcome).map_err(|e| {
+                    WorkspaceError::general(format!("Encode background sync submission: {e}"))
+                });
+            }
+            _ => {}
+        }
+
         let mutates = ctx.operation_policy.mutates_state;
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
         let lease_kind = if mutates {
@@ -1720,6 +1910,32 @@ impl ServiceIpcHandler for UserServiceHandler {
                     );
                 }
                 leased.runtime().refresh_scope(leased.scope());
+                drop(leased);
+                if request.operation == OP_WORKSPACE_REMOTES {
+                    if let Ok(req) =
+                        serde_json::from_value::<WorkspaceRemotesRequest>(request.payload.clone())
+                    {
+                        let bg = self
+                            .background_sync
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(bg) = bg {
+                            match req {
+                                WorkspaceRemotesRequest::Remove { name }
+                                | WorkspaceRemotesRequest::SetUrl { name, .. } => {
+                                    bg.disable_if_enrolled(
+                                        &ctx.store,
+                                        &name,
+                                        BackgroundSyncPauseReason::RemoteRemoved,
+                                    );
+                                }
+                                WorkspaceRemotesRequest::List
+                                | WorkspaceRemotesRequest::Add { .. } => {}
+                            }
+                        }
+                    }
+                }
                 Ok(value)
             }
             Err(err) => {

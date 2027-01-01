@@ -15725,7 +15725,8 @@ pub(crate) mod lens;
 pub mod private_lens;
 pub use lens::{
     build_next_lens_patch, check_lens_edit_offline, clear_lens_reads, compute_lens_drift,
-    compute_node_provenance, compute_remote_freshness, dry_check_human_lens,
+    compute_node_provenance, compute_remote_freshness, compute_remote_freshness_multi,
+    dry_check_human_lens,
     dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,

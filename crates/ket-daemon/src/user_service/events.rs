@@ -789,6 +789,34 @@ impl StoreEventStream {
         self.last_snapshot = Some(capture.snapshot);
         Ok(emitted)
     }
+
+    /// Persist and broadcast an authorized background synchronization event (`sync.*`)
+    /// directly through this store's ordered durable journal and live MCP [`EventHub`].
+    pub(crate) fn append_external_sync_event(
+        &mut self,
+        event_type: String,
+        category: SemanticEventCategory,
+        frontier: String,
+        merkle_root: Option<String>,
+        payload: Value,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<()> {
+        let now_unix = clock.now_unix_secs();
+        let draft = DraftSemanticEvent {
+            event_type,
+            category,
+            frontier,
+            merkle_root,
+            actor_id: None,
+            goal_id: None,
+            payload,
+            scope: StoredEventScope::default(),
+        };
+        let _lock = acquire_event_journal_lock(&self.store_root)?;
+        self.append_event(draft, now_unix);
+        self.persist_locked()?;
+        Ok(())
+    }
 }
 
 struct DraftSemanticEvent {
@@ -2790,6 +2818,40 @@ pub(crate) fn filter_and_redact_semantic_event(
             goal_visible_to_caller(event, gid, policy, cert_scope, caller_id, wildcard_read)
         })
         .map(str::to_owned);
+
+    if event.event_type.starts_with("sync.") {
+        if !filter.all_module_patterns().is_empty()
+            || !filter.symbols.is_empty()
+            || !filter.node_ids.is_empty()
+            || filter.goal_id.is_some()
+            || filter.lens_id.is_some()
+        {
+            return None;
+        }
+        let mut payload = event.payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("path");
+            obj.remove("certFile");
+            obj.remove("keyFile");
+            obj.remove("tokenFile");
+            if !wildcard_read {
+                obj.remove("localFrontier");
+                obj.remove("remoteFrontier");
+                obj.remove("localAheadEntries");
+                obj.remove("remoteAheadEntries");
+                obj.remove("newEntries");
+                obj.remove("updatedFileCount");
+                obj.remove("preservedFileCount");
+            }
+        }
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            None,
+            None,
+            &payload,
+        ));
+    }
 
     if event.event_type == event_types::LENS_DRIFT {
         if !lens_event_permitted_for_caller(event, verified) {
