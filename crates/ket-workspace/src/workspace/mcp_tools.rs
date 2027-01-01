@@ -87,8 +87,8 @@ fn attach_diagnostic_schema_props(mut schema: Value) -> Value {
         props.insert(
             "verbose".to_owned(),
             json!({
-                "type": ["boolean", "integer"],
-                "description": "When true (or 1), include execution details and timings equivalent to CLI -v/--verbose; when 2, include deep operational diagnostics equivalent to CLI -vv"
+                "type": "boolean",
+                "description": "When true, include execution details and timings equivalent to CLI -v/--verbose. Use diagnostics for CLI -vv detail."
             }),
         );
         props.insert(
