@@ -6,17 +6,22 @@
 //! caches and can safely lag the transaction.
 
 use crate::log_pack::{
-    log_pack_path, open_optional_log_pack, reconcile_tail_entries_with_sealed,
+    log_pack_path, open_optional_audit_log_pack, reconcile_audit_tail_entries_with_sealed,
 };
 use crate::workspace::identity;
 use crate::write_atomic;
+use ket_core::FinalityState;
+use ket_crypto::change_set::{
+    inspect_audit_log_schema_version, mixed_log_tip_hash, parse_audit_log_line,
+    verify_mixed_audit_log_integrity, AuditLogEntry, RepositoryBinding,
+};
 use ket_crypto::persistence::sync_directory;
-use ket_crypto::{KeyRegistry, LogEntry, PatchLogStore};
+use ket_crypto::KeyRegistry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 const JOURNAL: &str = "transaction.json";
@@ -156,6 +161,14 @@ fn apply_jsonl_update(dir: &Path, name: &str, update: &JournalFileUpdate) -> Res
     }
 }
 
+fn check_jsonl_line_schema(name: &str, line: &[u8]) -> Result<(), serde_json::Error> {
+    if name == "log.jsonl" {
+        inspect_audit_log_schema_version(line).map(|_| ())
+    } else {
+        ket_crypto::schema::current(line).map(|_| ())
+    }
+}
+
 fn resolve_jsonl_for_recovery(
     dir: &Path,
     name: &str,
@@ -174,8 +187,8 @@ fn resolve_jsonl_for_recovery(
                     if line.iter().all(u8::is_ascii_whitespace) {
                         continue;
                     }
-                    match ket_crypto::schema::current(line) {
-                        Ok(_) => {}
+                    match check_jsonl_line_schema(name, line) {
+                        Ok(()) => {}
                         Err(err) if err.is_eof() && !line.ends_with(b"\n") => {
                             break;
                         }
@@ -184,7 +197,7 @@ fn resolve_jsonl_for_recovery(
                 }
             }
             for line in content.lines().filter(|line| !line.trim().is_empty()) {
-                ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+                check_jsonl_line_schema(name, line.as_bytes()).map_err(|e| e.to_string())?;
             }
             Ok(content.clone())
         }
@@ -198,7 +211,7 @@ fn resolve_jsonl_for_recovery(
                 .lines()
                 .filter(|line| !line.trim().is_empty())
             {
-                ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+                check_jsonl_line_schema(name, line.as_bytes()).map_err(|e| e.to_string())?;
             }
             let existing = existing_bytes.unwrap_or_default();
             let prev_len_usize = usize::try_from(*prev_len)
@@ -219,13 +232,13 @@ fn resolve_jsonl_for_recovery(
             let prefix_text = std::str::from_utf8(prefix)
                 .map_err(|e| format!("Invalid UTF-8 in {name} prefix: {e}"))?;
             for line in prefix_text.lines().filter(|line| !line.trim().is_empty()) {
-                ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
+                check_jsonl_line_schema(name, line.as_bytes()).map_err(|e| e.to_string())?;
             }
             let tail = &existing[prev_len_usize..];
             if !tail.is_empty() && tail != appended_suffix.as_bytes() {
                 for line in tail.split_inclusive(|b| *b == b'\n') {
                     if line.ends_with(b"\n") && !line.iter().all(u8::is_ascii_whitespace) {
-                        if let Err(err) = ket_crypto::schema::current(line) {
+                        if let Err(err) = check_jsonl_line_schema(name, line) {
                             let msg = err.to_string();
                             if msg.contains("schemaVersion") {
                                 return Err(msg);
@@ -317,14 +330,13 @@ impl Transaction {
 
         let mut tail_entries = Vec::new();
         for line in resolved_log.lines().filter(|line| !line.trim().is_empty()) {
-            ket_crypto::schema::current(line.as_bytes()).map_err(|e| e.to_string())?;
-            let entry: LogEntry = ket_crypto::schema::decode(line.as_bytes())
+            let entry: AuditLogEntry = parse_audit_log_line(line.as_bytes())
                 .map_err(|e| format!("Corrupt workspace transaction log entry: {e}"))?;
             tail_entries.push(entry);
         }
-        let tx_entries = if let Some(sealed) = open_optional_log_pack(&dir)? {
-            let reconciled = reconcile_tail_entries_with_sealed(&sealed, tail_entries)?;
-            let mut combined = sealed.read_all_entries()?;
+        let tx_entries = if let Some(sealed) = open_optional_audit_log_pack(&dir)? {
+            let reconciled = reconcile_audit_tail_entries_with_sealed(&sealed, tail_entries)?;
+            let mut combined = sealed.read_all_audit_entries()?;
             combined.extend(reconciled);
             combined
         } else {
@@ -336,16 +348,70 @@ impl Transaction {
         for (actor, pk) in &config.public_keys {
             keys.register_public_key(actor, pk);
         }
-        let tx_log = PatchLogStore::from_entries(PathBuf::new(), tx_entries);
-        let integrity = tx_log.verify_integrity(Some(&keys));
+        if config.format_activation.is_some()
+            && tx_state.format_activation.is_some()
+            && config.format_activation != tx_state.format_activation
+        {
+            return Err(
+                "Corrupt workspace transaction: config and state formatActivation disagree".into(),
+            );
+        }
+        let format_activation = config
+            .format_activation
+            .as_ref()
+            .or(tx_state.format_activation.as_ref());
+        let expected_repo = match crate::ContentObjectStore::open_readonly(store_root)
+            .ok()
+            .and_then(|s| s.load_checkpoint_meta("genesis").ok().flatten())
+        {
+            Some(cp) => Some(
+                RepositoryBinding::from_genesis_root(cp.merkle_root_hex)
+                    .map_err(|e| format!("Corrupt genesis binding: {e}"))?,
+            ),
+            None => None,
+        };
+        let integrity = verify_mixed_audit_log_integrity(
+            &tx_entries,
+            expected_repo.as_ref(),
+            Some(&keys),
+            Some(&config.access.issued_certs),
+            format_activation,
+        );
         if !integrity.ok {
             return Err(format!(
                 "Corrupt workspace transaction log: {}",
                 integrity.errors.join(", ")
             ));
         }
+        for entry in &tx_entries {
+            if entry.is_v2() {
+                let mut settled_count = 0usize;
+                let mut unsettled_count = 0usize;
+                for pid in entry.patch_ids() {
+                    if tx_state.track.excised_patch_ids.contains(&pid) {
+                        continue;
+                    }
+                    match tx_state.finality.records.get(&pid).map(|r| &r.state) {
+                        Some(FinalityState::Settled) => settled_count += 1,
+                        Some(_) | None => unsettled_count += 1,
+                    }
+                }
+                if settled_count > 0 && unsettled_count > 0 {
+                    return Err(format!(
+                        "Corrupt workspace transaction: change set {} exposes a partially settled group",
+                        entry.change_set_id().unwrap_or("<unknown>")
+                    ));
+                }
+            }
+        }
         if let Some(ref tip) = tx_state.log_tip {
-            let actual = tx_log.entry_hash_at(tx_state.log_entry_count)?;
+            let actual = if tx_state.log_entry_count == 0 {
+                Some(ket_crypto::PatchLogStore::genesis_hash())
+            } else if tx_state.log_entry_count <= tx_entries.len() {
+                Some(mixed_log_tip_hash(&tx_entries[..tx_state.log_entry_count]))
+            } else {
+                None
+            };
             if actual.as_deref() != Some(tip.as_str()) {
                 return Err("Corrupt workspace transaction: state log tip mismatch".into());
             }
@@ -563,6 +629,7 @@ mod tests {
             external_plugins: vec![],
             git_export: ket_core::GitExportPolicy::default(),
             formatters: None,
+            format_activation: None,
             trust_anchor_mac: None,
         };
         let mut log = PatchLogStore::from_entries(dir.join("log.jsonl"), vec![]);
@@ -618,6 +685,7 @@ mod tests {
             excision_records: vec![],
             releases: BTreeMap::new(),
             remote_sync_anchors: BTreeMap::new(),
+            format_activation: None,
             trust_anchor_mac: None,
         };
         (kp, cfg, state, log)

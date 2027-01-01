@@ -10,7 +10,12 @@ use crate::object_pack::{
 use crate::object_store::{validate_checkpoint_label, CheckpointPrefixCache, FrontierCheckpoint};
 use crate::workspace::{LocalLensManifest, PersistedKetConfig, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore, KetWorkspaceServer};
-use ket_core::{BlobRef, CausalDag, SemanticNode, WitnessIndex};
+use ket_core::{BlobRef, CausalDag, CausalPatch, GraphOp, SemanticNode, WitnessIndex};
+use ket_crypto::change_set::{
+    member_patch_digest, merkle_leaf_hash, verify_mixed_audit_log_integrity, AuditLogEntry,
+    ExcisedLeafTombstone, MemberPatchPayload, RepositoryBinding, ShreddedLogEntryV2,
+    AUDIT_LOG_SCHEMA_VERSION_V2,
+};
 use ket_crypto::persistence::{ensure_directory, WorkspaceLock};
 use ket_crypto::{
     schema, ActorKeyPair, KeyRegistry, KeyringManifest, LmsReleaseAttestation,
@@ -946,11 +951,19 @@ pub(crate) fn run_local_gc_locked(
     let store = ContentObjectStore::open_readonly(store_root)?;
     let chunk_store = store.chunk_store();
 
-    let log = crate::log_pack::open_combined_log_locked(&ket_dir, lock)?;
-    let log_slice = log.entries.try_as_slice()?;
-    let log_patches: HashMap<&str, &ket_core::CausalPatch> = log_slice
+    let (sealed_audit, _audit_tail, audit_entries) =
+        crate::log_pack::open_combined_audit_log_locked(&ket_dir, lock)?;
+    let audit_has_v2 = audit_entries.iter().any(AuditLogEntry::is_v2);
+    let sealed_audit_len = sealed_audit
+        .as_ref()
+        .map_or(0, crate::log_pack::SealedAuditLog::entry_count);
+    let owned_log_patches: Vec<CausalPatch> = audit_entries
         .iter()
-        .map(|entry| (entry.patch.id.as_str(), &entry.patch))
+        .flat_map(AuditLogEntry::causal_patches)
+        .collect();
+    let log_patches: HashMap<&str, &CausalPatch> = owned_log_patches
+        .iter()
+        .map(|patch| (patch.id.as_str(), patch))
         .collect();
 
     let state_path = ket_dir.join("state.json");
@@ -1031,8 +1044,14 @@ pub(crate) fn run_local_gc_locked(
         let is_superseded_by_excision = !required_checkpoints.contains(label)
             && !excised_ids.is_empty()
             && cp.history_hash.as_deref().is_some_and(|declared| {
-                let current_hash =
-                    KetWorkspaceServer::prefix_hash(&log, cp.log_entry_count, excised_ids);
+                let tip = if cp.log_entry_count == 0 {
+                    None
+                } else {
+                    audit_entries
+                        .get(cp.log_entry_count - 1)
+                        .map(AuditLogEntry::entry_hash)
+                };
+                let current_hash = KetWorkspaceServer::prefix_hash_from_tip(tip, excised_ids);
                 declared != current_hash
             });
         let is_prunable_intermediate = options.compact && !required_checkpoints.contains(label);
@@ -1046,11 +1065,11 @@ pub(crate) fn run_local_gc_locked(
         }
     }
 
-    for entry in log_slice {
-        if excised_ids.contains(&entry.patch.id) {
-            collect_patch_refs(chunk_store, &entry.patch, &mut candidates.excised_patches);
+    for patch in &owned_log_patches {
+        if excised_ids.contains(&patch.id) {
+            collect_patch_refs(chunk_store, patch, &mut candidates.excised_patches);
         } else {
-            collect_patch_refs(chunk_store, &entry.patch, &mut live);
+            collect_patch_refs(chunk_store, patch, &mut live);
         }
     }
 
@@ -1300,7 +1319,10 @@ pub(crate) fn run_local_gc_locked(
                 store_root,
                 &ket_dir,
                 &store,
-                &log,
+                &audit_entries,
+                sealed_audit_len,
+                audit_has_v2,
+                &shredded_scope_ids,
                 state.as_ref(),
                 &mut report,
             )?;
@@ -1330,11 +1352,155 @@ const COMPACT_MIN_LOOSE_BLOBS: usize = 4;
 const COMPACT_MIN_LOOSE_BYTES: u64 = 4096;
 const COMPACT_KEEP_CACHE_ENTRIES: usize = 8;
 
+fn member_shredded_scope_id(
+    member: &MemberPatchPayload,
+    shredded_scope_ids: &BTreeSet<String>,
+    node_scopes: &BTreeMap<String, String>,
+) -> Option<String> {
+    if shredded_scope_ids.is_empty() {
+        return None;
+    }
+    for op in &member.mutates {
+        if let GraphOp::AddNode { node } = op {
+            if let Some(scope) = node.confidentiality_scope() {
+                if shredded_scope_ids.contains(scope) {
+                    return Some(scope.to_string());
+                }
+            }
+        }
+        if let Some(scope) = node_scopes.get(op.target_node_id()) {
+            if shredded_scope_ids.contains(scope) {
+                return Some(scope.clone());
+            }
+        }
+    }
+    None
+}
+
+fn apply_crypto_shredding_to_v2_entries(
+    entries: &[AuditLogEntry],
+    shredded_scope_ids: &BTreeSet<String>,
+    store: &ContentObjectStore,
+) -> Result<(Vec<AuditLogEntry>, bool), String> {
+    if shredded_scope_ids.is_empty() {
+        return Ok((entries.to_vec(), false));
+    }
+    let mut node_scopes: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(Some(genesis_cp)) = store.load_checkpoint_meta("genesis") {
+        if let Ok(genesis_graph) = store.hydrate_graph_named("genesis", &genesis_cp) {
+            for node in genesis_graph.nodes.values() {
+                if let Some(scope) = node.confidentiality_scope() {
+                    node_scopes.insert(node.id.clone(), scope.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(Some(latest_cp)) = store.load_checkpoint_meta("latest") {
+        if let Ok(latest_graph) = store.hydrate_graph_named("latest", &latest_cp) {
+            for node in latest_graph.nodes.values() {
+                if let Some(scope) = node.confidentiality_scope() {
+                    node_scopes.insert(node.id.clone(), scope.to_string());
+                }
+            }
+        }
+    }
+    for entry in entries {
+        for patch in entry.causal_patches() {
+            for op in &patch.mutates {
+                if let GraphOp::AddNode { node } = op {
+                    if let Some(scope) = node.confidentiality_scope() {
+                        node_scopes.insert(node.id.clone(), scope.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    let mut transformed = false;
+    for entry in entries {
+        match entry {
+            AuditLogEntry::V1(_) => out.push(entry.clone()),
+            AuditLogEntry::V2(v2) => {
+                let mut retained_members = Vec::new();
+                let mut tombstones = Vec::new();
+                for (idx, member) in v2.members.iter().enumerate() {
+                    let slot = u32::try_from(idx).map_err(|_| "Member index overflow")?;
+                    if let Some(scope) =
+                        member_shredded_scope_id(member, shredded_scope_ids, &node_scopes)
+                    {
+                        let digest = member_patch_digest(member).map_err(|e| e.to_string())?;
+                        let leaf = merkle_leaf_hash(slot, &member.patch_id, &digest);
+                        tombstones.push(ExcisedLeafTombstone {
+                            index: slot,
+                            leaf_hash_sha512: hex::encode(leaf),
+                            reason: Some("crypto_shredded".to_string()),
+                            shredded_scope_id: Some(scope),
+                        });
+                    } else {
+                        retained_members.push((slot, member.clone()));
+                    }
+                }
+                if tombstones.is_empty() {
+                    out.push(AuditLogEntry::V2(v2.clone()));
+                } else {
+                    transformed = true;
+                    out.push(AuditLogEntry::V2Shredded(ShreddedLogEntryV2 {
+                        schema_version: AUDIT_LOG_SCHEMA_VERSION_V2,
+                        index: v2.index,
+                        prev_hash: v2.prev_hash.clone(),
+                        entry_hash: v2.entry_hash.clone(),
+                        envelope: v2.envelope.clone(),
+                        retained_members,
+                        tombstones,
+                    }));
+                }
+            }
+            AuditLogEntry::V2Shredded(shredded) => {
+                let mut retained_members = Vec::new();
+                let mut tombstones = shredded.tombstones.clone();
+                for (slot, member) in &shredded.retained_members {
+                    if let Some(scope) =
+                        member_shredded_scope_id(member, shredded_scope_ids, &node_scopes)
+                    {
+                        let digest = member_patch_digest(member).map_err(|e| e.to_string())?;
+                        let leaf = merkle_leaf_hash(*slot, &member.patch_id, &digest);
+                        tombstones.push(ExcisedLeafTombstone {
+                            index: *slot,
+                            leaf_hash_sha512: hex::encode(leaf),
+                            reason: Some("crypto_shredded".to_string()),
+                            shredded_scope_id: Some(scope),
+                        });
+                        transformed = true;
+                    } else {
+                        retained_members.push((*slot, member.clone()));
+                    }
+                }
+                tombstones.sort_by_key(|t| t.index);
+                out.push(AuditLogEntry::V2Shredded(ShreddedLogEntryV2 {
+                    schema_version: shredded.schema_version,
+                    index: shredded.index,
+                    prev_hash: shredded.prev_hash.clone(),
+                    entry_hash: shredded.entry_hash.clone(),
+                    envelope: shredded.envelope.clone(),
+                    retained_members,
+                    tombstones,
+                }));
+            }
+        }
+    }
+    Ok((out, transformed))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compact_local_store_locked(
     store_root: &Path,
     ket_dir: &Path,
     store: &ContentObjectStore,
-    log: &ket_crypto::PatchLogStore,
+    audit_entries: &[AuditLogEntry],
+    sealed_len: usize,
+    audit_has_v2: bool,
+    shredded_scope_ids: &BTreeSet<String>,
     state: Option<&WorkspaceState>,
     report: &mut GcReport,
 ) -> Result<(), String> {
@@ -1346,38 +1512,91 @@ fn compact_local_store_locked(
 
     report.packed_loose_objects = pack_live_loose_public_objects(store_root, store)?;
 
-    let entries = log.entries.try_as_slice()?;
-    if !entries.is_empty() && entries.len() > log.sealed_len() {
+    let (entries_to_seal, shred_changed) = if audit_has_v2 {
+        apply_crypto_shredding_to_v2_entries(audit_entries, shredded_scope_ids, store)?
+    } else {
+        (audit_entries.to_vec(), false)
+    };
+    let needs_seal = !entries_to_seal.is_empty()
+        && (entries_to_seal.len() > sealed_len || shred_changed);
+
+    if needs_seal {
         let config_path = ket_dir.join("config.json");
-        let keys = if config_path.try_exists().map_err(|e| e.to_string())? {
-            let cfg: PersistedKetConfig = schema::read(&config_path)?;
+        let parsed_cfg: Option<PersistedKetConfig> =
+            if config_path.try_exists().map_err(|e| e.to_string())? {
+                Some(schema::read(&config_path)?)
+            } else {
+                None
+            };
+        let keys = parsed_cfg.as_ref().map(|cfg| {
             let mut reg = KeyRegistry::default();
             for (actor, pk) in &cfg.public_keys {
                 reg.register_public_key(actor, pk);
             }
-            Some(reg)
-        } else {
-            None
+            reg
+        });
+        let issued_certs = parsed_cfg.as_ref().map(|cfg| &cfg.access.issued_certs);
+        let format_activation = parsed_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.format_activation.as_ref())
+            .or_else(|| state.and_then(|s| s.format_activation.as_ref()));
+        let expected_repo = match store.load_checkpoint_meta("genesis")? {
+            Some(cp) => Some(
+                RepositoryBinding::from_genesis_root(cp.merkle_root_hex)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
         };
-        let integrity = log.verify_integrity(keys.as_ref());
+
+        let integrity = verify_mixed_audit_log_integrity(
+            &entries_to_seal,
+            expected_repo.as_ref(),
+            keys.as_ref(),
+            issued_certs,
+            format_activation,
+        );
         if !integrity.ok {
             return Err(format!(
                 "Refusing to compact corrupt audit log: {}",
                 integrity.errors.join(", ")
             ));
         }
+
         let pack_path = crate::log_pack::log_pack_path(ket_dir);
-        let written = crate::log_pack::write_log_pack(&pack_path, entries)?;
-        refresh_latest_prefix_after_seal(
-            ket_dir,
-            store,
-            log,
-            state,
-            written.entry_count,
-            &written.file_sha512_hex,
-        )?;
-        write_atomic(&ket_dir.join("log.jsonl"), b"")?;
-        report.sealed_log_entries = written.entry_count;
+        if audit_has_v2 {
+            let written = crate::log_pack_v2::write_log_pack_v2(&pack_path, &entries_to_seal)?;
+            let sealed_v2 = crate::log_pack::open_optional_audit_log_pack(ket_dir)?;
+            let idx = crate::change_set_index::ChangeSetIndex::rebuild_from_entries(
+                &entries_to_seal,
+                sealed_v2.as_ref(),
+            );
+            idx.save(store_root)?;
+            write_atomic(&ket_dir.join("log.jsonl"), b"")?;
+            report.sealed_log_entries = written.entry_count;
+        } else {
+            let v1_entries: Vec<ket_crypto::LogEntry> = entries_to_seal
+                .into_iter()
+                .filter_map(|e| match e {
+                    AuditLogEntry::V1(v1) => Some(v1),
+                    AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => None,
+                })
+                .collect();
+            let v1_log = ket_crypto::PatchLogStore::from_entries(
+                ket_dir.join("log.jsonl"),
+                v1_entries.clone(),
+            );
+            let written = crate::log_pack::write_log_pack(&pack_path, &v1_entries)?;
+            refresh_latest_prefix_after_seal(
+                ket_dir,
+                store,
+                &v1_log,
+                state,
+                written.entry_count,
+                &written.file_sha512_hex,
+            )?;
+            write_atomic(&ket_dir.join("log.jsonl"), b"")?;
+            report.sealed_log_entries = written.entry_count;
+        }
     }
 
     let (pruned_entries, pruned_bytes) =
