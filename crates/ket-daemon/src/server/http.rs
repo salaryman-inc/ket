@@ -365,6 +365,14 @@ async fn land(State(state): State<Shared>, Json(payload): Json<LensLandPayload>)
     ipc_result_response(result)
 }
 
+async fn land_change_set(
+    State(state): State<Shared>,
+    Json(req): Json<crate::user_service::LandChangeSetSubmitRequest>,
+) -> Response {
+    let result = state.land_lens_change_set(req).await;
+    ipc_result_response(result)
+}
+
 async fn check_edit(
     State(state): State<Shared>,
     Json(req): Json<LensCheckEditRequest>,
@@ -589,6 +597,7 @@ fn router(state: Shared, access: Arc<Access>, sessions: Arc<Sessions>) -> Router
         .route("/rpc", post(rpc))
         .route("/api/workspace/context", get(workspace_context))
         .route("/api/lens/land", post(land))
+        .route("/api/lens/land-change-set", post(land_change_set))
         .route("/api/lens/land/prepare", post(land_prepare))
         .route("/api/lens/land/patch", post(land_patch))
         .route("/api/lens/land/clean-resolution", post(land_clean_resolution))

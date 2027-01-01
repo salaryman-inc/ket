@@ -425,16 +425,20 @@ impl KetWorkspaceServer {
 
     fn ensure_unreleased(&self, lens: &PrivateLens) -> Result<(), String> {
         let tip = lens.tip()?;
-        if self.log.entries.iter().any(|e| {
-            e.patch
-                .metadata
-                .get("declassification")
-                .is_some_and(|id| id == tip)
-                && e.patch
+        let entries = self.audit_entries()?;
+        let released = entries.iter().any(|entry| {
+            entry.causal_patches().iter().any(|patch| {
+                patch
                     .metadata
-                    .get("released")
-                    .is_some_and(|value| value == "true")
-        }) {
+                    .get("declassification")
+                    .is_some_and(|id| id == tip)
+                    && patch
+                        .metadata
+                        .get("released")
+                        .is_some_and(|value| value == "true")
+            })
+        });
+        if released {
             return Err("Private proposal already integrated".into());
         }
         Ok(())
@@ -522,6 +526,129 @@ impl KetWorkspaceServer {
         } else {
             changes.into_iter().map(|v| vec![v]).collect()
         };
+        if self.change_set_publication_active() {
+            let frontier = latest.frontier;
+            let default_track = self.default_landing_track();
+            let mut member_patches = Vec::with_capacity(batches.len());
+            for (i, batch) in batches.iter().enumerate() {
+                if self.repo.frontier_id() != frontier {
+                    return Err("Concurrent public edit".into());
+                }
+                let args = json!({"changes":batch});
+                let specs = ket_lang::surgical::parse_change_specs(&args, "ket_check")?;
+                let policy = self.policies.get(&signer.actor_id).ok_or("Unknown signer")?;
+                super::edit::precheck_change_specs_policy(
+                    &self.repo.graph,
+                    &specs,
+                    policy,
+                    &signer.actor_id,
+                )?;
+                let compiled = ket_lang::surgical::compile_change_specs(
+                    &self.registry,
+                    &self.repo.graph,
+                    &specs,
+                    None,
+                )?;
+                super::edit::postcheck_ops_policy(
+                    &self.repo.graph,
+                    &self.repo.graph,
+                    &compiled.ops,
+                    policy,
+                    &signer.actor_id,
+                )?;
+                if compiled.ops.is_empty()
+                    || compiled.ops.iter().any(|op| {
+                        let target = op.target_node_id();
+                        !latest.bases.contains_key(target)
+                            || self.repo.graph.get_node(target).is_some_and(|n| {
+                                n.kind.is_secret() || n.confidentiality_scope().is_some()
+                            })
+                    })
+                {
+                    return Err("Unexpected release targets".into());
+                }
+                let mut correlation = PatchCorrelation::default();
+                correlation
+                    .metadata
+                    .insert("declassification".into(), lens.tip()?.into());
+                if i + 1 == batches.len() {
+                    correlation
+                        .metadata
+                        .insert("released".into(), "true".into());
+                }
+                let mut patch = self.lens_patch(
+                    &signer.actor_id,
+                    "Declassify verified private changes",
+                    correlation,
+                    frontier.clone(),
+                    compiled.assumes,
+                    compiled.ops,
+                    vec![],
+                )?;
+                patch.id = format!("p_{}_{}", self.patch_counter + 1 + i, signer.actor_id);
+                if cosigner.is_some() {
+                    patch.co_signed = true;
+                }
+                member_patches.push(patch);
+            }
+            let mut header_meta = BTreeMap::new();
+            header_meta.insert("declassification".into(), lens.tip()?.into());
+            header_meta.insert("released".into(), "true".into());
+            let candidate = self
+                .build_change_set_candidate(
+                    &signer.actor_id,
+                    "Declassify verified private changes",
+                    None,
+                    header_meta,
+                    &frontier,
+                    &default_track,
+                    "immediate",
+                    None,
+                    &member_patches,
+                    cosigner.is_some(),
+                )
+                .map_err(|e| e.to_string())?;
+            let intended: Vec<ket_crypto::change_set::IntendedMemberOperation> = member_patches
+                .iter()
+                .map(ket_crypto::change_set::IntendedMemberOperation::from_causal_patch)
+                .collect();
+            let repo_binding = self.repository_binding().map_err(|e| e.to_string())?;
+            let (mut signed_cs, binding) = candidate
+                .review_and_sign_with_key(
+                    signer,
+                    None,
+                    &repo_binding,
+                    &default_track,
+                    &intended,
+                    unix_now_secs(),
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(reviewer) = cosigner {
+                let cosig = ket_crypto::change_set::cosign_change_set(
+                    reviewer,
+                    &signed_cs.envelope,
+                    None,
+                    &["actor_approval", "effects", "protected_witnesses", "track_landing"],
+                )
+                .map_err(|e| e.to_string())?;
+                signed_cs.envelope.cosignatures.push(cosig);
+            }
+            let empty_cosig_certs = BTreeMap::new();
+            let mut pub_opts = super::change_set::ChangeSetPublicationOptions::new(&empty_cosig_certs);
+            pub_opts.verify.expected_target_track = Some(&default_track);
+            pub_opts.verify.expected_base_frontier = Some(&frontier);
+            pub_opts.verify.expected_candidate_binding = Some(&binding);
+            pub_opts.require_can_land_lens = false;
+            let outcome = self
+                .land_signed_change_set_for_publication(&signed_cs, &pub_opts)
+                .map_err(|e| e.to_string())?;
+            return match outcome {
+                super::change_set::ChangeSetPublicationOutcome::Landed { report, .. } => {
+                    Ok(report.member_patch_ids)
+                }
+                _ => Err("Release did not pass landing verification".into()),
+            };
+        }
         let mut ids = Vec::new();
         let mut frontier = latest.frontier;
         for (i, batch) in batches.iter().enumerate() {

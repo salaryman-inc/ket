@@ -33,6 +33,8 @@ pub const OP_LENS_LAND_PREPARE: &str = "lens.land.prepare";
 pub const OP_LENS_LAND_PATCH: &str = "lens.land.patch";
 /// Submit client-signed lens patch (`LandSubmitRequest`, mutating + durable receipt).
 pub const OP_LENS_LAND_SUBMIT: &str = "lens.land.submit";
+/// Submit client-signed `ket-change-set-v1` lens change set (`LandChangeSetSubmitRequest`, mutating + durable receipt).
+pub const OP_LENS_LAND_SUBMIT_CHANGE_SET: &str = "lens.land.submit_change_set";
 /// Prepare clean auto-resolution candidate (`DaemonCleanResolutionRequest`).
 pub const OP_LENS_LAND_CLEAN_RESOLUTION: &str = "lens.land.clean_resolution";
 /// Reconcile local lens directory against committed Frontier (`DaemonLandReconcileRequest`).
@@ -273,6 +275,7 @@ pub fn classify_service_operation(
         | OP_LENS_SWITCH_GOAL
         | OP_LENS_REFRESH_AFTER_RESOLVE
         | OP_LENS_LAND_SUBMIT
+        | OP_LENS_LAND_SUBMIT_CHANGE_SET
         | OP_LENS_LAND_RECONCILE
         | OP_LENS_SYNC_WORKTREE => Ok(ServerOperationPolicy {
             mutates_state: true,
@@ -511,7 +514,11 @@ pub fn classify_service_operation(
 /// through [`crate::service_ipc::DurableReceiptStore::begin_or_reconcile_with_workspace`].
 pub fn operation_records_receipt(operation: &str, payload: &Value) -> bool {
     match operation {
-        OP_LENS_LAND_SUBMIT | OP_LENS_SPAWN | OP_REMOTE_SYNC | OP_GOAL_POLICY => true,
+        OP_LENS_LAND_SUBMIT
+        | OP_LENS_LAND_SUBMIT_CHANGE_SET
+        | OP_LENS_SPAWN
+        | OP_REMOTE_SYNC
+        | OP_GOAL_POLICY => true,
         OP_LENS_CLOSE => !payload
             .get("dryRun")
             .and_then(Value::as_bool)
@@ -842,6 +849,59 @@ pub struct LandSubmitRequest {
     /// Bypass cached verification results when `true`.
     #[serde(default)]
     pub fresh: bool,
+}
+
+/// Request payload for [`OP_LENS_LAND_SUBMIT_CHANGE_SET`] and `POST /api/lens/land-change-set`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandChangeSetSubmitRequest {
+    /// Client-signed `ket-change-set-v1` envelope and ordered member patches.
+    pub signed_change_set: ket_crypto::change_set::SignedChangeSet,
+    /// Optional verified candidate content binding tying candidate verification to submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_binding: Option<ket_crypto::change_set::CandidateContentBinding>,
+    /// Optional short-lived agent certificate authorizing the change-set author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
+    /// Optional independent co-signer short-lived certificates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cosigner_certs: BTreeMap<ket_core::ActorId, ShortLivedCert>,
+    /// Bypass cached verification results when `true`.
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+/// Wire response payload for [`OP_LENS_LAND_SUBMIT_CHANGE_SET`] and `POST /api/lens/land-change-set`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandChangeSetOutcomeResponse {
+    pub ok: bool,
+    pub status: crate::workspace::LensLandStatus,
+    pub change_set_id: String,
+    pub member_patch_ids: Vec<ket_core::PatchId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    pub frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finality: BTreeMap<ket_core::PatchId, ket_core::FinalityRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<crate::workspace::LensPatchOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub superpositions: Vec<crate::workspace::SuperpositionDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causal_conflicts: Vec<crate::workspace::CausalConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_conflicts: Vec<crate::workspace::StructuralConflictDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_failures: Vec<crate::workspace::VerificationFailureDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<crate::workspace::CommitContention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ket_core::VerificationEvidenceSummary>,
+    #[serde(default)]
+    pub reconciled: bool,
+    #[serde(default)]
+    pub attempts: usize,
 }
 
 /// Request payload for [`OP_WORKSPACE_DRY_CHECK`].

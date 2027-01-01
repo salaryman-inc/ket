@@ -46,10 +46,10 @@ pub use types::{
     ApplicationConstraints, AuthorizationContext, AuthorizedPartialReadBundle,
     CandidateContentBinding, ChangeSetCosignPayload, ChangeSetCosignature, ChangeSetEnvelope,
     ChangeSetHeader, ExcisedLeafTombstone, FormatActivationPayload, FormatActivationRecord,
-    LogEntryV2, LogEntryV2Body, MemberInclusionProof, MemberPatchPayload, MerkleSibling,
-    MerkleSide, PersistentInvariant, PersistentInvariantKind, ProposalApprovalV3,
-    ProposalApprovalV3Payload, ProposalSelection, ProposalSelectionMember, RepositoryBinding,
-    RetainedMember, SignatureBlock, SignedChangeSet,
+    IntendedMemberOperation, LogEntryV2, LogEntryV2Body, MemberInclusionProof, MemberPatchPayload,
+    MerkleSibling, MerkleSide, PersistentInvariant, PersistentInvariantKind,
+    PreparedChangeSetCandidate, ProposalApprovalV3, ProposalApprovalV3Payload, ProposalSelection,
+    ProposalSelectionMember, RepositoryBinding, RetainedMember, SignatureBlock, SignedChangeSet,
 };
 pub use verify::{
     generate_authorized_partial_read, verify_atomic_change_set_crypto,

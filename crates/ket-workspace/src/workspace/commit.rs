@@ -166,6 +166,10 @@ pub enum SubmissionState {
         log_index: usize,
         #[serde(rename = "patchDigestSha512", default, skip_serializing_if = "Option::is_none")]
         patch_digest_sha512: Option<String>,
+        #[serde(rename = "changeSetId", default, skip_serializing_if = "Option::is_none")]
+        change_set_id: Option<String>,
+        #[serde(rename = "memberPatchIds", default, skip_serializing_if = "Vec::is_empty")]
+        member_patch_ids: Vec<PatchId>,
     },
     /// The operation collided with a concurrent edit and is recorded in an active superposition.
     Superposition {

@@ -41,6 +41,8 @@ pub use land::{
     DaemonLandReconcileRequest, DaemonLandReconcileResponse, DetachedLensDryCheckJob,
     LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus, LensPatchOutcome,
     PreparedLandBatch, PreparedLensDryCheck, StructuralConflictDetail, SuperpositionDetail,
+    verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
+    verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     SuperpositionVariantSummary, VerificationFailureDetail,
 };
 pub use reads::{

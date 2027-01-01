@@ -84,9 +84,16 @@ The proxy requests a preparation including the binding graph. It runs the langua
 
 To force strict serialized execution for hosts that require FIFO responses, pass `--serialized` (equivalent to `--max-concurrent-reads 1`) or set `KET_PROXY_SERIALIZED=1` in the MCP server environment. See [Authenticated MCP Latency & Concurrency Study](docs/mcp-latency-benchmark.md) for release-mode throughput and tail latency by concurrency level.
 
-## Behavioral verification and finality
+## Behavioral verification, finality, and unified signed change sets
 
 When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, `ket_land` runs all required checks and configured behavioral probes in isolation **before** advancing the authoritative Frontier, revalidating both the candidate and actor authority at commit. A successful `ket_land` returns `status: "collapsed"` with `finality.state: "settled"` immediately across standalone, MCP, and daemon/service modes. If any probe fails, times out, is cancelled, or has a missing/untrusted runner, publication is blocked (`ok: false`), the Frontier does not advance, other readers never observe the candidate, and the response reports the exact reason and any parsed counterexample trace (which can be pinned via `ket_pin_counterexample`). Workspaces upgraded from older Ket versions resolve legacy `tentative` records safely on open before permitting new landings; independent asynchronous hosted proposal verification gates continue to report progress on `ket://status` and `proposal.verification` events.
+
+On repositories that have explicitly activated `ket-change-set-v1` via a signed `FormatActivationRecord` (default writes remain gated on `ket-patch-v1:` until all `#387` rollout gates pass), MCP `ket_land`/`ket_edit`/`ket_resolve` and filesystem lens `ket land` share one unified authenticated change-set publication pipeline across standalone foreground and per-user service modes:
+
+- **Single-actor local signing:** `ket agent-proxy` (`AgentSigner` / `ClientChangeSetSigner`) validates `bindingContext` and every member operation locally before signing ONE `ML-DSA-87` `SignedChangeSet` (`signedChangeSet`), keeping private keys strictly in-process and preserving scoped certificates, certificate rotation, ordering barriers, and stale preparation retries.
+- **Preserved granularities:** Atomic MCP `changes` batches remain a single member (`memberCount = 1`), while multi-file filesystem lens landings preserve independent per-module/file member `patchId`s without introducing false causal dependencies between independent siblings.
+- **Publication response & idempotent reconciliation:** Activated change-set landings return `protocolFormat: "ket-change-set-v1"`, `changeSetId`, `memberPatchIds`, `goalId`, `status`, `finality`, and `memberFinality` (matching `@ket/agent`'s typed `agent.check()`, `agent.land()`, and `agent.resolve()` helpers). Lost responses reconcile idempotently via `operationId` / `expectedChangeSetId` without duplicate commits; conflicting `operationId` reuse fails closed.
+- **Private drafts & explicit checkpoints:** Intermediate file saves, `ket_check` / `ket check` dry-runs (no `ket land --dry-run` alias exists), `.ket/recovery/blocked-landings.json`, `.ket/mcp-drafts/`, and encrypted private lenses remain strictly private until explicit publication or authorized declassification. Ket never combines distinct actors or unrelated tasks on a timer.
 
 ## Resources and subscriptions
 
@@ -175,7 +182,7 @@ try {
     limit: 16,
   });
   if (!ctx.ok) throw new Error(ctx.reason);
-  const check = await agent.call("ket_check", {
+  const check = await agent.check({
     changes: [
       { symbol: "pricing::price", code: "export function price() { return 42; }" },
       { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
@@ -183,7 +190,7 @@ try {
     baseFrontier: ctx.frontier,
   });
   if (!check.ok) throw new Error(String(check.summary ?? check.reason));
-  const result = await agent.call("ket_land", {
+  const result = await agent.land({
     changes: [
       { symbol: "pricing::price", code: "export function price() { return 42; }" },
       { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
@@ -192,6 +199,7 @@ try {
     intent: "Update price and caller atomically",
   });
   if (!result.ok) console.error(result);
+  // On ket-change-set-v1 activated repos, result includes changeSetId, memberPatchIds, goalId, status, finality, and memberFinality.
 } finally {
   agent.close();
 }
