@@ -1,0 +1,89 @@
+{
+  "contract_id": "ket-service-budgets",
+  "version": 1,
+  "description": "Synthetic regression fixture: undersampled latency (N=5 < 100 -> insufficient) on a noisy non-reference 32+ GiB host.",
+  "reference_host": false,
+  "ram": 62277025792,
+  "warmup_secs": 3,
+  "observation_window_secs": 10,
+  "host_baseline": {
+    "os": "Linux 7.0 x86_64",
+    "cpu": "Shared multi-tenant build host",
+    "cores": 16,
+    "effective_ram_bytes": 62277025792,
+    "idle_load_avg_1m": 3.4,
+    "noisy_host": true,
+    "competing_processes_note": "Shared worker with competing builds; latencies observational only."
+  },
+  "instrumentation_overhead": {
+    "quiet_idle_sampling_mode": "window_endpoints_only_zero_ipc",
+    "proc_snapshot_ms": 1.2,
+    "ipc_calls_during_quiet_window": 0,
+    "notes": "Short 10s observation window; manual/nightly runs should use >=60s on an idle host."
+  },
+  "hardware_gaps": [
+    "8 GiB budget laptop not measured",
+    "16 GiB standard laptop not measured",
+    "Apple M4 Max 64 GiB macOS arm64 reference host not measured"
+  ],
+  "regimes": {
+    "quiet_idle": {
+      "cold_registered_repos": 4,
+      "resident_repos": 0,
+      "active_subscriptions": 0,
+      "active_jobs": 0,
+      "memory_accounting_method": "pss_mib",
+      "series": {
+        "service_idle_resident_mib": [14.2],
+        "service_idle_cold_processes": [0],
+        "service_idle_loaded_graphs": [0],
+        "service_idle_workers": [0],
+        "service_idle_cpu_percent": [0.03],
+        "service_idle_wakeups_per_sec": [4.0],
+        "service_idle_disk_write_bytes": [0],
+        "service_idle_unsolicited_network": [0],
+        "service_idle_repo_polls": [0]
+      },
+      "rss_upper_bound_mib": 21.5
+    },
+    "configured_subscriptions": {
+      "active_subscriptions": 1,
+      "resident_repos": 1,
+      "cpu_percent": 0.08,
+      "wakeups_per_sec": 4.2,
+      "resident_pss_mib": 28.0,
+      "resident_rss_mib": 36.0,
+      "idle_workers": 0,
+      "disk_write_bytes": 0,
+      "unsolicited_network": 0,
+      "notes": "Single active scoped subscription"
+    },
+    "active_jobs": {
+      "concurrent_jobs": 1,
+      "resident_repos": 2,
+      "cpu_percent": 25.0,
+      "wakeups_per_sec": 95.0,
+      "peak_pss_mib": 96.0,
+      "peak_rss_mib": 124.0,
+      "peak_workers": 1,
+      "notes": "Short multi-repo churn sample"
+    }
+  },
+  "aggregate_service": {
+    "small_local_smoke": {
+      "service_discovery_ms": [2.5, 2.7, 2.4, 2.9, 2.6],
+      "service_cold_wake_ms": [35.0, 36.1, 34.8, 37.2, 35.5],
+      "service_warm_cache_reuse_ms": [3.2, 3.1, 3.4, 3.3, 3.2]
+    }
+  },
+  "standalone_comparisons": {
+    "service_warm_cache_reuse_ms": {
+      "workload": "small_local_smoke",
+      "unit": "ms",
+      "service_samples": [3.2, 3.1, 3.4, 3.3, 3.2],
+      "standalone_samples": [28.0, 29.5, 27.8, 30.1, 28.4]
+    }
+  },
+  "per_workspace": {},
+  "incremental_session": {}
+}

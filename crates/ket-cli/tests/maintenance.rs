@@ -246,7 +246,10 @@ fn persistence_fsck_refuses_unsigned_or_forged_rehashed_entries_bad_state_and_to
     fs::write(&state, broken.to_string()).unwrap();
     assert!(ket(root, &["fsck"], false).contains("finality"));
     fs::write(&state, saved.to_string()).unwrap();
-    ket(root, &["excise", "bot"], true);
+    let preview: Value =
+        serde_json::from_str(&ket(root, &["excise", "bot", "--dry-run", "--json"], true)).unwrap();
+    let plan_id = preview["planId"].as_str().unwrap();
+    ket(root, &["excise", "bot", "--plan", plan_id], true);
     ket(root, &["fsck"], true);
 }
 

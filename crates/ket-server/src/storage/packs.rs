@@ -2,7 +2,7 @@
 //! GC publishes the verified survivors before deleting a partially live pack.
 
 use super::{unix_now, BatchDeleteResult, ObjectStore, S3ObjectStore, StorageError};
-use ket_daemon::remote::pack::{self, Index};
+use ket_workspace::remote::pack::{self, Index};
 use ket_lang::sha512_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

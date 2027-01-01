@@ -45,6 +45,56 @@ pub struct PrehashedMerkleEntry<V> {
     pub leaf_hash: [u8; 64],
 }
 
+/// Cryptographic `O(log_16 N)` Merkle inclusion proof for a single entry in [`MerkleNodeMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MerkleInclusionProof {
+    /// Bottom-up branch steps from the leaf's parent up to the trie root.
+    /// Each step lists `(nibble, hex_sha512_hash)` for every non-empty sibling child.
+    pub steps: Vec<Vec<(u8, String)>>,
+}
+
+impl MerkleInclusionProof {
+    /// Verify that `(key, value)` hashes along `self.steps` to `expected_root_hex`.
+    pub fn verify<V: MerkleValue>(&self, key: &str, value: &V, expected_root_hex: &str) -> bool {
+        if expected_root_hex.len() != 128
+            || !expected_root_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.steps.len() > 128
+        {
+            return false;
+        }
+        let key_hash = hash_key_merkle(key);
+        let value_digest = value.merkle_digest();
+        let mut current =
+            compute_single_leaf_hash_with(&key_hash, key, &value_digest, default_sha512);
+        let total_depth = self.steps.len();
+        for (step_idx, siblings) in self.steps.iter().enumerate() {
+            if siblings.len() >= 16 {
+                return false;
+            }
+            let depth = total_depth - 1 - step_idx;
+            let path_nibble = nibble_at_bytes(&key_hash, depth);
+            let mut children: [Option<[u8; 64]>; 16] = [None; 16];
+            children[path_nibble] = Some(current);
+            for (nibble, hex_hash) in siblings {
+                let idx = usize::from(*nibble);
+                if idx >= 16 || idx == path_nibble || children[idx].is_some() {
+                    return false;
+                }
+                let Ok(decoded) = hex::decode(hex_hash) else {
+                    return false;
+                };
+                let Ok(arr) = <[u8; 64]>::try_from(decoded.as_slice()) else {
+                    return false;
+                };
+                children[idx] = Some(arr);
+            }
+            current = compute_branch_hash_from_child_hashes(&children, default_sha512);
+        }
+        hex::encode(current).eq_ignore_ascii_case(expected_root_hex)
+    }
+}
+
 /// Summary of one of the 256 top-byte (`key_hash[0]`) Merkle subtrees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MerkleShardSummary {
@@ -1052,6 +1102,39 @@ impl<V> TrieNode<V> {
         }
     }
 
+    fn prove_key(
+        &self,
+        key: &str,
+        kh: &[u8; 64],
+        depth: usize,
+        out_steps: &mut Vec<Vec<(u8, String)>>,
+    ) -> bool {
+        match self {
+            Self::Leaf(leaf) => {
+                &leaf.key_hash == kh && &*leaf.key == key && leaf.overflow.is_none()
+            }
+            Self::Branch(branch) => {
+                let nib = nibble_at_bytes(kh, depth);
+                let Some(child) = branch.children[nib].as_ref() else {
+                    return false;
+                };
+                if !child.prove_key(key, kh, depth + 1, out_steps) {
+                    return false;
+                }
+                let mut siblings = Vec::new();
+                for (idx, maybe) in branch.children.iter().enumerate() {
+                    if idx != nib {
+                        if let Some(sib) = maybe {
+                            siblings.push((idx as u8, hex::encode(sib.content_hash())));
+                        }
+                    }
+                }
+                out_steps.push(siblings);
+                true
+            }
+        }
+    }
+
     fn get(&self, key: &str, kh: &[u8; 64], depth: usize) -> Option<&Arc<V>> {
         match self {
             Self::Leaf(leaf) => {
@@ -1810,6 +1893,28 @@ impl<V> MerkleNodeMap<V> {
     /// Returns the hex-encoded SHA-512 Merkle root hash in `O(1)`.
     pub fn merkle_root_hex(&self) -> String {
         hex::encode(self.merkle_root_bytes())
+    }
+
+    /// Build an `O(log_16 N)` cryptographic [`MerkleInclusionProof`] for `key`.
+    pub fn prove_key(&self, key: &str) -> Option<MerkleInclusionProof>
+    where
+        V: MerkleValue + Send + Sync,
+    {
+        let kh = hash_key_merkle(key);
+        let mut steps = Vec::new();
+        if let Some(ref root) = self.root {
+            if root.prove_key(key, &kh, 0, &mut steps) {
+                return Some(MerkleInclusionProof { steps });
+            }
+            return None;
+        }
+        let state = self.backed.as_ref()?;
+        let materialized = materialize_backed_state(state)?;
+        if materialized.prove_key(key, &kh, 0, &mut steps) {
+            Some(MerkleInclusionProof { steps })
+        } else {
+            None
+        }
     }
 
     /// Lookup a value by key in `O(log_16 N)`.
@@ -3524,6 +3629,14 @@ impl<V> FastMap<V> {
             r.visit_keys(&mut f);
         }
     }
+
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl<V: Clone> FastMap<V> {
@@ -3712,6 +3825,11 @@ impl<V> PersistentMap<V> {
     /// Visit every stored key without allocating a temporary collection.
     pub fn visit_keys<'a>(&'a self, f: impl FnMut(&'a str)) {
         self.inner.visit_keys(f);
+    }
+
+    /// Returns `true` when both maps share the same root node (or are both empty) in `O(1)`.
+    pub fn same_root(&self, other: &Self) -> bool {
+        self.inner.same_root(&other.inner)
     }
 }
 
@@ -4022,5 +4140,40 @@ mod tests {
             let key = format!("sym_{i:04}");
             assert_eq!(parallel.get(&key), Some(&i));
         }
+    }
+
+    #[test]
+    fn merkle_inclusion_proof_verifies_members_and_rejects_tampering() {
+        let single = MerkleNodeMap::from_entries([(
+            "only_node".to_string(),
+            BytesVal(b"only_payload".to_vec()),
+        )]);
+        let single_root = single.merkle_root_hex();
+        let single_proof = single.prove_key("only_node").expect("single proof");
+        assert!(single_proof.verify("only_node", &BytesVal(b"only_payload".to_vec()), &single_root));
+        assert!(!single_proof.verify("only_node", &BytesVal(b"tampered".to_vec()), &single_root));
+        assert!(!single_proof.verify("other_node", &BytesVal(b"only_payload".to_vec()), &single_root));
+        assert!(single.prove_key("missing_node").is_none());
+
+        let entries: Vec<(String, Vec<u8>)> = (0..250usize)
+            .map(|i| (format!("node_{i:04}"), format!("body_{i:04}").into_bytes()))
+            .collect();
+        let map = MerkleNodeMap::from_entries(
+            entries
+                .iter()
+                .map(|(k, b)| (k.clone(), BytesVal(b.clone()))),
+        );
+        let root_hex = map.merkle_root_hex();
+        for (k, raw) in &entries {
+            let v = BytesVal(raw.clone());
+            let proof = map.prove_key(k).expect("inclusion proof");
+            assert!(proof.verify(k, &v, &root_hex), "proof must verify for {k}");
+            let mut tampered = raw.clone();
+            tampered.push(b'!');
+            assert!(!proof.verify(k, &BytesVal(tampered), &root_hex));
+            assert!(!proof.verify("wrong_key", &v, &root_hex));
+            assert!(!proof.verify(k, &v, &"0".repeat(128)));
+        }
+        assert!(map.prove_key("node_9999").is_none());
     }
 }
