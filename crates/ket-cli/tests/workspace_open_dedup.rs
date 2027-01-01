@@ -1772,6 +1772,7 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                         previous_remote: None,
                         reconciled_entries: Vec::new(),
                         reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 });
                 attack_results_srv
@@ -1793,6 +1794,7 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                         previous_remote: Some(Box::new(remote_snapshot_srv.clone())),
                         reconciled_entries: Vec::new(),
                         reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 });
                 attack_results_srv

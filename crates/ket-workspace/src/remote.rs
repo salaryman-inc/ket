@@ -357,6 +357,11 @@ pub struct SyncHeadSignContext {
     /// `previous_remote` during explicit mixed-history reconciliation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reconciled_mixed_entries: Vec<String>,
+    /// Canonical JSON object for the authenticated prior remote audit tip entry
+    /// (`previous_remote.inventory.audit.last()`) so the client callback binds the first
+    /// reconciled mixed entry's `prev_hash` to the verified remote tip's `entry_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_remote_tip_entry: Option<String>,
 }
 
 /// Request context passed to client-side reconciled patch signing so the client can bind
@@ -1270,6 +1275,7 @@ impl ActiveRemoteSigner {
         previous_remote: Option<&VerifiedRemoteSnapshot>,
         reconciled_entries: &[LogEntry],
         reconciled_mixed_entries: &[String],
+        previous_remote_tip_entry: Option<&str>,
     ) -> Result<String> {
         let payload = sync_head_signing_payload(inventory.version, manifest)?;
         let signature = match self {
@@ -1280,6 +1286,7 @@ impl ActiveRemoteSigner {
                 previous_remote: previous_remote.cloned().map(Box::new),
                 reconciled_entries: reconciled_entries.to_vec(),
                 reconciled_mixed_entries: reconciled_mixed_entries.to_vec(),
+                previous_remote_tip_entry: previous_remote_tip_entry.map(str::to_owned),
             })?,
         };
         if !self.public_key().verify_bytes(&payload, &signature) {
@@ -3840,14 +3847,13 @@ fn upload_audit_entries(
     Ok(())
 }
 
+fn encode_mixed_entry_for_callback(entry: &AuditLogEntry) -> Result<String> {
+    let raw = encode_audit_log_object(entry)?;
+    String::from_utf8(raw).map_err(err)
+}
+
 fn encode_mixed_entries_for_callback(entries: &[AuditLogEntry]) -> Result<Vec<String>> {
-    entries
-        .iter()
-        .map(|entry| {
-            let raw = encode_audit_log_object(entry)?;
-            String::from_utf8(raw).map_err(err)
-        })
-        .collect()
+    entries.iter().map(encode_mixed_entry_for_callback).collect()
 }
 
 fn sign_push_head(
@@ -3857,6 +3863,7 @@ fn sign_push_head(
     previous_remote: Option<&VerifiedRemoteSnapshot>,
     reconciled_entries: &[LogEntry],
     reconciled_mixed_entries: &[String],
+    previous_remote_tip_entry: Option<&str>,
 ) -> Result<SyncHead> {
     let signature = signer.sign_sync_head(
         &manifest,
@@ -3864,6 +3871,7 @@ fn sign_push_head(
         previous_remote,
         reconciled_entries,
         reconciled_mixed_entries,
+        previous_remote_tip_entry,
     )?;
     Ok(SyncHead {
         manifest,
@@ -3962,33 +3970,38 @@ fn push_with_lock_ttl_and_signing_mode(
     } else {
         None
     };
-    let (reconciled_entries, reconciled_mixed_entries) = if reconciled_in_sync {
-        if let Some(prev) = previous_remote
-            .as_ref()
-            .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
-        {
-            if inventory.version == 2 {
-                (
-                    Vec::new(),
-                    encode_mixed_entries_for_callback(&entries[prev.inventory.audit.len()..])?,
-                )
+    let (reconciled_entries, reconciled_mixed_entries, previous_remote_tip_entry) =
+        if reconciled_in_sync {
+            if let Some(prev) = previous_remote
+                .as_ref()
+                .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
+            {
+                if inventory.version == 2 {
+                    let prev_len = prev.inventory.audit.len();
+                    let mixed = encode_mixed_entries_for_callback(&entries[prev_len..])?;
+                    let prior_tip = if !mixed.is_empty() && prev_len > 0 {
+                        Some(encode_mixed_entry_for_callback(&entries[prev_len - 1])?)
+                    } else {
+                        None
+                    };
+                    (Vec::new(), mixed, prior_tip)
+                } else {
+                    let v1: Vec<LogEntry> = entries
+                        .iter()
+                        .skip(prev.inventory.audit.len())
+                        .filter_map(|entry| match entry {
+                            AuditLogEntry::V1(e) => Some(e.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    (v1, Vec::new(), None)
+                }
             } else {
-                let v1: Vec<LogEntry> = entries
-                    .iter()
-                    .skip(prev.inventory.audit.len())
-                    .filter_map(|entry| match entry {
-                        AuditLogEntry::V1(e) => Some(e.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                (v1, Vec::new())
+                (Vec::new(), Vec::new(), None)
             }
         } else {
-            (Vec::new(), Vec::new())
-        }
-    } else {
-        (Vec::new(), Vec::new())
-    };
+            (Vec::new(), Vec::new(), None)
+        };
     let head = sign_push_head(
         &signer,
         manifest,
@@ -3996,6 +4009,7 @@ fn push_with_lock_ttl_and_signing_mode(
         previous_remote.as_ref(),
         &reconciled_entries,
         &reconciled_mixed_entries,
+        previous_remote_tip_entry.as_deref(),
     )?;
     let mut stats = Transfer {
         frontier,
@@ -4145,6 +4159,7 @@ fn push_url_with_timeouts_and_signing_mode(
         manifest,
         reconciled_entries,
         reconciled_mixed_entries,
+        previous_remote_tip_entry,
         entries_to_upload,
         mut stats,
         unchanged,
@@ -4213,35 +4228,38 @@ fn push_url_with_timeouts_and_signing_mode(
             stats.new_entries = inventory.audit.len();
             (0, false)
         };
-        let (reconciled_entries, reconciled_mixed_entries) = if reconciled_in_sync {
-            if let Some(prev) = previous_remote
-                .as_ref()
-                .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
-            {
-                if inventory.version == 2 {
-                    let all_mixed = ws.audit_entries()?;
-                    (
-                        Vec::new(),
-                        encode_mixed_entries_for_callback(
-                            &all_mixed[prev.inventory.audit.len()..],
-                        )?,
-                    )
+        let (reconciled_entries, reconciled_mixed_entries, previous_remote_tip_entry) =
+            if reconciled_in_sync {
+                if let Some(prev) = previous_remote
+                    .as_ref()
+                    .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
+                {
+                    if inventory.version == 2 {
+                        let all_mixed = ws.audit_entries()?;
+                        let prev_len = prev.inventory.audit.len();
+                        let mixed = encode_mixed_entries_for_callback(&all_mixed[prev_len..])?;
+                        let prior_tip = if !mixed.is_empty() && prev_len > 0 {
+                            Some(encode_mixed_entry_for_callback(&all_mixed[prev_len - 1])?)
+                        } else {
+                            None
+                        };
+                        (Vec::new(), mixed, prior_tip)
+                    } else {
+                        let v1: Vec<LogEntry> = ws
+                            .log
+                            .entries
+                            .iter()
+                            .skip(prev.inventory.audit.len())
+                            .cloned()
+                            .collect();
+                        (v1, Vec::new(), None)
+                    }
                 } else {
-                    let v1: Vec<LogEntry> = ws
-                        .log
-                        .entries
-                        .iter()
-                        .skip(prev.inventory.audit.len())
-                        .cloned()
-                        .collect();
-                    (v1, Vec::new())
+                    (Vec::new(), Vec::new(), None)
                 }
             } else {
-                (Vec::new(), Vec::new())
-            }
-        } else {
-            (Vec::new(), Vec::new())
-        };
+                (Vec::new(), Vec::new(), None)
+            };
         let entries_to_upload = if unchanged {
             Vec::new()
         } else if inventory.version == 2 {
@@ -4258,6 +4276,7 @@ fn push_url_with_timeouts_and_signing_mode(
             manifest,
             reconciled_entries,
             reconciled_mixed_entries,
+            previous_remote_tip_entry,
             entries_to_upload,
             stats,
             unchanged,
@@ -4273,6 +4292,7 @@ fn push_url_with_timeouts_and_signing_mode(
         previous_remote.as_ref(),
         &reconciled_entries,
         &reconciled_mixed_entries,
+        previous_remote_tip_entry.as_deref(),
     )?;
 
     store.upload_checkpoint(ws, &initial, &mut stats)?;
