@@ -2,7 +2,7 @@
 //! redaction/leak gate, and configurable `BlobRef` size policies.
 
 mod reconcile;
-pub(crate) use reconcile::align;
+pub(crate) use reconcile::align_with_registry;
 mod transport;
 
 use crate::KetWorkspaceServer;
@@ -847,8 +847,13 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             _ => None,
         })
         .collect();
-    let graph = reconcile::align(&cursor.graph, &raw, &reserved);
-    let mut delta = reconcile::delta(&cursor.graph, &ws.repo.graph, &graph)?;
+    let graph = reconcile::align_with_registry(&cursor.graph, &raw, &reserved, Some(&ws.registry));
+    let mut delta = reconcile::delta_with_registry(
+        &cursor.graph,
+        &ws.repo.graph,
+        &graph,
+        Some(&ws.registry),
+    )?;
     let intent = format!(
         "git-import {sha} from {} @ {}",
         if cursor.sha.is_empty() {

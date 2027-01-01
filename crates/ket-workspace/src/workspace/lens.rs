@@ -136,10 +136,33 @@ pub struct FileStatFingerprint {
     pub hash_prefix: Option<u64>,
 }
 
+/// Projection mode controlling how a local lens handles formatting-only edits.
+///
+/// `Preserved` (default) allows explicit source-fidelity formatting updates for Git
+/// interoperability; `Personal` filters out proven cosmetic-only diffs so a no-op save
+/// from a personal view never overwrites shared source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensProjectionMode {
+    #[default]
+    Preserved,
+    Personal,
+}
+
+impl LensProjectionMode {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Preserved)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
+    /// Projection mode governing whether formatting-only edits are saved back to shared source.
+    #[serde(default, skip_serializing_if = "LensProjectionMode::is_default")]
+    pub projection_mode: LensProjectionMode,
     pub file_hashes: Hashes,
     /// Cached filesystem stat fingerprints for clean files matching `file_hashes`,
     /// allowing `changed_paths` to skip full-file `SHA-512` hashing when unforgeable metadata matches.
@@ -546,6 +569,7 @@ impl LocalLensManifest {
         self.metadata.clone_from(&other.metadata);
         self.key_file.clone_from(&other.key_file);
         self.cert_file.clone_from(&other.cert_file);
+        self.projection_mode = other.projection_mode;
     }
 
     pub fn load(root: &Path) -> Result<Self, String> {
@@ -903,6 +927,7 @@ fn project(
     let registry = portable.as_ref().unwrap_or(registry);
     let mut manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
+        projection_mode: LensProjectionMode::Preserved,
         file_hashes: Hashes::new(),
         file_stats: BTreeMap::new(),
         stats_recorded_at: None,

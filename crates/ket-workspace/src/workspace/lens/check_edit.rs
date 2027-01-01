@@ -302,6 +302,7 @@ impl LensCheckEditRequest {
         }
         LocalLensManifest {
             base_frontier: self.base_frontier.clone(),
+            projection_mode: super::LensProjectionMode::Preserved,
             file_hashes,
             file_stats: BTreeMap::new(),
             stats_recorded_at: None,

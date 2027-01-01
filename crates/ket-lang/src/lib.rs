@@ -116,6 +116,7 @@ pub mod resource_structured;
 pub mod rust_lang;
 pub use formatters::ProjectionFormatters;
 pub mod sandbox;
+pub mod semantic_key;
 pub mod derived;
 pub mod secrets;
 pub mod stubs;
@@ -198,6 +199,13 @@ pub use secrets::{
     validate_env_contracts_with_context, EnvContractViolation, EnvContractViolationKind,
     EnvVarReference, SecretLeakFinding, TrackSecretCheckContext, ENV_CONTRACT_WITNESS_ID,
     SCRUBBED_SECRET_PLACEHOLDER, SECRET_SCANNER_WITNESS_ID,
+};
+pub use semantic_key::{
+    derive_inputs_semantic_keys, derive_node_semantic_key, derive_nodes_semantic_keys,
+    filter_witnesses_for_semantic_diff, node_matches_op_semantically, node_semantic_key,
+    nodes_semantically_equal, nodes_signatures_semantically_equal,
+    select_semantic_witnesses_for_patches, semantic_diff_node_ids, SemanticDiffPartition,
+    SemanticKeyCache, SemanticKeyCacheStats, SEMANTIC_KEY_CACHE_SCHEMA_VERSION,
 };
 pub use stubs::{
     contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
