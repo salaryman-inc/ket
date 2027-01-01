@@ -1,6 +1,12 @@
 # Per-User Service Installation & Lifecycle Guide (`ket service`)
 
-Ket ships as a single versioned distribution containing the `ket` CLI, the separate `ket-daemon` service executable, and bundled language workers. Users never need a second download, manual OS service registration, or repository migration to switch between standalone and service modes.
+Ket ships as a single versioned distribution archive (`ket-<tag>-<target>.tar.gz` / `.zip`, installed via `packaging/install.sh`, `packaging/install.ps1`, or Homebrew `packaging/homebrew/ket.rb`) containing:
+
+- `ket` — the standalone and service-aware CLI executable.
+- `ket-daemon` — the separate persistent per-user workspace service executable.
+- Bundled offline infrastructure evidence workers (`ket-lang-hcl`, `ket-lang-container`, `ket-lang-kubernetes`), pinned by SHA-512 inside both `ket` and `ket-daemon`.
+
+Source language workers (`ket-lang-ts`, `ket-lang-rust`, `ket-lang-python`, `ket-lang-svelte`, `ket-lang-blood`) remain separately published signed language plugin packages (staged as `language-candidates-<target>` in release builds and installed via `ket plugin source add` / `ket plugin install` into `$KET_HOME`; see [Standalone language workers](language-plugins.md)). Release builds embed the same `KET_BUNDLED_LANGUAGE_DIGESTS` SHA-512 pins into both `ket` and `ket-daemon`, and both executables share `$KET_HOME` so users never need a second service download, manual OS registration, or repository migration to switch modes.
 
 ## Default Installation (Standalone Mode)
 
@@ -17,7 +23,7 @@ Installing Ket (`packaging/install.sh`, `packaging/install.ps1`, Homebrew `packa
 | Command | Behavior |
 | --- | --- |
 | `ket service install` | Register one unprivileged per-user OS service, enable automatic startup at sign-in, start `ket-daemon` now, switch user config `service.mode = "service"`, and verify authenticated local IPC readiness before reporting success. Explains what changed and points to `ket service status`. |
-| `ket service install --disabled` | Register the native OS service artifact with startup disabled and **without** launching `ket-daemon` or changing `service.mode`. Keeps standalone execution active for provisioning. |
+| `ket service install --disabled` | Register the native OS service artifact with startup disabled and **without** launching `ket-daemon` or changing `service.mode`. Keeps standalone execution active for provisioning. Refuses with `E_CONFLICT` if the service is already enabled or running (run `ket service disable` first). |
 | `ket service enable` | Enable automatic sign-in startup on a registered (or partially registered) service, set `service.mode = "service"`, start `ket-daemon`, and verify authenticated readiness. |
 | `ket service disable` | Fence and drain in-flight work, release ownership back to `Standalone`, disable automatic sign-in startup, and set `service.mode = "embedded"` while **keeping** the OS registration on disk. |
 | `ket service start` | Start an already-enabled service without changing its startup policy (or run in-process with `--foreground`). Fails closed if unregistered or disabled. |
@@ -42,7 +48,7 @@ Ket prefers strictly unprivileged per-user installation on all three platforms:
 
 ### Linux (`systemd --user`)
 - **Artifact**: `$XDG_CONFIG_HOME/systemd/user/ket-daemon.service` (or `~/.config/systemd/user/ket-daemon.service`).
-- **Hardening**: `Type=simple`, `UMask=0077`, `NoNewPrivileges=yes`, `Restart=on-failure`, `TimeoutStopSec=15`, `WantedBy=default.target`.
+- **Hardening**: `Type=simple`, `After=basic.target`, `UMask=0077`, `NoNewPrivileges=yes`, `Restart=on-failure`, `TimeoutStopSec=15`, `WantedBy=default.target` (no `After=default.target` ordering cycle).
 - **Login, logout, and reboot**: starts automatically on user sign-in when enabled; stops cleanly on user session logout/reboot via `SIGTERM` and restarts on next sign-in.
 - **Pre-login / headless operation**: intentionally **not** enabled by default. On headless servers where you want the service to start at boot before login, explicitly opt in with `loginctl enable-linger "$USER"` (or run `ket service start --foreground` under your own process manager).
 - **Unsupported environments**: containers, minimal WSL distros without systemd, or SSH sessions without a user D-Bus/systemd session (`XDG_RUNTIME_DIR` unset) fail closed with `native_manager_unavailable` and clear guidance to stay in standalone mode or use `--foreground`.

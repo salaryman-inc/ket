@@ -6,7 +6,6 @@
 
 use clap::{Args, Parser, Subcommand};
 use ket_core::{parse_byte_size_str, resolve_config_strict, ConfigPaths, ConfigValue};
-use ket_crypto::persistence::write_private;
 use ket_daemon::service_ipc::NegotiationOffer;
 use ket_daemon::user_service::{
     default_user_service_state_dir, ensure_private_state_dir, redact_service_log_text,
@@ -94,10 +93,14 @@ fn append_redacted_log(log_path: Option<&Path>, state_dir: &Path, line: &str) {
     let redacted = redact_service_log_text(line, Some(state_dir));
     if let Some(path) = log_path {
         if refuse_symlink(path).is_ok() {
-            if !path.exists() {
-                let _ = write_private(path, &[], true);
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
-            if let Ok(mut file) = OpenOptions::new().append(true).open(path) {
+            if let Ok(mut file) = opts.open(path) {
                 let _ = writeln!(file, "{redacted}");
                 return;
             }

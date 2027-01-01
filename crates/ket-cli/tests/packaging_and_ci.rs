@@ -180,6 +180,14 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
     assert!(ci.contains("runs-on: macos-latest"));
     assert!(ci.contains("runs-on: windows-latest"));
     assert!(ci.contains("KET_REQUIRE_LEAN_ORACLE: \"1\""));
+    assert!(
+        ci.matches("--test native_service_adapters").count() >= 2,
+        "ci.yml must run --test native_service_adapters on both macOS and Windows CI"
+    );
+    assert!(
+        ci.matches("--test native_service_lifecycle").count() >= 2,
+        "ci.yml must run --test native_service_lifecycle on both macOS and Windows CI"
+    );
 
     let nightly = fs::read_to_string(workflows_dir.join("nightly.yml")).unwrap();
     for expected in [
@@ -263,6 +271,9 @@ fn cargo_binstall_and_homebrew_templates_match_release_layout() {
         "ket-v#{version}-x86_64-unknown-linux-gnu.tar.gz",
         "bin.install \"ket\"",
         "bin.install \"ket-daemon\"",
+        "bin.install \"ket-lang-hcl\"",
+        "bin.install \"ket-lang-container\"",
+        "bin.install \"ket-lang-kubernetes\"",
         "test do",
         "ket --version",
         "ket-daemon --version",
@@ -320,6 +331,293 @@ fn cargo_binstall_and_homebrew_templates_match_release_layout() {
     }
 }
 
+fn stage_bundled_companions(bin_src: &Path, stage_dir: &Path) {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    for worker in ["ket-lang-hcl", "ket-lang-container", "ket-lang-kubernetes"] {
+        let filename = format!("{worker}{suffix}");
+        let sibling = bin_src.with_file_name(&filename);
+        let dest = stage_dir.join(&filename);
+        if sibling.is_file() {
+            fs::copy(&sibling, &dest).unwrap();
+        } else {
+            fs::write(&dest, b"#!/bin/sh\nexit 0\n").unwrap();
+        }
+    }
+}
+
+const fn installer_test_python() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+const INSTALLER_READINESS_STUB_PY: &str = r#"import json, os, shlex, signal, subprocess, sys, time
+
+STATE_FILE = os.environ["KET_STUB_STATE_FILE"]
+UNIT_DIR = os.environ["KET_SERVICE_UNIT_DIR"]
+
+def load():
+    if os.path.isfile(STATE_FILE):
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"registered": False, "enabled": False, "pid": None, "calls": 0}
+
+def save(st):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_FILE)
+
+def alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True)
+        return str(pid) in r.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def stop(st):
+    pid = st.get("pid")
+    if pid and alive(pid):
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        end = time.time() + 4.0
+        while time.time() < end and alive(pid):
+            time.sleep(0.03)
+    st["pid"] = None
+
+def start(st):
+    if alive(st.get("pid")):
+        return
+    unit = os.path.join(UNIT_DIR, "ket-daemon.service")
+    env = dict(os.environ)
+    argv = None
+    with open(unit, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("ExecStart="):
+                argv = [p.replace("%%", "%").replace("$$", "$") for p in shlex.split(line[10:])]
+            elif line.startswith("Environment="):
+                for p in shlex.split(line[12:]):
+                    p = p.replace("%%", "%").replace("$$", "$")
+                    if "=" in p:
+                        k, v = p.split("=", 1)
+                        env[k] = v
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": env}
+    if os.name == "nt":
+        kw["creationflags"] = 0x00000200 | 0x08000000
+    else:
+        kw["start_new_session"] = True
+    st["pid"] = subprocess.Popen(argv, **kw).pid
+
+args = sys.argv[1:]
+st = load()
+st["calls"] = st.get("calls", 0) + 1
+if args and args[0] == "--cleanup":
+    stop(st)
+    save(st)
+    sys.exit(0)
+if args and args[0] == "--user":
+    args = args[1:]
+cmd = args[0] if args else ""
+unit_exists = os.path.isfile(os.path.join(UNIT_DIR, "ket-daemon.service"))
+if cmd == "daemon-reload":
+    st["registered"] = unit_exists
+elif cmd == "enable":
+    st["registered"] = True
+    st["enabled"] = True
+elif cmd == "disable":
+    st["enabled"] = False
+elif cmd == "start":
+    start(st)
+elif cmd == "stop":
+    stop(st)
+elif cmd == "is-enabled":
+    print("enabled" if (unit_exists and st.get("enabled")) else "disabled")
+    sys.exit(0 if (unit_exists and st.get("enabled")) else 1)
+elif cmd == "show":
+    running = alive(st.get("pid"))
+    if not running:
+        st["pid"] = None
+    print(f"LoadState={'loaded' if unit_exists else 'not-found'}")
+    print(f"UnitFileState={'enabled' if (unit_exists and st.get('enabled')) else 'disabled'}")
+    print(f"ActiveState={'active' if running else 'inactive'}")
+    print(f"SubState={'running' if running else 'dead'}")
+    print(f"MainPID={st.get('pid') or 0}")
+    print("ExecMainStatus=0")
+save(st)
+"#;
+
+struct InstallerStubCleanup {
+    script: PathBuf,
+    state_file: PathBuf,
+    unit_dir: PathBuf,
+}
+
+impl Drop for InstallerStubCleanup {
+    fn drop(&mut self) {
+        let _ = Command::new(installer_test_python())
+            .arg(&self.script)
+            .arg("--cleanup")
+            .env("KET_STUB_STATE_FILE", &self.state_file)
+            .env("KET_SERVICE_UNIT_DIR", &self.unit_dir)
+            .output();
+    }
+}
+
+fn verify_installed_distribution_readiness(install_dir: &Path, scratch_root: &Path) {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let installed_ket = install_dir.join(format!("ket{suffix}"));
+    let installed_daemon = install_dir.join(format!("ket-daemon{suffix}"));
+    assert!(installed_ket.is_file(), "missing installed ket");
+    assert!(installed_daemon.is_file(), "missing installed ket-daemon");
+    for worker in ["ket-lang-hcl", "ket-lang-container", "ket-lang-kubernetes"] {
+        let wp = install_dir.join(format!("{worker}{suffix}"));
+        assert!(wp.is_file(), "missing bundled worker {}", wp.display());
+    }
+
+    let ver_out = Command::new(&installed_ket).arg("--version").output().unwrap();
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+
+    let daemon_ver_out = Command::new(&installed_daemon).arg("--version").output().unwrap();
+    assert!(daemon_ver_out.status.success());
+    assert!(String::from_utf8_lossy(&daemon_ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+
+    let meta_out = Command::new(&installed_daemon).arg("metadata").output().unwrap();
+    assert!(meta_out.status.success());
+    let meta: serde_json::Value = serde_json::from_slice(&meta_out.stdout).unwrap();
+    assert_eq!(meta["softwareVersion"], env!("CARGO_PKG_VERSION"));
+
+    let ket_home = scratch_root.join("readiness-home");
+    let state_dir = scratch_root.join("readiness-state");
+    let unit_dir = scratch_root.join("readiness-units");
+    let stub_dir = scratch_root.join("readiness-stub");
+    fs::create_dir_all(&ket_home).unwrap();
+    fs::create_dir_all(&unit_dir).unwrap();
+    fs::create_dir_all(&stub_dir).unwrap();
+
+    let stub_state = scratch_root.join("readiness-stub-state.json");
+    let stub_script = stub_dir.join("stub.py");
+    fs::write(&stub_script, INSTALLER_READINESS_STUB_PY).unwrap();
+    #[cfg(unix)]
+    let stub_exec = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = stub_dir.join("stub-mgr");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nexec {} \"{}\" \"$@\"\n",
+                installer_test_python(),
+                stub_script.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    #[cfg(windows)]
+    let stub_exec = {
+        let path = stub_dir.join("stub-mgr.cmd");
+        fs::write(
+            &path,
+            format!(
+                "@echo off\r\n{} \"{}\" %*\r\n",
+                installer_test_python(),
+                stub_script.display()
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let _cleanup = InstallerStubCleanup {
+        script: stub_script,
+        state_file: stub_state.clone(),
+        unit_dir: unit_dir.clone(),
+    };
+
+    let run_installed = |args: &[&str]| -> std::process::Output {
+        Command::new(&installed_ket)
+            .current_dir(scratch_root)
+            .env("KET_HOME", &ket_home)
+            .env("HOME", &ket_home)
+            .env("USERPROFILE", &ket_home)
+            .env("XDG_CONFIG_HOME", ket_home.join(".config"))
+            .env("KET_SERVICE_STATE_DIR", &state_dir)
+            .env("KET_SERVICE_UNIT_DIR", &unit_dir)
+            .env("KET_SERVICE_PLATFORM_OVERRIDE", "linux_systemd")
+            .env("KET_STUB_STATE_FILE", &stub_state)
+            .env("KET_SYSTEMCTL_BIN", &stub_exec)
+            .env("KET_LAUNCHCTL_BIN", &stub_exec)
+            .env("KET_SCHTASKS_BIN", &stub_exec)
+            .env("KET_LAUNCHCTL_DOMAIN", "gui/501")
+            .env("KET_WINDOWS_TASK_NAME", "KetInstallerTestStub")
+            .env_remove("KET_DAEMON_BIN")
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("KET_SERVICE_MODE")
+            .args(args)
+            .output()
+            .expect("invoke installed ket")
+    };
+
+    let doctor_out = run_installed(&["--json", "doctor"]);
+    assert!(
+        doctor_out.status.success(),
+        "installed ket doctor failed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    let checks = doctor_json["checks"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|c| c["name"] == "execution_mode" && c["details"]["executionMode"] == "standalone"));
+    assert!(checks
+        .iter()
+        .any(|c| c["name"] == "service_state" && c["details"]["registered"] == false));
+    assert!(!state_dir.exists(), "default install must not create service state dir");
+
+    let inst_out = run_installed(&["--json", "service", "install"]);
+    assert!(
+        inst_out.status.success(),
+        "installed ket service install failed (sibling ket-daemon readiness): stdout={} stderr={}",
+        String::from_utf8_lossy(&inst_out.stdout),
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+    let inst_json: serde_json::Value = serde_json::from_slice(&inst_out.stdout).unwrap();
+    assert_eq!(inst_json["installed"], true);
+    assert_eq!(inst_json["running"], true);
+    assert_eq!(inst_json["daemonVersion"], env!("CARGO_PKG_VERSION"));
+    assert!(inst_json["status"]["serviceEpoch"].as_u64().unwrap() >= 1);
+
+    let st_out = run_installed(&["--json", "service", "status"]);
+    assert!(st_out.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_json["health"], "healthy");
+    assert_eq!(st_json["running"], true);
+
+    let uninst_out = run_installed(&["--json", "service", "uninstall"]);
+    assert!(
+        uninst_out.status.success(),
+        "installed ket service uninstall failed: {}",
+        String::from_utf8_lossy(&uninst_out.stderr)
+    );
+    let stub_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&stub_state).unwrap()).unwrap();
+    assert!(stub_json["calls"].as_u64().unwrap_or(0) > 0);
+}
+
 #[cfg(windows)]
 fn run_powershell_installer(script: &Path, args: &[&str]) -> std::process::Output {
     Command::new("powershell.exe")
@@ -370,6 +668,7 @@ fn windows_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering()
     );
     fs::copy(&bin_src, stage.join("ket.exe")).unwrap();
     fs::copy(&daemon_src, stage.join("ket-daemon.exe")).unwrap();
+    stage_bundled_companions(&bin_src, &stage);
 
     let version = "v0.2.0";
     let archive_name = format!("ket-{version}-x86_64-pc-windows-msvc.zip");
@@ -424,16 +723,7 @@ fn windows_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering()
         String::from_utf8_lossy(&ok_verified.stderr)
     );
 
-    let installed_bin = install_dir.join("ket.exe");
-    let installed_daemon = install_dir.join("ket-daemon.exe");
-    assert!(installed_bin.exists());
-    assert!(installed_daemon.exists());
-    let ver_out = Command::new(&installed_bin).arg("--version").output().unwrap();
-    assert!(ver_out.status.success());
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
-    let daemon_ver_out = Command::new(&installed_daemon).arg("--version").output().unwrap();
-    assert!(daemon_ver_out.status.success());
-    assert!(String::from_utf8_lossy(&daemon_ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    verify_installed_distribution_readiness(&install_dir, &tmp.path().join("readiness-win"));
 
     let no_pubkey_dir = tmp.path().join("no-pubkey-installed");
     let require_without_pubkey = run_powershell_installer(
@@ -618,6 +908,56 @@ fn windows_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering()
         !missing.status.success(),
         "missing SHA512SUMS entry must fail closed"
     );
+
+    let incomplete_stage = tmp.path().join("incomplete-stage");
+    fs::create_dir_all(&incomplete_stage).unwrap();
+    fs::copy(&bin_src, incomplete_stage.join("ket.exe")).unwrap();
+    fs::copy(&daemon_src, incomplete_stage.join("ket-daemon.exe")).unwrap();
+    let incomplete_mirror = tmp.path().join("incomplete-mirror");
+    fs::create_dir_all(&incomplete_mirror).unwrap();
+    let incomplete_archive = incomplete_mirror.join(&archive_name);
+    let incomplete_zip = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('{}', '{}')",
+                incomplete_stage.display(),
+                incomplete_archive.display()
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(incomplete_zip.status.success());
+    let incomplete_sha = sha512_hex(&fs::read(&incomplete_archive).unwrap());
+    fs::write(
+        incomplete_mirror.join("SHA512SUMS"),
+        format!("{incomplete_sha}  {archive_name}\n"),
+    )
+    .unwrap();
+    let incomplete_dir = tmp.path().join("incomplete-installed");
+    let incomplete_res = run_powershell_installer(
+        &script,
+        &[
+            "-Version",
+            version,
+            "-InstallDir",
+            incomplete_dir.to_str().unwrap(),
+            "-BaseUrl",
+            incomplete_mirror.to_str().unwrap(),
+            "-AllowUnverifiedChecksumOnly",
+            "-NoPathUpdate",
+        ],
+    );
+    assert!(
+        !incomplete_res.status.success(),
+        "archive missing required bundled workers must fail closed"
+    );
+    assert!(
+        !incomplete_dir.join("ket.exe").exists() && !incomplete_dir.join("ket-daemon.exe").exists(),
+        "failed incomplete archive install must not leave partial binaries behind"
+    );
 }
 
 #[cfg(unix)]
@@ -673,6 +1013,7 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
     );
     fs::copy(&bin_src, stage.join("ket")).unwrap();
     fs::copy(&daemon_src, stage.join("ket-daemon")).unwrap();
+    stage_bundled_companions(&bin_src, &stage);
 
     let version = "v0.2.0";
     let target = unix_host_target();
@@ -685,6 +1026,9 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
         .arg(&stage)
         .arg("ket")
         .arg("ket-daemon")
+        .arg("ket-lang-hcl")
+        .arg("ket-lang-container")
+        .arg("ket-lang-kubernetes")
         .output()
         .unwrap();
     assert!(
@@ -727,16 +1071,7 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
         String::from_utf8_lossy(&ok.stderr)
     );
 
-    let installed_bin = install_dir.join("ket");
-    let installed_daemon = install_dir.join("ket-daemon");
-    assert!(installed_bin.exists());
-    assert!(installed_daemon.exists());
-    let ver_out = Command::new(&installed_bin).arg("--version").output().unwrap();
-    assert!(ver_out.status.success());
-    assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
-    let daemon_ver_out = Command::new(&installed_daemon).arg("--version").output().unwrap();
-    assert!(daemon_ver_out.status.success());
-    assert!(String::from_utf8_lossy(&daemon_ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    verify_installed_distribution_readiness(&install_dir, &tmp.path().join("readiness-unix"));
 
     let no_pubkey_dir = tmp.path().join("no-pubkey");
     let req_without_pub = run_unix_installer(
@@ -877,6 +1212,48 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
     assert!(
         !missing.status.success(),
         "missing SHA512SUMS entry must fail closed"
+    );
+
+    let incomplete_mirror = tmp.path().join("incomplete-mirror");
+    fs::create_dir_all(&incomplete_mirror).unwrap();
+    let incomplete_archive = incomplete_mirror.join(&archive_name);
+    let incomplete_tar = Command::new("tar")
+        .arg("-czf")
+        .arg(&incomplete_archive)
+        .arg("-C")
+        .arg(&stage)
+        .arg("ket")
+        .arg("ket-daemon")
+        .output()
+        .unwrap();
+    assert!(incomplete_tar.status.success());
+    let incomplete_sha = sha512_hex(&fs::read(&incomplete_archive).unwrap());
+    fs::write(
+        incomplete_mirror.join("SHA512SUMS"),
+        format!("{incomplete_sha}  {archive_name}\n"),
+    )
+    .unwrap();
+    let incomplete_dir = tmp.path().join("incomplete-installed");
+    let incomplete_url = format!("file://{}", incomplete_mirror.display());
+    let incomplete_res = run_unix_installer(
+        &script,
+        &[
+            "--version",
+            version,
+            "--dir",
+            incomplete_dir.to_str().unwrap(),
+            "--base-url",
+            &incomplete_url,
+            "--allow-unverified-checksum-only",
+        ],
+    );
+    assert!(
+        !incomplete_res.status.success(),
+        "archive missing required bundled workers must fail closed"
+    );
+    assert!(
+        !incomplete_dir.join("ket").exists() && !incomplete_dir.join("ket-daemon").exists(),
+        "failed incomplete archive install must not leave partial binaries behind"
     );
 }
 

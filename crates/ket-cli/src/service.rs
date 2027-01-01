@@ -801,18 +801,24 @@ fn wait_for_owner_lock_release(state_dir: &Path) -> Result<(), String> {
     let clock = SystemClock::new();
     let deadline = Instant::now() + Duration::from_secs(SERVICE_STOP_WAIT_SECS);
     loop {
-        let diag = coordinator
-            .inspect(&clock)
-            .map_err(cli_contract::map_workspace_err)?;
-        if !diag.owner_lock_held {
-            return Ok(());
-        }
+        let last_err = match coordinator.inspect(&clock) {
+            Ok(diag) if !diag.owner_lock_held => return Ok(()),
+            Ok(_) => None,
+            Err(err) => Some(err),
+        };
         if Instant::now() >= deadline {
+            let detail = last_err.map_or_else(
+                || "Timed out waiting for per-user service to release owner.lock".to_owned(),
+                |err| {
+                    format!(
+                        "Timed out waiting for per-user service to release owner.lock: {}",
+                        err.into_message()
+                    )
+                },
+            );
             return Err(cli_contract::map_workspace_err(
-                WorkspaceError::service_unavailable(
-                    "Timed out waiting for per-user service to release owner.lock",
-                )
-                .with_next_step("Inspect `ket service status` and `ket service logs`."),
+                WorkspaceError::service_unavailable(detail)
+                    .with_next_step("Inspect `ket service status` and `ket service logs`."),
             ));
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -917,6 +923,49 @@ fn run_install(flags: &LaunchFlags, disabled: bool) -> Result<(), String> {
     };
 
     if disabled {
+        let current_mode = effective_service_mode(None, None)?;
+        let native_state = adapter.query_state(&state_dir).ok();
+        let owner_diag = if state_dir.exists() {
+            Some(
+                OwnershipCoordinator::new(&state_dir)
+                    .inspect(&clock)
+                    .map_err(cli_contract::map_workspace_err)?,
+            )
+        } else {
+            None
+        };
+        let service_active = current_mode == ServiceModePolicy::Enabled
+            || prior_record.as_ref().is_some_and(|r| r.enabled_at_login)
+            || native_state
+                .as_ref()
+                .is_some_and(|st| st.enabled_at_login || st.running)
+            || owner_diag
+                .as_ref()
+                .is_some_and(|d| d.owner_lock_held || !d.fence.permits_standalone());
+
+        if service_active {
+            return Err(cli_contract::map_workspace_err(
+                WorkspaceError::conflict(
+                    "Refusing `ket service install --disabled` while the per-user service is already enabled or active; no registration or runtime state was modified",
+                )
+                .with_next_step(
+                    "Run `ket service disable` first to drain work, release ownership, and disable automatic startup while keeping registration.",
+                )
+                .with_next_step(
+                    "Or run `ket service status` to inspect the active service, or `ket service install` (without `--disabled`) to update the enabled service.",
+                )
+                .with_details(json!({
+                    "kind": "service_already_enabled",
+                    "executionMode": if current_mode == ServiceModePolicy::Enabled { "service" } else { "standalone" },
+                    "enabledAtLogin": native_state
+                        .as_ref()
+                        .map_or_else(|| prior_record.as_ref().is_some_and(|r| r.enabled_at_login), |st| st.enabled_at_login),
+                    "running": owner_diag.as_ref().is_some_and(|d| d.owner_lock_held)
+                        || native_state.as_ref().is_some_and(|st| st.running),
+                })),
+            ));
+        }
+
         let artifact_path = adapter
             .register_disabled(&spec)
             .map_err(cli_contract::map_workspace_err)?;
@@ -1325,22 +1374,25 @@ fn run_start(flags: &LaunchFlags, foreground: bool) -> Result<(), String> {
     }
 
     if let Some(client) = try_connect_live_control(&state_dir) {
-        let status = client.status().map_err(cli_contract::map_workspace_err)?;
-        if cli_contract::is_json() {
-            cli_contract::emit_json_value(&json!({
-                "ok": true,
-                "running": true,
-                "alreadyRunning": true,
-                "stateDir": state_dir,
-                "status": status,
-            }))?;
-        } else if !cli_contract::is_quiet() {
-            println!(
-                "Per-user service is already running at {} (ket-daemon {}, epoch {})",
-                status.addr, status.software_version, status.service_epoch
-            );
+        if let Ok(status) = client.status() {
+            if !status.draining {
+                if cli_contract::is_json() {
+                    cli_contract::emit_json_value(&json!({
+                        "ok": true,
+                        "running": true,
+                        "alreadyRunning": true,
+                        "stateDir": state_dir,
+                        "status": status,
+                    }))?;
+                } else if !cli_contract::is_quiet() {
+                    println!(
+                        "Per-user service is already running at {} (ket-daemon {}, epoch {})",
+                        status.addr, status.software_version, status.service_epoch
+                    );
+                }
+                return Ok(());
+            }
         }
-        return Ok(());
     }
 
     let spec = if let Some(ref rec) = prior_record {

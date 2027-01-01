@@ -53,6 +53,25 @@ fn systemd_unit_rendering_is_unprivileged_escaped_and_parsable() {
 
     assert!(unit.contains("[Unit]"));
     assert!(unit.contains("Description=Ket Per-User Workspace Service"));
+    assert!(unit.contains("After=basic.target"));
+    assert!(
+        !unit.contains("After=default.target"),
+        "unit must not order After=default.target while WantedBy=default.target"
+    );
+    let after_targets: BTreeSet<&str> = unit
+        .lines()
+        .filter_map(|line| line.strip_prefix("After="))
+        .flat_map(str::split_whitespace)
+        .collect();
+    let wanted_by_targets: BTreeSet<&str> = unit
+        .lines()
+        .filter_map(|line| line.strip_prefix("WantedBy="))
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert!(
+        after_targets.is_disjoint(&wanted_by_targets),
+        "systemd ordering cycle between After={after_targets:?} and WantedBy={wanted_by_targets:?}"
+    );
     assert!(unit.contains("[Service]"));
     assert!(unit.contains("Type=simple"));
     assert!(unit.contains("ExecStart=\""));
@@ -86,8 +105,9 @@ fn systemd_unit_rendering_is_unprivileged_escaped_and_parsable() {
                     .unwrap();
                 let stderr = String::from_utf8_lossy(&verify.stderr);
                 assert!(
-                    !stderr.contains("Failed to parse"),
-                    "systemd-analyze reported syntax error: {stderr}"
+                    !stderr.contains("Failed to parse")
+                        && !stderr.to_ascii_lowercase().contains("ordering cycle"),
+                    "systemd-analyze reported unit error or cycle: {stderr}"
                 );
             }
         }

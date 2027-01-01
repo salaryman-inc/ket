@@ -85,7 +85,7 @@ pub fn render_unit_file(spec: &ServiceLaunchSpec) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[Unit]");
     let _ = writeln!(out, "Description=Ket Per-User Workspace Service");
-    let _ = writeln!(out, "After=default.target");
+    let _ = writeln!(out, "After=basic.target");
     let _ = writeln!(out);
     let _ = writeln!(out, "[Service]");
     let _ = writeln!(out, "Type=simple");

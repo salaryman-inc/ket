@@ -105,12 +105,15 @@ def start(st):
                     if "=" in p:
                         k, v = p.split("=", 1)
                         env[k] = v
-    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": env}
+    log_path = STATE_FILE + ".daemon.log"
+    log_f = open(log_path, "ab")
+    kw = {"stdin": subprocess.DEVNULL, "stdout": log_f, "stderr": log_f, "env": env}
     if os.name == "nt":
         kw["creationflags"] = 0x00000200 | 0x08000000
     else:
         kw["start_new_session"] = True
     st["pid"] = subprocess.Popen(argv, **kw).pid
+    log_f.close()
 
 args = sys.argv[1:]
 st = load()
@@ -219,11 +222,16 @@ fn run_ket(
         .env("KET_HOME", ket_home)
         .env("HOME", ket_home)
         .env("USERPROFILE", ket_home)
+        .env("XDG_CONFIG_HOME", ket_home.join(".config"))
         .env("KET_SERVICE_STATE_DIR", state_dir)
         .env("KET_SERVICE_UNIT_DIR", &stub.unit_dir)
         .env("KET_SERVICE_PLATFORM_OVERRIDE", "linux_systemd")
         .env("KET_STUB_STATE_FILE", &stub.stub_state_file)
         .env("KET_SYSTEMCTL_BIN", &stub.stub_exec)
+        .env("KET_LAUNCHCTL_BIN", &stub.stub_exec)
+        .env("KET_SCHTASKS_BIN", &stub.stub_exec)
+        .env("KET_LAUNCHCTL_DOMAIN", "gui/501")
+        .env("KET_WINDOWS_TASK_NAME", "KetUserServiceCliTestStub")
         .env("KET_DAEMON_BIN", ket_daemon_bin())
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -448,6 +456,7 @@ fn enabled_per_user_service_cli_lifecycle_clone_land_fail_closed_and_mcp() {
         .env("KET_HOME", &ket_home)
         .env("HOME", &ket_home)
         .env("USERPROFILE", &ket_home)
+        .env("XDG_CONFIG_HOME", ket_home.join(".config"))
         .env("KET_SERVICE_STATE_DIR", &state_dir)
         .args([
             "serve",
@@ -564,7 +573,21 @@ fn simultaneous_cli_service_launches_and_independent_user_contexts() {
         handles.push(thread::spawn(move || {
             b.wait();
             let out = run_ket(&cwd, &h, &s, &stub, &["--json", "service", "install"]);
-            let text = assert_ok(&out, "concurrent service install");
+            if !out.status.success() {
+                let svc_log = fs::read_to_string(s.join("service.log")).unwrap_or_default();
+                let stub_st = fs::read_to_string(&stub.stub_state_file).unwrap_or_default();
+                let daemon_log = fs::read_to_string(format!("{}.daemon.log", stub.stub_state_file.display())).unwrap_or_default();
+                panic!(
+                    "concurrent service install failed (code={:?}):\nstdout:\n{}\nstderr:\n{}\nservice.log:\n{}\ndaemon.log:\n{}\nstub_state:\n{}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                    svc_log,
+                    daemon_log,
+                    stub_st
+                );
+            }
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
             let val: Value = serde_json::from_str(&text).unwrap();
             (
                 val["status"]["serviceId"].as_str().unwrap().to_owned(),
@@ -583,8 +606,22 @@ fn simultaneous_cli_service_launches_and_independent_user_contexts() {
         &stub_u2,
         &["--json", "service", "install"],
     );
+    if !u2_start.status.success() {
+        let svc_log = fs::read_to_string(state_u2.join("service.log")).unwrap_or_default();
+        let stub_st = fs::read_to_string(&stub_u2.stub_state_file).unwrap_or_default();
+        let daemon_log = fs::read_to_string(format!("{}.daemon.log", stub_u2.stub_state_file.display())).unwrap_or_default();
+        panic!(
+            "user 2 service install failed (code={:?}):\nstdout:\n{}\nstderr:\n{}\nservice.log:\n{}\ndaemon.log:\n{}\nstub_state:\n{}",
+            u2_start.status.code(),
+            String::from_utf8_lossy(&u2_start.stdout),
+            String::from_utf8_lossy(&u2_start.stderr),
+            svc_log,
+            daemon_log,
+            stub_st
+        );
+    }
     let u2_json: Value =
-        serde_json::from_str(&assert_ok(&u2_start, "user 2 service install")).unwrap();
+        serde_json::from_str(&String::from_utf8_lossy(&u2_start.stdout)).unwrap();
     assert_ne!(
         u2_json["status"]["serviceId"].as_str().unwrap(),
         results[0].0

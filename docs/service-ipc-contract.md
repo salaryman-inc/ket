@@ -6,7 +6,7 @@ Ket runs standalone by default. Enabling the service changes local execution for
 
 ## Operating the service
 
-Installing Ket leaves the CLI strictly in standalone mode with no registered service or background process. To opt in to the native per-user OS service (`systemd --user`, macOS `launchd` LaunchAgent, or Windows user-context Scheduled Task), run `ket service install` (or `ket service install --disabled` to provision without enabling startup). See [Per-User Service Installation & Lifecycle Guide](per-user-service.md) for platform details, login/logout/reboot semantics, upgrades, rollback, and `ket doctor` diagnostics.
+Installing Ket (`ket`, `ket-daemon`, and bundled evidence workers `ket-lang-hcl`, `ket-lang-container`, `ket-lang-kubernetes`; source language workers remain separately published signed plugins per [Standalone language workers](language-plugins.md)) leaves the CLI strictly in standalone mode with no registered service or background process. To opt in to the native per-user OS service (`systemd --user`, macOS `launchd` LaunchAgent, or Windows user-context Scheduled Task), run `ket service install` (or `ket service install --disabled` to provision without enabling startup). See [Per-User Service Installation & Lifecycle Guide](per-user-service.md) for platform details, login/logout/reboot semantics, upgrades, rollback, and `ket doctor` diagnostics.
 
 - `ket service enable` enables automatic sign-in startup on a registered service, starts `ket-daemon`, and verifies authenticated readiness.
 - `ket service stop` drains work and stops `ket-daemon`. It **keeps service mode enabled**. Workspace requests fail closed while stopped. Use `ket service start` to resume.

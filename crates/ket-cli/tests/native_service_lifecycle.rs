@@ -457,6 +457,7 @@ impl IsolatedNativeEnv {
             .env("KET_STUB_PLATFORM", self.platform)
             .env("KET_STUB_STATE_FILE", &self.stub_state_file)
             .env("KET_LAUNCHCTL_DOMAIN", "gui/501")
+            .env("KET_WINDOWS_TASK_NAME", "KetTestStubTask")
             .env("KET_DAEMON_BIN", ket_daemon_bin())
             .env("KET_SYSTEMCTL_BIN", &self.stub_exec)
             .env("KET_LAUNCHCTL_BIN", &self.stub_exec)
@@ -517,6 +518,14 @@ impl IsolatedNativeEnv {
         let raw = fs::read_to_string(&self.stub_state_file).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         val["pid"].as_u64()
+    }
+
+    fn stub_call_count(&self) -> usize {
+        fs::read_to_string(&self.stub_state_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val["calls"].as_array().map(Vec::len))
+            .unwrap_or(0)
     }
 }
 
@@ -673,6 +682,20 @@ fn exercise_full_lifecycle_for_platform(platform: &'static str) {
     assert_eq!(prov["executionMode"], "standalone");
     assert!(env.artifact_path().is_file(), "unit/plist/xml must exist after install --disabled");
     assert!(env.stub_pid().is_none(), "install --disabled must not spawn ket-daemon");
+    assert!(
+        env.stub_call_count() > 0,
+        "isolated native manager test double must handle registration calls"
+    );
+
+    let prov_repeat: Value = serde_json::from_str(&assert_ok(
+        &env.run_ket(&repo, &["--json", "service", "install", "--disabled"]),
+        "repeated ket service install --disabled while disabled",
+    ))
+    .unwrap();
+    assert_eq!(prov_repeat["installed"], true);
+    assert_eq!(prov_repeat["disabled"], true);
+    assert_eq!(prov_repeat["running"], false);
+    assert!(env.stub_pid().is_none());
 
     let start_while_disabled = env.run_ket(&repo, &["--json", "service", "start"]);
     assert!(
@@ -715,6 +738,27 @@ fn exercise_full_lifecycle_for_platform(platform: &'static str) {
     assert_eq!(st_repeat["health"], "healthy");
     assert_eq!(st_repeat["enabledAtLogin"], true);
     assert_eq!(st_repeat["versionCompatible"], true);
+
+    let disabled_while_active =
+        env.run_ket(&repo, &["--json", "service", "install", "--disabled"]);
+    assert!(
+        !disabled_while_active.status.success(),
+        "ket service install --disabled must refuse while service is active/enabled"
+    );
+    let active_err = String::from_utf8_lossy(&disabled_while_active.stderr);
+    assert!(
+        active_err.contains("service_already_enabled") && active_err.contains("ket service disable"),
+        "expected actionable refusal when install --disabled runs on active service: {active_err}"
+    );
+    let st_still_active: Value = serde_json::from_str(&assert_ok(
+        &env.run_ket(&repo, &["--json", "service", "status"]),
+        "status unchanged after refused install --disabled",
+    ))
+    .unwrap();
+    assert_eq!(st_still_active["running"], true);
+    assert_eq!(st_still_active["enabledAtLogin"], true);
+    assert_eq!(st_still_active["executionMode"], "service");
+    assert_eq!(st_still_active["status"]["pid"].as_u64().unwrap(), pid_1);
 
     fs::write(repo.join("calc.py"), "def step(x):\n    return x + 3\n").unwrap();
     let land2: Value = serde_json::from_str(&assert_ok(
@@ -767,6 +811,18 @@ fn exercise_full_lifecycle_for_platform(platform: &'static str) {
     assert_eq!(st_stopped["crashDetected"], false);
     assert_eq!(st_stopped["health"], "intentionally_stopped");
 
+    let disabled_while_stopped =
+        env.run_ket(&repo, &["--json", "service", "install", "--disabled"]);
+    assert!(
+        !disabled_while_stopped.status.success(),
+        "ket service install --disabled must refuse while enabled service is temporarily stopped"
+    );
+    let stopped_err = String::from_utf8_lossy(&disabled_while_stopped.stderr);
+    assert!(
+        stopped_err.contains("service_already_enabled"),
+        "expected service_already_enabled refusal while intentionally stopped: {stopped_err}"
+    );
+
     env.run_stub_action("--stub-simulate-sign-in");
     let st_signin: Value = serde_json::from_str(&assert_ok(
         &env.run_ket(&repo, &["--json", "service", "start"]),
@@ -798,6 +854,14 @@ fn exercise_full_lifecycle_for_platform(platform: &'static str) {
         env.stub_pid().is_none(),
         "sign-in startup must not launch a disabled service"
     );
+
+    let re_provision_disabled: Value = serde_json::from_str(&assert_ok(
+        &env.run_ket(&repo, &["--json", "service", "install", "--disabled"]),
+        "ket service install --disabled succeeds again after ket service disable",
+    ))
+    .unwrap();
+    assert_eq!(re_provision_disabled["disabled"], true);
+    assert_eq!(re_provision_disabled["running"], false);
 
     fs::write(repo.join("calc.py"), "def step(x):\n    return x + 4\n").unwrap();
     let land3: Value = serde_json::from_str(&assert_ok(
@@ -851,6 +915,22 @@ fn exercise_full_lifecycle_for_platform(platform: &'static str) {
     ))
     .unwrap();
     assert_eq!(land4["frontier"], "F4");
+
+    let one_cmd: Value = serde_json::from_str(&assert_ok(
+        &env.run_ket(&repo, &["--json", "service", "install"]),
+        "fresh one-command ket service install from unregistered state",
+    ))
+    .unwrap();
+    assert_eq!(one_cmd["installed"], true);
+    assert_eq!(one_cmd["enabled"], true);
+    assert_eq!(one_cmd["running"], true);
+    assert_eq!(one_cmd["executionMode"], "service");
+    assert!(one_cmd["status"]["serviceEpoch"].as_u64().unwrap() >= 1);
+    assert_ok(
+        &env.run_ket(&repo, &["--json", "service", "uninstall"]),
+        "clean uninstall after one-command activation",
+    );
+    assert!(env.stub_pid().is_none());
 }
 
 #[test]
