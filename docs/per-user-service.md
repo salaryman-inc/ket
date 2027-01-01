@@ -33,6 +33,7 @@ Installing Ket (`packaging/install.sh`, `packaging/install.ps1`, Homebrew `packa
 | `ket service logs` | Display per-user service diagnostic logs (`<state_dir>/service.log`) with service secrets, bearer tokens, private keys, and sensitive environment values redacted. Supports `-n <N>` and `--json` / `--jsonl`. |
 | `ket service workspaces` | List lazily registered managed workspaces and their residency (`resident` / `cold`) without warming cold stores. Alias: `ket service stores`. |
 | `ket service sync <enroll\|disable\|status\|list\|trigger\|offline>` | Manage explicitly enrolled per-repository KetKeep background synchronization (`#416`). Opt-in per `(repository, remote)` pair only; automatic publishing and working-file updates default to off. |
+| `ket service warmup <enable\|disable\|status\|list\|trigger\|notify\|pause\|resume>` | Manage opt-in speculative verification and workspace cache warming (`#414`). Opt-in per workspace only; lazy discovery never enables warmup, untrusted project runners are blocked fail-closed, drafts stay private, authoritative state is never mutated, and work yields to foreground activity and resource pressure. |
 | `ket service uninstall` | Drain and stop, release ownership, disable startup, remove the native OS unit/plist/task and service runtime metadata, and restore standalone mode. Preserves repositories, lenses, user configuration (non-service keys), and credentials (`$KET_HOME/keys`). |
 
 ## Interrupted background submissions

@@ -5,6 +5,10 @@ use super::background_sync::{
     BackgroundSyncCredentialSource, BackgroundSyncPolicy, BackgroundSyncStatusEntry,
     BackgroundSyncSummary,
 };
+use super::speculative_warmup::{
+    ScopedWarmupDiagnostics, SpeculativeWarmupLimits, SpeculativeWarmupPolicy,
+    SpeculativeWarmupSummary, WarmupWorkspaceStatusEntry,
+};
 use crate::service_ipc::{
     sign_dispatch_agent_credential, sign_dispatch_human_credential,
     sign_reconcile_agent_credential, sign_reconcile_human_credential,
@@ -114,6 +118,16 @@ pub const OP_BACKGROUND_SYNC_STATUS: &str = "background_sync.status";
 pub const OP_BACKGROUND_SYNC_TRIGGER: &str = "background_sync.trigger";
 /// Stage/submit an explicit signed proposal bundle with durable deduplication (`#416`).
 pub const OP_BACKGROUND_SYNC_QUEUE_SUBMISSION: &str = "background_sync.queue_submission";
+/// Explicitly opt a workspace into speculative verification and/or workspace cache warming (`#414`).
+pub const OP_WARMUP_ENABLE: &str = "warmup.enable";
+/// Disable speculative verification and cache warming for a workspace (`#414`).
+pub const OP_WARMUP_DISABLE: &str = "warmup.disable";
+/// Inspect speculative warmup status and counters for one workspace (`#414`).
+pub const OP_WARMUP_STATUS: &str = "warmup.status";
+/// Trigger speculative warmup for an opted-in workspace (`#414`).
+pub const OP_WARMUP_TRIGGER: &str = "warmup.trigger";
+/// Notify speculative warmup of relevant local filesystem edits in a lens (`#414`).
+pub const OP_WARMUP_NOTIFY_CHANGE: &str = "warmup.notify_change";
 /// Fetch strictly caller-scoped pressure, queueing, and worker diagnostics for the bound store.
 pub const OP_WORKSPACE_DIAGNOSTICS: &str = "workspace.diagnostics";
 
@@ -367,7 +381,8 @@ pub fn classify_service_operation(
         | OP_SUPERPOSITION_INSPECT
         | OP_REVERT_PREVIEW
         | OP_WORKSPACE_PLAN_STATE
-        | OP_BACKGROUND_SYNC_STATUS => Ok(ServerOperationPolicy {
+        | OP_BACKGROUND_SYNC_STATUS
+        | OP_WARMUP_STATUS => Ok(ServerOperationPolicy {
             mutates_state: false,
             required_operation: AgentOperation::ReadStatus,
             canonical_repo_name,
@@ -413,6 +428,11 @@ pub fn classify_service_operation(
         }
         OP_GOAL_POLICY | OP_LENS_SPAWN => Ok(ServerOperationPolicy {
             mutates_state: true,
+            required_operation: AgentOperation::ManagePolicy,
+            canonical_repo_name,
+        }),
+        OP_WARMUP_ENABLE | OP_WARMUP_DISABLE | OP_WARMUP_TRIGGER | OP_WARMUP_NOTIFY_CHANGE => Ok(ServerOperationPolicy {
+            mutates_state: false,
             required_operation: AgentOperation::ManagePolicy,
             canonical_repo_name,
         }),
@@ -1192,6 +1212,9 @@ pub struct ServiceWorkspaceDiagnostics {
     /// Strictly caller-scoped shared verification job diagnostics for this trust boundary.
     #[serde(default)]
     pub verification_jobs: ScopedVerificationDiagnostics,
+    /// Strictly caller-scoped speculative warmup diagnostics for this trust boundary (`#414`).
+    #[serde(default)]
+    pub speculative_warmup: ScopedWarmupDiagnostics,
 }
 
 /// Classify scheduling priority for a verification request (interactive requests are
@@ -1343,6 +1366,9 @@ pub struct ServiceStatusReport {
     /// Opt-in background `KetKeep` synchronization summary (never wakes cold stores).
     #[serde(default)]
     pub background_sync: BackgroundSyncSummary,
+    /// Opt-in speculative verification and workspace cache warming summary (`#414`).
+    #[serde(default)]
+    pub speculative_warmup: SpeculativeWarmupSummary,
     /// Process-wide isolation-scoped worker pool telemetry.
     #[serde(default)]
     pub worker_pool: WorkerPoolTelemetry,
@@ -1425,6 +1451,63 @@ pub struct BackgroundSyncQueueSubmissionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundSyncOfflineControlRequest {
     pub offline: bool,
+}
+
+/// Request payload for [`OP_WARMUP_ENABLE`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupEnableRequest {
+    #[serde(default)]
+    pub policy: SpeculativeWarmupPolicy,
+}
+
+/// Request payload for [`OP_WARMUP_DISABLE`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupDisableRequest {
+    #[serde(default)]
+    pub clear_telemetry: bool,
+}
+
+/// Request payload for [`OP_WARMUP_TRIGGER`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupTriggerRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub immediate: bool,
+}
+
+/// Request payload for [`OP_WARMUP_NOTIFY_CHANGE`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupNotifyChangeRequest {
+    pub lens_dir: PathBuf,
+    #[serde(default)]
+    pub changed_paths: Vec<PathBuf>,
+}
+
+/// Response payload for [`OP_WARMUP_NOTIFY_CHANGE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupNotifyChangeResponse {
+    pub scheduled: bool,
+}
+
+/// Response payload for `GET /control/warmup/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupStatusResponse {
+    pub summary: SpeculativeWarmupSummary,
+    pub workspaces: Vec<WarmupWorkspaceStatusEntry>,
+}
+
+/// Authenticated control request updating global speculative warmup resource limits (`POST /control/warmup/policy`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WarmupControlPolicyRequest {
+    pub limits: SpeculativeWarmupLimits,
 }
 
 const fn default_storage_schema_version() -> u32 {

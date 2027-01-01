@@ -408,7 +408,62 @@ fn emit_service_and_execution_checks(
             "enrollments": enrolled_for_repo,
         })),
     )?;
+
+    let (warmup_paused, warmup_entry) = load_repo_speculative_warmup_entry(ket_dir);
+    let warmup_enabled = warmup_entry.as_ref().is_some_and(|e| e.enabled);
+    let warmup_detail = if let Some(entry) = warmup_entry.as_ref().filter(|e| e.enabled) {
+        format!(
+            "enabled (state={:?}; paused={warmup_paused}; warm_caches={}; speculative_verify={}; allow_project_runners={})",
+            entry.state,
+            entry.policy.warm_caches,
+            entry.policy.speculative_verify,
+            entry.policy.allow_project_runners
+        )
+    } else {
+        "disabled (explicit opt-in per workspace; lazy discovery never enables warmup)".to_string()
+    };
+    if mode == OutputMode::Human {
+        println!("Speculative warmup: {warmup_detail}");
+    }
+    push(
+        "speculative_warmup",
+        "ok",
+        &warmup_detail,
+        Some(json!({
+            "speculativeWarmupEnabled": warmup_enabled,
+            "optInPerWorkspace": true,
+            "paused": warmup_paused,
+            "workspace": warmup_entry,
+        })),
+    )?;
     Ok(())
+}
+
+fn load_repo_speculative_warmup_entry(
+    ket_dir: &Path,
+) -> (
+    bool,
+    Option<ket_daemon::user_service::WarmupWorkspaceStatusEntry>,
+) {
+    let Ok(state_dir) = ket_daemon::user_service::default_user_service_state_dir() else {
+        return (false, None);
+    };
+    let Ok(persisted) = ket_daemon::user_service::load_speculative_warmup_state(&state_dir) else {
+        return (false, None);
+    };
+    let repo_root = ket_dir
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .or_else(|| ket_dir.parent().map(Path::to_path_buf));
+    let Some(repo_root) = repo_root else {
+        return (persisted.limits.paused, None);
+    };
+    let entry = persisted
+        .enrollments
+        .values()
+        .find(|rec| rec.store_root == repo_root)
+        .map(ket_daemon::user_service::WarmupWorkspaceStatusEntry::from_record);
+    (persisted.limits.paused, entry)
 }
 
 fn load_repo_background_sync_enrollments(
