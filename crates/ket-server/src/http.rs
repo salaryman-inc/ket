@@ -6,6 +6,7 @@
 //! Prometheus/JSON metrics.
 
 use crate::gc::{AcquireUploadLeaseRequest, ServerGcRequest, ServerShredScopeRequest};
+use crate::host::{HostedTenantRuntime, HostedWorkspaceRegistry};
 use crate::oidc::{
     CaError, CaService, OidcIssueRequest, OidcProviderConfig, RevokeCertRequest, SubDelegateRequest,
 };
@@ -38,6 +39,9 @@ use ket_workspace::remote::change_set::{
     PartialChangeSetSyncRequest, PartialSyncDisclosurePolicy,
 };
 use ket_workspace::remote::{MissingChunksRequest, SyncPushRequest};
+use ket_workspace_host::{
+    HostError, HostEvictionPolicy, LeaseKind, LeasedStore, LifecycleClock, SystemClock,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -48,7 +52,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot, Semaphore};
 
 /// Default idle TTL in seconds for multi-tenant MCP Streamable HTTP sessions (1 hour).
@@ -437,8 +441,33 @@ impl KetServerConfig {
 #[derive(Clone)]
 struct AppState {
     manager: Arc<TenantManager>,
+    workspace_host: Arc<HostedWorkspaceRegistry>,
     mcp_sessions: Arc<McpSessionStore>,
     blocking_limiter: Arc<Semaphore>,
+}
+
+fn acquire_repo_lease(
+    state: &AppState,
+    org: &str,
+    repo: &str,
+    kind: LeaseKind,
+    owner_tag: &str,
+) -> Result<LeasedStore<HostedTenantRuntime>, TenantError> {
+    state
+        .workspace_host
+        .acquire_repo_lease(org, repo, kind, owner_tag)
+        .map_err(|err| match err {
+            HostError::StoreUnavailable { reason, .. } => TenantError::NotFound(reason),
+            HostError::InvalidStoreIdentity(msg) => TenantError::BadRequest(msg),
+            HostError::EvictionBlocked { store_key, reasons } => {
+                TenantError::QuotaExceeded(format!(
+                    "hosted workspace '{store_key}' resident capacity blocked: {}",
+                    reasons.join(", ")
+                ))
+            }
+            HostError::ShuttingDown => TenantError::Conflict("ket-server is shutting down".into()),
+            other => TenantError::Internal(other.to_string()),
+        })
 }
 
 async fn run_blocking<F, T>(state: &AppState, f: F) -> Result<T, TenantError>
@@ -781,6 +810,12 @@ async fn metrics_handler(
             vec![tip_cache],
         );
         body.push_str(&cache_report.render_prometheus());
+        let workspace_host_prom = state
+            .manager
+            .telemetry
+            .redaction_snapshot()
+            .redact_text(&state.workspace_host.aggregate_metrics().render_prometheus());
+        body.push_str(&workspace_host_prom);
         (
             StatusCode::OK,
             [(
@@ -795,6 +830,7 @@ async fn metrics_handler(
         let otlp = state.manager.telemetry.to_otlp_trace_json();
         let intake_streams = state.manager.intake_stream_metrics();
         let caches = vec![state.manager.tip_cache_metrics()];
+        let workspace_host = state.workspace_host.aggregate_metrics();
         (
             StatusCode::OK,
             Json(json!({
@@ -803,6 +839,7 @@ async fn metrics_handler(
                 "eventOutbox": outbox,
                 "intakeStreams": intake_streams,
                 "caches": caches,
+                "workspaceHost": workspace_host,
             })),
         )
             .into_response()
@@ -1011,7 +1048,10 @@ async fn update_org_policy(
             .manager
             .create_or_update_org(&org, &display, policy)
         {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+            Ok(record) => {
+                let _ = state_clone.workspace_host.refresh_org_scopes(&org);
+                (StatusCode::OK, Json(record)).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1066,7 +1106,10 @@ async fn create_repo(
             body.repo_override,
             body.tracks.as_ref(),
         ) {
-            Ok(record) => (StatusCode::CREATED, Json(public_record(record))).into_response(),
+            Ok(record) => {
+                let _ = state_clone.workspace_host.register_repo(&org, &body.repo);
+                (StatusCode::CREATED, Json(public_record(record))).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1104,7 +1147,10 @@ async fn enroll_repo_actor(
             &body.public_key_b64,
             body.policy,
         ) {
-            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
+            Ok(record) => {
+                let _ = state_clone.workspace_host.refresh_repo_scope(&org, &repo);
+                (StatusCode::OK, Json(public_record(record))).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1147,6 +1193,9 @@ async fn revoke_repo_actor(
                 query.plan_id.as_deref(),
             ) {
                 Ok((record, plan_id)) => {
+                    let _ = state_clone
+                        .workspace_host
+                        .revoke_repo_actor(&org, &repo, &actor_id);
                     let mut val = serde_json::to_value(public_record(record)).unwrap_or_default();
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("planId".into(), json!(plan_id));
@@ -1179,7 +1228,10 @@ async fn update_repo_policy(
             .manager
             .update_repo_policy(&org, &repo, repo_override)
         {
-            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
+            Ok(record) => {
+                let _ = state_clone.workspace_host.refresh_repo_scope(&org, &repo);
+                (StatusCode::OK, Json(public_record(record))).into_response()
+            }
             Err(err) => error_response(&err),
         }
     })
@@ -1468,6 +1520,11 @@ async fn list_goals(
                 Ok(c) => c,
                 Err(e) => return error_response(&e),
             };
+        let _lease =
+            match acquire_repo_lease(&manager, &org, &repo, LeaseKind::ReadSession, "goals") {
+                Ok(l) => l,
+                Err(e) => return error_response(&e),
+            };
         match manager.manager.list_goals(
             &caller,
             filters.get("status").map(String::as_str),
@@ -1504,6 +1561,16 @@ async fn sync_refs(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-refs",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.get_sync_refs(&caller) {
@@ -1551,6 +1618,16 @@ async fn sync_pull(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-pull",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone.manager.get_sync_refs(&caller) {
             Ok(refs) => {
                 let seq_hdr = refs.event_seq;
@@ -1586,6 +1663,17 @@ async fn plugin_artifact(
         let upload = method == Method::PUT;
         let caller =
             authenticate_repo(&server, &org, &repo, &method, &uri, &headers, &body, upload)?;
+        let _lease = acquire_repo_lease(
+            &server,
+            &org,
+            &repo,
+            if upload {
+                LeaseKind::WriteOperation
+            } else {
+                LeaseKind::ReadSession
+            },
+            if upload { "plugin-put" } else { "plugin-get" },
+        )?;
         if upload
             && headers
                 .get("ket-redistribution")
@@ -1637,6 +1725,16 @@ async fn sync_get_object(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-get-object",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone
             .manager
             .get_sync_object(&caller, &hash, &query.ext)
@@ -1681,6 +1779,16 @@ async fn sync_put_object(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "sync-put-object",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone
             .manager
             .put_sync_object(&caller, &hash, &query.ext, &body)
@@ -1721,6 +1829,16 @@ async fn sync_missing_chunks(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-missing-chunks",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let req: MissingChunksRequest = match parse_json_body(&body) {
@@ -1778,6 +1896,21 @@ async fn sync_direct(
             &headers,
             &body,
             !matches!(action, DirectRequest::Get),
+        )?;
+        let _lease = acquire_repo_lease(
+            &app,
+            &org,
+            &repo,
+            if matches!(action, DirectRequest::Get) {
+                LeaseKind::ReadSession
+            } else {
+                LeaseKind::UploadLease
+            },
+            if matches!(action, DirectRequest::Get) {
+                "sync-direct-get"
+            } else {
+                "sync-direct-put"
+            },
         )?;
         ket_lang::validate_sha512_hex(&hash).map_err(TenantError::BadRequest)?;
         let manager = &app.manager;
@@ -1840,6 +1973,7 @@ async fn sync_pack(
     match run_blocking(&state, move || {
         use ket_workspace::remote::pack;
         let caller = authenticate_repo(&app, &org, &repo, &method, &uri, &headers, &body, true)?;
+        let _lease = acquire_repo_lease(&app, &org, &repo, LeaseKind::WriteOperation, "sync-pack")?;
         let manager = &app.manager;
         let s3 = manager
             .objects
@@ -1891,6 +2025,16 @@ async fn sync_head_chunk(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-head-chunk",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.has_sync_chunk(&caller, &sha512) {
@@ -1945,6 +2089,16 @@ async fn sync_get_chunk(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-get-chunk",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.get_sync_chunk(&caller, &sha512) {
@@ -2007,6 +2161,16 @@ async fn sync_put_chunk(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "sync-put-chunk",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let byte_len = body.len();
         match state_clone.manager.put_sync_chunk(&caller, &sha512, &body) {
             Ok(created) => (
@@ -2051,6 +2215,16 @@ async fn sync_get_manifest(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-get-manifest",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone.manager.get_sync_manifest(&caller, &sha512) {
             Ok(bytes) => (
                 StatusCode::OK,
@@ -2089,6 +2263,16 @@ async fn sync_put_manifest(
             true,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "sync-put-manifest",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone
@@ -2130,17 +2314,24 @@ async fn sync_stream_blob(
             &[],
             false,
         )?;
+        let lease = acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-stream-blob",
+        )?;
         let raw = state_clone
             .manager
             .get_sync_manifest(&caller, &manifest_sha_clone)?;
         let manifest: ket_lang::ChunkManifest = serde_json::from_slice(&raw).map_err(|e| {
             TenantError::Internal(format!("corrupt manifest {manifest_sha_clone}: {e}"))
         })?;
-        Ok((caller, manifest))
+        Ok((caller, manifest, lease))
     })
     .await;
 
-    let (caller, manifest) = match prep {
+    let (caller, manifest, lease) = match prep {
         Ok(Ok(v)) => v,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
@@ -2151,8 +2342,8 @@ async fn sync_stream_blob(
         ket_lang::StorageRecipe::FastCdc { chunks, .. } => {
             let manager = state.manager.clone();
             let body_stream = stream::unfold(
-                (chunks.into_iter().map(|c| c.sha512), manager, caller),
-                |(mut iter, mgr, clr)| async move {
+                (chunks.into_iter().map(|c| c.sha512), manager, caller, lease),
+                |(mut iter, mgr, clr, lease)| async move {
                     let next_hash = iter.next()?;
                     let mgr_c = mgr.clone();
                     let clr_c = clr.clone();
@@ -2165,7 +2356,7 @@ async fn sync_stream_blob(
                         Ok(Err(err)) => Err(std::io::Error::other(err.to_string())),
                         Err(err) => Err(std::io::Error::other(err.to_string())),
                     };
-                    Some((item, (iter, mgr, clr)))
+                    Some((item, (iter, mgr, clr, lease)))
                 },
             );
             let mut resp = Response::new(Body::from_stream(body_stream));
@@ -2180,6 +2371,7 @@ async fn sync_stream_blob(
         ket_lang::StorageRecipe::Raw { chunk_sha512, .. } => {
             let state_c = state.clone();
             match run_blocking(&state, move || {
+                let _lease = lease;
                 match state_c.manager.get_sync_chunk(&caller, &chunk_sha512) {
                     Ok(bytes) => {
                         let mut resp = (StatusCode::OK, bytes).into_response();
@@ -2201,6 +2393,7 @@ async fn sync_stream_blob(
         | ket_lang::StorageRecipe::Custom { .. } => {
             let state_c = state.clone();
             match run_blocking(&state, move || {
+                let _lease = lease;
                 match state_c
                     .manager
                     .reconstruct_sync_blob(&caller, &manifest_sha512)
@@ -2247,6 +2440,16 @@ async fn security_response(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "security-response",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: Value = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -2286,6 +2489,16 @@ async fn sync_push(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "sync-push",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: SyncPushRequest = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -2323,6 +2536,16 @@ async fn sync_partial(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "sync-partial",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let req: PartialChangeSetSyncRequest = if body.is_empty() {
@@ -2366,6 +2589,16 @@ async fn update_partial_sync_policy(
             true,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "partial-sync-policy",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let policy: PartialSyncDisclosurePolicy = match parse_json_body(&body) {
@@ -2440,7 +2673,7 @@ async fn repo_events(
     let since_query = extract_since_query_param(uri.query()).map(str::to_owned);
     let cursor = parse_sse_cursor(last_event_id.as_deref(), since_query.as_deref());
     let state_clone = state.clone();
-    let (sub, caller_policy, identity) = match run_blocking(&state, move || {
+    let (sub, caller_policy, identity, lease) = match run_blocking(&state, move || {
         let caller = authenticate_repo(
             &state_clone,
             &org,
@@ -2450,6 +2683,13 @@ async fn repo_events(
             &headers,
             &[],
             false,
+        )?;
+        let lease = acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::Subscription,
+            "repo-events-sse",
         )?;
         let mut caller_policy = state_clone.manager.effective_read_policy(&caller)?;
         caller_policy.can_manage_policy &= caller.can_manage_policy || caller.is_admin;
@@ -2473,11 +2713,11 @@ async fn repo_events(
             caller,
             token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
         });
-        Ok((sub, caller_policy, identity))
+        Ok((sub, caller_policy, identity, lease))
     })
     .await
     {
-        Ok(Ok(triple)) => triple,
+        Ok(Ok(quad)) => quad,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
     let updates = stream::unfold(
@@ -2489,8 +2729,9 @@ async fn repo_events(
             sub.hub,
             caller_policy,
             identity,
+            lease,
         ),
-        |(mut pending, mut rx, mut last_seq, mut replay_pending, hub, mut policy, identity)| async move {
+        |(mut pending, mut rx, mut last_seq, mut replay_pending, hub, mut policy, identity, lease)| async move {
             loop {
                 if let Some(ev) = pending.pop_front() {
                     let is_control = matches!(
@@ -2515,7 +2756,16 @@ async fn repo_events(
                         .data(data);
                     return Some((
                         Ok::<_, Infallible>(sse_ev),
-                        (pending, rx, last_seq, replay_pending, hub, policy, identity),
+                        (
+                            pending,
+                            rx,
+                            last_seq,
+                            replay_pending,
+                            hub,
+                            policy,
+                            identity,
+                            lease,
+                        ),
                     ));
                 }
                 if replay_pending {
@@ -2625,6 +2875,16 @@ async fn repo_verifier(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::VerificationJob,
+            "verifier-rpc",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: Value = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -2666,6 +2926,19 @@ async fn repo_mcp_post(
         };
         let req: Value = match parse_json_body(&body) {
             Ok(r) => r,
+            Err(err) => return error_response(&err),
+        };
+        let tool_name = req["params"]["name"].as_str().unwrap_or_default();
+        let lease_kind = if matches!(
+            tool_name,
+            "ket_land" | "ket_resolve" | "ket_proposal_submit"
+        ) {
+            LeaseKind::WriteOperation
+        } else {
+            LeaseKind::ReadSession
+        };
+        let _lease = match acquire_repo_lease(&state_clone, &org, &repo, lease_kind, "mcp-rpc") {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let ns = format!("{org}/{repo}");
@@ -2753,6 +3026,16 @@ async fn list_releases(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "list-releases",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone
             .manager
             .list_releases(&caller, query.get("label").map(String::as_str))
@@ -2789,6 +3072,16 @@ async fn dependency_inventory(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "dependency-inventory",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.dependency_inventory(&caller, &query) {
@@ -2830,6 +3123,16 @@ async fn range_diff(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "range-diff",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone.manager.range_diff(&caller, &query) {
             Ok(diff) => (StatusCode::OK, Json(diff)).into_response(),
             Err(err) => error_response(&err),
@@ -2858,6 +3161,20 @@ async fn private_lenses(
                 Ok(c) => c,
                 Err(e) => return error_response(&e),
             };
+        let _lease = match acquire_repo_lease(
+            &shared,
+            &org,
+            &repo,
+            if write {
+                LeaseKind::WriteOperation
+            } else {
+                LeaseKind::ReadSession
+            },
+            "private-lenses",
+        ) {
+            Ok(l) => l,
+            Err(e) => return error_response(&e),
+        };
         let update = if write {
             match parse_json_body(&body) {
                 Ok(lens) => Some(lens),
@@ -2897,6 +3214,16 @@ async fn list_proposals(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "list-proposals",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone.manager.list_proposals(&caller) {
             Ok(proposals) => (StatusCode::OK, Json(proposals)).into_response(),
             Err(err) => error_response(&err),
@@ -2918,6 +3245,7 @@ struct IntakeStreamState {
     last_seq: u64,
     needs_auth_recheck: bool,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _lease: LeasedStore<HostedTenantRuntime>,
 }
 
 /// A submission has a separate replay cursor and a redacted event log. Subscribe to
@@ -2940,8 +3268,15 @@ async fn intake_events(
         .unwrap_or(0);
     let current = state.clone();
     let slug_for_init = slug.clone();
-    let (identity, wake, first, permit) = match run_blocking(&state, move || {
+    let (identity, wake, first, permit, lease) = match run_blocking(&state, move || {
         let caller = authenticate_repo(&current, &org, &repo, &method, &uri, &headers, &[], false)?;
+        let lease = acquire_repo_lease(
+            &current,
+            &org,
+            &repo,
+            LeaseKind::Subscription,
+            "intake-events-sse",
+        )?;
         let ns = format!("{org}/{repo}");
         let wake = current.manager.subscribe_intake_wake(&ns, &slug_for_init);
         let first =
@@ -2954,11 +3289,11 @@ async fn intake_events(
             caller,
             token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
         };
-        Ok((Arc::new(identity), wake, first, permit))
+        Ok((Arc::new(identity), wake, first, permit, lease))
     })
     .await
     {
-        Ok(Ok(quad)) => quad,
+        Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
     let initial = IntakeStreamState {
@@ -2970,6 +3305,7 @@ async fn intake_events(
         last_seq: after,
         needs_auth_recheck: false,
         _permit: permit,
+        _lease: lease,
     };
     let updates = stream::unfold(initial, |mut state| async move {
         loop {
@@ -3059,6 +3395,15 @@ async fn intake(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let lease_kind = if matches!(action.as_str(), "list" | "status" | "events" | "inspect") {
+            LeaseKind::ReadSession
+        } else {
+            LeaseKind::WriteOperation
+        };
+        let _lease = match acquire_repo_lease(&state_clone, &org, &repo, lease_kind, "intake-rpc") {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: Value = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -3096,6 +3441,16 @@ async fn create_proposal(
             true,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "create-proposal",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let req: CreateProposalRequest = match parse_json_body(&body) {
@@ -3137,6 +3492,16 @@ async fn approve_proposal(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "approve-proposal",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: ApproveProposalRequest = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -3174,6 +3539,16 @@ async fn attach_release(
             true,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "attach-release",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         let req: AttachReleaseRequest = match parse_json_body(&body) {
@@ -3216,6 +3591,16 @@ async fn export_provenance(
             false,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::ReadSession,
+            "export-provenance",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.export_provenance(&caller) {
@@ -3409,6 +3794,16 @@ async fn sync_acquire_lease(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::UploadLease,
+            "sync-acquire-lease",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         let req: AcquireUploadLeaseRequest = match parse_json_body(&body) {
             Ok(r) => r,
             Err(err) => return error_response(&err),
@@ -3445,6 +3840,16 @@ async fn sync_release_lease(
             true,
         ) {
             Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::UploadLease,
+            "sync-release-lease",
+        ) {
+            Ok(l) => l,
             Err(err) => return error_response(&err),
         };
         match state_clone.manager.release_upload_lease(&caller, &lease_id) {
@@ -3485,6 +3890,16 @@ async fn retire_proposal(
             Ok(c) => c,
             Err(err) => return error_response(&err),
         };
+        let _lease = match acquire_repo_lease(
+            &state_clone,
+            &org,
+            &repo,
+            LeaseKind::WriteOperation,
+            "retire-proposal",
+        ) {
+            Ok(l) => l,
+            Err(err) => return error_response(&err),
+        };
         match state_clone.manager.retire_proposal(&caller, &slug, None) {
             Ok(retired) => (StatusCode::OK, Json(retired)).into_response(),
             Err(err) => error_response(&err),
@@ -3517,6 +3932,17 @@ async fn advisory_leases(
             &headers,
             &body,
             request.path.is_some(),
+        )?;
+        let _lease = acquire_repo_lease(
+            &app,
+            &org,
+            &repo,
+            if request.path.is_some() {
+                LeaseKind::WriteOperation
+            } else {
+                LeaseKind::ReadSession
+            },
+            "advisory-leases",
         )?;
         app.manager.advisory_leases(&caller, request)
     })
@@ -3692,6 +4118,7 @@ fn build_router(state: AppState) -> Router {
 pub struct KetServerHandle {
     pub addr: String,
     pub manager: Arc<TenantManager>,
+    pub workspace_host: Arc<HostedWorkspaceRegistry>,
     stop: Option<oneshot::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -3707,6 +4134,19 @@ impl fmt::Debug for KetServerHandle {
 impl KetServerHandle {
     /// Start a live multi-tenant `ket-server` bound to `config.bind_addr` (e.g. `"127.0.0.1:0"`).
     pub fn start(config: KetServerConfig) -> Result<Self, String> {
+        let policy = HostedWorkspaceRegistry::policy_from_env()?;
+        let sweep_interval = HostedWorkspaceRegistry::sweep_interval_from_env();
+        Self::start_with_host_options(config, policy, Arc::new(SystemClock::new()), sweep_interval)
+    }
+
+    /// Start a live multi-tenant `ket-server` with an explicit hosted workspace eviction
+    /// policy, deterministic [`LifecycleClock`], and periodic idle-sweep interval.
+    pub fn start_with_host_options(
+        config: KetServerConfig,
+        host_policy: HostEvictionPolicy,
+        clock: Arc<dyn LifecycleClock>,
+        sweep_interval: Duration,
+    ) -> Result<Self, String> {
         if let Some(ref tls) = config.tls {
             tls.validate()?;
             return Err(
@@ -3740,8 +4180,14 @@ impl KetServerHandle {
             config.telemetry,
             &config.admin_token,
         ));
+        let workspace_host = Arc::new(HostedWorkspaceRegistry::with_clock(
+            manager.clone(),
+            host_policy,
+            clock,
+        ));
         let app_state = AppState {
             manager: manager.clone(),
+            workspace_host: workspace_host.clone(),
             mcp_sessions: Arc::new(McpSessionStore::new(
                 config.mcp_session_ttl_secs,
                 config.max_mcp_sessions,
@@ -3770,10 +4216,29 @@ impl KetServerHandle {
         };
 
         let (stop_tx, stop_rx) = oneshot::channel();
+        let workspace_host_for_task = workspace_host.clone();
         let handle = thread::Builder::new()
             .name("ket-server".into())
             .spawn(move || {
                 runtime.block_on(async move {
+                    let sweep_host = workspace_host_for_task.clone();
+                    let (sweep_stop_tx, mut sweep_stop_rx) = oneshot::channel::<()>();
+                    let sweep_task = tokio::spawn(async move {
+                        let mut ticker =
+                            tokio::time::interval(sweep_interval.max(Duration::from_millis(50)));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = &mut sweep_stop_rx => break,
+                                _ = ticker.tick() => {
+                                    let host = sweep_host.clone();
+                                    let _ = tokio::task::spawn_blocking(move || host.sweep_idle())
+                                        .await;
+                                }
+                            }
+                        }
+                    });
                     tokio::select! {
                         _ = stop_rx => {}
                         res = axum::serve(tokio_listener, app) => {
@@ -3782,6 +4247,9 @@ impl KetServerHandle {
                             }
                         }
                     }
+                    let _ = sweep_stop_tx.send(());
+                    let _ = sweep_task.await;
+                    let _ = workspace_host_for_task.shutdown();
                 });
                 drop(runtime);
             })
@@ -3790,6 +4258,7 @@ impl KetServerHandle {
         Ok(Self {
             addr,
             manager,
+            workspace_host,
             stop: Some(stop_tx),
             handle: Some(handle),
         })

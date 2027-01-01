@@ -1,6 +1,6 @@
 //! Real hosted private checkpoints, client verification, signed integration and retirement.
 use ket_crypto::{ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy};
-use ket_daemon::{
+use ket_workspace::{
     init_ket_workspace_in,
     remote::{self, sync_private_lenses, RemoteAuth},
     workspace::{private_lens::PrivateDraft, ActorRole},

@@ -8,8 +8,8 @@ use ket_core::{CausalPatch, TracksConfig, VerificationTier};
 use ket_crypto::{
     sign_patch, ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, OrgTrackPolicyRule,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::{json, Value};
 use std::fs;
