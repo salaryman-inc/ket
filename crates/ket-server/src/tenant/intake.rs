@@ -63,7 +63,29 @@ pub(super) fn reviewer(c: &TenantCaller, p: &CapabilityPolicy, target: &str) -> 
         })
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct IntakeEventsBatch {
+    pub(crate) status: String,
+    pub(crate) cursor: Option<u64>,
+    pub(crate) events: Vec<KetEvent>,
+}
+
 impl Item {
+    fn effective_state(&self, repo: &RepoRecord) -> &str {
+        if self.state == "admitted" && !self.current(repo) {
+            "target_changed"
+        } else {
+            &self.state
+        }
+    }
+
+    fn is_reset(&self, after: u64) -> bool {
+        self.events
+            .front()
+            .is_some_and(|e| after.saturating_add(1) < e.seq)
+            || self.events.back().is_some_and(|e| after > e.seq)
+    }
+
     fn event(&mut self, slug: &str, status: &str) {
         let seq = self.events.back().map_or(1, |e| e.seq + 1);
         let kind = match status {
@@ -83,14 +105,22 @@ impl Item {
         }
     }
 
+    fn events_batch(&self, after: u64, repo: &RepoRecord) -> IntakeEventsBatch {
+        IntakeEventsBatch {
+            status: self.effective_state(repo).to_owned(),
+            cursor: self.events.back().map(|e| e.seq),
+            events: self
+                .events
+                .iter()
+                .filter(|e| e.seq > after)
+                .cloned()
+                .collect(),
+        }
+    }
+
     fn status(&self, slug: &str, after: u64, repo: &RepoRecord) -> Value {
-        let state = if self.state == "admitted" && !self.current(repo) {
-            "target_changed"
-        } else {
-            &self.state
-        };
-        json!({"ok":true,"slug":slug,"target":self.target,"revision":self.revision,"status":state,
-            "cursor":self.events.back().map(|e|e.seq),"reset":self.events.front().is_some_and(|e|after.saturating_add(1)<e.seq),
+        json!({"ok":true,"slug":slug,"target":self.target,"revision":self.revision,"status":self.effective_state(repo),
+            "cursor":self.events.back().map(|e|e.seq),"reset":self.is_reset(after),
             "events":self.events.iter().filter(|e|e.seq>after).collect::<Vec<_>>()})
     }
 
@@ -205,7 +235,7 @@ fn discard(repo: &mut RepoRecord, slug: &str) {
 }
 
 impl RepoRecord {
-    pub(super) fn invalidate_changed_submissions(&mut self) {
+    pub(super) fn invalidate_changed_submissions(&mut self) -> Vec<String> {
         let stale = self
             .intake
             .items
@@ -213,17 +243,18 @@ impl RepoRecord {
             .filter(|(_, item)| item.state == "admitted" && !item.current(self))
             .map(|(slug, _)| slug.clone())
             .collect::<Vec<_>>();
-        for slug in stale {
-            discard(self, &slug);
-            let item = self.intake.items.get_mut(&slug).unwrap();
+        for slug in &stale {
+            discard(self, slug);
+            let item = self.intake.items.get_mut(slug).unwrap();
             item.state = "target_changed".into();
-            item.event(&slug, "target_changed");
+            item.event(slug, "target_changed");
             item.patches.clear();
             item.keys.clear();
         }
+        stale
     }
 
-    pub(crate) fn expire_submissions(&mut self, now: u64) -> bool {
+    pub(crate) fn expire_submissions(&mut self, now: u64) -> Vec<String> {
         let repo = self;
         let expired = repo
             .intake
@@ -232,12 +263,11 @@ impl RepoRecord {
             .filter(|(_, i)| i.expires <= now)
             .map(|(s, _)| s.clone())
             .collect::<Vec<_>>();
-        let changed = !expired.is_empty();
-        for slug in expired {
-            discard(repo, &slug);
-            repo.intake.items.remove(&slug);
+        for slug in &expired {
+            discard(repo, slug);
+            repo.intake.items.remove(slug);
         }
-        changed
+        expired
     }
 }
 
@@ -295,7 +325,7 @@ impl TenantManager {
         target: &str,
         request_hash: String,
         p: &CapabilityPolicy,
-    ) -> Result<Value, TenantError> {
+    ) -> Result<(Value, bool), TenantError> {
         let now = unix_now();
         let offer = self.review_external(repo, data, target, p)?;
         if offer.view["source"] != c.actor_id && !repo.enrolled_keys.contains_key(&c.actor_id) {
@@ -310,7 +340,7 @@ impl TenantManager {
                 return Err(denied());
             }
             if old.id == id {
-                return Ok(old.status(slug, 0, repo));
+                return Ok((old.status(slug, 0, repo), false));
             }
             if revision <= old.revision || matches!(old.state.as_str(), "rejected" | "integrated") {
                 return Err(stale());
@@ -340,7 +370,7 @@ impl TenantManager {
 
         let result = item.status(slug, 0, repo);
         repo.intake.items.insert(slug.into(), item);
-        Ok(result)
+        Ok((result, true))
     }
 
     fn admit_external(
@@ -441,6 +471,67 @@ impl TenantManager {
         Ok(())
     }
 
+    /// Verify that `caller` under live `policy` is still authorized to read intake events
+    /// for `slug` without acquiring the repository write lock.
+    pub(crate) fn authorize_intake_read(
+        &self,
+        caller: &TenantCaller,
+        policy: &CapabilityPolicy,
+        slug: &str,
+    ) -> Result<(), TenantError> {
+        let repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(denied)?;
+        let item = repo.intake.items.get(slug).ok_or_else(denied)?;
+        if item.expires <= unix_now() {
+            return Err(denied());
+        }
+        let review = reviewer(caller, policy, &item.target) && item.owner != caller.actor_id;
+        if !review && (item.owner != caller.actor_id || !repo.intake.granted(caller, &item.target))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Read committed intake events after `after` for a live SSE subscriber without acquiring
+    /// the repository write lock, rechecking live authorization and expiry.
+    pub(crate) fn intake_events_snapshot(
+        &self,
+        caller: &TenantCaller,
+        slug: &str,
+        after: u64,
+    ) -> Result<IntakeEventsBatch, TenantError> {
+        let policy = self.effective_read_policy(caller)?;
+        self.intake_events_snapshot_with_policy(caller, &policy, slug, after)
+    }
+
+    pub(crate) fn intake_events_snapshot_with_policy(
+        &self,
+        caller: &TenantCaller,
+        policy: &CapabilityPolicy,
+        slug: &str,
+        after: u64,
+    ) -> Result<IntakeEventsBatch, TenantError> {
+        self.intake_stream_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let repo = self
+            .metadata
+            .get_repo(&caller.org, &caller.repo)?
+            .ok_or_else(denied)?;
+        let item = repo.intake.items.get(slug).ok_or_else(denied)?;
+        if item.expires <= unix_now() {
+            return Err(denied());
+        }
+        let review = reviewer(caller, policy, &item.target) && item.owner != caller.actor_id;
+        if !review && (item.owner != caller.actor_id || !repo.intake.granted(caller, &item.target))
+        {
+            return Err(denied());
+        }
+        Ok(item.events_batch(after, &repo))
+    }
+
     /// The HTTP and MCP transports share authentication, limits, and compare-and-swap.
     pub fn intake_rpc(
         &self,
@@ -455,14 +546,17 @@ impl TenantManager {
         let mut repo = load()?;
         let p = self.effective_read_policy(c)?;
         let now = unix_now();
-        if repo.expire_submissions(now) {
+        let expired = repo.expire_submissions(now);
+        if !expired.is_empty() {
             self.metadata
                 .compare_and_swap_repo(repo.version, repo)
                 .map_err(map_storage_error)?;
+            self.notify_intake_slugs(&ns, &expired);
             repo = load()?;
         }
         let slug = a["slug"].as_str().unwrap_or_default();
         let mut staged_events = Vec::new();
+        let mut wake_slug: Option<String> = None;
         let response = match action {
             "configure" if c.can_write && c.can_manage_policy && p.can_manage_policy => {
                 let grants: BTreeMap<String, BTreeSet<String>> =
@@ -482,7 +576,7 @@ impl TenantManager {
                 let grant_count = grants.len();
                 repo.intake.grants = grants;
                 staged_events.push(crate::outbox::PendingRepoEvent::public(
-                    ns,
+                    ns.clone(),
                     ket_core::event_types::SECURITY_ACCESS_CHANGED,
                     Some(c.actor_id.clone()),
                     None,
@@ -532,7 +626,12 @@ impl TenantManager {
                 if !repo.intake.granted(c, target) {
                     return Err(denied());
                 }
-                self.stage_external(&mut repo, c, data, target, request_hash, &p)?
+                let (result, changed) =
+                    self.stage_external(&mut repo, c, data, target, request_hash, &p)?;
+                if changed {
+                    wake_slug = result["slug"].as_str().map(str::to_owned);
+                }
+                result
             }
             "list" if c.can_write && policy_is_unrestricted_for_reads(&p) => {
                 let items=repo.intake.items.iter().filter(|(_,i)|reviewer(c,&p,&i.target))
@@ -618,6 +717,7 @@ impl TenantManager {
                     }
                     self.admit_external(&mut repo, slug, c, hash, offer)?;
                 }
+                wake_slug = Some(slug.to_owned());
                 repo.intake.items[slug].status(slug, 0, &repo)
             }
             _ => return Err(denied()),
@@ -640,6 +740,9 @@ impl TenantManager {
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed_events);
+        if let Some(slug) = wake_slug {
+            self.notify_intake_slugs(&ns, &[slug]);
+        }
         Ok(response)
     }
 }
