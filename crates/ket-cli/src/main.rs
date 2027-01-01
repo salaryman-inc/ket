@@ -215,6 +215,9 @@ struct SyncArgs {
     /// Maximum CAS retry attempts when racing concurrent remote pushes
     #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
     max_retries: usize,
+    /// Explicitly reconcile diverged mixed v1/v2 history while preserving original signatures, dependencies, and atomic groups
+    #[arg(long)]
+    reconcile: bool,
 }
 
 #[derive(clap::Args)]
@@ -1922,6 +1925,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         trusted_keys,
         trusted_cas,
         max_retries,
+        reconcile,
     } = args;
     let positional_remote = if remote.is_none() {
         src_dir
@@ -2100,6 +2104,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                         auth: daemon_auth,
                         signer_public_key,
                         signer_callback,
+                        reconcile_mixed: reconcile,
                     },
                     &clock,
                 )
@@ -2163,6 +2168,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 auth: daemon_auth,
                 signer_public_key,
                 signer_callback,
+                reconcile_mixed: reconcile,
             }).map_err(cli_contract::map_workspace_err)?;
             (resp.stats, resp.updated_files.zip(resp.preserved_files))
         } else {
@@ -2180,11 +2186,17 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 .get(&remote_target)
                 .map_or(remote_target, |configured| configured.url.clone());
             let auth = auth.resolve_for(&remote_target)?;
-            let stats = ket_daemon::remote::sync_target(
+            let reconcile_mode = if reconcile {
+                ket_daemon::remote::MixedReconcileMode::Explicit
+            } else {
+                ket_daemon::remote::MixedReconcileMode::FailClosed
+            };
+            let stats = ket_daemon::remote::sync_target_with_reconcile(
                 &mut ws,
                 &remote_target,
                 auth.as_ref(),
                 max_retries,
+                reconcile_mode,
             )?;
             let lens_sync = if let Some(ref lens_dir) = resolved_lens {
                 let snapshot = capture_lens_projection_snapshot(
@@ -2213,15 +2225,28 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             }
             cli_contract::emit_json_value(&val)?;
         } else if !cli_contract::is_quiet() {
-            println!(
-                "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
-                stats.frontier,
-                stats.new_entries,
-                stats.pushed_entries,
-                stats.rebased_patches,
-                stats.superpositions,
-                stats.conflicts
-            );
+            if stats.reconciled_entries > 0 {
+                println!(
+                    "Synced remote -> {} (pulled={}, pushed={}, rebased={}, reconciled={}, superpositions={}, conflicts={})",
+                    stats.frontier,
+                    stats.new_entries,
+                    stats.pushed_entries,
+                    stats.rebased_patches,
+                    stats.reconciled_entries,
+                    stats.superpositions,
+                    stats.conflicts
+                );
+            } else {
+                println!(
+                    "Synced remote -> {} (pulled={}, pushed={}, rebased={}, superpositions={}, conflicts={})",
+                    stats.frontier,
+                    stats.new_entries,
+                    stats.pushed_entries,
+                    stats.rebased_patches,
+                    stats.superpositions,
+                    stats.conflicts
+                );
+            }
             if let Some((updated, preserved)) = lens_sync {
                 println!(
                     "Updated local lens (updated={}, preservedLocal={})",

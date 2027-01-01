@@ -5659,6 +5659,16 @@ impl KetWorkspaceServer {
         self.custom_verifier = verifier.map(VerifierHook);
     }
 
+    pub(crate) fn run_custom_verifier_if_configured(
+        &self,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+    ) -> Option<VerificationResult> {
+        self.custom_verifier
+            .as_ref()
+            .map(|hook| (hook.0)(graph, witnesses))
+    }
+
     pub fn set_custom_verifier_fingerprint(&mut self, fingerprint: impl Into<String>) {
         self.custom_verifier_fingerprint = fingerprint.into();
     }
@@ -9167,6 +9177,50 @@ impl KetWorkspaceServer {
         self.change_set_index =
             crate::change_set_index::ChangeSetIndex::rebuild_from_entries(&entries, sealed_opt.as_ref());
         self.change_set_index.save(&self.store_root)?;
+        let replay_guard = ket_crypto::change_set::ChangeSetReplayGuard::default();
+        for entry in &entries {
+            match entry {
+                ket_crypto::change_set::AuditLogEntry::V1(v1) => {
+                    replay_guard.seed_committed_patch_ids(std::iter::once(v1.patch.id.clone()));
+                }
+                ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                    let member_ids: Vec<PatchId> =
+                        v2.members.iter().map(|m| m.patch_id.clone()).collect();
+                    let op_id = v2
+                        .envelope
+                        .header
+                        .metadata
+                        .get("operationId")
+                        .map(String::as_str);
+                    replay_guard.record_committed_landing(
+                        &v2.envelope.change_set_id,
+                        &v2.envelope.header.author,
+                        op_id,
+                        &member_ids,
+                    );
+                }
+                ket_crypto::change_set::AuditLogEntry::V2Shredded(s) => {
+                    let member_ids: Vec<PatchId> = s
+                        .retained_members
+                        .iter()
+                        .map(|(_, m)| m.patch_id.clone())
+                        .collect();
+                    let op_id = s
+                        .envelope
+                        .header
+                        .metadata
+                        .get("operationId")
+                        .map(String::as_str);
+                    replay_guard.record_committed_landing(
+                        &s.envelope.change_set_id,
+                        &s.envelope.header.author,
+                        op_id,
+                        &member_ids,
+                    );
+                }
+            }
+        }
+        self.change_set_replay_guard = replay_guard;
         self.mixed_audit_entries = entries;
         if let Some(act) = format_activation {
             self.format_activation = Some(act);

@@ -1380,6 +1380,7 @@ fn warm_service_remote_sync_keeps_private_keys_client_side_for_pop_sync_head_and
             auth: None,
             signer_public_key: Some(ci_key_for_cert.clone()),
             signer_callback: None,
+            reconcile_mixed: false,
         })
         .unwrap_err();
     assert!(
@@ -1396,6 +1397,7 @@ fn warm_service_remote_sync_keeps_private_keys_client_side_for_pop_sync_head_and
             auth: None,
             signer_public_key: None,
             signer_callback: None,
+            reconcile_mixed: false,
         })
         .unwrap_err();
     assert!(

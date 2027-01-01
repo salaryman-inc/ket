@@ -15,8 +15,9 @@ use ket_core::{
     TracksConfig,
 };
 use ket_crypto::change_set::{
-    encode_audit_log_object, parse_audit_log_object, verify_mixed_audit_log_integrity,
-    AuditLogEntry, FormatActivationRecord, RepositoryBinding, DOMAIN_SYNC_V2,
+    encode_audit_log_object, log_entry_v2_hash, mixed_log_tip_hash, parse_audit_log_object,
+    verify_downgrade_guard, verify_mixed_audit_log_integrity, AuditLogEntry, FormatActivationRecord,
+    LogEntryV2, LogEntryV2Body, RepositoryBinding, AUDIT_LOG_SCHEMA_VERSION_V2, DOMAIN_SYNC_V2,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -1272,6 +1273,20 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Policy controlling whether diverged mixed v1/v2 histories are reconciled explicitly
+/// or rejected fail-closed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixedReconcileMode {
+    /// Default fail-closed behavior: fast-forward and ancestor sync proceed normally,
+    /// while diverged mixed v1/v2 histories stop safely without mutating local state.
+    #[default]
+    FailClosed,
+    /// Explicitly reconcile diverged mixed v1/v2 histories while preserving original v1/v2
+    /// signatures, causal dependencies, live authorization checks, and atomic groups.
+    Explicit,
+}
+
 /// Summary statistics returned by `push`, `pull`, and `sync`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
@@ -1280,6 +1295,8 @@ pub struct Transfer {
     pub new_entries: usize,
     #[serde(default)]
     pub rebased_patches: usize,
+    #[serde(default)]
+    pub reconciled_entries: usize,
     #[serde(default)]
     pub superpositions: usize,
     #[serde(default)]
@@ -3588,20 +3605,38 @@ fn build_push_bundle_unsigned(
             .values()
             .filter_map(crate::workspace::GoalRecord::completion_actor),
     );
+    let mut cited_cert_ids: BTreeSet<&str> = BTreeSet::new();
+    if let Some(ref entries) = mixed_entries {
+        for entry in entries {
+            if let Some(env) = entry.envelope() {
+                if let Some(cid) = env.header.authorization_context.cert_id.as_deref() {
+                    cited_cert_ids.insert(cid);
+                }
+                for cosig in &env.cosignatures {
+                    if let Some(cid) = cosig.payload.cosigner_cert_id.as_deref() {
+                        cited_cert_ids.insert(cid);
+                    }
+                }
+            }
+        }
+    }
     for actor in log_actors {
         if let Some(cert_id) = ws.access.active_certs.get(actor) {
-            let mut cursor = Some(cert_id.as_str());
-            while let Some(cid) = cursor {
-                if certs_by_id.contains_key(cid) {
-                    break;
-                }
-                if let Some(cert) = ws.access.issued_certs.get(cid) {
-                    let parent = cert.issuer_cert_id.as_deref();
-                    certs_by_id.insert(cert.cert_id.clone(), cert.clone());
-                    cursor = parent;
-                } else {
-                    break;
-                }
+            cited_cert_ids.insert(cert_id.as_str());
+        }
+    }
+    for cert_id in cited_cert_ids {
+        let mut cursor = Some(cert_id);
+        while let Some(cid) = cursor {
+            if certs_by_id.contains_key(cid) {
+                break;
+            }
+            if let Some(cert) = ws.access.issued_certs.get(cid) {
+                let parent = cert.issuer_cert_id.as_deref();
+                certs_by_id.insert(cert.cert_id.clone(), cert.clone());
+                cursor = parent;
+            } else {
+                break;
             }
         }
     }
@@ -4096,10 +4131,21 @@ pub fn push_target(
 /// Pull verified updates from a local filesystem remote.
 ///
 /// Bootstraps an empty store, fast-forwards a verified prefix, or algebraically reconciles
-/// diverged local patches. No private keys, policies, webhooks, track configuration,
-/// or working files are accepted.
+/// diverged legacy v1 local patches. Diverged mixed v1/v2 histories stop safely unless
+/// [`pull_with_reconcile`] is called with [`MixedReconcileMode::Explicit`].
+/// No private keys, policies, webhooks, track configuration, or working files are accepted.
 pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
-    pull_with_signing_mode(ws, remote, &SyncSigningMode::Local)
+    pull_with_reconcile(ws, remote, MixedReconcileMode::FailClosed)
+}
+
+/// Pull verified updates from a local filesystem remote with an explicit
+/// [`MixedReconcileMode`] policy for diverged mixed v1/v2 histories.
+pub fn pull_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote: &Path,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
+    pull_with_signing_mode(ws, remote, &SyncSigningMode::Local, reconcile)
 }
 
 /// Stage pull inputs in a private temporary store. The locked phase only has access to
@@ -4179,6 +4225,7 @@ fn pull_with_signing_mode(
     ws: &mut KetWorkspaceServer,
     remote: &Path,
     signing_mode: &SyncSigningMode,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     let remote_key = remote_anchor_key_path(remote);
     let policy = ws.commit_retry_policy();
@@ -4232,6 +4279,7 @@ fn pull_with_signing_mode(
                 &keys,
                 &verified_certs,
                 signing_mode,
+                reconcile_mode,
             )
         })?;
         drop(lock);
@@ -4243,29 +4291,63 @@ fn pull_with_signing_mode(
 }
 
 /// Bootstrap an empty store, fast-forward a verified prefix, or algebraically reconcile
-/// diverged local patches against a hosted HTTP(S) `ket-server`.
+/// diverged legacy v1 local patches against a hosted HTTP(S) `ket-server`.
+///
+/// Diverged mixed v1/v2 histories stop safely unless [`pull_url_with_reconcile`] is called
+/// with [`MixedReconcileMode::Explicit`].
 pub fn pull_url(
     ws: &mut KetWorkspaceServer,
     remote_url: &str,
     auth: Option<&RemoteAuth>,
 ) -> Result<Transfer> {
-    pull_url_with_timeouts(
+    pull_url_with_reconcile(ws, remote_url, auth, MixedReconcileMode::FailClosed)
+}
+
+/// Pull from a hosted HTTP(S) `ket-server` with an explicit [`MixedReconcileMode`] policy
+/// for diverged mixed v1/v2 histories.
+pub fn pull_url_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
+    pull_url_with_timeouts_and_reconcile(
         ws,
         remote_url,
         auth,
         DEFAULT_REMOTE_CONNECT_TIMEOUT,
         DEFAULT_REMOTE_REQUEST_TIMEOUT,
+        reconcile,
     )
 }
 
 /// Bootstrap an empty store, fast-forward a verified prefix, or algebraically reconcile
-/// diverged local patches against a hosted HTTP(S) `ket-server` using explicit timeouts.
+/// diverged legacy v1 local patches against a hosted HTTP(S) `ket-server` using explicit timeouts.
 pub fn pull_url_with_timeouts(
     ws: &mut KetWorkspaceServer,
     remote_url: &str,
     auth: Option<&RemoteAuth>,
     connect_timeout: Duration,
     request_timeout: Duration,
+) -> Result<Transfer> {
+    pull_url_with_timeouts_and_reconcile(
+        ws,
+        remote_url,
+        auth,
+        connect_timeout,
+        request_timeout,
+        MixedReconcileMode::FailClosed,
+    )
+}
+
+/// Pull from a hosted HTTP(S) `ket-server` with explicit timeouts and [`MixedReconcileMode`].
+pub fn pull_url_with_timeouts_and_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    reconcile: MixedReconcileMode,
 ) -> Result<Transfer> {
     pull_url_with_timeouts_and_signing_mode(
         ws,
@@ -4274,6 +4356,7 @@ pub fn pull_url_with_timeouts(
         &SyncSigningMode::Local,
         connect_timeout,
         request_timeout,
+        reconcile,
     )
 }
 
@@ -4284,6 +4367,7 @@ fn pull_url_with_timeouts_and_signing_mode(
     signing_mode: &SyncSigningMode,
     connect_timeout: Duration,
     request_timeout: Duration,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!(
@@ -4367,6 +4451,7 @@ fn pull_url_with_timeouts_and_signing_mode(
                 &keys,
                 &verified_certs,
                 signing_mode,
+                reconcile_mode,
             )
         })?;
         drop(lock);
@@ -4800,6 +4885,7 @@ pub fn apply_background_refs_fast_forward(
                     &keys,
                     &verified_certs,
                     &SyncSigningMode::ExternalOnly(None),
+                    MixedReconcileMode::FailClosed,
                 )?;
                 outcome = Some(BackgroundPullOutcome::FastForwarded {
                     transfer,
@@ -4925,14 +5011,36 @@ pub fn pull_target(
     remote: &str,
     auth: Option<&RemoteAuth>,
 ) -> Result<Transfer> {
+    pull_target_with_reconcile(ws, remote, auth, MixedReconcileMode::FailClosed)
+}
+
+/// Pull from either a local filesystem Ket remote or an HTTP(S) `ket-server` URL with an
+/// explicit [`MixedReconcileMode`] policy for diverged mixed v1/v2 histories.
+pub fn pull_target_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
     if is_http_remote(remote) {
-        pull_url(ws, remote, auth)
+        pull_url_with_reconcile(ws, remote, auth, reconcile)
     } else {
-        pull(ws, Path::new(remote))
+        pull_with_reconcile(ws, Path::new(remote), reconcile)
     }
 }
 
 fn is_retryable_sync_push_error(err: &str) -> bool {
+    if err.contains("MIXED_RECONCILIATION_")
+        || err.contains("MIXED_HISTORY_DIVERGED")
+        || err.contains("CONFLICTING_FORMAT_ACTIVATION")
+        || err.contains("PROTOCOL_DOWNGRADE_FORBIDDEN")
+        || err.contains("UNSUPPORTED_PROTOCOL_VERSION")
+        || err.contains("DUPLICATE_CHANGE_SET_ID")
+        || err.contains("DUPLICATE_PATCH_ID")
+        || err.contains("Divergent Goal")
+    {
+        return false;
+    }
     let lower = err.to_ascii_lowercase();
     lower.contains("http 409")
         || lower.contains("conflict")
@@ -5022,7 +5130,24 @@ pub fn sync_with_retries(
     remote: &Path,
     max_retries: usize,
 ) -> Result<Transfer> {
-    sync_with_retries_and_signing_mode(ws, remote, max_retries, &SyncSigningMode::Local)
+    sync_with_reconcile(ws, remote, max_retries, MixedReconcileMode::FailClosed)
+}
+
+/// Variant of [`sync_with_retries`] with an explicit [`MixedReconcileMode`] policy for
+/// diverged mixed v1/v2 histories.
+pub fn sync_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote: &Path,
+    max_retries: usize,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
+    sync_with_retries_and_signing_mode(
+        ws,
+        remote,
+        max_retries,
+        &SyncSigningMode::Local,
+        reconcile,
+    )
 }
 
 fn sync_with_retries_and_signing_mode(
@@ -5030,6 +5155,7 @@ fn sync_with_retries_and_signing_mode(
     remote: &Path,
     max_retries: usize,
     signing_mode: &SyncSigningMode,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     let retries = max_retries.max(1);
     let remote_key = remote_anchor_key_path(remote);
@@ -5117,7 +5243,7 @@ fn sync_with_retries_and_signing_mode(
             }
         }
 
-        let pulled = match pull_with_signing_mode(ws, remote, signing_mode) {
+        let pulled = match pull_with_signing_mode(ws, remote, signing_mode, reconcile_mode) {
             Ok(pulled) => pulled,
             Err(pull_err)
                 if attempt + 1 < retries && is_retryable_sync_push_error(&pull_err) =>
@@ -5127,12 +5253,13 @@ fn sync_with_retries_and_signing_mode(
             }
             Err(pull_err) => return Err(pull_err),
         };
-        if pulled.rebased_patches > 0 {
+        if pulled.rebased_patches > 0 || pulled.reconciled_entries > 0 {
             reconciled_in_sync = true;
         }
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
+        total.reconciled_entries += pulled.reconciled_entries;
         total.frontier = pulled.frontier;
         total.superpositions = pulled.superpositions;
         total.conflicts = pulled.conflicts;
@@ -5182,6 +5309,28 @@ pub fn sync_url_with_options(
     request_timeout: Duration,
     max_retries: usize,
 ) -> Result<Transfer> {
+    sync_url_with_reconcile(
+        ws,
+        remote_url,
+        auth,
+        connect_timeout,
+        request_timeout,
+        max_retries,
+        MixedReconcileMode::FailClosed,
+    )
+}
+
+/// Variant of [`sync_url_with_options`] with an explicit [`MixedReconcileMode`] policy for
+/// diverged mixed v1/v2 histories.
+pub fn sync_url_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote_url: &str,
+    auth: Option<&RemoteAuth>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    max_retries: usize,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
     sync_url_with_options_and_signing_mode(
         ws,
         remote_url,
@@ -5190,9 +5339,11 @@ pub fn sync_url_with_options(
         connect_timeout,
         request_timeout,
         max_retries,
+        reconcile,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_url_with_options_and_signing_mode(
     ws: &mut KetWorkspaceServer,
     remote_url: &str,
@@ -5201,6 +5352,7 @@ fn sync_url_with_options_and_signing_mode(
     connect_timeout: Duration,
     request_timeout: Duration,
     max_retries: usize,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     if !is_http_remote(remote_url) {
         return Err(format!(
@@ -5318,6 +5470,7 @@ fn sync_url_with_options_and_signing_mode(
             signing_mode,
             connect_timeout,
             request_timeout,
+            reconcile_mode,
         ) {
             Ok(pulled) => pulled,
             Err(pull_err)
@@ -5328,12 +5481,13 @@ fn sync_url_with_options_and_signing_mode(
             }
             Err(pull_err) => return Err(pull_err),
         };
-        if pulled.rebased_patches > 0 {
+        if pulled.rebased_patches > 0 || pulled.reconciled_entries > 0 {
             reconciled_in_sync = true;
         }
         total.new_objects += pulled.new_objects;
         total.new_entries += pulled.new_entries;
         total.rebased_patches += pulled.rebased_patches;
+        total.reconciled_entries += pulled.reconciled_entries;
         total.frontier = pulled.frontier;
         total.superpositions = pulled.superpositions;
         total.conflicts = pulled.conflicts;
@@ -5365,7 +5519,32 @@ pub fn sync_target(
     auth: Option<&RemoteAuth>,
     max_retries: usize,
 ) -> Result<Transfer> {
-    sync_target_with_signing_mode(ws, remote, auth, &SyncSigningMode::Local, max_retries)
+    sync_target_with_reconcile(
+        ws,
+        remote,
+        auth,
+        max_retries,
+        MixedReconcileMode::FailClosed,
+    )
+}
+
+/// Sync with either a local filesystem Ket remote or an HTTP(S) `ket-server` URL using an
+/// explicit [`MixedReconcileMode`] policy for diverged mixed v1/v2 histories.
+pub fn sync_target_with_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+    max_retries: usize,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
+    sync_target_with_signing_mode_and_reconcile(
+        ws,
+        remote,
+        auth,
+        &SyncSigningMode::Local,
+        max_retries,
+        reconcile,
+    )
 }
 
 /// Sync with an explicit [`SyncSigningMode`] so daemon service requests delegate all
@@ -5377,6 +5556,25 @@ pub fn sync_target_with_signing_mode(
     signing_mode: &SyncSigningMode,
     max_retries: usize,
 ) -> Result<Transfer> {
+    sync_target_with_signing_mode_and_reconcile(
+        ws,
+        remote,
+        auth,
+        signing_mode,
+        max_retries,
+        MixedReconcileMode::FailClosed,
+    )
+}
+
+/// Sync with explicit [`SyncSigningMode`] and [`MixedReconcileMode`] policies.
+pub fn sync_target_with_signing_mode_and_reconcile(
+    ws: &mut KetWorkspaceServer,
+    remote: &str,
+    auth: Option<&RemoteAuth>,
+    signing_mode: &SyncSigningMode,
+    max_retries: usize,
+    reconcile: MixedReconcileMode,
+) -> Result<Transfer> {
     if is_http_remote(remote) {
         sync_url_with_options_and_signing_mode(
             ws,
@@ -5386,9 +5584,16 @@ pub fn sync_target_with_signing_mode(
             DEFAULT_REMOTE_CONNECT_TIMEOUT,
             DEFAULT_REMOTE_REQUEST_TIMEOUT,
             max_retries,
+            reconcile,
         )
     } else {
-        sync_with_retries_and_signing_mode(ws, Path::new(remote), max_retries, signing_mode)
+        sync_with_retries_and_signing_mode(
+            ws,
+            Path::new(remote),
+            max_retries,
+            signing_mode,
+            reconcile,
+        )
     }
 }
 
@@ -5491,13 +5696,23 @@ fn authorize_pulled_patch(
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
 ) -> Result<()> {
+    authorize_pulled_patch_with_tracks(ws, &ws.tracks, graph, patch, keys, verified_certs)
+}
+
+fn authorize_pulled_patch_with_tracks(
+    ws: &KetWorkspaceServer,
+    tracks: &TrackManager,
+    graph: &SemanticGraph,
+    patch: &CausalPatch,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+) -> Result<()> {
     let default_track = ws.default_landing_track();
     let target_track = patch
         .authorization
         .as_ref()
         .map_or(default_track.as_str(), |a| a.target_track.as_str());
-    let track_requires_approval = ws
-        .tracks
+    let track_requires_approval = tracks
         .tracks
         .get(target_track)
         .is_some_and(|t| t.require_approval);
@@ -5789,8 +6004,9 @@ fn build_reconciled_patch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn authorize_pulled_v2_entry(
+fn authorize_pulled_v2_entry_with_tracks(
     ws: &KetWorkspaceServer,
+    tracks: &TrackManager,
     graph: &SemanticGraph,
     entry: &AuditLogEntry,
     keys: &KeyRegistry,
@@ -5829,8 +6045,7 @@ fn authorize_pulled_v2_entry(
     }
 
     let target_track = header.authorization_context.target_track.as_str();
-    let track_requires_approval = ws
-        .tracks
+    let track_requires_approval = tracks
         .tracks
         .get(target_track)
         .is_some_and(|t| t.require_approval);
@@ -5968,6 +6183,704 @@ fn authorize_pulled_v2_entry(
     Ok(())
 }
 
+fn is_actor_revoked_for_reconcile(
+    ws: &KetWorkspaceServer,
+    combined_crls: &[SignedCrl],
+    full_excised_actors: &BTreeSet<&str>,
+    actor: &str,
+    now: u64,
+) -> bool {
+    is_actor_revoked_for_pull(ws, combined_crls, actor)
+        || full_excised_actors.contains(actor)
+        || combined_crls.iter().any(|crl| {
+            crl.entries
+                .iter()
+                .any(|e| e.actor_id.as_deref() == Some(actor) && now >= e.revoked_at)
+        })
+}
+
+fn is_cert_id_revoked(ws: &KetWorkspaceServer, crls: &[SignedCrl], cert_id: &str) -> bool {
+    ws.revoked_cert_ids.iter().any(|r| r == cert_id)
+        || crls
+            .iter()
+            .any(|crl| crl.entries.iter().any(|e| e.cert_id == cert_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_referenced_cert_for_reconcile(
+    ws: &KetWorkspaceServer,
+    cert_id: &str,
+    expected_actor: &str,
+    combined_issued_certs: &BTreeMap<String, ShortLivedCert>,
+    all_certs_slice: &[ShortLivedCert],
+    combined_crls: &[SignedCrl],
+    now: u64,
+    out_certs: &mut BTreeMap<String, ShortLivedCert>,
+) -> Result<()> {
+    if is_cert_id_revoked(ws, combined_crls, cert_id) {
+        return Err(format!(
+            "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: certificate '{cert_id}' for '{expected_actor}' is revoked"
+        ));
+    }
+    let cert = combined_issued_certs.get(cert_id).ok_or_else(|| {
+        format!(
+            "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: certificate '{cert_id}' referenced by '{expected_actor}' is not available"
+        )
+    })?;
+    if cert.actor_id != expected_actor {
+        return Err(format!(
+            "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: certificate '{cert_id}' subject '{}' disagrees with '{expected_actor}'",
+            cert.actor_id
+        ));
+    }
+    if now < cert.not_before || now > cert.not_after {
+        return Err(format!(
+            "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: certificate '{cert_id}' for '{expected_actor}' is expired or not yet valid"
+        ));
+    }
+    if !ws.trusted_cas.is_empty() {
+        verify_cert_chain_with_crl(
+            &ws.trusted_cas,
+            &ws.revoked_cert_ids,
+            combined_crls,
+            now,
+            cert,
+            all_certs_slice,
+        )
+        .map_err(|e| format!("MIXED_RECONCILIATION_AUTHORIZATION_DENIED: {e}"))?;
+    }
+    out_certs.insert(expected_actor.to_owned(), cert.clone());
+    Ok(())
+}
+
+fn validate_v2_entry_certs_for_reconcile(
+    ws: &KetWorkspaceServer,
+    entry: &AuditLogEntry,
+    base_verified_certs: &BTreeMap<String, ShortLivedCert>,
+    combined_issued_certs: &BTreeMap<String, ShortLivedCert>,
+    combined_crls: &[SignedCrl],
+    now: u64,
+) -> Result<BTreeMap<String, ShortLivedCert>> {
+    let mut effective_certs = base_verified_certs.clone();
+    let Some(envelope) = entry.envelope() else {
+        return Ok(effective_certs);
+    };
+    let all_certs: Vec<ShortLivedCert> = combined_issued_certs.values().cloned().collect();
+    if let Some(cid) = envelope.header.authorization_context.cert_id.as_deref() {
+        verify_referenced_cert_for_reconcile(
+            ws,
+            cid,
+            &envelope.header.author,
+            combined_issued_certs,
+            &all_certs,
+            combined_crls,
+            now,
+            &mut effective_certs,
+        )?;
+    }
+    for cosig in &envelope.cosignatures {
+        if let Some(cid) = cosig.payload.cosigner_cert_id.as_deref() {
+            verify_referenced_cert_for_reconcile(
+                ws,
+                cid,
+                &cosig.payload.cosigner_id,
+                combined_issued_certs,
+                &all_certs,
+                combined_crls,
+                now,
+                &mut effective_certs,
+            )?;
+        }
+    }
+    Ok(effective_certs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_reconciled_entry_conflicts_and_deps(
+    entry: &AuditLogEntry,
+    patches: &[CausalPatch],
+    repo: &KetRepo,
+    verified_excised: &BTreeSet<String>,
+    remote_diverged_patch_ids: &BTreeSet<String>,
+    remote_diverged_written_nodes: &BTreeMap<String, String>,
+    remote_diverged_read_deps: &BTreeMap<String, String>,
+) -> Result<()> {
+    let entry_label = entry.change_set_id().map_or_else(
+        || {
+            patches
+                .first()
+                .map_or_else(|| "<empty>".to_owned(), |p| p.id.clone())
+        },
+        str::to_owned,
+    );
+
+    let intra_ids: BTreeSet<&str> = patches.iter().map(|p| p.id.as_str()).collect();
+    let mut seen_intra_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_intra_added_nodes: BTreeSet<&str> = BTreeSet::new();
+
+    for patch in patches {
+        for op in &patch.mutates {
+            ket_core::validate_graph_op_paths(op, None)?;
+            if let Some(br) = op.blob_ref() {
+                br.validate()?;
+            }
+        }
+        for parent in &patch.parents {
+            if verified_excised.contains(parent) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_DEPENDENCY_ERROR: diverged entry '{entry_label}' patch '{}' depends on excised parent '{parent}'",
+                    patch.id
+                ));
+            }
+            if !repo.dag.parents_by_patch.contains_key(parent)
+                && !seen_intra_ids.contains(parent.as_str())
+            {
+                let kind = if intra_ids.contains(parent.as_str()) {
+                    "non-topological intra-change-set parent"
+                } else {
+                    "missing causal parent"
+                };
+                return Err(format!(
+                    "MIXED_RECONCILIATION_DEPENDENCY_ERROR: diverged entry '{entry_label}' patch '{}' references {kind} '{parent}'",
+                    patch.id
+                ));
+            }
+        }
+
+        for dep_node in &patch.read_deps {
+            if let Some(remote_pid) = remote_diverged_written_nodes.get(dep_node) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' read_dep '{dep_node}' was concurrently modified by remote patch '{remote_pid}'",
+                    patch.id
+                ));
+            }
+            if repo.graph.get_node(dep_node).is_none()
+                && !seen_intra_added_nodes.contains(dep_node.as_str())
+            {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_DEPENDENCY_ERROR: diverged entry '{entry_label}' patch '{}' read_dep node '{dep_node}' is missing in post-remote graph",
+                    patch.id
+                ));
+            }
+        }
+
+        for op in &patch.mutates {
+            let target_id = op.target_node_id();
+            if let Some(remote_reader_pid) = remote_diverged_read_deps.get(target_id) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' mutates node '{target_id}' relied on by remote patch '{remote_reader_pid}' read_deps",
+                    patch.id
+                ));
+            }
+            match op {
+                GraphOp::MutateBody { node_id, .. }
+                | GraphOp::ChangeContract { node_id, .. }
+                | GraphOp::ResolveSuperposition { node_id, .. }
+                | GraphOp::RemoveNode { node_id } => {
+                    if let Some(head) = repo.dag.last_body_writer_by_node.get(node_id) {
+                        if remote_diverged_patch_ids.contains(&head.id) {
+                            return Err(format!(
+                                "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' collides with concurrent remote body/contract/removal patch '{}' on node '{node_id}'",
+                                patch.id, head.id
+                            ));
+                        }
+                    }
+                    if matches!(op, GraphOp::RemoveNode { .. }) {
+                        if let Some(remote_pid) = remote_diverged_written_nodes.get(node_id) {
+                            return Err(format!(
+                                "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' removes node '{node_id}' concurrently modified by remote patch '{remote_pid}'",
+                                patch.id
+                            ));
+                        }
+                    }
+                }
+                GraphOp::RenameSymbol { node_id, .. } => {
+                    if let Some(head) = repo.dag.last_name_writer_by_node.get(node_id) {
+                        if remote_diverged_patch_ids.contains(&head.id) {
+                            return Err(format!(
+                                "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' collides with concurrent remote rename/removal patch '{}' on node '{node_id}'",
+                                patch.id, head.id
+                            ));
+                        }
+                    }
+                }
+                GraphOp::MoveNode { node_id, .. } | GraphOp::SetProjection { node_id, .. } => {
+                    if let Some(head) = repo.dag.last_module_writer_by_node.get(node_id) {
+                        if remote_diverged_patch_ids.contains(&head.id) {
+                            return Err(format!(
+                                "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' collides with concurrent remote move/projection patch '{}' on node '{node_id}'",
+                                patch.id, head.id
+                            ));
+                        }
+                    }
+                }
+                GraphOp::AddNode { node } => {
+                    if repo.graph.get_node(&node.id).is_some()
+                        || seen_intra_added_nodes.contains(node.id.as_str())
+                    {
+                        return Err(format!(
+                            "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' adds duplicate node ID '{}'",
+                            patch.id, node.id
+                        ));
+                    }
+                    if repo
+                        .graph
+                        .nodes
+                        .values()
+                        .any(|n| n.module == node.module && n.name == node.name)
+                    {
+                        return Err(format!(
+                            "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' patch '{}' adds duplicate symbol '{}::{}'",
+                            patch.id, node.module, node.name
+                        ));
+                    }
+                    seen_intra_added_nodes.insert(node.id.as_str());
+                }
+            }
+        }
+        seen_intra_ids.insert(patch.id.as_str());
+    }
+
+    let dry = apply_patch_set(&repo.graph, patches);
+    if !dry.superpositions.is_empty()
+        || !dry.structural_conflicts.is_empty()
+        || !dry.causal_conflicts.is_empty()
+    {
+        return Err(format!(
+            "MIXED_RECONCILIATION_CONFLICT: diverged entry '{entry_label}' failed atomic conflict check ({} superposition(s), {} structural conflict(s), {} causal conflict(s))",
+            dry.superpositions.len(),
+            dry.structural_conflicts.len(),
+            dry.causal_conflicts.len()
+        ));
+    }
+    if let Some(envelope) = entry.envelope() {
+        for inv in &envelope.header.application_constraints.persistent_invariants {
+            for target_node in &inv.target_nodes {
+                if dry.graph.get_node(target_node).is_none() {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_CONFLICT: diverged change set '{entry_label}' persistent invariant '{}' target node '{target_node}' is absent in reconciled graph",
+                        inv.id
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rechained_local_entry(
+    local_entry: AuditLogEntry,
+    new_index: usize,
+    prev_hash: String,
+) -> Result<AuditLogEntry> {
+    match local_entry {
+        AuditLogEntry::V1(orig) => {
+            let entry_hash = PatchLogStore::compute_entry_hash(&prev_hash, &orig.patch)?;
+            Ok(AuditLogEntry::V1(LogEntry {
+                index: new_index,
+                prev_hash,
+                patch: orig.patch,
+                entry_hash,
+            }))
+        }
+        AuditLogEntry::V2(orig) => {
+            let body = LogEntryV2Body {
+                envelope: orig.envelope,
+                index: new_index,
+                members: orig.members,
+            };
+            let entry_hash = log_entry_v2_hash(&prev_hash, &body).map_err(|e| e.to_string())?;
+            Ok(AuditLogEntry::V2(LogEntryV2 {
+                schema_version: AUDIT_LOG_SCHEMA_VERSION_V2,
+                index: new_index,
+                prev_hash,
+                entry_hash,
+                envelope: body.envelope,
+                members: body.members,
+            }))
+        }
+        AuditLogEntry::V2Shredded(s) => Err(format!(
+            "MIXED_RECONCILIATION_UNSUPPORTED: cannot reconcile diverged local crypto-shredded change set '{}' without full member payloads",
+            s.envelope.change_set_id
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_diverged_mixed_entries(
+    ws: &KetWorkspaceServer,
+    expected_repo: &RepositoryBinding,
+    effective_format_activation: Option<&FormatActivationRecord>,
+    local_diverged: Vec<AuditLogEntry>,
+    entries: &mut Vec<AuditLogEntry>,
+    unique_patches: &mut BTreeSet<String>,
+    unique_change_sets: &mut BTreeSet<String>,
+    repo: &mut KetRepo,
+    candidate_tracks: &mut TrackManager,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+    combined_issued_certs: &BTreeMap<String, ShortLivedCert>,
+    combined_crls: &[SignedCrl],
+    verified_excised: &BTreeSet<String>,
+    excision_records: &[ExcisionSyncRecord],
+    remote_diverged_patches: &[CausalPatch],
+) -> Result<usize> {
+    let remote_diverged_patch_ids: BTreeSet<String> = remote_diverged_patches
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let mut remote_diverged_written_nodes: BTreeMap<String, String> = BTreeMap::new();
+    let mut remote_diverged_read_deps: BTreeMap<String, String> = BTreeMap::new();
+    let mut remote_diverged_held_assumptions: Vec<(String, ket_core::Assumption)> = Vec::new();
+    for rp in remote_diverged_patches {
+        for op in &rp.mutates {
+            remote_diverged_written_nodes
+                .entry(op.target_node_id().to_string())
+                .or_insert_with(|| rp.id.clone());
+        }
+        for dep in &rp.read_deps {
+            remote_diverged_read_deps
+                .entry(dep.clone())
+                .or_insert_with(|| rp.id.clone());
+        }
+        for assumption in &rp.assumes {
+            if repo.graph.check_assumption(assumption).is_ok() {
+                remote_diverged_held_assumptions.push((rp.id.clone(), assumption.clone()));
+            }
+        }
+    }
+    let pre_reconcile_stale_consumers: BTreeSet<String> = repo
+        .graph
+        .collect_stale_assumption_conflicts(&repo.tip_patch_ids_at(&repo.frontier_id()))
+        .into_iter()
+        .map(|c| c.patch_id)
+        .collect();
+
+    let full_excised_actors: BTreeSet<&str> = excision_records
+        .iter()
+        .filter(|rec| !rec.is_selected_scope() && rec.goal_id.is_none())
+        .map(|rec| rec.excised_actor.as_str())
+        .collect();
+
+    let default_landing = ws.default_landing_track();
+    let now = unix_now();
+    let mut reconciled_count = 0usize;
+
+    for local_entry in local_diverged {
+        for pid in local_entry.patch_ids() {
+            if ws.excised_patch_ids.contains(&pid) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_UNSUPPORTED: cannot reconcile locally excised diverged patch '{pid}'"
+                ));
+            }
+        }
+
+        match &local_entry {
+            AuditLogEntry::V2Shredded(s) => {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_UNSUPPORTED: cannot reconcile diverged local crypto-shredded change set '{}' without full member payloads",
+                    s.envelope.change_set_id
+                ));
+            }
+            AuditLogEntry::V2(v2) => {
+                if unique_change_sets.contains(&v2.envelope.change_set_id) {
+                    let exact_dup = entries.iter().any(|existing| {
+                        matches!(
+                            existing,
+                            AuditLogEntry::V2(ev2)
+                                if ev2.envelope == v2.envelope && ev2.members == v2.members
+                        )
+                    });
+                    if exact_dup {
+                        continue;
+                    }
+                    return Err(format!(
+                        "DUPLICATE_CHANGE_SET_ID: diverged local change set '{}' collides with a different remote entry",
+                        v2.envelope.change_set_id
+                    ));
+                }
+                for m in &v2.members {
+                    if unique_patches.contains(&m.patch_id) {
+                        return Err(format!(
+                            "DUPLICATE_PATCH_ID: diverged local member patch '{}' already exists in remote history",
+                            m.patch_id
+                        ));
+                    }
+                }
+            }
+            AuditLogEntry::V1(v1) => {
+                if unique_patches.contains(&v1.patch.id) {
+                    let exact_dup = entries.iter().any(|existing| {
+                        matches!(existing, AuditLogEntry::V1(ev1) if ev1.patch == v1.patch)
+                    });
+                    if exact_dup {
+                        continue;
+                    }
+                    return Err(format!(
+                        "DUPLICATE_PATCH_ID: diverged local patch '{}' collides with a different remote entry",
+                        v1.patch.id
+                    ));
+                }
+            }
+        }
+
+        let new_index = entries.len();
+        let prev_hash = mixed_log_tip_hash(entries);
+        if let Some(act) = effective_format_activation {
+            verify_downgrade_guard(
+                act.payload.activation_log_index,
+                act.payload.min_write_protocol_version,
+                new_index as u64,
+                local_entry.protocol_version(),
+            )
+            .map_err(|e| {
+                format!(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: diverged local v{} entry cannot be reconciled after format activation at index {}: {e}",
+                    local_entry.protocol_version(),
+                    act.payload.activation_log_index
+                )
+            })?;
+        }
+
+        let rechained = rechained_local_entry(local_entry, new_index, prev_hash)?;
+        let patches = rechained.causal_patches();
+        if patches.is_empty() {
+            return Err("MIXED_RECONCILIATION_UNSUPPORTED: empty diverged audit entry".into());
+        }
+
+        let entry_verified_certs = validate_v2_entry_certs_for_reconcile(
+            ws,
+            &rechained,
+            verified_certs,
+            combined_issued_certs,
+            combined_crls,
+            now,
+        )?;
+
+        match &rechained {
+            AuditLogEntry::V1(v1) => {
+                let p = &v1.patch;
+                let principal_actor = p.principal.as_ref().map(|pr| pr.actor_id.as_str());
+                let delegator = p
+                    .principal
+                    .as_ref()
+                    .map(|pr| pr.delegated_by.as_str())
+                    .filter(|s| !s.is_empty());
+                let cosigner = p.authorization.as_ref().and_then(|a| a.cosigner_id.as_deref());
+                if is_actor_revoked_for_reconcile(
+                    ws,
+                    combined_crls,
+                    &full_excised_actors,
+                    &p.author,
+                    now,
+                ) || principal_actor.is_some_and(|a| {
+                    is_actor_revoked_for_reconcile(ws, combined_crls, &full_excised_actors, a, now)
+                }) || delegator.is_some_and(|d| {
+                    is_actor_revoked_for_reconcile(ws, combined_crls, &full_excised_actors, d, now)
+                }) || cosigner.is_some_and(|c| {
+                    is_actor_revoked_for_reconcile(ws, combined_crls, &full_excised_actors, c, now)
+                }) {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: diverged local patch '{}' author or co-signer is revoked or excised",
+                        p.id
+                    ));
+                }
+                let target_track = p
+                    .authorization
+                    .as_ref()
+                    .map_or(default_landing.as_str(), |a| a.target_track.as_str());
+                if !candidate_tracks.tracks.contains_key(target_track) {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: diverged local patch '{}' targets unknown track '{target_track}'",
+                        p.id
+                    ));
+                }
+                authorize_pulled_patch_with_tracks(
+                    ws,
+                    candidate_tracks,
+                    &repo.graph,
+                    p,
+                    keys,
+                    &entry_verified_certs,
+                )
+                .map_err(|e| format!("MIXED_RECONCILIATION_AUTHORIZATION_DENIED: {e}"))?;
+                if let Err(violations) = ket_core::validate_patch_info_flow(&repo.graph, p, None) {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: {}",
+                        ket_core::format_info_flow_violations(&violations)
+                    ));
+                }
+            }
+            AuditLogEntry::V2(v2) => {
+                let env = &v2.envelope;
+                let principal_actor = env.header.principal.as_ref().map(|pr| pr.actor_id.as_str());
+                let delegator = env
+                    .header
+                    .principal
+                    .as_ref()
+                    .map(|pr| pr.delegated_by.as_str())
+                    .filter(|s| !s.is_empty());
+                if is_actor_revoked_for_reconcile(
+                    ws,
+                    combined_crls,
+                    &full_excised_actors,
+                    &env.header.author,
+                    now,
+                ) || principal_actor.is_some_and(|a| {
+                    is_actor_revoked_for_reconcile(ws, combined_crls, &full_excised_actors, a, now)
+                }) || delegator.is_some_and(|d| {
+                    is_actor_revoked_for_reconcile(ws, combined_crls, &full_excised_actors, d, now)
+                }) || env.cosignatures.iter().any(|c| {
+                    is_actor_revoked_for_reconcile(
+                        ws,
+                        combined_crls,
+                        &full_excised_actors,
+                        &c.payload.cosigner_id,
+                        now,
+                    )
+                }) {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: diverged change set '{}' involves a revoked or excised actor",
+                        env.change_set_id
+                    ));
+                }
+                let target_track = env.header.authorization_context.target_track.as_str();
+                if !candidate_tracks.tracks.contains_key(target_track) {
+                    return Err(format!(
+                        "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: diverged change set '{}' targets unknown track '{target_track}'",
+                        env.change_set_id
+                    ));
+                }
+                authorize_pulled_v2_entry_with_tracks(
+                    ws,
+                    candidate_tracks,
+                    &repo.graph,
+                    &rechained,
+                    keys,
+                    &entry_verified_certs,
+                    combined_crls,
+                    verified_excised,
+                )
+                .map_err(|e| format!("MIXED_RECONCILIATION_AUTHORIZATION_DENIED: {e}"))?;
+                let mut flow_graph = repo.graph.clone();
+                for member_patch in &patches {
+                    if let Err(violations) =
+                        ket_core::validate_patch_info_flow(&flow_graph, member_patch, None)
+                    {
+                        return Err(format!(
+                            "MIXED_RECONCILIATION_AUTHORIZATION_DENIED: {}",
+                            ket_core::format_info_flow_violations(&violations)
+                        ));
+                    }
+                    let step = apply_patch_set(&flow_graph, std::slice::from_ref(member_patch));
+                    if step.structural_conflicts.is_empty()
+                        && step.superpositions.is_empty()
+                        && step.causal_conflicts.is_empty()
+                    {
+                        flow_graph = step.graph;
+                    }
+                }
+            }
+            AuditLogEntry::V2Shredded(_) => unreachable!(),
+        }
+
+        check_reconciled_entry_conflicts_and_deps(
+            &rechained,
+            &patches,
+            repo,
+            verified_excised,
+            &remote_diverged_patch_ids,
+            &remote_diverged_written_nodes,
+            &remote_diverged_read_deps,
+        )?;
+
+        ket_lang::replay_frontier_batch_on_repo(&ws.registry, repo, &patches)
+            .map_err(|e| format!("MIXED_RECONCILIATION_CONFLICT: {e}"))?;
+
+        for (remote_pid, assumption) in &remote_diverged_held_assumptions {
+            if let Err((reason, _, _)) = repo.graph.check_assumption(assumption) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_CONFLICT: diverged local entry invalidated remote patch '{remote_pid}' assumption: {reason}"
+                ));
+            }
+        }
+        let tip_ids = repo.tip_patch_ids_at(&repo.frontier_id());
+        let new_stale: Vec<_> = repo
+            .graph
+            .collect_stale_assumption_conflicts(&tip_ids)
+            .into_iter()
+            .filter(|c| !pre_reconcile_stale_consumers.contains(&c.patch_id))
+            .collect();
+        if !new_stale.is_empty() {
+            return Err(format!(
+                "MIXED_RECONCILIATION_CONFLICT: diverged local entry introduced {} stale consumer assumption conflict(s): {}",
+                new_stale.len(),
+                new_stale[0].reason
+            ));
+        }
+
+        let target_track = rechained
+            .envelope()
+            .map(|env| env.header.authorization_context.target_track.as_str())
+            .or_else(|| {
+                patches
+                    .first()
+                    .and_then(|p| p.authorization.as_ref().map(|a| a.target_track.as_str()))
+            })
+            .unwrap_or(default_landing.as_str())
+            .to_string();
+        let relink_registry = &ws.registry;
+        for patch in &patches {
+            candidate_tracks.record_patch(patch.clone());
+            candidate_tracks
+                .land_in_track_with(&target_track, patch.clone(), |g, p| {
+                    let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                    relink_registry.relink_incremental(g, &touched).map(|_| ())
+                })
+                .map_err(|e| format!("MIXED_RECONCILIATION_CONFLICT: track '{target_track}' landing failed: {e}"))?;
+        }
+
+        if let Some(cs_id) = rechained.change_set_id() {
+            unique_change_sets.insert(cs_id.to_string());
+        }
+        for pid in rechained.patch_ids() {
+            unique_patches.insert(pid);
+        }
+        entries.push(rechained);
+        reconciled_count += 1;
+    }
+
+    if reconciled_count > 0 {
+        let full_integrity = verify_mixed_audit_log_integrity(
+            entries,
+            Some(expected_repo),
+            Some(keys),
+            Some(combined_issued_certs),
+            effective_format_activation,
+        );
+        if !full_integrity.ok {
+            return Err(format!(
+                "MIXED_RECONCILIATION_INTEGRITY_FAILED: {}",
+                full_integrity.errors.join("\n")
+            ));
+        }
+        if let Some(ver) = ws.run_custom_verifier_if_configured(
+            &repo.graph,
+            &repo.registered_witnesses.iter().cloned().collect::<Vec<_>>(),
+        ) {
+            if !ver.ok {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_VERIFICATION_FAILED: reconciled mixed history failed verification ({} type error(s), {} witness failure(s))",
+                    ver.type_errors.len(),
+                    ver.witness_results.iter().filter(|w| !w.passed).count()
+                ));
+            }
+        }
+    }
+
+    Ok(reconciled_count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pull_mixed_from_store_locked(
     ws: &mut KetWorkspaceServer,
@@ -5976,6 +6889,7 @@ fn pull_mixed_from_store_locked(
     remote_snapshot: &VerifiedRemoteSnapshot,
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     let inventory = &remote_snapshot.inventory;
     let crl = remote_snapshot.crl.as_ref();
@@ -5990,6 +6904,8 @@ fn pull_mixed_from_store_locked(
         inventory.version,
         inventory.format_activation.as_ref(),
     )?;
+
+    let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
 
     let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
     let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
@@ -6030,18 +6946,46 @@ fn pull_mixed_from_store_locked(
     if common_prefix_len == remote_len && local_len > remote_len && !has_new_excision {
         return Err("invalid or older remote checkpoint".into());
     }
-    if common_prefix_len < local_len {
+    let is_diverged = common_prefix_len < local_len;
+    if is_diverged && reconcile_mode == MixedReconcileMode::FailClosed {
         return Err(
-            "diverged mixed v1/v2 history reconciliation is not supported over implicit pull; push or reconcile explicitly"
+            "MIXED_HISTORY_DIVERGED: diverged mixed v1/v2 history reconciliation is not supported over implicit pull; push or reconcile explicitly (pass --reconcile)"
                 .into(),
         );
     }
+
+    let effective_format_activation: Option<FormatActivationRecord> =
+        match (ws.format_activation.as_ref(), inventory.format_activation.as_ref()) {
+            (Some(local_act), Some(remote_act)) => {
+                if local_act != remote_act {
+                    return Err(
+                        "CONFLICTING_FORMAT_ACTIVATION: local and remote have conflicting FormatActivationRecords; cannot reconcile diverged mixed history"
+                            .into(),
+                    );
+                }
+                if is_diverged && (local_act.payload.activation_log_index as usize) > common_prefix_len {
+                    return Err(
+                        "CONFLICTING_FORMAT_ACTIVATION: FormatActivationRecord is anchored after the divergence point"
+                            .into(),
+                    );
+                }
+                Some(remote_act.clone())
+            }
+            (None, Some(remote_act)) => Some(remote_act.clone()),
+            (Some(local_act), None) => Some(local_act.clone()),
+            (None, None) => None,
+        };
 
     let mut stats = Transfer {
         frontier: latest.frontier_id.clone(),
         ..Transfer::default()
     };
 
+    let local_diverged: Vec<AuditLogEntry> = if is_diverged {
+        local_entries[common_prefix_len..].to_vec()
+    } else {
+        Vec::new()
+    };
     let mut entries: Vec<AuditLogEntry> = local_entries.into_iter().take(common_prefix_len).collect();
     let mut unique_patches = BTreeSet::new();
     let mut unique_change_sets = BTreeSet::new();
@@ -6159,6 +7103,28 @@ fn pull_mixed_from_store_locked(
         inventory.validate_goals(&catalog, &verified_excised, keys, &genesis.merkle_root_hex)?;
     }
 
+    let mut goals_to_install = Vec::new();
+    for (id, g) in &inventory.goals {
+        if let Some(local) = ws.goals.get(id) {
+            if g.succeeds(local) {
+                goals_to_install.push(g.clone());
+            } else if !(is_diverged && local.succeeds(g)) {
+                return Err(format!("Divergent Goal {id}"));
+            }
+        } else {
+            goals_to_install.push(g.clone());
+        }
+    }
+
+    let mut candidate_tracks =
+        TrackManager::from_config(initial.clone(), &ws.effective_tracks_config())?;
+    if let Some(ref track_cfg) = inventory.tracks {
+        track_cfg.validate()?;
+        if !track_cfg.definitions.is_empty() {
+            candidate_tracks.apply_config(track_cfg)?;
+        }
+    }
+
     for entry in &entries[common_prefix_len..] {
         match entry {
             AuditLogEntry::V1(v1) => {
@@ -6213,6 +7179,7 @@ fn pull_mixed_from_store_locked(
             }
         }
     }
+    let mut remote_diverged_patches: Vec<CausalPatch> = Vec::new();
     let mut patch_iter = patch_stream.into_iter();
     let mut authorized_v2_indices = BTreeSet::new();
     for index in 1..=latest.frontier_index {
@@ -6222,7 +7189,8 @@ fn pull_mixed_from_store_locked(
             .get(&id)
             .filter(|tips| !tips.is_empty())
             .ok_or_else(|| format!("missing remote frontier {id}"))?;
-        if !has_new_excision
+        if !is_diverged
+            && !has_new_excision
             && index <= ws.repo.frontier_index
             && ws.repo.tip_patch_ids_at(&id) != *tips
         {
@@ -6237,12 +7205,20 @@ fn pull_mixed_from_store_locked(
             if entry_idx >= common_prefix_len {
                 match &entries[entry_idx] {
                     AuditLogEntry::V1(_) => {
-                        authorize_pulled_patch(ws, &repo.graph, &patch, keys, verified_certs)?;
+                        authorize_pulled_patch_with_tracks(
+                            ws,
+                            &candidate_tracks,
+                            &repo.graph,
+                            &patch,
+                            keys,
+                            verified_certs,
+                        )?;
                     }
                     AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => {
                         if authorized_v2_indices.insert(entry_idx) {
-                            authorize_pulled_v2_entry(
+                            authorize_pulled_v2_entry_with_tracks(
                                 ws,
+                                &candidate_tracks,
                                 &repo.graph,
                                 &entries[entry_idx],
                                 keys,
@@ -6253,6 +7229,7 @@ fn pull_mixed_from_store_locked(
                         }
                     }
                 }
+                remote_diverged_patches.push(patch.clone());
             }
             batch.push(patch);
         }
@@ -6260,6 +7237,92 @@ fn pull_mixed_from_store_locked(
     }
     if patch_iter.next().is_some() || graph != repo.graph {
         return Err("signed history does not reproduce checkpoint".into());
+    }
+
+    let remote_synced_frontier = repo.frontier_id();
+
+    for entry in &entries {
+        for patch in entry.causal_patches() {
+            candidate_tracks.record_patch(patch);
+        }
+    }
+    if inventory.track_heads.is_empty() {
+        let default_landing = ws.default_landing_track();
+        for entry in &entries {
+            let entry_track = entry
+                .envelope()
+                .map(|env| env.header.authorization_context.target_track.as_str());
+            for patch in entry.causal_patches() {
+                if !verified_excised.contains(&patch.id) {
+                    let target_track = entry_track
+                        .or_else(|| patch.authorization.as_ref().map(|a| a.target_track.as_str()))
+                        .filter(|name| candidate_tracks.tracks.contains_key(*name))
+                        .unwrap_or(default_landing.as_str())
+                        .to_string();
+                    let relink_registry = &ws.registry;
+                    candidate_tracks
+                        .land_in_track_with(&target_track, patch, |g, p| {
+                            let touched =
+                                ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                            relink_registry.relink_incremental(g, &touched).map(|_| ())
+                        })?;
+                }
+            }
+        }
+    } else {
+        let committed_ids: BTreeSet<String> = entries
+            .iter()
+            .flat_map(AuditLogEntry::patch_ids)
+            .collect();
+        for (track_name, head_ids) in &inventory.track_heads {
+            if !candidate_tracks.tracks.contains_key(track_name) {
+                return Err(format!(
+                    "Synced track_heads references unknown track '{track_name}'"
+                ));
+            }
+            for pid in head_ids {
+                if !committed_ids.contains(pid) || verified_excised.contains(pid) {
+                    return Err(format!(
+                        "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
+                    ));
+                }
+            }
+            let relink_registry = &ws.registry;
+            let _ = candidate_tracks.materialize_graph_with(head_ids, |g, p| {
+                let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                relink_registry.relink_incremental(g, &touched).map(|_| ())
+            })?;
+            if let Some(track_state) = candidate_tracks.tracks.get_mut(track_name) {
+                if track_state.patch_ids != *head_ids {
+                    track_state.patch_ids.clone_from(head_ids);
+                    track_state.frontier_index = head_ids.len();
+                }
+            }
+        }
+    }
+    if has_new_excision {
+        candidate_tracks.excise_patches(&verified_excised);
+    }
+
+    if is_diverged {
+        stats.reconciled_entries = reconcile_diverged_mixed_entries(
+            ws,
+            &expected_repo,
+            effective_format_activation.as_ref(),
+            local_diverged,
+            &mut entries,
+            &mut unique_patches,
+            &mut unique_change_sets,
+            &mut repo,
+            &mut candidate_tracks,
+            keys,
+            verified_certs,
+            &combined_issued_certs,
+            &combined_crls,
+            &verified_excised,
+            &inventory.excision_records,
+            &remote_diverged_patches,
+        )?;
     }
 
     let tip_ids = repo.tip_patch_ids_at(&repo.frontier_id());
@@ -6274,87 +7337,22 @@ fn pull_mixed_from_store_locked(
             None,
             None,
         )?;
-        ws.tracks.base_graph = initial.clone();
         ws.genesis_graph = initial;
     }
-    for (id, g) in &inventory.goals {
-        if ws.goals.get(id).is_some_and(|local| !g.succeeds(local)) {
-            return Err(format!("Divergent Goal {id}"));
-        }
-        ws.install_goal(g.clone());
+    for g in goals_to_install {
+        ws.install_goal(g);
     }
-    if let Some(ref track_cfg) = inventory.tracks {
-        track_cfg.validate()?;
-        if !track_cfg.definitions.is_empty() {
-            ws.tracks.apply_config(track_cfg)?;
-            ws.tracks_config = Some(ws.tracks.to_config());
-        }
+    candidate_tracks.proposals = std::mem::take(&mut ws.tracks.proposals);
+    if !candidate_tracks.proposals.is_empty() {
+        candidate_tracks.refresh_all_proposals();
     }
-    for entry in &entries[common_prefix_len..] {
-        for patch in entry.causal_patches() {
-            ws.tracks.record_patch(patch);
-        }
-    }
-    if inventory.track_heads.is_empty() {
-        let default_landing = ws.default_landing_track();
-        for entry in &entries[common_prefix_len..] {
-            let entry_track = entry
-                .envelope()
-                .map(|env| env.header.authorization_context.target_track.as_str());
-            for patch in entry.causal_patches() {
-                if !verified_excised.contains(&patch.id) {
-                    let target_track = entry_track
-                        .or_else(|| patch.authorization.as_ref().map(|a| a.target_track.as_str()))
-                        .filter(|name| ws.tracks.tracks.contains_key(*name))
-                        .unwrap_or(default_landing.as_str())
-                        .to_string();
-                    let relink_registry = &ws.registry;
-                    ws.tracks
-                        .land_in_track_with(&target_track, patch, |graph, p| {
-                            let touched =
-                                ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
-                            relink_registry
-                                .relink_incremental(graph, &touched)
-                                .map(|_| ())
-                        })?;
-                }
-            }
-        }
-    } else {
-        let committed_ids: BTreeSet<String> = entries
-            .iter()
-            .flat_map(AuditLogEntry::patch_ids)
-            .collect();
-        for (track_name, head_ids) in &inventory.track_heads {
-            if !ws.tracks.tracks.contains_key(track_name) {
-                return Err(format!(
-                    "Synced track_heads references unknown track '{track_name}'"
-                ));
-            }
-            for pid in head_ids {
-                if !committed_ids.contains(pid) || verified_excised.contains(pid) {
-                    return Err(format!(
-                        "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
-                    ));
-                }
-            }
-            let relink_registry = &ws.registry;
-            let _ = ws.tracks.materialize_graph_with(head_ids, |graph, p| {
-                let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
-                relink_registry
-                    .relink_incremental(graph, &touched)
-                    .map(|_| ())
-            })?;
-            if let Some(track_state) = ws.tracks.tracks.get_mut(track_name) {
-                if track_state.patch_ids != *head_ids {
-                    track_state.patch_ids.clone_from(head_ids);
-                    track_state.frontier_index = head_ids.len();
-                }
-            }
-        }
-        if !ws.tracks.proposals.is_empty() {
-            ws.tracks.refresh_all_proposals();
-        }
+    ws.tracks = candidate_tracks;
+    if inventory
+        .tracks
+        .as_ref()
+        .is_some_and(|cfg| !cfg.definitions.is_empty())
+    {
+        ws.tracks_config = Some(ws.tracks.to_config());
     }
 
     if has_new_excision {
@@ -6393,7 +7391,6 @@ fn pull_mixed_from_store_locked(
         }
         ws.excised_patch_ids.clone_from(&verified_excised);
         ws.excision_records.clone_from(&inventory.excision_records);
-        ws.tracks.excise_patches(&ws.excised_patch_ids);
     }
     for (id, cert) in verified_certs {
         ws.keys
@@ -6406,15 +7403,15 @@ fn pull_mixed_from_store_locked(
                 private_key_b64: None,
             });
     }
-    ws.install_synced_mixed_history(entries, inventory.format_activation.clone(), repo)?;
+    ws.releases = merged_releases;
+    ws.install_synced_mixed_history(entries, effective_format_activation, repo)?;
     ws.refresh_plugins()?;
-    let synced_frontier = Some(ws.repo.frontier_id());
     ws.record_remote_sync_anchor(
         remote_key,
         inventory.audit.clone(),
         inventory.excision_epoch,
         inventory.latest.clone(),
-        synced_frontier,
+        Some(remote_synced_frontier),
         Some(unix_now()),
         Some(inventory.version),
         inventory.format_activation.clone(),
@@ -6435,6 +7432,7 @@ fn pull_from_store_locked(
     keys: &KeyRegistry,
     verified_certs: &BTreeMap<String, ShortLivedCert>,
     signing_mode: &SyncSigningMode,
+    reconcile_mode: MixedReconcileMode,
 ) -> Result<Transfer> {
     let inventory = &remote_snapshot.inventory;
     let crl = remote_snapshot.crl.as_ref();
@@ -6453,6 +7451,7 @@ fn pull_from_store_locked(
     if inventory.version == 2
         || inventory.format_activation.is_some()
         || ws.has_v2_audit_entries()
+        || ws.format_activation.is_some()
     {
         return pull_mixed_from_store_locked(
             ws,
@@ -6461,6 +7460,7 @@ fn pull_from_store_locked(
             remote_snapshot,
             keys,
             verified_certs,
+            reconcile_mode,
         );
     }
     let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
