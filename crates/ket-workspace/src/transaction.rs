@@ -675,6 +675,8 @@ mod tests {
             pending: vec![],
             pending_certs: BTreeMap::new(),
             pending_cosigner_certs: BTreeMap::new(),
+            pending_change_sets: BTreeMap::new(),
+            superposition_change_sets: BTreeMap::new(),
             quarantined_patches: vec![],
             restrictions: crate::security::Restrictions::default(),
             superpositions: vec![],

@@ -278,6 +278,12 @@ pub(crate) fn compute_state_trust_anchor_mac(
     if state.format_activation.is_some() {
         canonical["formatActivation"] = serde_json::json!(&state.format_activation);
     }
+    if !state.pending_change_sets.is_empty() {
+        canonical["pendingChangeSets"] = serde_json::json!(&state.pending_change_sets);
+    }
+    if !state.superposition_change_sets.is_empty() {
+        canonical["superpositionChangeSets"] = serde_json::json!(&state.superposition_change_sets);
+    }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-state-v1:", &payload)
 }

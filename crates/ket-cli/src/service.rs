@@ -13,7 +13,9 @@ use ket_daemon::service_ipc::{
 };
 use ket_daemon::user_service::{
     connect_or_select_user_service, default_user_service_state_dir, ensure_private_state_dir,
-    redact_diagnostic_text, LandSubmitRequest, McpToolCallRequest, OP_LENS_LAND_SUBMIT, OP_MCP_TOOL_CALL,
+    redact_diagnostic_text, LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest,
+    LandSubmitRequest, McpToolCallRequest, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET,
+    OP_MCP_TOOL_CALL,
     evaluate_registration_health, probe_daemon_binary, process_rss_bytes, redact_service_log_text,
     refuse_symlink, resolve_bundled_daemon_binary, resolve_local_store_identity,
     transition_legacy_daemon, verify_daemon_compatibility, CallerSigner, DaemonBinaryMetadata,
@@ -3287,6 +3289,125 @@ where
     }
 }
 
+/// Submit a client-signed `ket-change-set-v1` lens change set through the per-user service
+/// using a durable `operationId`, reconciling via `/v1/receipts/reconcile` on interrupted
+/// transport instead of blindly resubmitting (`#391`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_change_set_land_with_recovery(
+    client: &UserServiceClient,
+    store: &CanonicalStoreIdentity,
+    caller_signer: &CallerSigner,
+    request_id: &str,
+    req: &LandChangeSetSubmitRequest,
+) -> Result<(LandChangeSetOutcomeResponse, bool), String> {
+    let clock = SystemClock::new();
+    match client.land_change_set_with_options(
+        store,
+        caller_signer,
+        request_id.to_owned(),
+        req,
+        &clock,
+    ) {
+        Ok(resp) => Ok((resp, false)),
+        Err(err)
+            if matches!(
+                err.code,
+                WorkspaceErrorCode::ServiceUnavailable | WorkspaceErrorCode::StaleState
+            ) =>
+        {
+            let reconnected = match connect_service_for_signer(caller_signer, None) {
+                Ok(c) => c,
+                Err(rec_err) => {
+                    return Err(uncertain_operation_error(
+                        OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                        request_id,
+                        &format!("failed to reconnect for receipt reconciliation: {rec_err}"),
+                        &err,
+                    ));
+                }
+            };
+            let payload = serde_json::to_value(req).map_err(|e| e.to_string())?;
+            let expected_digest = Some(req.signed_change_set.envelope.change_set_id.clone());
+            let outcome = match reconnected.reconcile_mutation(
+                store,
+                caller_signer,
+                request_id,
+                OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                &payload,
+                expected_digest,
+                &clock,
+            ) {
+                Ok(outcome) => outcome,
+                Err(rec_err) => {
+                    return Err(uncertain_operation_error(
+                        OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                        request_id,
+                        &format!("receipt reconciliation failed: {}", rec_err.message),
+                        &err,
+                    ));
+                }
+            };
+            match outcome {
+                ReconciliationOutcome::AlreadyCompleted { receipt, .. } => {
+                    if receipt.request_id != request_id {
+                        return Err(uncertain_operation_error(
+                            OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                            request_id,
+                            "reconciled receipt requestId does not match bound operationId",
+                            &err,
+                        ));
+                    }
+                    if let Some(ref val) = receipt.outcome_json {
+                        if let Ok(mut parsed) =
+                            serde_json::from_value::<LandChangeSetOutcomeResponse>(val.clone())
+                        {
+                            parsed.reconciled = true;
+                            return Ok((parsed, true));
+                        }
+                    }
+                    Err(uncertain_operation_error(
+                        OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                        request_id,
+                        "reconciled receipt lacks a decoded change-set outcome",
+                        &err,
+                    ))
+                }
+                ReconciliationOutcome::StillInFlight { .. } => Err(uncertain_operation_error(
+                    OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                    request_id,
+                    "change-set landing mutation is still in flight in the active service epoch",
+                    &err,
+                )),
+                ReconciliationOutcome::SafeToRetry { reason, .. } => {
+                    Err(uncertain_operation_error(
+                        OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                        request_id,
+                        &format!(
+                            "reconciliation confirmed change-set landing did not commit ({reason}); safe to retry explicitly with the same operationId"
+                        ),
+                        &err,
+                    ))
+                }
+                ReconciliationOutcome::Conflict {
+                    existing_patch_id,
+                    reason,
+                    ..
+                } => Err(cli_contract::map_workspace_err(
+                    WorkspaceError::conflict(format!(
+                        "Reconciliation conflict for lens.land.submit_change_set (operationId={request_id}): {reason}"
+                    ))
+                    .with_details(json!({
+                        "operation": OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                        "operationId": request_id,
+                        "existingPatchId": existing_patch_id,
+                    })),
+                )),
+            }
+        }
+        Err(err) => Err(cli_contract::map_workspace_err(err)),
+    }
+}
+
 fn run_logs(state_dir_override: Option<&Path>, max_lines: Option<usize>) -> Result<(), String> {
     let state_dir = resolve_state_dir(state_dir_override)?;
     let log_path = state_dir.join(SERVICE_LOG_FILE);
@@ -4272,6 +4393,7 @@ mod tests {
                     target_track: None,
                     operation_id: Some(op_id.clone()),
                     fresh: false,
+                    cert: None,
                 },
                 &clock,
             )

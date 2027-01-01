@@ -575,14 +575,16 @@ impl DurableReceiptStore {
                 frontier,
                 log_index,
                 patch_digest_sha512,
+                change_set_id,
+                member_patch_ids,
             } => {
                 let status = MutationReceiptStatus::Committed {
                     patch_id: Some(patch_id),
-                    frontier,
+                    frontier: frontier.clone(),
                     log_index: Some(log_index),
-                    patch_digest_sha512,
+                    patch_digest_sha512: change_set_id.clone().or(patch_digest_sha512),
                 };
-                let promoted = promote_receipt(
+                let mut promoted = promote_receipt(
                     existing,
                     key,
                     active_service_id,
@@ -590,6 +592,17 @@ impl DurableReceiptStore {
                     now,
                     status,
                 );
+                if promoted.outcome_json.is_none() {
+                    if let Some(ref cs_id) = change_set_id {
+                        promoted.outcome_json = synthesize_reconciled_change_set_outcome(
+                            workspace,
+                            &key.operation,
+                            cs_id,
+                            &member_patch_ids,
+                            &frontier,
+                        );
+                    }
+                }
                 self.save_unlocked(&promoted)?;
                 Ok(BeginMutationDecision::AlreadyCompleted {
                     receipt: promoted,
@@ -851,14 +864,16 @@ impl DurableReceiptStore {
                 frontier,
                 log_index,
                 patch_digest_sha512,
+                change_set_id,
+                member_patch_ids,
             } => {
                 let status = MutationReceiptStatus::Committed {
                     patch_id: Some(patch_id),
-                    frontier,
+                    frontier: frontier.clone(),
                     log_index: Some(log_index),
-                    patch_digest_sha512,
+                    patch_digest_sha512: change_set_id.clone().or(patch_digest_sha512),
                 };
-                let promoted = promote_receipt(
+                let mut promoted = promote_receipt(
                     existing,
                     key,
                     active_service_id,
@@ -866,6 +881,17 @@ impl DurableReceiptStore {
                     now,
                     status,
                 );
+                if promoted.outcome_json.is_none() {
+                    if let Some(ref cs_id) = change_set_id {
+                        promoted.outcome_json = synthesize_reconciled_change_set_outcome(
+                            workspace,
+                            &key.operation,
+                            cs_id,
+                            &member_patch_ids,
+                            &frontier,
+                        );
+                    }
+                }
                 self.save_unlocked(&promoted)?;
                 Ok(ReconciliationOutcome::AlreadyCompleted {
                     receipt: promoted,
@@ -982,6 +1008,70 @@ fn extract_patch_id(status: &MutationReceiptStatus) -> Option<PatchId> {
         | MutationReceiptStatus::Quarantined { patch_id, .. } => Some(patch_id.clone()),
         MutationReceiptStatus::InFlight | MutationReceiptStatus::Failed { .. } => None,
     }
+}
+
+fn synthesize_reconciled_change_set_outcome(
+    workspace: &KetWorkspaceServer,
+    operation: &str,
+    change_set_id: &str,
+    member_patch_ids: &[PatchId],
+    frontier: &str,
+) -> Option<Value> {
+    let mut finality = std::collections::BTreeMap::new();
+    for pid in member_patch_ids {
+        if let Some(rec) = workspace.finality.records.get(pid) {
+            finality.insert(pid.clone(), rec.clone());
+        }
+    }
+    let goal_id = workspace
+        .lookup_change_set(change_set_id)
+        .ok()
+        .flatten()
+        .and_then(|e| e.envelope().and_then(|env| env.header.goal_id.clone()));
+    if operation == crate::user_service::OP_LENS_LAND_SUBMIT_CHANGE_SET {
+        let outcomes: Vec<crate::workspace::LensPatchOutcome> = member_patch_ids
+            .iter()
+            .map(|pid| crate::workspace::LensPatchOutcome::Landed {
+                patch_id: pid.clone(),
+                frontier: frontier.to_owned(),
+            })
+            .collect();
+        let resp = crate::user_service::LandChangeSetOutcomeResponse {
+            ok: true,
+            status: crate::workspace::LensLandStatus::Landed,
+            change_set_id: change_set_id.to_owned(),
+            member_patch_ids: member_patch_ids.to_vec(),
+            goal_id,
+            frontier: frontier.to_owned(),
+            finality,
+            outcomes,
+            superpositions: Vec::new(),
+            causal_conflicts: Vec::new(),
+            structural_conflicts: Vec::new(),
+            verification_failures: Vec::new(),
+            contention: None,
+            evidence: None,
+            reconciled: true,
+            attempts: 1,
+        };
+        return serde_json::to_value(resp).ok();
+    }
+    let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+    let primary_finality = finality.get(&primary_patch_id).cloned();
+    Some(json!({
+        "ok": true,
+        "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+        "changeSetId": change_set_id,
+        "memberPatchIds": member_patch_ids,
+        "patchId": primary_patch_id,
+        "goalId": goal_id,
+        "status": "collapsed",
+        "frontier": frontier,
+        "finality": primary_finality,
+        "memberFinality": finality,
+        "reconciled": true,
+        "reconciledFrom": "authoritative_log",
+    }))
 }
 
 fn promote_receipt(

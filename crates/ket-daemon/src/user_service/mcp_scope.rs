@@ -1051,13 +1051,35 @@ pub(crate) fn enforce_mcp_tool_scope_on_workspace(
                 .map_or_else(|| ws.default_landing_track(), str::to_owned);
             check_track_scope(actor_id, cert_scope, &target_track)?;
             if obj.get("reconcileOnly").and_then(Value::as_bool) != Some(true) {
-                enforce_edit_or_batch_scope(ws, actor_id, policy, cert_scope, obj, tool)?;
+                if let Some(raw_signed) = obj.get("signedChangeSet").filter(|v| !v.is_null()) {
+                    enforce_signed_change_set_scope(
+                        ws,
+                        actor_id,
+                        policy,
+                        cert_scope,
+                        raw_signed,
+                        tool,
+                    )?;
+                } else {
+                    enforce_edit_or_batch_scope(ws, actor_id, policy, cert_scope, obj, tool)?;
+                }
             }
         }
         "ket_resolve" | "ket_resolve_superposition" => {
             ensure_non_empty_write_scope(actor_id, policy, cert_scope)?;
             if obj.get("reconcileOnly").and_then(Value::as_bool) != Some(true) {
-                check_edit_target_object(ws, actor_id, policy, cert_scope, obj, tool, true)?;
+                if let Some(raw_signed) = obj.get("signedChangeSet").filter(|v| !v.is_null()) {
+                    enforce_signed_change_set_scope(
+                        ws,
+                        actor_id,
+                        policy,
+                        cert_scope,
+                        raw_signed,
+                        tool,
+                    )?;
+                } else {
+                    check_edit_target_object(ws, actor_id, policy, cert_scope, obj, tool, true)?;
+                }
             }
         }
         "ket_migration_status" => {
@@ -1223,6 +1245,45 @@ pub(crate) fn enforce_mcp_tool_scope_on_workspace(
         },
     }
 
+    Ok(())
+}
+
+fn enforce_signed_change_set_scope(
+    ws: &KetWorkspaceServer,
+    actor_id: &str,
+    policy: &CapabilityPolicy,
+    cert_scope: Option<&CertScope>,
+    raw_signed: &Value,
+    tool: &str,
+) -> WorkspaceResult<()> {
+    ensure_non_empty_write_scope(actor_id, policy, cert_scope)?;
+    let signed: ket_crypto::change_set::SignedChangeSet =
+        serde_json::from_value(raw_signed.clone()).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!(
+                "MCP tool '{tool}' field 'signedChangeSet' is invalid: {e}"
+            ))
+        })?;
+    check_track_scope(
+        actor_id,
+        cert_scope,
+        &signed.envelope.header.authorization_context.target_track,
+    )?;
+    for member in &signed.members {
+        for op in &member.mutates {
+            if let ket_core::GraphOp::AddNode { node } = op {
+                check_node_write_scope(actor_id, policy, cert_scope, node)?;
+            } else {
+                let target_id = op.target_node_id();
+                if let Some(node) = ws.repo.graph.get_node(target_id) {
+                    check_node_write_scope(actor_id, policy, cert_scope, node)?;
+                } else {
+                    check_symbol_or_node_ref_scope(
+                        ws, actor_id, policy, cert_scope, target_id, true,
+                    )?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
