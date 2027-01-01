@@ -286,7 +286,6 @@ fn default_write_gate_remains_disabled_and_settled_publication_required_before_s
         .unwrap_err();
     assert_eq!(err.code, ChangeSetErrorCode::WriteGated);
 
-    // Unsettled pending patch blocks push and offline export (#403).
     let mut pending_patch = CausalPatch {
         metadata: BTreeMap::new(),
         id: "p_unsettled_pending".into(),
@@ -328,7 +327,6 @@ fn default_write_gate_remains_disabled_and_settled_publication_required_before_s
     .unwrap_err();
     assert!(export_err.contains("settled history"), "{export_err}");
 
-    // Clear pending patch but mark a tentative finality record -> still blocked (#403)!
     ws.repo.pending_patches.clear();
     ws.finality
         .records
@@ -348,7 +346,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
     let pub_id = find_node(&ws, "public_api", "public_greet");
     let bill_id = find_node(&ws, "billing_secret", "internal_billing_secret");
 
-    // 1. Legacy v1 patch before format activation.
     let v1_pid = ws
         .land_ops_patch_with_signer(
             "alice",
@@ -368,7 +365,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
         .unwrap();
     assert!(!v1_pid.is_empty());
 
-    // 2. Signed FormatActivationRecord + multi-patch v2 change set with co-sign.
     activate_v2(&mut ws, &alice);
     let base_f = ws.repo.frontier_id();
     let m0 = make_member(
@@ -401,16 +397,13 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
     );
     publish_cs(&mut ws, &cs);
 
-    // 3. Push mixed v1+v2 history to filesystem remote (uses ket-sync-v2:).
     let remote_dir = dir.path().join("remote.ket");
     let pushed = remote::push(&ws, &remote_dir).unwrap();
     assert_eq!(pushed.new_entries, 2);
 
-    // Duplicate push is idempotent.
     let pushed_dup = remote::push(&ws, &remote_dir).unwrap();
     assert_eq!(pushed_dup.new_entries, 0);
 
-    // Verify HEAD on disk uses protocol version 2 with FormatActivationRecord.
     let head: SyncHead = serde_json::from_slice(&fs::read(remote_dir.join("HEAD")).unwrap()).unwrap();
     let inv_path = remote_dir
         .join("objects")
@@ -420,7 +413,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
     assert_eq!(inv.version, 2);
     assert!(inv.format_activation.is_some());
 
-    // 4. Pull into a fresh replica and verify mixed integrity + inclusion proofs + checkout.
     let replica_dir = dir.path().join("replica");
     fs::create_dir_all(&replica_dir).unwrap();
     let mut replica = KetWorkspaceServer::new(&replica_dir, None, McpProfile::Full).unwrap();
@@ -453,12 +445,9 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
     );
     assert!(report.ok, "mixed integrity errors: {:?}", report.errors);
 
-    // Duplicate pull is idempotent.
     let pulled_dup = remote::pull(&mut replica, &remote_dir).unwrap();
     assert_eq!(pulled_dup.new_entries, 0);
 
-    // 5. Interrupted transfer: delete one remote audit object before pulling into replica2 ->
-    // fails closed and leaves replica2 completely untouched, then recovers when restored.
     let target_obj_hash = inv.audit[1].clone();
     let target_obj_path = remote_dir
         .join("objects")
@@ -494,7 +483,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
     assert_eq!(retry_replica.audit_entry_count(), 0);
     assert_eq!(retry_replica.repo.frontier_id(), "F0");
 
-    // Restore object -> retry succeeds cleanly.
     fs::write(&target_obj_path, &saved_obj).unwrap();
     let recovered = remote::pull(&mut retry_replica, &remote_dir).unwrap();
     assert_eq!(recovered.new_entries, 2);
@@ -503,7 +491,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
         ws.repo.graph.merkle_root_hex()
     );
 
-    // 6. Protocol downgrade & unsupported version rejection on anchored replica:
     let mut downgraded_inv = inv.clone();
     downgraded_inv.version = 1;
     downgraded_inv.format_activation = None;
@@ -530,7 +517,6 @@ fn mixed_v1_v2_filesystem_sync_preserves_envelopes_and_blocks_downgrade_and_inte
         "expected downgrade rejection, got: {dg_err}"
     );
 
-    // Unsupported version 99 fails closed.
     let mut bad_ver_inv = inv;
     bad_ver_inv.version = 99;
     let bv_bytes = serde_json::to_vec(&bad_ver_inv).unwrap();
@@ -561,7 +547,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
     let (dir, _src, _home, mut ws, alice, _bob, _reader) = setup_multi_module_workspace();
     let alice_enc = ActorEncryptionKeyPair::generate_bound(&alice).unwrap();
 
-    // Mark proprietary_algo BodyOnly, add a Secret node, and add an OpaqueScope node.
     ws.set_module_confidentiality(
         "code/proprietary",
         "proprietary_algo",
@@ -651,7 +636,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
         "def internal_billing_secret():\n    return 888888\n",
         false,
     );
-    // Clean shared header (no restricted sibling name/path/symbol/patchId!).
     let cs_clean = build_signed_cs_with_parents(
         &ws,
         &alice,
@@ -666,7 +650,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
     let remote_dir = dir.path().join("remote.ket");
     remote::push(&ws, &remote_dir).unwrap();
 
-    // Restricted reader pulls partial view from filesystem remote.
     let (resp, verified) = pull_partial_fs(
         &ws,
         &remote_dir,
@@ -683,7 +666,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
     assert!(verified.history_status.omitted_members_restricted >= 1);
     assert!(verified.history_status.contract_stub_nodes >= 1);
 
-    // Zero leakage check across the entire serialized wire response and materialized partial clone!
     let raw_resp = serde_json::to_string(&resp).unwrap();
     for forbidden in [
         "p_restricted_billing_1",
@@ -704,7 +686,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
     }
     assert!(raw_resp.contains("p_pub_visible_1"));
 
-    // Materialize partial clone and verify duplicate delivery is idempotent.
     let partial_clone_dir = dir.path().join("partial-clone");
     let materialized1 = materialize_partial_clone(&partial_clone_dir, &verified).unwrap();
     assert!(!materialized1.history_status.complete_history);
@@ -712,7 +693,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
     assert!(materialized2.duplicate_entries_ignored >= 1);
     assert_eq!(materialized1.verified_entries, materialized2.verified_entries);
 
-    // Strict disclosure policy forbidding shared header disclosure fails closed!
     let strict_err = pull_partial_fs(
         &ws,
         &remote_dir,
@@ -730,8 +710,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
         "expected fail-closed policy rejection, got: {strict_err}"
     );
 
-    // Now publish a mixed change set whose shared header.intent leaks a restricted sibling name ->
-    // header privacy hygiene MUST fail closed rather than stripping or forging the header!
     let base_f2 = ws.repo.frontier_id();
     let m_pub2 = make_member(
         "p_pub_visible_2",
@@ -778,7 +756,6 @@ fn partial_fs_sync_and_clone_enforces_visibility_header_hygiene_and_zero_leakage
         "expected header hygiene rejection, got: {leak_err}"
     );
 
-    // Also test header.metadata leaking a restricted sibling module/patchId -> fails closed!
     let mut leaky_meta = BTreeMap::new();
     leaky_meta.insert("audit.note".into(), "touched billing_secret".into());
     let base_f3 = ws.repo.frontier_id();
@@ -839,7 +816,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     let (dir, _src, _home, mut src_ws, alice, bob, _reader) = setup_multi_module_workspace();
     activate_v2(&mut src_ws, &alice);
 
-    // Clone clean genesis workspace as the independent target workspace where subsets will be tested.
     let target_src = dir.path().join("target");
     fs::create_dir_all(&target_src).unwrap();
     fs::write(
@@ -874,8 +850,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     let bill_id = find_node(&src_ws, "billing_secret", "internal_billing_secret");
     let base_f = src_ws.repo.frontier_id();
 
-    // Change set with 2 members: m0 (independent public_api) and m1 (billing_secret),
-    // PLUS a 3rd member m2 that causally depends on m1 (parent = p_sub_m1).
     let m0 = make_member(
         "p_sub_m0",
         "alice",
@@ -932,7 +906,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
         unavoidable_disclosures: ket_workspace::remote::change_set::UnavoidableDisclosureManifest::for_partial(2),
     };
 
-    // 1. Membership proof alone MUST NOT authorize applying a strict subset!
     let err_no_auth = apply_verified_change_set_entry_with_gate(
         &mut target_ws,
         ChangeSetWriteGate::with_writes_enabled(true),
@@ -944,7 +917,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     assert_eq!(err_no_auth.code, ChangeSetErrorCode::AtomicLandingIncomplete);
     assert_eq!(target_ws.repo.frontier_id(), "F0");
 
-    // 2. Self-approval by author fails separation of duties!
     let sel_m0 = ProposalSelection {
         members: vec![ProposalSelectionMember {
             change_set_id: cs.envelope.change_set_id.clone(),
@@ -996,7 +968,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     assert_eq!(err_self.code, ChangeSetErrorCode::SelfCosignForbidden);
     assert_eq!(target_ws.repo.frontier_id(), "F0");
 
-    // 3. Independent approval for m2_dep WITHOUT its causal parent m1 fails dependency closure!
     let partial_m2_missing_dep = PartialSyncEntry::V2Partial {
         index: 0,
         prev_hash: "0".repeat(128),
@@ -1065,8 +1036,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     );
     assert_eq!(target_ws.repo.frontier_id(), "F0");
 
-    // 4a. Missing tombstone evidence for a 3-member strict subset MUST fail closed and NEVER
-    //     publish unaudited state or increment patch_counter!
     let bob_approval_m0 = sign_proposal_approval_v3(
         &bob,
         ProposalApprovalV3Payload {
@@ -1109,7 +1078,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     assert_eq!(target_ws.repo.frontier_id(), "F0");
     assert_eq!(target_ws.audit_entry_count(), 0);
 
-    // 4b. Tampered leaf-hash tombstones MUST fail closed without publishing unaudited state!
     let tomb_m1 = ExcisedLeafTombstone {
         index: 1,
         leaf_hash_sha512: hex::encode(merkle_leaf_hash(
@@ -1154,8 +1122,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
     assert_eq!(target_ws.repo.frontier_id(), "F0");
     assert_eq!(target_ws.audit_entry_count(), 0);
 
-    // 4c. Complete authentic leaf tombstones + independent Bob approval SUCCEEDS atomically
-    //     and preserves verified shredded history across workspace reopen!
     let mut partial_m0_verified = partial_m0;
     if let PartialSyncEntry::V2Partial {
         ref mut tombstones, ..
@@ -1186,7 +1152,6 @@ fn membership_does_not_authorize_subset_application_and_enforces_closure_and_ato
         .body
         .contains("subset_m0"));
 
-    // Reopen workspace from disk and verify authenticated subset history survives intact!
     drop(target_ws);
     let reopened = KetWorkspaceServer::new(&target_src, None, McpProfile::Full).unwrap();
     assert_eq!(reopened.repo.frontier_id(), "F1");
@@ -1257,7 +1222,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         (target_src, ws)
     };
 
-    // Build a 2-member change set where slot 0 is public_api and slot 1 is billing_secret.
     let build_subset_fixture = |ws: &KetWorkspaceServer, tag: &str| {
         let base_f = ws.repo.frontier_id();
         let m0 = make_member(
@@ -1354,9 +1318,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         (cs, partial, auth)
     };
 
-    // Case A: Multi-writer revocation — writer_b revokes approver `bob` on disk AFTER writer_a
-    // opened and candidate/approval were prepared. writer_a's resident memory still sees bob as
-    // active, so only lock-first refresh catches the revocation!
     {
         let (target_src, mut writer_a) = make_target("multi_rev");
         let (_cs, partial, auth) = build_subset_fixture(&writer_a, "rev");
@@ -1369,7 +1330,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         writer_b.persist_all().unwrap();
         drop(writer_b);
 
-        // Resident writer_a STILL has empty revoked_actors before calling apply!
         assert!(!writer_a.access.revoked_actors.contains_key("bob"));
         let err = apply_verified_change_set_entry_with_gate(
             &mut writer_a,
@@ -1387,8 +1347,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         assert_eq!(writer_a.audit_entry_count(), 0);
     }
 
-    // Case B: Multi-writer stale candidate — writer_b advances the workspace to F1 on disk
-    // AFTER writer_a opened and approval was pinned to F0. lock_current refresh MUST reject!
     {
         let (target_src, mut writer_a) = make_target("multi_stale");
         let (_cs, partial, auth) = build_subset_fixture(&writer_a, "stale");
@@ -1416,7 +1374,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         assert_eq!(writer_b.repo.frontier_id(), "F1");
         drop(writer_b);
 
-        // Resident writer_a STILL sees F0 before calling apply!
         assert_eq!(writer_a.repo.frontier_id(), "F0");
         let err = apply_verified_change_set_entry_with_gate(
             &mut writer_a,
@@ -1459,9 +1416,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         assert!(!target_src.join(".ket/log.klog").exists());
     }
 
-    // Case C: Mid-commit persistence failure rollback — force publish_locked() to fail AFTER
-    // tracks.land_in_track_with and install_synced_mixed_history (KETL2 write) run, and assert
-    // BOTH resident state and on-disk log.klog are completely restored!
     {
         let (target_src, mut rb_ws) = make_target("mid_commit_rollback");
         let (cs, partial, auth) = build_subset_fixture(&rb_ws, "rb");
@@ -1470,14 +1424,11 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         let pack_path = ket_dir.join("log.klog");
         assert!(!pack_path.exists());
 
-        // Creating a directory at `.ket/state.json.tmp` or obstructing `.ket/checkpoints`
-        // causes persist_checkpoint() inside publish_locked() to fail AFTER install_synced_mixed_history!
         let cp_dir = ket_dir.join("checkpoints");
         let cp_backup = ket_dir.join("checkpoints.bak");
         if cp_dir.exists() {
             fs::rename(&cp_dir, &cp_backup).unwrap();
         }
-        // Place a regular file where `.ket/checkpoints` directory must be created/written.
         fs::write(&cp_dir, b"obstruct-checkpoints").unwrap();
 
         let err = apply_verified_change_set_entry_with_gate(
@@ -1493,7 +1444,6 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         .unwrap_err();
         assert_eq!(err.code, ChangeSetErrorCode::ConstraintViolation);
 
-        // Resident state MUST be 100% restored to pre-commit values!
         assert_eq!(rb_ws.repo.frontier_id(), "F0");
         assert_eq!(rb_ws.repo.graph.merkle_root_hex(), pre_root);
         assert_eq!(rb_ws.audit_entry_count(), 0);
@@ -1502,10 +1452,8 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
             .lookup_change_set(&cs.envelope.change_set_id)
             .unwrap()
             .is_none());
-        // Auxiliary KETL2 file written mid-commit MUST also be rolled back!
         assert!(!pack_path.exists());
 
-        // Restore checkpoints directory, verify clean reopen at F0, and confirm retry succeeds!
         fs::remove_file(&cp_dir).unwrap();
         if cp_backup.exists() {
             fs::rename(&cp_backup, &cp_dir).unwrap();
@@ -1541,7 +1489,6 @@ fn header_privacy_hygiene_blocks_short_tokens_persistent_invariants_and_never_le
         "def public_greet():\n    return 'hello'\n",
     )
     .unwrap();
-    // Short restricted module `db` with short symbols `k1` (2 chars) and `x` (1 char).
     fs::write(
         src.join("db.py"),
         "def k1():\n    return 77\n\ndef x():\n    return 88\n",
@@ -1662,13 +1609,9 @@ fn header_privacy_hygiene_blocks_short_tokens_persistent_invariants_and_never_le
         )
     };
 
-    // 1. Clean neutral header succeeds (no false positives on unrelated words).
     let clean = make_custom_entry("Routine public service update", None, BTreeMap::new(), None, None, vec![]);
     assert!(run_filter(&clean).is_ok());
 
-    // 2. Short tokens (`db`, CamelCase `updateDb`, `k1`, 1-char `x`) in intent/goalId/metadata,
-    //    persistentInvariants, principal.sessionId, and authorizationContext.targetTrack
-    //    MUST fail closed and NEVER echo the restricted token in the returned error!
     let k1_node_leaks = [k1_id.as_str(), "k1", "db"];
     let leaky_cases: Vec<(&str, ket_crypto::change_set::AuditLogEntry, &[&str])> = vec![
         (
@@ -1811,7 +1754,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     let pub_id = find_node(&ws, "public_api", "public_greet");
     let bill_id = find_node(&ws, "billing_secret", "internal_billing_secret");
 
-    // 1. Land multi-member change set + selective revert change set (ket.revertOf metadata).
     let base_f1 = ws.repo.frontier_id();
     let m0 = make_member(
         "p_off_pub_1",
@@ -1843,7 +1785,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     );
     publish_cs(&mut ws, &cs1);
 
-    // Selective revert of p_off_pub_1 leaving p_off_bill_1 active, preserving ket.revertOf metadata!
     let base_f2 = ws.repo.frontier_id();
     let mut rev_meta = BTreeMap::new();
     rev_meta.insert("ket.revertOf".into(), m0.patch_id.clone());
@@ -1876,8 +1817,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     );
     publish_cs(&mut ws, &cs_rev);
 
-    // Add a signed ExcisionSyncRecord for a compromised actor "mallory" (no patches by mallory yet
-    // -> empty excised set still tests signed excision preservation across offline bundles!).
     let mallory = ActorKeyPair::generate("mallory").unwrap();
     ws.keys
         .register_public_key("mallory", &mallory.public_key_b64);
@@ -1934,7 +1873,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
         .collect();
     let repo_binding = ws.repository_binding().unwrap();
 
-    // Happy path offline verification.
     let verified = verify_offline_change_set_bundle_bytes(
         &read_back,
         &repo_binding,
@@ -1950,7 +1888,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     .unwrap();
     assert_eq!(verified.verified_entries.len(), 2);
     assert_eq!(verified.excision_records.len(), 1);
-    // Revert metadata preserved intact!
     assert!(verified.verified_entries[1]
         .envelope()
         .unwrap()
@@ -1958,7 +1895,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
         .metadata
         .contains_key("ket.revertOf"));
 
-    // Negative 1: Tampered Merkle inclusion proof sibling side fails closed.
     let mut bad_proof_bundle = bundle.clone();
     if let PartialSyncEntry::V2Partial {
         ref mut retained_members,
@@ -1995,7 +1931,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
         "{proof_err}"
     );
 
-    // Negative 2: Non-canonical JSON (pretty-printed) fails closed.
     let pretty_bytes = serde_json::to_vec_pretty(&bundle).unwrap();
     let nc_err = verify_offline_change_set_bundle_bytes(
         &pretty_bytes,
@@ -2012,7 +1947,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     .unwrap_err();
     assert!(nc_err.contains("NON_CANONICAL_ENCODING"), "{nc_err}");
 
-    // Negative 3: Truncated bundle (interrupted offline transfer) fails closed.
     let trunc_err = verify_offline_change_set_bundle_bytes(
         &read_back[..read_back.len() / 2],
         &repo_binding,
@@ -2028,7 +1962,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     .unwrap_err();
     assert!(!trunc_err.is_empty());
 
-    // Negative 4: Unsupported protocolVersion (99) fails closed.
     let mut bad_ver = bundle.clone();
     bad_ver.body.protocol_version = 99;
     let bad_ver_bytes = jcs_encode(&bad_ver).unwrap();
@@ -2047,7 +1980,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     .unwrap_err();
     assert!(ver_err.contains("UNSUPPORTED_PROTOCOL_VERSION"), "{ver_err}");
 
-    // Negative 5: Revoked author/exporter via CRL fails closed on offline replay!
     let crl = sign_crl(
         &ca,
         SignedCrl {
@@ -2083,7 +2015,6 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
     .unwrap_err();
     assert!(rev_err.contains("revoked"), "{rev_err}");
 
-    // Negative 6: Stale/expired certificate bound to envelope fails closed!
     let expired_cert = sign_cert(
         &ca,
         ShortLivedCert {
@@ -2141,7 +2072,6 @@ fn full_vs_partial_authorized_state_parity_and_388_proof_overhead_sweep() {
     let pub_id = find_node(&ws, "public_api", "public_greet");
     let bill_id = find_node(&ws, "billing_secret", "internal_billing_secret");
 
-    // Create a multi-patch change set, sync full & partial, and assert exact authorized parity.
     let base_f = ws.repo.frontier_id();
     let m0 = make_member(
         "p_par_pub",
@@ -2169,7 +2099,6 @@ fn full_vs_partial_authorized_state_parity_and_388_proof_overhead_sweep() {
     let remote_dir = dir.path().join("remote.ket");
     remote::push(&ws, &remote_dir).unwrap();
 
-    // Full replica
     let full_dir = dir.path().join("full-replica");
     fs::create_dir_all(&full_dir).unwrap();
     let mut full_ws = KetWorkspaceServer::new(&full_dir, None, McpProfile::Full).unwrap();
@@ -2183,7 +2112,6 @@ fn full_vs_partial_authorized_state_parity_and_388_proof_overhead_sweep() {
         .insert("alice".into(), CapabilityPolicy::operator_full());
     remote::pull(&mut full_ws, &remote_dir).unwrap();
 
-    // Partial replica for reader (only public_api + proprietary_algo)
     let (_resp, partial_state) = pull_partial_fs(
         &ws,
         &remote_dir,
@@ -2212,7 +2140,6 @@ fn full_vs_partial_authorized_state_parity_and_388_proof_overhead_sweep() {
     assert_eq!(parity.authorized_patch_count, 1);
     assert_eq!(parity.verified_envelope_count, 1);
 
-    // Deterministic #388 proof overhead sweep across N = 1, 5, 10, 20, 100 members (1 visible).
     for n in [1usize, 5, 10, 20, 100] {
         let mut members = Vec::with_capacity(n);
         for i in 0..n {

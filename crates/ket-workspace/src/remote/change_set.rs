@@ -567,7 +567,6 @@ fn member_fully_permitted_for_policy(
 ) -> bool {
     let Ok(scope) = derive_member_read_scope_from_graphs(member, historical_graph, live_graph)
     else {
-        // Fail closed without echoing unresolved target node or patch IDs in error strings.
         return false;
     };
     if !scope_permitted_by_policy(policy, &scope) {
@@ -1107,7 +1106,6 @@ pub fn filter_excision_records_for_partial(
                 );
             }
             if !touches_visible {
-                // Purely restricted excision record — omit so restricted patchIds do not leak.
                 continue;
             }
             if disclosure_policy.forbid_restricted_names_in_header
@@ -1445,9 +1443,6 @@ where
         }
     }
 
-    // Defense-in-depth cross-entry envelope hygiene: ensure no emitted ChangeSetEnvelope (even on
-    // a later V2Full entry) leaks restricted sibling patchIds, persistent invariant targets,
-    // cosignature labels, or restricted graph identifiers accumulated across the repository!
     if disclosure_policy.forbid_restricted_names_in_header {
         let mut repo_restricted_tokens = collect_restricted_graph_tokens(live_graph, reader_policy);
         for pid in &restricted_patch_ids {
@@ -1611,7 +1606,6 @@ fn verify_partial_entries_and_nodes(
         }
     }
 
-    // Verify all authorized nodes obey reader's live visibility policy (fail-closed if leaked).
     let mut nodes_map = BTreeMap::new();
     for node in authorized_nodes {
         ket_core::validate_node_paths(node)?;
@@ -1658,8 +1652,6 @@ fn verify_partial_entries_and_nodes(
 
     for entry in entries {
         if !seen_entry_indices.insert(entry.index()) {
-            // Idempotent duplicate delivery check: identical entry at same index is deduplicated;
-            // conflicting entry at same index fails closed.
             if deduped.iter().any(|existing| existing == entry) {
                 duplicates_ignored += 1;
                 continue;
@@ -1846,7 +1838,6 @@ fn verify_partial_entries_and_nodes(
                     }
                 }
 
-                // Validate slot accounting has zero overlap between retained and omitted slots.
                 let retained_slots: BTreeSet<u32> =
                     retained_members.iter().map(|r| r.index).collect();
                 let mut seen_omitted = BTreeSet::new();
@@ -1866,7 +1857,6 @@ fn verify_partial_entries_and_nodes(
         }
     }
 
-    // Verify signed ExcisionSyncRecord signatures and separation of duties.
     if excision_epoch < excision_records.len() as u64 {
         return Err("Invalid excision_epoch smaller than excision_records length".into());
     }
@@ -1927,7 +1917,6 @@ fn verify_partial_entries_and_nodes(
         }
     }
 
-    // Verify any attached independent ProposalApprovalV3 subset authorizations.
     let mut authors_by_cs: BTreeMap<String, ActorId> = BTreeMap::new();
     for entry in &deduped {
         if let Some(env) = entry.envelope() {
@@ -2097,7 +2086,6 @@ pub fn verify_partial_sync_response(
         now,
     )?;
 
-    // Verify HEAD signature against trusted signer.
     if is_actor_revoked_with_sets(revoked_actors, &combined_crls, &response.head.signer) {
         return Err(format!(
             "Remote HEAD signer '{}' is revoked",
@@ -2466,7 +2454,6 @@ pub fn pull_partial_fs(
         source_entries.push(parse_audit_log_object(&raw)?);
     }
 
-    // Hydrate genesis and latest graphs directly from filesystem remote objects.
     let mut genesis_nodes = Vec::new();
     for header in genesis.node_headers.values() {
         let n: SemanticNode = store.get_json(&header.blob_hash)?;
@@ -2993,9 +2980,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         ));
     }
 
-    // Acquire exclusive workspace lock and reload latest on-disk state FIRST so all checks
-    // (settlement, activation, pinned revision/frontier, live authority, revocations, CRLs,
-    // duplicates, replay, closure, and candidate replay) run against authoritative locked state.
     let lock = ws
         .lock_current()
         .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?;
@@ -3171,7 +3155,6 @@ pub fn apply_verified_change_set_entry_with_gate(
             )?;
         }
         SubsetApplyMode::AuthorizedProposalSubset { authorization, .. } => {
-            // Revalidate pinned base frontier against locked refreshed workspace frontier.
             let live_frontier = ws.repo.frontier_id();
             if authorization.base_frontier != live_frontier {
                 return Err(ChangeSetError::new(
@@ -3212,8 +3195,6 @@ pub fn apply_verified_change_set_entry_with_gate(
                 &auth,
                 None,
             )?;
-            // Enforce exact selection atomicity: every member authorized in this selection for
-            // this changeSetId must be present (no cherry-picking a sub-subset of an approval).
             let selected_for_cs: BTreeSet<u32> = authorization
                 .selection
                 .members
@@ -3274,7 +3255,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         }
     }
 
-    // Recheck live author/principal/cosigner revocations and per-member policies against locked state.
     check_envelope_revocations(envelope, &revoked_actors, &ws.signed_crls)
         .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::CredentialRejected, e))?;
 
@@ -3289,7 +3269,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         }
     }
 
-    // Enforce strict causal dependency closure against locked refreshed workspace state.
     verify_subset_dependency_closure(ws, &member_payloads)
         .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?;
 
@@ -3400,9 +3379,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         }
     }
 
-    // Construct and verify the authenticated AuditLogEntry BEFORE any workspace mutation.
-    // Never publish unaudited state: strict subsets MUST carry complete leaf-hash tombstones
-    // that reconstruct `envelope.header.members_root_sha512` and pass mixed audit integrity!
     let prev_hash = ws.audit_tip_hash();
     let audit_entry = if is_strict_subset {
         let mut resolved_tombstones = tombstones;
@@ -3505,7 +3481,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         ));
     }
 
-    // Isolated atomic candidate replay — zero mutations to `ws` if ANY member fails!
     let mut candidate_repo = ws.repo.clone();
     let applied = apply_patch_set(&candidate_repo.graph, &patches);
     if !applied.superpositions.is_empty()
@@ -3537,8 +3512,6 @@ pub fn apply_verified_change_set_entry_with_gate(
         ));
     }
 
-    // Snapshot ALL mutable resident and auxiliary on-disk state so ANY mid-commit failure
-    // restores `ws` and disk artifacts cleanly to their exact pre-commit state.
     let ket_dir = ws.store_root.join(".ket");
     let pack_path = crate::log_pack::log_pack_path(&ket_dir);
     let idx_path = crate::change_set_index::change_set_index_path(&ws.store_root);
@@ -3553,7 +3526,6 @@ pub fn apply_verified_change_set_entry_with_gate(
     let old_pack_bytes = snapshot_file(&pack_path)?;
     let old_idx_bytes = snapshot_file(&idx_path)?;
 
-    // Validate caller-provided in-memory replay guard only after all verification & replay checks pass.
     if let SubsetApplyMode::AuthorizedProposalSubset {
         authorization,
         replay_guard: Some(guard),

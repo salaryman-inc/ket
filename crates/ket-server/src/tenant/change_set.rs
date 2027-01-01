@@ -410,8 +410,6 @@ impl TenantManager {
             .flat_map(|r| r.excised_patch_ids.iter().cloned())
             .collect();
 
-        // Reconstruct historical frontier graphs F0..Fn so member read scopes derive strictly
-        // from authenticated historical targets rather than trusting labels.
         let mut frontier_graphs: BTreeMap<String, SemanticGraph> = BTreeMap::new();
         frontier_graphs.insert("F0".into(), genesis_graph.clone());
         let mut replay_graph = genesis_graph;
@@ -461,8 +459,6 @@ impl TenantManager {
                     &sanitized_log,
                     Some(ns.clone()),
                 );
-                // Return a uniform sanitized error so denied HTTP 403 responses never echo
-                // restricted identifiers, node/patch IDs, or header-field oracle details.
                 TenantError::Forbidden(
                     "UNAUTHORIZED_PARTIAL_READ: partial change-set sync denied by visibility or disclosure policy"
                         .into(),
@@ -500,8 +496,6 @@ impl TenantManager {
         let proof_metrics =
             compute_proof_metrics(&source_entries, &entries).map_err(TenantError::Internal)?;
 
-        // Include only public keys and certs required to verify the returned head, activation,
-        // visible entries, and visible excision records (avoiding leaking unrelated actors).
         let mut needed_actors: BTreeSet<String> = BTreeSet::new();
         needed_actors.insert(head.signer.clone());
         let effective_activation = repo

@@ -362,7 +362,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
         &bob,
         &CapabilityPolicy::operator_full(),
     );
-    // On KetKeep, `limited` is NOT allowed to mutate `priv.ts` (allowed_nodes restricts it to `fn_api_*`).
     let limited_server_pol = CapabilityPolicy {
         can_sync_remote: true,
         allowed_nodes: vec!["fn_api_*".into()],
@@ -390,7 +389,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     );
     let alice_auth = RemoteAuth::bearer(&alice_tok);
 
-    // 1. Legacy v1 patch -> push v1 -> activate v2 -> publish multi-patch v2 change set -> push v2!
     let api_id = find_node(&ws, "api", "greet");
     let priv_id = find_node(&ws, "priv", "privOp");
     ws.land_ops_patch_with_signer(
@@ -437,11 +435,9 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     let p2 = remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
     assert_eq!(p2.new_entries, 1);
 
-    // Duplicate push is idempotent.
     let p2_dup = remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
     assert_eq!(p2_dup.new_entries, 0);
 
-    // Pull into fresh replica over HTTP and verify full mixed v1+v2 integrity!
     let rep_dir = tempdir().unwrap();
     let mut rep = KetWorkspaceServer::new(rep_dir.path(), None, McpProfile::Full).unwrap();
     rep.keys.register_public_key("alice", &alice.public_key_b64);
@@ -465,7 +461,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     );
     assert!(rep_integrity.ok, "{:?}", rep_integrity.errors);
 
-    // 2. Fetch current server inventory to craft negative server-acceptance tests!
     let mut refs_resp = agent
         .get(format!("{repo_url}/sync/refs"))
         .header("Authorization", format!("Bearer {alice_tok}"))
@@ -478,7 +473,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     assert_eq!(current_inv.version, 2);
     assert!(current_inv.format_activation.is_some());
 
-    // Negative A: Unsupported protocol version 3 -> 400 Bad Request!
     let mut bad_ver_inv = current_inv.clone();
     bad_ver_inv.version = 3;
     let bv_manifest = hex::encode(Sha384::digest(serde_json::to_vec(&bad_ver_inv).unwrap()));
@@ -501,7 +495,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     let bv_text = bv_resp.body_mut().read_to_string().unwrap();
     assert!(bv_text.contains("UNSUPPORTED_PROTOCOL_VERSION"), "{bv_text}");
 
-    // Negative B: Protocol downgrade (version 2 -> 1, omitting FormatActivationRecord) -> 403 Forbidden!
     let mut dg_inv = current_inv.clone();
     dg_inv.version = 1;
     dg_inv.format_activation = None;
@@ -528,9 +521,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
     let dg_text = dg_resp.body_mut().read_to_string().unwrap();
     assert!(dg_text.contains("PROTOCOL_DOWNGRADE_FORBIDDEN"), "{dg_text}");
 
-    // Negative C: Capability smuggling on KetKeep!
-    // `limited` signs a 2-patch change set locally (where local policy allowed it) touching `api.ts`
-    // AND unauthorized `priv.ts`. KetKeep MUST independently reject the ENTIRE atomic change set!
     let base_f3 = ws.repo.frontier_id();
     let sm_ok = make_member(
         "p_smuggle_ok",
@@ -565,7 +555,6 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
         "expected KetKeep independent capability smuggling rejection, got: {smuggle_err}"
     );
 
-    // Negative D: Forged v2 audit entry with tampered membersRootSha512 uploaded directly -> rejected!
     let bad_entry = ws.audit_entries().unwrap().last().cloned().unwrap();
     if let ket_crypto::change_set::AuditLogEntry::V2(mut tampered) = bad_entry {
         tampered.envelope.header.intent = "TAMPERED INTENT".into();
@@ -747,7 +736,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     );
     publish_cs(&mut ws, &cs);
 
-    // Also publish a selective revert of p_http_pub_1 to verify revert provenance survives KetKeep!
     let base_f2 = ws.repo.frontier_id();
     let mut rev_meta = BTreeMap::new();
     rev_meta.insert("ket.revertOf".into(), m_pub.patch_id.clone());
@@ -768,8 +756,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "export function publicGreet(): string { return 'hello_reverted'; }",
         false,
     );
-    // Use explicit causal parent ["p_http_pub_1"] only so the public revert header does not
-    // disclose unrelated restricted sibling patch IDs (header privacy hygiene!).
     let cs_rev = build_signed_cs_with_parents(
         &ws,
         &alice,
@@ -819,7 +805,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     let pushed = remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
     assert!(pushed.new_entries >= 2);
 
-    // Issue a short-lived X-Ket-Cert for restricted reader-bob.
     let now = unix_now();
     let reader_scope = CertScope {
         allowed_repos: vec!["acme/vault".into()],
@@ -845,7 +830,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     .unwrap();
     let reader_auth = RemoteAuth::with_cert(reader_cert.clone(), reader.clone());
 
-    // 1. Direct GET /sync/objects/{v2_hash} for the mixed LogEntryV2 MUST be denied (403)!
     let v2_entry_hash = {
         let entries = ws.audit_entries().unwrap();
         let mixed_cs_entry = entries
@@ -868,8 +852,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     .unwrap();
     assert_eq!(obj_resp.status().as_u16(), 403);
 
-    // 1b. Alternate full routes GET /sync/refs and POST /sync/pull MUST NOT leak restricted
-    //     sibling patchIds, module names, symbol names, bodies, or secrets!
     let mut refs_restricted = apply_pop_headers(
         agent.get(format!("{base_url}/v1/repos/acme/vault/sync/refs")),
         &reader_cert,
@@ -918,7 +900,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     assert!(!pull_restricted_raw.contains("internalCalc"));
     assert!(!pull_restricted_raw.contains("hiddenKernel"));
 
-    // 2. Authenticated POST /sync/partial succeeds and returns zero restricted sibling data!
     let trusted_keys = BTreeMap::from([("alice".into(), alice.public_key_b64.clone())]);
     let trusted_cas = BTreeMap::from([(ca_kp.actor_id.clone(), ca_kp.public_only())]);
     let expected_repo = ws.repository_binding().unwrap();
@@ -942,7 +923,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     assert!(verified_partial.history_status.omitted_members_restricted >= 1);
     assert!(verified_partial.history_status.contract_stub_nodes >= 1);
 
-    // Inspect raw wire JSON for ZERO restricted sibling leakage!
     let raw_wire = serde_json::to_string(&partial_resp).unwrap();
     for forbidden in [
         "p_http_restricted_billing_1",
@@ -965,7 +945,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     assert!(raw_wire.contains("p_http_pub_revert"));
     assert!(raw_wire.contains("ket.revertOf"));
 
-    // 3. Compare full-sync client replica vs partial-sync HTTP replica for exact authorized parity!
     let full_dir = tempdir().unwrap();
     let mut full_ws = KetWorkspaceServer::new(full_dir.path(), None, McpProfile::Full).unwrap();
     full_ws.keys.register_public_key("alice", &alice.public_key_b64);
@@ -989,7 +968,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         parity.mismatches
     );
 
-    // 4. Unsupported partial sync protocolVersion 99 -> 400 Bad Request!
     let bad_req_body = serde_json::to_vec(&json!({ "protocolVersion": 99 })).unwrap();
     let bad_ver_resp = apply_pop_headers(
         agent
@@ -1006,7 +984,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     .unwrap();
     assert_eq!(bad_ver_resp.status().as_u16(), 400);
 
-    // 5. Server policy forbids partial header disclosure -> 403 Forbidden fail-closed!
     let set_pol_resp = agent
         .put(format!("{repo_url}/partial-sync-policy"))
         .header("Authorization", format!("Bearer {alice_tok}"))
@@ -1037,8 +1014,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "expected 403 when partial header disclosure disabled, got: {policy_denied}"
     );
 
-    // Re-enable header disclosure, then push a mixed change set whose header.intent leaks a
-    // restricted sibling name -> live HTTP POST /sync/partial MUST fail closed with 403!
     let reset_pol = agent
         .put(format!("{repo_url}/partial-sync-policy"))
         .header("Authorization", format!("Bearer {alice_tok}"))
@@ -1093,7 +1068,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         header_leak_err.contains("403") && header_leak_err.contains("UNAUTHORIZED_PARTIAL_READ"),
         "expected live HTTP 403 on leaky ChangeSetHeader.intent, got: {header_leak_err}"
     );
-    // Denied HTTP 403 response MUST NOT echo restricted sibling names, patchIds, or field oracle hints!
     for forbidden in [
         "internalCalc",
         "internal_billing",
@@ -1107,8 +1081,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         );
     }
 
-    // Also verify persistentInvariant.targetNodes / description referencing a restricted node
-    // fails closed with 403 and zero leakage on KetKeep!
     let base_f4 = ws.repo.frontier_id();
     let m_pub_inv = make_member(
         "p_http_pub_inv",
@@ -1181,7 +1153,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "leaked module: {inv_leak_err}"
     );
 
-    // Expired cert fails immediately (401)!
     let expired_cert = sign_cert(
         &ca_kp,
         ShortLivedCert {
@@ -1218,7 +1189,6 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "expected 401 on expired cert, got: {expired_err}"
     );
 
-    // Revoke active reader cert via CA CRL -> immediate 401!
     let revoke_resp = agent
         .post(format!("{base_url}/v1/ca/revoke"))
         .header("Authorization", format!("Bearer {admin_token}"))
@@ -1329,7 +1299,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
     let pub_id = find_node(&ws, "public_api", "publicFn");
     let other_id = find_node(&ws, "other", "otherFn");
 
-    // 1. Alice lands clean public_api change set.
     let cs_alice = build_signed_cs(
         &ws,
         &alice,
@@ -1348,7 +1317,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
     );
     publish_cs(&mut ws, &cs_alice);
 
-    // 2. Mallory lands a compromised change set touching `other.ts`.
     let cs_mallory = build_signed_cs(
         &ws,
         &mallory,
@@ -1392,8 +1360,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
 
     remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
 
-    // 3. Alice signs an ExcisionSyncRecord excising Mallory, rebuilds local surviving graph,
-    //    and pushes the post-excision epoch to KetKeep!
     let pre_exc_frontier = ws.repo.frontier_id();
     let now = unix_now();
     let exc_payload = ket_crypto::canonical_rpc_action_payload(
@@ -1425,7 +1391,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
         signature: exc_sig,
     };
 
-    // Rebuild ws active state with Mallory excised while preserving both envelopes in audit log.
     let mut rebuilt = ket_core::KetRepo::new(ws.genesis_graph.clone(), vec![]);
     let clean_patch = cs_alice.members[0].to_causal_patch();
     ket_lang::replay_frontier_batch_on_repo(&ws.registry, &mut rebuilt, &[clean_patch]).unwrap();
@@ -1439,8 +1404,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
 
     remote::push_url(&ws, &repo_url, Some(&alice_auth)).unwrap();
 
-    // 4. Full replica pulls from KetKeep -> surviving state has Alice's edit, NOT Mallory's,
-    //    and preserves both original ChangeSetEnvelopes + signed ExcisionSyncRecord!
     let full_dir = tempdir().unwrap();
     let mut full_ws = KetWorkspaceServer::new(full_dir.path(), None, McpProfile::Full).unwrap();
     full_ws.keys.register_public_key("alice", &alice.public_key_b64);
@@ -1475,8 +1438,6 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
         .body
         .contains("666"));
 
-    // 5. Restricted partial replica pulls via /sync/partial -> sees Alice's clean change,
-    //    does NOT see Mallory's restricted `other.ts` patch/body, and passes verification!
     let trusted_keys = BTreeMap::from([("alice".into(), alice.public_key_b64.clone())]);
     let trusted_cas = BTreeMap::from([(ca_kp.actor_id.clone(), ca_kp.public_only())]);
     let (partial_resp, verified) = pull_partial_url(
