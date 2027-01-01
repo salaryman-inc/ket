@@ -1321,12 +1321,18 @@ impl UserServiceHandler {
                             .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
                         let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
                         drop(lock);
-                        let stats = match crate::remote::sync_target_with_signing_mode(
+                        let reconcile_mode = if req.reconcile_mixed {
+                            crate::remote::MixedReconcileMode::Explicit
+                        } else {
+                            crate::remote::MixedReconcileMode::FailClosed
+                        };
+                        let stats = match crate::remote::sync_target_with_signing_mode_and_reconcile(
                             ws,
                             &remote_target,
                             auth.as_ref(),
                             &signing_mode,
                             req.max_retries,
+                            reconcile_mode,
                         ) {
                             Ok(stats) => stats,
                             Err(err) => {
@@ -2624,12 +2630,18 @@ impl UserServiceHandler {
                     .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
                 let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
                 drop(lock);
-                let stats = match crate::remote::sync_target_with_signing_mode(
+                let reconcile_mode = if req.reconcile_mixed {
+                    crate::remote::MixedReconcileMode::Explicit
+                } else {
+                    crate::remote::MixedReconcileMode::FailClosed
+                };
+                let stats = match crate::remote::sync_target_with_signing_mode_and_reconcile(
                     ws,
                     &remote_target,
                     auth.as_ref(),
                     &signing_mode,
                     req.max_retries,
+                    reconcile_mode,
                 ) {
                     Ok(stats) => stats,
                     Err(err) => {

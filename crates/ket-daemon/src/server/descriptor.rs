@@ -187,6 +187,8 @@ pub struct DaemonRemoteSyncRequest {
     pub signer_public_key: Option<ActorKeyPair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer_callback: Option<DaemonSignerCallback>,
+    #[serde(default)]
+    pub reconcile_mixed: bool,
 }
 
 /// Response payload for `POST /api/remote/sync`.
