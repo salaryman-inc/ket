@@ -373,6 +373,181 @@ pub struct BaselineMemoryBreakdown {
     pub total_baseline_bytes: u64,
 }
 
+/// Structural, numeric I/O and cache telemetry for file-backed search index lookups.
+///
+/// Tracks partitioned file/module block reads, overflow posting reads, bytes read
+/// from disk and decoded, reloads, and oversized cache bypasses without ever emitting
+/// file paths, module names, or query text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchReadTelemetry {
+    pub file_block_hits: u64,
+    pub file_blocks_read: u64,
+    pub file_disk_bytes_read: u64,
+    pub file_decoded_bytes_read: u64,
+    pub module_block_hits: u64,
+    pub module_blocks_read: u64,
+    pub module_disk_bytes_read: u64,
+    pub module_decoded_bytes_read: u64,
+    pub overflow_posting_hits: u64,
+    pub overflow_postings_read: u64,
+    pub overflow_disk_bytes_read: u64,
+    pub overflow_decoded_bytes_read: u64,
+    pub doc_blocks_read: u64,
+    pub doc_disk_bytes_read: u64,
+    pub trigram_blocks_read: u64,
+    pub trigram_disk_bytes_read: u64,
+    pub bucket_reloads: u64,
+    pub bucket_oversized_bypasses: u64,
+}
+
+impl SearchReadTelemetry {
+    /// Compute the per-operation delta between `before` and `self`.
+    pub const fn delta_since(&self, before: &Self) -> Self {
+        Self {
+            file_block_hits: self.file_block_hits.saturating_sub(before.file_block_hits),
+            file_blocks_read: self.file_blocks_read.saturating_sub(before.file_blocks_read),
+            file_disk_bytes_read: self
+                .file_disk_bytes_read
+                .saturating_sub(before.file_disk_bytes_read),
+            file_decoded_bytes_read: self
+                .file_decoded_bytes_read
+                .saturating_sub(before.file_decoded_bytes_read),
+            module_block_hits: self
+                .module_block_hits
+                .saturating_sub(before.module_block_hits),
+            module_blocks_read: self
+                .module_blocks_read
+                .saturating_sub(before.module_blocks_read),
+            module_disk_bytes_read: self
+                .module_disk_bytes_read
+                .saturating_sub(before.module_disk_bytes_read),
+            module_decoded_bytes_read: self
+                .module_decoded_bytes_read
+                .saturating_sub(before.module_decoded_bytes_read),
+            overflow_posting_hits: self
+                .overflow_posting_hits
+                .saturating_sub(before.overflow_posting_hits),
+            overflow_postings_read: self
+                .overflow_postings_read
+                .saturating_sub(before.overflow_postings_read),
+            overflow_disk_bytes_read: self
+                .overflow_disk_bytes_read
+                .saturating_sub(before.overflow_disk_bytes_read),
+            overflow_decoded_bytes_read: self
+                .overflow_decoded_bytes_read
+                .saturating_sub(before.overflow_decoded_bytes_read),
+            doc_blocks_read: self.doc_blocks_read.saturating_sub(before.doc_blocks_read),
+            doc_disk_bytes_read: self
+                .doc_disk_bytes_read
+                .saturating_sub(before.doc_disk_bytes_read),
+            trigram_blocks_read: self
+                .trigram_blocks_read
+                .saturating_sub(before.trigram_blocks_read),
+            trigram_disk_bytes_read: self
+                .trigram_disk_bytes_read
+                .saturating_sub(before.trigram_disk_bytes_read),
+            bucket_reloads: self.bucket_reloads.saturating_sub(before.bucket_reloads),
+            bucket_oversized_bypasses: self
+                .bucket_oversized_bypasses
+                .saturating_sub(before.bucket_oversized_bypasses),
+        }
+    }
+
+    /// Total file, module, and overflow bucket blocks read from disk.
+    pub const fn total_bucket_blocks_read(&self) -> u64 {
+        self.file_blocks_read
+            .saturating_add(self.module_blocks_read)
+            .saturating_add(self.overflow_postings_read)
+    }
+
+    /// Total compressed disk bytes read for file, module, and overflow bucket blocks.
+    pub const fn total_bucket_disk_bytes_read(&self) -> u64 {
+        self.file_disk_bytes_read
+            .saturating_add(self.module_disk_bytes_read)
+            .saturating_add(self.overflow_disk_bytes_read)
+    }
+
+    /// Total decoded uncompressed bytes read for file, module, and overflow bucket blocks.
+    pub const fn total_bucket_decoded_bytes_read(&self) -> u64 {
+        self.file_decoded_bytes_read
+            .saturating_add(self.module_decoded_bytes_read)
+            .saturating_add(self.overflow_decoded_bytes_read)
+    }
+
+    /// Returns `true` when every telemetry counter is zero.
+    pub const fn is_empty(&self) -> bool {
+        self.file_block_hits == 0
+            && self.file_blocks_read == 0
+            && self.file_disk_bytes_read == 0
+            && self.file_decoded_bytes_read == 0
+            && self.module_block_hits == 0
+            && self.module_blocks_read == 0
+            && self.module_disk_bytes_read == 0
+            && self.module_decoded_bytes_read == 0
+            && self.overflow_posting_hits == 0
+            && self.overflow_postings_read == 0
+            && self.overflow_disk_bytes_read == 0
+            && self.overflow_decoded_bytes_read == 0
+            && self.doc_blocks_read == 0
+            && self.doc_disk_bytes_read == 0
+            && self.trigram_blocks_read == 0
+            && self.trigram_disk_bytes_read == 0
+            && self.bucket_reloads == 0
+            && self.bucket_oversized_bypasses == 0
+    }
+
+    /// Accumulate another telemetry sample into this aggregate.
+    pub const fn add_assign(&mut self, other: &Self) {
+        self.file_block_hits = self.file_block_hits.saturating_add(other.file_block_hits);
+        self.file_blocks_read = self.file_blocks_read.saturating_add(other.file_blocks_read);
+        self.file_disk_bytes_read = self
+            .file_disk_bytes_read
+            .saturating_add(other.file_disk_bytes_read);
+        self.file_decoded_bytes_read = self
+            .file_decoded_bytes_read
+            .saturating_add(other.file_decoded_bytes_read);
+        self.module_block_hits = self
+            .module_block_hits
+            .saturating_add(other.module_block_hits);
+        self.module_blocks_read = self
+            .module_blocks_read
+            .saturating_add(other.module_blocks_read);
+        self.module_disk_bytes_read = self
+            .module_disk_bytes_read
+            .saturating_add(other.module_disk_bytes_read);
+        self.module_decoded_bytes_read = self
+            .module_decoded_bytes_read
+            .saturating_add(other.module_decoded_bytes_read);
+        self.overflow_posting_hits = self
+            .overflow_posting_hits
+            .saturating_add(other.overflow_posting_hits);
+        self.overflow_postings_read = self
+            .overflow_postings_read
+            .saturating_add(other.overflow_postings_read);
+        self.overflow_disk_bytes_read = self
+            .overflow_disk_bytes_read
+            .saturating_add(other.overflow_disk_bytes_read);
+        self.overflow_decoded_bytes_read = self
+            .overflow_decoded_bytes_read
+            .saturating_add(other.overflow_decoded_bytes_read);
+        self.doc_blocks_read = self.doc_blocks_read.saturating_add(other.doc_blocks_read);
+        self.doc_disk_bytes_read = self
+            .doc_disk_bytes_read
+            .saturating_add(other.doc_disk_bytes_read);
+        self.trigram_blocks_read = self
+            .trigram_blocks_read
+            .saturating_add(other.trigram_blocks_read);
+        self.trigram_disk_bytes_read = self
+            .trigram_disk_bytes_read
+            .saturating_add(other.trigram_disk_bytes_read);
+        self.bucket_reloads = self.bucket_reloads.saturating_add(other.bucket_reloads);
+        self.bucket_oversized_bypasses = self
+            .bucket_oversized_bypasses
+            .saturating_add(other.bucket_oversized_bypasses);
+    }
+}
+
 impl BaselineMemoryBreakdown {
     /// Recompute `total_baseline_bytes` from all component categories.
     pub const fn recompute_total(&mut self) {
@@ -746,6 +921,16 @@ where
     /// Return current indexed entry count.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Return total reloads of previously evicted entries.
+    pub const fn reloads(&self) -> u64 {
+        self.reloads
+    }
+
+    /// Return total oversized bypasses recorded by this cache.
+    pub const fn oversized_bypasses(&self) -> u64 {
+        self.oversized_bypasses
     }
 
     /// Return whether no entries are currently resident.

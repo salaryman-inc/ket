@@ -60,14 +60,29 @@ def pdf(word, compressed=False):
     return bytes(buf) + b"startxref\n%d\n" % start + b"%%EOF\n"
 
 
-def run(*args):
-    return subprocess.check_output([ket, *args], cwd=root, text=True)
+def run(*args, cwd=None):
+    return subprocess.check_output([ket, *args], cwd=cwd or root, text=True)
 
 
-def manifests():
-    chunks = root / ".ket/objects/chunks"
+def audit_summaries(repo):
+    daemon = json.loads((repo / ".ket/daemon.json").read_bytes())
+    req = urllib.request.Request(daemon["addr"] + "/api/ui/state",
+                                 headers={"Authorization": "Bearer " + daemon["token"]})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as response:
+        audit = json.load(response)["auditLog"]["entries"]
+    return [s for entry in audit for s in entry["resourceSummaries"].values()]
+
+
+def assert_container_summaries(summaries):
+    assert any("changed word/document.xml" in s for s in summaries), summaries
+    assert all(any("changed " + member in s for s in summaries) for member in members.values()), summaries
+    assert sum("changed page 2" in s for s in summaries) == 2, summaries
+
+
+def manifests(repo=None):
+    chunks = (repo or root) / ".ket/objects/chunks"
     paths = [*(chunks / "manifests").glob("*/*.json"), *(chunks / "packs").glob("*.kcpack")]
-    output = subprocess.check_output([reader, *paths], cwd=root, text=True)
+    output = subprocess.check_output([reader, *paths], cwd=repo or root, text=True)
     return {m["sha512"]: m for m in map(json.loads, output.splitlines())}
 
 
@@ -117,16 +132,10 @@ diff = run("diff")
 assert all("changed " + member in diff for member in members.values()), diff
 assert diff.count("changed page 2") == 2 and "changed page 1" not in diff, diff
 assert "old" in diff and "new text" in diff, diff
-run("land", "-m", "Edit containers")
+run("daemon", "start", ".")
 try:
-    daemon = json.loads((root / ".ket/daemon.json").read_bytes())
-    req = urllib.request.Request(daemon["addr"] + "/api/ui/state",
-                                 headers={"Authorization": "Bearer " + daemon["token"]})
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as response:
-        audit = json.load(response)["auditLog"]["entries"]
-    summaries = [s for entry in audit for s in entry["resourceSummaries"].values()]
-    assert any("changed word/document.xml" in s for s in summaries), summaries
-    assert any("changed page 2" in s for s in summaries), summaries
+    run("land", "-m", "Edit containers")
+    assert_container_summaries(audit_summaries(root))
 finally:
     run("daemon", "stop")
 new = manifests()
@@ -141,6 +150,23 @@ for name, data in after.items():
     else:
         assert hashlib.sha512(pixels).hexdigest() in a.keys() & b.keys()
         assert hashlib.sha512(b"<p>old</p>").hexdigest() in a
+standalone = tmp / "documents-standalone"
+standalone.mkdir()
+for name, data in {**before, **bad}.items():
+    (standalone / name).write_bytes(data)
+run("init", "--auto-install-plugins", cwd=standalone)
+for name, data in after.items():
+    (standalone / name).write_bytes(data)
+standalone_diff = run("diff", cwd=standalone)
+assert all("changed " + member in standalone_diff for member in members.values()), standalone_diff
+assert standalone_diff.count("changed page 2") == 2 and "changed page 1" not in standalone_diff, standalone_diff
+run("land", "-m", "Edit containers", cwd=standalone)
+assert not (standalone / ".ket/daemon.json").exists(), "standalone land must not start a daemon"
+run("daemon", "start", ".", cwd=standalone)
+try:
+    assert_container_summaries(audit_summaries(standalone))
+finally:
+    run("daemon", "stop", cwd=standalone)
 (home / "plugins").rename(home / "absent")
 (tmp / "catalog").rename(tmp / "disconnected")
 os.environ["KET_OFFLINE"] = "1"
@@ -151,4 +177,11 @@ frontier = json.loads((root / ".ket-lens/manifest.json").read_bytes())["baseFron
 run("checkout", frontier, "--offline", "--out", "../updated")
 for name, data in after.items():
     assert (tmp / "updated" / name).read_bytes() == data
+run("checkout", "F0", "--offline", "--out", "../standalone-recovered", cwd=standalone)
+for name, data in {**before, **bad}.items():
+    assert (tmp / "standalone-recovered" / name).read_bytes() == data
+standalone_frontier = json.loads((standalone / ".ket-lens/manifest.json").read_bytes())["baseFrontier"]
+run("checkout", standalone_frontier, "--offline", "--out", "../standalone-updated", cwd=standalone)
+for name, data in after.items():
+    assert (tmp / "standalone-updated" / name).read_bytes() == data
 (tmp / "disconnected").rename(tmp / "catalog")

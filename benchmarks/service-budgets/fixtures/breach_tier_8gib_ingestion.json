@@ -1,0 +1,88 @@
+{
+  "contract_id": "ket-service-budgets",
+  "version": 1,
+  "description": "Synthetic regression fixture: 8 GiB budget host breaching 128 MiB aggregate cache, 512 MiB normal resident target, and 1.5 GiB aggregate ingestion ceiling.",
+  "reference_host": false,
+  "ram": 8589934592,
+  "warmup_secs": 10,
+  "observation_window_secs": 30,
+  "host_baseline": {
+    "os": "Linux 6.12 x86_64 (synthetic 8 GiB fixture)",
+    "cpu": "Synthetic 4-core laptop",
+    "cores": 4,
+    "effective_ram_bytes": 8589934592,
+    "idle_load_avg_1m": 0.3,
+    "noisy_host": false,
+    "competing_processes_note": "Synthetic 8 GiB tier regression fixture"
+  },
+  "instrumentation_overhead": {
+    "quiet_idle_sampling_mode": "window_endpoints_only_zero_ipc",
+    "proc_snapshot_ms": 1.1,
+    "ipc_calls_during_quiet_window": 0,
+    "notes": "Synthetic tier boundary check"
+  },
+  "hardware_gaps": [
+    "Physical 8 GiB laptop run pending"
+  ],
+  "regimes": {
+    "quiet_idle": {
+      "cold_registered_repos": 4,
+      "resident_repos": 0,
+      "active_subscriptions": 0,
+      "active_jobs": 0,
+      "memory_accounting_method": "pss_mib",
+      "series": {
+        "service_idle_resident_mib": [36.0],
+        "service_idle_cold_processes": [0],
+        "service_idle_loaded_graphs": [0],
+        "service_idle_workers": [0],
+        "service_idle_cpu_percent": [0.05],
+        "service_idle_wakeups_per_sec": [1.0],
+        "service_idle_disk_write_bytes": [0],
+        "service_idle_unsolicited_network": [0],
+        "service_idle_repo_polls": [0]
+      },
+      "rss_upper_bound_mib": 41.0
+    },
+    "configured_subscriptions": {
+      "active_subscriptions": 0,
+      "resident_repos": 0,
+      "cpu_percent": 0.0,
+      "wakeups_per_sec": 0.0,
+      "resident_pss_mib": 0.0,
+      "resident_rss_mib": 0.0,
+      "idle_workers": 0,
+      "disk_write_bytes": 0,
+      "unsolicited_network": 0,
+      "notes": "Not exercised"
+    },
+    "active_jobs": {
+      "concurrent_jobs": 2,
+      "resident_repos": 3,
+      "cpu_percent": 85.0,
+      "wakeups_per_sec": 300.0,
+      "peak_pss_mib": 1680.0,
+      "peak_rss_mib": 1750.0,
+      "peak_workers": 3,
+      "notes": "Synthetic concurrent ingestion burst"
+    }
+  },
+  "aggregate_service": {
+    "budget_8gib_churn": {
+      "service_aggregate_cache_mib": [160.0],
+      "service_normal_resident_mib": [580.0],
+      "service_aggregate_ingestion_peak_mib": [1680.0]
+    }
+  },
+  "standalone_comparisons": {},
+  "per_workspace": {
+    "single_large_repo": {
+      "active_large": [180.0]
+    }
+  },
+  "incremental_session": {
+    "shared_large_repo": {
+      "additional_agent": [34.5]
+    }
+  }
+}

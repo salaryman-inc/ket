@@ -20,11 +20,11 @@ use ket_crypto::{
     CapabilityPolicy, LmsReleaseAttestation, OrgCapabilityPolicy, ReleaseTrustRoot,
     RepoCapabilityOverride, ShortLivedCert, ShreddedScopeRecord, SignedCrl,
 };
-use ket_daemon::gc::{
+use ket_workspace::gc::{
     GcCategory, DEFAULT_GC_GRACE_SECS, DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
     DEFAULT_UPLOAD_LEASE_TTL_SECS,
 };
-use ket_daemon::remote::{SyncHead, SyncInventory};
+use ket_workspace::remote::{SyncHead, SyncInventory};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1914,17 +1914,17 @@ pub struct RepoTipVerificationState {
 #[serde(rename_all = "camelCase")]
 pub struct RepoRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub advisory_leases: BTreeMap<String, ket_daemon::advisory::Lease>,
+    pub advisory_leases: BTreeMap<String, ket_workspace::advisory::Lease>,
     #[serde(default)]
     pub(crate) intake: crate::tenant::intake::Intake,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) private_lenses: BTreeMap<String, ket_daemon::workspace::private_lens::PrivateLens>,
+    pub(crate) private_lenses: BTreeMap<String, ket_workspace::workspace::private_lens::PrivateLens>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) retired_lenses: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub verifier: crate::tenant::verifier::Queue,
     #[serde(default)]
-    pub restrictions: ket_daemon::security::Restrictions,
+    pub restrictions: ket_workspace::security::Restrictions,
     pub org: String,
     pub repo: String,
     #[serde(default)]
@@ -1960,6 +1960,10 @@ pub struct RepoRecord {
     pub enrolled_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub enrolled_policies: BTreeMap<String, CapabilityPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    #[serde(default)]
+    pub partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy,
     pub created_at: u64,
 }
 
@@ -2078,6 +2082,11 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
     fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
         None
     }
+    /// Whether `read_repo_events_after` uses an indexed query suitable for cross-replica
+    /// background outbox polling when only intake streams are active.
+    fn supports_fast_outbox_poll(&self) -> bool {
+        false
+    }
 
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError>;
     fn upsert_org_with_events(
@@ -2187,6 +2196,21 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
+        revoked_at: u64,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(bool, Vec<RepoSseEvent>), StorageError> {
+        self.revoke_tenant_token_if_current(
+            org, repo, token_id_or_sha256, None, revoked_at, events, retention,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
+        &self,
+        org: &str,
+        repo: &str,
+        token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
@@ -2796,11 +2820,13 @@ impl MetadataStore for LocalJsonMetadataStore {
         Self::read_json_optional(&path)
     }
 
-    fn revoke_tenant_token_with_events(
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
@@ -2832,6 +2858,9 @@ impl MetadataStore for LocalJsonMetadataStore {
                 && (record.token_sha256 == token_id_or_sha256
                     || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
             {
+                if expected.is_some_and(|snapshot| snapshot != &record) {
+                    return Err(StorageError::Conflict("tenant token changed since preview".into()));
+                }
                 record.revoked = true;
                 record.revoked_at = Some(revoked_at);
                 Self::write_json_atomic(&path, &record)?;
@@ -3078,6 +3107,11 @@ pub enum SqlWriteOp {
 pub trait SqlTableBackend: Send + Sync + fmt::Debug {
     fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
         None
+    }
+    /// Whether `read_repo_events_after` uses an indexed query suitable for cross-replica
+    /// background outbox polling when only intake streams are active.
+    fn supports_fast_outbox_poll(&self) -> bool {
+        false
     }
 
     /// Upsert a JSON-serialized row into `table` keyed by primary key `pk`.
@@ -3497,6 +3531,10 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         self.backend.coordination()
     }
 
+    fn supports_fast_outbox_poll(&self) -> bool {
+        true
+    }
+
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError> {
         validate_identifier(&org.org_id, "org")?;
         let json = serde_json::to_string(&org).map_err(|e| StorageError::Codec(e.to_string()))?;
@@ -3895,11 +3933,13 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
             .transpose()
     }
 
-    fn revoke_tenant_token_with_events(
+    #[allow(clippy::too_many_arguments)]
+    fn revoke_tenant_token_if_current(
         &self,
         org: &str,
         repo: &str,
         token_id_or_sha256: &str,
+        expected: Option<&TenantTokenRecord>,
         revoked_at: u64,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
@@ -3914,14 +3954,18 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
                 && (record.token_sha256 == token_id_or_sha256
                     || (!record.token_id.is_empty() && record.token_id == token_id_or_sha256))
             {
+                if expected.is_some_and(|snapshot| snapshot != &record) {
+                    return Err(StorageError::Conflict("tenant token changed since preview".into()));
+                }
                 record.revoked = true;
                 record.revoked_at = Some(revoked_at);
                 let json = serde_json::to_string(&record)
                     .map_err(|e| StorageError::Codec(e.to_string()))?;
-                ops.push(SqlWriteOp::Upsert {
+                ops.push(SqlWriteOp::CompareAndSwap {
                     table: "tenant_tokens".to_string(),
                     pk,
-                    payload_json: json,
+                    expected_payload_json: Some(raw),
+                    new_payload_json: json,
                 });
             }
         }
@@ -4164,7 +4208,7 @@ mod tests {
             intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_daemon::security::Restrictions::default(),
+            restrictions: ket_workspace::security::Restrictions::default(),
             org: org.to_string(),
             repo: repo.to_string(),
             version: 0,
@@ -4185,6 +4229,8 @@ mod tests {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            format_activation: None,
+            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
             verifier: crate::tenant::verifier::Queue::default(),
             created_at: 1,
         }

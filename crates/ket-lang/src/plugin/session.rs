@@ -1,29 +1,32 @@
 use super::{ExternalPluginAdapter, SandboxPolicy, SandboxTelemetry};
 use crate::sandbox::{spawn_sandboxed_interactive, SandboxedChild};
+use crate::worker_pool::{
+    current_worker_scope_checked, global_pool, measure_pid_memory_bytes, LiveWorkerSlotGuard,
+    LiveWorkerSnapshot, ManagedWorkerSession, WorkerIsolationScope, WorkerRetireReason,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ket_core::SemanticNode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const DEFAULT_IDLE_SECS: u64 = 10;
-
 fn idle_timeout() -> Duration {
-    std::env::var("KET_WORKER_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or_else(
-            || Duration::from_secs(DEFAULT_IDLE_SECS),
-            Duration::from_secs,
-        )
+    global_pool().policy().effective_idle_timeout()
 }
 
 /// Hard ceiling for reassembling a single chunked declaration so a misbehaving plugin
 /// cannot exhaust host memory across `plugin/parse_next` pages.
 pub(crate) const MAX_STREAMED_NODE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Hard ceiling for reassembling streamed projection pages so a misbehaving plugin
+/// cannot exhaust host memory across `plugin/project_next` pages.
+pub(crate) const MAX_STREAMED_PROJECTED_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_STREAMED_PROJECT_PAGES: usize = 4096;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,99 +153,552 @@ fn launch_owned<T: Send + 'static>(
     Ok((child, owner))
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct StagedLaunch {
+    staged_entry: std::path::PathBuf,
+    program: String,
+    args: Vec<String>,
+}
+
+fn spawn_interactive_child(
+    cwd: &std::path::Path,
+    program: &str,
+    args: &[String],
+    policy: &SandboxPolicy,
+) -> Result<(SandboxedChild, Option<mpsc::Sender<()>>), String> {
+    let cwd = cwd.to_owned();
+    let program = program.to_owned();
+    let args = args.to_vec();
+    let launch_policy = policy.clone();
+    let launch = move || {
+        spawn_sandboxed_interactive(
+            &program,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &cwd,
+            &launch_policy,
+        )
+        .map_err(|e| e.to_string())
+    };
+    if cfg!(target_os = "linux") {
+        let (child, owner) = launch_owned(launch)?;
+        Ok((child, Some(owner)))
+    } else {
+        Ok((launch()?, None))
+    }
+}
+
 #[derive(Debug)]
 struct Worker {
     child: SandboxedChild,
-    _launcher: Option<mpsc::Sender<()>>,
-    _scratch: tempfile::TempDir,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    launcher: Option<mpsc::Sender<()>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    scratch: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    staged_launch: Option<StagedLaunch>,
     policy: SandboxPolicy,
     last: Instant,
     sequence: u64,
     bind_graph: Option<ket_core::SemanticGraph>,
+    _slot_guard: LiveWorkerSlotGuard,
+}
+
+#[derive(Debug)]
+struct ActiveWorkerRecord {
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    pid: Option<u32>,
+    reuse_count: u64,
+    last_used: Instant,
+    retire_on_return: bool,
+}
+
+#[derive(Debug)]
+struct PooledWorker {
+    worker: Worker,
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    reuse_count: u64,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Session(Arc<Mutex<Option<Worker>>>, OnceLock<()>);
+struct SessionPoolState {
+    next_active_id: u64,
+    idle: Vec<PooledWorker>,
+    active: BTreeMap<u64, ActiveWorkerRecord>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Session {
+    state: Mutex<SessionPoolState>,
+    registered: OnceLock<()>,
+}
+
+struct CheckedOutWorker {
+    session: Arc<Session>,
+    active_id: u64,
+    worker: Option<Worker>,
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    reuse_count: u64,
+    completed_cleanly: bool,
+}
+
+impl CheckedOutWorker {
+    const fn worker_mut(&mut self) -> &mut Worker {
+        self.worker
+            .as_mut()
+            .expect("checked-out worker must be present until returned")
+    }
+
+    fn finish(mut self, allow_reuse: bool) -> SandboxTelemetry {
+        self.completed_cleanly = true;
+        let mut worker = self
+            .worker
+            .take()
+            .expect("checked-out worker present on finish");
+        worker.last = Instant::now();
+        let telemetry = worker.child.telemetry().clone();
+        let can_park = allow_reuse && !idle_timeout().is_zero() && worker.child.is_alive();
+        let dropped_worker = {
+            let mut guard = self
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retire_on_return = guard
+                .active
+                .remove(&self.active_id)
+                .is_some_and(|rec| rec.retire_on_return);
+            if can_park && !retire_on_return {
+                guard.idle.push(PooledWorker {
+                    worker,
+                    scope: self.scope.clone(),
+                    plugin_id: self.plugin_id.clone(),
+                    reuse_count: self.reuse_count,
+                });
+                None
+            } else {
+                Some((worker, retire_on_return))
+            }
+        };
+        if let Some((worker, _retire_on_return)) = dropped_worker {
+            drop(worker);
+            global_pool().notify_change();
+        } else {
+            let pool = global_pool();
+            pool.ensure_reaper_started();
+            let _ = pool.enforce_idle_cap();
+            pool.notify_change();
+        }
+        telemetry
+    }
+}
+
+impl Drop for CheckedOutWorker {
+    fn drop(&mut self) {
+        let Some(mut worker) = self.worker.take() else {
+            return;
+        };
+        {
+            let mut guard = self
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active.remove(&self.active_id);
+        }
+        let died_uncleanly = !self.completed_cleanly;
+        worker.child.kill();
+        drop(worker);
+        if died_uncleanly {
+            global_pool().record_crash();
+        }
+        global_pool().notify_change();
+    }
+}
+
+impl ManagedWorkerSession for Session {
+    fn retire_all_idle(&self) -> usize {
+        let retired: Vec<PooledWorker> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.idle)
+        };
+        let count = retired.len();
+        drop(retired);
+        count
+    }
+
+    fn retire_store(&self, store_key: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.matches_store(store_key) {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.matches_store(store_key) {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_actor(&self, store_key: &str, actor_id: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.matches_actor(store_key, actor_id) {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.matches_actor(store_key, actor_id) {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_trust_boundary(&self, trust_boundary_digest: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.trust_boundary_digest == trust_boundary_digest {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.trust_boundary_digest == trust_boundary_digest {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_expired_idle(&self, now: Instant, idle_timeout: Duration) -> usize {
+        let mut expired = Vec::new();
+        let mut crashed = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for mut entry in guard.idle.drain(..) {
+                if !entry.worker.child.is_alive() {
+                    crashed.push(entry);
+                } else if now.saturating_duration_since(entry.worker.last) >= idle_timeout {
+                    expired.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+        }
+        let crashed_count = crashed.len();
+        let expired_count = expired.len();
+        drop(crashed);
+        drop(expired);
+        if crashed_count > 0 {
+            global_pool().record_retire(crashed_count, WorkerRetireReason::Crash);
+        }
+        expired_count
+    }
+
+    fn oldest_idle_instant(&self) -> Option<Instant> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.idle.iter().map(|e| e.worker.last).min()
+    }
+
+    fn retire_oldest_idle_one(&self) -> bool {
+        let victim = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest_idx = guard
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.worker.last)
+                .map(|(i, _)| i);
+            oldest_idx.map(|idx| guard.idle.swap_remove(idx))
+        };
+        victim.is_some()
+    }
+
+    fn next_idle_deadline(&self, now: Instant, idle_timeout: Duration) -> Option<Duration> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .idle
+            .iter()
+            .map(|e| idle_timeout.saturating_sub(now.saturating_duration_since(e.worker.last)))
+            .min()
+    }
+
+    fn snapshot_live_workers(&self) -> Vec<LiveWorkerSnapshot> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::with_capacity(guard.idle.len() + guard.active.len());
+        for entry in &guard.idle {
+            let pid = entry.worker.child.pid();
+            out.push(LiveWorkerSnapshot {
+                plugin_id: entry.plugin_id.clone(),
+                store_key: entry.scope.store_key.clone(),
+                trust_boundary_digest: entry.scope.trust_boundary_digest.clone(),
+                pid,
+                active: false,
+                reuse_count: entry.reuse_count,
+                last_used: entry.worker.last,
+                measured_bytes: pid.and_then(measure_pid_memory_bytes),
+            });
+        }
+        for rec in guard.active.values() {
+            out.push(LiveWorkerSnapshot {
+                plugin_id: rec.plugin_id.clone(),
+                store_key: rec.scope.store_key.clone(),
+                trust_boundary_digest: rec.scope.trust_boundary_digest.clone(),
+                pid: rec.pid,
+                active: true,
+                reuse_count: rec.reuse_count,
+                last_used: rec.last_used,
+                measured_bytes: rec.pid.and_then(measure_pid_memory_bytes),
+            });
+        }
+        out
+    }
+}
 
 impl Session {
+    fn ensure_registered(self: &Arc<Self>) {
+        self.registered.get_or_init(|| {
+            let session_ref: Arc<dyn ManagedWorkerSession> =
+                Arc::clone(self) as Arc<dyn ManagedWorkerSession>;
+            global_pool().register_session(&session_ref);
+        });
+    }
+
     pub(super) fn retire_if_idle(&self) -> bool {
-        let Ok(mut guard) = self.0.try_lock() else {
-            return false;
-        };
-        guard.take().is_some()
+        let scope = crate::worker_pool::current_worker_scope();
+        let count = self.retire_store(&scope.store_key);
+        if count > 0 {
+            global_pool().record_retire(count, WorkerRetireReason::Explicit);
+            global_pool().notify_change();
+        }
+        count > 0
     }
 
     pub(super) fn has_live_worker(&self) -> bool {
-        self.0
-            .try_lock()
-            .map_or(true, |guard| guard.is_some())
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.idle.is_empty() || !guard.active.is_empty()
     }
 
-    fn take_or_spawn(
-        &self,
-        guard: &mut Option<Worker>,
+    fn checkout(
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         policy: &SandboxPolicy,
-    ) -> Result<Worker, String> {
+    ) -> Result<CheckedOutWorker, String> {
+        self.ensure_registered();
+        let scope = current_worker_scope_checked()?;
         let idle = idle_timeout();
-        if let Some(old) = guard
-            .take()
-            .filter(|w| &w.policy == policy && w.last.elapsed() < idle)
-        {
-            return Ok(old);
-        }
-        let (scratch, program, args) = adapter.stage()?;
-        let cwd = scratch.path().to_owned();
-        let launch_policy = policy.clone();
-        let launch = move || {
-            spawn_sandboxed_interactive(
-                &program,
-                &args.iter().map(String::as_str).collect::<Vec<_>>(),
-                &cwd,
-                &launch_policy,
-            )
-            .map_err(|e| e.to_string())
-        };
-        let (child, launcher) = if cfg!(target_os = "linux") {
-            let (child, owner) = launch_owned(launch)?;
-            (child, Some(owner))
-        } else {
-            (launch()?, None)
-        };
-        self.1.get_or_init(|| {
-            let weak = Arc::downgrade(&self.0);
-            std::thread::spawn(move || {
-                let mut wait = idle_timeout().max(Duration::from_millis(250));
-                loop {
-                    std::thread::sleep(wait);
-                    let Some(slot) = weak.upgrade() else { break };
-                    let Ok(mut guard) = slot.lock() else { break };
-                    let idle = idle_timeout();
-                    let Some(worker) = guard.as_ref() else {
-                        wait = idle.max(Duration::from_millis(250));
+        let mut stale_to_drop = Vec::new();
+        let mut crashed_count = 0usize;
+        let mut expired_count = 0usize;
+        let mut scope_miss = false;
+
+        let reused = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut matched: Option<PooledWorker> = None;
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for mut entry in guard.idle.drain(..) {
+                if matched.is_none()
+                    && entry.scope == scope
+                    && entry.worker.policy == *policy
+                {
+                    if !entry.worker.child.is_alive() {
+                        crashed_count += 1;
+                        stale_to_drop.push(entry);
                         continue;
-                    };
-                    wait = idle.saturating_sub(worker.last.elapsed());
-                    if wait.is_zero() {
-                        guard.take();
-                        wait = idle.max(Duration::from_millis(250));
                     }
+                    if entry.worker.last.elapsed() >= idle {
+                        expired_count += 1;
+                        stale_to_drop.push(entry);
+                        continue;
+                    }
+                    matched = Some(entry);
+                } else {
+                    remaining.push(entry);
                 }
-            });
-        });
-        Ok(Worker {
-            _launcher: launcher,
+            }
+            guard.idle = remaining;
+            if let Some(mut entry) = matched {
+                entry.reuse_count = entry.reuse_count.saturating_add(1);
+                let active_id = guard.next_active_id;
+                guard.next_active_id = guard.next_active_id.saturating_add(1);
+                let pid = entry.worker.child.pid();
+                guard.active.insert(
+                    active_id,
+                    ActiveWorkerRecord {
+                        scope: entry.scope.clone(),
+                        plugin_id: entry.plugin_id.clone(),
+                        pid,
+                        reuse_count: entry.reuse_count,
+                        last_used: Instant::now(),
+                        retire_on_return: false,
+                    },
+                );
+                Some(CheckedOutWorker {
+                    session: Arc::clone(self),
+                    active_id,
+                    worker: Some(entry.worker),
+                    scope: entry.scope,
+                    plugin_id: entry.plugin_id,
+                    reuse_count: entry.reuse_count,
+                    completed_cleanly: false,
+                })
+            } else {
+                scope_miss = !guard.idle.is_empty()
+                    || guard.active.values().any(|rec| rec.scope != scope);
+                None
+            }
+        };
+
+        drop(stale_to_drop);
+        if crashed_count > 0 {
+            global_pool().record_retire(crashed_count, WorkerRetireReason::Crash);
+        }
+        if expired_count > 0 {
+            global_pool().record_retire(expired_count, WorkerRetireReason::IdleTimeout);
+        }
+
+        if let Some(checked) = reused {
+            global_pool().record_reuse();
+            return Ok(checked);
+        }
+
+        let spawn_slot = global_pool().acquire_spawn_slot()?;
+
+        let t_spawn = Instant::now();
+        let (scratch, staged_entry, program, args) = adapter.stage()?;
+        let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
+        ket_core::startup_profile_span(
+            "worker.spawn",
+            t_spawn,
+            &format!("lang={}", adapter.pin.id),
+        );
+        #[cfg(target_os = "linux")]
+        let staged_launch = (std::path::Path::new(&program) == staged_entry.as_path()).then_some(
+            StagedLaunch {
+                staged_entry,
+                program,
+                args,
+            },
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = staged_entry;
+
+        let pid = child.pid();
+        let plugin_id = adapter.pin.id.clone();
+        let active_id = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = guard.next_active_id;
+            guard.next_active_id = guard.next_active_id.saturating_add(1);
+            guard.active.insert(
+                id,
+                ActiveWorkerRecord {
+                    scope: scope.clone(),
+                    plugin_id: plugin_id.clone(),
+                    pid,
+                    reuse_count: 0,
+                    last_used: Instant::now(),
+                    retire_on_return: false,
+                },
+            );
+            id
+        };
+        let live_slot_guard = spawn_slot.commit();
+        let worker = Worker {
+            launcher,
             child,
-            _scratch: scratch,
+            scratch,
+            #[cfg(target_os = "linux")]
+            staged_launch,
             policy: policy.clone(),
             last: Instant::now(),
             sequence: 0,
             bind_graph: None,
+            _slot_guard: live_slot_guard,
+        };
+        global_pool().record_spawn(scope_miss);
+        Ok(CheckedOutWorker {
+            session: Arc::clone(self),
+            active_id,
+            worker: Some(worker),
+            scope,
+            plugin_id,
+            reuse_count: 0,
+            completed_cleanly: false,
         })
     }
 
     pub(super) fn invoke(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &Value,
@@ -252,14 +708,14 @@ impl Session {
     }
 
     pub(super) fn invoke_typed<P: Serialize, T: DeserializeOwned>(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &P,
         policy: &SandboxPolicy,
     ) -> Result<(T, SandboxTelemetry), String> {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         worker.sequence += 1;
         let mut buf = Vec::with_capacity(128);
         let _ = write!(
@@ -271,57 +727,31 @@ impl Session {
         buf.push(b'}');
         let line = String::from_utf8(buf).map_err(|e| e.to_string())?;
         let result: T = worker.reply_typed_raw(line, method, policy, Instant::now())?;
-        worker.last = Instant::now();
-        let telemetry = worker.child.telemetry().clone();
-        if !idle_timeout().is_zero()
-            && !policy.bypass_verification_cache
-            && !policy.has_redactions()
-        {
-            *guard = Some(worker);
-        }
+        let allow_reuse = !policy.bypass_verification_cache && !policy.has_redactions();
+        let telemetry = checked.finish(allow_reuse);
         Ok((result, telemetry))
     }
 
     pub(super) fn exchange(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &Value,
         policy: &SandboxPolicy,
         graph: Option<&ket_core::SemanticGraph>,
     ) -> Result<(Value, SandboxTelemetry), String> {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         worker.sequence += 1;
         let mut request =
             json!({"jsonrpc":"2.0","id":worker.sequence,"method":method,"params":params});
         if let Some(graph) = graph {
-            let context = &mut request["params"];
-            let visible = |n: &ket_core::SemanticNode| {
-                (n.language == adapter.pin.id || n.kind.is_polyglot_resource())
-                    && !n.kind.is_secret()
-                    && !n.is_opaque_scope()
-            };
-            if let Some(prev) = &worker.bind_graph {
-                let changed = prev.diff_node_ids(graph);
-                let mut updated = Vec::new();
-                let mut removed = Vec::new();
-                for id in changed {
-                    if let Some(n) = graph.get_node(&id).filter(|n| visible(n)) {
-                        updated.push(n);
-                    } else if prev.get_node(&id).is_some_and(visible) {
-                        removed.push(id);
-                    }
-                }
-                context["upsert"] = json!(updated);
-                context["remove"] = json!(removed);
-            } else {
-                context["nodes"] = json!(graph
-                    .nodes
-                    .values()
-                    .filter(|n| visible(n))
-                    .collect::<Vec<_>>());
-            }
+            populate_bind_graph_params(
+                &mut request["params"],
+                &adapter.pin.id,
+                worker.bind_graph.as_ref(),
+                graph,
+            );
             worker.bind_graph = Some(graph.clone());
         }
         let start = Instant::now();
@@ -332,29 +762,52 @@ impl Session {
                     .collect::<Vec<_>>()
             })
         });
-        let mut result = worker.reply(&request, policy, start).map_err(|err| {
-            if let Some(paths) = file_paths.as_deref() {
-                annotate_file_error(err, paths)
+        let project_targets = (method == "plugin/project_files").then(|| {
+            if let Some(arr) = params["modules"].as_array() {
+                arr.iter()
+                    .map(|m| m.as_str().unwrap_or("<unknown>").to_owned())
+                    .collect::<Vec<_>>()
+            } else if let Some(arr) = params["files"].as_array() {
+                arr.iter()
+                    .map(|f| {
+                        f["filePath"]
+                            .as_str()
+                            .or_else(|| f["module"].as_str())
+                            .unwrap_or("<unknown>")
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>()
             } else {
-                err
+                Vec::new()
             }
-        })?;
+        });
+        let (mut result, first_len) =
+            worker.reply_with_len(&request, policy, start).map_err(|err| {
+                if let Some(paths) = file_paths.as_deref() {
+                    annotate_file_error(err, paths)
+                } else if let Some(targets) = project_targets.as_deref() {
+                    annotate_project_error(err, targets)
+                } else {
+                    err
+                }
+            })?;
         if method == "plugin/parse_files" && needs_parse_reassembly(&result) {
             let paths = file_paths.as_deref().ok_or("Missing input files")?;
-            let files = collect_parse_pages(&mut worker, result, paths, policy)?;
+            let files = collect_parse_pages(worker, result, paths, policy)?;
+            result = json!({"files": files});
+        } else if method == "plugin/project_files" && needs_project_reassembly(&result) {
+            let targets = project_targets.as_deref().unwrap_or(&[]);
+            let files =
+                collect_project_pages(worker, result, first_len, targets, policy, start)?;
             result = json!({"files": files});
         }
-        worker.last = Instant::now();
-        let telemetry = worker.child.telemetry().clone();
-        if !idle_timeout().is_zero() && !policy.bypass_verification_cache && !policy.has_redactions()
-        {
-            *guard = Some(worker);
-        }
+        let allow_reuse = !policy.bypass_verification_cache && !policy.has_redactions();
+        let telemetry = checked.finish(allow_reuse);
         Ok((result, telemetry))
     }
 
     pub(super) fn parse_staged<FLoad, FOut>(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         config: &Value,
         policy: &SandboxPolicy,
@@ -366,9 +819,9 @@ impl Session {
         FLoad: Fn(usize) -> Result<(Vec<String>, String), String> + Sync,
         FOut: FnMut(usize, Vec<Vec<SemanticNode>>) -> Result<(), String>,
     {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         let t_spawn = Instant::now();
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         ket_core::startup_profile_span(
             &format!("worker.{}.spawn", adapter.pin.id),
             t_spawn,
@@ -463,7 +916,7 @@ impl Session {
                     }
                 }
             });
-            let worker_ref = &mut worker;
+            let worker_ref = &mut *worker;
             scope.spawn(move || {
                 for _ in 0..chunk_count {
                     let loaded = match load_rx.recv() {
@@ -678,9 +1131,66 @@ impl Session {
         let _ = worker.reply(&finish, policy, Instant::now())?;
         worker.last = Instant::now();
 
-        let telemetry = worker.child.telemetry().clone();
-        drop(worker);
+        let telemetry = checked.finish(false);
         Ok(telemetry)
+    }
+}
+
+pub(super) fn is_visible_tombstone_id(id: &str) -> bool {
+    let Some((prefix, suffix)) = id.rsplit_once('_') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !id.starts_with("secret_")
+        && suffix.len() == 12
+        && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn populate_bind_graph_params(
+    context: &mut Value,
+    lang_id: &str,
+    prev: Option<&ket_core::SemanticGraph>,
+    graph: &ket_core::SemanticGraph,
+) {
+    let visible = |n: &ket_core::SemanticNode| super::is_visible_bind_node(n, lang_id);
+    if let Some(prev) = prev {
+        let changed = prev.diff_node_ids(graph);
+        let mut updated = Vec::new();
+        let mut removed = Vec::new();
+        for id in changed {
+            if let Some(n) = graph.get_node(&id).filter(|n| visible(n)) {
+                updated.push(n);
+            } else if prev.get_node(&id).is_some_and(visible) {
+                removed.push(id);
+            }
+        }
+        context["upsert"] = json!(updated);
+        context["remove"] = json!(removed);
+        let (mut added_tombstones, mut removed_tombstones) = prev.diff_tombstones(graph);
+        added_tombstones.retain(|id| is_visible_tombstone_id(id));
+        removed_tombstones.retain(|id| is_visible_tombstone_id(id));
+        if !added_tombstones.is_empty() {
+            context["addTombstones"] = json!(added_tombstones);
+        }
+        if !removed_tombstones.is_empty() {
+            context["removeTombstones"] = json!(removed_tombstones);
+        }
+    } else {
+        context["nodes"] = json!(graph
+            .nodes
+            .values()
+            .filter(|n| visible(n))
+            .collect::<Vec<_>>());
+        if graph.has_tombstones() {
+            let tombstones: Vec<String> = graph
+                .tombstone_ids()
+                .into_iter()
+                .filter(|id| is_visible_tombstone_id(id))
+                .collect();
+            if !tombstones.is_empty() {
+                context["tombstones"] = json!(tombstones);
+            }
+        }
     }
 }
 
@@ -692,6 +1202,202 @@ fn annotate_file_error(err: String, paths: &[String]) -> String {
         }
         _ => err,
     }
+}
+
+fn annotate_project_error(err: String, targets: &[String]) -> String {
+    match targets {
+        [only] if !err.contains(only.as_str()) => format!("{err} (module '{only}')"),
+        [first, .., last] if !err.contains(first.as_str()) => format!(
+            "{err} (batch of {} modules: '{first}' .. '{last}')",
+            targets.len()
+        ),
+        _ => err,
+    }
+}
+
+fn needs_project_reassembly(result: &Value) -> bool {
+    result.get("fileChunk").is_some_and(|v| !v.is_null())
+        || result
+            .get("more")
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+}
+
+fn collect_project_pages(
+    worker: &mut Worker,
+    mut result: Value,
+    mut page_raw_len: usize,
+    targets: &[String],
+    policy: &SandboxPolicy,
+    start: Instant,
+) -> Result<Vec<Value>, String> {
+    let max_files = targets.len();
+    let mut files = Vec::new();
+    let mut active_file: Option<Vec<u8>> = None;
+    let mut total_streamed_bytes = 0usize;
+    let mut pages = 0usize;
+
+    loop {
+        pages += 1;
+        if pages > MAX_STREAMED_PROJECT_PAGES {
+            return Err(annotate_project_error(
+                format!(
+                    "Oversized plugin response: projection exceeded {MAX_STREAMED_PROJECT_PAGES} continuation pages"
+                ),
+                targets,
+            ));
+        }
+        let more = match result.get("more") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(annotate_project_error(
+                    "Invalid projection page: non-boolean more flag".into(),
+                    targets,
+                ));
+            }
+        };
+
+        if let Some(chunk) = result.get("fileChunk").filter(|v| !v.is_null()) {
+            if result
+                .get("files")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return Err(annotate_project_error(
+                    "Invalid projection page: mixed fileChunk and files".into(),
+                    targets,
+                ));
+            }
+            if files.len() >= max_files {
+                return Err(annotate_project_error(
+                    "Invalid projection page: too many projected files".into(),
+                    targets,
+                ));
+            }
+            if chunk["encoding"].as_str() != Some("base64") {
+                return Err(annotate_project_error(
+                    "Invalid projection page: unsupported fileChunk encoding".into(),
+                    targets,
+                ));
+            }
+            let data = chunk["data"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    annotate_project_error("Invalid projection page: empty fileChunk".into(), targets)
+                })?;
+            let done = chunk["done"].as_bool().ok_or_else(|| {
+                annotate_project_error(
+                    "Invalid projection page: missing fileChunk done flag".into(),
+                    targets,
+                )
+            })?;
+            let decoded = BASE64_STANDARD.decode(data).map_err(|e| {
+                annotate_project_error(
+                    format!("Invalid projection page: malformed base64 fileChunk: {e}"),
+                    targets,
+                )
+            })?;
+            if decoded.is_empty() {
+                return Err(annotate_project_error(
+                    "Invalid projection page: empty decoded fileChunk".into(),
+                    targets,
+                ));
+            }
+            total_streamed_bytes = total_streamed_bytes.saturating_add(decoded.len());
+            if total_streamed_bytes > MAX_STREAMED_PROJECTED_BYTES {
+                return Err(annotate_project_error(
+                    format!(
+                        "Oversized plugin response: projected output exceeded {MAX_STREAMED_PROJECTED_BYTES}-byte streamed limit"
+                    ),
+                    targets,
+                ));
+            }
+            let buf = active_file.get_or_insert_with(Vec::new);
+            buf.extend_from_slice(&decoded);
+            if done {
+                let raw = active_file.take().expect("active file present");
+                let file: Value = serde_json::from_slice(&raw).map_err(|e| {
+                    annotate_project_error(
+                        format!("Invalid projection page: malformed streamed projection JSON: {e}"),
+                        targets,
+                    )
+                })?;
+                if !file.is_object() {
+                    return Err(annotate_project_error(
+                        "Invalid projection page: streamed projection entry must be an object"
+                            .into(),
+                        targets,
+                    ));
+                }
+                files.push(file);
+            } else if !more {
+                return Err(annotate_project_error(
+                    "Invalid projection page: truncated streamed projection".into(),
+                    targets,
+                ));
+            }
+        } else {
+            if active_file.is_some() {
+                return Err(annotate_project_error(
+                    "Invalid projection page: expected fileChunk continuation".into(),
+                    targets,
+                ));
+            }
+            let page = result["files"].as_array_mut().ok_or_else(|| {
+                annotate_project_error("Invalid projection page".into(), targets)
+            })?;
+            if page.is_empty() {
+                if files.is_empty() && !more {
+                    break;
+                }
+                return Err(annotate_project_error(
+                    "Invalid projection page: no forward progress".into(),
+                    targets,
+                ));
+            }
+            if files.len().saturating_add(page.len()) > max_files {
+                return Err(annotate_project_error(
+                    "Invalid projection page: too many projected files".into(),
+                    targets,
+                ));
+            }
+            total_streamed_bytes = total_streamed_bytes.saturating_add(page_raw_len);
+            if total_streamed_bytes > MAX_STREAMED_PROJECTED_BYTES {
+                return Err(annotate_project_error(
+                    format!(
+                        "Oversized plugin response: projected output exceeded {MAX_STREAMED_PROJECTED_BYTES}-byte streamed limit"
+                    ),
+                    targets,
+                ));
+            }
+            files.append(page);
+        }
+
+        if !more {
+            break;
+        }
+        worker.sequence += 1;
+        let next = json!({
+            "jsonrpc": "2.0",
+            "id": worker.sequence,
+            "method": "plugin/project_next",
+            "params": {}
+        });
+        let (next_val, next_len) = worker
+            .reply_with_len(&next, policy, start)
+            .map_err(|err| annotate_project_error(err, targets))?;
+        result = next_val;
+        page_raw_len = next_len;
+    }
+
+    if active_file.is_some() {
+        return Err(annotate_project_error(
+            "Invalid projection page: truncated streamed projection".into(),
+            targets,
+        ));
+    }
+    Ok(files)
 }
 
 fn needs_parse_reassembly(result: &Value) -> bool {
@@ -1157,16 +1863,81 @@ impl Worker {
         policy: &SandboxPolicy,
         start: Instant,
     ) -> Result<String, String> {
+        let redact = |err: String| {
+            if policy.has_redactions() {
+                policy.redaction_registry().redact_text(&err)
+            } else {
+                err
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let response = if self.sequence == 1 && self.staged_launch.is_some() {
+            let mut retry_idx = 0usize;
+            loop {
+                let remaining = policy.timeout.saturating_sub(start.elapsed());
+                match self.child.exchange(line.clone(), remaining) {
+                    Ok(response) => {
+                        self.staged_launch = None;
+                        break response;
+                    }
+                    Err(err) => {
+                        let should_retry = self.staged_launch.as_ref().is_some_and(|launch| {
+                            self.child.exited_with_linux_etxtbsy(&launch.staged_entry)
+                        });
+                        if !should_retry {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        let Some(&delay_ms) =
+                            crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                        else {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        };
+                        retry_idx += 1;
+                        let remaining = policy.timeout.saturating_sub(start.elapsed());
+                        if remaining.is_zero() {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        std::thread::sleep(Duration::from_millis(delay_ms).min(remaining));
+                        let remaining = policy.timeout.saturating_sub(start.elapsed());
+                        if remaining.is_zero() {
+                            self.staged_launch = None;
+                            return Err(redact(err));
+                        }
+                        let Some(launch) = self.staged_launch.as_ref() else {
+                            return Err(redact(err));
+                        };
+                        let respawn_policy = SandboxPolicy {
+                            timeout: remaining,
+                            ..policy.clone()
+                        };
+                        self.child.kill();
+                        self.launcher = None;
+                        let (child, launcher) = spawn_interactive_child(
+                            self.scratch.path(),
+                            &launch.program,
+                            &launch.args,
+                            &respawn_policy,
+                        )
+                        .map_err(redact)?;
+                        self.child = child;
+                        self.launcher = launcher;
+                    }
+                }
+            }
+        } else {
+            self.staged_launch = None;
+            self.child
+                .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
+                .map_err(redact)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let response = self
             .child
             .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
-            .map_err(|err| {
-                if policy.has_redactions() {
-                    policy.redaction_registry().redact_text(&err)
-                } else {
-                    err
-                }
-            })?;
+            .map_err(redact)?;
         if response.len() > policy.max_output_bytes {
             return Err(format!(
                 "Oversized plugin response ({} bytes > {} byte limit)",
@@ -1194,24 +1965,19 @@ impl Worker {
         policy: &SandboxPolicy,
         start: Instant,
     ) -> Result<Value, String> {
+        self.reply_with_len(request, policy, start)
+            .map(|(value, _)| value)
+    }
+
+    fn reply_with_len(
+        &mut self,
+        request: &Value,
+        policy: &SandboxPolicy,
+        start: Instant,
+    ) -> Result<(Value, usize), String> {
         let line = request.to_string();
-        let response = self
-            .child
-            .exchange(line, policy.timeout.saturating_sub(start.elapsed()))
-            .map_err(|err| {
-                if policy.has_redactions() {
-                    policy.redaction_registry().redact_text(&err)
-                } else {
-                    err
-                }
-            })?;
-        if response.len() > policy.max_output_bytes {
-            return Err(format!(
-                "Oversized plugin response ({} bytes > {} byte limit)",
-                response.len(),
-                policy.max_output_bytes
-            ));
-        }
+        let response = self.exchange_raw_line(line, policy, start)?;
+        let response_len = response.len();
         let mut envelope: Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
         if envelope["jsonrpc"] != "2.0"
             || envelope["id"] != self.sequence
@@ -1234,10 +2000,11 @@ impl Worker {
                 "Invalid or rejected plugin response for {method}: {detail}"
             ));
         }
-        envelope
+        let result = envelope
             .get_mut("result")
             .map(Value::take)
-            .ok_or_else(|| "Missing plugin result".into())
+            .ok_or_else(|| "Missing plugin result".to_string())?;
+        Ok((result, response_len))
     }
 }
 
@@ -1266,6 +2033,64 @@ mod tests {
         assert_eq!(
             exited.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_interactive_worker_recovers_from_transient_etxtbsy_once_before_execution() {
+        use super::{spawn_interactive_child, StagedLaunch, Worker};
+        use crate::sandbox::{write_staged_executable, SandboxPolicy};
+        use std::fs::OpenOptions;
+        use std::time::Instant;
+
+        let echo_script = b"#!/bin/sh\nwhile IFS= read -r line; do printf '%s\\n' \"$line\"; done\n";
+        let scratch = tempfile::tempdir().unwrap();
+        let staged = scratch.path().join("ket-lang-echo");
+        write_staged_executable(&staged, echo_script, 0o700).unwrap();
+        let program = staged.to_string_lossy().into_owned();
+        let policy = SandboxPolicy::for_timeout(Duration::from_secs(5));
+
+        let transient_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(transient_writer);
+        });
+        let (child, launcher) =
+            spawn_interactive_child(scratch.path(), &program, &[], &policy).unwrap();
+        let mut worker = Worker {
+            child,
+            launcher,
+            scratch,
+            staged_launch: Some(StagedLaunch {
+                staged_entry: staged,
+                program,
+                args: Vec::new(),
+            }),
+            policy: policy.clone(),
+            last: Instant::now(),
+            sequence: 1,
+            bind_graph: None,
+            _slot_guard: crate::worker_pool::global_pool()
+                .acquire_spawn_slot()
+                .unwrap()
+                .commit(),
+        };
+        let reply = worker
+            .exchange_raw_line(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}".into(),
+                &policy,
+                Instant::now(),
+            )
+            .expect("fresh interactive worker should recover from transient launcher ETXTBSY");
+        releaser.join().unwrap();
+        assert_eq!(
+            reply.trim(),
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+        );
+        assert!(
+            worker.staged_launch.is_none(),
+            "staged launch retry state must clear as soon as the worker responds"
         );
     }
 }

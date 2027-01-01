@@ -53,9 +53,14 @@ pub(crate) struct Signing {
 
 type Signer = Box<dyn FnOnce(ket_crypto::ReleaseManifest) -> Result<LmsReleaseAttestation, String>>;
 
+fn open_release_workspace(repo: &Path) -> Result<KetWorkspaceServer, String> {
+    crate::service::fail_closed_if_service_enabled("release", Some(repo), None)?;
+    KetWorkspaceServer::new(repo, None, McpProfile::Full)
+}
+
 impl Signing {
     fn open(self) -> Result<(KetWorkspaceServer, LmsReleasePublicKey, Signer), String> {
-        let ws = KetWorkspaceServer::new(&self.repo, None, McpProfile::Full)?;
+        let ws = open_release_workspace(&self.repo)?;
         if let Some(path) = self.external_pubkey {
             let public: LmsReleasePublicKey =
                 serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
@@ -120,7 +125,7 @@ fn verify_record(
     if pubkey.is_some() && roots.is_some() {
         return Err("Choose either --pubkey or --trust-roots".into());
     }
-    let ws = KetWorkspaceServer::new(repo, None, McpProfile::Full)?;
+    let ws = open_release_workspace(repo)?;
     let r = ws.releases().get(label).ok_or("Unknown release")?;
     if expected.is_some_and(|s| s != label) {
         return Err("Release label mismatch".into());
@@ -226,8 +231,6 @@ pub(crate) enum ReleaseAction {
         warn_threshold: u64,
         #[arg(long, default_value_t = DEFAULT_LOW_LEAF_PERCENT)]
         warn_percent: u8,
-        #[arg(long)]
-        json: bool,
     },
     /// Build a canonical unsigned release manifest JSON for external durable HSM/KMS signing
     Manifest {
@@ -524,7 +527,7 @@ const fn status_label(status: ReleaseTrustRootStatus) -> &'static str {
 pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
     match action {
         ReleaseAction::Pin { pubkey, repo } => {
-            let mut ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            let mut ws = open_release_workspace(&repo)?;
             let actor = ws.local_signer()?;
             if !ws
                 .effective_actor_policy(&actor.actor_id)
@@ -584,7 +587,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             Ok(())
         }
         ReleaseAction::List { repo } => {
-            let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            let ws = open_release_workspace(&repo)?;
             println!(
                 "{}",
                 json!(ws
@@ -596,7 +599,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             Ok(())
         }
         ReleaseAction::Show { label, repo } => {
-            let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
+            let ws = open_release_workspace(&repo)?;
             let r = ws.releases().get(&label).ok_or("Unknown release")?;
             println!("{}", r.inspect(&ws.release_trust_roots));
             Ok(())
@@ -620,7 +623,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             };
             let need_ws = key_file.is_none() || pin;
             let mut ws_opt = if need_ws {
-                Some(KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?)
+                Some(open_release_workspace(&src_dir)?)
             } else {
                 None
             };
@@ -661,9 +664,9 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             key_file,
             warn_threshold,
             warn_percent,
-            json: as_json,
         } => {
-            let ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let as_json = crate::cli_contract::is_json();
+            let ws = open_release_workspace(&src_dir)?;
             let state_path = match key_file {
                 Some(path) => path,
                 None => ws.release_key_path()?,
@@ -747,7 +750,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             sha512sums,
             out,
         } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let mut ws = open_release_workspace(&src_dir)?;
             let sums_digest = match sha512sums {
                 Some(ref path) => Some(file_sha512_hex(path)?),
                 None => None,
@@ -773,7 +776,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             warn_threshold,
             warn_percent,
         } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let mut ws = open_release_workspace(&src_dir)?;
             let sums_digest = match sha512sums {
                 Some(ref path) => Some(file_sha512_hex(path)?),
                 None => None,
@@ -970,7 +973,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                 Some(id) => id,
                 None => generate_release_key_id()?,
             };
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let mut ws = open_release_workspace(&src_dir)?;
             let new_key_path = match key_file {
                 Some(path) => path,
                 None => ws.release_key_path()?,
@@ -1095,7 +1098,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
             Ok(())
         }
         ReleaseAction::Revoke { key_id, src_dir } => {
-            let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
+            let mut ws = open_release_workspace(&src_dir)?;
             let revoked = ws.revoke_release_trust_root(&key_id)?;
             println!(
                 "Revoked release trust root '{}' in .ket/config.json (status={})",
