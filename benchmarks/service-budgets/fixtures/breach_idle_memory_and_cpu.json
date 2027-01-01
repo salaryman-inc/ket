@@ -1,0 +1,74 @@
+{
+  "contract_id": "ket-service-budgets",
+  "version": 1,
+  "description": "Synthetic regression fixture: idle memory ceiling breach (>64 MiB), idle CPU >0.1%, surviving idle worker, unexpected disk write, unsolicited network event, and cold repo polling.",
+  "reference_host": false,
+  "ram": 17179869184,
+  "warmup_secs": 15,
+  "observation_window_secs": 60,
+  "host_baseline": {
+    "os": "Linux 6.12 x86_64 (synthetic regression)",
+    "cpu": "Synthetic 8-core host",
+    "cores": 8,
+    "effective_ram_bytes": 17179869184,
+    "idle_load_avg_1m": 0.2,
+    "noisy_host": false,
+    "competing_processes_note": "Synthetic regression fixture"
+  },
+  "instrumentation_overhead": {
+    "quiet_idle_sampling_mode": "window_endpoints_only_zero_ipc",
+    "proc_snapshot_ms": 0.7,
+    "ipc_calls_during_quiet_window": 0,
+    "notes": "Synthetic idle regression check"
+  },
+  "hardware_gaps": [
+    "Synthetic regression fixture"
+  ],
+  "regimes": {
+    "quiet_idle": {
+      "cold_registered_repos": 5,
+      "resident_repos": 0,
+      "active_subscriptions": 0,
+      "active_jobs": 0,
+      "memory_accounting_method": "pss_mib",
+      "series": {
+        "service_idle_resident_mib": [71.5],
+        "service_idle_cold_processes": [1],
+        "service_idle_loaded_graphs": [1],
+        "service_idle_workers": [1],
+        "service_idle_cpu_percent": [0.42],
+        "service_idle_wakeups_per_sec": [40.0],
+        "service_idle_disk_write_bytes": [4096],
+        "service_idle_unsolicited_network": [1],
+        "service_idle_repo_polls": [3]
+      },
+      "rss_upper_bound_mib": 79.0
+    },
+    "configured_subscriptions": {
+      "active_subscriptions": 0,
+      "resident_repos": 0,
+      "cpu_percent": 0.0,
+      "wakeups_per_sec": 0.0,
+      "resident_pss_mib": 0.0,
+      "resident_rss_mib": 0.0,
+      "idle_workers": 0,
+      "disk_write_bytes": 0,
+      "unsolicited_network": 0,
+      "notes": "Not exercised in this idle regression fixture."
+    },
+    "active_jobs": {
+      "concurrent_jobs": 0,
+      "resident_repos": 0,
+      "cpu_percent": 0.0,
+      "wakeups_per_sec": 0.0,
+      "peak_pss_mib": 0.0,
+      "peak_rss_mib": 0.0,
+      "peak_workers": 0,
+      "notes": "Not exercised in this idle regression fixture."
+    }
+  },
+  "aggregate_service": {},
+  "standalone_comparisons": {},
+  "per_workspace": {},
+  "incremental_session": {}
+}

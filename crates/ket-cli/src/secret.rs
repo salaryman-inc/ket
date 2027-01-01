@@ -1,4 +1,5 @@
 mod custody;
+use crate::cli_contract::{self, CliError};
 use clap::Subcommand;
 use ket_core::{infer_track_from_scope, SecretValueKind};
 use ket_crypto::persistence::write_private;
@@ -71,8 +72,9 @@ pub(super) enum SecretAction {
         encryption_key: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
+        /// Prompt interactively for the secret value when stdin is a TTY (automation should pipe stdin)
         #[arg(long)]
-        json: bool,
+        interactive: bool,
     },
     /// Grant an enrolled actor access to a confidentiality scope
     Grant {
@@ -86,8 +88,6 @@ pub(super) enum SecretAction {
         encryption_key: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
     },
     /// Revoke an actor from a scope, rotate its DEK, and flag exposed secrets as `NeedsRotation`
     Revoke {
@@ -99,15 +99,11 @@ pub(super) enum SecretAction {
         key_file: Option<PathBuf>,
         #[arg(long)]
         store: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
     },
     /// Verify keyring/envelope integrity and report scopes and secrets needing rotation
     Audit {
         #[arg(long)]
         store: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
     },
     /// Decrypt authorized track secrets strictly in memory and inject into a child command
     Run {
@@ -133,6 +129,7 @@ fn open_workspace(store: Option<PathBuf>) -> Result<KetWorkspaceServer, String> 
     if !root.join(".ket/config.json").is_file() {
         return Err("Run ket init first".into());
     }
+    crate::service::fail_closed_if_service_enabled("secret", Some(&root), None)?;
     KetWorkspaceServer::new(root, None, McpProfile::Full)
 }
 
@@ -146,10 +143,24 @@ fn read_encryption_key(path: &Path) -> Result<ActorEncryptionKeyPair, String> {
     schema::decode(&raw).map_err(|e| format!("Invalid encryption key {}: {e}", path.display()))
 }
 
-fn read_secret_from_stdin(key: &str, scope: &str, env: &str) -> Result<Vec<u8>, String> {
+fn read_secret_from_stdin(
+    key: &str,
+    scope: &str,
+    env: &str,
+    interactive: bool,
+) -> Result<Vec<u8>, String> {
     let stdin = io::stdin();
     let mut raw = String::new();
     if stdin.is_terminal() {
+        if !interactive {
+            return Err(CliError::interactive_required(
+                "Refusing to wait for interactive secret input on a TTY without --interactive",
+            )
+            .with_next_step(format!(
+                "Pipe the secret on stdin (e.g. `printf '%s' \"$SECRET\" | ket secret set {scope} {key}`) or pass `--interactive`."
+            ))
+            .into_tagged_string());
+        }
         eprint!("Enter value for {key} ({scope} / {env}): ");
         io::stderr().flush().map_err(|e| e.to_string())?;
         stdin
@@ -157,6 +168,14 @@ fn read_secret_from_stdin(key: &str, scope: &str, env: &str) -> Result<Vec<u8>, 
             .read_line(&mut raw)
             .map_err(|e| format!("Failed to read secret from TTY: {e}"))?;
     } else {
+        if interactive {
+            cli_contract::require_interactive_tty(
+                "secret input",
+                &format!(
+                    "Pipe the secret value directly on stdin without `--interactive`: `printf '%s' \"$SECRET\" | ket secret set {scope} {key}`."
+                ),
+            )?;
+        }
         stdin
             .lock()
             .read_to_string(&mut raw)
@@ -164,6 +183,15 @@ fn read_secret_from_stdin(key: &str, scope: &str, env: &str) -> Result<Vec<u8>, 
     }
     while raw.ends_with('\n') || raw.ends_with('\r') {
         raw.pop();
+    }
+    if raw.is_empty() {
+        return Err(CliError::invalid_invocation(
+            "No secret value provided on stdin (empty or closed input)",
+        )
+        .with_next_step(format!(
+            "Pipe a non-empty value on stdin or run `ket secret set {scope} {key} --interactive` in a TTY."
+        ))
+        .into_tagged_string());
     }
     Ok(raw.into_bytes())
 }
@@ -230,11 +258,12 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             key_file,
             encryption_key,
             store,
-            json: as_json,
+            interactive,
         } => {
+            let as_json = cli_contract::is_json();
             let track_name = track.unwrap_or_else(|| infer_track_from_scope(&scope));
             let value_kind = SecretValueKind::parse_kind(&value_type)?;
-            let plaintext_value = read_secret_from_stdin(&key, &scope, &track_name)?;
+            let plaintext_value = read_secret_from_stdin(&key, &scope, &track_name, interactive)?;
             let mut ws = open_workspace(store)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
             let enc_kp = encryption_key
@@ -282,8 +311,8 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             key_file,
             encryption_key,
             store,
-            json: as_json,
         } => {
+            let as_json = cli_contract::is_json();
             let mut ws = open_workspace(store)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
             let enc_kp = encryption_key
@@ -323,8 +352,8 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             actor,
             key_file,
             store,
-            json: as_json,
         } => {
+            let as_json = cli_contract::is_json();
             let mut ws = open_workspace(store)?;
             let signer = key_file.as_deref().map(read_signing_key).transpose()?;
             let report = ws.revoke_secret_scope_with_provider(
@@ -363,10 +392,8 @@ pub(super) fn run(action: SecretAction) -> Result<(), String> {
             }
             Ok(())
         }
-        SecretAction::Audit {
-            store,
-            json: as_json,
-        } => {
+        SecretAction::Audit { store } => {
+            let as_json = cli_contract::is_json();
             let ws = open_workspace(store)?;
             let report = ws.audit_secrets()?;
             if as_json {
