@@ -16,16 +16,18 @@ use ket_core::{CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, Encryp
 use ket_crypto::{sign_cert, sign_patch, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
 use ket_daemon::server::{DaemonSyncWorktreeRequest, LifecycleClock, ManualClock};
 use ket_daemon::service_ipc::{
-    sign_resume_agent_credential_with_options, BoundServiceRequest, BoundedWaitPolicy,
-    CallerBinding, CanonicalStoreIdentity, CursorResetReason, DrainReason, NegotiationOffer,
-    ResumeSubscriptionRequest, ResumeSubscriptionResponse, SemanticEventCategory,
-    ServiceModePolicy, StoreRequestBinding, SubscriptionFilter,
+    sign_resume_agent_credential_with_options, sign_resume_agent_credential_with_wait,
+    BoundServiceRequest, BoundedWaitPolicy, CallerBinding, CanonicalStoreIdentity,
+    CursorResetReason, DrainReason, NegotiationOffer, ResumeSubscriptionRequest,
+    ResumeSubscriptionResponse, SemanticEventCategory, ServiceCapability, ServiceModePolicy,
+    StoreRequestBinding, SubscriptionFilter, DEFAULT_RESUME_WAIT_TIMEOUT_MS,
+    MAX_RESUME_WAIT_TIMEOUT_MS,
 };
 use ket_daemon::user_service::{
     connect_or_select_user_service, opaque_lens_id, resolve_local_store_identity, CallerSigner,
     HostEvictionPolicy, LensOpenRequest, ServiceConsumerState, ServiceEventBatch,
-    ServiceEventConsumer, UserServiceBackend, UserServiceClient, UserServiceConfig,
-    UserServiceServer,
+    ServiceEventConsumer, SubscriberCancelSignal, UserServiceBackend, UserServiceClient,
+    UserServiceConfig, UserServiceServer,
 };
 use ket_daemon::{
     init_ket_workspace_in, open_human_lens, register_lens, KetWorkspaceServer, LensRegistryEntry,
@@ -832,6 +834,7 @@ fn bounded_replay_backpressure_slow_consumer_eviction_duplicate_delivery_and_pop
         filter: Some(sym_filter),
         max_events: Some(50),
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: signed_cred,
     };
     let tamper_err = agent_client
@@ -3117,6 +3120,993 @@ fn offline_proposal_and_verification_transitions_on_reload_emit_explicit_gap_res
     }
 
     server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn blocking_delivery_wakes_immediately_on_commit_respects_bound_and_rejects_oversized_or_tampered_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("repo-blocking-active");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[("pricing.py", "def calcPrice(x):\n    return x + 1\n")],
+    );
+
+    let now = real_now_unix();
+    let ca_key = ActorKeyPair::generate("ca-blocking").unwrap();
+    let agent_key = ActorKeyPair::generate("agent-blocking").unwrap();
+    let agent_cert = sign_agent_cert(
+        &ca_key,
+        &agent_key,
+        "cert-blocking-1",
+        now,
+        CertScope {
+            allowed_modules: vec!["pricing".to_owned()],
+            allowed_read_modules: vec!["pricing".to_owned()],
+            allowed_tracks: vec!["*".to_owned()],
+            ..CertScope::default()
+        },
+    );
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home.clone()),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "agent-blocking",
+            &agent_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["pricing".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let owner_client = connect_client(&state_dir, "cli-owner-block", "owner", &clock);
+    let agent_client = connect_client(&state_dir, "cli-agent-block", "agent-blocking", &clock);
+    assert!(agent_client.supports_blocking_subscription_delivery());
+    assert!(agent_client
+        .ipc()
+        .session()
+        .contract
+        .supports(&ServiceCapability::BlockingSubscriptionDelivery));
+
+    let owner_signer = CallerSigner::human(owner_key.clone()).unwrap();
+    let agent_signer = CallerSigner::agent(agent_key.clone(), agent_cert.clone()).unwrap();
+
+    let sub = agent_client
+        .subscribe(&store_id, &agent_signer, None, &*clock)
+        .unwrap();
+
+    // 1. Oversized waitTimeoutMs fails closed with InvalidInvocation.
+    let oversized_err = agent_client
+        .resume_subscription_blocking(
+            &store_id,
+            &agent_signer,
+            sub.cursor_token.clone(),
+            None,
+            None,
+            None,
+            Some(MAX_RESUME_WAIT_TIMEOUT_MS + 1),
+            &*clock,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(oversized_err.code, WorkspaceErrorCode::InvalidInvocation);
+
+    // 2. Tampering with waitTimeoutMs after signing PoP fails closed with PermissionDenied.
+    let bound_req = BoundServiceRequest {
+        protocol_version: agent_client.protocol_version(),
+        store: StoreRequestBinding::from(&store_id),
+        caller: CallerBinding {
+            caller_id: "agent-blocking".to_owned(),
+            client_id: "cli-agent-block".to_owned(),
+        },
+        service_epoch: agent_client.service_epoch(),
+        request_id: "req-tamper-wait-1".to_owned(),
+        operation: "subscription.resume".to_owned(),
+        expected_frontier: None,
+        payload: json!({}),
+    };
+    let signed_cred = sign_resume_agent_credential_with_wait(
+        &agent_key,
+        agent_cert,
+        &store_id,
+        &bound_req,
+        &sub.cursor_token,
+        None,
+        None,
+        None,
+        None,
+        Some(500),
+        &*clock,
+    )
+    .unwrap();
+    let tampered_req = ResumeSubscriptionRequest {
+        request: bound_req,
+        cursor_token: sub.cursor_token,
+        module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
+        wait_timeout_ms: Some(2_000),
+        credential: signed_cred,
+    };
+    let tamper_err = agent_client
+        .ipc()
+        .resume_subscription(&tampered_req, &*clock)
+        .unwrap_err();
+    assert_eq!(
+        tamper_err.code,
+        WorkspaceErrorCode::PermissionDenied,
+        "tampering with waitTimeoutMs after signing PoP must fail closed"
+    );
+
+    // 3. Idle bounded wait blocks for ~wait_timeout_ms and returns empty Replay cleanly.
+    let mut consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
+    consumer
+        .subscribe(&agent_client, &store_id, &agent_signer, &*clock)
+        .unwrap();
+    let idle_start = std::time::Instant::now();
+    let idle_batch = consumer
+        .wait_batch(&agent_client, &store_id, &agent_signer, 200, &*clock, None)
+        .unwrap();
+    let idle_elapsed = idle_start.elapsed();
+    assert!(
+        idle_elapsed >= Duration::from_millis(150),
+        "bounded blocking wait returned too early ({idle_elapsed:?})"
+    );
+    assert!(
+        idle_elapsed < Duration::from_secs(3),
+        "bounded blocking wait exceeded bound ({idle_elapsed:?})"
+    );
+    match idle_batch {
+        ServiceEventBatch::Events { events, .. } => assert!(events.is_empty()),
+        other => panic!("expected empty Events batch on idle timeout, got {other:?}"),
+    }
+
+    // 4. Active delivery wakes immediately on commit rather than waiting for 15s bound.
+    let store_bg = store_id.clone();
+    let clock_bg = Arc::clone(&clock);
+    let mut consumer_bg = consumer.clone();
+    let waiter = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let batch = consumer_bg
+            .wait_batch(
+                &agent_client,
+                &store_bg,
+                &agent_signer,
+                15_000,
+                &*clock_bg,
+                None,
+            )
+            .unwrap();
+        (started.elapsed(), batch, consumer_bg)
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    let commit_started = std::time::Instant::now();
+    let landed = sign_mcp_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::calcPrice",
+            "code": "def calcPrice(x):\n    return x + 42\n",
+            "intent": "Active delivery commit while subscriber is blocked",
+        }),
+        "op-blocking-active-1",
+        &clock,
+    );
+    assert_eq!(landed["ok"], true, "{landed}");
+
+    let (total_wait, active_batch, _consumer_after) = waiter.join().unwrap();
+    let delivery_after_commit = commit_started.elapsed();
+    assert!(
+        total_wait < Duration::from_secs(5),
+        "blocking subscriber must wake immediately on commit instead of waiting 15s (waited {total_wait:?})"
+    );
+    assert!(
+        delivery_after_commit < Duration::from_secs(2),
+        "active delivery latency after commit was too high ({delivery_after_commit:?})"
+    );
+    match active_batch {
+        ServiceEventBatch::Events { events, .. } => {
+            assert!(
+                !events.is_empty(),
+                "expected delivered events on active commit"
+            );
+            assert!(
+                events.iter().any(|ev| ev["type"] == "symbol.changed"),
+                "expected symbol.changed event, got {events:?}"
+            );
+        }
+        other => panic!("expected Events batch on active commit, got {other:?}"),
+    }
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_forbidden_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("repo-blocking-auth");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[
+            ("alpha.py", "def alphaFn(x):\n    return x + 1\n"),
+            ("beta.py", "def betaFn(x):\n    return x * 2\n"),
+        ],
+    );
+
+    let now = real_now_unix();
+    let ca_key = ActorKeyPair::generate("ca-auth-block").unwrap();
+    let alpha_key = ActorKeyPair::generate("alpha-agent").unwrap();
+    let dual_key = ActorKeyPair::generate("dual-agent").unwrap();
+    let short_key = ActorKeyPair::generate("short-agent").unwrap();
+
+    let alpha_cert = sign_agent_cert(
+        &ca_key,
+        &alpha_key,
+        "cert-alpha-block",
+        now,
+        CertScope {
+            allowed_modules: vec!["alpha".to_owned()],
+            allowed_read_modules: vec!["alpha".to_owned()],
+            allowed_tracks: vec!["*".to_owned()],
+            ..CertScope::default()
+        },
+    );
+    let dual_cert = sign_agent_cert(
+        &ca_key,
+        &dual_key,
+        "cert-dual-block",
+        now,
+        CertScope {
+            allowed_modules: vec!["alpha".to_owned(), "beta".to_owned()],
+            allowed_read_modules: vec!["alpha".to_owned(), "beta".to_owned()],
+            allowed_tracks: vec!["*".to_owned()],
+            ..CertScope::default()
+        },
+    );
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home.clone()),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "alpha-agent",
+            &alpha_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.register_public_key_agent(
+            "dual-agent",
+            &dual_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned(), "beta".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.register_public_key_agent(
+            "short-agent",
+            &short_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+
+    let clock = Arc::new(ket_daemon::SystemClock::new());
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let connect_sys = |client_id: &str, caller_id: &str| -> UserServiceClient {
+        match connect_or_select_user_service(
+            &state_dir,
+            ServiceModePolicy::Enabled,
+            client_id,
+            caller_id,
+            &NegotiationOffer::default_v1(),
+            clock.as_ref(),
+            BoundedWaitPolicy::default(),
+            false,
+        )
+        .unwrap()
+        {
+            UserServiceBackend::Service(c) => *c,
+            UserServiceBackend::Embedded => panic!("expected service"),
+        }
+    };
+
+    let owner_client = connect_sys("cli-owner-auth", "owner");
+    let alpha_client = connect_sys("cli-alpha-auth", "alpha-agent");
+    let dual_client = connect_sys("cli-dual-auth", "dual-agent");
+    let short_client = connect_sys("cli-short-auth", "short-agent");
+
+    let owner_signer = CallerSigner::human(owner_key.clone()).unwrap();
+    let alpha_signer = CallerSigner::agent(alpha_key, alpha_cert).unwrap();
+    let dual_signer = CallerSigner::agent(dual_key, dual_cert).unwrap();
+
+    let sign_land_sys = |symbol: &str, code: &str, op_id: &str| {
+        let mut args = json!({
+            "actorId": "owner",
+            "symbol": symbol,
+            "code": code,
+            "intent": op_id,
+            "metadata": { OPERATION_ID_METADATA_KEY: op_id },
+            "prepareOnly": true,
+        });
+        let prep = owner_client
+            .call_tool(&store_id, &owner_signer, None, "ket_land", args.clone(), clock.as_ref())
+            .unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        args["prepareOnly"] = json!(false);
+        let mut patch: CausalPatch = serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        args["clientSignature"] = json!(sign_patch(&mut patch, &owner_key).unwrap());
+        let res = owner_client
+            .call_tool(
+                &store_id,
+                &owner_signer,
+                Some(op_id.to_owned()),
+                "ket_land",
+                args,
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+    };
+
+    // 1. Restricted alpha subscriber MUST NOT wake early when forbidden beta commits (no timing oracle).
+    let mut alpha_consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
+    alpha_consumer
+        .subscribe(&alpha_client, &store_id, &alpha_signer, clock.as_ref())
+        .unwrap();
+
+    let store_bg = store_id.clone();
+    let clock_bg = Arc::clone(&clock);
+    let alpha_signer_bg = alpha_signer.clone();
+    let alpha_client_t1 = connect_sys("cli-alpha-auth-t1", "alpha-agent");
+    let mut alpha_consumer_t1 = alpha_consumer.clone();
+    let silent_waiter = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let batch = alpha_consumer_t1
+            .wait_batch(
+                &alpha_client_t1,
+                &store_bg,
+                &alpha_signer_bg,
+                400,
+                clock_bg.as_ref(),
+                None,
+            )
+            .unwrap();
+        (t0.elapsed(), batch, alpha_consumer_t1)
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    sign_land_sys(
+        "beta::betaFn",
+        "def betaFn(x):\n    return x * 3\n",
+        "op-hidden-beta-1",
+    );
+    let (silent_elapsed, silent_batch, mut alpha_consumer) = silent_waiter.join().unwrap();
+    assert!(
+        silent_elapsed >= Duration::from_millis(330),
+        "restricted subscriber woke early on hidden beta event ({silent_elapsed:?}) — timing leak!"
+    );
+    match silent_batch {
+        ServiceEventBatch::Events {
+            events, latest_seq, ..
+        } => {
+            assert!(events.is_empty(), "hidden beta event leaked: {events:?}");
+            assert_eq!(latest_seq, 0, "hidden beta event leaked sequence number");
+        }
+        other => panic!("expected empty silent Replay, got {other:?}"),
+    }
+
+    // 2. While waiting, forbidden beta commits followed by authorized alpha -> delivers ONLY alpha.
+    let store_bg2 = store_id.clone();
+    let clock_bg2 = Arc::clone(&clock);
+    let alpha_signer_bg2 = alpha_signer.clone();
+    let alpha_waiter2 = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let batch = alpha_consumer
+            .wait_batch(
+                &alpha_client,
+                &store_bg2,
+                &alpha_signer_bg2,
+                15_000,
+                clock_bg2.as_ref(),
+                None,
+            )
+            .unwrap();
+        (t0.elapsed(), batch)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    sign_land_sys(
+        "beta::betaFn",
+        "def betaFn(x):\n    return x * 4\n",
+        "op-hidden-beta-2",
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    sign_land_sys(
+        "alpha::alphaFn",
+        "def alphaFn(x):\n    return x + 10\n",
+        "op-visible-alpha-1",
+    );
+    let (alpha_elapsed, alpha_batch2) = alpha_waiter2.join().unwrap();
+    assert!(alpha_elapsed < Duration::from_secs(5));
+    match alpha_batch2 {
+        ServiceEventBatch::Events { events, .. } => {
+            assert!(!events.is_empty());
+            let serialized = serde_json::to_string(&events).unwrap();
+            assert!(
+                !serialized.contains("betaFn"),
+                "restricted subscriber received forbidden beta symbol: {serialized}"
+            );
+            assert!(serialized.contains("alphaFn"));
+        }
+        other => panic!("expected alpha Events, got {other:?}"),
+    }
+
+    // 3. Mid-wait policy narrowing: dual-agent loses beta read permission -> ScopeChanged reset.
+    let mut dual_consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
+    dual_consumer
+        .subscribe(&dual_client, &store_id, &dual_signer, clock.as_ref())
+        .unwrap();
+    let store_bg3 = store_id.clone();
+    let clock_bg3 = Arc::clone(&clock);
+    let dual_signer_bg = dual_signer.clone();
+    let dual_client_t1 = connect_sys("cli-dual-auth-t1", "dual-agent");
+    let dual_waiter = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let batch = dual_consumer
+            .wait_batch(
+                &dual_client_t1,
+                &store_bg3,
+                &dual_signer_bg,
+                15_000,
+                clock_bg3.as_ref(),
+                None,
+            )
+            .unwrap();
+        (t0.elapsed(), batch, dual_consumer)
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    {
+        let sid = ket_workspace_host::CanonicalStoreId::local(&store_id.canonical_store_root);
+        let leased = server
+            .host()
+            .acquire_lease(
+                &sid,
+                &ket_daemon::user_service::LocalOpenOptions::default(),
+                ket_workspace_host::LeaseKind::WriteOperation,
+                "narrow-dual-agent",
+            )
+            .unwrap();
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                if let Some(pol) = ws.policies.get_mut("dual-agent") {
+                    pol.allowed_read_modules = vec!["alpha".to_owned()];
+                }
+                ws.persist_all()
+            })
+            .unwrap();
+    }
+    // Trigger a store event so the waiter wakes and revalidates against the narrowed policy.
+    sign_land_sys(
+        "beta::betaFn",
+        "def betaFn(x):\n    return x * 5\n",
+        "op-beta-after-narrow",
+    );
+    let (dual_elapsed, dual_batch, mut dual_consumer) = dual_waiter.join().unwrap();
+    assert!(dual_elapsed < Duration::from_secs(5));
+    assert!(
+        matches!(
+            dual_batch,
+            ServiceEventBatch::ResetRequired {
+                reason: CursorResetReason::ScopeChanged,
+                ..
+            }
+        ),
+        "mid-wait policy narrowing must trigger ScopeChanged reset without leaking beta event, got {dual_batch:?}"
+    );
+    dual_consumer.mark_reconciled();
+
+    // 4. Mid-wait actor revocation wakes immediately and fails closed with Revoked/PermissionDenied.
+    let store_bg4 = store_id.clone();
+    let clock_bg4 = Arc::clone(&clock);
+    let revoke_waiter = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let batch = dual_consumer
+            .wait_batch(
+                &dual_client,
+                &store_bg4,
+                &dual_signer,
+                15_000,
+                clock_bg4.as_ref(),
+                None,
+            )
+            .unwrap();
+        (t0.elapsed(), batch)
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    {
+        let sid = ket_workspace_host::CanonicalStoreId::local(&store_id.canonical_store_root);
+        let leased = server
+            .host()
+            .acquire_lease(
+                &sid,
+                &ket_daemon::user_service::LocalOpenOptions::default(),
+                ket_workspace_host::LeaseKind::WriteOperation,
+                "revoke-dual-agent",
+            )
+            .unwrap();
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                ws.revoke_actor("dual-agent")?;
+                ws.persist_all()
+            })
+            .unwrap();
+    }
+    let _ = server
+        .handler()
+        .revoke_actor_on_store(&store_id, "dual-agent", None);
+    let (revoke_elapsed, revoke_batch) = revoke_waiter.join().unwrap();
+    assert!(
+        revoke_elapsed < Duration::from_secs(5),
+        "revocation must wake blocked waiter immediately (waited {revoke_elapsed:?})"
+    );
+    assert!(
+        matches!(revoke_batch, ServiceEventBatch::Revoked { .. }),
+        "revoked mid-wait subscriber must fail closed with Revoked, got {revoke_batch:?}"
+    );
+
+    // 5. Short-lived cert expiring during a 25s blocking wait is clamped and rejected promptly.
+    let exp_now = real_now_unix();
+    let short_cert = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "cert-short-exp-1".to_owned(),
+            actor_id: "short-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: exp_now.saturating_sub(5),
+            not_after: exp_now + 2,
+            subject_public_key_b64: short_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["alpha".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let short_signer = CallerSigner::agent(short_key, short_cert).unwrap();
+    let short_sub = short_client
+        .subscribe(&store_id, &short_signer, None, clock.as_ref())
+        .unwrap();
+    let exp_start = std::time::Instant::now();
+    let exp_err = short_client
+        .resume_subscription_blocking(
+            &store_id,
+            &short_signer,
+            short_sub.cursor_token,
+            None,
+            None,
+            None,
+            Some(DEFAULT_RESUME_WAIT_TIMEOUT_MS),
+            clock.as_ref(),
+            None,
+        )
+        .unwrap_err();
+    let exp_elapsed = exp_start.elapsed();
+    assert_eq!(
+        exp_err.code,
+        WorkspaceErrorCode::PermissionDenied,
+        "expired short-lived cert must fail closed on clamped blocking wakeup"
+    );
+    assert!(
+        exp_elapsed < Duration::from_secs(6),
+        "cert expiry wait must be clamped to not_after instead of waiting 25s (waited {exp_elapsed:?})"
+    );
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn blocking_delivery_returns_cursor_gaps_eviction_and_backpressure_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("repo-blocking-gaps");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[("pricing.py", "def calcPrice(x):\n    return x + 1\n")],
+    );
+
+    let clock = Arc::new(ManualClock::new(real_now_unix()));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.event_replay_capacity = 3;
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let client = connect_client(&state_dir, "cli-gaps-block", "owner", &clock);
+    let signer = CallerSigner::human(owner_key.clone()).unwrap();
+
+    let old_sub = client.subscribe(&store_id, &signer, None, &*clock).unwrap();
+    let mut paged_consumer =
+        ServiceEventConsumer::new(SubscriptionFilter::default()).with_bounds(Some(1), None);
+    paged_consumer
+        .subscribe(&client, &store_id, &signer, &*clock)
+        .unwrap();
+
+    // Commit enough updates to overflow replay capacity=3.
+    for i in 1..=5 {
+        let res = sign_mcp_tool(
+            &client,
+            &store_id,
+            &signer,
+            &owner_key,
+            "ket_land",
+            json!({
+                "actorId": "owner",
+                "symbol": "pricing::calcPrice",
+                "code": format!("def calcPrice(x):\n    return x + {i}\n"),
+                "intent": format!("Gap commit {i}"),
+            }),
+            &format!("op-gap-{i}"),
+            &clock,
+        );
+        assert_eq!(res["ok"], true, "{res}");
+    }
+
+    // 1. Evicted cursor must return ResetRequired(WindowEvicted) immediately even with 20s wait.
+    let evict_start = std::time::Instant::now();
+    let evict_resp = client
+        .resume_subscription_blocking(
+            &store_id,
+            &signer,
+            old_sub.cursor_token,
+            None,
+            None,
+            None,
+            Some(20_000),
+            &*clock,
+            None,
+        )
+        .unwrap();
+    assert!(
+        evict_start.elapsed() < Duration::from_secs(2),
+        "WindowEvicted must return immediately without blocking"
+    );
+    assert!(
+        matches!(
+            evict_resp,
+            ResumeSubscriptionResponse::ResetRequired {
+                reason: CursorResetReason::WindowEvicted { .. },
+                ..
+            }
+        ),
+        "expected WindowEvicted, got {evict_resp:?}"
+    );
+
+    // 2. Backpressure max_events=1 returns has_more=true immediately even with 20s wait.
+    let fresh_sub = client.subscribe(&store_id, &signer, None, &*clock).unwrap();
+    let mut bp_consumer =
+        ServiceEventConsumer::new(SubscriptionFilter::default()).with_bounds(Some(1), None);
+    bp_consumer.set_cursor_token(fresh_sub.cursor_token);
+    let _ = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::calcPrice",
+            "code": "def calcPrice(x):\n    return x + 100\n",
+            "intent": "Backpressure commit",
+        }),
+        "op-bp-1",
+        &clock,
+    );
+    let bp_start = std::time::Instant::now();
+    match bp_consumer
+        .wait_batch(&client, &store_id, &signer, 20_000, &*clock, None)
+        .unwrap()
+    {
+        ServiceEventBatch::Events {
+            events,
+            has_more,
+            truncated,
+            ..
+        } => {
+            assert!(bp_start.elapsed() < Duration::from_secs(2));
+            assert_eq!(events.len(), 1);
+            assert!(has_more);
+            assert!(truncated);
+        }
+        other => panic!("expected truncated Events batch, got {other:?}"),
+    }
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo_sub = tmp.path().join("repo-cancel-sub");
+    let repo_cold = tmp.path().join("repo-cancel-cold");
+
+    let (owner_key, store_sub) = init_multi_module_repo(
+        &repo_sub,
+        &key_home,
+        "owner",
+        &[("pricing.py", "def calcPrice(x):\n    return x + 1\n")],
+    );
+    let _ = init_multi_module_repo(
+        &repo_cold,
+        &key_home,
+        "owner",
+        &[("cold.py", "def coldFn(x):\n    return x\n")],
+    );
+
+    let clock = Arc::new(ManualClock::new(real_now_unix()));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.host_policy = HostEvictionPolicy::default();
+    cfg.host_policy.workspace.idle_unload_after = Duration::from_secs(20);
+    cfg.host_policy.workspace.min_residency_after_wake = Duration::from_secs(2);
+    cfg.open_options.key_home_override = Some(key_home.clone());
+    let server = UserServiceServer::start(cfg).unwrap();
+    let _ = server
+        .register_local_store(&repo_cold, ket_daemon::user_service::DiscoveryTrigger::Clone)
+        .unwrap();
+
+    let client = connect_client(&state_dir, "cli-cancel-sub", "owner", &clock);
+    let signer = CallerSigner::human(owner_key.clone()).unwrap();
+    let sub = client
+        .subscribe(&store_sub, &signer, None, &*clock)
+        .unwrap();
+
+    // 1. Client-side cancellation aborts a 25s blocking wait in <1s and releases LeaseKind::Subscription.
+    let cancel = SubscriberCancelSignal::new();
+    let cancel_bg = cancel.clone();
+    let client_bg = connect_client(&state_dir, "cli-cancel-bg", "owner", &clock);
+    let store_bg = store_sub.clone();
+    let signer_bg = signer.clone();
+    let token_bg = sub.cursor_token;
+    let clock_bg = Arc::clone(&clock);
+    let blocked = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let res = client_bg.resume_subscription_blocking(
+            &store_bg,
+            &signer_bg,
+            token_bg,
+            None,
+            None,
+            None,
+            Some(DEFAULT_RESUME_WAIT_TIMEOUT_MS),
+            &*clock_bg,
+            Some(&cancel_bg),
+        );
+        (t0.elapsed(), res)
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    // While blocked, store_sub is protected by LeaseKind::Subscription and cold sibling stays cold.
+    clock.advance(Duration::from_secs(30));
+    let sweep_during = server.sweep_idle();
+    assert!(sweep_during.unloaded_stores.is_empty());
+    assert_eq!(server.status_report().host.resident_count, 1);
+    assert_eq!(server.status_report().host.cold_count, 1);
+
+    let cancel_sent = std::time::Instant::now();
+    cancel.cancel();
+    let (blocked_total, cancel_res) = blocked.join().unwrap();
+    assert!(
+        cancel_sent.elapsed() < Duration::from_secs(2),
+        "cancellation must abort blocking wait promptly"
+    );
+    assert!(blocked_total < Duration::from_secs(5));
+    assert!(
+        cancel_res.is_err(),
+        "cancelled blocking wait should return Err, got {cancel_res:?}"
+    );
+
+    // Wait briefly for server disconnect cancel guard to drop its LeaseKind::Subscription,
+    // then verify idle unload evicts the store cleanly back to cold.
+    let mut unloaded = false;
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(50));
+        clock.advance(Duration::from_secs(30));
+        let sweep_after = server.sweep_idle();
+        if !sweep_after.unloaded_stores.is_empty() && server.status_report().host.resident_count == 0
+        {
+            unloaded = true;
+            break;
+        }
+    }
+    assert!(
+        unloaded,
+        "after cancellation releases LeaseKind::Subscription, idle sweep must unload the store back to cold"
+    );
+
+    // 2. Service stop/restart unblocks active 25s waiters immediately and emits EpochRolledOver.
+    let sub_before_restart = client
+        .subscribe(&store_sub, &signer, None, &*clock)
+        .unwrap();
+    let client_restart_waiter = connect_client(&state_dir, "cli-restart-waiter", "owner", &clock);
+    let store_r = store_sub.clone();
+    let signer_r = signer.clone();
+    let token_r = sub_before_restart.cursor_token.clone();
+    let clock_r = Arc::clone(&clock);
+    let waiter_before_stop = std::thread::spawn(move || {
+        client_restart_waiter.resume_subscription_blocking(
+            &store_r,
+            &signer_r,
+            token_r,
+            None,
+            None,
+            None,
+            Some(DEFAULT_RESUME_WAIT_TIMEOUT_MS),
+            &*clock_r,
+            None,
+        )
+    });
+
+    std::thread::sleep(Duration::from_millis(100));
+    let stop_start = std::time::Instant::now();
+    server
+        .stop_intentionally(BoundedWaitPolicy::default())
+        .unwrap();
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_secs(3),
+        "stop_intentionally must unblock active blocking subscription waiters promptly (took {stop_elapsed:?})"
+    );
+    let waiter_err = waiter_before_stop.join().unwrap().unwrap_err();
+    assert_eq!(waiter_err.code, WorkspaceErrorCode::ServiceUnavailable);
+
+    // Restart service on same state_dir (new monotonic service_epoch).
+    let mut cfg2 = UserServiceConfig::new(&state_dir);
+    cfg2.clock = clock.clone();
+    cfg2.open_options.key_home_override = Some(key_home);
+    let server2 = UserServiceServer::start(cfg2).unwrap();
+    let client2 = connect_client(&state_dir, "cli-after-restart", "owner", &clock);
+
+    let rollover_start = std::time::Instant::now();
+    let rollover = client2
+        .resume_subscription_blocking(
+            &store_sub,
+            &signer,
+            sub_before_restart.cursor_token,
+            None,
+            None,
+            None,
+            Some(20_000),
+            &*clock,
+            None,
+        )
+        .unwrap();
+    assert!(rollover_start.elapsed() < Duration::from_secs(2));
+    let fresh_token = match rollover {
+        ResumeSubscriptionResponse::ResetRequired {
+            reason: CursorResetReason::EpochRolledOver { .. },
+            fresh_cursor_token,
+            ..
+        } => fresh_cursor_token,
+        other => panic!("expected EpochRolledOver after restart, got {other:?}"),
+    };
+
+    // Blocking delivery works immediately on the restarted service epoch.
+    let client2_wait = connect_client(&state_dir, "cli-after-restart-wait", "owner", &clock);
+    let store_r2 = store_sub.clone();
+    let signer_r2 = signer.clone();
+    let clock_r2 = Arc::clone(&clock);
+    let post_restart_waiter = std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let resp = client2_wait
+            .resume_subscription_blocking(
+                &store_r2,
+                &signer_r2,
+                fresh_token,
+                None,
+                None,
+                None,
+                Some(15_000),
+                &*clock_r2,
+                None,
+            )
+            .unwrap();
+        (t0.elapsed(), resp)
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    let landed2 = sign_mcp_tool(
+        &client2,
+        &store_sub,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::calcPrice",
+            "code": "def calcPrice(x):\n    return x + 777\n",
+            "intent": "Post-restart blocking delivery commit",
+        }),
+        "op-post-restart-1",
+        &clock,
+    );
+    assert_eq!(landed2["ok"], true, "{landed2}");
+    let (post_elapsed, post_resp) = post_restart_waiter.join().unwrap();
+    assert!(post_elapsed < Duration::from_secs(5));
+    match post_resp {
+        ResumeSubscriptionResponse::Replay { events, .. } => {
+            assert!(!events.is_empty(), "expected post-restart event delivery");
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay after post-restart commit, got {other:?}");
+        }
+    }
+
+    server2
         .disable_and_release(BoundedWaitPolicy::default())
         .unwrap();
 }

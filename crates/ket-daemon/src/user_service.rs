@@ -33,6 +33,7 @@ pub use client::{
     connect_or_select_user_service, resolve_local_store_identity, ServiceConsumerState,
     ServiceEventBatch, ServiceEventConsumer, UserServiceBackend, UserServiceClient,
 };
+pub use crate::service_ipc::{DEFAULT_RESUME_WAIT_TIMEOUT_MS, MAX_RESUME_WAIT_TIMEOUT_MS};
 pub use events::{
     opaque_lens_id, DurableEventLogState, LensDriftSnapshot, StoredDependencyChange,
     StoredEventScope, StoredNodeAccess, StoredSemanticEvent, StoredSymbolChange,

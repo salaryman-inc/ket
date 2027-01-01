@@ -1969,6 +1969,7 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     let resumed = client_v1
         .resume_subscription(&resume_req, clock.as_ref())
@@ -2010,6 +2011,7 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     assert_eq!(
         client_v1
@@ -2042,6 +2044,7 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     assert_eq!(
         client_v1
@@ -2149,6 +2152,7 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     let rollover = client_v2
         .resume_subscription(&upgrade_resume, clock.as_ref())
@@ -2469,6 +2473,7 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     let evicted_resp = client
         .resume_subscription(&evicted_req, clock.as_ref())
@@ -2513,6 +2518,7 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     let narrowed_resp = client
         .resume_subscription(&narrowed_req, clock.as_ref())
@@ -2750,6 +2756,7 @@ fn rejects_forbidden_host_origin_headers_stale_epoch_and_revoked_agent_cursor_re
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
     };
     let revoked_resume_err = agent_client_v2
         .resume_subscription(&revoked_resume, clock.as_ref())
@@ -2893,6 +2900,7 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: dispatch_cred,
     };
     assert_eq!(
@@ -2931,6 +2939,7 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: reconcile_cred.clone(),
     };
     assert_eq!(
@@ -3025,6 +3034,7 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: resume_cred.clone(),
     };
     assert_eq!(
@@ -3041,6 +3051,7 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: resume_cred,
     };
     assert_eq!(
@@ -3126,6 +3137,7 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         filter: None,
         max_events: None,
         max_bytes: None,
+        wait_timeout_ms: None,
         credential: human_dispatch_cred,
     };
     assert_eq!(

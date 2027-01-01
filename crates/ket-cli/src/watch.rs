@@ -2,8 +2,10 @@ use crate::cli_contract::{self, OutputMode};
 use crate::service::{connect_service_for_signer, select_backend_for_store, SelectedStoreBackend};
 use clap::Args;
 use ket_daemon::server::DaemonClient;
-use ket_daemon::service_ipc::{CanonicalStoreIdentity, ResumeSubscriptionResponse};
-use ket_daemon::user_service::{CallerSigner, UserServiceClient};
+use ket_daemon::service_ipc::{
+    CanonicalStoreIdentity, ResumeSubscriptionResponse, DEFAULT_RESUME_WAIT_TIMEOUT_MS,
+};
+use ket_daemon::user_service::{CallerSigner, SubscriberCancelSignal, UserServiceClient};
 use ket_daemon::{
     compute_lens_drift, compute_remote_freshness, human_lens_status,
     refresh_lens_conflicts_sidecar, sync_human_lens, DaemonSyncWorktreeRequest, KetWorkspaceServer,
@@ -62,11 +64,23 @@ enum SseSignal {
     Refresh,
 }
 
-struct SseStopGuard(Arc<AtomicBool>);
+struct SseStopGuard {
+    stop: Arc<AtomicBool>,
+    cancel: Option<SubscriberCancelSignal>,
+}
+
+impl SseStopGuard {
+    const fn new(stop: Arc<AtomicBool>, cancel: Option<SubscriberCancelSignal>) -> Self {
+        Self { stop, cancel }
+    }
+}
 
 impl Drop for SseStopGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(ref sig) = self.cancel {
+            sig.cancel();
+        }
     }
 }
 
@@ -255,6 +269,7 @@ fn spawn_service_subscription_listener(
     signer: CallerSigner,
     tx: mpsc::Sender<SseSignal>,
     stop: Arc<AtomicBool>,
+    cancel: SubscriberCancelSignal,
 ) {
     let _ = thread::Builder::new()
         .name("ket-watch-svc".to_owned())
@@ -262,12 +277,16 @@ fn spawn_service_subscription_listener(
             let clock = SystemClock::new();
             let mut client: Option<UserServiceClient> = None;
             let mut cursor_token: Option<String> = None;
-            while !stop.load(Ordering::Relaxed) {
+            let mut backoff = SSE_RECONNECT_DELAY;
+            let max_backoff = Duration::from_secs(2);
+            while !stop.load(Ordering::Relaxed) && !cancel.is_cancelled() {
                 if client.is_none() {
                     if let Ok(c) = connect_service_for_signer(&signer, None) {
                         client = Some(c);
+                        backoff = SSE_RECONNECT_DELAY;
                     } else {
-                        sleep_interruptible(&stop, SSE_RECONNECT_DELAY);
+                        sleep_interruptible(&stop, backoff);
+                        backoff = (backoff.saturating_mul(2)).min(max_backoff);
                         continue;
                     }
                 }
@@ -279,19 +298,34 @@ fn spawn_service_subscription_listener(
                 } else if let Ok(sub) = c.subscribe(&store, &signer, None, &clock) {
                     let _ = tx.send(SseSignal::Connected(Some(sub.current_frontier)));
                     cursor_token = Some(sub.cursor_token.clone());
+                    backoff = SSE_RECONNECT_DELAY;
                     sub.cursor_token
                 } else {
                     client = None;
-                    sleep_interruptible(&stop, SSE_RECONNECT_DELAY);
+                    sleep_interruptible(&stop, backoff);
+                    backoff = (backoff.saturating_mul(2)).min(max_backoff);
                     continue;
                 };
-                match c.resume_subscription(&store, &signer, token, None, &clock) {
+                let blocking = c.supports_blocking_subscription_delivery();
+                let wait_ms = blocking.then_some(DEFAULT_RESUME_WAIT_TIMEOUT_MS);
+                match c.resume_subscription_blocking(
+                    &store,
+                    &signer,
+                    token,
+                    None,
+                    None,
+                    None,
+                    wait_ms,
+                    &clock,
+                    Some(&cancel),
+                ) {
                     Ok(ResumeSubscriptionResponse::Replay {
                         events,
                         next_cursor_token,
                         has_more,
                         ..
                     }) => {
+                        backoff = SSE_RECONNECT_DELAY;
                         cursor_token = Some(next_cursor_token);
                         if !events.is_empty() {
                             let latest_frontier = events
@@ -311,7 +345,7 @@ fn spawn_service_subscription_listener(
                                 return;
                             }
                         }
-                        if has_more {
+                        if has_more || blocking {
                             continue;
                         }
                     }
@@ -320,9 +354,13 @@ fn spawn_service_subscription_listener(
                         current_frontier,
                         ..
                     }) => {
+                        backoff = SSE_RECONNECT_DELAY;
                         cursor_token = Some(fresh_cursor_token);
                         if tx.send(SseSignal::Frontier(current_frontier)).is_err() {
                             return;
+                        }
+                        if blocking {
+                            continue;
                         }
                     }
                     Err(err)
@@ -331,12 +369,16 @@ fn spawn_service_subscription_listener(
                         return;
                     }
                     Err(_) => {
+                        if stop.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                            return;
+                        }
                         client = None;
-                        sleep_interruptible(&stop, SSE_RECONNECT_DELAY);
+                        sleep_interruptible(&stop, backoff);
+                        backoff = (backoff.saturating_mul(2)).min(max_backoff);
                         continue;
                     }
                 }
-                sleep_interruptible(&stop, Duration::from_millis(150));
+                sleep_interruptible(&stop, Duration::from_millis(250));
             }
         });
 }
@@ -858,13 +900,15 @@ impl Watch {
                 return Ok(());
             }
             let stop = Arc::new(AtomicBool::new(false));
-            let _guard = SseStopGuard(stop.clone());
+            let cancel = SubscriberCancelSignal::new();
+            let _guard = SseStopGuard::new(stop.clone(), Some(cancel.clone()));
             let (tx, rx) = mpsc::channel();
             spawn_service_subscription_listener(
                 canonical_store.clone(),
                 caller_signer.clone(),
                 tx,
                 stop,
+                cancel,
             );
             let poll_interval = Duration::from_millis(self.interval_ms);
             let mut last_poll = std::time::Instant::now();
@@ -938,7 +982,7 @@ impl Watch {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let _guard = SseStopGuard(stop.clone());
+        let _guard = SseStopGuard::new(stop.clone(), None);
         let (tx, rx) = mpsc::channel();
         spawn_sse_listener(store_root.clone(), tx, stop);
 
