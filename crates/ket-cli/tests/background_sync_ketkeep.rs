@@ -16,10 +16,11 @@ use ket_daemon::service_ipc::{
     ServiceModePolicy, SubscriptionFilter,
 };
 use ket_daemon::user_service::{
-    connect_or_select_user_service, resolve_local_store_identity, BackgroundSyncCredentialSource,
-    BackgroundSyncEnrollRequest, BackgroundSyncPolicy, BackgroundSyncState,
-    BackgroundSyncStatusRequest, BackgroundSyncTriggerRequest, CallerSigner, LensInspectRequest,
-    ServiceEventBatch, ServiceEventConsumer, UserServiceBackend, UserServiceClient,
+    connect_or_select_user_service, load_background_sync_state, resolve_local_store_identity,
+    BackgroundSyncCredentialSource, BackgroundSyncEnrollRequest, BackgroundSyncPolicy,
+    BackgroundSyncQueueSubmissionRequest, BackgroundSyncState, BackgroundSyncStatusRequest,
+    BackgroundSyncTriggerRequest, CallerSigner, LensInspectRequest, ServiceEventBatch,
+    ServiceEventConsumer, SubmissionDeliveryStatus, UserServiceBackend, UserServiceClient,
     UserServiceConfig, UserServiceServer,
 };
 use ket_daemon::{
@@ -27,12 +28,14 @@ use ket_daemon::{
     LensRegistryEntry, McpProfile, RemoteFreshnessState,
 };
 use ket_server::{KetServerConfig, KetServerHandle};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -785,4 +788,563 @@ fn standalone_cli_never_opens_remote_connections_and_refuses_standalone_enroll()
         std::io::ErrorKind::WouldBlock,
         "standalone CLI operations must make zero outbound network connections"
     );
+}
+
+struct IntakeFaultProxy {
+    repo_url: String,
+    drop_next_intake_response: Arc<AtomicBool>,
+    intake_submit_requests: Arc<AtomicUsize>,
+    dropped_after_commit: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl IntakeFaultProxy {
+    fn start(upstream_addr: String, org: &str, repo: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let drop_next_intake_response = Arc::new(AtomicBool::new(false));
+        let intake_submit_requests = Arc::new(AtomicUsize::new(0));
+        let dropped_after_commit = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let drop_flag = Arc::clone(&drop_next_intake_response);
+        let submit_count = Arc::clone(&intake_submit_requests);
+        let dropped_count = Arc::clone(&dropped_after_commit);
+        let stop_flag = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let upstream = upstream_addr.clone();
+                        let drop_f = Arc::clone(&drop_flag);
+                        let sub_c = Arc::clone(&submit_count);
+                        let drp_c = Arc::clone(&dropped_count);
+                        thread::spawn(move || {
+                            handle_proxy_conn(stream, &upstream, &drop_f, &sub_c, &drp_c);
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            repo_url: format!("http://{proxy_addr}/v1/repos/{org}/{repo}"),
+            drop_next_intake_response,
+            intake_submit_requests,
+            dropped_after_commit,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for IntakeFaultProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn handle_proxy_conn(
+    mut client: TcpStream,
+    upstream_addr: &str,
+    drop_next_intake_response: &AtomicBool,
+    intake_submit_requests: &AtomicUsize,
+    dropped_after_commit: &AtomicUsize,
+) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut req_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        match client.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = find_header_end(&req_buf) {
+                    break end;
+                }
+            }
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+    let first_line = header_str.lines().next().unwrap_or_default();
+    let is_intake_submit =
+        first_line.starts_with("POST ") && first_line.contains("/intake/submit");
+    let content_length: usize = header_str
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    while req_buf.len() < header_end + content_length {
+        match client.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = &req_buf[header_end..header_end + content_length];
+
+    let mut forwarded_headers = String::new();
+    for (idx, line) in header_str[..header_end - 4].split("\r\n").enumerate() {
+        if idx > 0
+            && line
+                .split_once(':')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        {
+            continue;
+        }
+        forwarded_headers.push_str(line);
+        forwarded_headers.push_str("\r\n");
+    }
+    forwarded_headers.push_str("Connection: close\r\n\r\n");
+
+    let host_port = upstream_addr
+        .strip_prefix("http://")
+        .unwrap_or(upstream_addr);
+    let Ok(mut upstream) = TcpStream::connect(host_port) else {
+        return;
+    };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+    if upstream.write_all(forwarded_headers.as_bytes()).is_err()
+        || upstream.write_all(body).is_err()
+        || upstream.flush().is_err()
+    {
+        return;
+    }
+
+    let mut resp_buf = Vec::new();
+    if upstream.read_to_end(&mut resp_buf).is_err() || resp_buf.is_empty() {
+        return;
+    }
+
+    if is_intake_submit {
+        intake_submit_requests.fetch_add(1, Ordering::SeqCst);
+        if drop_next_intake_response.swap(false, Ordering::SeqCst) {
+            assert!(
+                resp_buf.starts_with(b"HTTP/1.1 200"),
+                "expected real KetKeep to commit intake with HTTP 200 before dropping response, got: {}",
+                String::from_utf8_lossy(&resp_buf[..resp_buf.len().min(200)])
+            );
+            dropped_after_commit.fetch_add(1, Ordering::SeqCst);
+            drop(client);
+            return;
+        }
+    }
+
+    let _ = client.write_all(&resp_buf);
+    let _ = client.flush();
+}
+
+#[test]
+fn real_ketkeep_intake_lost_response_and_crash_restart_dedup_no_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state_dir = root.join("service-state");
+
+    let server = KetServerHandle::start(
+        KetServerConfig::local(root.join("ketkeep"), "127.0.0.1:0", "admin").unwrap(),
+    )
+    .unwrap();
+    let m = &server.manager;
+    m.create_or_update_org(
+        "org",
+        "Org",
+        OrgCapabilityPolicy::new("org", CapabilityPolicy::operator_full()),
+    )
+    .unwrap();
+    m.create_repo("org", "app", RepoCapabilityOverride::default())
+        .unwrap();
+    let direct_url = format!("{}/v1/repos/org/app", server.addr);
+
+    let run_cli = |dir: &Path, home: &Path, token: &str, args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .current_dir(dir)
+            .env("KET_HOME", home)
+            .env("KET_REMOTE_TOKEN", token)
+            .env_remove("KET_SIGNING_KEY")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let up_dir = root.join("src");
+    let up_home = root.join("up-home");
+    fs::create_dir_all(&up_dir).unwrap();
+    fs::write(up_dir.join("app.py"), "def value():\n    return 1\n").unwrap();
+    fs::write(up_dir.join("extra.py"), "def extra():\n    return 1\n").unwrap();
+    run_cli(&up_dir, &up_home, "", &["init", "--actor", "up"]);
+    let up_ws = KetWorkspaceServer::new_with_key_home(
+        &up_dir,
+        None,
+        McpProfile::Full,
+        Some(up_home),
+    )
+    .unwrap();
+    let up_signer = up_ws.local_signer().unwrap();
+    m.enroll_repo_actor(
+        "org",
+        "app",
+        &up_signer.actor_id,
+        &up_signer.public_key_b64,
+        Some(CapabilityPolicy::operator_full()),
+    )
+    .unwrap();
+    fs::write(
+        root.join("up.json"),
+        serde_json::to_vec(&up_signer.public_only()).unwrap(),
+    )
+    .unwrap();
+    let up_token = m.issue_tenant_token("org", "app", "up", true).unwrap();
+    remote::push_url(&up_ws, &direct_url, Some(&RemoteAuth::bearer(&up_token))).unwrap();
+    drop(up_ws);
+
+    let review_token = m
+        .issue_tenant_token_with_options("org", "app", "reviewer", true, true, 3600)
+        .unwrap()
+        .token;
+    let outside_token = m.issue_tenant_token("org", "app", "outside", false).unwrap();
+
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut cfg_resp = http
+        .post(format!("{direct_url}/intake/configure"))
+        .header("Authorization", format!("Bearer {review_token}"))
+        .send_json(json!({"grants": {"outside": ["prod"]}}))
+        .unwrap();
+    assert_eq!(cfg_resp.status().as_u16(), 200);
+    let _ = cfg_resp.body_mut().read_to_string();
+
+    let list_intake_items = || -> Vec<Value> {
+        let mut resp = http
+            .post(format!("{direct_url}/intake/list"))
+            .header("Authorization", format!("Bearer {review_token}"))
+            .send_json(json!({}))
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.body_mut()
+            .read_json::<Value>()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let outside_home = root.join("outside-home");
+    run_cli(
+        root,
+        &outside_home,
+        &outside_token,
+        &[
+            "clone",
+            &direct_url,
+            "copy-outside",
+            "--actor",
+            "outside",
+            "--trusted-key",
+            "up.json",
+        ],
+    );
+    let copy_dir = root.join("copy-outside");
+
+    let proxy = IntakeFaultProxy::start(server.addr.clone(), "org", "app");
+    let outside_key = {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &copy_dir,
+            None,
+            McpProfile::Full,
+            Some(outside_home.clone()),
+        )
+        .unwrap();
+        ws.remotes.insert(
+            "origin".to_owned(),
+            remote_config(proxy.repo_url.clone()).unwrap(),
+        );
+        ws.persist_all().unwrap();
+        ws.local_signer().unwrap()
+    };
+    let local_store = resolve_local_store_identity(&copy_dir).unwrap();
+
+    fs::write(copy_dir.join("app.py"), "def value():\n    return 2\n").unwrap();
+    run_cli(&copy_dir, &outside_home, &outside_token, &["land"]);
+    run_cli(
+        &copy_dir,
+        &outside_home,
+        &outside_token,
+        &["proposal", "create", "rates", "--base", "prod", "p_1_outside"],
+    );
+    let bundle1_path = root.join("bundle1.json");
+    run_cli(
+        &copy_dir,
+        &outside_home,
+        &outside_token,
+        &[
+            "proposal",
+            "export",
+            "rates",
+            "--out",
+            bundle1_path.to_str().unwrap(),
+        ],
+    );
+    let bundle1 = fs::read_to_string(&bundle1_path).unwrap();
+
+    let token_path = root.join("outside-token.txt");
+    write_private_file(&token_path, &outside_token);
+
+    let clock = Arc::new(SystemClock::new());
+    let mut cfg1 = UserServiceConfig::new(&state_dir);
+    cfg1.open_options.key_home_override = Some(outside_home.clone());
+    cfg1.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg1.respect_env_offline = false;
+    let svc1 = UserServiceServer::start(cfg1).unwrap();
+    let client1 = connect_client(&state_dir, "cli-intake-1", "outside", clock.as_ref());
+    let signer = CallerSigner::human(outside_key).unwrap();
+
+    let mut policy = fast_policy();
+    policy.use_sse = false;
+    policy.poll_interval_ms = 100;
+    client1
+        .background_sync_enroll(
+            &local_store,
+            &signer,
+            &BackgroundSyncEnrollRequest {
+                remote: "origin".to_owned(),
+                policy,
+                credential_source: BackgroundSyncCredentialSource::TokenFile {
+                    path: token_path,
+                },
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = client1
+            .background_sync_status(
+                &local_store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
+            .unwrap();
+        st.enrollments.first().is_some_and(|e| {
+            matches!(
+                e.state,
+                BackgroundSyncState::Active | BackgroundSyncState::Drifted
+            ) && e.cursor.last_checked_at_unix.is_some()
+        })
+    }));
+
+    proxy.drop_next_intake_response.store(true, Ordering::SeqCst);
+    let first_attempt = client1
+        .background_sync_queue_submission(
+            &local_store,
+            &signer,
+            &BackgroundSyncQueueSubmissionRequest {
+                remote: "origin".to_owned(),
+                target_track: "prod".to_owned(),
+                bundle: bundle1,
+                publish_now: true,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(!first_attempt.submitted);
+    assert_eq!(first_attempt.record.delivery, SubmissionDeliveryStatus::InFlight);
+    assert_eq!(proxy.dropped_after_commit.load(Ordering::SeqCst), 1);
+    assert_eq!(list_intake_items().len(), 1);
+
+    assert!(wait_until(Duration::from_secs(6), || {
+        let st = client1
+            .background_sync_status(
+                &local_store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
+            .unwrap();
+        st.enrollments
+            .first()
+            .is_some_and(|e| e.pending_submissions == 0 && e.submitted_submissions == 1)
+    }));
+    let items_after_lost_resp_retry = list_intake_items();
+    assert_eq!(
+        items_after_lost_resp_retry.len(),
+        1,
+        "lost-response retry must deduplicate on KetKeep with zero duplicate intake items: {items_after_lost_resp_retry:?}"
+    );
+    let slug1 = items_after_lost_resp_retry[0]["slug"].as_str().unwrap().to_owned();
+    let persisted_after_1 = load_background_sync_state(&state_dir).unwrap();
+    let sub1 = persisted_after_1
+        .enrollments
+        .values()
+        .next()
+        .unwrap()
+        .submissions
+        .get(&first_attempt.submission_id)
+        .unwrap();
+    assert!(
+        matches!(
+            &sub1.delivery,
+            SubmissionDeliveryStatus::Submitted {
+                remote_proposal_slug: Some(s),
+                ..
+            } if s == &slug1
+        ),
+        "expected recovered slug '{slug1}', got {:?}",
+        sub1.delivery
+    );
+
+    fs::write(copy_dir.join("extra.py"), "def extra():\n    return 9\n").unwrap();
+    run_cli(&copy_dir, &outside_home, &outside_token, &["land"]);
+    run_cli(
+        &copy_dir,
+        &outside_home,
+        &outside_token,
+        &[
+            "proposal",
+            "create",
+            "rates2",
+            "--base",
+            "prod",
+            "p_1_outside",
+            "p_2_outside",
+        ],
+    );
+    let bundle2_path = root.join("bundle2.json");
+    run_cli(
+        &copy_dir,
+        &outside_home,
+        &outside_token,
+        &[
+            "proposal",
+            "export",
+            "rates2",
+            "--out",
+            bundle2_path.to_str().unwrap(),
+        ],
+    );
+    let bundle2 = fs::read_to_string(&bundle2_path).unwrap();
+
+    proxy.drop_next_intake_response.store(true, Ordering::SeqCst);
+    let second_attempt = client1
+        .background_sync_queue_submission(
+            &local_store,
+            &signer,
+            &BackgroundSyncQueueSubmissionRequest {
+                remote: "origin".to_owned(),
+                target_track: "prod".to_owned(),
+                bundle: bundle2,
+                publish_now: true,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(!second_attempt.submitted);
+    assert_eq!(second_attempt.record.delivery, SubmissionDeliveryStatus::InFlight);
+    assert_eq!(proxy.dropped_after_commit.load(Ordering::SeqCst), 2);
+    assert_eq!(list_intake_items().len(), 2);
+
+    let _ = svc1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+
+    let persisted_crash = load_background_sync_state(&state_dir).unwrap();
+    let crashed_sub2 = persisted_crash
+        .enrollments
+        .values()
+        .next()
+        .unwrap()
+        .submissions
+        .get(&second_attempt.submission_id)
+        .unwrap();
+    assert_eq!(crashed_sub2.delivery, SubmissionDeliveryStatus::InFlight);
+
+    let submit_calls_at_crash = proxy.intake_submit_requests.load(Ordering::SeqCst);
+
+    let mut cfg2 = UserServiceConfig::new(&state_dir);
+    cfg2.open_options.key_home_override = Some(outside_home);
+    cfg2.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg2.respect_env_offline = false;
+    cfg2.offline = Some(true);
+    let svc2 = UserServiceServer::start(cfg2).unwrap();
+    let client2 = connect_client(&state_dir, "cli-intake-2", "outside", clock.as_ref());
+
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        proxy.intake_submit_requests.load(Ordering::SeqCst),
+        submit_calls_at_crash,
+        "offline restart must not retry durable InFlight intake submission"
+    );
+
+    client2.control_set_background_sync_offline(false).unwrap();
+    assert!(wait_until(Duration::from_secs(6), || {
+        let st = client2
+            .background_sync_status(
+                &local_store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
+            .unwrap();
+        st.enrollments
+            .first()
+            .is_some_and(|e| e.pending_submissions == 0 && e.submitted_submissions == 2)
+    }));
+
+    let final_items = list_intake_items();
+    assert_eq!(
+        final_items.len(),
+        2,
+        "crash-restart recovery against KetKeep must deduplicate with zero duplicate intake items: {final_items:?}"
+    );
+    let persisted_final = load_background_sync_state(&state_dir).unwrap();
+    let recovered_sub2 = persisted_final
+        .enrollments
+        .values()
+        .next()
+        .unwrap()
+        .submissions
+        .get(&second_attempt.submission_id)
+        .unwrap();
+    assert!(
+        matches!(
+            recovered_sub2.delivery,
+            SubmissionDeliveryStatus::Submitted {
+                remote_proposal_slug: Some(_),
+                ..
+            }
+        ),
+        "expected crashed InFlight submission to recover to Submitted, got {:?}",
+        recovered_sub2.delivery
+    );
+
+    let _ = svc2.disable_and_release(BoundedWaitPolicy::default());
+    drop(proxy);
+    drop(server);
 }

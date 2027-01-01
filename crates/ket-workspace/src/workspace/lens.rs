@@ -19,11 +19,12 @@ mod reads;
 mod registry;
 
 pub use check_edit::{
-    check_lens_edit_offline, compute_node_provenance, evaluate_lens_check_edit,
-    load_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar, update_lens_conflicts_sidecar,
-    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
-    LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar, LensFileConflicts,
-    NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
+    capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, compute_node_provenance,
+    evaluate_lens_check_edit, load_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar,
+    refresh_lens_conflicts_sidecar_from_snapshot, update_lens_conflicts_sidecar,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
+    ContractDriftWarning, LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar,
+    LensFileConflicts, NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use drift::{
     compute_lens_drift, compute_remote_freshness, compute_remote_freshness_multi, LensDriftReport,
@@ -33,15 +34,16 @@ pub use drift::{
 pub use land::{
     build_next_lens_patch, dry_check_human_lens, dry_check_human_lens_with_options,
     enrich_causal_conflicts_from_symbols, land_human_lens, land_human_lens_detailed,
-    land_human_lens_with_transport, prepare_clean_resolution, prepare_lens_land,
-    reconcile_lens_land, reconcile_lens_land_snapshot, reconcile_lens_submission,
-    verify_and_sign_clean_resolution, verify_and_sign_clean_resolution_with_trust,
-    verify_and_sign_prepared_lens_change_set, verify_pre_reconciled_lens_change_set,
-    CausalConflictDetail, DaemonCleanResolutionCandidate, LocalLensLandTrust,
-    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
-    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
-    DaemonLandReconcileResponse, LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus,
-    LensPatchOutcome, PreparedLandBatch, StructuralConflictDetail, SuperpositionDetail,
+    land_human_lens_with_transport, prepare_clean_resolution, prepare_dry_check_human_lens,
+    prepare_lens_land, reconcile_lens_land, reconcile_lens_land_snapshot,
+    reconcile_lens_submission, verify_and_sign_clean_resolution, CausalConflictDetail,
+    DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
+    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
+    DaemonLandReconcileRequest, DaemonLandReconcileResponse, DetachedLensDryCheckJob,
+    LensCheckReport, LensLandOptions, LensLandReport, LensLandStatus, LensPatchOutcome,
+    PreparedLandBatch, PreparedLensDryCheck, StructuralConflictDetail, SuperpositionDetail,
+    verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
+    verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     SuperpositionVariantSummary, VerificationFailureDetail,
 };
 pub use reads::{
@@ -1271,6 +1273,176 @@ fn materialize_lens(
     }
     manifest.save(work_dir)?;
     Ok(manifest)
+}
+
+/// Immutable, revision-consistent workspace snapshot for detached lens projection.
+///
+/// Captured under a brief `.ket/lock` so slow lens materialization, formatting, and
+/// reconciliation (`ket lens spawn`, `ket open`, `ket sync`) run completely outside
+/// `.ket/lock` and workspace mutexes.
+#[derive(Clone)]
+pub struct LensProjectionSnapshot {
+    pub registry: std::sync::Arc<LanguageRegistry>,
+    pub graph: SemanticGraph,
+    pub frontier: FrontierId,
+    pub revision: String,
+    pub source_dir: PathBuf,
+    pub store_root: PathBuf,
+    pub decrypted_confidential: bool,
+    pub eager_human: bool,
+}
+
+impl std::fmt::Debug for LensProjectionSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LensProjectionSnapshot")
+            .field("frontier", &self.frontier)
+            .field("revision", &self.revision)
+            .field("source_dir", &self.source_dir)
+            .field("store_root", &self.store_root)
+            .field("decrypted_confidential", &self.decrypted_confidential)
+            .field("eager_human", &self.eager_human)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LensProjectionSnapshot {
+    /// Capture a revision-consistent projection snapshot from an already-locked workspace.
+    pub fn capture_locked(ws: &KetWorkspaceServer) -> Result<Self, String> {
+        Ok(Self {
+            registry: std::sync::Arc::clone(&ws.registry),
+            graph: ws.repo.graph.clone(),
+            frontier: ws.repo.frontier_id(),
+            revision: ws.revision_id()?,
+            source_dir: ws
+                .source_dir
+                .canonicalize()
+                .unwrap_or_else(|_| ws.source_dir.clone()),
+            store_root: ws
+                .store_root
+                .canonicalize()
+                .unwrap_or_else(|_| ws.store_root.clone()),
+            decrypted_confidential: false,
+            eager_human: true,
+        })
+    }
+
+    /// Capture an actor-scoped projection snapshot (enforcing read ACLs and confidentiality
+    /// scopes) from an already-locked workspace.
+    pub fn capture_for_actor_locked(
+        ws: &KetWorkspaceServer,
+        policy: &ket_crypto::CapabilityPolicy,
+        enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+    ) -> Result<Self, String> {
+        let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
+        Ok(Self {
+            registry: std::sync::Arc::clone(&ws.registry),
+            graph: view.graph,
+            frontier: ws.repo.frontier_id(),
+            revision: ws.revision_id()?,
+            source_dir: ws
+                .source_dir
+                .canonicalize()
+                .unwrap_or_else(|_| ws.source_dir.clone()),
+            store_root: ws
+                .store_root
+                .canonicalize()
+                .unwrap_or_else(|_| ws.store_root.clone()),
+            decrypted_confidential: view.decrypted_confidential,
+            eager_human: enc_kp.is_some(),
+        })
+    }
+
+    /// Resolve `actor_id`'s effective policy and capture an actor-scoped projection snapshot
+    /// from an already-locked workspace.
+    pub fn capture_for_actor_id_locked(
+        ws: &KetWorkspaceServer,
+        actor_id: &str,
+        enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+    ) -> Result<Self, String> {
+        let policy = ws
+            .effective_actor_policy(actor_id)
+            .ok_or_else(|| format!("Failed to resolve effective policy for '{actor_id}'"))?;
+        Self::capture_for_actor_locked(ws, &policy, enc_kp)
+    }
+
+    /// Materialize this snapshot into `work_dir` completely outside `.ket/lock`, acquiring
+    /// only Level 1 `<lens>/.ket-lens/lock`.
+    pub fn materialize_lens(
+        &self,
+        work_dir: &Path,
+        binding: Option<LensBinding>,
+    ) -> Result<LocalLensManifest, String> {
+        let mut manifest = if self.decrypted_confidential {
+            let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
+            materialize_lens(
+                &self.registry,
+                &self.graph,
+                work_dir,
+                &self.frontier,
+                &LensMaterializationMode::Eager,
+                true,
+            )?
+        } else if self.eager_human {
+            open_human_lens(&self.registry, &self.graph, work_dir, &self.frontier)?
+        } else {
+            open_agent_lens(&self.registry, &self.graph, work_dir, &self.frontier)?
+        };
+        if let Some(binding) = binding {
+            manifest.apply_binding(binding);
+            let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
+            manifest.save(work_dir)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Ensure an in-place workspace root has a `.ket-lens/manifest.json` baseline using
+    /// this captured snapshot without touching `.ket/lock`.
+    pub fn ensure_in_place_lens(&self, dir: &Path) -> Result<(), String> {
+        let canon_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if (dir == self.source_dir || canon_dir == self.source_dir)
+            && !dir.join(".ket-lens/manifest.json").exists()
+        {
+            let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let manifest = open_raw_lens(&self.registry, &self.graph, tmp.path(), &self.frontier)?;
+            let _lens_lock = super::commit::LensLock::acquire(dir)?;
+            manifest.save(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Reconcile an existing human lens working directory against this captured snapshot
+    /// completely outside `.ket/lock`.
+    pub fn sync_human_lens(&self, work_dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+        sync_human_lens(&self.registry, &self.graph, work_dir, &self.frontier)
+    }
+}
+
+/// Acquire a brief `.ket/lock`, validate an optional `expected_revision`, capture an
+/// immutable [`LensProjectionSnapshot`], and immediately release `.ket/lock`.
+pub fn capture_lens_projection_snapshot(
+    ws: &mut KetWorkspaceServer,
+    expected_revision: Option<&str>,
+    stale_error: &str,
+) -> Result<LensProjectionSnapshot, String> {
+    ws.with_snapshot(|ws| {
+        let snapshot = LensProjectionSnapshot::capture_locked(ws)?;
+        if let Some(expected) = expected_revision {
+            if expected != snapshot.revision {
+                return Err(stale_error.to_owned());
+            }
+        }
+        Ok(snapshot)
+    })
+}
+
+/// Acquire a brief `.ket/lock`, resolve `actor_id`'s effective policy and scoped graph view,
+/// capture an immutable [`LensProjectionSnapshot`], and immediately release `.ket/lock`.
+pub fn capture_lens_projection_snapshot_for_actor_id(
+    ws: &mut KetWorkspaceServer,
+    actor_id: &str,
+    enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+) -> Result<LensProjectionSnapshot, String> {
+    ws.with_snapshot(|ws| LensProjectionSnapshot::capture_for_actor_id_locked(ws, actor_id, enc_kp))
 }
 
 /// Open a capability- and confidentiality-scoped lens for a principal.

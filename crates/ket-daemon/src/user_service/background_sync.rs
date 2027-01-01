@@ -24,7 +24,7 @@ use crate::remote::{
 use crate::server::LifecycleClock;
 use crate::service_ipc::{CanonicalStoreIdentity, SemanticEventCategory};
 use crate::workspace::{
-    sync_human_lens, KetWorkspaceServer, ObservedUpstreamFrontier, RemoteFreshnessState,
+    KetWorkspaceServer, LensProjectionSnapshot, ObservedUpstreamFrontier, RemoteFreshnessState,
 };
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::{event_types, resolve_config_strict, ConfigPaths, ConfigValue, FrontierId};
@@ -34,7 +34,7 @@ use ket_workspace_host::{CanonicalStoreId, LeaseKind, LocalWorkspaceHost};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -453,8 +453,18 @@ pub enum SubmissionDeliveryStatus {
 #[serde(rename_all = "camelCase")]
 pub struct DurableSubmissionRecord {
     pub submission_id: String,
+    #[serde(default)]
+    pub actor_id: String,
+    #[serde(default)]
+    pub bound_has_verified_actor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_auth_fingerprint: Option<String>,
+    #[serde(default)]
+    pub remote_url: String,
     pub bundle_digest_sha256: String,
     pub target_track: String,
+    #[serde(default)]
+    pub explicitly_requested: bool,
     pub delivery: SubmissionDeliveryStatus,
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,18 +671,26 @@ pub fn enrollment_key(store_key: &str, remote_name: &str) -> String {
     format!("{store_key}::{remote_name}")
 }
 
-/// Compute the deterministic SHA-256 idempotency key for a hosted proposal submission.
+/// Compute the deterministic SHA-256 idempotency key for a hosted proposal submission bound to
+/// `(workspace_id, actor_id, remote_url, target_track, bundle_digest_sha256)`.
 pub fn compute_submission_id(
     workspace_id: &str,
+    actor_id: &str,
     remote_url: &str,
     target_track: &str,
     bundle_digest_sha256: &str,
 ) -> String {
     let mut input = Vec::with_capacity(
-        32 + workspace_id.len() + remote_url.len() + target_track.len() + bundle_digest_sha256.len(),
+        40 + workspace_id.len()
+            + actor_id.len()
+            + remote_url.len()
+            + target_track.len()
+            + bundle_digest_sha256.len(),
     );
-    input.extend_from_slice(b"ket-bg-submission-v1:");
+    input.extend_from_slice(b"ket-bg-submission-v2:");
     input.extend_from_slice(workspace_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(actor_id.as_bytes());
     input.push(0);
     input.extend_from_slice(remote_url.as_bytes());
     input.push(0);
@@ -767,6 +785,7 @@ pub struct BackgroundSyncManager {
     state: Mutex<PersistedBackgroundSyncState>,
     rejected_credential_fingerprints: Mutex<HashMap<String, String>>,
     next_retry_monotonic: Mutex<HashMap<String, Duration>>,
+    active_in_flight_submissions: Arc<Mutex<HashSet<String>>>,
     workers: Mutex<HashMap<String, WorkerHandle>>,
     shutdown: AtomicBool,
     respect_env_offline: bool,
@@ -811,6 +830,7 @@ impl BackgroundSyncManager {
             state: Mutex::new(persisted),
             rejected_credential_fingerprints: Mutex::new(HashMap::new()),
             next_retry_monotonic: Mutex::new(HashMap::new()),
+            active_in_flight_submissions: Arc::new(Mutex::new(HashSet::new())),
             workers: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             respect_env_offline,
@@ -967,7 +987,11 @@ impl BackgroundSyncManager {
             cursor.last_error_kind = None;
             let submissions = existing
                 .as_ref()
-                .filter(|r| r.remote_url == normalized_url)
+                .filter(|r| {
+                    r.remote_url == normalized_url
+                        && r.enrolled_by_actor_id == enrolled_by_actor_id
+                        && r.credential_source == credential_source
+                })
                 .map_or_default(|r| r.submissions.clone());
             let (initial_state, paused_reason) = if offline {
                 (
@@ -1225,6 +1249,7 @@ impl BackgroundSyncManager {
         self: &Arc<Self>,
         store: &CanonicalStoreIdentity,
         remote_name: &str,
+        caller_actor_id: &str,
         target_track: &str,
         bundle: &str,
         publish_now: bool,
@@ -1238,7 +1263,55 @@ impl BackgroundSyncManager {
         let key = enrollment_key(&store_key, remote_name);
         let bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
 
-        let (rec_snapshot, submission_id) = {
+        let rec_snapshot = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rec = guard.enrollments.get(&key).ok_or_else(|| {
+                WorkspaceError::missing_dependency(format!(
+                    "Remote '{remote_name}' is not enrolled for background sync"
+                ))
+            })?;
+            if !rec.enabled {
+                return Err(WorkspaceError::stale_state(format!(
+                    "Background sync for remote '{remote_name}' is disabled"
+                )));
+            }
+            if rec.state == BackgroundSyncState::Revoked {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Background sync for remote '{remote_name}' is halted due to revocation"
+                )));
+            }
+            if rec.enrolled_by_actor_id != caller_actor_id {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Submission actor '{caller_actor_id}' does not match enrollment owner '{}'",
+                    rec.enrolled_by_actor_id
+                )));
+            }
+            rec.clone()
+        };
+
+        let now = self.clock.now_unix_secs();
+        let (bound_actor, bound_has_verified_actor, bound_auth_fingerprint) =
+            match self.resolve_auth_for_record(&rec_snapshot, now) {
+                BackgroundSyncAuthResolution::Valid {
+                    actor_id: Some(actor),
+                    ..
+                } => (actor, true, None),
+                BackgroundSyncAuthResolution::Valid {
+                    auth,
+                    actor_id: None,
+                    ..
+                } => (
+                    caller_actor_id.to_owned(),
+                    false,
+                    Some(auth_fingerprint(&auth)),
+                ),
+                _ => (caller_actor_id.to_owned(), false, None),
+            };
+
+        let submission_id = {
             let mut guard = self
                 .state
                 .lock()
@@ -1260,48 +1333,111 @@ impl BackgroundSyncManager {
             }
             let submission_id = compute_submission_id(
                 &rec.workspace_id,
+                &bound_actor,
                 &rec.remote_url,
                 target_track,
                 &bundle_digest,
             );
-            if let Some(existing) = rec.submissions.get(&submission_id) {
-                if !matches!(existing.delivery, SubmissionDeliveryStatus::Rejected { .. }) {
-                    return Ok(QueueSubmissionOutcome {
-                        submission_id,
-                        deduplicated: true,
-                        submitted: false,
-                        hosted_integration_deferred_to_ketkeep: true,
-                        record: existing.clone(),
-                        remote_response: None,
-                    });
+            let is_active_here = self
+                .active_in_flight_submissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&submission_id);
+            let mut needs_insert = true;
+            let mut prev_existing: Option<DurableSubmissionRecord> = None;
+            if let Some(existing) = rec.submissions.get_mut(&submission_id) {
+                match existing.delivery {
+                    SubmissionDeliveryStatus::Submitted { .. } => {
+                        return Ok(QueueSubmissionOutcome {
+                            submission_id,
+                            deduplicated: true,
+                            submitted: false,
+                            hosted_integration_deferred_to_ketkeep: true,
+                            record: existing.clone(),
+                            remote_response: None,
+                        });
+                    }
+                    SubmissionDeliveryStatus::InFlight if is_active_here => {
+                        return Ok(QueueSubmissionOutcome {
+                            submission_id,
+                            deduplicated: true,
+                            submitted: false,
+                            hosted_integration_deferred_to_ketkeep: true,
+                            record: existing.clone(),
+                            remote_response: None,
+                        });
+                    }
+                    SubmissionDeliveryStatus::Pending | SubmissionDeliveryStatus::InFlight => {
+                        if !rec.policy.auto_publish && !publish_now && !existing.explicitly_requested
+                        {
+                            return Err(WorkspaceError::invalid_invocation(
+                                "Automatic publishing is disabled for this background sync enrollment; pass publishNow=true or re-enroll with autoPublish=true",
+                            )
+                            .with_details(json!({
+                                "kind": "auto_publish_disabled",
+                                "remote": remote_name,
+                            })));
+                        }
+                        prev_existing = Some(existing.clone());
+                        if publish_now || rec.policy.auto_publish {
+                            existing.explicitly_requested = true;
+                        }
+                        if existing.pending_bundle.is_none() {
+                            existing.pending_bundle = Some(bundle.to_owned());
+                        }
+                        needs_insert = false;
+                    }
+                    SubmissionDeliveryStatus::Rejected { .. } => {}
                 }
             }
-            if !rec.policy.auto_publish && !publish_now {
-                return Err(WorkspaceError::invalid_invocation(
-                    "Automatic publishing is disabled for this background sync enrollment; pass publishNow=true or re-enroll with autoPublish=true",
-                )
-                .with_details(json!({
-                    "kind": "auto_publish_disabled",
-                    "remote": remote_name,
-                })));
+            if needs_insert {
+                if !rec.policy.auto_publish && !publish_now {
+                    return Err(WorkspaceError::invalid_invocation(
+                        "Automatic publishing is disabled for this background sync enrollment; pass publishNow=true or re-enroll with autoPublish=true",
+                    )
+                    .with_details(json!({
+                        "kind": "auto_publish_disabled",
+                        "remote": remote_name,
+                    })));
+                }
+                let new_rec = DurableSubmissionRecord {
+                    submission_id: submission_id.clone(),
+                    actor_id: bound_actor,
+                    bound_has_verified_actor,
+                    bound_auth_fingerprint,
+                    remote_url: rec.remote_url.clone(),
+                    bundle_digest_sha256: bundle_digest,
+                    target_track: target_track.to_owned(),
+                    explicitly_requested: publish_now || rec.policy.auto_publish,
+                    delivery: SubmissionDeliveryStatus::Pending,
+                    attempts: 0,
+                    last_attempt_unix: None,
+                    pending_bundle: Some(bundle.to_owned()),
+                };
+                let prev = rec.submissions.insert(submission_id.clone(), new_rec);
+                prune_old_submissions(&mut rec.submissions);
+                if let Err(err) = persist_background_sync_state(&self.state_dir, &guard) {
+                    if let Some(rec) = guard.enrollments.get_mut(&key) {
+                        if let Some(old) = prev {
+                            rec.submissions.insert(submission_id, old);
+                        } else {
+                            rec.submissions.remove(&submission_id);
+                        }
+                    }
+                    return Err(err);
+                }
+            } else if let Err(err) = persist_background_sync_state(&self.state_dir, &guard) {
+                if let Some(old) = prev_existing {
+                    if let Some(rec) = guard.enrollments.get_mut(&key) {
+                        rec.submissions.insert(submission_id, old);
+                    }
+                }
+                return Err(err);
             }
-            let new_rec = DurableSubmissionRecord {
-                submission_id: submission_id.clone(),
-                bundle_digest_sha256: bundle_digest,
-                target_track: target_track.to_owned(),
-                delivery: SubmissionDeliveryStatus::Pending,
-                attempts: 0,
-                last_attempt_unix: None,
-                pending_bundle: Some(bundle.to_owned()),
-            };
-            rec.submissions.insert(submission_id.clone(), new_rec);
-            prune_old_submissions(&mut rec.submissions);
-            let rec_cloned = rec.clone();
-            persist_background_sync_state(&self.state_dir, &guard)?;
-            (rec_cloned, submission_id)
+            submission_id
         };
 
-        let remote_response = self.deliver_submission(&key, &rec_snapshot, &submission_id);
+        let remote_response = self.deliver_submission(&key, &submission_id)?;
         let guard = self
             .state
             .lock()
@@ -1738,7 +1874,7 @@ impl BackgroundSyncManager {
 
         let mut pull_result: Option<Result<BackgroundPullOutcome, BackgroundRemoteError>> = None;
         let mut post_pull_revoked: Option<String> = None;
-        let mut updated_working_files: Option<(Vec<String>, Vec<String>)> = None;
+        let mut lens_projection_snapshot: Option<(LensProjectionSnapshot, PathBuf)> = None;
         let mut local_frontier = String::from("F0");
         let mut local_merkle: Option<String> = None;
         let mut latest_crl_seq: Option<u64> = None;
@@ -1764,11 +1900,9 @@ impl BackgroundSyncManager {
                 if rec.policy.update_working_files {
                     if let Some(ref lens_dir) = rec.policy.target_lens_dir {
                         if lens_dir.join(".ket-lens").join("manifest.json").is_file() {
-                            let frontier = ws.repo.frontier_id();
-                            if let Ok((updated, preserved)) =
-                                sync_human_lens(&ws.registry, &ws.repo.graph, lens_dir, &frontier)
+                            if let Ok(snap) = ws.with_snapshot(LensProjectionSnapshot::capture_locked)
                             {
-                                updated_working_files = Some((updated, preserved));
+                                lens_projection_snapshot = Some((snap, lens_dir.clone()));
                             }
                         }
                     }
@@ -1788,6 +1922,9 @@ impl BackgroundSyncManager {
             Ok(())
         });
         drop(leased);
+
+        let updated_working_files = lens_projection_snapshot
+            .and_then(|(snap, lens_dir)| snap.sync_human_lens(&lens_dir).ok());
 
         if let Err(err) = ws_res {
             self.record_retryable_failure(key, &err, "workspace_error", now);
@@ -1822,9 +1959,7 @@ impl BackgroundSyncManager {
                     updated_working_files.as_ref(),
                     now,
                 );
-                if rec.policy.auto_publish {
-                    self.drain_pending_submissions(key);
-                }
+                self.drain_pending_submissions(key);
             }
         }
     }
@@ -1852,11 +1987,22 @@ impl BackgroundSyncManager {
             };
             let prev_state = rec.state;
             let prev_remote_frontier = rec.cursor.remote_frontier.clone();
-            rec.cursor.consecutive_failures = 0;
-            rec.cursor.next_retry_at_unix = None;
-            rec.cursor.last_backoff_ms = None;
-            rec.cursor.last_error = None;
-            rec.cursor.last_error_kind = None;
+            let has_retrying_submissions = rec.submissions.values().any(|s| {
+                (rec.policy.auto_publish || s.explicitly_requested)
+                    && s.attempts > 0
+                    && matches!(
+                        s.delivery,
+                        SubmissionDeliveryStatus::Pending | SubmissionDeliveryStatus::InFlight
+                    )
+                    && s.pending_bundle.is_some()
+            });
+            if !has_retrying_submissions {
+                rec.cursor.consecutive_failures = 0;
+                rec.cursor.next_retry_at_unix = None;
+                rec.cursor.last_backoff_ms = None;
+                rec.cursor.last_error = None;
+                rec.cursor.last_error_kind = None;
+            }
             rec.cursor.last_checked_at_unix = Some(now);
             if let Some(crl_seq) = latest_crl_seq {
                 rec.cursor.last_crl_sequence = Some(crl_seq);
@@ -2462,7 +2608,10 @@ impl BackgroundSyncManager {
     }
 
     fn drain_pending_submissions(&self, key: &str) {
-        let (rec, pending_ids): (BackgroundSyncEnrollmentRecord, Vec<String>) = {
+        if self.is_offline() || self.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let pending_ids: Vec<String> = {
             let guard = self
                 .state
                 .lock()
@@ -2470,38 +2619,91 @@ impl BackgroundSyncManager {
             let Some(rec) = guard.enrollments.get(key) else {
                 return;
             };
-            if !rec.enabled || !rec.policy.auto_publish {
+            if !rec.enabled
+                || matches!(
+                    rec.state,
+                    BackgroundSyncState::Disabled
+                        | BackgroundSyncState::Revoked
+                        | BackgroundSyncState::PausedOffline
+                        | BackgroundSyncState::CredentialExpired
+                )
+            {
                 return;
             }
-            let ids = rec
-                .submissions
+            let active = self
+                .active_in_flight_submissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rec.submissions
                 .values()
                 .filter(|s| {
-                    matches!(s.delivery, SubmissionDeliveryStatus::Pending)
+                    (rec.policy.auto_publish || s.explicitly_requested)
+                        && matches!(
+                            s.delivery,
+                            SubmissionDeliveryStatus::Pending | SubmissionDeliveryStatus::InFlight
+                        )
                         && s.pending_bundle.is_some()
+                        && !active.contains(&s.submission_id)
                 })
                 .map(|s| s.submission_id.clone())
-                .collect();
-            (rec.clone(), ids)
+                .collect()
         };
         for sid in pending_ids {
-            let _ = self.deliver_submission(key, &rec, &sid);
+            if self.is_offline() || self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(err) = self.deliver_submission(key, &sid) {
+                self.record_retryable_failure(
+                    key,
+                    &err.to_string(),
+                    "persistence_error",
+                    self.clock.now_unix_secs(),
+                );
+                break;
+            }
         }
     }
 
     fn deliver_submission(
         &self,
         key: &str,
-        rec: &BackgroundSyncEnrollmentRecord,
         submission_id: &str,
-    ) -> Option<Value> {
+    ) -> WorkspaceResult<Option<Value>> {
+        let Some(_active_guard) =
+            ActiveSubmissionGuard::try_acquire(&self.active_in_flight_submissions, submission_id)
+        else {
+            return Ok(None);
+        };
         if self.is_offline() {
             self.mark_paused_offline(key);
-            return None;
+            return Ok(None);
         }
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let rec = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(rec) = guard.enrollments.get(key) else {
+                return Ok(None);
+            };
+            if !rec.enabled
+                || matches!(
+                    rec.state,
+                    BackgroundSyncState::Disabled | BackgroundSyncState::Revoked
+                )
+            {
+                return Ok(None);
+            }
+            rec.clone()
+        };
+
         let now = self.clock.now_unix_secs();
         let (auth, resolved_actor, resolved_cert, auth_fp) =
-            match self.resolve_auth_for_record(rec, now) {
+            match self.resolve_auth_for_record(&rec, now) {
                 BackgroundSyncAuthResolution::None => (None, None, None, None),
                 BackgroundSyncAuthResolution::Valid {
                     auth,
@@ -2516,7 +2718,7 @@ impl BackgroundSyncManager {
                             "Remote credential expired before proposal submission",
                             None,
                         );
-                        return None;
+                        return Ok(None);
                     }
                     let fp = auth_fingerprint(&auth);
                     (Some(*auth), actor_id, cert_id, Some(fp))
@@ -2526,56 +2728,229 @@ impl BackgroundSyncManager {
                     reason,
                 } => {
                     self.record_credential_expired(key, expired_at_unix, &reason, None);
-                    return None;
+                    return Ok(None);
                 }
                 BackgroundSyncAuthResolution::Revoked { reason } => {
                     self.record_revoked(key, &reason);
-                    return None;
+                    return Ok(None);
                 }
                 BackgroundSyncAuthResolution::Unavailable { reason } => {
                     self.record_retryable_failure(key, &reason, "credential_unavailable", now);
-                    return None;
+                    return Ok(None);
                 }
             };
 
         if let Err(pause_reason) = self.preflight_workspace_authority(
-            rec,
+            &rec,
             resolved_actor.as_deref(),
             resolved_cert.as_deref(),
         ) {
-            if let BackgroundSyncPauseReason::Revoked { message } = pause_reason {
-                self.record_revoked(key, &message);
+            match pause_reason {
+                BackgroundSyncPauseReason::Revoked { message } => {
+                    self.record_revoked(key, &message);
+                }
+                BackgroundSyncPauseReason::RemoteRemoved => {
+                    let store = identity_from_record(&rec);
+                    let _ = self.disable(
+                        &store,
+                        &rec.remote_name,
+                        false,
+                        Some(BackgroundSyncPauseReason::RemoteRemoved),
+                    );
+                }
+                other => {
+                    self.record_terminal_error(key, &other);
+                }
             }
-            return None;
+            return Ok(None);
         }
 
-        let (target_track, bundle) = {
+        if self.is_offline() {
+            self.mark_paused_offline(key);
+            return Ok(None);
+        }
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let dispatch = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let enrollment = guard.enrollments.get_mut(key)?;
-            let sub = enrollment.submissions.get_mut(submission_id)?;
-            if !matches!(sub.delivery, SubmissionDeliveryStatus::Pending) {
-                return None;
+            let Some(enrollment) = guard.enrollments.get_mut(key) else {
+                return Ok(None);
+            };
+            if !enrollment.enabled
+                || matches!(
+                    enrollment.state,
+                    BackgroundSyncState::Disabled
+                        | BackgroundSyncState::Revoked
+                        | BackgroundSyncState::PausedOffline
+                )
+            {
+                return Ok(None);
             }
-            let bundle = sub.pending_bundle.clone()?;
+            let workspace_id = enrollment.workspace_id.clone();
+            let current_remote_url = enrollment.remote_url.clone();
+            let enrolled_actor = enrollment.enrolled_by_actor_id.clone();
+            let allow_insecure_http = enrollment.policy.allow_insecure_http;
+            let connect_timeout_ms = enrollment.policy.connect_timeout_ms;
+            let request_timeout_ms = enrollment.policy.request_timeout_ms;
+            let remote_name = enrollment.remote_name.clone();
+            let last_synced_frontier = enrollment.cursor.last_synced_frontier.clone();
+            let store = identity_from_record(enrollment);
+
+            let Some(sub) = enrollment.submissions.get_mut(submission_id) else {
+                return Ok(None);
+            };
+            if !matches!(
+                sub.delivery,
+                SubmissionDeliveryStatus::Pending | SubmissionDeliveryStatus::InFlight
+            ) {
+                return Ok(None);
+            }
+            let Some(bundle) = sub.pending_bundle.clone() else {
+                sub.delivery = SubmissionDeliveryStatus::Rejected {
+                    reason: "Retry blocked: durable submission payload missing".to_owned(),
+                };
+                let _ = persist_background_sync_state(&self.state_dir, &guard);
+                return Ok(None);
+            };
+
+            let effective_actor = resolved_actor
+                .as_deref()
+                .unwrap_or(enrolled_actor.as_str());
+            let actual_bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
+            let expected_id = compute_submission_id(
+                &workspace_id,
+                &sub.actor_id,
+                &sub.remote_url,
+                &sub.target_track,
+                &sub.bundle_digest_sha256,
+            );
+            let actor_matches = !sub.actor_id.is_empty()
+                && sub.actor_id == effective_actor
+                && (resolved_actor.is_none()
+                    || resolved_actor.as_deref() == Some(sub.actor_id.as_str()));
+            let credential_binding_matches = if sub.bound_has_verified_actor {
+                resolved_actor.as_deref() == Some(sub.actor_id.as_str())
+            } else if sub.bound_auth_fingerprint.is_some() {
+                resolved_actor.is_none() && auth_fp == sub.bound_auth_fingerprint
+            } else if sub.attempts > 0 || matches!(sub.delivery, SubmissionDeliveryStatus::InFlight) {
+                resolved_actor.is_none() && auth_fp.is_none()
+            } else {
+                true
+            };
+            let destination_matches =
+                !sub.remote_url.is_empty() && sub.remote_url == current_remote_url;
+            let bundle_matches = actual_bundle_digest == sub.bundle_digest_sha256;
+            let target_matches = !sub.target_track.trim().is_empty();
+            let id_matches = expected_id == sub.submission_id;
+
+            if !(actor_matches
+                && credential_binding_matches
+                && destination_matches
+                && bundle_matches
+                && target_matches
+                && id_matches)
+            {
+                sub.delivery = SubmissionDeliveryStatus::Rejected {
+                    reason: "Retry blocked: submission actor, credential, destination, target, or bundle binding changed".to_owned(),
+                };
+                sub.pending_bundle = None;
+                let _ = persist_background_sync_state(&self.state_dir, &guard);
+                return Ok(None);
+            }
+
+            let prev_delivery = sub.delivery.clone();
+            let prev_attempts = sub.attempts;
+            let prev_last_attempt = sub.last_attempt_unix;
+            let prev_bound_verified = sub.bound_has_verified_actor;
+            let prev_bound_fp = sub.bound_auth_fingerprint.clone();
+            if sub.attempts == 0 && !matches!(sub.delivery, SubmissionDeliveryStatus::InFlight) {
+                if resolved_actor.is_some() {
+                    sub.bound_has_verified_actor = true;
+                    sub.bound_auth_fingerprint = None;
+                } else if sub.bound_auth_fingerprint.is_none() {
+                    sub.bound_auth_fingerprint.clone_from(&auth_fp);
+                }
+            }
             sub.delivery = SubmissionDeliveryStatus::InFlight;
             sub.attempts = sub.attempts.saturating_add(1);
             sub.last_attempt_unix = Some(now);
             let target_track = sub.target_track.clone();
-            let _ = persist_background_sync_state(&self.state_dir, &guard);
-            (target_track, bundle)
+            let bound_remote_url = sub.remote_url.clone();
+
+            if let Err(err) = persist_background_sync_state(&self.state_dir, &guard) {
+                if let Some(sub) = guard
+                    .enrollments
+                    .get_mut(key)
+                    .and_then(|e| e.submissions.get_mut(submission_id))
+                {
+                    sub.delivery = prev_delivery;
+                    sub.attempts = prev_attempts;
+                    sub.last_attempt_unix = prev_last_attempt;
+                    sub.bound_has_verified_actor = prev_bound_verified;
+                    sub.bound_auth_fingerprint = prev_bound_fp;
+                }
+                return Err(err);
+            }
+            (
+                bound_remote_url,
+                target_track,
+                bundle,
+                allow_insecure_http,
+                connect_timeout_ms,
+                request_timeout_ms,
+                store,
+                remote_name,
+                last_synced_frontier,
+            )
         };
 
+        let (
+            bound_remote_url,
+            target_track,
+            bundle,
+            allow_insecure_http,
+            connect_timeout_ms,
+            request_timeout_ms,
+            store,
+            remote_name,
+            last_synced_frontier,
+        ) = dispatch;
+
+        let still_allowed = !self.is_offline()
+            && !self.shutdown.load(Ordering::SeqCst)
+            && self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .enrollments
+                .get(key)
+                .is_some_and(|e| {
+                    e.enabled
+                        && !matches!(
+                            e.state,
+                            BackgroundSyncState::Disabled
+                                | BackgroundSyncState::Revoked
+                                | BackgroundSyncState::PausedOffline
+                        )
+                        && e.remote_url == bound_remote_url
+                });
+        if !still_allowed {
+            return Ok(None);
+        }
+
         let submit_res = submit_proposal_classified(
-            &rec.remote_url,
+            &bound_remote_url,
             auth.as_ref(),
             &target_track,
             &bundle,
-            rec.policy.allow_insecure_http,
-            Duration::from_millis(rec.policy.connect_timeout_ms),
-            Duration::from_millis(rec.policy.request_timeout_ms),
+            allow_insecure_http,
+            Duration::from_millis(connect_timeout_ms),
+            Duration::from_millis(request_timeout_ms),
         );
 
         match submit_res {
@@ -2585,22 +2960,40 @@ impl BackgroundSyncManager {
                     .or_else(|| resp.get("proposalSlug"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let store = identity_from_record(rec);
                 {
                     let mut guard = self
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(sub) = guard
-                        .enrollments
-                        .get_mut(key)
-                        .and_then(|e| e.submissions.get_mut(submission_id))
-                    {
-                        sub.delivery = SubmissionDeliveryStatus::Submitted {
-                            remote_proposal_slug: slug.clone(),
-                            submitted_at_unix: now,
-                        };
-                        sub.pending_bundle = None;
+                    if let Some(enrollment) = guard.enrollments.get_mut(key) {
+                        if let Some(sub) = enrollment.submissions.get_mut(submission_id) {
+                            sub.delivery = SubmissionDeliveryStatus::Submitted {
+                                remote_proposal_slug: slug.clone(),
+                                submitted_at_unix: now,
+                            };
+                            sub.pending_bundle = None;
+                        }
+                        let still_retrying = enrollment.submissions.values().any(|s| {
+                            (enrollment.policy.auto_publish || s.explicitly_requested)
+                                && s.attempts > 0
+                                && matches!(
+                                    s.delivery,
+                                    SubmissionDeliveryStatus::Pending
+                                        | SubmissionDeliveryStatus::InFlight
+                                )
+                                && s.pending_bundle.is_some()
+                        });
+                        if !still_retrying {
+                            enrollment.cursor.consecutive_failures = 0;
+                            enrollment.cursor.next_retry_at_unix = None;
+                            enrollment.cursor.last_backoff_ms = None;
+                            enrollment.cursor.last_error = None;
+                            enrollment.cursor.last_error_kind = None;
+                            if enrollment.state == BackgroundSyncState::Retrying {
+                                enrollment.state = BackgroundSyncState::Active;
+                                enrollment.paused_reason = None;
+                            }
+                        }
                         let _ = persist_background_sync_state(&self.state_dir, &guard);
                     }
                 }
@@ -2608,14 +3001,10 @@ impl BackgroundSyncManager {
                     store,
                     event_type: event_types::SYNC_UPDATED.to_owned(),
                     category: SemanticEventCategory::Sync,
-                    frontier: rec
-                        .cursor
-                        .last_synced_frontier
-                        .clone()
-                        .unwrap_or_else(|| "F0".to_owned()),
+                    frontier: last_synced_frontier.unwrap_or_else(|| "F0".to_owned()),
                     merkle_root: None,
                     payload: json!({
-                        "remote": rec.remote_name,
+                        "remote": remote_name,
                         "kind": "proposal_submitted",
                         "submissionId": submission_id,
                         "targetTrack": target_track,
@@ -2623,7 +3012,7 @@ impl BackgroundSyncManager {
                         "hostedIntegrationDeferredToKetKeep": true,
                     }),
                 });
-                Some(resp)
+                Ok(Some(resp))
             }
             Err(err) => {
                 let safe_msg = redact_service_log_text(err.message(), Some(&self.state_dir));
@@ -2637,19 +3026,25 @@ impl BackgroundSyncManager {
                         .get_mut(key)
                         .and_then(|e| e.submissions.get_mut(submission_id))
                     {
-                        if matches!(err, BackgroundRemoteError::Retryable { .. }) {
-                            sub.delivery = SubmissionDeliveryStatus::Pending;
-                        } else {
-                            sub.delivery = SubmissionDeliveryStatus::Rejected {
-                                reason: safe_msg,
-                            };
-                            sub.pending_bundle = None;
+                        match err {
+                            BackgroundRemoteError::Retryable { .. } => {
+                                sub.delivery = SubmissionDeliveryStatus::InFlight;
+                            }
+                            BackgroundRemoteError::Unauthorized { revoked: false, .. } => {
+                                sub.delivery = SubmissionDeliveryStatus::Pending;
+                            }
+                            _ => {
+                                sub.delivery = SubmissionDeliveryStatus::Rejected {
+                                    reason: safe_msg,
+                                };
+                                sub.pending_bundle = None;
+                            }
                         }
                         let _ = persist_background_sync_state(&self.state_dir, &guard);
                     }
                 }
                 self.handle_remote_error(key, &err, now, auth_fp.as_deref());
-                None
+                Ok(None)
             }
         }
     }
@@ -2950,6 +3345,36 @@ impl Drop for BackgroundSyncManager {
     }
 }
 
+struct ActiveSubmissionGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    submission_id: String,
+}
+
+impl ActiveSubmissionGuard {
+    fn try_acquire(active: &Arc<Mutex<HashSet<String>>>, submission_id: &str) -> Option<Self> {
+        let mut guard = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.insert(submission_id.to_owned()) {
+            Some(Self {
+                active: Arc::clone(active),
+                submission_id: submission_id.to_owned(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ActiveSubmissionGuard {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.submission_id);
+    }
+}
+
 fn auth_fingerprint(auth: &RemoteAuth) -> String {
     let mut input = Vec::new();
     input.extend_from_slice(b"ket-bg-auth-fp-v1:");
@@ -3063,6 +3488,8 @@ fn check_workspace_revocation(
 struct TokenFileJson {
     token: String,
     #[serde(default)]
+    actor_id: Option<String>,
+    #[serde(default)]
     expires_at_unix: Option<u64>,
     #[serde(default)]
     revoked: bool,
@@ -3137,7 +3564,7 @@ fn resolve_credential_source(
                         }
                         return BackgroundSyncAuthResolution::Valid {
                             auth: Box::new(RemoteAuth::bearer(parsed.token.trim().to_owned())),
-                            actor_id: None,
+                            actor_id: parsed.actor_id.filter(|a| !a.trim().is_empty()),
                             cert_id: None,
                             expires_at_unix: parsed.expires_at_unix,
                         };

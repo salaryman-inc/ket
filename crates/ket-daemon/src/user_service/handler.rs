@@ -61,14 +61,15 @@ use crate::service_ipc::{
     SubscriptionFilter, VerifiedCallerAuthority,
 };
 use crate::workspace::{
-    build_next_lens_patch, compute_node_provenance, compute_remote_freshness_multi,
-    dry_check_human_lens_with_options, ensure_in_place_lens, evaluate_lens_check_edit,
-    human_lens_status, open_lens_for_actor, prepare_clean_resolution, prepare_lens_land,
-    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, replay_frontier_graph_readonly,
-    sync_human_lens, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
-    DaemonLandPrepareRequest, DaemonLandReconcileRequest, KetWorkspaceServer,
-    LensCheckEditRequest, LensLock, LensPatchOutcome, ObservedUpstreamFrontier,
-    OPERATION_ID_METADATA_KEY,
+    build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
+    capture_lens_projection_snapshot, compute_node_provenance, compute_remote_freshness_multi,
+    evaluate_lens_check_edit, human_lens_status, open_human_lens, prepare_clean_resolution,
+    prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land_snapshot,
+    refresh_lens_conflicts_sidecar_from_snapshot, register_lens, replay_frontier_graph_readonly,
+    DaemonCleanResolutionRequest, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest, LensLock,
+    LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry, ObservedUpstreamFrontier,
+    PreparedCheck, PreparedLensDryCheck, OPERATION_ID_METADATA_KEY,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
@@ -552,6 +553,410 @@ impl UserServiceHandler {
         )
     }
 
+    /// Execute an operation while releasing BOTH `.ket/lock` and `LocalWorkspaceRuntime`'s
+    /// workspace mutex before slow verification, lens projection, or dependency sync runs.
+    fn execute_operation_detached(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+        leased: &LeasedStore<LocalWorkspaceRuntime>,
+    ) -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
+        let verified_actor = ctx.verified_caller.actor_id();
+        match request.operation.as_str() {
+            OP_WORKSPACE_DRY_CHECK => {
+                let mut req: DryCheckRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid dry_check request: {e}"))
+                    })?;
+                bind_and_validate_dry_check(&ctx.verified_caller, &mut req)?;
+                let (lens_dir, options) = req.into_options();
+                let prepared = leased
+                    .runtime()
+                    .with_workspace(|ws| prepare_dry_check_human_lens(&lens_dir, ws, &options))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let report = match prepared {
+                    PreparedLensDryCheck::Immediate(report) => *report,
+                    PreparedLensDryCheck::NeedsVerification(job) => job
+                        .execute()
+                        .map_err(WorkspaceError::from_legacy_message)?,
+                };
+                let val = serde_json::to_value(report)
+                    .map_err(|e| WorkspaceError::general(format!("Encode dry_check report: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_SYNC_WORKTREE => {
+                let req: DaemonSyncWorktreeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid sync worktree request: {e}"
+                        ))
+                    })?;
+                let expected_revision = req.expected_revision.clone();
+                let refresh_conflicts = req.refresh_conflicts;
+                let (snapshot, remote_freshness, conflicts_snap) = leased
+                    .runtime()
+                    .with_workspace(|ws| {
+                        ws.with_snapshot(|ws| {
+                            let snapshot = LensProjectionSnapshot::capture_locked(ws)?;
+                            if let Some(ref expected) = expected_revision {
+                                if expected != &snapshot.revision {
+                                    return Err(
+                                        "Workspace advanced during sync. Retry ket sync.".into(),
+                                    );
+                                }
+                            }
+                            let observed = self.observed_upstreams_for_store(&ctx.store);
+                            let remote_freshness = compute_remote_freshness_multi(ws, &observed).ok();
+                            let conflicts_snap = if refresh_conflicts {
+                                Some(capture_conflicts_sidecar_snapshot_locked(ws)?)
+                            } else {
+                                None
+                            };
+                            Ok((snapshot, remote_freshness, conflicts_snap))
+                        })
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                if req.ensure_in_place {
+                    snapshot
+                        .ensure_in_place_lens(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                }
+                let should_sync = if req.only_if_behind {
+                    human_lens_status(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?
+                        .0
+                        != snapshot.frontier
+                } else {
+                    true
+                };
+                let (updated, preserved) = if should_sync {
+                    snapshot
+                        .sync_human_lens(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if let Some(ref cs) = conflicts_snap {
+                    let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
+                }
+                let resp = DaemonSyncWorktreeResponse {
+                    frontier: snapshot.frontier,
+                    revision: snapshot.revision,
+                    synced: should_sync,
+                    updated,
+                    preserved,
+                    remote_freshness,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode sync worktree: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_LENS_SPAWN => {
+                let req: DaemonLensSpawnRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid spawn lens request: {e}"
+                        ))
+                    })?;
+                let work_dir = req.work_dir.clone();
+                let binding = req.binding.clone();
+                let (cert_actor_id, snapshot) = leased
+                    .runtime()
+                    .with_workspace(|ws| {
+                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                        let cert = ws.register_signed_cert(
+                            &req.issuer_public_key,
+                            req.issuer_cert.as_ref(),
+                            &req.subject_public_key,
+                            &req.cert,
+                            req.ttl,
+                        )?;
+                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                        let snapshot = ws.with_snapshot(|ws| {
+                            LensProjectionSnapshot::capture_for_actor_id_locked(
+                                ws,
+                                &cert.actor_id,
+                                None,
+                            )
+                        })?;
+                        Ok((cert.actor_id, snapshot))
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let manifest = snapshot
+                    .materialize_lens(&work_dir, Some(binding))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let resp = DaemonLensSpawnResponse {
+                    base_frontier: manifest.base_frontier,
+                    files: manifest.file_hashes.len(),
+                    revision: snapshot.revision,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode spawn lens: {e}")))?;
+                let status = MutationReceiptStatus::Committed {
+                    patch_id: None,
+                    frontier: snapshot.frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: None,
+                };
+                let event = json!({
+                    "operation": OP_LENS_SPAWN,
+                    "frontier": snapshot.frontier,
+                    "actorId": cert_actor_id,
+                });
+                Ok((val, Some(status), Some(event)))
+            }
+            OP_LENS_OPEN => {
+                let req: LensOpenRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.open request: {e}"
+                        ))
+                    })?;
+                let snapshot = leased
+                    .runtime()
+                    .with_workspace(|ws| capture_lens_projection_snapshot(ws, None, ""))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let mut manifest = open_human_lens(
+                    &snapshot.registry,
+                    &snapshot.graph,
+                    &req.work_dir,
+                    &snapshot.frontier,
+                )
+                .map_err(WorkspaceError::from_legacy_message)?;
+                manifest.store_root = Some(snapshot.store_root.clone());
+                manifest.source_dir = Some(snapshot.source_dir);
+                {
+                    let _lens_lock = LensLock::acquire(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    manifest
+                        .save(&req.work_dir)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let _ = register_lens(
+                    &snapshot.store_root,
+                    LensRegistryEntry {
+                        path: req.work_dir.clone(),
+                        actor_id: None,
+                        goal_id: None,
+                        cert_id: None,
+                        cert_file: None,
+                        key_file: None,
+                        allowed_modules: Vec::new(),
+                        allowed_tracks: Vec::new(),
+                        created_at: now,
+                    },
+                );
+                Ok((
+                    json!({
+                        "ok": true,
+                        "path": req.work_dir,
+                        "files": manifest.file_hashes.len(),
+                        "baseFrontier": manifest.base_frontier,
+                    }),
+                    None,
+                    None,
+                ))
+            }
+            OP_WORKSPACE_DEPS => {
+                let req: WorkspaceDepsRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.deps request: {e}"
+                        ))
+                    })?;
+                let deps_snap = leased
+                    .runtime()
+                    .with_workspace(KetWorkspaceServer::prepare_dependencies_snapshot)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let status = deps_snap
+                    .execute(&req.dir, req.sync, req.frontier)
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(status)
+                    .map_err(|e| WorkspaceError::general(format!("Encode deps status: {e}")))?;
+                Ok((val, None, None))
+            }
+            OP_REMOTE_SYNC => {
+                let req: DaemonRemoteSyncRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid remote sync request: {e}"
+                        ))
+                    })?;
+                for kp in req
+                    .trusted_keys
+                    .iter()
+                    .chain(&req.trusted_cas)
+                    .chain(req.signer_public_key.iter())
+                {
+                    if kp.private_key_b64.is_some() {
+                        return Err(WorkspaceError::invalid_invocation(
+                            "Private key material must never be sent to the per-user service",
+                        ));
+                    }
+                    kp.validate_public()
+                        .map_err(WorkspaceError::invalid_invocation)?;
+                }
+                let external_signer: Option<Arc<dyn crate::remote::RemoteSyncSigner>> =
+                    match (req.signer_public_key, req.signer_callback) {
+                        (Some(public_key), Some(callback)) => Some(Arc::new(
+                            CallbackRemoteSyncSigner::new(&public_key, callback)
+                                .map_err(WorkspaceError::invalid_invocation)?,
+                        )),
+                        (None, None) => None,
+                        _ => {
+                            return Err(WorkspaceError::invalid_invocation(
+                                "Remote sync signerPublicKey and signerCallback must be provided together",
+                            ));
+                        }
+                    };
+                let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+                let work_dir = req.work_dir.clone();
+                let needs_lens = work_dir.is_some();
+                let (frontier, revision, stats, lens_snapshot) = leased
+                    .runtime()
+                    .with_workspace(|ws| {
+                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                        let lock = ws.lock_current()?;
+                        let prev_keys = ws.keys.clone();
+                        let prev_cas = ws.trusted_cas.clone();
+                        for kp in &req.trusted_keys {
+                            if ws
+                                .keys
+                                .get(&kp.actor_id)
+                                .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+                            {
+                                ws.keys = prev_keys;
+                                ws.trusted_cas = prev_cas;
+                                return Err(format!(
+                                    "Trusted key mismatch for actor '{}'",
+                                    kp.actor_id
+                                ));
+                            }
+                            ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
+                        }
+                        for ca in &req.trusted_cas {
+                            ws.add_trusted_ca(&ca.public_only());
+                        }
+                        let remote_target = ws
+                            .remotes
+                            .get(&req.remote)
+                            .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
+                        let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
+                        drop(lock);
+                        let stats = match crate::remote::sync_target_with_signing_mode(
+                            ws,
+                            &remote_target,
+                            auth.as_ref(),
+                            &signing_mode,
+                            req.max_retries,
+                        ) {
+                            Ok(stats) => stats,
+                            Err(err) => {
+                                ws.keys = prev_keys;
+                                ws.trusted_cas = prev_cas;
+                                return Err(err);
+                            }
+                        };
+                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                        let lens_snapshot = if needs_lens {
+                            Some(ws.with_snapshot(LensProjectionSnapshot::capture_locked)?)
+                        } else {
+                            None
+                        };
+                        let frontier = lens_snapshot
+                            .as_ref()
+                            .map_or_else(|| ws.repo.frontier_id(), |s| s.frontier.clone());
+                        let revision = match lens_snapshot.as_ref() {
+                            Some(s) => s.revision.clone(),
+                            None => ws.revision_id()?,
+                        };
+                        Ok((frontier, revision, stats, lens_snapshot))
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let (updated_files, preserved_files) = match (work_dir, lens_snapshot) {
+                    (Some(lens_dir), Some(snapshot)) => {
+                        snapshot
+                            .ensure_in_place_lens(&lens_dir)
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                        let (updated, preserved) = snapshot
+                            .sync_human_lens(&lens_dir)
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                        (Some(updated), Some(preserved))
+                    }
+                    _ => (None, None),
+                };
+                let resp = DaemonRemoteSyncResponse {
+                    stats,
+                    frontier: frontier.clone(),
+                    revision,
+                    updated_files,
+                    preserved_files,
+                };
+                let val = serde_json::to_value(resp)
+                    .map_err(|e| WorkspaceError::general(format!("Encode remote sync: {e}")))?;
+                let receipt_status = MutationReceiptStatus::Committed {
+                    patch_id: None,
+                    frontier: frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: None,
+                };
+                let event = json!({
+                    "operation": OP_REMOTE_SYNC,
+                    "frontier": frontier,
+                    "actorId": verified_actor,
+                });
+                Ok((val, Some(receipt_status), Some(event)))
+            }
+            OP_MCP_TOOL_CALL
+                if request.payload.get("name").and_then(Value::as_str) == Some("ket_check") =>
+            {
+                let mut req: McpToolCallRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid mcp.tool_call: {e}"))
+                    })?;
+                bind_and_validate_mcp_caller(&req.name, &mut req.arguments, &ctx.verified_caller)?;
+                let prepared = leased
+                    .runtime()
+                    .with_workspace(|ws| {
+                        if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                            ws,
+                            &ctx.verified_caller,
+                            &req.name,
+                            &req.arguments,
+                        ) {
+                            return Ok(Err(err));
+                        }
+                        let _lock = ws.lock_current()?;
+                        Ok(ws
+                            .prepare_check_locked(&req.arguments)
+                            .map_err(WorkspaceError::from_legacy_message))
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)??;
+                let out = match prepared {
+                    PreparedCheck::Immediate(val) => val,
+                    PreparedCheck::NeedsVerification(job) => job.execute(),
+                };
+                Ok((out, None, None))
+            }
+            _ => leased
+                .runtime()
+                .with_workspace(|ws| {
+                    if ctx.operation_policy.mutates_state {
+                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                    }
+                    let outcome = self.execute_operation_inner(ctx, request, ws);
+                    if outcome.is_ok() && ctx.operation_policy.mutates_state {
+                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                    }
+                    Ok(outcome)
+                })
+                .map_err(WorkspaceError::from_legacy_message)?,
+        }
+    }
+
     fn execute_operation_inner(
         &self,
         ctx: &AuthenticatedRequestContext,
@@ -668,9 +1073,14 @@ impl UserServiceHandler {
                     })?;
                 bind_and_validate_dry_check(&ctx.verified_caller, &mut req)?;
                 let (lens_dir, options) = req.into_options();
-                let report = ws
-                    .with_snapshot(|ws| dry_check_human_lens_with_options(&lens_dir, ws, &options))
+                let prepared = prepare_dry_check_human_lens(&lens_dir, ws, &options)
                     .map_err(WorkspaceError::from_legacy_message)?;
+                let report = match prepared {
+                    PreparedLensDryCheck::Immediate(report) => *report,
+                    PreparedLensDryCheck::NeedsVerification(job) => job
+                        .execute()
+                        .map_err(WorkspaceError::from_legacy_message)?,
+                };
                 let val = serde_json::to_value(report)
                     .map_err(|e| WorkspaceError::general(format!("Encode dry_check report: {e}")))?;
                 Ok((val, None, None))
@@ -865,11 +1275,11 @@ impl UserServiceHandler {
                             "Invalid sync worktree request: {e}"
                         ))
                     })?;
-                let (registry, graph, frontier, current_revision, remote_freshness) = ws
+                let (snapshot, remote_freshness, conflicts_snap) = ws
                     .with_snapshot(|ws| {
-                        let current_revision = ws.revision_id()?;
+                        let snapshot = LensProjectionSnapshot::capture_locked(ws)?;
                         if let Some(ref expected) = req.expected_revision {
-                            if expected != &current_revision {
+                            if expected != &snapshot.revision {
                                 return Err(
                                     "Workspace advanced during sync. Retry ket sync.".into(),
                                 );
@@ -877,39 +1287,40 @@ impl UserServiceHandler {
                         }
                         let observed = self.observed_upstreams_for_store(&ctx.store);
                         let remote_freshness = compute_remote_freshness_multi(ws, &observed).ok();
-                        Ok((
-                            Arc::clone(&ws.registry),
-                            ws.repo.graph.clone(),
-                            ws.repo.frontier_id(),
-                            current_revision,
-                            remote_freshness,
-                        ))
+                        let conflicts_snap = if req.refresh_conflicts {
+                            Some(capture_conflicts_sidecar_snapshot_locked(ws)?)
+                        } else {
+                            None
+                        };
+                        Ok((snapshot, remote_freshness, conflicts_snap))
                     })
                     .map_err(WorkspaceError::from_legacy_message)?;
                 if req.ensure_in_place {
-                    ensure_in_place_lens(ws, &req.work_dir)
+                    snapshot
+                        .ensure_in_place_lens(&req.work_dir)
                         .map_err(WorkspaceError::from_legacy_message)?;
                 }
                 let should_sync = if req.only_if_behind {
                     human_lens_status(&req.work_dir)
                         .map_err(WorkspaceError::from_legacy_message)?
                         .0
-                        != frontier
+                        != snapshot.frontier
                 } else {
                     true
                 };
                 let (updated, preserved) = if should_sync {
-                    sync_human_lens(&registry, &graph, &req.work_dir, &frontier)
+                    snapshot
+                        .sync_human_lens(&req.work_dir)
                         .map_err(WorkspaceError::from_legacy_message)?
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                if req.refresh_conflicts {
-                    let _ = refresh_lens_conflicts_sidecar(ws, &req.work_dir);
+                if let Some(ref cs) = conflicts_snap {
+                    let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
                 }
                 let resp = DaemonSyncWorktreeResponse {
-                    frontier,
-                    revision: current_revision,
+                    frontier: snapshot.frontier,
+                    revision: snapshot.revision,
                     synced: should_sync,
                     updated,
                     preserved,
@@ -935,44 +1346,34 @@ impl UserServiceHandler {
                         req.ttl,
                     )
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let effective_policy = ws
-                    .effective_actor_policy(&cert.actor_id)
-                    .ok_or_else(|| {
-                        WorkspaceError::permission_denied(format!(
-                            "Failed to resolve effective policy for '{}'",
-                            cert.actor_id
-                        ))
-                    })?;
-                ws.with_snapshot(|_| Ok(()))
+                let snapshot = ws
+                    .with_snapshot(|ws| {
+                        LensProjectionSnapshot::capture_for_actor_id_locked(
+                            ws,
+                            &cert.actor_id,
+                            None,
+                        )
+                    })
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let mut manifest = open_lens_for_actor(ws, &req.work_dir, &effective_policy, None)
+                let manifest = snapshot
+                    .materialize_lens(&req.work_dir, Some(req.binding))
                     .map_err(WorkspaceError::from_legacy_message)?;
-                manifest.apply_binding(req.binding);
-                {
-                    let _lens_lock = LensLock::acquire(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                    manifest
-                        .save(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                }
-                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
-                let frontier = ws.repo.frontier_id();
                 let resp = DaemonLensSpawnResponse {
                     base_frontier: manifest.base_frontier,
                     files: manifest.file_hashes.len(),
-                    revision,
+                    revision: snapshot.revision,
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode spawn lens: {e}")))?;
                 let status = MutationReceiptStatus::Committed {
                     patch_id: None,
-                    frontier: frontier.clone(),
+                    frontier: snapshot.frontier.clone(),
                     log_index: None,
                     patch_digest_sha512: None,
                 };
                 let event = json!({
                     "operation": OP_LENS_SPAWN,
-                    "frontier": frontier,
+                    "frontier": snapshot.frontier,
                     "actorId": cert.actor_id,
                 });
                 Ok((val, Some(status), Some(event)))
@@ -1053,31 +1454,34 @@ impl UserServiceHandler {
                         return Err(WorkspaceError::from_legacy_message(err));
                     }
                 };
-                let (updated_files, preserved_files) = if let Some(ref lens_dir) = req.work_dir {
-                    let (registry, graph, frontier) = ws
-                        .with_snapshot(|ws| {
-                            Ok((
-                                Arc::clone(&ws.registry),
-                                ws.repo.graph.clone(),
-                                ws.repo.frontier_id(),
-                            ))
-                        })
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                    ensure_in_place_lens(ws, lens_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                    let (updated, preserved) =
-                        sync_human_lens(&registry, &graph, lens_dir, &frontier)
+                let (updated_files, preserved_files, frontier, revision) =
+                    if let Some(ref lens_dir) = req.work_dir {
+                        let snapshot = ws
+                            .with_snapshot(LensProjectionSnapshot::capture_locked)
                             .map_err(WorkspaceError::from_legacy_message)?;
-                    (Some(updated), Some(preserved))
-                } else {
-                    (None, None)
-                };
-                let frontier = ws.repo.frontier_id();
-                let revision = ws.revision_id().map_err(WorkspaceError::from_legacy_message)?;
+                        snapshot
+                            .ensure_in_place_lens(lens_dir)
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                        let (updated, preserved) = snapshot
+                            .sync_human_lens(lens_dir)
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                        (
+                            Some(updated),
+                            Some(preserved),
+                            snapshot.frontier,
+                            snapshot.revision,
+                        )
+                    } else {
+                        let frontier = ws.repo.frontier_id();
+                        let revision = ws
+                            .revision_id()
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                        (None, None, frontier, revision)
+                    };
                 let resp = DaemonRemoteSyncResponse {
+                    stats,
                     frontier: frontier.clone(),
                     revision,
-                    stats,
                     updated_files,
                     preserved_files,
                 };
@@ -1762,6 +2166,7 @@ impl ServiceIpcHandler for UserServiceHandler {
                 let outcome = bg.queue_submission(
                     &ctx.store,
                     &req.remote,
+                    ctx.verified_caller.actor_id(),
                     &req.target_track,
                     &req.bundle,
                     req.publish_now,
@@ -1788,20 +2193,7 @@ impl ServiceIpcHandler for UserServiceHandler {
         )?;
 
         if !records_receipt {
-            let result = leased
-                .runtime()
-                .with_workspace(|ws| {
-                    if mutates {
-                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
-                    }
-                    let outcome = self.execute_operation_inner(ctx, request, ws);
-                    if outcome.is_ok() && mutates {
-                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
-                    }
-                    Ok(outcome)
-                })
-                .map_err(WorkspaceError::from_legacy_message)?;
-            let (value, _, _) = result?;
+            let (value, _, _) = self.execute_operation_detached(ctx, request, &leased)?;
             leased.runtime().refresh_scope(leased.scope());
             return Ok(value);
         }
@@ -1885,17 +2277,7 @@ impl ServiceIpcHandler for UserServiceHandler {
             }
         }
 
-        let exec_res = leased
-            .runtime()
-            .with_workspace(|ws| {
-                let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
-                let outcome = self.execute_operation_inner(ctx, request, ws);
-                if outcome.is_ok() {
-                    let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
-                }
-                Ok(outcome)
-            })
-            .map_err(WorkspaceError::from_legacy_message)?;
+        let exec_res = self.execute_operation_detached(ctx, request, &leased);
 
         match exec_res {
             Ok((value, receipt_status_opt, _event_opt)) => {

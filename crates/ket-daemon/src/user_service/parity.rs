@@ -2225,7 +2225,7 @@ pub(crate) fn execute_deps(
     req: &WorkspaceDepsRequest,
 ) -> WorkspaceResult<Value> {
     let status = ws
-        .with_snapshot(|ws| ws.dependencies(&req.dir, req.sync, req.frontier))
+        .dependencies_detached(&req.dir, req.sync, req.frontier)
         .map_err(WorkspaceError::from_legacy_message)?;
     serde_json::to_value(status)
         .map_err(|e| WorkspaceError::general(format!("Encode deps status: {e}")))

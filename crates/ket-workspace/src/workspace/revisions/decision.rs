@@ -587,7 +587,7 @@ impl KetWorkspaceServer {
         }) && self.decision_inputs(p)? == self.proposal_journal[&p.slug].decision.inputs)
     }
 
-    pub(in crate::workspace) fn run_decisions(
+    pub(crate) fn run_decisions(
         &mut self,
         mut job: Option<(Proposal, u64)>,
     ) -> Result<(), String> {

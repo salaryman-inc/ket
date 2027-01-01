@@ -3089,18 +3089,16 @@ fn authorized_push_signer(
     Ok(signer)
 }
 
-fn build_push_bundle(
+fn build_push_bundle_unsigned(
     ws: &KetWorkspaceServer,
     auth: Option<&RemoteAuth>,
     signer: &ActiveRemoteSigner,
     previous_certs: &[ShortLivedCert],
-    previous_remote: Option<&VerifiedRemoteSnapshot>,
-    reconciled_in_sync: bool,
 ) -> Result<(
     FrontierCheckpoint,
     FrontierCheckpoint,
     SyncInventory,
-    SyncHead,
+    String,
 )> {
     ws.publish_locked()?;
     let initial = ws
@@ -3268,28 +3266,39 @@ fn build_push_bundle(
         format_activation: ws.format_activation.clone(),
     };
     let manifest = digest(&encode(&inventory)?);
-    let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
-        previous_remote
-            .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
-            .map_or_else(Vec::new, |prev| {
-                ws.log
-                    .entries
-                    .iter()
-                    .skip(prev.inventory.audit.len())
-                    .cloned()
-                    .collect()
-            })
-    } else {
-        Vec::new()
-    };
+    Ok((initial, checkpoint, inventory, manifest))
+}
+
+fn upload_audit_entries(
+    store: &impl RemoteStore,
+    entries: &[AuditLogEntry],
+    refs: &mut Vec<BlobRef>,
+    stats: &mut Transfer,
+) -> Result<()> {
+    for entry in entries {
+        for patch in entry.causal_patches() {
+            refs.extend(patch.mutates.iter().filter_map(|op| op.blob_ref().cloned()));
+        }
+        let raw = encode_audit_log_object(entry)?;
+        store.put_bytes(&digest(&raw), "json", &raw, stats)?;
+    }
+    Ok(())
+}
+
+fn sign_push_head(
+    signer: &ActiveRemoteSigner,
+    manifest: String,
+    inventory: &SyncInventory,
+    previous_remote: Option<&VerifiedRemoteSnapshot>,
+    reconciled_entries: &[LogEntry],
+) -> Result<SyncHead> {
     let signature =
-        signer.sign_sync_head(&manifest, &inventory, previous_remote, &reconciled_entries)?;
-    let head = SyncHead {
+        signer.sign_sync_head(&manifest, inventory, previous_remote, reconciled_entries)?;
+    Ok(SyncHead {
         manifest,
         signer: signer.actor_id().to_owned(),
         signature,
-    };
-    Ok((initial, checkpoint, inventory, head))
+    })
 }
 
 /// Publish missing blobs and audit segments to a local filesystem Ket remote,
@@ -3320,48 +3329,55 @@ fn push_with_lock_ttl_and_signing_mode(
     signing_mode: &SyncSigningMode,
     reconciled_in_sync: bool,
 ) -> Result<Transfer> {
-    let _lock = ws.lock_snapshot()?;
-    ready(ws)?;
-    let signer = authorized_push_signer(ws, None, signing_mode)?;
-    let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
-    if !ws.excision_records.is_empty() || excision_epoch > 0 {
-        let verified_excised = if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
-            let entries = ws.audit_entries()?;
-            verify_excision_sync_records_mixed(
-                &ws.genesis_graph,
-                &entries,
-                excision_epoch,
-                &ws.excision_records,
-                &ws.keys,
-                |signer_id| {
-                    !ws.access.revoked_actors.contains_key(signer_id)
-                        && ws
-                            .policies
-                            .get(signer_id)
-                            .is_some_and(|p| p.can_excise_actors)
-                },
-            )?
-        } else {
-            let entries = ws.log.entries.try_as_slice()?;
-            verify_excision_sync_records(
-                &ws.genesis_graph,
-                entries,
-                excision_epoch,
-                &ws.excision_records,
-                &ws.keys,
-                |signer_id| {
-                    !ws.access.revoked_actors.contains_key(signer_id)
-                        && ws
-                            .policies
-                            .get(signer_id)
-                            .is_some_and(|p| p.can_excise_actors)
-                },
-            )?
-        };
-        if verified_excised != ws.excised_patch_ids {
-            return Err("Signed excision records do not match workspace excised patch set".into());
+    let (signer, initial, checkpoint, inventory, manifest, entries, frontier) = {
+        let _lock = ws.lock_snapshot()?;
+        ready(ws)?;
+        let signer = authorized_push_signer(ws, None, signing_mode)?;
+        let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+        if !ws.excision_records.is_empty() || excision_epoch > 0 {
+            let verified_excised = if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+                let entries = ws.audit_entries()?;
+                verify_excision_sync_records_mixed(
+                    &ws.genesis_graph,
+                    &entries,
+                    excision_epoch,
+                    &ws.excision_records,
+                    &ws.keys,
+                    |signer_id| {
+                        !ws.access.revoked_actors.contains_key(signer_id)
+                            && ws
+                                .policies
+                                .get(signer_id)
+                                .is_some_and(|p| p.can_excise_actors)
+                    },
+                )?
+            } else {
+                let entries = ws.log.entries.try_as_slice()?;
+                verify_excision_sync_records(
+                    &ws.genesis_graph,
+                    entries,
+                    excision_epoch,
+                    &ws.excision_records,
+                    &ws.keys,
+                    |signer_id| {
+                        !ws.access.revoked_actors.contains_key(signer_id)
+                            && ws
+                                .policies
+                                .get(signer_id)
+                                .is_some_and(|p| p.can_excise_actors)
+                    },
+                )?
+            };
+            if verified_excised != ws.excised_patch_ids {
+                return Err("Signed excision records do not match workspace excised patch set".into());
+            }
         }
-    }
+        let (initial, checkpoint, inventory, manifest) =
+            build_push_bundle_unsigned(ws, None, &signer, &[])?;
+        let entries = ws.audit_entries()?;
+        let frontier = ws.repo.frontier_id();
+        (signer, initial, checkpoint, inventory, manifest, entries, frontier)
+    };
     let _writer = FsRemoteLock::acquire(remote, lock_lease_ttl_secs)?;
     let store = FsStore(remote);
     let path = remote.join("HEAD");
@@ -3375,16 +3391,28 @@ fn push_with_lock_ttl_and_signing_mode(
     } else {
         None
     };
-    let (initial, checkpoint, inventory, head) = build_push_bundle(
-        ws,
-        None,
+    let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
+        previous_remote
+            .as_ref()
+            .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
+            .map_or_else(Vec::new, |prev| {
+                entries.iter().skip(prev.inventory.audit.len()).filter_map(|entry| match entry {
+                    AuditLogEntry::V1(e) => Some(e.clone()),
+                    _ => None,
+                }).collect()
+            })
+    } else {
+        Vec::new()
+    };
+    let head = sign_push_head(
         &signer,
-        &[],
+        manifest,
+        &inventory,
         previous_remote.as_ref(),
-        reconciled_in_sync,
+        &reconciled_entries,
     )?;
     let mut stats = Transfer {
-        frontier: ws.repo.frontier_id(),
+        frontier,
         ..Transfer::default()
     };
     let unchanged = if let Some(prev) = previous_remote.map(|r| r.inventory) {
@@ -3424,29 +3452,7 @@ fn push_with_lock_ttl_and_signing_mode(
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
     let mut entry_blob_refs = Vec::new();
-    if inventory.version == 2 {
-        for entry in ws.audit_entries()? {
-            for patch in entry.causal_patches() {
-                for op in &patch.mutates {
-                    if let Some(br) = op.blob_ref() {
-                        entry_blob_refs.push(br.clone());
-                    }
-                }
-            }
-            let raw = encode_audit_log_object(&entry)?;
-            let hash = digest(&raw);
-            store.put_bytes(&hash, "json", &raw, &mut stats)?;
-        }
-    } else {
-        for entry in &ws.log.entries {
-            for op in &entry.patch.mutates {
-                if let Some(br) = op.blob_ref() {
-                    entry_blob_refs.push(br.clone());
-                }
-            }
-            store.put_json(entry, &mut stats)?;
-        }
-    }
+    upload_audit_entries(&store, &entries, &mut entry_blob_refs, &mut stats)?;
     store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
     if unchanged {
@@ -3522,115 +3528,154 @@ fn push_url_with_timeouts_and_signing_mode(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
         ));
     }
-    let resolved_auth = if signing_mode.is_external_only() {
-        auth.cloned()
-    } else {
-        resolve_auth_with_workspace(ws, auth)
+    let allow_insecure_http = allow_insecure_http_from_env();
+    validate_remote_http_url(remote_url, allow_insecure_http)?;
+    let resolved_auth = {
+        let _lock = ws.lock_snapshot()?;
+        ready(ws)?;
+        let auth = if signing_mode.is_external_only() {
+            auth.cloned()
+        } else {
+            resolve_auth_with_workspace(ws, auth)
+        };
+        authorized_push_signer(ws, auth.as_ref(), signing_mode)?;
+        auth
     };
     let store = HttpStore::new_with_timeouts_and_signer(
         remote_url,
         resolved_auth.as_ref(),
         signing_mode,
-        allow_insecure_http_from_env(),
+        allow_insecure_http,
         connect_timeout,
         request_timeout,
     )?;
-    let _lock = ws.lock_snapshot()?;
-    ready(ws)?;
-    let signer = authorized_push_signer(ws, resolved_auth.as_ref(), signing_mode)?;
     let refs = store.fetch_refs()?;
-    let previous_remote = refs
-        .head
-        .zip(refs.inventory)
-        .map(|(head, inventory)| {
-            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref()).map(
-                |(verified, _, _)| VerifiedRemoteSnapshot {
-                    head,
-                    inventory: verified,
-                    crl: refs.crl.clone(),
-                },
-            )
-        })
-        .transpose()?;
-    let previous_certs = previous_remote
-        .as_ref()
-        .map_or(&[][..], |r| r.inventory.certs.as_slice());
-    let (initial, checkpoint, inventory, head) = build_push_bundle(
-        ws,
-        resolved_auth.as_ref(),
+    let (
+        signer,
+        previous_remote,
+        initial,
+        checkpoint,
+        inventory,
+        manifest,
+        reconciled_entries,
+        entries_to_upload,
+        mut stats,
+        unchanged,
+    ) = {
+        let _lock = ws.lock_snapshot()?;
+        ready(ws)?;
+        let signer = authorized_push_signer(ws, resolved_auth.as_ref(), signing_mode)?;
+        let previous_remote = refs
+            .head
+            .zip(refs.inventory)
+            .map(|(head, inventory)| {
+                verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref()).map(
+                    |(verified, _, _)| VerifiedRemoteSnapshot {
+                        head,
+                        inventory: verified,
+                        crl: refs.crl.clone(),
+                    },
+                )
+            })
+            .transpose()?;
+        let previous_certs = previous_remote
+            .as_ref()
+            .map_or(&[][..], |r| r.inventory.certs.as_slice());
+        let (initial, checkpoint, inventory, manifest) =
+            build_push_bundle_unsigned(ws, resolved_auth.as_ref(), &signer, previous_certs)?;
+        let mut stats = Transfer {
+            frontier: ws.repo.frontier_id(),
+            ..Transfer::default()
+        };
+        let (existing_audit_len, unchanged) = if let Some(ref prev_snap) = previous_remote {
+            let prev = &prev_snap.inventory;
+            verify_format_activation_ratchet(
+                Some(prev.version),
+                prev.format_activation.as_ref(),
+                inventory.version,
+                inventory.format_activation.as_ref(),
+            )?;
+            crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
+            let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
+                && inventory
+                    .excision_records
+                    .starts_with(&prev.excision_records);
+            if prev
+                .goals
+                .iter()
+                .any(|(id, g)| inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)))
+                || prev.genesis != inventory.genesis
+                || !inventory.audit.starts_with(&prev.audit)
+                || inventory.excision_epoch < prev.excision_epoch
+                || !inventory
+                    .excision_records
+                    .starts_with(&prev.excision_records)
+                || (inventory.audit == prev.audit
+                    && prev.latest != inventory.latest
+                    && !authorized_excision_advance)
+            {
+                return Err("native push would rewrite remote history".into());
+            }
+            stats.new_entries = inventory.audit.len() - prev.audit.len();
+            if *prev == inventory {
+                (prev.audit.len(), true)
+            } else {
+                (prev.audit.len(), false)
+            }
+        } else {
+            stats.new_entries = inventory.audit.len();
+            (0, false)
+        };
+        let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
+            previous_remote
+                .as_ref()
+                .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
+                .map_or_else(Vec::new, |prev| {
+                    ws.log
+                        .entries
+                        .iter()
+                        .skip(prev.inventory.audit.len())
+                        .cloned()
+                        .collect()
+                })
+        } else {
+            Vec::new()
+        };
+        let entries_to_upload = if unchanged {
+            Vec::new()
+        } else if inventory.version == 2 {
+            ws.audit_entries()?.into_iter().skip(existing_audit_len).collect()
+        } else {
+            ws.log.entries.iter().skip(existing_audit_len).cloned().map(AuditLogEntry::V1).collect()
+        };
+        (
+            signer,
+            previous_remote,
+            initial,
+            checkpoint,
+            inventory,
+            manifest,
+            reconciled_entries,
+            entries_to_upload,
+            stats,
+            unchanged,
+        )
+    };
+    if unchanged {
+        return Ok(stats);
+    }
+    let head = sign_push_head(
         &signer,
-        previous_certs,
+        manifest,
+        &inventory,
         previous_remote.as_ref(),
-        reconciled_in_sync,
+        &reconciled_entries,
     )?;
-    let mut stats = Transfer {
-        frontier: ws.repo.frontier_id(),
-        ..Transfer::default()
-    };
-    let existing_audit_len = if let Some(prev) = previous_remote.map(|r| r.inventory) {
-        verify_format_activation_ratchet(
-            Some(prev.version),
-            prev.format_activation.as_ref(),
-            inventory.version,
-            inventory.format_activation.as_ref(),
-        )?;
-        crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
-        let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
-            && inventory
-                .excision_records
-                .starts_with(&prev.excision_records);
-        if prev
-            .goals
-            .iter()
-            .any(|(id, g)| inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)))
-            || prev.genesis != inventory.genesis
-            || !inventory.audit.starts_with(&prev.audit)
-            || inventory.excision_epoch < prev.excision_epoch
-            || !inventory
-                .excision_records
-                .starts_with(&prev.excision_records)
-            || (inventory.audit == prev.audit
-                && prev.latest != inventory.latest
-                && !authorized_excision_advance)
-        {
-            return Err("native push would rewrite remote history".into());
-        }
-        stats.new_entries = inventory.audit.len() - prev.audit.len();
-        if prev == inventory {
-            return Ok(stats);
-        }
-        prev.audit.len()
-    } else {
-        stats.new_entries = inventory.audit.len();
-        0
-    };
 
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
     let mut entry_blob_refs = Vec::new();
-    if inventory.version == 2 {
-        for entry in ws.audit_entries()?.into_iter().skip(existing_audit_len) {
-            for patch in entry.causal_patches() {
-                for op in &patch.mutates {
-                    if let Some(br) = op.blob_ref() {
-                        entry_blob_refs.push(br.clone());
-                    }
-                }
-            }
-            let raw = encode_audit_log_object(&entry)?;
-            let hash = digest(&raw);
-            store.put_bytes(&hash, "json", &raw, &mut stats)?;
-        }
-    } else {
-        for entry in ws.log.entries.iter().skip(existing_audit_len) {
-            for op in &entry.patch.mutates {
-                if let Some(br) = op.blob_ref() {
-                    entry_blob_refs.push(br.clone());
-                }
-            }
-            store.put_json(entry, &mut stats)?;
-        }
-    }
+    upload_audit_entries(&store, &entries_to_upload, &mut entry_blob_refs, &mut stats)?;
     store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
     let actor_certs = inventory.certs.clone();
@@ -3671,31 +3716,144 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     pull_with_signing_mode(ws, remote, &SyncSigningMode::Local)
 }
 
+/// Stage pull inputs in a private temporary store. The locked phase only has access to
+/// this local store, so a cache miss cannot initiate network I/O under the workspace lock.
+fn stage_pull(
+    ws: &KetWorkspaceServer,
+    source: &impl RemoteStore,
+    inventory: &SyncInventory,
+    common_prefix_len: usize,
+) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir_in(ws.store_root.join(".ket")).map_err(err)?;
+    let staged = FsStore(dir.path());
+    let fetch = |hash: &str, ext: &str| -> Result<Vec<u8>> {
+        validate(hash)?;
+        let bytes = source.get_bytes(hash, ext)?;
+        if digest(&bytes) != hash {
+            return Err(format!("corrupt remote object {hash}"));
+        }
+        staged.put_bytes(hash, ext, &bytes, &mut Transfer::default())?;
+        Ok(bytes)
+    };
+    let mut refs = Vec::new();
+    for hash in [&inventory.genesis, &inventory.latest] {
+        let cp: FrontierCheckpoint = serde_json::from_slice(&fetch(hash, "json")?).map_err(err)?;
+        for header in cp.node_headers.values() {
+            let node_hash = &header.blob_hash;
+            let node = if let Ok(local) = ws.object_store.get_node_blob(node_hash) {
+                local
+            } else {
+                let node: SemanticNode =
+                    serde_json::from_slice(&fetch(node_hash, "json")?).map_err(err)?;
+                if let Some(address) = ket_lang::legacy_binary_asset_digest(&node) {
+                    fetch(address, "bin")?;
+                }
+                node
+            };
+            if let Some(br) = node.blob_ref {
+                refs.push((*br).clone());
+            }
+        }
+    }
+    for hash in inventory.audit.iter().skip(common_prefix_len) {
+        let entry = parse_audit_log_object(&fetch(hash, "json")?)?;
+        for patch in entry.causal_patches() {
+            refs.extend(patch.mutates.iter().filter_map(|op| op.blob_ref().cloned()));
+        }
+    }
+    let local = ws.object_store.chunk_store();
+    let mut seen = BTreeSet::new();
+    let mut stats = Transfer::default();
+    for br in refs {
+        br.validate()?;
+        let mut next = br.chunk_manifest;
+        while let Some(hash) = next {
+            if !seen.insert(hash.clone()) {
+                break;
+            }
+            let manifest = if local.has_manifest_file(&hash) {
+                local.get_manifest_verified(&hash)?
+            } else {
+                let raw = source.get_manifest_raw(&hash)?;
+                staged.put_manifest_raw(&hash, &raw, &mut stats)?;
+                staged.chunk_store().get_manifest_verified(&hash)?
+            };
+            for ch in manifest.referenced_chunks() {
+                if !local.has_chunk_file(&ch) && !staged.has_chunk(&ch)? {
+                    staged.put_chunk(&ch, &source.get_chunk(&ch)?, &mut stats)?;
+                }
+            }
+            next = manifest.recipe.parent_manifest().map(str::to_owned);
+        }
+    }
+    Ok(dir)
+}
+
 fn pull_with_signing_mode(
     ws: &mut KetWorkspaceServer,
     remote: &Path,
     signing_mode: &SyncSigningMode,
 ) -> Result<Transfer> {
     let remote_key = remote_anchor_key_path(remote);
-    ws.mutate(true, |ws| {
-        ready(ws)?;
-        let store = FsStore(remote);
-        let (head, inventory, keys, verified_certs) = store.read_head_with_raw(ws)?;
-        let remote_snapshot = VerifiedRemoteSnapshot {
-            head,
-            inventory,
-            crl: None,
+    let policy = ws.commit_retry_policy();
+    let max_attempts = policy.max_attempts();
+
+    for attempt in 0..max_attempts {
+        let (base_snapshot, local_audit) = {
+            let _lock = ws.lock_current()?;
+            ready(ws)?;
+            (ws.snapshot_token(), local_audit_hashes(ws)?)
         };
-        pull_from_store_locked(
-            ws,
-            &store,
-            &remote_key,
-            &remote_snapshot,
-            &keys,
-            &verified_certs,
-            signing_mode,
-        )
-    })
+
+        let store = FsStore(remote);
+        let (head, inventory, _, _) = store.read_head_with_raw(ws)?;
+        let common_prefix_len = local_audit
+            .iter()
+            .zip(inventory.audit.iter())
+            .take_while(|(local, remote_hash)| local == remote_hash)
+            .count();
+        let staging = stage_pull(ws, &store, &inventory, common_prefix_len)?;
+        let prefetched = FsStore(staging.path());
+
+        let lock = ws.lock_current()?;
+        if let Some(ref token) = base_snapshot {
+            if !ws.matches_snapshot_token(token) {
+                drop(lock);
+                if attempt + 1 < max_attempts {
+                    policy.sleep_backoff(attempt);
+                    continue;
+                }
+                return Err(
+                    "stale workspace: local workspace advanced during remote pull; retry ket sync"
+                        .into(),
+                );
+            }
+        }
+        let (transfer, job) = ws.commit_with_decisions_locked(&lock, true, |ws| {
+            ready(ws)?;
+            let (verified_inv, keys, verified_certs) =
+                verify_head_and_inventory(ws, &head, &inventory, None)?;
+            let remote_snapshot = VerifiedRemoteSnapshot {
+                head,
+                inventory: verified_inv,
+                crl: None,
+            };
+            pull_from_store_locked(
+                ws,
+                &prefetched,
+                &remote_key,
+                &remote_snapshot,
+                &keys,
+                &verified_certs,
+                signing_mode,
+            )
+        })?;
+        drop(lock);
+        ws.run_decisions(job)?;
+        return Ok(transfer);
+    }
+
+    Err("stale workspace: local workspace advanced during remote pull; retry ket sync".into())
 }
 
 /// Bootstrap an empty store, fast-forward a verified prefix, or algebraically reconcile
@@ -3748,13 +3906,21 @@ fn pull_url_with_timeouts_and_signing_mode(
     }
     validate_remote_http_url(remote_url, allow_insecure_http_from_env())?;
     let remote_key = remote_anchor_key_url(remote_url);
-    ws.mutate(true, |ws| {
-        ready(ws)?;
-        let resolved_auth = if signing_mode.is_external_only() {
-            auth.cloned()
-        } else {
-            resolve_auth_with_workspace(ws, auth)
+    let policy = ws.commit_retry_policy();
+    let max_attempts = policy.max_attempts();
+
+    for attempt in 0..max_attempts {
+        let (base_snapshot, local_audit, resolved_auth) = {
+            let _lock = ws.lock_current()?;
+            ready(ws)?;
+            let resolved_auth = if signing_mode.is_external_only() {
+                auth.cloned()
+            } else {
+                resolve_auth_with_workspace(ws, auth)
+            };
+            (ws.snapshot_token(), local_audit_hashes(ws)?, resolved_auth)
         };
+
         let store = HttpStore::new_with_timeouts_and_signer(
             remote_url,
             resolved_auth.as_ref(),
@@ -3764,34 +3930,65 @@ fn pull_url_with_timeouts_and_signing_mode(
             request_timeout,
         )?;
         let refs = store.pull_refs()?;
-        if let Some(ref crl) = refs.crl {
-            if ws.trusted_cas.contains_key(&crl.issuer_id) {
-                ws.import_signed_crl_locked(crl)?;
-            }
-        }
         let head = refs
             .head
             .ok_or("remote repository has no published Frontier head")?;
         let inventory = refs
             .inventory
             .ok_or("remote repository missing inventory")?;
-        let (inventory, keys, verified_certs) =
-            verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
-        let remote_snapshot = VerifiedRemoteSnapshot {
-            head,
-            inventory,
-            crl: refs.crl,
-        };
-        pull_from_store_locked(
-            ws,
-            &store,
-            &remote_key,
-            &remote_snapshot,
-            &keys,
-            &verified_certs,
-            signing_mode,
-        )
-    })
+        verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
+        let common_prefix_len = local_audit
+            .iter()
+            .zip(inventory.audit.iter())
+            .take_while(|(local, remote_hash)| local == remote_hash)
+            .count();
+        let staging = stage_pull(ws, &store, &inventory, common_prefix_len)?;
+        let prefetched = FsStore(staging.path());
+
+        let lock = ws.lock_current()?;
+        if let Some(ref token) = base_snapshot {
+            if !ws.matches_snapshot_token(token) {
+                drop(lock);
+                if attempt + 1 < max_attempts {
+                    policy.sleep_backoff(attempt);
+                    continue;
+                }
+                return Err(
+                    "stale workspace: local workspace advanced during remote pull; retry ket sync"
+                        .into(),
+                );
+            }
+        }
+        let (transfer, job) = ws.commit_with_decisions_locked(&lock, true, |ws| {
+            ready(ws)?;
+            if let Some(ref crl) = refs.crl {
+                if ws.trusted_cas.contains_key(&crl.issuer_id) {
+                    ws.import_signed_crl_locked(crl)?;
+                }
+            }
+            let (verified_inv, keys, verified_certs) =
+                verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
+            let remote_snapshot = VerifiedRemoteSnapshot {
+                head,
+                inventory: verified_inv,
+                crl: refs.crl,
+            };
+            pull_from_store_locked(
+                ws,
+                &prefetched,
+                &remote_key,
+                &remote_snapshot,
+                &keys,
+                &verified_certs,
+                signing_mode,
+            )
+        })?;
+        drop(lock);
+        ws.run_decisions(job)?;
+        return Ok(transfer);
+    }
+
+    Err("stale workspace: local workspace advanced during remote pull; retry ket sync".into())
 }
 
 /// Outcome of one non-destructive, fast-forward-only background sync pass against `KetKeep`.
@@ -4001,7 +4198,10 @@ pub fn apply_background_refs_fast_forward(
             local_ahead_entries: usize,
             remote_ahead_entries: usize,
         },
-        FastForward,
+        FastForward {
+            inventory: Box<SyncInventory>,
+            common_prefix_len: usize,
+        },
     }
 
     if !is_http_remote(remote_url) {
@@ -4112,7 +4312,10 @@ pub fn apply_background_refs_fast_forward(
                     remote_ahead_entries: remote_len.saturating_sub(common_prefix_len),
                 });
             }
-            Ok(Plan::FastForward)
+            Ok(Plan::FastForward {
+                inventory: Box::new(inventory),
+                common_prefix_len,
+            })
         })
         .map_err(|message| BackgroundRemoteError::Integrity { message })?;
 
@@ -4146,7 +4349,36 @@ pub fn apply_background_refs_fast_forward(
             event_seq,
             crl_imported,
         }),
-        Plan::FastForward => {
+        Plan::FastForward {
+            inventory: staged_inventory,
+            common_prefix_len: staged_prefix_len,
+        } => {
+            let staging = stage_pull(ws, &store, &staged_inventory, staged_prefix_len).map_err(
+                |message| {
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("http 401") {
+                        BackgroundRemoteError::Unauthorized {
+                            revoked: lower.contains("revok"),
+                            message,
+                        }
+                    } else if lower.contains("http 403") {
+                        BackgroundRemoteError::Forbidden { message }
+                    } else if lower.contains("http 429")
+                        || lower.contains("http 5")
+                        || lower.contains("timed out")
+                        || lower.contains("connection refused")
+                        || lower.contains("connection reset")
+                    {
+                        BackgroundRemoteError::Retryable {
+                            status: None,
+                            message,
+                        }
+                    } else {
+                        BackgroundRemoteError::Integrity { message }
+                    }
+                },
+            )?;
+            let prefetched = FsStore(staging.path());
             let mut outcome: Option<BackgroundPullOutcome> = None;
             ws.mutate(true, |ws| {
                 ready(ws)?;
@@ -4176,7 +4408,7 @@ pub fn apply_background_refs_fast_forward(
                 };
                 let transfer = pull_from_store_locked(
                     ws,
-                    &store,
+                    &prefetched,
                     &remote_key,
                     &remote_snapshot,
                     &keys,
@@ -4281,8 +4513,23 @@ pub fn submit_proposal_classified(
     response
         .body_mut()
         .read_json()
-        .map_err(|e| BackgroundRemoteError::Integrity {
-            message: format!("Invalid proposal submission JSON: {e}"),
+        .map_err(|e| match e {
+            ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound => BackgroundRemoteError::Retryable {
+                status: Some(status),
+                message: format!("Lost proposal submission response from {url}: {e}"),
+            },
+            ureq::Error::Json(ref json_err) if json_err.is_eof() => {
+                BackgroundRemoteError::Retryable {
+                    status: Some(status),
+                    message: format!("Truncated proposal submission response from {url}: {json_err}"),
+                }
+            }
+            other => BackgroundRemoteError::Integrity {
+                message: format!("Invalid proposal submission JSON: {other}"),
+            },
         })
 }
 
@@ -4484,7 +4731,16 @@ fn sync_with_retries_and_signing_mode(
             }
         }
 
-        let pulled = pull_with_signing_mode(ws, remote, signing_mode)?;
+        let pulled = match pull_with_signing_mode(ws, remote, signing_mode) {
+            Ok(pulled) => pulled,
+            Err(pull_err)
+                if attempt + 1 < retries && is_retryable_sync_push_error(&pull_err) =>
+            {
+                sync_backoff(attempt);
+                continue;
+            }
+            Err(pull_err) => return Err(pull_err),
+        };
         if pulled.rebased_patches > 0 {
             reconciled_in_sync = true;
         }
@@ -4669,14 +4925,23 @@ fn sync_url_with_options_and_signing_mode(
             }
         }
 
-        let pulled = pull_url_with_timeouts_and_signing_mode(
+        let pulled = match pull_url_with_timeouts_and_signing_mode(
             ws,
             remote_url,
             auth,
             signing_mode,
             connect_timeout,
             request_timeout,
-        )?;
+        ) {
+            Ok(pulled) => pulled,
+            Err(pull_err)
+                if attempt + 1 < retries && is_retryable_sync_push_error(&pull_err) =>
+            {
+                sync_backoff(attempt);
+                continue;
+            }
+            Err(pull_err) => return Err(pull_err),
+        };
         if pulled.rebased_patches > 0 {
             reconciled_in_sync = true;
         }

@@ -1635,6 +1635,50 @@ pub(crate) struct DetachedVerifier {
 }
 
 impl DetachedVerifier {
+    pub(crate) const fn with_bypass_cache(mut self, bypass_cache: bool) -> Self {
+        self.bypass_cache = bypass_cache;
+        self
+    }
+
+    pub(crate) fn with_lens_patch_certs(
+        &self,
+        patches: &[CausalPatch],
+        cert: Option<&ShortLivedCert>,
+        target_track: &str,
+    ) -> Self {
+        let mut cloned = self.clone();
+        if let Some(c) = cert {
+            for patch in patches {
+                cloned
+                    .pending_certs
+                    .insert(patch.id.clone(), (c.clone(), target_track.to_string()));
+            }
+        }
+        cloned
+    }
+
+    pub(crate) fn verify(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+    ) -> VerificationResult {
+        self.as_checks().verify(repo, graph, witnesses, patches)
+    }
+
+    pub(crate) fn verify_for_track(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+        target_track: Option<&str>,
+    ) -> VerificationResult {
+        self.as_checks()
+            .verify_for_track(repo, graph, witnesses, patches, target_track)
+    }
+
     fn as_checks(&self) -> Checks<'_> {
         Checks {
             security: &self.security,
@@ -4143,6 +4187,17 @@ impl KetWorkspaceServer {
         self.disk_revision.set(None);
     }
 
+    pub(crate) fn detached_verifier_for_lens_check(
+        &self,
+        actor: Option<&str>,
+        cert: Option<&ShortLivedCert>,
+        bypass_cache: bool,
+    ) -> DetachedVerifier {
+        let local_allowed = self.local_deps_allowed_with_cert(actor, cert);
+        self.detached_verifier("repo", Some(local_allowed), None)
+            .with_bypass_cache(bypass_cache)
+    }
+
     fn detached_verifier(
         &self,
         scope: &'static str,
@@ -5407,51 +5462,6 @@ impl KetWorkspaceServer {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn verify_lens_candidate_graph(
-        &self,
-        repo: &KetRepo,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-        patches: &[CausalPatch],
-        actor: Option<&str>,
-        cert: Option<&ShortLivedCert>,
-        target_track: &str,
-        bypass_cache: bool,
-    ) -> VerificationResult {
-        let redaction = self.redaction_snapshot();
-        let mut pending_certs = self.pending_certs.clone();
-        if let Some(c) = cert {
-            for patch in patches {
-                pending_certs.insert(patch.id.clone(), (c.clone(), target_track.to_string()));
-            }
-        }
-        let deps = self.deps_for_patches(&pending_certs);
-        Checks {
-            security: &self.security,
-            registry: &self.registry,
-            warm: &self.warm_verifiers,
-            cache: &self.verification_cache,
-            verified_clean_roots: &self.verified_clean_roots,
-            scope: "repo",
-            custom: self.custom_verifier.as_ref(),
-            custom_fp: &self.custom_verifier_fingerprint,
-            tests: &self.tests,
-            deps: &deps,
-            local: Some((self, actor, cert)),
-            policies: &self.policies,
-            pending_certs: &pending_certs,
-            override_allow_network: None,
-            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
-            sandbox_caps: self.sandbox_caps,
-            bypass_cache,
-            cancel: self.verification_cancel.as_ref(),
-            injected_secrets: None,
-            redaction: Some(&redaction),
-        }
-        .verify_for_track(repo, graph, witnesses, patches, Some(target_track))
-    }
-
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
         self.verify_with_options(graph, witnesses, false, None)
     }
@@ -6579,11 +6589,18 @@ impl KetWorkspaceServer {
     }
 
     fn verify_lens_effect_edges(&self, patch: &CausalPatch) -> Result<(), String> {
-        let mut eval_graph = self
-            .repo
+        Self::verify_lens_effect_edges_on(&self.repo, &self.registry, patch)
+    }
+
+    pub(crate) fn verify_lens_effect_edges_on(
+        repo: &KetRepo,
+        registry: &LanguageRegistry,
+        patch: &CausalPatch,
+    ) -> Result<(), String> {
+        let mut eval_graph = repo
             .graph_at_frontier(&patch.base_frontier)
             .cloned()
-            .unwrap_or_else(|| self.repo.graph.clone());
+            .unwrap_or_else(|| repo.graph.clone());
 
         let effect_edge_set = |edges: &[ket_core::Edge]| -> BTreeSet<(String, String)> {
             edges
@@ -6631,7 +6648,7 @@ impl KetWorkspaceServer {
                 } => {
                     let existing = eval_graph
                         .get_node(node_id)
-                        .or_else(|| self.repo.graph.get_node(node_id))
+                        .or_else(|| repo.graph.get_node(node_id))
                         .cloned()
                         .ok_or_else(|| {
                             format!("Cannot verify effect edges for unknown node {node_id}")
@@ -6679,7 +6696,7 @@ impl KetWorkspaceServer {
                         temp.symbol_spans.clear();
                         ket_core::render_node_body(&temp, &eval_graph)?
                     };
-                    let adapter = self.registry.get_adapter(&existing.language)?;
+                    let adapter = registry.get_adapter(&existing.language)?;
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
@@ -6739,7 +6756,7 @@ impl KetWorkspaceServer {
                         continue;
                     }
                     let rendered = ket_core::render_node_body(node, &eval_graph)?;
-                    let adapter = self.registry.get_adapter(&node.language)?;
+                    let adapter = registry.get_adapter(&node.language)?;
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
@@ -15723,33 +15740,36 @@ pub(crate) mod identity;
 pub use identity::{resolve_local_signer, InitKeyMode};
 pub(crate) mod lens;
 pub mod private_lens;
+pub use deps::DependenciesSnapshot;
 pub use lens::{
-    build_next_lens_patch, check_lens_edit_offline, clear_lens_reads, compute_lens_drift,
-    compute_node_provenance, compute_remote_freshness, compute_remote_freshness_multi,
-    dry_check_human_lens,
+    build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
+    capture_lens_projection_snapshot, capture_lens_projection_snapshot_for_actor_id,
+    check_lens_edit_offline, clear_lens_reads, compute_lens_drift, compute_node_provenance,
+    compute_remote_freshness, compute_remote_freshness_multi, dry_check_human_lens,
     dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
-    load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
-    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    open_raw_lens, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land,
+    load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry, open_agent_lens,
+    open_human_lens, open_human_lens_with_mode, open_lens_for_actor, open_raw_lens,
+    prepare_clean_resolution, prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land,
     reconcile_lens_land_snapshot, reconcile_lens_submission, record_lens_file_read,
-    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, save_lens_reads,
-    sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
-    validate_external_key_path, verify_and_sign_clean_resolution,
+    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar,
+    refresh_lens_conflicts_sidecar_from_snapshot, register_lens, save_lens_reads, sync_human_lens,
+    sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, verify_and_sign_clean_resolution, CausalConflictDetail,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
+    ContractDriftWarning, DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest,
+    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
+    DetachedLensDryCheckJob, FileStatFingerprint, LensBinding, LensCheckEditReport,
     verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
-    verify_pre_reconciled_lens_change_set, CausalConflictDetail, LocalLensLandTrust,
-    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
-    DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
-    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
-    DaemonLandReconcileRequest, DaemonLandReconcileResponse, FileStatFingerprint, LensBinding,
-    LensCheckEditReport,
+    verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
-    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
-    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
-    PreparedLandBatch, PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport,
-    RemoteFreshnessState,
+    LensPatchOutcome, LensProjectionSnapshot, LensReadEntry, LensReadsLog, LensRecordReadReport,
+    LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance,
+    ObservedUpstreamFrontier, PreparedLandBatch, PreparedLensDryCheck, PreservedBase,
+    RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
     StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
     VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
     LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,

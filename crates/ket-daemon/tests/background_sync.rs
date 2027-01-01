@@ -22,11 +22,12 @@ use ket_daemon::service_ipc::{
     ServiceModePolicy, SubscriptionFilter,
 };
 use ket_daemon::user_service::{
-    connect_or_select_user_service, load_background_sync_state, resolve_local_store_identity,
-    BackgroundSyncAuthResolution, BackgroundSyncCredentialSource, BackgroundSyncDisableRequest,
-    BackgroundSyncEnrollRequest, BackgroundSyncPauseReason, BackgroundSyncPolicy,
-    BackgroundSyncQueueSubmissionRequest, BackgroundSyncState, BackgroundSyncStatusRequest,
-    BackgroundSyncTriggerRequest, CallerSigner, ServiceEventBatch, ServiceEventConsumer,
+    compute_submission_id, connect_or_select_user_service, load_background_sync_state,
+    resolve_local_store_identity, BackgroundSyncAuthResolution, BackgroundSyncCredentialSource,
+    BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest, BackgroundSyncPauseReason,
+    BackgroundSyncPolicy, BackgroundSyncQueueSubmissionRequest, BackgroundSyncState,
+    BackgroundSyncStatusRequest, BackgroundSyncTriggerRequest, CallerSigner,
+    DurableSubmissionRecord, ServiceEventBatch, ServiceEventConsumer, SubmissionDeliveryStatus,
     UserServiceBackend, UserServiceClient, UserServiceConfig, UserServiceServer,
     WorkspaceRemotesRequest, SERVICE_BACKGROUND_SYNC_FILE,
 };
@@ -34,6 +35,7 @@ use ket_daemon::{
     init_ket_workspace_in, open_human_lens, KetWorkspaceServer, McpProfile, WorkspaceErrorCode,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::TcpListener;
@@ -1235,4 +1237,625 @@ fn service_restart_resumes_from_durable_cursor_and_deduplicates_submissions() {
     );
 
     let _ = server2.disable_and_release(BoundedWaitPolicy::default());
+}
+
+#[test]
+fn crashed_in_flight_submission_recovers_on_restart_and_honors_offline_and_disable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state_dir = root.join("service-state");
+    let key_home = root.join("keys");
+
+    let remote = MockKetKeepServer::start(MockMode::Healthy {
+        event_seq: 61,
+        sse_event: None,
+        required_bearer: None,
+    });
+    let (key, store) = init_repo_with_remote(
+        &root.join("repo"),
+        &key_home,
+        "alice",
+        &[("origin", &remote.repo_url)],
+    );
+
+    let clock = Arc::new(SystemClock::new());
+    let mut cfg1 = UserServiceConfig::new(&state_dir);
+    cfg1.open_options.key_home_override = Some(key_home.clone());
+    cfg1.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg1.respect_env_offline = false;
+    let server1 = UserServiceServer::start(cfg1).unwrap();
+    let client1 = connect_client(&state_dir, "cli-crash-1", "alice", clock.as_ref());
+    let signer = CallerSigner::human(key).unwrap();
+
+    let mut policy = fast_policy();
+    policy.use_sse = false;
+    client1
+        .background_sync_enroll(
+            &store,
+            &signer,
+            &BackgroundSyncEnrollRequest {
+                remote: "origin".to_owned(),
+                policy: policy.clone(),
+                credential_source: BackgroundSyncCredentialSource::None,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = client1
+            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .unwrap();
+        st.enrollments
+            .first()
+            .is_some_and(|e| e.state == BackgroundSyncState::Active)
+    }));
+    let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+
+    let bundle = "{\"signedProposal\":\"crashed-in-flight-bundle\"}";
+    let bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
+    let submission_id = compute_submission_id(
+        &store.workspace_id,
+        "alice",
+        &remote.repo_url,
+        "main",
+        &bundle_digest,
+    );
+    let mut persisted = load_background_sync_state(&state_dir).unwrap();
+    let rec = persisted.enrollments.values_mut().next().unwrap();
+    rec.submissions.insert(
+        submission_id.clone(),
+        DurableSubmissionRecord {
+            submission_id: submission_id.clone(),
+            actor_id: "alice".to_owned(),
+            bound_has_verified_actor: false,
+            bound_auth_fingerprint: None,
+            remote_url: remote.repo_url.clone(),
+            bundle_digest_sha256: bundle_digest,
+            target_track: "main".to_owned(),
+            explicitly_requested: true,
+            delivery: SubmissionDeliveryStatus::InFlight,
+            attempts: 1,
+            last_attempt_unix: Some(1_700_000_000),
+            pending_bundle: Some(bundle.to_owned()),
+        },
+    );
+    write_private_file(
+        &state_dir.join(SERVICE_BACKGROUND_SYNC_FILE),
+        &serde_json::to_string_pretty(&persisted).unwrap(),
+    );
+
+    let mut cfg2 = UserServiceConfig::new(&state_dir);
+    cfg2.open_options.key_home_override = Some(key_home);
+    cfg2.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg2.respect_env_offline = false;
+    cfg2.offline = Some(true);
+    let server2 = UserServiceServer::start(cfg2).unwrap();
+    let client2 = connect_client(&state_dir, "cli-crash-2", "alice", clock.as_ref());
+
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        remote.state.submit_calls.load(Ordering::SeqCst),
+        0,
+        "offline restart must not dispatch crashed InFlight submissions"
+    );
+    let st_offline = client2
+        .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+        .unwrap();
+    assert_eq!(st_offline.enrollments[0].pending_submissions, 1);
+
+    client2
+        .background_sync_disable(
+            &store,
+            &signer,
+            &BackgroundSyncDisableRequest {
+                remote: "origin".to_owned(),
+                clear_cursor: false,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    client2.control_set_background_sync_offline(false).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        remote.state.submit_calls.load(Ordering::SeqCst),
+        0,
+        "disabled enrollment must not dispatch crashed InFlight submissions"
+    );
+
+    client2
+        .background_sync_enroll(
+            &store,
+            &signer,
+            &BackgroundSyncEnrollRequest {
+                remote: "origin".to_owned(),
+                policy,
+                credential_source: BackgroundSyncCredentialSource::None,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = client2
+            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .unwrap();
+        st.enrollments
+            .first()
+            .is_some_and(|e| e.pending_submissions == 0 && e.submitted_submissions == 1)
+    }));
+    assert_eq!(remote.state.submit_calls.load(Ordering::SeqCst), 1);
+
+    let after_recovery = load_background_sync_state(&state_dir).unwrap();
+    let recovered_rec = after_recovery
+        .enrollments
+        .values()
+        .next()
+        .unwrap()
+        .submissions
+        .get(&submission_id)
+        .unwrap();
+    assert!(
+        matches!(recovered_rec.delivery, SubmissionDeliveryStatus::Submitted { .. }),
+        "expected recovered Submitted status, got {:?}",
+        recovered_rec.delivery
+    );
+    assert_eq!(recovered_rec.attempts, 2);
+    assert!(recovered_rec.pending_bundle.is_none());
+
+    let dup = client2
+        .background_sync_queue_submission(
+            &store,
+            &signer,
+            &BackgroundSyncQueueSubmissionRequest {
+                remote: "origin".to_owned(),
+                target_track: "main".to_owned(),
+                bundle: bundle.to_owned(),
+                publish_now: true,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(dup.deduplicated);
+    assert!(!dup.submitted);
+    assert_eq!(remote.state.submit_calls.load(Ordering::SeqCst), 1);
+
+    let _ = server2.disable_and_release(BoundedWaitPolicy::default());
+}
+
+#[test]
+fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let clock = Arc::new(SystemClock::new());
+
+    {
+        let state_dir = root.join("state-actor");
+        let key_home = root.join("keys-actor");
+        let remote = MockKetKeepServer::start(MockMode::Healthy {
+            event_seq: 1,
+            sse_event: None,
+            required_bearer: None,
+        });
+        let (key, store) = init_repo_with_remote(
+            &root.join("repo-actor"),
+            &key_home,
+            "alice",
+            &[("origin", &remote.repo_url)],
+        );
+        let auth_actor = Arc::new(Mutex::new("alice".to_owned()));
+        let auth_actor_cb = Arc::clone(&auth_actor);
+
+        let mut cfg1 = UserServiceConfig::new(&state_dir);
+        cfg1.open_options.key_home_override = Some(key_home.clone());
+        cfg1.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+        cfg1.respect_env_offline = false;
+        cfg1.background_sync_auth_provider = Some(Arc::new(move |_, _| {
+            let actor = auth_actor_cb.lock().unwrap().clone();
+            BackgroundSyncAuthResolution::Valid {
+                auth: Box::new(RemoteAuth::bearer(format!("tok-{actor}"))),
+                actor_id: Some(actor),
+                cert_id: None,
+                expires_at_unix: None,
+            }
+        }));
+        let server1 = UserServiceServer::start(cfg1).unwrap();
+        let client1 = connect_client(&state_dir, "cli-actor-1", "alice", clock.as_ref());
+        let signer = CallerSigner::human(key).unwrap();
+        let mut policy = fast_policy();
+        policy.use_sse = false;
+        client1
+            .background_sync_enroll(
+                &store,
+                &signer,
+                &BackgroundSyncEnrollRequest {
+                    remote: "origin".to_owned(),
+                    policy,
+                    credential_source: BackgroundSyncCredentialSource::None,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+
+        let bundle = "{\"signedProposal\":\"actor-bound\"}";
+        let bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
+        let sid = compute_submission_id(
+            &store.workspace_id,
+            "alice",
+            &remote.repo_url,
+            "main",
+            &bundle_digest,
+        );
+        let mut persisted = load_background_sync_state(&state_dir).unwrap();
+        persisted
+            .enrollments
+            .values_mut()
+            .next()
+            .unwrap()
+            .submissions
+            .insert(
+                sid.clone(),
+                DurableSubmissionRecord {
+                    submission_id: sid.clone(),
+                    actor_id: "alice".to_owned(),
+                    bound_has_verified_actor: true,
+                    bound_auth_fingerprint: None,
+                    remote_url: remote.repo_url.clone(),
+                    bundle_digest_sha256: bundle_digest,
+                    target_track: "main".to_owned(),
+                    explicitly_requested: true,
+                    delivery: SubmissionDeliveryStatus::InFlight,
+                    attempts: 1,
+                    last_attempt_unix: Some(1_700_000_000),
+                    pending_bundle: Some(bundle.to_owned()),
+                },
+            );
+        write_private_file(
+            &state_dir.join(SERVICE_BACKGROUND_SYNC_FILE),
+            &serde_json::to_string_pretty(&persisted).unwrap(),
+        );
+
+        *auth_actor.lock().unwrap() = "bob".to_owned();
+        let auth_actor_cb2 = Arc::clone(&auth_actor);
+        let mut cfg2 = UserServiceConfig::new(&state_dir);
+        cfg2.open_options.key_home_override = Some(key_home);
+        cfg2.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+        cfg2.respect_env_offline = false;
+        cfg2.background_sync_auth_provider = Some(Arc::new(move |_, _| {
+            let actor = auth_actor_cb2.lock().unwrap().clone();
+            BackgroundSyncAuthResolution::Valid {
+                auth: Box::new(RemoteAuth::bearer(format!("tok-{actor}"))),
+                actor_id: Some(actor),
+                cert_id: None,
+                expires_at_unix: None,
+            }
+        }));
+        let server2 = UserServiceServer::start(cfg2).unwrap();
+        let client2 = connect_client(&state_dir, "cli-actor-2", "alice", clock.as_ref());
+        let _ = client2
+            .background_sync_trigger(
+                &store,
+                &signer,
+                &BackgroundSyncTriggerRequest {
+                    remote: "origin".to_owned(),
+                    reset_retry_budget: false,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            remote.state.submit_calls.load(Ordering::SeqCst),
+            0,
+            "crashed InFlight submission must never retry after actor change"
+        );
+        let after = load_background_sync_state(&state_dir).unwrap();
+        let sub = after.enrollments.values().next().unwrap().submissions.get(&sid).unwrap();
+        assert!(
+            matches!(sub.delivery, SubmissionDeliveryStatus::Rejected { .. }),
+            "expected Rejected after actor change, got {:?}",
+            sub.delivery
+        );
+        let _ = server2.disable_and_release(BoundedWaitPolicy::default());
+    }
+
+    {
+        let state_dir = root.join("state-token");
+        let key_home = root.join("keys-token");
+        let token_path = root.join("opaque-token.txt");
+        write_private_file(&token_path, "tok-alice-account");
+        let remote = MockKetKeepServer::start(MockMode::Healthy {
+            event_seq: 1,
+            sse_event: None,
+            required_bearer: None,
+        });
+        let (key, store) = init_repo_with_remote(
+            &root.join("repo-token"),
+            &key_home,
+            "alice",
+            &[("origin", &remote.repo_url)],
+        );
+
+        let mut cfg1 = UserServiceConfig::new(&state_dir);
+        cfg1.open_options.key_home_override = Some(key_home.clone());
+        cfg1.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+        cfg1.respect_env_offline = false;
+        let server1 = UserServiceServer::start(cfg1).unwrap();
+        let client1 = connect_client(&state_dir, "cli-tok-1", "alice", clock.as_ref());
+        let signer = CallerSigner::human(key).unwrap();
+        let mut policy = fast_policy();
+        policy.use_sse = false;
+        client1
+            .background_sync_enroll(
+                &store,
+                &signer,
+                &BackgroundSyncEnrollRequest {
+                    remote: "origin".to_owned(),
+                    policy,
+                    credential_source: BackgroundSyncCredentialSource::TokenFile {
+                        path: token_path.clone(),
+                    },
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        remote.set_mode(MockMode::HttpStatus {
+            status: 503,
+            body: "transient outage".to_owned(),
+        });
+        let outcome = client1
+            .background_sync_queue_submission(
+                &store,
+                &signer,
+                &BackgroundSyncQueueSubmissionRequest {
+                    remote: "origin".to_owned(),
+                    target_track: "main".to_owned(),
+                    bundle: "{\"signedProposal\":\"token-bound\"}".to_owned(),
+                    publish_now: true,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert!(!outcome.submitted);
+        assert_eq!(outcome.record.delivery, SubmissionDeliveryStatus::InFlight);
+        let sid = outcome.submission_id;
+        let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+
+        let calls_before_swap = remote.state.submit_calls.load(Ordering::SeqCst);
+        remote.set_mode(MockMode::Healthy {
+            event_seq: 2,
+            sse_event: None,
+            required_bearer: None,
+        });
+        write_private_file(&token_path, "tok-bob-different-account");
+
+        let mut cfg2 = UserServiceConfig::new(&state_dir);
+        cfg2.open_options.key_home_override = Some(key_home);
+        cfg2.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+        cfg2.respect_env_offline = false;
+        let server2 = UserServiceServer::start(cfg2).unwrap();
+        let client2 = connect_client(&state_dir, "cli-tok-2", "alice", clock.as_ref());
+        let _ = client2
+            .background_sync_trigger(
+                &store,
+                &signer,
+                &BackgroundSyncTriggerRequest {
+                    remote: "origin".to_owned(),
+                    reset_retry_budget: true,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            remote.state.submit_calls.load(Ordering::SeqCst),
+            calls_before_swap,
+            "crashed InFlight submission must never retry after opaque bearer token swap"
+        );
+        let after = load_background_sync_state(&state_dir).unwrap();
+        let sub = after.enrollments.values().next().unwrap().submissions.get(&sid).unwrap();
+        assert!(
+            matches!(sub.delivery, SubmissionDeliveryStatus::Rejected { .. }),
+            "expected Rejected after opaque token swap, got {:?}",
+            sub.delivery
+        );
+        let _ = server2.disable_and_release(BoundedWaitPolicy::default());
+    }
+
+    {
+        let state_dir = root.join("state-remote");
+        let key_home = root.join("keys-remote");
+        let remote_a = MockKetKeepServer::start(MockMode::Healthy {
+            event_seq: 1,
+            sse_event: None,
+            required_bearer: None,
+        });
+        let remote_b = MockKetKeepServer::start(MockMode::Healthy {
+            event_seq: 1,
+            sse_event: None,
+            required_bearer: None,
+        });
+        let (key, store) = init_repo_with_remote(
+            &root.join("repo-remote"),
+            &key_home,
+            "alice",
+            &[("origin", &remote_a.repo_url)],
+        );
+
+        let mut cfg1 = UserServiceConfig::new(&state_dir);
+        cfg1.open_options.key_home_override = Some(key_home);
+        cfg1.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+        cfg1.respect_env_offline = false;
+        let server1 = UserServiceServer::start(cfg1).unwrap();
+        let client1 = connect_client(&state_dir, "cli-rem-1", "alice", clock.as_ref());
+        let signer = CallerSigner::human(key).unwrap();
+        let mut policy = fast_policy();
+        policy.use_sse = false;
+        client1
+            .background_sync_enroll(
+                &store,
+                &signer,
+                &BackgroundSyncEnrollRequest {
+                    remote: "origin".to_owned(),
+                    policy: policy.clone(),
+                    credential_source: BackgroundSyncCredentialSource::None,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        remote_a.set_mode(MockMode::HttpStatus {
+            status: 503,
+            body: "outage".to_owned(),
+        });
+        let outcome = client1
+            .background_sync_queue_submission(
+                &store,
+                &signer,
+                &BackgroundSyncQueueSubmissionRequest {
+                    remote: "origin".to_owned(),
+                    target_track: "main".to_owned(),
+                    bundle: "{\"signedProposal\":\"remote-a-only\"}".to_owned(),
+                    publish_now: true,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(outcome.record.delivery, SubmissionDeliveryStatus::InFlight);
+
+        client1
+            .workspace_remotes(
+                &store,
+                &signer,
+                &WorkspaceRemotesRequest::Remove {
+                    name: "origin".to_owned(),
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        client1
+            .workspace_remotes(
+                &store,
+                &signer,
+                &WorkspaceRemotesRequest::Add {
+                    name: "origin".to_owned(),
+                    url: remote_b.repo_url.clone(),
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        client1
+            .background_sync_enroll(
+                &store,
+                &signer,
+                &BackgroundSyncEnrollRequest {
+                    remote: "origin".to_owned(),
+                    policy,
+                    credential_source: BackgroundSyncCredentialSource::None,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        let _ = client1
+            .background_sync_trigger(
+                &store,
+                &signer,
+                &BackgroundSyncTriggerRequest {
+                    remote: "origin".to_owned(),
+                    reset_retry_budget: true,
+                },
+                clock.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            remote_b.state.submit_calls.load(Ordering::SeqCst),
+            0,
+            "crashed InFlight submission from remote A must never retry against remote B"
+        );
+        let _ = server1.disable_and_release(BoundedWaitPolicy::default());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_dispatch_persistence_failure_fails_closed_with_zero_http_requests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let state_dir = root.join("service-state");
+    let key_home = root.join("keys");
+
+    let remote = MockKetKeepServer::start(MockMode::Healthy {
+        event_seq: 3,
+        sse_event: None,
+        required_bearer: None,
+    });
+    let (key, store) = init_repo_with_remote(
+        &root.join("repo"),
+        &key_home,
+        "alice",
+        &[("origin", &remote.repo_url)],
+    );
+
+    let clock = Arc::new(SystemClock::new());
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.open_options.key_home_override = Some(key_home);
+    cfg.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg.respect_env_offline = false;
+    let server = UserServiceServer::start(cfg).unwrap();
+    let client = connect_client(&state_dir, "cli-persist-fail", "alice", clock.as_ref());
+    let signer = CallerSigner::human(key).unwrap();
+
+    let mut policy = fast_policy();
+    policy.use_sse = false;
+    client
+        .background_sync_enroll(
+            &store,
+            &signer,
+            &BackgroundSyncEnrollRequest {
+                remote: "origin".to_owned(),
+                policy,
+                credential_source: BackgroundSyncCredentialSource::None,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        let st = client
+            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .unwrap();
+        st.enrollments
+            .first()
+            .is_some_and(|e| e.state == BackgroundSyncState::Active)
+    }));
+
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let res = client.background_sync_queue_submission(
+        &store,
+        &signer,
+        &BackgroundSyncQueueSubmissionRequest {
+            remote: "origin".to_owned(),
+            target_track: "main".to_owned(),
+            bundle: "{\"signedProposal\":\"must-not-send\"}".to_owned(),
+            publish_now: true,
+        },
+        clock.as_ref(),
+    );
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        res.is_err(),
+        "pre-dispatch persistence failure must fail closed"
+    );
+    assert_eq!(
+        remote.state.submit_calls.load(Ordering::SeqCst),
+        0,
+        "pre-dispatch persistence failure must send zero HTTP requests"
+    );
+
+    let persisted = load_background_sync_state(&state_dir).unwrap();
+    assert!(
+        persisted.enrollments.values().next().unwrap().submissions.is_empty(),
+        "failed persistence must leave durable submissions unchanged"
+    );
+
+    let _ = server.disable_and_release(BoundedWaitPolicy::default());
 }
