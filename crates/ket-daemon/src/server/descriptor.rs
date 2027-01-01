@@ -48,6 +48,8 @@ pub struct DaemonWorkspaceContext {
     pub active_certs: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_freshness: Option<RemoteFreshnessReport>,
+    #[serde(default)]
+    pub change_set_protocol_active: bool,
 }
 
 /// Request payload for `POST /api/lens/sync-worktree`.
@@ -651,6 +653,24 @@ impl DaemonClient {
         } else {
             self.post("/api/lens/land", patch)
         }
+    }
+
+    /// Submit a client-signed `ket-change-set-v1` lens change set to an active daemon.
+    pub fn land_change_set_with_options(
+        &self,
+        req: &crate::user_service::LandChangeSetSubmitRequest,
+    ) -> Result<crate::user_service::LandChangeSetOutcomeResponse, String> {
+        self.land_change_set_with_options_typed(req)
+            .map_err(WorkspaceError::into_message)
+    }
+
+    pub(crate) fn land_change_set_with_options_typed(
+        &self,
+        req: &crate::user_service::LandChangeSetSubmitRequest,
+    ) -> WorkspaceResult<crate::user_service::LandChangeSetOutcomeResponse> {
+        let _rpc_guard =
+            ket_core::startup_profile_guard("daemon.rpc", || "op=land_change_set".to_owned());
+        self.post("/api/lens/land-change-set", req)
     }
 
     /// Sync a local lens directory directly through the active daemon without opening a second workspace.

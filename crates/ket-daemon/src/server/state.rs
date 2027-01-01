@@ -3103,6 +3103,7 @@ impl Dispatcher {
                 enrolled_actors,
                 active_certs,
                 remote_freshness,
+                change_set_protocol_active: ws.change_set_publication_active(),
             })
         })
         .await
@@ -3122,6 +3123,18 @@ impl Dispatcher {
         req: DaemonLandPatchRequest,
     ) -> Result<CausalPatch, String> {
         self.query(move |ws| build_next_lens_patch(ws, &req)).await
+    }
+
+    /// Submit a client-signed `ket-change-set-v1` lens change set on the active daemon.
+    pub(super) async fn land_lens_change_set(
+        self: &Arc<Self>,
+        req: crate::user_service::LandChangeSetSubmitRequest,
+    ) -> Result<crate::user_service::LandChangeSetOutcomeResponse, String> {
+        self.write(move |ws| {
+            crate::user_service::handler::execute_land_change_set_on_workspace(ws, &req, true)
+                .map_err(crate::WorkspaceError::into_message)
+        })
+        .await
     }
 
     /// Prepare a clean auto-resolution candidate for client-side verification and signing.

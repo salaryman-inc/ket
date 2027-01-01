@@ -1302,6 +1302,7 @@ fn run_per_user_service_mcp(
         dispatch_cfg.max_outbound_messages,
         dispatch_cfg.max_outbound_bytes,
     );
+    let signer = signer.with_expected_workspace_id(&store.workspace_id);
     let transport = UserServiceMcpTransport::new(client, store, signer, Arc::clone(&outbound))?;
     run_dispatch_loop(
         || io::stdin().lock(),
@@ -1321,6 +1322,8 @@ fn run_foreground_stdio(
         dispatch_cfg.max_outbound_messages,
         dispatch_cfg.max_outbound_bytes,
     );
+    let ws_id = ws.workspace_id();
+    let signer = signer.map(|s| s.with_expected_workspace_id(ws_id));
     let session = Arc::new(ForegroundMcpSession::new(ws)?);
     let outbound_for_notifs = Arc::clone(&outbound);
     session.set_notification_sink(move |message| {

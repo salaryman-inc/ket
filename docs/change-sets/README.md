@@ -27,6 +27,7 @@ Ket requires post-quantum cryptographic authentication (`ML-DSA-87`, NIST FIPS 2
 | [vectors/v1/vectors.json](vectors/v1/vectors.json) | Interoperable machine-readable test vectors with deterministic FIPS 204 ML-DSA-87 keys/signatures, 6 positive lifecycle scenarios, 19 negative fail-closed rejection cases, and a non-causality excision invariance fixture. |
 | [vectors/v1/test_vectors.py](vectors/v1/test_vectors.py) | Independent zero-dependency Python 3 reference validator verifying canonical JCS encoding, SHA-512 digests, RFC 9162 Merkle trees/proofs, non-circular IDs, downgrade checks, and structural ML-DSA-87 constraints. |
 | [`crates/ket-crypto/tests/change_set_v1_vectors.rs`](../../crates/ket-crypto/tests/change_set_v1_vectors.rs) | Deterministic Rust integration test validating `vectors.json` against the real `fips204` ML-DSA-87 library (`ActorKeyPair::verify_bytes` + deterministic seed reproduction), domain-tag disjointness, and `ket_crypto::partition_for_excision` non-causality. |
+| [`AGENTS-MCP.md`](../../AGENTS-MCP.md), [`README.md`](../../README.md), [`sdk/typescript/index.ts`](../../sdk/typescript/index.ts) | CLI, MCP, and TypeScript SDK documentation and types for unified signed change-set landing (`#391`), keeping default writes gated on `ket-patch-v1:` until all rollout gates pass. |
 
 ## Running the Independent Validation Suites
 

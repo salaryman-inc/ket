@@ -577,6 +577,7 @@ fn warm_service_preserves_stale_revision_checks_and_sandbox_policy() {
             operation_id: None,
             target_track: None,
             fresh: false,
+            cert: None,
         })
         .unwrap();
     let mut stale_patch = prepared.batches[0].unsigned_patch.clone().unwrap();
@@ -638,6 +639,7 @@ fn active_owner_rpc_failure_never_replays_mutations_locally() {
                 operation_id: None,
                 target_track: None,
                 fresh: false,
+                cert: None,
             })
             .unwrap();
         d.stop();
@@ -1758,6 +1760,7 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                     track_heads: BTreeMap::new(),
                     required_plugins: BTreeMap::new(),
                     opaque_path_hashes: std::collections::BTreeSet::new(),
+                    format_activation: None,
                 };
                 let unrelated_manifest = inventory_manifest_digest(&unrelated_inv).unwrap();
                 let r1 = send_cb(RemoteSignRequest::SyncHead {

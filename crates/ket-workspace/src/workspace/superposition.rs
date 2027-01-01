@@ -358,7 +358,7 @@ impl KetWorkspaceServer {
         authority.authorize(self, &probe, &owner.target_track) == AuthDecision::Allowed
     }
 
-    pub(super) fn refresh_ownership(
+    pub(crate) fn refresh_ownership(
         &mut self,
         previous: Option<&[SuperpositionNode]>,
         remote: bool,

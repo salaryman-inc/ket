@@ -4,11 +4,13 @@
 //! cryptographic [`CallerCredential`] proofs, durable reconciliation, and bound cursors.
 
 use super::operations::{
-    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest, LandSubmitRequest,
+    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest,
+    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
     McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
     SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
     OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
-    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
+    OP_LENS_OPEN,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
     OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
@@ -608,6 +610,31 @@ impl UserServiceClient {
         )?;
         serde_json::from_value(val)
             .map_err(|e| WorkspaceError::service_unavailable(format!("Decode land submit: {e}")))
+    }
+
+    /// Submit a client-signed `ket-change-set-v1` lens change set with a durable `request_id`
+    /// (`ket.operationId`).
+    pub fn land_change_set_with_options(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: String,
+        req: &LandChangeSetSubmitRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<LandChangeSetOutcomeResponse> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode change-set land submit: {e}")))?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            Some(request_id),
+            OP_LENS_LAND_SUBMIT_CHANGE_SET,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode change-set land submit: {e}"))
+        })
     }
 
     /// Prepare a clean auto-resolution candidate for client-side verification and signing.

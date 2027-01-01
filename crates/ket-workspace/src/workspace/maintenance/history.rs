@@ -1,7 +1,9 @@
 use super::{KetWorkspaceServer, KeyRegistry, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
 use ket_core::{CausalPatch, FinalityState, GraphOp, SemanticGraph, TrackManager};
-use ket_crypto::change_set::{mixed_log_tip_hash, AuditLogEntry};
+use ket_crypto::change_set::{
+    mixed_log_tip_hash, verify_atomic_change_set_crypto, AuditLogEntry, RepositoryBinding,
+};
 use ket_crypto::{
     canonical_proposal_approval_payload, verify_landing_approval, verify_patch_signature,
 };
@@ -17,6 +19,45 @@ pub(super) fn check(
     manifests: &[(String, FrontierCheckpoint)],
 ) -> Result<(usize, SemanticGraph)> {
     let expected_workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
+    let expected_repository = RepositoryBinding::from_genesis_root(genesis.merkle_root_hex())
+        .map_err(|e| e.to_string())?;
+    let mut verified_v2_superposition_patch_ids = BTreeSet::new();
+    if let Some(s) = state {
+        let empty_cosigners = BTreeMap::new();
+        for (cs_id, cs) in &s.pending_change_sets {
+            if cs_id != &cs.envelope.change_set_id {
+                return Err(format!("Invalid pending change set key {cs_id}"));
+            }
+            verify_atomic_change_set_crypto(
+                cs,
+                &expected_repository,
+                keys,
+                None,
+                &empty_cosigners,
+                false,
+                None,
+            )
+            .map_err(|e| format!("Invalid pending change set {cs_id}: {e}"))?;
+        }
+        for (cs_id, cs) in &s.superposition_change_sets {
+            if cs_id != &cs.envelope.change_set_id {
+                return Err(format!("Invalid superposition change set key {cs_id}"));
+            }
+            verify_atomic_change_set_crypto(
+                cs,
+                &expected_repository,
+                keys,
+                None,
+                &empty_cosigners,
+                false,
+                None,
+            )
+            .map_err(|e| format!("Invalid superposition change set {cs_id}: {e}"))?;
+            for m in &cs.members {
+                verified_v2_superposition_patch_ids.insert(m.patch_id.clone());
+            }
+        }
+    }
     let mut roots = BTreeMap::from([(0, (0, genesis.merkle_root_hex()))]);
     let mut committed = BTreeSet::new();
     let mut all_patches: Vec<(usize, CausalPatch)> = Vec::new();
@@ -79,7 +120,8 @@ pub(super) fn check(
                         let superseded = patch.mutates.iter().any(|op| {
                             matches!(op,
                             GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
-                        }) && state.is_some_and(|s| s.track.patch_catalog.contains_key(parent));
+                        }) && (state.is_some_and(|s| s.track.patch_catalog.contains_key(parent))
+                            || verified_v2_superposition_patch_ids.contains(parent));
                         if parent == &patch.id
                             || !unique.insert(parent)
                             || (!committed.contains(parent) && !superseded)

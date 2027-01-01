@@ -513,6 +513,7 @@ fn separate_human_and_agent_auth_live_revocation_expiry_and_scope_enforcement() 
                 operation_id: None,
                 target_track: None,
                 fresh: false,
+                cert: None,
             },
             &*clock,
         )
@@ -786,6 +787,7 @@ fn journal_reconciliation_before_retries_drain_restart_disable_and_subscriptions
                 operation_id: Some(op_id_uncertain.to_owned()),
                 target_track: None,
                 fresh: false,
+                cert: None,
             },
             &*clock,
         )
