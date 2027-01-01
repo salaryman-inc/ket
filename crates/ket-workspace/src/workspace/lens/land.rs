@@ -1040,6 +1040,9 @@ pub(super) fn plan_file_with_store(
     )?;
     let previous = manifest.effective_base_declarations(rel);
     let local = merge::hashes(registry, lang, source);
+    let personal_or_formatted_view =
+        manifest.projection_mode == super::LensProjectionMode::Personal
+            || manifest.projection_hashes.contains_key(rel);
     let mut seen = BTreeSet::new();
     let mut ops = vec![];
     for mut op in bound.ops {
@@ -1048,9 +1051,9 @@ pub(super) fn plan_file_with_store(
             GraphOp::MutateBody {
                 node_id,
                 new_body,
+                new_edges,
                 new_symbol_spans,
                 new_blob_ref,
-                ..
             } => {
                 let unchanged = graph.get_node(node_id).is_some_and(|n| {
                     node_matches_op(
@@ -1066,6 +1069,16 @@ pub(super) fn plan_file_with_store(
                         .is_some_and(|hash| {
                             local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
                         })
+                        || (personal_or_formatted_view
+                            && ket_lang::node_matches_op_semantically(
+                                registry,
+                                n,
+                                new_body,
+                                new_edges,
+                                new_symbol_spans.as_deref(),
+                                None,
+                                new_blob_ref.as_ref(),
+                            ))
                 });
                 let matches_live = manifest.preserved_node_bases.contains_key(node_id)
                     && live_graph
@@ -1078,7 +1091,16 @@ pub(super) fn plan_file_with_store(
                                 new_symbol_spans.as_deref(),
                                 None,
                                 new_blob_ref.as_ref(),
-                            )
+                            ) || (personal_or_formatted_view
+                                && ket_lang::node_matches_op_semantically(
+                                    registry,
+                                    n,
+                                    new_body,
+                                    new_edges,
+                                    new_symbol_spans.as_deref(),
+                                    None,
+                                    new_blob_ref.as_ref(),
+                                ))
                         });
                 if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
                     continue;
@@ -1088,9 +1110,9 @@ pub(super) fn plan_file_with_store(
                 node_id,
                 new_contract,
                 new_body,
+                new_edges,
                 new_symbol_spans,
                 new_blob_ref,
-                ..
             } => {
                 let unchanged = graph.get_node(node_id).is_some_and(|n| {
                     node_matches_op(
@@ -1106,6 +1128,16 @@ pub(super) fn plan_file_with_store(
                         .is_some_and(|hash| {
                             local.as_ref().and_then(|map| map.get(&n.name)) == Some(hash)
                         })
+                        || (personal_or_formatted_view
+                            && ket_lang::node_matches_op_semantically(
+                                registry,
+                                n,
+                                new_body,
+                                new_edges,
+                                new_symbol_spans.as_deref(),
+                                Some(new_contract),
+                                new_blob_ref.as_ref(),
+                            ))
                 });
                 let matches_live = manifest.preserved_node_bases.contains_key(node_id)
                     && live_graph
@@ -1118,7 +1150,16 @@ pub(super) fn plan_file_with_store(
                                 new_symbol_spans.as_deref(),
                                 Some(new_contract),
                                 new_blob_ref.as_ref(),
-                            )
+                            ) || (personal_or_formatted_view
+                                && ket_lang::node_matches_op_semantically(
+                                    registry,
+                                    n,
+                                    new_body,
+                                    new_edges,
+                                    new_symbol_spans.as_deref(),
+                                    Some(new_contract),
+                                    new_blob_ref.as_ref(),
+                                ))
                         });
                 if unchanged || matches_live || nodes.get(node_id) == Some(&digest(new_body)) {
                     continue;
@@ -6222,16 +6263,28 @@ fn check_dir_detached(
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let chunks = ket_lang::ChunkStore::open(scratch.path())?;
     let project = registry.ingest_polyglot_repo_with_store(dir, Some(&chunks), &codecs)?;
-    let candidate = crate::git::align(&repo.graph, &project.graph, &BTreeSet::new())
-        .with_project_root(dir)
-        .with_store_root(scratch.path());
+    let candidate = crate::git::align_with_registry(
+        &repo.graph,
+        &project.graph,
+        &BTreeSet::new(),
+        Some(registry),
+    )
+    .with_project_root(dir)
+    .with_store_root(scratch.path());
     let changed = repo.graph.diff_node_ids(&candidate);
-    let witnesses: Vec<_> = repo
+    let raw_witnesses: Vec<_> = repo
         .select_affected_witnesses(&candidate, &changed)
         .witnesses
         .into_iter()
         .cloned()
         .collect();
+    let witnesses = ket_lang::filter_witnesses_for_semantic_diff(
+        registry,
+        &repo.graph,
+        &candidate,
+        &raw_witnesses,
+        &BTreeSet::new(),
+    );
     if !witnesses.is_empty() {
         if let Some(err) = log_integrity_error {
             return Err(err.to_owned());
@@ -6489,7 +6542,14 @@ impl DetachedManifestLensCheckJob {
             let witnesses: Vec<_> = if local_patches.is_empty() {
                 Vec::new()
             } else {
-                base_repo.select_witnesses_for_patches(&local_graph, &local_patches)
+                ket_lang::select_semantic_witnesses_for_patches(
+                    &registry,
+                    &base_repo.graph,
+                    &local_graph,
+                    &base_repo.registered_witnesses,
+                    &base_repo.active_superpositions,
+                    &local_patches,
+                )
             };
             if !witnesses.is_empty() {
                 if let Some(err) = log_integrity_error {

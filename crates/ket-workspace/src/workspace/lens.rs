@@ -136,10 +136,33 @@ pub struct FileStatFingerprint {
     pub hash_prefix: Option<u64>,
 }
 
+/// Projection mode controlling how a local lens handles formatting-only edits.
+///
+/// `Preserved` (default) allows explicit source-fidelity formatting updates for Git
+/// interoperability; `Personal` filters out proven cosmetic-only diffs so a no-op save
+/// from a personal view never overwrites shared source.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LensProjectionMode {
+    #[default]
+    Preserved,
+    Personal,
+}
+
+impl LensProjectionMode {
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Preserved)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalLensManifest {
     pub base_frontier: FrontierId,
+    /// Projection mode governing whether formatting-only edits are saved back to shared source.
+    #[serde(default, skip_serializing_if = "LensProjectionMode::is_default")]
+    pub projection_mode: LensProjectionMode,
     pub file_hashes: Hashes,
     /// Cached filesystem stat fingerprints for clean files matching `file_hashes`,
     /// allowing `changed_paths` to skip full-file `SHA-512` hashing when unforgeable metadata matches.
@@ -546,6 +569,7 @@ impl LocalLensManifest {
         self.metadata.clone_from(&other.metadata);
         self.key_file.clone_from(&other.key_file);
         self.cert_file.clone_from(&other.cert_file);
+        self.projection_mode = other.projection_mode;
     }
 
     pub fn load(root: &Path) -> Result<Self, String> {
@@ -897,12 +921,14 @@ fn project(
     work_dir: &Path,
     frontier: &str,
     mode: &LensMaterializationMode,
+    previous: Option<(&LocalLensManifest, bool)>,
 ) -> Result<(LocalLensManifest, Files, BlobAssets), String> {
     let portable =
         crate::plugins::registry_for(graph, crate::plugins::Operation::Project, &[], false)?;
     let registry = portable.as_ref().unwrap_or(registry);
     let mut manifest = LocalLensManifest {
         base_frontier: frontier.to_string(),
+        projection_mode: LensProjectionMode::Preserved,
         file_hashes: Hashes::new(),
         file_stats: BTreeMap::new(),
         stats_recorded_at: None,
@@ -969,6 +995,9 @@ fn project(
     }
     let has_semantic_resources = graph.nodes.values().any(|n| n.kind.is_resource_semantic());
     if has_semantic_resources {
+        let _guard = ket_core::startup_profile_guard("lens.project", || {
+            "part=resources".to_owned()
+        });
         let store = graph.store_root().map(ChunkStore::open_readonly);
         let codecs = StorageCodecRegistry::default();
         let res_reg = registry.resources();
@@ -994,7 +1023,16 @@ fn project(
         }
     }
     for lang in languages {
-        for module in registry.get_adapter(lang)?.project(graph)? {
+        let modules = {
+            let _guard = ket_core::startup_profile_guard("lens.project", || {
+                format!("part=adapter lang={lang}")
+            });
+            registry.get_adapter(lang)?.project(graph)?
+        };
+        let _decl_guard = ket_core::startup_profile_guard("lens.project", || {
+            format!("part=declarations lang={lang} modules={}", modules.len())
+        });
+        for module in modules {
             let rel = module.file_path.unwrap_or(module.file_name);
             ket_core::validate_relative_path(&rel)
                 .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
@@ -1012,17 +1050,44 @@ fn project(
                         && !node.kind.is_resource_semantic()
                 })
                 .collect();
-            let nodes = module_nodes
+            let nodes: BTreeMap<NodeId, String> = module_nodes
                 .iter()
                 .map(|node| (node.id.clone(), digest(&node.body)))
                 .collect();
-            let names = module_nodes
+            let names: BTreeMap<NodeId, String> = module_nodes
                 .iter()
                 .map(|node| (node.id.clone(), node.name.clone()))
                 .collect();
+            let raw_hash = digest(module.code.as_bytes());
+            let reused_hashes = if portable.is_none() {
+                previous.and_then(|(old, allow_formatted)| {
+                    let raw_matches = if old.projection_hashes.contains_key(&rel) {
+                        allow_formatted
+                            && old.file_hashes.contains_key(&rel)
+                            && old.projection_hashes.get(&rel).map(String::as_str)
+                                == Some(raw_hash.as_str())
+                    } else {
+                        old.file_hashes.get(&rel).map(String::as_str) == Some(raw_hash.as_str())
+                    };
+                    if raw_matches
+                        && old.base_file_nodes.get(&rel) == Some(&nodes)
+                        && old.base_node_names.get(&rel) == Some(&names)
+                    {
+                        old.base_declarations.get(&rel).cloned()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             manifest.base_file_nodes.insert(rel.clone(), nodes);
             manifest.base_node_names.insert(rel.clone(), names);
-            if let Some(hashes) = merge::hashes(registry, lang, &module.code) {
+            let decl_hashes = match reused_hashes {
+                Some(hashes) => Some(hashes),
+                None => merge::hashes(registry, lang, &module.code),
+            };
+            if let Some(hashes) = decl_hashes {
                 manifest.base_declarations.insert(rel.clone(), hashes);
             }
             if blob_assets.contains_key(&rel)
@@ -1033,6 +1098,7 @@ fn project(
             {
                 return Err(format!("Conflicting projections for {rel}"));
             }
+            manifest.file_hashes.insert(rel, raw_hash);
         }
     }
     if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
@@ -1041,7 +1107,9 @@ fn project(
         }
     }
     for (rel, bytes) in &files {
-        manifest.file_hashes.insert(rel.clone(), digest(bytes));
+        if !manifest.file_hashes.contains_key(rel) {
+            manifest.file_hashes.insert(rel.clone(), digest(bytes));
+        }
     }
     Ok((manifest, files, blob_assets))
 }
@@ -1070,6 +1138,7 @@ pub fn open_agent_lens(
         work_dir,
         frontier,
         &LensMaterializationMode::Eager,
+        None,
     )?;
     if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
         let bytes = redacted_env.into_bytes();
@@ -1079,20 +1148,31 @@ pub fn open_agent_lens(
             manifest.file_hashes.insert(rel.clone(), digest(b));
         }
     }
-    for (rel, bytes) in files {
-        write_file(work_dir, &rel, &bytes)?;
-    }
-    if !blob_assets.is_empty() {
-        let store_root = graph.store_root().ok_or_else(|| {
-            "Cannot materialize BlobRef binary assets in lens without a graph store_root".to_string()
-        })?;
-        let chunk_store = ChunkStore::open_readonly(store_root);
-        for (rel, (_, blob_ref)) in blob_assets {
-            write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+    {
+        let _write_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            format!("part=write_files files={} blobs={}", files.len(), blob_assets.len())
+        });
+        for (rel, bytes) in files {
+            write_file(work_dir, &rel, &bytes)?;
         }
+        if !blob_assets.is_empty() {
+            let store_root = graph.store_root().ok_or_else(|| {
+                "Cannot materialize BlobRef binary assets in lens without a graph store_root"
+                    .to_string()
+            })?;
+            let chunk_store = ChunkStore::open_readonly(store_root);
+            for (rel, (_, blob_ref)) in blob_assets {
+                write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+            }
+        }
+        manifest.record_clean_stats_for_all(work_dir);
     }
-    manifest.record_clean_stats_for_all(work_dir);
-    manifest.save(work_dir)?;
+    {
+        let _save_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            "part=manifest".to_owned()
+        });
+        manifest.save(work_dir)?;
+    }
     Ok(manifest)
 }
 
@@ -1107,6 +1187,7 @@ fn prepare_projection(
     accepted: Option<&Hashes>,
     project_root: Option<&Path>,
 ) -> Result<BTreeSet<String>, String> {
+    let _guard = ket_core::startup_profile_guard("lens.project", || "part=prepare".to_owned());
     let mut unchanged = BTreeSet::new();
     if registry.formatters.is_none() && old.is_none_or(|m| m.projection_hashes.is_empty()) {
         return Ok(unchanged);
@@ -1217,7 +1298,12 @@ pub fn open_human_lens_with_mode(
 ) -> Result<LocalLensManifest, String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let manifest = materialize_lens(registry, graph, work_dir, frontier, mode, true)?;
-    merge::cache_sources(work_dir, graph, &manifest)?;
+    {
+        let _cache_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            "part=cache_sources".to_owned()
+        });
+        merge::cache_sources(work_dir, graph, &manifest)?;
+    }
     Ok(manifest)
 }
 
@@ -1235,8 +1321,14 @@ fn materialize_lens(
         .map_err(|e| e.to_string())?
         .then(|| LocalLensManifest::load(work_dir))
         .transpose()?;
-    let (mut manifest, mut files, blob_assets) =
-        project(registry, graph, work_dir, frontier, mode)?;
+    let (mut manifest, mut files, blob_assets) = project(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        mode,
+        old.as_ref().map(|m| (m, false)),
+    )?;
     let unchanged = if format {
         prepare_projection(
             registry,
@@ -1250,28 +1342,39 @@ fn materialize_lens(
     } else {
         BTreeSet::new()
     };
-    for (rel, bytes) in files {
-        if !unchanged.contains(&rel)
-            && (registry.formatters.is_none()
-                || file_sha512_streaming(work_dir, &rel)?.as_ref()
-                    != manifest.file_hashes.get(&rel))
-        {
-            write_file(work_dir, &rel, &bytes)?;
+    {
+        let _write_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            format!("part=write_files files={} blobs={}", files.len(), blob_assets.len())
+        });
+        for (rel, bytes) in files {
+            if !unchanged.contains(&rel)
+                && (registry.formatters.is_none()
+                    || file_sha512_streaming(work_dir, &rel)?.as_ref()
+                        != manifest.file_hashes.get(&rel))
+            {
+                write_file(work_dir, &rel, &bytes)?;
+            }
+        }
+        if !blob_assets.is_empty() {
+            let store_root = graph.store_root().ok_or_else(|| {
+                "Cannot materialize BlobRef binary assets in lens without a graph store_root"
+                    .to_string()
+            })?;
+            let chunk_store = ChunkStore::open_readonly(store_root);
+            for (rel, (_, blob_ref)) in blob_assets {
+                write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+            }
+        }
+        if format {
+            manifest.record_clean_stats_for_all(work_dir);
         }
     }
-    if !blob_assets.is_empty() {
-        let store_root = graph.store_root().ok_or_else(|| {
-            "Cannot materialize BlobRef binary assets in lens without a graph store_root".to_string()
-        })?;
-        let chunk_store = ChunkStore::open_readonly(store_root);
-        for (rel, (_, blob_ref)) in blob_assets {
-            write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
-        }
+    {
+        let _save_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            "part=manifest".to_owned()
+        });
+        manifest.save(work_dir)?;
     }
-    if format {
-        manifest.record_clean_stats_for_all(work_dir);
-    }
-    manifest.save(work_dir)?;
     Ok(manifest)
 }
 
@@ -1832,7 +1935,8 @@ fn reconcile(
     landed_nodes: &BTreeSet<NodeId>,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let (mut next, mut files, blob_assets) = project(registry, graph, work_dir, frontier, mode)?;
+    let (mut next, mut files, blob_assets) =
+        project(registry, graph, work_dir, frontier, mode, Some((old, true)))?;
     let unchanged = prepare_projection(
         registry,
         work_dir,
@@ -1860,14 +1964,28 @@ fn reconcile(
         .chain(next.lazy_assets.keys())
         .cloned()
         .collect();
+    let reconcile_guard = ket_core::startup_profile_guard("lens.materialize", || {
+        format!("part=reconcile_files paths={}", paths.len())
+    });
     let mut ignores = ProjectIgnores::new(work_dir);
+    let mut hash_buf = vec![0u8; 64 * 1024];
     for rel in &paths {
         ket_core::validate_relative_path(rel)
             .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
         if ignores.ignored(Path::new(rel), false)? {
             continue;
         }
-        let local_hash = file_sha512_streaming(work_dir, rel)?;
+        let abs_path = ket_lang::resolve_output_file(work_dir, rel)?;
+        let local_hash = match check_disk_file(old, work_dir, rel, &abs_path, &mut hash_buf)? {
+            DiskFileChange::Clean => {
+                if old.lazy_assets.contains_key(rel) && !abs_path.exists() {
+                    None
+                } else {
+                    old.file_hashes.get(rel).cloned()
+                }
+            }
+            DiskFileChange::Changed(h) => h,
+        };
         if let Some((_, blob_ref)) = blob_assets.get(rel) {
             if local_hash.as_deref() == Some(blob_ref.sha512.as_str()) {
                 clean_paths.insert(rel.clone());
@@ -1909,11 +2027,6 @@ fn reconcile(
             }
             continue;
         }
-        let local = if local_hash.is_some() {
-            read_file(work_dir, rel)?
-        } else {
-            None
-        };
         let remote = files.get(rel);
         if remote.is_none()
             && !old.base_file_nodes.contains_key(rel)
@@ -1940,6 +2053,11 @@ fn reconcile(
                 clean_paths.insert(rel.clone());
                 continue;
             }
+            let local = if local_hash.is_some() {
+                read_file(work_dir, rel)?
+            } else {
+                None
+            };
             preserved.push(rel.clone());
             if let Some(decls) = local
                 .as_deref()
@@ -1960,13 +2078,41 @@ fn reconcile(
             }
             continue;
         }
+        if remote.is_some()
+            && !next.projection_hashes.contains_key(rel)
+            && local_hash.as_ref() == next.file_hashes.get(rel)
+        {
+            clean_paths.insert(rel.clone());
+            continue;
+        }
+        if remote.is_none() && local_hash.is_none() {
+            continue;
+        }
+        let base = old.effective_file_hash(rel);
+        if accepted.get(rel).is_none()
+            && (local_hash.as_deref() == base
+                || (local_hash.is_none() && old.lazy_assets.contains_key(rel)))
+        {
+            if let Some(bytes) = remote {
+                write_file(work_dir, rel, bytes)?;
+                clean_paths.insert(rel.clone());
+            } else {
+                remove_file(work_dir, rel)?;
+            }
+            updated.push(rel.clone());
+            continue;
+        }
+        let local = if local_hash.is_some() {
+            read_file(work_dir, rel)?
+        } else {
+            None
+        };
         if local.as_ref() == remote {
             if remote.is_some() {
                 clean_paths.insert(rel.clone());
             }
             continue;
         }
-        let base = old.effective_file_hash(rel);
         if let (Some(hash), Some(local), Some(remote)) = (accepted.get(rel), &local, remote) {
             if local_hash.as_ref() == Some(hash)
                 && (next.projection_hashes.contains_key(rel)
@@ -2106,8 +2252,19 @@ fn reconcile(
     }
     next.copy_bindings_from(old);
     next.record_clean_stats_for_paths(work_dir, &clean_paths);
-    merge::cache_sources(work_dir, graph, &next)?;
-    next.save(work_dir)?;
+    drop(reconcile_guard);
+    {
+        let _cache_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            "part=cache_sources".to_owned()
+        });
+        merge::cache_sources(work_dir, graph, &next)?;
+    }
+    {
+        let _save_guard = ket_core::startup_profile_guard("lens.materialize", || {
+            "part=manifest".to_owned()
+        });
+        next.save(work_dir)?;
+    }
     Ok((updated, preserved))
 }
 
@@ -2143,6 +2300,7 @@ pub(super) fn advance_schema(
         root,
         &frontier,
         &LensMaterializationMode::Eager,
+        None,
     )?;
     for path in receipt.content.keys().map(String::as_str).chain([file]) {
         if path != file

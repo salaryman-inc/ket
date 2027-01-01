@@ -2,7 +2,7 @@
 //! redaction/leak gate, and configurable `BlobRef` size policies.
 
 mod reconcile;
-pub(crate) use reconcile::align;
+pub(crate) use reconcile::align_with_registry;
 mod transport;
 
 use crate::KetWorkspaceServer;
@@ -61,6 +61,9 @@ pub(crate) struct Cursor {
     sha: String,
     frontier: String,
     graph: SemanticGraph,
+    /// Exact local contracts retained by body-only imports of reformatted signatures.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained_contracts: BTreeMap<String, ket_core::Contract>,
     /// Digests of raw and formatted bytes in this Git tree, outside the graph.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     formatted: BTreeMap<String, (String, String)>,
@@ -84,6 +87,7 @@ impl Cursor {
                 sha: String::new(),
                 frontier: "F0".into(),
                 graph: ws.genesis_graph.clone(),
+                retained_contracts: BTreeMap::new(),
                 formatted: BTreeMap::new(),
             });
         }
@@ -651,6 +655,7 @@ fn save_export(
         sha: sha.to_string(),
         frontier: ws.repo.frontier_id(),
         graph: ws.repo.graph.clone(),
+        retained_contracts: BTreeMap::new(),
         formatted,
     }
     .save(ws, git.0)
@@ -847,8 +852,34 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
             _ => None,
         })
         .collect();
-    let graph = reconcile::align(&cursor.graph, &raw, &reserved);
-    let mut delta = reconcile::delta(&cursor.graph, &ws.repo.graph, &graph)?;
+    let graph = reconcile::align_with_registry(&cursor.graph, &raw, &reserved, Some(&ws.registry));
+    let mut delta = reconcile::delta_with_registry(
+        &cursor.graph,
+        &ws.repo.graph,
+        &graph,
+        Some(&ws.registry),
+        &cursor.retained_contracts,
+    )?;
+    let mut retained_contracts = cursor.retained_contracts;
+    for op in &delta.clean {
+        match op {
+            GraphOp::MutateBody { node_id, .. } => {
+                if let (Some(local), Some(incoming)) =
+                    (ws.repo.graph.get_node(node_id), graph.get_node(node_id))
+                {
+                    if local.contract == incoming.contract {
+                        retained_contracts.remove(node_id);
+                    } else {
+                        retained_contracts.insert(node_id.clone(), local.contract.clone());
+                    }
+                }
+            }
+            GraphOp::ChangeContract { node_id, .. } | GraphOp::RemoveNode { node_id } => {
+                retained_contracts.remove(node_id);
+            }
+            _ => {}
+        }
+    }
     let intent = format!(
         "git-import {sha} from {} @ {}",
         if cursor.sha.is_empty() {
@@ -930,6 +961,7 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
         sha,
         frontier: ws.repo.frontier_id(),
         graph,
+        retained_contracts,
         formatted,
     };
     next.save(ws, git.0)?;

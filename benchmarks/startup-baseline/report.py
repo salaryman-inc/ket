@@ -150,6 +150,8 @@ def aggregate_trace(records, cli_pid):
     signing_ms = sum_dur(records, "crypto.sign")
     verification_ms = sum_dur(records, "verify.run")
     persistence_ms = sum_dur(records, "workspace.persist")
+    lens_projection_ms = sum_dur(records, "lens.project")
+    lens_materialization_ms = sum_dur(records, "lens.materialize")
 
     cmd_spans = [r for r in cli if r["phase"] == "cli.command_work"]
     raw_command_work_ms = round(sum(float(r["dur_ms"]) for r in cmd_spans), 3)
@@ -199,6 +201,8 @@ def aggregate_trace(records, cli_pid):
             "signing_ms": signing_ms,
             "verification_ms": verification_ms,
             "persistence_ms": persistence_ms,
+            "lens_projection_ms": lens_projection_ms,
+            "lens_materialization_ms": lens_materialization_ms,
             "workspace_init_ms": workspace_init_ms,
             "command_work_ms": command_work_ms,
         },
@@ -218,6 +222,8 @@ def aggregate_trace(records, cli_pid):
             "sign_ops": count_phase(records, "crypto.sign"),
             "verify_ops": count_phase(records, "verify.run"),
             "persist_ops": count_phase(records, "workspace.persist"),
+            "lens_project_ops": count_phase(records, "lens.project"),
+            "lens_materialize_ops": count_phase(records, "lens.materialize"),
         },
     }
 
@@ -282,6 +288,9 @@ def validate_bundle(bundle):
                     number(trial["wall_ms"])
                     for key in PHASE_KEYS + ("workspace_init_ms", "command_work_ms"):
                         number(trial["phases_ms"][key])
+                    for opt_key in ("lens_projection_ms", "lens_materialization_ms"):
+                        if opt_key in trial["phases_ms"]:
+                            number(trial["phases_ms"][opt_key])
                     for key in ("total_peak_mib", "cli_peak_mib", "daemon_peak_mib", "workers_peak_mib"):
                         number(trial["memory"][key])
                     for key in COUNTER_KEYS:
@@ -364,6 +373,17 @@ def render(bundle):
         ])
 
         results = fixture["results"]
+        has_lens_phases = any(
+            "lens_projection_ms" in t["phases_ms"] or "lens_materialization_ms" in t["phases_ms"]
+            for state_map in results.values()
+            for entry in state_map.values()
+            for t in entry["trials"]
+        )
+        phase_keys = (
+            PHASE_KEYS + ("lens_projection_ms", "lens_materialization_ms")
+            if has_lens_phases
+            else PHASE_KEYS
+        )
         phase_rows = []
         counter_rows = []
         for cmd in COMMANDS:
@@ -396,10 +416,10 @@ def render(bundle):
                     f"{surv_d} / {surv_w} | {status} |"
                 )
 
-                p_meds = [
-                    fmt_num(median(t["phases_ms"][pk] for t in trials))
-                    for pk in PHASE_KEYS
-                ]
+                p_meds = []
+                for pk in phase_keys:
+                    vals = [t["phases_ms"][pk] for t in trials if pk in t["phases_ms"]]
+                    p_meds.append(fmt_num(median(vals)) if len(vals) == len(trials) else "—")
                 phase_rows.append(f"| `{cmd}` | {state} | " + " | ".join(p_meds) + " |")
 
                 c_cli = summarize_counter([t["counters"]["cli_workspace_loads"] for t in trials])
@@ -420,12 +440,22 @@ def render(bundle):
                     f"{c_sgn} | {c_ver} | {c_pst} | {surv_d}/{surv_w} |"
                 )
 
+        phase_header = (
+            "| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist | Lens Proj | Lens Mat |"
+            if has_lens_phases
+            else "| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist |"
+        )
+        phase_sep = (
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+            if has_lens_phases
+            else "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
+        )
         rows.extend([
             "",
             "### Phase Breakdown (Median ms)",
             "",
-            "| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            phase_header,
+            phase_sep,
             *phase_rows,
             "",
             "### Deterministic Process & Workspace Open Counters",

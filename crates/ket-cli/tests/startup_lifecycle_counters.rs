@@ -36,6 +36,8 @@ struct Counters {
     sign_ops: usize,
     verify_ops: usize,
     persist_ops: usize,
+    lens_project_ops: usize,
+    lens_materialize_ops: usize,
     daemon_alive_after: bool,
 }
 
@@ -230,6 +232,8 @@ fn summarize(records: &[TraceRecord], cli_pid: u32) -> Counters {
             "crypto.sign" => c.sign_ops += 1,
             "verify.run" => c.verify_ops += 1,
             "workspace.persist" => c.persist_ops += 1,
+            "lens.project" => c.lens_project_ops += 1,
+            "lens.materialize" => c.lens_materialize_ops += 1,
             _ => {}
         }
     }
@@ -317,6 +321,8 @@ fn absent_service_standalone_counters_across_all_six_commands() {
         assert_eq!(c.cli_workspace_loads, 1, "bare sync reuses the origin-check workspace open");
         assert_eq!(c.graph_hydrations, 1);
         assert_eq!(c.daemon_workspace_loads, 0);
+        assert!(c.lens_project_ops >= 1, "sync must emit lens.project spans");
+        assert!(c.lens_materialize_ops >= 1, "sync must emit lens.materialize spans");
         assert!(!c.daemon_alive_after, "standalone sync must not leave surviving daemon");
     }
 
@@ -335,6 +341,8 @@ fn absent_service_standalone_counters_across_all_six_commands() {
         assert_eq!(c.graph_hydrations, 1);
         assert_eq!(c.sign_ops, 1, "lens spawn must trace one cert signing");
         assert_eq!(c.persist_ops, 1, "lens spawn must trace one metadata persistence");
+        assert!(c.lens_project_ops >= 1, "lens spawn must emit lens.project spans");
+        assert!(c.lens_materialize_ops >= 1, "lens spawn must emit lens.materialize spans");
         assert!(!c.daemon_alive_after, "standalone lens spawn must not leave surviving daemon");
     }
 
@@ -364,6 +372,8 @@ fn warm_and_dormant_service_state_open_and_wake_counters() {
         assert_eq!(c.daemon_wakes, 0, "warm daemon must not wake");
         assert_eq!(c.cli_workspace_loads, 0, "daemon owner serves sync without a CLI open");
         assert_eq!(c.daemon_workspace_loads, 0);
+        assert!(c.lens_project_ops >= 1, "warm daemon sync must emit lens.project spans");
+        assert!(c.lens_materialize_ops >= 1, "warm daemon sync must emit lens.materialize spans");
         assert!(c.daemon_alive_after);
     }
     {
