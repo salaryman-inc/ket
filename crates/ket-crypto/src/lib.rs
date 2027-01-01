@@ -1904,6 +1904,35 @@ pub fn partition_goal_entries(
     })
 }
 
+/// Partition an ordered causal patch sequence strictly along causal `Depends` edges.
+///
+/// Used for mixed v1/v2 actor/goal excision; shared change-set membership and member slot
+/// index order never propagate taint.
+pub fn partition_goal_patches(
+    base: &SemanticGraph,
+    patches: &[CausalPatch],
+    actor: &str,
+    goal: Option<&str>,
+    whole: bool,
+) -> ExcisionPartition {
+    let goals: BTreeSet<String> = if whole {
+        patches
+            .iter()
+            .filter(|p| patch_actor(p) == actor)
+            .filter_map(|p| p.goal_id.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let refs: Vec<&CausalPatch> = patches.iter().collect();
+    partition_patch_refs(Some(base), &refs, |p| {
+        goal.map_or_else(
+            || patch_actor(p) == actor || p.goal_id.as_ref().is_some_and(|g| goals.contains(g)),
+            |g| p.goal_id.as_deref() == Some(g),
+        )
+    })
+}
+
 impl Default for CertScope {
     fn default() -> Self {
         Self {

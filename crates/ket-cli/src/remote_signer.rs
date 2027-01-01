@@ -1012,8 +1012,17 @@ fn sign_sync_head_request(
         return Err("SyncHead manifest must be a 96-char hex SHA-384 digest".into());
     }
     let inventory = &ctx.inventory;
-    if inventory.version != 1 {
-        return Err("SyncHead inventory version must be 1".into());
+    if !matches!(inventory.version, 1 | 2) {
+        return Err(format!(
+            "UNSUPPORTED_PROTOCOL_VERSION: SyncHead inventory version {} is unsupported",
+            inventory.version
+        ));
+    }
+    if inventory.version == 1 && inventory.format_activation.is_some() {
+        return Err(
+            "PROTOCOL_DOWNGRADE_FORBIDDEN: v1 SyncHead inventory cannot carry FormatActivationRecord"
+                .into(),
+        );
     }
     let computed_manifest = inventory_manifest_digest(inventory)?;
     if computed_manifest != ctx.manifest {
@@ -1199,9 +1208,8 @@ fn sign_sync_head_request(
         );
     }
 
-    let sig = policy
-        .key
-        .sign_bytes(format!("ket-sync-v1:{}", ctx.manifest).as_bytes())?;
+    let payload = ket_daemon::remote::sync_head_signing_payload(inventory.version, &ctx.manifest)?;
+    let sig = policy.key.sign_bytes(&payload)?;
     session.signed_sync_heads.insert(ctx.manifest);
     Ok(sig)
 }
@@ -1516,6 +1524,7 @@ mod tests {
                 track_heads: self.trust.local_track_heads.clone(),
                 required_plugins: BTreeMap::new(),
                 opaque_path_hashes: BTreeSet::new(),
+                format_activation: None,
             }
         }
 
@@ -1550,6 +1559,7 @@ mod tests {
                 track_heads,
                 required_plugins: BTreeMap::new(),
                 opaque_path_hashes: BTreeSet::new(),
+                format_activation: None,
             };
             let manifest = inventory_manifest_digest(&inventory).unwrap();
             let signature = self
@@ -2249,6 +2259,8 @@ mod tests {
                 latest: "1".repeat(96),
                 frontier: Some("F1".to_string()),
                 synced_at_unix: Some(1_700_000_000),
+                protocol_version: Some(1),
+                format_activation: None,
             },
         );
         fx.trust

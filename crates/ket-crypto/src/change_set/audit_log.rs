@@ -330,6 +330,82 @@ pub fn parse_audit_log_line(bytes: &[u8]) -> Result<AuditLogEntry, String> {
     }
 }
 
+/// Encode a mixed v1/v2 [`AuditLogEntry`] for content-addressed remote object storage.
+///
+/// Legacy v1 entries use `serde_json::to_vec` (preserving historical SHA-384 addresses),
+/// while v2 (`LogEntryV2` and `ShreddedLogEntryV2`) use canonical `JCS-Ket-v1` bytes.
+pub fn encode_audit_log_object(entry: &AuditLogEntry) -> Result<Vec<u8>, String> {
+    match entry {
+        AuditLogEntry::V1(e) => serde_json::to_vec(e).map_err(|err| err.to_string()),
+        AuditLogEntry::V2(e) => {
+            if e.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                return Err(format!(
+                    "UNSUPPORTED_PROTOCOL_VERSION: invalid LogEntryV2 schemaVersion {}",
+                    e.schema_version
+                ));
+            }
+            jcs_encode(e).map_err(|err| err.to_string())
+        }
+        AuditLogEntry::V2Shredded(e) => {
+            if e.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                return Err(format!(
+                    "UNSUPPORTED_PROTOCOL_VERSION: invalid ShreddedLogEntryV2 schemaVersion {}",
+                    e.schema_version
+                ));
+            }
+            jcs_encode(e).map_err(|err| err.to_string())
+        }
+    }
+}
+
+/// Parse a content-addressed remote audit log object into [`AuditLogEntry`] (`V1`, `V2`, or
+/// `V2Shredded`), failing closed on unknown `schemaVersion` or non-canonical v2 encoding.
+pub fn parse_audit_log_object(bytes: &[u8]) -> Result<AuditLogEntry, String> {
+    let trimmed = trim_ascii_whitespace(bytes);
+    let version = inspect_audit_log_schema_version(trimmed).map_err(|e| {
+        format!("UNSUPPORTED_PROTOCOL_VERSION: {e}")
+    })?;
+    match version {
+        1 => {
+            let entry: LogEntry = serde_json::from_slice(trimmed)
+                .map_err(|e| format!("Invalid v1 audit log object: {e}"))?;
+            Ok(AuditLogEntry::V1(entry))
+        }
+        2 => {
+            let text = std::str::from_utf8(trimmed)
+                .map_err(|e| format!("Invalid UTF-8 in v2 audit log object: {e}"))?;
+            let value = super::canonical::parse_canonical_json(text).map_err(|e| e.to_string())?;
+            let obj = value.as_object().ok_or_else(|| {
+                "NON_CANONICAL_ENCODING: v2 audit log object must be a JSON object".to_string()
+            })?;
+            if obj.contains_key("tombstones") || obj.contains_key("retainedMembers") {
+                let entry: ShreddedLogEntryV2 =
+                    parse_canonical_struct(text).map_err(|e| e.to_string())?;
+                if entry.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                    return Err(format!(
+                        "UNSUPPORTED_PROTOCOL_VERSION: unsupported schemaVersion {}",
+                        entry.schema_version
+                    ));
+                }
+                Ok(AuditLogEntry::V2Shredded(entry))
+            } else {
+                let entry: LogEntryV2 =
+                    parse_canonical_struct(text).map_err(|e| e.to_string())?;
+                if entry.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                    return Err(format!(
+                        "UNSUPPORTED_PROTOCOL_VERSION: unsupported schemaVersion {}",
+                        entry.schema_version
+                    ));
+                }
+                Ok(AuditLogEntry::V2(entry))
+            }
+        }
+        other => Err(format!(
+            "UNSUPPORTED_PROTOCOL_VERSION: unsupported schemaVersion {other}"
+        )),
+    }
+}
+
 const fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
         if first.is_ascii_whitespace() {

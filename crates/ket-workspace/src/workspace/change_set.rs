@@ -158,7 +158,7 @@ fn collect_member_target_ids(member: &MemberPatchPayload) -> BTreeSet<String> {
     ids
 }
 
-fn derive_member_read_scope_from_graphs(
+pub(crate) fn derive_member_read_scope_from_graphs(
     member: &MemberPatchPayload,
     historical_graph: Option<&SemanticGraph>,
     live_graph: &SemanticGraph,
@@ -223,7 +223,7 @@ fn derive_member_read_scope_from_graphs(
     })
 }
 
-fn scope_permitted_by_policy(
+pub(crate) fn scope_permitted_by_policy(
     policy: &ket_crypto::CapabilityPolicy,
     scope: &MemberReadScope,
 ) -> bool {
@@ -436,7 +436,7 @@ impl KetWorkspaceServer {
         self.verify_change_set_inner(signed, options, &ephemeral_guard, cache, false)
     }
 
-    fn verify_active_format_activation_for_v2_write(
+    pub(crate) fn verify_active_format_activation_for_v2_write(
         &self,
         next_index: usize,
     ) -> Result<&FormatActivationRecord, ChangeSetError> {

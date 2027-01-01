@@ -4,7 +4,7 @@ pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
-mod change_set;
+pub(crate) mod change_set;
 pub use change_set::{
     HistoricalChangeSetEvidence, PublishedChangeSetReport, VerifiedFrontierCheckout,
     WorkspaceChangeSetPublishOptions, WorkspaceChangeSetVerifyOptions,
@@ -518,7 +518,7 @@ struct WorkspaceStateWire {
     #[serde(default)]
     default_proposal_base: Option<String>,
     #[serde(default)]
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     #[serde(default)]
     log_entry_count: usize,
     #[serde(default)]
@@ -560,7 +560,7 @@ struct WorkspaceStateWire {
 }
 
 /// Last cryptographically verified remote audit history anchored for a given remote target,
-/// preventing silent unauthorized history rewrites on subsequent pulls.
+/// preventing silent unauthorized history rewrites and protocol downgrades on subsequent pulls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSyncAnchor {
@@ -571,6 +571,10 @@ pub struct RemoteSyncAnchor {
     pub frontier: Option<FrontierId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -614,7 +618,7 @@ struct WorkspaceStateRef<'a> {
     default_landing: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_proposal_base: &'a Option<String>,
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     log_entry_count: usize,
     log_tip: &'a Option<String>,
     frontier_tips: &'a BTreeMap<FrontierId, Vec<String>>,
@@ -2662,7 +2666,7 @@ pub struct KetWorkspaceServer {
     pub(crate) restrictions: Restrictions,
     pub security: Forwarder,
     disk_revision: Cell<Option<[u8; 64]>>,
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     commit_retry_policy: CommitRetryPolicy,
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
@@ -6191,7 +6195,7 @@ impl KetWorkspaceServer {
         })
     }
 
-    fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
+    pub(crate) fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
         validate_patch_paths_on_graph(&self.repo.graph, patch)
     }
 
@@ -7894,7 +7898,7 @@ impl KetWorkspaceServer {
         self.persist_metadata_with_lock(Some(lock.encode()?))
     }
 
-    fn persist_metadata(&self) -> Result<(), String> {
+    pub(crate) fn persist_metadata(&self) -> Result<(), String> {
         self.persist_metadata_with_lock(None)
     }
 
@@ -8597,10 +8601,150 @@ impl KetWorkspaceServer {
         self.writer_patch_indices.replace(indices);
         self.tracks.set_lazy_patch_loader(None);
         self.patch_catalog_needs_log_hydration.set(false);
+        self.mixed_audit_entries.clear();
+        self.mixed_sealed_len = 0;
         self.log = log;
         let old = std::mem::replace(&mut self.repo, repo);
         self.refresh_ownership(Some(&old.active_superpositions), true);
     }
+
+    pub(crate) fn install_synced_mixed_history(
+        &mut self,
+        entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+        format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+        repo: KetRepo,
+    ) -> Result<(), String> {
+        let total_patches: usize = entries
+            .iter()
+            .map(ket_crypto::change_set::AuditLogEntry::member_count)
+            .sum();
+        self.patch_counter = self.patch_counter.max(total_patches);
+        self.last_persisted_log.replace(None);
+        self.log_append_state.replace(None);
+        self.sealed_log_sha512.replace(None);
+
+        let mut indices = BTreeMap::new();
+        for entry in &entries {
+            for pid in entry.patch_ids() {
+                indices.insert(pid, entry.index());
+            }
+            for patch in entry.causal_patches() {
+                if !self.excised_patch_ids.contains(&patch.id) {
+                    self.finality.settle_with_reason(
+                        &patch.id,
+                        "Verified signed change-set history synced from authenticated remote",
+                    );
+                }
+            }
+        }
+        self.writer_patch_indices.replace(indices);
+        self.tracks.set_lazy_patch_loader(None);
+        self.patch_catalog_needs_log_hydration.set(false);
+
+        let has_shredded = entries
+            .iter()
+            .any(ket_crypto::change_set::AuditLogEntry::is_shredded);
+        let ket_dir = self.store_root.join(".ket");
+        let pack_path = crate::log_pack::log_pack_path(&ket_dir);
+        let sealed_opt = if has_shredded {
+            let _ = crate::log_pack_v2::write_log_pack_v2(&pack_path, &entries)?;
+            self.mixed_sealed_len = entries.len();
+            crate::log_pack::open_optional_audit_log_pack(&ket_dir)?
+        } else {
+            if pack_path.exists() {
+                fs::remove_file(&pack_path).map_err(|e| e.to_string())?;
+            }
+            self.mixed_sealed_len = 0;
+            None
+        };
+
+        self.change_set_index =
+            crate::change_set_index::ChangeSetIndex::rebuild_from_entries(&entries, sealed_opt.as_ref());
+        self.change_set_index.save(&self.store_root)?;
+        self.mixed_audit_entries = entries;
+        if let Some(act) = format_activation {
+            self.format_activation = Some(act);
+        }
+        let old = std::mem::replace(&mut self.repo, repo);
+        self.refresh_ownership(Some(&old.active_superpositions), true);
+        Ok(())
+    }
+
+    pub(crate) const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn has_consumed_action_nonce(&self, nonce: &str) -> bool {
+        self.consumed_action_nonces
+            .iter()
+            .any(|rec| rec.nonce == nonce)
+    }
+}
+
+pub(crate) struct CommitRollbackSnapshot {
+    repo: KetRepo,
+    track_state: PersistedTrackState,
+    finality: FinalityController,
+    mixed_audit_entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+    mixed_sealed_len: usize,
+    change_set_index: crate::change_set_index::ChangeSetIndex,
+    patch_counter: usize,
+    format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    consumed_action_nonces: Vec<ConsumedActionNonce>,
+    writer_patch_indices: BTreeMap<PatchId, usize>,
+    last_persisted_log: Option<PersistedLogDigest>,
+    log_append_state: Option<AppendFileState>,
+    sealed_log_sha512: Option<String>,
+    patch_catalog_needs_log_hydration: bool,
+}
+
+impl KetWorkspaceServer {
+    pub(crate) fn snapshot_for_commit_rollback(&self) -> CommitRollbackSnapshot {
+        CommitRollbackSnapshot {
+            repo: self.repo.clone(),
+            track_state: self.tracks.export_persisted_state(),
+            finality: self.finality.clone(),
+            mixed_audit_entries: self.mixed_audit_entries.clone(),
+            mixed_sealed_len: self.mixed_sealed_len,
+            change_set_index: self.change_set_index.clone(),
+            patch_counter: self.patch_counter,
+            format_activation: self.format_activation.clone(),
+            consumed_action_nonces: self.consumed_action_nonces.clone(),
+            writer_patch_indices: self.writer_patch_indices.borrow().clone(),
+            last_persisted_log: self.last_persisted_log.borrow().clone(),
+            log_append_state: self.log_append_state.borrow().clone(),
+            sealed_log_sha512: self.sealed_log_sha512.borrow().clone(),
+            patch_catalog_needs_log_hydration: self.patch_catalog_needs_log_hydration.get(),
+        }
+    }
+
+    pub(crate) fn restore_from_commit_rollback(&mut self, snap: CommitRollbackSnapshot) {
+        self.repo = snap.repo;
+        self.tracks.restore_persisted_state(snap.track_state);
+        self.finality = snap.finality;
+        self.mixed_audit_entries = snap.mixed_audit_entries;
+        self.mixed_sealed_len = snap.mixed_sealed_len;
+        self.change_set_index = snap.change_set_index;
+        self.patch_counter = snap.patch_counter;
+        self.format_activation = snap.format_activation;
+        self.consumed_action_nonces = snap.consumed_action_nonces;
+        self.writer_patch_indices
+            .replace(snap.writer_patch_indices);
+        self.last_persisted_log.replace(snap.last_persisted_log);
+        self.log_append_state.replace(snap.log_append_state);
+        self.sealed_log_sha512.replace(snap.sealed_log_sha512);
+        self.patch_catalog_needs_log_hydration
+            .set(snap.patch_catalog_needs_log_hydration);
+        self.refresh_ownership(None, true);
+    }
+
+    pub(crate) fn refresh_disk_revision_after_commit(&self) {
+        let ket_dir = self.store_root.join(".ket");
+        self.disk_revision.set(revision(&ket_dir).ok());
+    }
+}
+
+impl KetWorkspaceServer {
 
     pub(crate) fn refresh_after_compaction_locked(
         &mut self,
@@ -8718,6 +8862,7 @@ impl KetWorkspaceServer {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_remote_sync_anchor(
         &mut self,
         remote_key: &str,
@@ -8726,6 +8871,8 @@ impl KetWorkspaceServer {
         latest: String,
         frontier: Option<FrontierId>,
         synced_at_unix: Option<u64>,
+        protocol_version: Option<u32>,
+        format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     ) {
         self.remote_sync_anchors.insert(
             remote_key.to_string(),
@@ -8735,6 +8882,8 @@ impl KetWorkspaceServer {
                 latest,
                 frontier,
                 synced_at_unix,
+                protocol_version,
+                format_activation,
             },
         );
     }
@@ -8747,6 +8896,31 @@ impl KetWorkspaceServer {
         let Some(anchor) = self.remote_sync_anchors.get(remote_key) else {
             return Ok(());
         };
+        if let Some(prev_ver) = anchor.protocol_version {
+            if inventory.version < prev_ver {
+                return Err(format!(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote sync protocol downgraded from v{prev_ver} to v{}",
+                    inventory.version
+                ));
+            }
+        }
+        if let Some(ref prev_act) = anchor.format_activation {
+            let Some(ref new_act) = inventory.format_activation else {
+                return Err(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote inventory omitted previously anchored FormatActivationRecord"
+                        .into(),
+                );
+            };
+            if new_act.payload.min_write_protocol_version
+                < prev_act.payload.min_write_protocol_version
+                || new_act.payload.activation_log_index > prev_act.payload.activation_log_index
+            {
+                return Err(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote inventory weakened previously anchored FormatActivationRecord"
+                        .into(),
+                );
+            }
+        }
         let authorized_excision = inventory.excision_epoch > anchor.excision_epoch
             && inventory
                 .excision_records
@@ -9544,7 +9718,7 @@ impl KetWorkspaceServer {
         kp.verify_bytes(&payload, &rec.signature)
     }
 
-    fn record_consumed_action_nonce(&mut self, nonce: &str, timestamp: u64, now_unix: u64) {
+    pub(crate) fn record_consumed_action_nonce(&mut self, nonce: &str, timestamp: u64, now_unix: u64) {
         let prune_before = now_unix.saturating_sub(DEFAULT_ACTION_MAX_AGE_SECS.saturating_mul(2));
         self.consumed_action_nonces
             .retain(|rec| rec.timestamp >= prune_before);
