@@ -16,14 +16,16 @@ use crate::service::{
 };
 use ket_agent::{ClientChangeSetSigner, IntendedMemberOperation};
 use ket_core::{
-    apply_patch_set, render_node_body, render_span_indexed, render_variant_body, ActorType,
-    BindingContext, CausalPatch, GraphOp, LandingAuthorization, NodeKind, PatchCorrelation,
-    SecretScopeConfig, SemanticGraph, SemanticNode, SuperpositionNode, VerificationTier,
-    BINDING_CONTEXT_VERSION,
+    apply_patch_set, hash_body, hash_contract, render_node_body, render_span_indexed,
+    render_variant_body, ActorType, BindingContext, CausalPatch, GraphOp, LandingAuthorization,
+    NodeId, NodeKind, PatchCorrelation, SecretScopeConfig, SemanticGraph, SemanticNode,
+    SuperpositionNode, VerificationTier, Witness, BINDING_CONTEXT_VERSION,
 };
 use ket_crypto::change_set::{
-    member_patch_digest_hex, parse_audit_log_line, verify_mixed_audit_log_integrity,
-    AuditLogEntry, FormatActivationRecord, RepositoryBinding,
+    member_patch_digest, member_patch_digest_hex, merkle_leaf_hash, merkle_root,
+    parse_audit_log_line, verify_mixed_audit_log_integrity, AuditLogEntry, CandidateContentBinding,
+    FormatActivationRecord, PersistentInvariantKind, RepositoryBinding,
+    MIN_WRITE_PROTOCOL_VERSION_V2,
 };
 use ket_crypto::{
     allows_pattern, patch_digest_sha512, sign_patch, verify_patch_signature, KeyRegistry,
@@ -38,9 +40,10 @@ use ket_daemon::user_service::{
     WorkspaceLogRequest, WorkspacePlanStateRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };
 use ket_daemon::{
-    generate_operation_id, LensDriftReport, LocalLensManifest,
-    RemoteFreshnessReport, RevertSelection, SystemClock, OPERATION_ID_METADATA_KEY,
-    REVERT_DIGEST_METADATA_KEY, REVERT_OF_METADATA_KEY, REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
+    generate_operation_id, LensDriftReport, LocalLensManifest, RemoteFreshnessReport,
+    RevertSelection, SystemClock, OPERATION_ID_METADATA_KEY, REVERT_DIGEST_METADATA_KEY,
+    REVERT_OF_METADATA_KEY, REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
+    REVERT_ORIGIN_ROOT_METADATA_KEY, REVERT_SCOPE_METADATA_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2230,9 +2233,242 @@ fn validate_prepared_revert_patch(
     Ok(())
 }
 
+fn derive_expected_single_patch_ops(
+    caller_signer: &CallerSigner,
+    before_graph: &SemanticGraph,
+    patch: &CausalPatch,
+) -> Result<Vec<(bool, ExpectedInverseOp)>, String> {
+    let mut expected_ops: Vec<(bool, ExpectedInverseOp)> = Vec::with_capacity(patch.mutates.len());
+    for orig_op in patch.mutates.iter().rev() {
+        let node_id = orig_op.target_node_id();
+        match orig_op {
+            GraphOp::AddNode { node } => {
+                validate_caller_module_scope(caller_signer, &node.module)?;
+                expected_ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::RemoveNode {
+                        node_id: node.id.clone(),
+                    })),
+                ));
+            }
+            other_orig => {
+                let old = before_graph.get_node(node_id).ok_or_else(|| {
+                    format!("Missing authenticated preimage for '{node_id}'")
+                })?;
+                validate_caller_module_scope(caller_signer, &old.module)?;
+                match other_orig {
+                    GraphOp::RemoveNode { .. } => expected_ops.push((
+                        false,
+                        ExpectedInverseOp::RestoreNode(Box::new(old.clone())),
+                    )),
+                    GraphOp::RenameSymbol { .. } => expected_ops.push((
+                        false,
+                        ExpectedInverseOp::Exact(Box::new(GraphOp::RenameSymbol {
+                            node_id: node_id.to_owned(),
+                            new_name: old.name.clone(),
+                        })),
+                    )),
+                    GraphOp::SetProjection { .. } => expected_ops.push((
+                        true,
+                        ExpectedInverseOp::Exact(Box::new(GraphOp::SetProjection {
+                            node_id: node_id.to_owned(),
+                            projection: old.projection(),
+                        })),
+                    )),
+                    GraphOp::MoveNode { target_module, .. } => {
+                        validate_caller_module_scope(caller_signer, target_module)?;
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::MoveNode {
+                                node_id: node_id.to_owned(),
+                                target_module: old.module.to_string(),
+                                target_file_path: old.file_path.as_deref().map(str::to_owned),
+                            })),
+                        ));
+                    }
+                    GraphOp::MutateBody { .. } => expected_ops.push((
+                        false,
+                        ExpectedInverseOp::Exact(Box::new(GraphOp::MutateBody {
+                            node_id: node_id.to_owned(),
+                            new_body: old.body.clone(),
+                            new_edges: old.edges.clone(),
+                            new_symbol_spans: old
+                                .is_span_indexed()
+                                .then(|| old.symbol_spans.clone()),
+                            new_blob_ref: old.blob_ref.as_deref().cloned(),
+                        })),
+                    )),
+                    GraphOp::ChangeContract { .. } | GraphOp::ResolveSuperposition { .. } => {
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::ChangeContract {
+                                node_id: node_id.to_owned(),
+                                new_contract: old.contract.clone(),
+                                new_body: old.body.clone(),
+                                new_edges: old.edges.clone(),
+                                new_symbol_spans: old
+                                    .is_span_indexed()
+                                    .then(|| old.symbol_spans.clone()),
+                                new_blob_ref: old.blob_ref.as_deref().cloned(),
+                            })),
+                        ));
+                    }
+                    GraphOp::AddNode { .. } => unreachable!(),
+                }
+            }
+        }
+    }
+    expected_ops.sort_by_key(|(is_proj, _)| *is_proj);
+    Ok(expected_ops)
+}
+
+fn derive_expected_net_node_ops(
+    caller_signer: &CallerSigner,
+    before_node: Option<&SemanticNode>,
+    current_node: Option<&SemanticNode>,
+    node_id: &str,
+) -> Result<Vec<(bool, ExpectedInverseOp)>, String> {
+    if let Some(old) = before_node {
+        validate_caller_module_scope(caller_signer, &old.module)?;
+    }
+    if let Some(cur) = current_node {
+        validate_caller_module_scope(caller_signer, &cur.module)?;
+    }
+    let mut ops = Vec::new();
+    match (before_node, current_node) {
+        (None, None) => {}
+        (None, Some(_)) => ops.push((
+            false,
+            ExpectedInverseOp::Exact(Box::new(GraphOp::RemoveNode {
+                node_id: node_id.to_owned(),
+            })),
+        )),
+        (Some(old), None) => ops.push((
+            false,
+            ExpectedInverseOp::RestoreNode(Box::new(old.clone())),
+        )),
+        (Some(old), Some(cur)) => {
+            if old.name != cur.name {
+                ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::RenameSymbol {
+                        node_id: node_id.to_owned(),
+                        new_name: old.name.clone(),
+                    })),
+                ));
+            }
+            if old.module != cur.module || old.file_path != cur.file_path {
+                ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::MoveNode {
+                        node_id: node_id.to_owned(),
+                        target_module: old.module.to_string(),
+                        target_file_path: old.file_path.as_deref().map(str::to_owned),
+                    })),
+                ));
+            }
+            if hash_contract(&old.contract) != hash_contract(&cur.contract) {
+                ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::ChangeContract {
+                        node_id: node_id.to_owned(),
+                        new_contract: old.contract.clone(),
+                        new_body: old.body.clone(),
+                        new_edges: old.edges.clone(),
+                        new_symbol_spans: old
+                            .is_span_indexed()
+                            .then(|| old.symbol_spans.clone()),
+                        new_blob_ref: old.blob_ref.as_deref().cloned(),
+                    })),
+                ));
+            } else if hash_body(&old.body) != hash_body(&cur.body)
+                || old.edges != cur.edges
+                || old.blob_ref != cur.blob_ref
+            {
+                ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::MutateBody {
+                        node_id: node_id.to_owned(),
+                        new_body: old.body.clone(),
+                        new_edges: old.edges.clone(),
+                        new_symbol_spans: old
+                            .is_span_indexed()
+                            .then(|| old.symbol_spans.clone()),
+                        new_blob_ref: old.blob_ref.as_deref().cloned(),
+                    })),
+                ));
+            }
+            if old.projection() != cur.projection() {
+                ops.push((
+                    true,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::SetProjection {
+                        node_id: node_id.to_owned(),
+                        projection: old.projection(),
+                    })),
+                ));
+            }
+        }
+    }
+    ops.sort_by_key(|(is_proj, _)| *is_proj);
+    Ok(ops)
+}
+
+fn verify_ops_match_expected(
+    label: &str,
+    expected_ops: &[(bool, ExpectedInverseOp)],
+    actual_ops: &[GraphOp],
+) -> Result<(), String> {
+    if actual_ops.len() != expected_ops.len() {
+        return Err(format!(
+            "Prepared inverse {label} operation count {} != expected {}",
+            actual_ops.len(),
+            expected_ops.len()
+        ));
+    }
+    for ((_, expected), actual_op) in expected_ops.iter().zip(actual_ops.iter()) {
+        match expected {
+            ExpectedInverseOp::Exact(exp) => {
+                if actual_op != exp.as_ref() {
+                    return Err(format!(
+                        "Prepared revert op for '{}' differs from authenticated preimage",
+                        exp.target_node_id()
+                    ));
+                }
+            }
+            ExpectedInverseOp::RestoreNode(old) => {
+                let GraphOp::AddNode { node: restored } = actual_op else {
+                    return Err(format!(
+                        "Prepared revert op for RemoveNode '{}' must be AddNode",
+                        old.id
+                    ));
+                };
+                if !restored.id.starts_with("restored_") {
+                    return Err(format!(
+                        "Prepared restored node ID '{}' has unexpected prefix",
+                        restored.id
+                    ));
+                }
+                let mut normalized = restored.clone();
+                normalized.id.clone_from(&old.id);
+                if normalized != **old {
+                    return Err(format!(
+                        "Prepared restored node for '{}' differs from authenticated preimage",
+                        old.id
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Independently verify a service-prepared v2 change-set revert (or multi-patch / whole-change-set
 /// revert) against bounded mixed v1+v2 authenticated history pinned to local `state.json` `logTip`
 /// and Merkle-proven genesis preimages BEFORE local ML-DSA-87 signing.
+///
+/// Unconditionally derives every expected inverse unit (including coalesced same-node and
+/// same-entry selections), verifies exact parent attribution and coverage, and rejects any
+/// extra, missing, duplicate, reordered, or unprovable parents, operations, witnesses, or metadata.
 fn validate_prepared_change_set_revert(
     selection: &RevertSelection,
     expected_workspace_id: &str,
@@ -2244,9 +2480,31 @@ fn validate_prepared_change_set_revert(
 ) -> Result<(), String> {
     struct AuthPatch {
         log_idx: usize,
+        member_idx: u32,
         patch: CausalPatch,
         digest: String,
         origin_cs: Option<String>,
+    }
+
+    struct ExpectedInverseUnit {
+        source_patch_ids: Vec<String>,
+        primary_patch_id: String,
+        primary_digest: String,
+        same_origin_cs: Option<String>,
+        expected_ops: Vec<(bool, ExpectedInverseOp)>,
+        expected_witnesses: Vec<Witness>,
+        expected_removed_witnesses: Vec<String>,
+    }
+
+    fn find_root(map: &mut BTreeMap<usize, usize>, x: usize) -> usize {
+        let p = map[&x];
+        if p == x {
+            x
+        } else {
+            let r = find_root(map, p);
+            map.insert(x, r);
+            r
+        }
     }
 
     if prepared.workspace_id != expected_workspace_id {
@@ -2338,52 +2596,83 @@ fn validate_prepared_change_set_revert(
     }
 
     let mut flat_patches: Vec<AuthPatch> = Vec::new();
+    let mut entry_patch_indices: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
     let mut cs_member_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cs_roots: BTreeMap<String, String> = BTreeMap::new();
+    let mut cs_has_shredded_or_excised: BTreeSet<String> = BTreeSet::new();
+    let mut protected_witness_ids: BTreeSet<String> = BTreeSet::new();
+    let mut valid_active_patch_ids: BTreeSet<String> = BTreeSet::new();
+
     for entry in &entries {
+        if let Some(env) = entry.envelope() {
+            for inv in &env.header.application_constraints.persistent_invariants {
+                if inv.kind == PersistentInvariantKind::Witness {
+                    protected_witness_ids.insert(inv.id.clone());
+                }
+            }
+            cs_roots.insert(
+                env.change_set_id.clone(),
+                env.header.members_root_sha512.clone(),
+            );
+        }
         match entry {
             AuditLogEntry::V1(v1) => {
                 if trust.excised_patch_ids.contains(&v1.patch.id) {
                     continue;
                 }
                 let digest = patch_digest_sha512(&v1.patch)?;
+                let idx = flat_patches.len();
+                valid_active_patch_ids.insert(v1.patch.id.clone());
                 flat_patches.push(AuthPatch {
                     log_idx: v1.index,
+                    member_idx: 0,
                     patch: v1.patch.clone(),
                     digest,
                     origin_cs: None,
                 });
+                entry_patch_indices[v1.index].push(idx);
             }
             AuditLogEntry::V2(v2) => {
                 let mut ids = Vec::new();
-                for m in &v2.members {
+                for (m_idx, m) in v2.members.iter().enumerate() {
                     ids.push(m.patch_id.clone());
                     if trust.excised_patch_ids.contains(&m.patch_id) {
+                        cs_has_shredded_or_excised.insert(v2.envelope.change_set_id.clone());
                         continue;
                     }
                     let digest = member_patch_digest_hex(m).map_err(|e| e.to_string())?;
+                    let idx = flat_patches.len();
+                    valid_active_patch_ids.insert(m.patch_id.clone());
                     flat_patches.push(AuthPatch {
                         log_idx: v2.index,
+                        member_idx: m_idx as u32,
                         patch: m.to_causal_patch(),
                         digest,
                         origin_cs: Some(v2.envelope.change_set_id.clone()),
                     });
+                    entry_patch_indices[v2.index].push(idx);
                 }
                 cs_member_ids.insert(v2.envelope.change_set_id.clone(), ids);
             }
             AuditLogEntry::V2Shredded(shredded) => {
+                cs_has_shredded_or_excised.insert(shredded.envelope.change_set_id.clone());
                 let mut ids = Vec::new();
-                for (_, m) in &shredded.retained_members {
+                for (slot, m) in &shredded.retained_members {
                     ids.push(m.patch_id.clone());
                     if trust.excised_patch_ids.contains(&m.patch_id) {
                         continue;
                     }
                     let digest = member_patch_digest_hex(m).map_err(|e| e.to_string())?;
+                    let idx = flat_patches.len();
+                    valid_active_patch_ids.insert(m.patch_id.clone());
                     flat_patches.push(AuthPatch {
                         log_idx: shredded.index,
+                        member_idx: *slot,
                         patch: m.to_causal_patch(),
                         digest,
                         origin_cs: Some(shredded.envelope.change_set_id.clone()),
                     });
+                    entry_patch_indices[shredded.index].push(idx);
                 }
                 cs_member_ids.insert(shredded.envelope.change_set_id.clone(), ids);
             }
@@ -2391,18 +2680,39 @@ fn validate_prepared_change_set_revert(
     }
 
     let expected_selected_ids: BTreeSet<String> = match selection {
-        RevertSelection::Patches { patch_ids } => patch_ids.iter().cloned().collect(),
-        RevertSelection::ChangeSet { change_set_id } => cs_member_ids
-            .get(change_set_id)
-            .ok_or_else(|| {
-                format!("Prepared revert audit evidence does not contain change set '{change_set_id}'")
-            })?
-            .iter()
-            .cloned()
-            .collect(),
+        RevertSelection::Patches { patch_ids } => {
+            if patch_ids.is_empty() {
+                return Err("Revert selection must not be empty".into());
+            }
+            let mut set = BTreeSet::new();
+            for pid in patch_ids {
+                if trust.excised_patch_ids.contains(pid) {
+                    return Err(format!("Cannot revert excised patch '{pid}'"));
+                }
+                set.insert(pid.clone());
+            }
+            set
+        }
+        RevertSelection::ChangeSet { change_set_id } => {
+            if cs_has_shredded_or_excised.contains(change_set_id) {
+                return Err(format!(
+                    "Cannot revert whole change set '{change_set_id}' with excised or shredded members"
+                ));
+            }
+            cs_member_ids
+                .get(change_set_id)
+                .ok_or_else(|| {
+                    format!(
+                        "Prepared revert audit evidence does not contain change set '{change_set_id}'"
+                    )
+                })?
+                .iter()
+                .cloned()
+                .collect()
+        }
     };
 
-    let selected_indices: Vec<usize> = flat_patches
+    let mut selected_indices: Vec<usize> = flat_patches
         .iter()
         .enumerate()
         .filter(|(_, ap)| expected_selected_ids.contains(&ap.patch.id))
@@ -2414,20 +2724,30 @@ fn validate_prepared_change_set_revert(
                 .into(),
         );
     }
+    selected_indices.sort_by_key(|&i| (flat_patches[i].log_idx, flat_patches[i].member_idx));
 
-    let touched: BTreeSet<&str> = selected_indices
-        .iter()
-        .flat_map(|&i| flat_patches[i].patch.mutates.iter().map(GraphOp::target_node_id))
-        .collect();
+    let mut touched_owned: BTreeSet<NodeId> = BTreeSet::new();
+    let mut earliest_selected_for_node: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut selected_patches_for_node: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    let mut selected_log_indices: BTreeSet<usize> = BTreeSet::new();
 
     for &sel_i in &selected_indices {
         let sel = &flat_patches[sel_i];
-        let sel_nodes: BTreeSet<&str> = sel
+        selected_log_indices.insert(sel.log_idx);
+        let sel_nodes: BTreeSet<NodeId> = sel
             .patch
             .mutates
             .iter()
-            .map(GraphOp::target_node_id)
+            .map(|op| op.target_node_id().to_owned())
             .collect();
+        for nid in &sel_nodes {
+            touched_owned.insert(nid.clone());
+            earliest_selected_for_node.entry(nid.clone()).or_insert(sel_i);
+            selected_patches_for_node
+                .entry(nid.clone())
+                .or_default()
+                .push(sel_i);
+        }
         for (other_i, other) in flat_patches.iter().enumerate() {
             if expected_selected_ids.contains(&other.patch.id) {
                 continue;
@@ -2448,14 +2768,14 @@ fn validate_prepared_change_set_revert(
         }
     }
 
-    if prepared.genesis_preimages.len() > touched.len()
+    if prepared.genesis_preimages.len() > touched_owned.len()
         || prepared.genesis_proofs.len() != prepared.genesis_preimages.len()
     {
         return Err("Prepared revert genesis preimage/proof evidence is inconsistent".into());
     }
-    let mut genesis_subset = SemanticGraph::new([]);
+    let mut replay_graph = SemanticGraph::new([]);
     for (node_id, node) in &prepared.genesis_preimages {
-        if !touched.contains(node_id.as_str()) || node.id != *node_id {
+        if !touched_owned.contains(node_id) || node.id != *node_id {
             return Err(format!(
                 "Prepared revert genesis preimage '{node_id}' is not a touched node"
             ));
@@ -2468,8 +2788,219 @@ fn validate_prepared_change_set_revert(
                 "Genesis Merkle inclusion proof failed for preimage node '{node_id}'"
             ));
         }
-        genesis_subset.upsert_node(node.clone());
+        replay_graph.upsert_node(node.clone());
     }
+
+    let mut graph_before_entry: BTreeMap<usize, SemanticGraph> = BTreeMap::new();
+    let mut witnesses_before_entry: BTreeMap<usize, BTreeMap<String, Witness>> = BTreeMap::new();
+    let mut registered_witnesses: BTreeMap<String, Witness> = BTreeMap::new();
+
+    for (entry_idx, patch_indices) in entry_patch_indices.iter().enumerate() {
+        if selected_log_indices.contains(&entry_idx) {
+            graph_before_entry.insert(entry_idx, replay_graph.clone());
+            witnesses_before_entry.insert(entry_idx, registered_witnesses.clone());
+        }
+        let mut filtered_batch: Vec<CausalPatch> = Vec::new();
+        for &p_idx in patch_indices {
+            let ap = &flat_patches[p_idx];
+            for rem in &ap.patch.removed_witnesses {
+                registered_witnesses.remove(rem);
+            }
+            for w in &ap.patch.witnesses {
+                registered_witnesses.insert(w.id.clone(), w.clone());
+            }
+            let filtered_ops: Vec<GraphOp> = ap
+                .patch
+                .mutates
+                .iter()
+                .filter(|op| touched_owned.contains(op.target_node_id()))
+                .cloned()
+                .collect();
+            if !filtered_ops.is_empty() {
+                let mut replay_patch = ap.patch.clone();
+                replay_patch.mutates = filtered_ops;
+                replay_patch.assumes.clear();
+                filtered_batch.push(replay_patch);
+            }
+        }
+        if !filtered_batch.is_empty() {
+            let applied = apply_patch_set(&replay_graph, &filtered_batch);
+            if !applied.structural_conflicts.is_empty()
+                || !applied.causal_conflicts.is_empty()
+                || !applied.superpositions.is_empty()
+            {
+                return Err(format!(
+                    "Failed deterministic preimage replay at audit entry {entry_idx}"
+                ));
+            }
+            replay_graph = applied.graph;
+        }
+    }
+    let current_graph = replay_graph;
+    let current_witnesses = registered_witnesses;
+
+    let mut parent_group: BTreeMap<usize, usize> = BTreeMap::new();
+    for &idx in &selected_indices {
+        parent_group.insert(idx, idx);
+    }
+    for group_indices in selected_patches_for_node.values() {
+        if group_indices.len() > 1 {
+            let first = group_indices[0];
+            for &other in &group_indices[1..] {
+                let ra = find_root(&mut parent_group, first);
+                let rb = find_root(&mut parent_group, other);
+                if ra != rb {
+                    parent_group.insert(rb, ra);
+                }
+            }
+        }
+    }
+    let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &idx in &selected_indices {
+        let r = find_root(&mut parent_group, idx);
+        grouped.entry(r).or_default().push(idx);
+    }
+
+    let mut expected_units: Vec<ExpectedInverseUnit> = Vec::with_capacity(grouped.len());
+    for (_root, mut group) in grouped {
+        group.sort_by_key(|&i| (flat_patches[i].log_idx, flat_patches[i].member_idx));
+        let mut expected_witnesses: Vec<Witness> = Vec::new();
+        let mut expected_removed_witnesses: Vec<String> = Vec::new();
+
+        let expected_ops = if group.len() == 1 {
+            let rec = &flat_patches[group[0]];
+            let before = graph_before_entry.get(&rec.log_idx).ok_or_else(|| {
+                format!(
+                    "Missing authenticated preimage snapshot for audit entry {}",
+                    rec.log_idx
+                )
+            })?;
+            let before_w = witnesses_before_entry.get(&rec.log_idx).ok_or_else(|| {
+                format!(
+                    "Missing authenticated witness snapshot for audit entry {}",
+                    rec.log_idx
+                )
+            })?;
+            for w in &rec.patch.witnesses {
+                if !before_w.contains_key(&w.id)
+                    && !protected_witness_ids.contains(&w.id)
+                    && current_witnesses.contains_key(&w.id)
+                {
+                    expected_removed_witnesses.push(w.id.clone());
+                }
+            }
+            for rem_id in &rec.patch.removed_witnesses {
+                let old_w = before_w.get(rem_id).ok_or_else(|| {
+                    format!(
+                        "Cannot prove preimage of removed witness '{rem_id}' from audit history"
+                    )
+                })?;
+                expected_witnesses.push(old_w.clone());
+            }
+            derive_expected_single_patch_ops(caller_signer, before, &rec.patch)?
+        } else {
+            let mut group_nodes = BTreeSet::new();
+            for &idx in &group {
+                for op in &flat_patches[idx].patch.mutates {
+                    group_nodes.insert(op.target_node_id().to_owned());
+                }
+            }
+            let mut net_ops = Vec::new();
+            for nid in &group_nodes {
+                let earliest_idx = earliest_selected_for_node[nid];
+                let earliest_rec = &flat_patches[earliest_idx];
+                let before_graph = graph_before_entry
+                    .get(&earliest_rec.log_idx)
+                    .ok_or_else(|| {
+                        format!(
+                            "Missing authenticated preimage snapshot for coalesced node '{nid}'"
+                        )
+                    })?;
+                let before_node = before_graph.get_node(nid);
+                let current_node = current_graph.get_node(nid);
+                let earliest_was_add = earliest_rec
+                    .patch
+                    .mutates
+                    .iter()
+                    .any(|op| matches!(op, GraphOp::AddNode { node } if node.id == *nid));
+                if before_node.is_none() && !earliest_was_add {
+                    return Err(format!(
+                        "Missing authenticated preimage for coalesced node '{nid}'"
+                    ));
+                }
+                net_ops.extend(derive_expected_net_node_ops(
+                    caller_signer,
+                    before_node,
+                    current_node,
+                    nid,
+                )?);
+            }
+            net_ops.sort_by_key(|(is_proj, _)| *is_proj);
+            for &idx in &group {
+                let rec = &flat_patches[idx];
+                let before_w = witnesses_before_entry.get(&rec.log_idx).ok_or_else(|| {
+                    format!(
+                        "Missing authenticated witness snapshot for audit entry {}",
+                        rec.log_idx
+                    )
+                })?;
+                for w in &rec.patch.witnesses {
+                    if !before_w.contains_key(&w.id)
+                        && !protected_witness_ids.contains(&w.id)
+                        && current_witnesses.contains_key(&w.id)
+                        && !expected_removed_witnesses.contains(&w.id)
+                    {
+                        expected_removed_witnesses.push(w.id.clone());
+                    }
+                }
+                for rem_id in &rec.patch.removed_witnesses {
+                    let old_w = before_w.get(rem_id).ok_or_else(|| {
+                        format!(
+                            "Cannot prove preimage of removed witness '{rem_id}' from audit history"
+                        )
+                    })?;
+                    if !expected_witnesses.iter().any(|ew| ew.id == old_w.id) {
+                        expected_witnesses.push(old_w.clone());
+                    }
+                }
+            }
+            net_ops
+        };
+
+        let primary = &flat_patches[group[0]];
+        let source_patch_ids: Vec<String> = group
+            .iter()
+            .map(|&idx| flat_patches[idx].patch.id.clone())
+            .collect();
+        let first_cs = primary.origin_cs.as_deref();
+        let same_origin_cs = if group
+            .iter()
+            .all(|&idx| flat_patches[idx].origin_cs.as_deref() == first_cs)
+        {
+            first_cs.map(str::to_owned)
+        } else {
+            None
+        };
+        expected_units.push(ExpectedInverseUnit {
+            source_patch_ids,
+            primary_patch_id: primary.patch.id.clone(),
+            primary_digest: primary.digest.clone(),
+            same_origin_cs,
+            expected_ops,
+            expected_witnesses,
+            expected_removed_witnesses,
+        });
+    }
+
+    if expected_units.is_empty() {
+        return Err("Revert selection produced zero expected inverse units".into());
+    }
+
+    let caller_actor = caller_signer.actor_id();
+    let v2_active = trust.format_activation.as_ref().is_some_and(|act| {
+        act.payload.min_write_protocol_version >= MIN_WRITE_PROTOCOL_VERSION_V2
+            && (entries.len() as u64) >= act.payload.activation_log_index
+    });
 
     if let Some(ref candidate) = prepared.prepared_change_set {
         if candidate.repository != expected_repo {
@@ -2481,6 +3012,12 @@ fn validate_prepared_change_set_revert(
         if candidate.authorization_context.target_track != prepared.target_track {
             return Err("Prepared change-set candidate targetTrack mismatch".into());
         }
+        if candidate.authorization_context.solve_mode != "immediate" {
+            return Err("Prepared change-set revert candidate must use solveMode='immediate'".into());
+        }
+        if candidate.goal_id.is_some() {
+            return Err("Prepared change-set revert candidate must not set goalId".into());
+        }
         if candidate
             .metadata
             .get(OPERATION_ID_METADATA_KEY)
@@ -2489,212 +3026,362 @@ fn validate_prepared_change_set_revert(
         {
             return Err("Prepared change-set candidate ket.operationId mismatch".into());
         }
-        let caller_actor = caller_signer.actor_id();
-        let mut covered_selected: BTreeSet<String> = BTreeSet::new();
+        if candidate
+            .metadata
+            .get(REVERT_SCOPE_METADATA_KEY)
+            .map(String::as_str)
+            != Some(selection.scope_kind())
+        {
+            return Err("Prepared change-set candidate ket.revertScope mismatch".into());
+        }
+        if let RevertSelection::ChangeSet { change_set_id } = selection {
+            if candidate
+                .metadata
+                .get(REVERT_ORIGIN_CHANGE_SET_METADATA_KEY)
+                .map(String::as_str)
+                != Some(change_set_id.as_str())
+            {
+                return Err(
+                    "Prepared change-set candidate ket.revertOriginChangeSet disagrees with requested change set"
+                        .into(),
+                );
+            }
+            let expected_root = cs_roots.get(change_set_id).map(String::as_str);
+            if candidate
+                .metadata
+                .get(REVERT_ORIGIN_ROOT_METADATA_KEY)
+                .map(String::as_str)
+                != expected_root
+            {
+                return Err(
+                    "Prepared change-set candidate ket.revertOriginRoot disagrees with origin change set"
+                        .into(),
+                );
+            }
+        }
+        candidate
+            .candidate_binding
+            .verify_self()
+            .map_err(|e| format!("Prepared change-set candidateBinding invalid: {e}"))?;
+        let mut computed_digests: Vec<String> = Vec::with_capacity(candidate.members.len());
+        let mut computed_leaves: Vec<[u8; 64]> = Vec::with_capacity(candidate.members.len());
+        for (idx, member) in candidate.members.iter().enumerate() {
+            let digest_bytes = member_patch_digest(member)
+                .map_err(|e| format!("Prepared change-set member digest failed: {e}"))?;
+            computed_digests.push(hex::encode(digest_bytes));
+            computed_leaves.push(merkle_leaf_hash(
+                u32::try_from(idx).map_err(|_| "Member index overflow".to_owned())?,
+                &member.patch_id,
+                &digest_bytes,
+            ));
+        }
+        let computed_root = hex::encode(
+            merkle_root(&computed_leaves)
+                .map_err(|e| format!("Prepared change-set membersRoot computation failed: {e}"))?,
+        );
+        let expected_binding = CandidateContentBinding::compute(
+            expected_repo.workspace_id,
+            prepared.frontier.clone(),
+            prepared.target_track.clone(),
+            caller_actor.to_owned(),
+            computed_root,
+            computed_digests,
+        )
+        .map_err(|e| format!("Prepared change-set candidateBinding compute failed: {e}"))?;
+        if candidate.candidate_binding != expected_binding {
+            return Err(
+                "Prepared change-set candidateBinding does not match member payloads".into(),
+            );
+        }
+
+        let expected_header_parents: Vec<String> = expected_selected_ids.iter().cloned().collect();
+        let mut header_parent_seen: BTreeSet<&str> = BTreeSet::new();
+        for hp in &candidate.parents {
+            if !header_parent_seen.insert(hp.as_str()) {
+                return Err(format!(
+                    "Prepared change-set candidate contains duplicate header parent '{hp}'"
+                ));
+            }
+        }
+        let actual_header_parents: Vec<String> = header_parent_seen
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        if actual_header_parents != expected_header_parents {
+            return Err(
+                "Prepared change-set candidate header parents do not match exact selected patch IDs"
+                    .into(),
+            );
+        }
+
+        if candidate.members.len() != expected_units.len() {
+            return Err(format!(
+                "Prepared change-set member count {} does not match expected inverse unit count {}",
+                candidate.members.len(),
+                expected_units.len()
+            ));
+        }
+
+        let mut expected_by_primary: BTreeMap<&str, &ExpectedInverseUnit> = BTreeMap::new();
+        for unit in &expected_units {
+            if expected_by_primary
+                .insert(unit.primary_patch_id.as_str(), unit)
+                .is_some()
+            {
+                return Err("Internal duplicate primary patch ID in expected inverse units".into());
+            }
+        }
+
+        let mut matched_primaries: BTreeSet<String> = BTreeSet::new();
+        let mut covered_parents: BTreeSet<String> = BTreeSet::new();
+        let mut seen_member_ids: BTreeSet<&str> = BTreeSet::new();
+
         for member in &candidate.members {
+            if !seen_member_ids.insert(member.patch_id.as_str()) {
+                return Err(format!(
+                    "Prepared change-set contains duplicate inverse member patchId '{}'",
+                    member.patch_id
+                ));
+            }
             if member.author != caller_actor {
                 return Err(format!(
                     "Prepared inverse member '{}' author '{}' != caller '{caller_actor}'",
                     member.patch_id, member.author
                 ));
             }
+            if let Some(ref principal) = member.principal {
+                if principal.actor_id != caller_actor || principal.session_id.is_some() {
+                    return Err(format!(
+                        "Prepared inverse member '{}' principal does not match caller identity",
+                        member.patch_id
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "Prepared inverse member '{}' is missing principal",
+                    member.patch_id
+                ));
+            }
             if member.base_frontier != prepared.frontier {
                 return Err("Prepared inverse member baseFrontier mismatch".into());
             }
+            if member.goal_id.is_some()
+                || !member.assumes.is_empty()
+                || !member.read_deps.is_empty()
+                || member.co_signed
+            {
+                return Err(format!(
+                    "Prepared inverse member '{}' contains unexpected goalId, assumes, readDeps, or coSigned",
+                    member.patch_id
+                ));
+            }
+
             let revert_of = member
                 .metadata
                 .get(REVERT_OF_METADATA_KEY)
                 .ok_or("Prepared inverse member missing ket.revertOf metadata")?;
-            let orig = flat_patches
-                .iter()
-                .find(|ap| &ap.patch.id == revert_of)
-                .ok_or_else(|| format!("Prepared inverse member targets unknown patch '{revert_of}'"))?;
-            if !expected_selected_ids.contains(revert_of) {
+            let unit = expected_by_primary.get(revert_of.as_str()).copied().ok_or_else(|| {
+                if expected_selected_ids.contains(revert_of) {
+                    format!(
+                        "Prepared inverse member '{}' targets non-primary coalesced patch '{revert_of}' instead of canonical unit primary",
+                        member.patch_id
+                    )
+                } else {
+                    format!(
+                        "Prepared inverse member silently widened scope to unselected patch '{revert_of}'"
+                    )
+                }
+            })?;
+            if !matched_primaries.insert(revert_of.clone()) {
                 return Err(format!(
-                    "Prepared inverse member silently widened scope to unselected patch '{revert_of}'"
+                    "Prepared change-set contains duplicate inverse member for '{revert_of}'"
                 ));
             }
+
+            let mut expected_meta_len = 2usize;
             if member
                 .metadata
                 .get(REVERT_DIGEST_METADATA_KEY)
                 .map(String::as_str)
-                != Some(orig.digest.as_str())
+                != Some(unit.primary_digest.as_str())
             {
                 return Err(format!(
                     "Prepared inverse member '{}' ket.revertDigest disagrees with authenticated audit entry",
                     member.patch_id
                 ));
             }
-            if let Some(ref origin_cs) = orig.origin_cs {
-                if member
-                    .metadata
-                    .get(REVERT_ORIGIN_CHANGE_SET_METADATA_KEY)
-                    .map(String::as_str)
-                    != Some(origin_cs.as_str())
-                {
+            match &unit.same_origin_cs {
+                Some(origin_cs) => {
+                    expected_meta_len += 1;
+                    if member
+                        .metadata
+                        .get(REVERT_ORIGIN_CHANGE_SET_METADATA_KEY)
+                        .map(String::as_str)
+                        != Some(origin_cs.as_str())
+                    {
+                        return Err(format!(
+                            "Prepared inverse member '{}' ket.revertOriginChangeSet disagrees with origin change set",
+                            member.patch_id
+                        ));
+                    }
+                }
+                None => {
+                    if member
+                        .metadata
+                        .contains_key(REVERT_ORIGIN_CHANGE_SET_METADATA_KEY)
+                    {
+                        return Err(format!(
+                            "Prepared inverse member '{}' carries unexpected ket.revertOriginChangeSet for cross-change-set or v1 unit",
+                            member.patch_id
+                        ));
+                    }
+                }
+            }
+            if member.metadata.len() != expected_meta_len {
+                return Err(format!(
+                    "Prepared inverse member '{}' carries unexpected extra metadata keys",
+                    member.patch_id
+                ));
+            }
+
+            let mut member_parent_seen: BTreeSet<&str> = BTreeSet::new();
+            for p in &member.parents {
+                if !member_parent_seen.insert(p.as_str()) {
                     return Err(format!(
-                        "Prepared inverse member '{}' ket.revertOriginChangeSet disagrees with origin change set",
+                        "Prepared inverse member '{}' contains duplicate parent '{p}'",
                         member.patch_id
                     ));
                 }
-            }
-            for parent_id in &member.parents {
-                if expected_selected_ids.contains(parent_id) {
-                    covered_selected.insert(parent_id.clone());
+                if !covered_parents.insert(p.clone()) {
+                    return Err(format!(
+                        "Prepared change-set assigns parent '{p}' to multiple inverse members"
+                    ));
                 }
             }
-            covered_selected.insert(revert_of.clone());
+            if member.parents != unit.source_patch_ids {
+                return Err(format!(
+                    "Prepared inverse member '{}' parents {:?} do not match exact expected source patches {:?}",
+                    member.patch_id, member.parents, unit.source_patch_ids
+                ));
+            }
 
-            let mut before_graph = genesis_subset.clone();
-            for ap in flat_patches.iter().filter(|ap| ap.log_idx < orig.log_idx) {
-                let filtered: Vec<GraphOp> = ap
-                    .patch
-                    .mutates
-                    .iter()
-                    .filter(|op| touched.contains(op.target_node_id()))
-                    .cloned()
-                    .collect();
-                if filtered.is_empty() {
-                    continue;
-                }
-                let mut replay_patch = ap.patch.clone();
-                replay_patch.mutates = filtered;
-                replay_patch.assumes.clear();
-                let applied = apply_patch_set(&before_graph, std::slice::from_ref(&replay_patch));
-                if !applied.structural_conflicts.is_empty()
-                    || !applied.causal_conflicts.is_empty()
-                    || !applied.superpositions.is_empty()
-                {
-                    return Err(format!(
-                        "Failed deterministic preimage replay at patch '{}'",
-                        ap.patch.id
-                    ));
-                }
-                before_graph = applied.graph;
-            }
-            if member.parents.len() == 1 && member.parents[0] == orig.patch.id {
-                let mut expected_ops: Vec<(bool, ExpectedInverseOp)> =
-                    Vec::with_capacity(orig.patch.mutates.len());
-                for orig_op in orig.patch.mutates.iter().rev() {
-                    let node_id = orig_op.target_node_id();
-                    match orig_op {
-                        GraphOp::AddNode { node } => {
-                            validate_caller_module_scope(caller_signer, &node.module)?;
-                            expected_ops.push((
-                                false,
-                                ExpectedInverseOp::Exact(Box::new(GraphOp::RemoveNode {
-                                    node_id: node.id.clone(),
-                                })),
-                            ));
-                        }
-                        other_orig => {
-                            let old = before_graph.get_node(node_id).ok_or_else(|| {
-                                format!("Missing authenticated preimage for '{node_id}'")
-                            })?;
-                            validate_caller_module_scope(caller_signer, &old.module)?;
-                            match other_orig {
-                                GraphOp::RemoveNode { .. } => expected_ops.push((
-                                    false,
-                                    ExpectedInverseOp::RestoreNode(Box::new(old.clone())),
-                                )),
-                                GraphOp::RenameSymbol { .. } => expected_ops.push((
-                                    false,
-                                    ExpectedInverseOp::Exact(Box::new(GraphOp::RenameSymbol {
-                                        node_id: node_id.to_owned(),
-                                        new_name: old.name.clone(),
-                                    })),
-                                )),
-                                GraphOp::SetProjection { .. } => expected_ops.push((
-                                    true,
-                                    ExpectedInverseOp::Exact(Box::new(GraphOp::SetProjection {
-                                        node_id: node_id.to_owned(),
-                                        projection: old.projection(),
-                                    })),
-                                )),
-                                GraphOp::MoveNode { .. } => expected_ops.push((
-                                    false,
-                                    ExpectedInverseOp::Exact(Box::new(GraphOp::MoveNode {
-                                        node_id: node_id.to_owned(),
-                                        target_module: old.module.to_string(),
-                                        target_file_path: old.file_path.as_deref().map(str::to_owned),
-                                    })),
-                                )),
-                                GraphOp::MutateBody { .. } => expected_ops.push((
-                                    false,
-                                    ExpectedInverseOp::Exact(Box::new(GraphOp::MutateBody {
-                                        node_id: node_id.to_owned(),
-                                        new_body: old.body.clone(),
-                                        new_edges: old.edges.clone(),
-                                        new_symbol_spans: old
-                                            .is_span_indexed()
-                                            .then(|| old.symbol_spans.clone()),
-                                        new_blob_ref: old.blob_ref.as_deref().cloned(),
-                                    })),
-                                )),
-                                GraphOp::ChangeContract { .. }
-                                | GraphOp::ResolveSuperposition { .. } => expected_ops.push((
-                                    false,
-                                    ExpectedInverseOp::Exact(Box::new(GraphOp::ChangeContract {
-                                        node_id: node_id.to_owned(),
-                                        new_contract: old.contract.clone(),
-                                        new_body: old.body.clone(),
-                                        new_edges: old.edges.clone(),
-                                        new_symbol_spans: old
-                                            .is_span_indexed()
-                                            .then(|| old.symbol_spans.clone()),
-                                        new_blob_ref: old.blob_ref.as_deref().cloned(),
-                                    })),
-                                )),
-                                GraphOp::AddNode { .. } => unreachable!(),
-                            }
-                        }
-                    }
-                }
-                expected_ops.sort_by_key(|(is_proj, _)| *is_proj);
-                if member.mutates.len() != expected_ops.len() {
-                    return Err(format!(
-                        "Prepared inverse member '{}' operation count {} != expected {}",
-                        member.patch_id,
-                        member.mutates.len(),
-                        expected_ops.len()
-                    ));
-                }
-                for ((_, expected), actual_op) in expected_ops.iter().zip(member.mutates.iter()) {
-                    match expected {
-                        ExpectedInverseOp::Exact(exp) => {
-                            if actual_op != exp.as_ref() {
-                                return Err(format!(
-                                    "Prepared revert op for '{}' differs from authenticated preimage",
-                                    exp.target_node_id()
-                                ));
-                            }
-                        }
-                        ExpectedInverseOp::RestoreNode(old) => {
-                            let GraphOp::AddNode { node: restored } = actual_op else {
-                                return Err(format!(
-                                    "Prepared revert op for RemoveNode '{}' must be AddNode",
-                                    old.id
-                                ));
-                            };
-                            let mut normalized = restored.clone();
-                            normalized.id.clone_from(&old.id);
-                            if normalized != **old {
-                                return Err(format!(
-                                    "Prepared restored node for '{}' differs from authenticated preimage",
-                                    old.id
-                                ));
-                            }
-                        }
-                    }
-                }
+            verify_ops_match_expected(
+                &format!("member '{}'", member.patch_id),
+                &unit.expected_ops,
+                &member.mutates,
+            )?;
+
+            if member.witnesses != unit.expected_witnesses
+                || member.removed_witnesses != unit.expected_removed_witnesses
+            {
+                return Err(format!(
+                    "Prepared inverse member '{}' witnesses do not match authenticated history",
+                    member.patch_id
+                ));
             }
         }
-        if covered_selected != expected_selected_ids {
+
+        if matched_primaries.len() != expected_units.len()
+            || covered_parents != expected_selected_ids
+        {
             return Err(
                 "Prepared change-set inverse members do not cover exact requested revert selection"
                     .into(),
             );
         }
+
+        return Ok(());
+    }
+
+    if v2_active {
+        return Err(
+            "Prepared revert omitted preparedChangeSet on an activated ket-change-set-v1 store (protocol downgrade forbidden)"
+                .into(),
+        );
+    }
+
+    let v1_patches = prepared
+        .prepared_v1_patches
+        .as_deref()
+        .unwrap_or_else(|| std::slice::from_ref(&prepared.unsigned_patch));
+    if v1_patches.len() != 1 {
+        return Err(format!(
+            "Prepared v1 revert must contain exactly 1 atomic inverse patch (got {})",
+            v1_patches.len()
+        ));
+    }
+    let inv = &v1_patches[0];
+    if inv.author != caller_actor {
+        return Err(format!(
+            "Prepared v1 revert patch author '{}' does not match caller '{caller_actor}'",
+            inv.author
+        ));
+    }
+    if inv.base_frontier != prepared.frontier {
+        return Err(format!(
+            "Prepared v1 revert baseFrontier '{}' does not match prepared frontier '{}'",
+            inv.base_frontier, prepared.frontier
+        ));
+    }
+    let mut inv_parent_seen: BTreeSet<&str> = BTreeSet::new();
+    if inv.parents.is_empty()
+        || !inv.parents.iter().all(|p| {
+            inv_parent_seen.insert(p.as_str()) && valid_active_patch_ids.contains(p.as_str())
+        })
+    {
+        return Err(
+            "Prepared v1 revert parents contain duplicates or unauthenticated patch IDs".into(),
+        );
+    }
+    if inv.metadata.len() != 1
+        || inv
+            .metadata
+            .get(OPERATION_ID_METADATA_KEY)
+            .map(String::as_str)
+            != Some(op_id)
+    {
+        return Err("Prepared v1 revert patch metadata does not match bound operationId".into());
+    }
+    if inv.goal_id.is_some()
+        || !inv.assumes.is_empty()
+        || !inv.read_deps.is_empty()
+        || inv.signature.is_some()
+        || inv.co_signed
+    {
+        return Err(
+            "Prepared v1 revert patch contains unexpected goalId, assumes, readDeps, signature, or coSigned"
+                .into(),
+        );
+    }
+    if let Some(ref principal) = inv.principal {
+        if principal.actor_id != caller_actor || principal.session_id.is_some() {
+            return Err("Prepared v1 revert principal does not match caller identity".into());
+        }
+    } else {
+        return Err("Prepared v1 revert patch is missing principal".into());
+    }
+    let _ = validate_landing_authorization(
+        inv,
+        expected_workspace_id,
+        Some(&prepared.target_track),
+        caller_signer,
+    )?;
+
+    let mut combined_expected_ops: Vec<(bool, ExpectedInverseOp)> = Vec::new();
+    let mut combined_expected_witnesses: Vec<Witness> = Vec::new();
+    let mut combined_expected_removed_witnesses: Vec<String> = Vec::new();
+    for unit in expected_units {
+        combined_expected_ops.extend(unit.expected_ops);
+        combined_expected_witnesses.extend(unit.expected_witnesses);
+        combined_expected_removed_witnesses.extend(unit.expected_removed_witnesses);
+    }
+    combined_expected_ops.sort_by_key(|(is_proj, _)| *is_proj);
+
+    verify_ops_match_expected("v1 patch", &combined_expected_ops, &inv.mutates)?;
+    if inv.witnesses != combined_expected_witnesses
+        || inv.removed_witnesses != combined_expected_removed_witnesses
+    {
+        return Err("Prepared v1 revert witnesses do not match authenticated history".into());
     }
 
     Ok(())
@@ -5754,7 +6441,7 @@ mod tests {
         )
         .is_err());
 
-        let mut wrong_digest = valid;
+        let mut wrong_digest = valid.clone();
         if let Some(ref mut cand) = wrong_digest.prepared_change_set {
             cand.members[0]
                 .metadata
@@ -5767,6 +6454,757 @@ mod tests {
             &caller,
             op_id,
             &wrong_digest,
+            &trust,
+        )
+        .is_err());
+
+        let mut forged_parent_and_body = valid.clone();
+        if let Some(ref mut cand) = forged_parent_and_body.prepared_change_set {
+            cand.members[0].parents.push("p_v2_beta".into());
+            if let GraphOp::MutateBody { new_body, .. } = &mut cand.members[0].mutates[0] {
+                *new_body = "def alpha():\n    return 666\n".into();
+            }
+        }
+        assert!(
+            validate_prepared_change_set_revert(
+                &selection,
+                &store.workspace_id,
+                None,
+                &caller,
+                op_id,
+                &forged_parent_and_body,
+                &trust,
+            )
+            .is_err(),
+            "untrusted extra parent must never bypass operation validation"
+        );
+
+        let mut dup_parent = valid.clone();
+        if let Some(ref mut cand) = dup_parent.prepared_change_set {
+            cand.members[0].parents.push("p_v2_alpha".into());
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &dup_parent,
+            &trust,
+        )
+        .is_err());
+
+        let mut missing_parent = valid.clone();
+        if let Some(ref mut cand) = missing_parent.prepared_change_set {
+            cand.members[0].parents.clear();
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &missing_parent,
+            &trust,
+        )
+        .is_err());
+
+        let mut dup_header_parent = valid.clone();
+        if let Some(ref mut cand) = dup_header_parent.prepared_change_set {
+            cand.parents.push("p_v2_alpha".into());
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &dup_header_parent,
+            &trust,
+        )
+        .is_err());
+
+        let mut extra_op = valid.clone();
+        if let Some(ref mut cand) = extra_op.prepared_change_set {
+            let dup = cand.members[0].mutates[0].clone();
+            cand.members[0].mutates.push(dup);
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &extra_op,
+            &trust,
+        )
+        .is_err());
+
+        let mut missing_op = valid.clone();
+        if let Some(ref mut cand) = missing_op.prepared_change_set {
+            cand.members[0].mutates.clear();
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &missing_op,
+            &trust,
+        )
+        .is_err());
+
+        let mut unprovable_missing_preimage = valid.clone();
+        unprovable_missing_preimage.genesis_preimages.clear();
+        unprovable_missing_preimage.genesis_proofs.clear();
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &unprovable_missing_preimage,
+            &trust,
+        )
+        .is_err());
+
+        let mut extra_meta = valid.clone();
+        if let Some(ref mut cand) = extra_meta.prepared_change_set {
+            cand.members[0]
+                .metadata
+                .insert("ket.extraSneaky".into(), "1".into());
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &extra_meta,
+            &trust,
+        )
+        .is_err());
+
+        let mut downgraded_v1 = valid;
+        downgraded_v1.prepared_change_set = None;
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &downgraded_v1,
+            &trust,
+        )
+        .is_err());
+
+        drop(server);
+    }
+
+    #[test]
+    fn v2_revert_coalesced_same_node_and_same_entry_validate_and_reject_tamper() {
+        use ket_crypto::change_set::{
+            sign_change_set, sign_format_activation, ApplicationConstraints, AuthorizationContext,
+            ChangeSetBuildParams, ChangeSetWriteGate, FormatActivationPayload, MemberPatchPayload,
+            MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
+        };
+        use ket_daemon::{ChangeSetPublicationOptions, KetWorkspaceServer, McpProfile};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("service-state");
+        fs::create_dir_all(&repo_dir).expect("mkdir");
+        fs::write(repo_dir.join("a.py"), "def alpha():\n    return 1\n").expect("write a");
+        fs::write(repo_dir.join("b.py"), "def beta():\n    return 2\n").expect("write b");
+
+        let mut ws = KetWorkspaceServer::new(&repo_dir, None, McpProfile::Full).expect("ws");
+        let alice = ket_crypto::ActorKeyPair::generate("alice").expect("alice");
+        ws.keys.register_public_key("alice", &alice.public_key_b64);
+        ws.policies
+            .insert("alice".into(), ket_crypto::CapabilityPolicy::operator_full());
+        ws.human_actors.insert("alice".into());
+        ws.persist_all().expect("persist");
+
+        let act = sign_format_activation(
+            &alice,
+            FormatActivationPayload {
+                activation_log_index: 0,
+                authorized_by: "alice".into(),
+                min_write_protocol_version: MIN_WRITE_PROTOCOL_VERSION_V2,
+                prev_tip_hash_sha512: ws.audit_tip_hash(),
+                protocol_version: PROTOCOL_VERSION,
+                repository_workspace_id: ws.workspace_id(),
+                timestamp: 1_767_225_600,
+            },
+        )
+        .expect("sign act");
+        ws.activate_change_set_format_with_gate(
+            ChangeSetWriteGate::with_writes_enabled(true),
+            act,
+            Some(1_767_225_600),
+        )
+        .expect("activate");
+
+        let alpha_id = ws.repo.graph.find_by_name("alpha")[0].id.clone();
+        let beta_id = ws.repo.graph.find_by_name("beta")[0].id.clone();
+        let principal = Some(ket_core::Principal {
+            actor_id: "alice".into(),
+            actor_type: ActorType::Human,
+            delegated_by: "alice".into(),
+            session_id: None,
+        });
+        let empty_certs = BTreeMap::new();
+        let pub_opts = ChangeSetPublicationOptions::new(&empty_certs);
+
+        let same_entry_m0 = MemberPatchPayload {
+            assumes: vec![],
+            author: "alice".into(),
+            base_frontier: "F0".into(),
+            co_signed: false,
+            goal_id: None,
+            intent: "rename beta".into(),
+            metadata: BTreeMap::new(),
+            mutates: vec![GraphOp::RenameSymbol {
+                node_id: beta_id.clone(),
+                new_name: "beta_renamed".into(),
+            }],
+            parents: vec![],
+            patch_id: "p_same_beta_rename".into(),
+            principal: principal.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            read_deps: vec![beta_id.clone()],
+            removed_witnesses: vec![],
+            witnesses: vec![],
+        };
+        let same_entry_m1 = MemberPatchPayload {
+            assumes: vec![],
+            author: "alice".into(),
+            base_frontier: "F0".into(),
+            co_signed: false,
+            goal_id: None,
+            intent: "mutate beta body".into(),
+            metadata: BTreeMap::new(),
+            mutates: vec![GraphOp::MutateBody {
+                node_id: beta_id.clone(),
+                new_body: "def beta_renamed():\n    return 22\n".into(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            parents: vec![],
+            patch_id: "p_same_beta_body".into(),
+            principal: principal.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            read_deps: vec![beta_id],
+            removed_witnesses: vec![],
+            witnesses: vec![],
+        };
+        let cs_same = sign_change_set(
+            &alice,
+            &ChangeSetBuildParams {
+                repository: ws.repository_binding().expect("repo"),
+                author: "alice".into(),
+                principal: principal.clone(),
+                base_frontier: "F0".into(),
+                parents: vec![],
+                intent: "same-entry rename and body edit".into(),
+                goal_id: None,
+                metadata: BTreeMap::new(),
+                authorization_context: AuthorizationContext {
+                    cert_digest_sha256: None,
+                    cert_id: None,
+                    policy_context_digest_sha512: None,
+                    solve_mode: "immediate".into(),
+                    target_track: ws.default_landing_track(),
+                },
+                application_constraints: ApplicationConstraints::atomic_default(false),
+            },
+            vec![same_entry_m0, same_entry_m1],
+        )
+        .expect("sign cs_same");
+        ws.land_signed_change_set_for_publication(&cs_same, &pub_opts)
+            .expect("land cs_same");
+
+        let cs_a1 = sign_change_set(
+            &alice,
+            &ChangeSetBuildParams {
+                repository: ws.repository_binding().expect("repo"),
+                author: "alice".into(),
+                principal: principal.clone(),
+                base_frontier: "F1".into(),
+                parents: vec![],
+                intent: "alpha step 1".into(),
+                goal_id: None,
+                metadata: BTreeMap::new(),
+                authorization_context: AuthorizationContext {
+                    cert_digest_sha256: None,
+                    cert_id: None,
+                    policy_context_digest_sha512: None,
+                    solve_mode: "immediate".into(),
+                    target_track: ws.default_landing_track(),
+                },
+                application_constraints: ApplicationConstraints::atomic_default(false),
+            },
+            vec![MemberPatchPayload {
+                assumes: vec![],
+                author: "alice".into(),
+                base_frontier: "F1".into(),
+                co_signed: false,
+                goal_id: None,
+                intent: "alpha 10".into(),
+                metadata: BTreeMap::new(),
+                mutates: vec![GraphOp::MutateBody {
+                    node_id: alpha_id.clone(),
+                    new_body: "def alpha():\n    return 10\n".into(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                }],
+                parents: vec![],
+                patch_id: "p_coal_a1".into(),
+                principal: principal.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                read_deps: vec![alpha_id.clone()],
+                removed_witnesses: vec![],
+                witnesses: vec![],
+            }],
+        )
+        .expect("sign cs_a1");
+        ws.land_signed_change_set_for_publication(&cs_a1, &pub_opts)
+            .expect("land cs_a1");
+
+        let cs_a2 = sign_change_set(
+            &alice,
+            &ChangeSetBuildParams {
+                repository: ws.repository_binding().expect("repo"),
+                author: "alice".into(),
+                principal: principal.clone(),
+                base_frontier: "F2".into(),
+                parents: vec!["p_coal_a1".into()],
+                intent: "alpha step 2".into(),
+                goal_id: None,
+                metadata: BTreeMap::new(),
+                authorization_context: AuthorizationContext {
+                    cert_digest_sha256: None,
+                    cert_id: None,
+                    policy_context_digest_sha512: None,
+                    solve_mode: "immediate".into(),
+                    target_track: ws.default_landing_track(),
+                },
+                application_constraints: ApplicationConstraints::atomic_default(false),
+            },
+            vec![MemberPatchPayload {
+                assumes: vec![],
+                author: "alice".into(),
+                base_frontier: "F2".into(),
+                co_signed: false,
+                goal_id: None,
+                intent: "alpha 20".into(),
+                metadata: BTreeMap::new(),
+                mutates: vec![GraphOp::MutateBody {
+                    node_id: alpha_id.clone(),
+                    new_body: "def alpha():\n    return 20\n".into(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                }],
+                parents: vec!["p_coal_a1".into()],
+                patch_id: "p_coal_a2".into(),
+                principal,
+                protocol_version: PROTOCOL_VERSION,
+                read_deps: vec![alpha_id],
+                removed_witnesses: vec![],
+                witnesses: vec![],
+            }],
+        )
+        .expect("sign cs_a2");
+        ws.land_signed_change_set_for_publication(&cs_a2, &pub_opts)
+            .expect("land cs_a2");
+        drop(ws);
+
+        let store =
+            ket_daemon::user_service::resolve_local_store_identity(&repo_dir).expect("store id");
+        let caller = CallerSigner::Human(alice);
+        let server =
+            UserServiceServer::start(UserServiceConfig::new(state_dir.clone())).expect("server");
+        let client = connect_test_service(&state_dir, caller.actor_id());
+        let clock = SystemClock::new();
+        let trust = load_store_trust_anchor(&store.canonical_store_root).expect("trust");
+
+        let cross_entry_sel = RevertSelection::Patches {
+            patch_ids: vec!["p_coal_a1".into(), "p_coal_a2".into()],
+        };
+        let cross_op = "rev_coal_cross_1";
+        let cross_prep = client
+            .prepare_revert(
+                &store,
+                &caller,
+                &RevertPrepareRequest {
+                    patch_id: String::new(),
+                    actor_id: "alice".into(),
+                    operation_id: Some(cross_op.into()),
+                    selection: Some(cross_entry_sel.clone()),
+                    target_track: None,
+                    intent: None,
+                    expected_preview_id: None,
+                    expected_frontier: None,
+                    expected_log_tip: None,
+                },
+                &clock,
+            )
+            .expect("prepare cross-entry coalesced revert");
+        validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op,
+            &cross_prep,
+            &trust,
+        )
+        .expect("legitimate cross-entry coalesced revert must validate");
+
+        let mut cross_tampered_op = cross_prep.clone();
+        if let Some(ref mut cand) = cross_tampered_op.prepared_change_set {
+            if let GraphOp::MutateBody { new_body, .. } = &mut cand.members[0].mutates[0] {
+                *new_body = "def alpha():\n    return 999\n".into();
+            }
+        }
+        assert!(validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op,
+            &cross_tampered_op,
+            &trust,
+        )
+        .is_err());
+
+        let mut cross_missing_parent = cross_prep.clone();
+        if let Some(ref mut cand) = cross_missing_parent.prepared_change_set {
+            cand.members[0].parents.pop();
+        }
+        assert!(validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op,
+            &cross_missing_parent,
+            &trust,
+        )
+        .is_err());
+
+        let mut cross_reordered_parents = cross_prep.clone();
+        if let Some(ref mut cand) = cross_reordered_parents.prepared_change_set {
+            cand.members[0].parents.reverse();
+        }
+        assert!(validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op,
+            &cross_reordered_parents,
+            &trust,
+        )
+        .is_err());
+
+        let mut cross_forged_origin_cs = cross_prep;
+        if let Some(ref mut cand) = cross_forged_origin_cs.prepared_change_set {
+            cand.members[0].metadata.insert(
+                REVERT_ORIGIN_CHANGE_SET_METADATA_KEY.into(),
+                cs_a1.envelope.change_set_id,
+            );
+        }
+        assert!(validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op,
+            &cross_forged_origin_cs,
+            &trust,
+        )
+        .is_err());
+
+        let same_entry_sel = RevertSelection::ChangeSet {
+            change_set_id: cs_same.envelope.change_set_id,
+        };
+        let same_op = "rev_coal_same_entry_1";
+        let same_prep = client
+            .prepare_revert(
+                &store,
+                &caller,
+                &RevertPrepareRequest {
+                    patch_id: String::new(),
+                    actor_id: "alice".into(),
+                    operation_id: Some(same_op.into()),
+                    selection: Some(same_entry_sel.clone()),
+                    target_track: None,
+                    intent: None,
+                    expected_preview_id: None,
+                    expected_frontier: None,
+                    expected_log_tip: None,
+                },
+                &clock,
+            )
+            .expect("prepare same-entry coalesced revert");
+        validate_prepared_change_set_revert(
+            &same_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            same_op,
+            &same_prep,
+            &trust,
+        )
+        .expect("legitimate same-entry coalesced revert must validate");
+
+        let mut same_dropped_rename = same_prep.clone();
+        if let Some(ref mut cand) = same_dropped_rename.prepared_change_set {
+            cand.members[0]
+                .mutates
+                .retain(|op| !matches!(op, GraphOp::RenameSymbol { .. }));
+        }
+        assert!(validate_prepared_change_set_revert(
+            &same_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            same_op,
+            &same_dropped_rename,
+            &trust,
+        )
+        .is_err());
+
+        let mut same_missing_origin_cs = same_prep.clone();
+        if let Some(ref mut cand) = same_missing_origin_cs.prepared_change_set {
+            cand.members[0]
+                .metadata
+                .remove(REVERT_ORIGIN_CHANGE_SET_METADATA_KEY);
+        }
+        assert!(validate_prepared_change_set_revert(
+            &same_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            same_op,
+            &same_missing_origin_cs,
+            &trust,
+        )
+        .is_err());
+
+        let (alice_key, _) = caller_key_and_cert_json(&caller).expect("alice key");
+        let client_signer = ClientChangeSetSigner::from_key(alice_key).expect("client signer");
+        let same_cand = same_prep
+            .prepared_change_set
+            .expect("same-entry prepared change set");
+        let same_intended: Vec<IntendedMemberOperation> = same_cand
+            .members
+            .iter()
+            .map(|m| IntendedMemberOperation::from_causal_patch(&m.to_causal_patch()))
+            .collect();
+        let (same_signed, _) = client_signer
+            .review_and_sign_candidate(
+                &same_cand.repository,
+                &same_cand.authorization_context.target_track,
+                &same_intended,
+                &same_cand,
+                1_767_225_700,
+            )
+            .expect("sign same-entry coalesced revert");
+        let same_outcome = client
+            .submit_revert(
+                &store,
+                &caller,
+                Some(same_op.into()),
+                &RevertSubmitRequest {
+                    selection: same_entry_sel,
+                    target_track: same_prep.target_track,
+                    expected_preview_id: None,
+                    expected_frontier: same_prep.frontier,
+                    expected_log_tip: trust.log_tip,
+                    signed_change_set: Some(same_signed),
+                    signed_v1_patches: Vec::new(),
+                    cosigner_certs: BTreeMap::new(),
+                },
+                &clock,
+            )
+            .expect("submit same-entry coalesced revert");
+        assert_eq!(same_outcome.frontier, "F4");
+
+        let trust_f4 = load_store_trust_anchor(&store.canonical_store_root).expect("trust f4");
+        let cross_op2 = "rev_coal_cross_exec_2";
+        let cross_prep2 = client
+            .prepare_revert(
+                &store,
+                &caller,
+                &RevertPrepareRequest {
+                    patch_id: String::new(),
+                    actor_id: "alice".into(),
+                    operation_id: Some(cross_op2.into()),
+                    selection: Some(cross_entry_sel.clone()),
+                    target_track: None,
+                    intent: None,
+                    expected_preview_id: None,
+                    expected_frontier: None,
+                    expected_log_tip: None,
+                },
+                &clock,
+            )
+            .expect("prepare cross-entry coalesced at F4");
+        validate_prepared_change_set_revert(
+            &cross_entry_sel,
+            &store.workspace_id,
+            None,
+            &caller,
+            cross_op2,
+            &cross_prep2,
+            &trust_f4,
+        )
+        .expect("cross-entry coalesced at F4 must validate");
+        let cross_cand = cross_prep2
+            .prepared_change_set
+            .expect("cross-entry candidate");
+        let cross_intended: Vec<IntendedMemberOperation> = cross_cand
+            .members
+            .iter()
+            .map(|m| IntendedMemberOperation::from_causal_patch(&m.to_causal_patch()))
+            .collect();
+        let (cross_signed, _) = client_signer
+            .review_and_sign_candidate(
+                &cross_cand.repository,
+                &cross_cand.authorization_context.target_track,
+                &cross_intended,
+                &cross_cand,
+                1_767_225_701,
+            )
+            .expect("sign cross-entry coalesced revert");
+        let cross_outcome = client
+            .submit_revert(
+                &store,
+                &caller,
+                Some(cross_op2.into()),
+                &RevertSubmitRequest {
+                    selection: cross_entry_sel,
+                    target_track: cross_prep2.target_track,
+                    expected_preview_id: None,
+                    expected_frontier: cross_prep2.frontier,
+                    expected_log_tip: trust_f4.log_tip,
+                    signed_change_set: Some(cross_signed),
+                    signed_v1_patches: Vec::new(),
+                    cosigner_certs: BTreeMap::new(),
+                },
+                &clock,
+            )
+            .expect("submit cross-entry coalesced revert");
+        assert_eq!(cross_outcome.frontier, "F5");
+
+        drop(server);
+        let ws_after = KetWorkspaceServer::new(&repo_dir, None, McpProfile::Full).expect("reopen");
+        assert!(ws_after.repo.graph.find_by_name("alpha")[0]
+            .body
+            .contains("return 1"));
+        assert!(ws_after.repo.graph.find_by_name("beta")[0]
+            .body
+            .contains("return 2"));
+    }
+
+    #[test]
+    fn v1_multi_patch_coalesced_revert_validates_and_rejects_tamper() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("service-state");
+        let (store, caller, _node_id, p1_id, p2_id) =
+            setup_ts_workspace_with_two_commits(&repo_dir);
+
+        let server =
+            UserServiceServer::start(UserServiceConfig::new(state_dir.clone())).expect("server");
+        let client = connect_test_service(&state_dir, caller.actor_id());
+        let clock = SystemClock::new();
+        let trust = load_store_trust_anchor(&store.canonical_store_root).expect("trust");
+        let op_id = "rev_v1_multi_1";
+        let selection = RevertSelection::Patches {
+            patch_ids: vec![p1_id, p2_id],
+        };
+
+        let valid = client
+            .prepare_revert(
+                &store,
+                &caller,
+                &RevertPrepareRequest {
+                    patch_id: String::new(),
+                    actor_id: caller.actor_id().to_owned(),
+                    operation_id: Some(op_id.into()),
+                    selection: Some(selection.clone()),
+                    target_track: None,
+                    intent: None,
+                    expected_preview_id: None,
+                    expected_frontier: None,
+                    expected_log_tip: None,
+                },
+                &clock,
+            )
+            .expect("prepare v1 multi-patch coalesced revert");
+        assert!(valid.prepared_change_set.is_none());
+        validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &valid,
+            &trust,
+        )
+        .expect("legitimate v1 multi-patch coalesced revert must validate");
+
+        let mut tampered_v1_op = valid.clone();
+        if let Some(ref mut patches) = tampered_v1_op.prepared_v1_patches {
+            if let GraphOp::MutateBody { new_body, .. } = &mut patches[0].mutates[0] {
+                *new_body = "export function value(): number { return 999; }".into();
+            }
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &tampered_v1_op,
+            &trust,
+        )
+        .is_err());
+
+        let mut extra_v1_parent = valid.clone();
+        if let Some(ref mut patches) = extra_v1_parent.prepared_v1_patches {
+            patches[0].parents.push("p_forged_parent".into());
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &extra_v1_parent,
+            &trust,
+        )
+        .is_err());
+
+        let mut extra_v1_patch = valid;
+        if let Some(ref mut patches) = extra_v1_patch.prepared_v1_patches {
+            let dup = patches[0].clone();
+            patches.push(dup);
+        }
+        assert!(validate_prepared_change_set_revert(
+            &selection,
+            &store.workspace_id,
+            None,
+            &caller,
+            op_id,
+            &extra_v1_patch,
             &trust,
         )
         .is_err());
