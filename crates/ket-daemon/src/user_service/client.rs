@@ -6,6 +6,9 @@
 use super::background_sync::{
     BackgroundSyncStatusEntry, BackgroundSyncSummary, QueueSubmissionOutcome,
 };
+use super::speculative_warmup::{
+    SpeculativeWarmupLimits, SpeculativeWarmupSummary, WarmupWorkspaceStatusEntry,
+};
 use super::operations::{
     BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest, BackgroundSyncOfflineControlRequest,
     BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
@@ -25,7 +28,10 @@ use super::operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupControlPolicyRequest, WarmupDisableRequest,
+    WarmupEnableRequest, WarmupNotifyChangeRequest, WarmupNotifyChangeResponse,
+    WarmupStatusResponse, WarmupTriggerRequest,
 };
 use super::parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
@@ -259,6 +265,106 @@ impl UserServiceClient {
     ) -> WorkspaceResult<BackgroundSyncSummary> {
         let req = BackgroundSyncOfflineControlRequest { offline };
         self.control_call("POST", "/control/sync/offline", Some(&req))
+    }
+
+    /// Query global speculative warmup summary and opted-in workspaces without waking cold stores.
+    pub fn control_warmup_status(&self) -> WorkspaceResult<WarmupStatusResponse> {
+        self.control_call("GET", "/control/warmup/status", Option::<&Value>::None)
+    }
+
+    /// Update global speculative warmup resource limits or pause/resume toggle live.
+    pub fn control_set_warmup_policy(
+        &self,
+        limits: SpeculativeWarmupLimits,
+    ) -> WorkspaceResult<SpeculativeWarmupSummary> {
+        let req = WarmupControlPolicyRequest { limits };
+        self.control_call("POST", "/control/warmup/policy", Some(&req))
+    }
+
+    /// Explicitly opt `store` into speculative verification and/or workspace cache warming (`#414`).
+    pub fn warmup_enable(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupEnableRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::invalid_invocation(format!("Encode warmup.enable: {e}")))?;
+        let val = self.dispatch_operation(store, signer, None, OP_WARMUP_ENABLE, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.enable: {e}")))
+    }
+
+    /// Disable speculative verification and cache warming for `store` (`#414`).
+    pub fn warmup_disable(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupDisableRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.disable: {e}"))
+        })?;
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_DISABLE, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.disable: {e}")))
+    }
+
+    /// Inspect speculative warmup status and hit/waste/cost counters for `store` (`#414`).
+    pub fn warmup_status(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_STATUS, json!({}), clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.status: {e}")))
+    }
+
+    /// Explicitly trigger speculative warmup for an opted-in `store` (`#414`).
+    pub fn warmup_trigger(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupTriggerRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.trigger: {e}"))
+        })?;
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_TRIGGER, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.trigger: {e}")))
+    }
+
+    /// Notify speculative warmup of relevant local filesystem changes in `lens_dir` (`#414`).
+    pub fn warmup_notify_change(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupNotifyChangeRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupNotifyChangeResponse> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.notify_change: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WARMUP_NOTIFY_CHANGE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode warmup.notify_change: {e}"))
+        })
     }
 
     /// Explicitly enroll one `(repository, remote)` pair for background `KetKeep` synchronization.
