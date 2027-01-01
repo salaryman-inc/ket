@@ -37,6 +37,7 @@ Every design document below describes **how Ket actually works today** (honestly
 | [Per-User Service Installation & Lifecycle](per-user-service.md) | Install, enable, stop, restart, upgrade, roll back, diagnose (`ket doctor`), and uninstall the bundled `ket-daemon` via systemd, launchd, or Windows Task Scheduler. |
 | [Optional Per-User Service IPC Contract](service-ipc-contract.md) | Authenticated local IPC, ownership fencing, caller authorization, durable receipts, and recovery primitives. |
 | [Multi-Repository Workspace Host](workspace-host.md) | Shared `ket-workspace-host` primitives for canonical store identity, non-scanning lazy discovery, single-flight activation, RAII lease-protected residency, scoped isolation, disposable registries, and `#425` recovery across local services and `ket-server`. |
+| [Native File Cloning (`APFS`, Linux Reflink, `ReFS`)](native-file-cloning.md) | Native copy-on-write backends (`#353`), edge-case & fallback guarantees, embedded/service parity, and manual or dedicated-runner verification for `Btrfs`, `XFS`, `APFS`, and `ReFS` / `Dev Drive`. |
 
 ## Operational Guides (Repository Root)
 

@@ -26,7 +26,8 @@ use super::operations::{
     OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
     OP_REVERT_PREVIEW, OP_REVERT_SUBMIT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
-    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
+    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_FILESYSTEM_MATERIALIZE,
+    OP_WORKSPACE_FILESYSTEM_PROBE, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
     OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
     OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupControlPolicyRequest, WarmupDisableRequest,
@@ -60,7 +61,7 @@ use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
     DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensCheckReport,
-    LensPatchOutcome,
+    LensPatchOutcome, WorkspaceFilesystemMaterializeRequest, WorkspaceFilesystemProbeRequest,
 };
 use crate::{
     generate_operation_id, WorkspaceError, WorkspaceErrorCode, WorkspaceResult,
@@ -68,6 +69,7 @@ use crate::{
 };
 use ket_core::CausalPatch;
 use ket_crypto::ShortLivedCert;
+use ket_lang::{FilesystemCapabilityReport, MaterializationOutcome};
 use ket_workspace_host::{discover_local_store, DiscoveryTrigger, HostError, SweepReport};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -1244,6 +1246,58 @@ impl UserServiceClient {
         let payload = serde_json::to_value(req)
             .map_err(|e| WorkspaceError::general(format!("Encode lens.open: {e}")))?;
         self.dispatch_operation(store, signer, None, OP_LENS_OPEN, payload, clock)
+    }
+
+    /// Probe native copy-on-write and fallback capabilities between the workspace source tree
+    /// and `req.destination_dir` through the per-user service.
+    pub fn probe_workspace_filesystem(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceFilesystemProbeRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<FilesystemCapabilityReport> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::general(format!("Encode workspace.filesystem.probe: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WORKSPACE_FILESYSTEM_PROBE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Decode filesystem capability report: {e}"
+            ))
+        })
+    }
+
+    /// Safely materialize an authorized workspace source file into `req.destination_root`
+    /// through the per-user service using verified native cloning with private-copy fallback.
+    pub fn materialize_workspace_file(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceFilesystemMaterializeRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<MaterializationOutcome> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::general(format!("Encode workspace.filesystem.materialize: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WORKSPACE_FILESYSTEM_MATERIALIZE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode materialization outcome: {e}"))
+        })
     }
 
     /// List registered lenses (`ket lens list`).

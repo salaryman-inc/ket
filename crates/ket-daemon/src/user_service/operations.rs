@@ -130,6 +130,12 @@ pub const OP_WARMUP_TRIGGER: &str = "warmup.trigger";
 pub const OP_WARMUP_NOTIFY_CHANGE: &str = "warmup.notify_change";
 /// Fetch strictly caller-scoped pressure, queueing, and worker diagnostics for the bound store.
 pub const OP_WORKSPACE_DIAGNOSTICS: &str = "workspace.diagnostics";
+/// Probe native copy-on-write and fallback capabilities between the workspace source tree
+/// and a caller-owned destination directory (`#353`).
+pub const OP_WORKSPACE_FILESYSTEM_PROBE: &str = "workspace.filesystem.probe";
+/// Safely materialize a single authorized workspace source file into an isolated destination
+/// directory using verified native cloning with private-copy fallback (`#353`).
+pub const OP_WORKSPACE_FILESYSTEM_MATERIALIZE: &str = "workspace.filesystem.materialize";
 
 /// Client-side cryptographic identity used strictly inside the caller process to sign
 /// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
@@ -369,6 +375,7 @@ pub fn classify_service_operation(
         OP_WORKSPACE_CONTEXT
         | OP_WORKSPACE_STATUS
         | OP_WORKSPACE_DIAGNOSTICS
+        | OP_WORKSPACE_FILESYSTEM_PROBE
         | OP_WORKSPACE_DRY_CHECK
         | OP_LENS_INSPECT
         | OP_RANGE_DIFF
@@ -388,6 +395,7 @@ pub fn classify_service_operation(
             canonical_repo_name,
         }),
         OP_LENS_OPEN
+        | OP_WORKSPACE_FILESYSTEM_MATERIALIZE
         | OP_LENS_SWITCH_GOAL
         | OP_LENS_REFRESH_AFTER_RESOLVE
         | OP_LENS_LAND_SUBMIT
