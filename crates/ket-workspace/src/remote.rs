@@ -3528,6 +3528,8 @@ fn push_url_with_timeouts_and_signing_mode(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
         ));
     }
+    let allow_insecure_http = allow_insecure_http_from_env();
+    validate_remote_http_url(remote_url, allow_insecure_http)?;
     let resolved_auth = {
         let _lock = ws.lock_snapshot()?;
         ready(ws)?;
@@ -3543,7 +3545,7 @@ fn push_url_with_timeouts_and_signing_mode(
         remote_url,
         resolved_auth.as_ref(),
         signing_mode,
-        allow_insecure_http_from_env(),
+        allow_insecure_http,
         connect_timeout,
         request_timeout,
     )?;
