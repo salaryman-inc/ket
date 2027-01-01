@@ -32,7 +32,7 @@ grep -q 'price: INT32' "$scratch/diff"
 grep -q 'input:x: ONNX' "$scratch/diff"
 grep -q 'x: F16' "$scratch/diff"
 "$ket" land -m 'Update schemas'
-"$ket" daemon stop
+test ! -e .ket/daemon.json
 (
  mkdir "$scratch/consumer"
  cd "$scratch/consumer"
@@ -46,7 +46,7 @@ PYTHON
  if "$ket" check --against-frontier --json > "$scratch/conflicts"; then exit 1; fi
  grep -q 'Stale consumer predict' "$scratch/conflicts"
  for symbol in parquet::price onnx::input:x safetensors::x; do grep -q "$symbol" "$scratch/conflicts"; done
- "$ket" daemon stop
+ test ! -e .ket/daemon.json
 )
 mv "$KET_HOME/plugins" "$scratch/uninstalled"
 mv "$scratch/catalog" "$scratch/unavailable"
@@ -54,4 +54,4 @@ mv "$scratch/catalog" "$scratch/unavailable"
 for ext in sqlite parquet safetensors onnx; do cmp "$fixtures/sample.$ext" "../replay/sample.$ext"; done
 "$ket" checkout F4 --offline --out ../latest
 for ext in sqlite parquet safetensors onnx; do cmp "$fixtures/sample-changed.$ext" "../latest/sample.$ext"; done
-"$ket" daemon stop
+test ! -e .ket/daemon.json

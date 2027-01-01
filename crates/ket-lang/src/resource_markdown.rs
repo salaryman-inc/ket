@@ -19,9 +19,10 @@ use crate::resource::{
 use crate::resource_structured::resolve_relative_resource_path;
 use crate::storage_codec::StorageCodecRegistry;
 use ket_core::{
-    Contract, Edge, EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph, SemanticNode,
-    SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WitnessResult,
+    hash_key_merkle_with, Contract, Edge, EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph,
+    SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WitnessResult,
 };
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -563,6 +564,149 @@ impl ResourceAdapter for MarkdownProseResourceAdapter {
 
     fn verify(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
         verify_markdown_references(graph)
+    }
+
+    fn context_relationships(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        const MAX_INLINE_INSPECT_BYTES: usize = 256 * 1024;
+        let mut out = Vec::new();
+        if max_candidates == 0 {
+            return out;
+        }
+        let meta = view.meta;
+        let file_path = meta
+            .effective_file_path()
+            .unwrap_or_else(|| meta.name.clone());
+        let is_md = ProseFormat::detect(&file_path, "").is_some_and(ProseFormat::is_markdown);
+
+        if view.include_outgoing {
+            if view.access == ket_core::AssetAccessLevel::ContractStub {
+                for ref_id in ket_core::extract_contract_refs(&meta.contract, meta.is_span_indexed())
+                {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if ref_id != meta.id {
+                        out.push(ket_core::ResourceRelationCandidate::Node {
+                            node_id: ref_id,
+                            direction: ket_core::ResourceRelationDirection::Outgoing,
+                            relation: ket_core::ResourceRelationKind::ResourceLink,
+                            edge_kind: "uses_type".to_string(),
+                            via_resource: None,
+                        });
+                    }
+                }
+            } else if view.access == ket_core::AssetAccessLevel::Full {
+                if view.depth == 0 && is_md {
+                    if let Some(body) = view
+                        .inline_body
+                        .filter(|b| b.len() <= MAX_INLINE_INSPECT_BYTES)
+                    {
+                        for link in extract_markdown_links(body) {
+                            if out.len() >= max_candidates {
+                                break;
+                            }
+                            let Some(resolved) =
+                                resolve_relative_resource_path(&file_path, &link.path_only)
+                            else {
+                                continue;
+                            };
+                            if resolved == file_path {
+                                continue;
+                            }
+                            let relation = match link.kind {
+                                DocLinkKind::Image => ket_core::ResourceRelationKind::ImageReference,
+                                DocLinkKind::File => {
+                                    if ket_core::is_image_asset_path(&resolved) {
+                                        ket_core::ResourceRelationKind::ImageReference
+                                    } else {
+                                        ket_core::ResourceRelationKind::MarkdownLink
+                                    }
+                                }
+                            };
+                            out.push(ket_core::ResourceRelationCandidate::FilePath {
+                                resolved_path: resolved,
+                                direction: ket_core::ResourceRelationDirection::Outgoing,
+                                relation,
+                                edge_kind: "uses_resource".to_string(),
+                                via_resource: None,
+                            });
+                        }
+                    }
+                }
+
+                for edge in &meta.edges {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if edge.kind == EdgeKind::OrderedAfter || edge.to == meta.id {
+                        continue;
+                    }
+                    let (relation, edge_kind) = match edge.kind {
+                        EdgeKind::UsesResource => {
+                            (ket_core::ResourceRelationKind::ResourceLink, "uses_resource")
+                        }
+                        EdgeKind::References => (
+                            ket_core::ResourceRelationKind::SymbolReference,
+                            "references",
+                        ),
+                        EdgeKind::DerivedFrom => {
+                            (ket_core::ResourceRelationKind::DerivedFrom, "derived_from")
+                        }
+                        EdgeKind::Implements => {
+                            (ket_core::ResourceRelationKind::ResourceLink, "implements")
+                        }
+                        _ => (ket_core::ResourceRelationKind::ResourceLink, "references"),
+                    };
+                    out.push(ket_core::ResourceRelationCandidate::Node {
+                        node_id: edge.to.to_string(),
+                        direction: ket_core::ResourceRelationDirection::Outgoing,
+                        relation,
+                        edge_kind: edge_kind.to_string(),
+                        via_resource: None,
+                    });
+                }
+
+                if meta.kind == NodeKind::ResourceDocument && out.len() < max_candidates {
+                    for child_id in graph.get_node_ids_by_file(&file_path) {
+                        if out.len() >= max_candidates {
+                            break;
+                        }
+                        if child_id != meta.id {
+                            out.push(ket_core::ResourceRelationCandidate::Node {
+                                node_id: child_id,
+                                direction: ket_core::ResourceRelationDirection::Outgoing,
+                                relation: ket_core::ResourceRelationKind::ResourceLink,
+                                edge_kind: "uses_resource".to_string(),
+                                via_resource: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if view.include_incoming && out.len() < max_candidates {
+            let remaining = max_candidates - out.len();
+            for caller_id in graph.incoming_referrers(&meta.id).into_iter().take(remaining) {
+                if caller_id == meta.id {
+                    continue;
+                }
+                out.push(ket_core::ResourceRelationCandidate::Node {
+                    node_id: caller_id,
+                    direction: ket_core::ResourceRelationDirection::Incoming,
+                    relation: ket_core::ResourceRelationKind::Consumer,
+                    edge_kind: "references".to_string(),
+                    via_resource: None,
+                });
+            }
+        }
+
+        out
     }
 }
 
@@ -1187,32 +1331,51 @@ struct GraphLookupIndex<'a> {
 }
 
 impl<'a> GraphLookupIndex<'a> {
-    fn build(graph: &'a SemanticGraph, qualified_modules: &HashSet<&str>) -> Self {
-        let mut file_to_target: HashMap<&'a str, (u8, &'a NodeId)> =
-            HashMap::with_capacity(graph.nodes.len() / 4);
-        let mut qualified_symbols: HashMap<String, &'a NodeId> = HashMap::new();
+    fn build_from_meta<I>(iter: I, hint_len: usize, qualified_modules: &HashSet<&str>) -> Self
+    where
+        I: IntoIterator<Item = (&'a NodeId, Option<&'a str>, &'a NodeKind, &'a str, &'a str)>,
+    {
+        let merkle_key_hash = |id: &str| -> [u8; 64] {
+            hash_key_merkle_with(id, |bytes| Sha512::digest(bytes).into())
+        };
+        let mut file_to_target: HashMap<&'a str, (u8, &'a NodeId, Option<[u8; 64]>)> =
+            HashMap::with_capacity(hint_len / 4);
+        let mut qualified_symbols: HashMap<String, (&'a NodeId, Option<[u8; 64]>)> = HashMap::new();
         let mut unique_symbols: HashMap<&'a str, Option<&'a NodeId>> =
-            HashMap::with_capacity(graph.nodes.len() / 2);
+            HashMap::with_capacity(hint_len / 2);
         let check_qualified = !qualified_modules.is_empty();
 
-        for node in graph.nodes.values() {
-            if let Some(ref fp) = node.file_path {
-                let prio = match node.kind {
+        for (id, file_path, kind, module, name) in iter {
+            if let Some(fp) = file_path {
+                let prio = match kind {
                     NodeKind::ResourceDocument => 0,
                     NodeKind::Asset => 1,
                     NodeKind::Function | NodeKind::Type | NodeKind::Class | NodeKind::Const => 2,
                     _ => 3,
                 };
-                match file_to_target.get(fp.as_str()) {
-                    Some((cur_prio, _)) if *cur_prio <= prio => {}
-                    _ => {
-                        file_to_target.insert(fp.as_str(), (prio, &node.id));
+                match file_to_target.get_mut(fp) {
+                    Some((cur_prio, cur_id, cur_hash)) => {
+                        if prio < *cur_prio {
+                            *cur_prio = prio;
+                            *cur_id = id;
+                            *cur_hash = None;
+                        } else if prio == *cur_prio && *cur_id != id {
+                            let existing_hash = *cur_hash.get_or_insert_with(|| merkle_key_hash(cur_id));
+                            let new_hash = merkle_key_hash(id);
+                            if (new_hash, id.as_str()) < (existing_hash, cur_id.as_str()) {
+                                *cur_id = id;
+                                *cur_hash = Some(new_hash);
+                            }
+                        }
+                    }
+                    None => {
+                        file_to_target.insert(fp, (prio, id, None));
                     }
                 }
             }
 
             if matches!(
-                node.kind,
+                kind,
                 NodeKind::Function
                     | NodeKind::Type
                     | NodeKind::Const
@@ -1222,18 +1385,32 @@ impl<'a> GraphLookupIndex<'a> {
                     | NodeKind::GraphQlType
                     | NodeKind::GraphQlOperation
             ) {
-                if check_qualified && qualified_modules.contains(node.module.as_str()) {
-                    let qual = format!("{}::{}", node.module, node.name);
-                    qualified_symbols.insert(qual, &node.id);
-                    let dot_qual = format!("{}.{}", node.module, node.name);
-                    qualified_symbols.insert(dot_qual, &node.id);
-                }
-                match unique_symbols.get(node.name.as_str()) {
-                    None => {
-                        unique_symbols.insert(node.name.as_str(), Some(&node.id));
+                if check_qualified && qualified_modules.contains(module) {
+                    for qual in [format!("{module}::{name}"), format!("{module}.{name}")] {
+                        match qualified_symbols.get_mut(&qual) {
+                            Some((cur_id, cur_hash)) => {
+                                if *cur_id != id {
+                                    let existing_hash =
+                                        *cur_hash.get_or_insert_with(|| merkle_key_hash(cur_id));
+                                    let new_hash = merkle_key_hash(id);
+                                    if (new_hash, id.as_str()) > (existing_hash, cur_id.as_str()) {
+                                        *cur_id = id;
+                                        *cur_hash = Some(new_hash);
+                                    }
+                                }
+                            }
+                            None => {
+                                qualified_symbols.insert(qual, (id, None));
+                            }
+                        }
                     }
-                    Some(Some(existing)) if *existing != &node.id => {
-                        unique_symbols.insert(node.name.as_str(), None);
+                }
+                match unique_symbols.get(name) {
+                    None => {
+                        unique_symbols.insert(name, Some(id));
+                    }
+                    Some(Some(existing)) if *existing != id => {
+                        unique_symbols.insert(name, None);
                     }
                     Some(_) => {}
                 }
@@ -1243,11 +1420,30 @@ impl<'a> GraphLookupIndex<'a> {
         Self {
             file_to_target: file_to_target
                 .into_iter()
-                .map(|(k, (_, id))| (k, id))
+                .map(|(k, (_, id, _))| (k, id))
                 .collect(),
-            qualified_symbols,
+            qualified_symbols: qualified_symbols
+                .into_iter()
+                .map(|(k, (id, _))| (k, id))
+                .collect(),
             unique_symbols,
         }
+    }
+
+    fn build(graph: &'a SemanticGraph, qualified_modules: &HashSet<&str>) -> Self {
+        Self::build_from_meta(
+            graph.nodes.values().map(|n| {
+                (
+                    &n.id,
+                    n.file_path.as_deref(),
+                    &n.kind,
+                    n.module.as_str(),
+                    n.name.as_str(),
+                )
+            }),
+            graph.nodes.len(),
+            qualified_modules,
+        )
     }
 
     fn resolve_file(&self, resolved_path: &str) -> Option<&'a NodeId> {
@@ -1528,6 +1724,115 @@ pub fn extract_markdown_link_edges(graph: &SemanticGraph) -> PolyglotResourceLin
             .flat_map(|(_, _, mentions)| mentions.iter().map(String::as_str)),
     );
     let idx = GraphLookupIndex::build(graph, &qualified_modules);
+    let mut out = PolyglotResourceLinkResult::default();
+    let mut seen: HashSet<(&str, &str, EdgeKind)> = HashSet::new();
+
+    for (node, links, tokens_or_mentions) in &extracted {
+        let fp = node.file_path.as_deref().unwrap_or(&node.name);
+        if !matches!(node.kind, NodeKind::CodeBlock) {
+            for link in links {
+                if let Some(resolved) = resolve_relative_resource_path(fp, &link.path_only) {
+                    if let Some(target_id) = idx.resolve_file(&resolved) {
+                        if target_id != &node.id
+                            && seen.insert((
+                                node.id.as_str(),
+                                target_id.as_str(),
+                                EdgeKind::UsesResource,
+                            ))
+                        {
+                            out.added_edges.push((
+                                node.id.clone(),
+                                Edge {
+                                    to: target_id.as_str().into(),
+                                    kind: EdgeKind::UsesResource,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for mention in tokens_or_mentions {
+            if let Some(sym_id) = idx.resolve_symbol(mention) {
+                if sym_id != &node.id
+                    && seen.insert((node.id.as_str(), sym_id.as_str(), EdgeKind::References))
+                {
+                    out.added_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: sym_id.as_str().into(),
+                            kind: EdgeKind::References,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Return `true` if a staged node's metadata indicates it may emit Markdown link edges.
+pub(crate) fn is_markdown_link_candidate_meta(
+    kind: &NodeKind,
+    file_path: Option<&str>,
+    name: &str,
+) -> bool {
+    if matches!(
+        kind,
+        NodeKind::Heading | NodeKind::Section | NodeKind::CodeBlock
+    ) {
+        return file_path
+            .and_then(|fp| ProseFormat::detect(fp, ""))
+            .is_some_and(ProseFormat::is_markdown);
+    }
+    if *kind == NodeKind::Asset {
+        let fp = file_path.unwrap_or(name);
+        return ProseFormat::detect(fp, "").is_some_and(ProseFormat::is_markdown);
+    }
+    false
+}
+
+/// Streaming equivalent of [`extract_markdown_link_edges`] that builds the symbol/file lookup
+/// index purely from compact node metadata without holding all node bodies in memory.
+pub(crate) fn extract_markdown_link_edges_from_meta<'a, I>(
+    all_meta: I,
+    meta_len: usize,
+    markdown_nodes: &[SemanticNode],
+) -> PolyglotResourceLinkResult
+where
+    I: IntoIterator<Item = (&'a NodeId, Option<&'a str>, &'a NodeKind, &'a str, &'a str)>,
+{
+    let sources: Vec<&SemanticNode> = markdown_nodes
+        .iter()
+        .filter(|n| is_markdown_link_source(n))
+        .collect();
+    if sources.is_empty() {
+        return PolyglotResourceLinkResult::default();
+    }
+
+    let extracted: Vec<(&SemanticNode, Vec<ExtractedDocLink>, Vec<String>)> = sources
+        .into_iter()
+        .map(|node| {
+            if matches!(node.kind, NodeKind::CodeBlock) {
+                (node, Vec::new(), extract_codeblock_identifiers(&node.body))
+            } else {
+                (
+                    node,
+                    extract_markdown_links(&node.body),
+                    extract_markdown_code_symbol_mentions(&node.body),
+                )
+            }
+        })
+        .collect();
+
+    let qualified_modules = collect_qualified_module_hints(
+        extracted
+            .iter()
+            .filter(|(node, _, _)| !matches!(node.kind, NodeKind::CodeBlock))
+            .flat_map(|(_, _, mentions)| mentions.iter().map(String::as_str)),
+    );
+    let idx = GraphLookupIndex::build_from_meta(all_meta, meta_len, &qualified_modules);
     let mut out = PolyglotResourceLinkResult::default();
     let mut seen: HashSet<(&str, &str, EdgeKind)> = HashSet::new();
 

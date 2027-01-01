@@ -1,4 +1,6 @@
-use crate::incremental::{attach_rust_source_layouts, try_project_incremental_rust_module};
+use crate::incremental::{
+    attach_rust_source_layouts, try_project_incremental_rust_module, RustLookupEntry,
+};
 use crate::rust_scope::{
     bind_rust_body_scoped, extract_rust_contract, parse_rust_source_syn,
     parse_rust_source_syn_index_only, render_rust_node_capture_safe, ParsedRustFile,
@@ -7,15 +9,17 @@ use crate::rust_scope::{
 use ket_core::{
     render_contract_signature_normalized, render_span_indexed, resolve_template, Contract, Edge,
     EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId, NodeKind, ProjectedModule,
-    SemanticGraph, SemanticNode,
+    SemanticGraph, SemanticNode, SharedStr,
 };
 use ket_lang::registry::{LanguageBindRequest, LanguageBindResult, LanguageIngestOutput};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-const MAX_PARALLEL_WORKERS: usize = 16;
+const MAX_PARALLEL_WORKERS: usize = 6;
 const PARSE_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn rel_posix(root: &Path, abs: &Path) -> String {
@@ -420,7 +424,115 @@ const fn rust_item_prefix(kind: &NodeKind) -> &'static str {
     }
 }
 
-type RustLookupEntry = (NodeId, ModuleName, NodeKind, String, String);
+fn format_rust_node_id(
+    kind: &NodeKind,
+    module: &str,
+    name: &str,
+    id_suffix: Option<NonZeroU32>,
+) -> NodeId {
+    let prefix = rust_item_prefix(kind);
+    let suffix_extra = if id_suffix.is_some() { 12 } else { 0 };
+    let mut id = String::with_capacity(5 + prefix.len() + module.len() + name.len() + suffix_extra);
+    id.push_str("rs_");
+    id.push_str(prefix);
+    id.push('_');
+    id.push_str(module);
+    id.push('_');
+    id.push_str(name);
+    if let Some(suffix) = id_suffix {
+        let _ = write!(id, "__{suffix}");
+    }
+    id
+}
+
+fn allocate_rust_id_suffix(
+    used_ids: &mut HashSet<Box<str>>,
+    kind: &NodeKind,
+    module: &str,
+    name: &str,
+) -> Option<NonZeroU32> {
+    let base_id = format_rust_node_id(kind, module, name, None);
+    if used_ids.insert(base_id.into_boxed_str()) {
+        return None;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let nz = NonZeroU32::new(suffix).expect("collision suffix >= 2");
+        let candidate = format_rust_node_id(kind, module, name, Some(nz));
+        if used_ids.insert(candidate.into_boxed_str()) {
+            return Some(nz);
+        }
+        suffix = suffix
+            .checked_add(1)
+            .expect("node ID collision suffix overflowed u32");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactRustSymbol {
+    file_path: SharedStr,
+    id_suffix: Option<NonZeroU32>,
+    kind: NodeKind,
+}
+
+#[derive(Debug, Default)]
+struct RustModuleSymbols {
+    entries: Vec<(Box<str>, CompactRustSymbol)>,
+    sorted: bool,
+}
+
+impl RustModuleSymbols {
+    fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    fn push(&mut self, name: Box<str>, symbol: CompactRustSymbol) {
+        self.entries.push((name, symbol));
+        self.sorted = false;
+    }
+
+    fn finalize(&mut self) {
+        if self.sorted {
+            return;
+        }
+        if self.entries.len() > 1 {
+            // Stable sort preserves insertion order for duplicate names so keeping the last
+            // entry of each equal-name run matches HashMap::insert overwrite semantics.
+            self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut write = 0usize;
+            for read in 0..self.entries.len() {
+                let is_last_of_run = read + 1 == self.entries.len()
+                    || self.entries[read].0 != self.entries[read + 1].0;
+                if is_last_of_run {
+                    if write != read {
+                        self.entries.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            self.entries.truncate(write);
+        }
+        self.entries.shrink_to_fit();
+        self.sorted = true;
+    }
+
+    fn get(&self, ident: &str) -> Option<(&str, &CompactRustSymbol)> {
+        if self.sorted {
+            let idx = self
+                .entries
+                .binary_search_by(|(name, _)| name.as_ref().cmp(ident))
+                .ok()?;
+            let (name, sym) = &self.entries[idx];
+            Some((name.as_ref(), sym))
+        } else {
+            self.entries
+                .iter()
+                .rev()
+                .find(|(name, _)| name.as_ref() == ident)
+                .map(|(name, sym)| (name.as_ref(), sym))
+        }
+    }
+}
 
 fn parse_rust_batch<'a>(
     source_dir: &Path,
@@ -558,9 +670,11 @@ fn index_rust_batch(
 
 struct RustStagedParse {
     root: PathBuf,
-    mod_lookup: HashMap<String, HashMap<String, RustLookupEntry>>,
-    used_ids: HashSet<NodeId>,
-    override_ids: HashMap<(String, usize), NodeId>,
+    mod_lookup: HashMap<SharedStr, RustModuleSymbols>,
+    used_ids: HashSet<Box<str>>,
+    override_ids: HashMap<(SharedStr, usize), NonZeroU32>,
+    indexing_finished: bool,
+    max_workers: Option<usize>,
 }
 
 impl RustStagedParse {
@@ -570,11 +684,50 @@ impl RustStagedParse {
             mod_lookup: HashMap::new(),
             used_ids: HashSet::new(),
             override_ids: HashMap::new(),
+            indexing_finished: false,
+            max_workers: None,
         }
     }
 
-    fn lookup_mod_sym(&self, module: &str, ident: &str) -> Option<&RustLookupEntry> {
-        self.mod_lookup.get(module).and_then(|m| m.get(ident))
+    fn effective_workers(&self, count: usize) -> usize {
+        let cap = self
+            .max_workers
+            .map_or(MAX_PARALLEL_WORKERS, |v| v.clamp(1, MAX_PARALLEL_WORKERS));
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(cap)
+            .min(count)
+            .max(1)
+    }
+
+    fn finish_indexing(&mut self) {
+        if self.indexing_finished {
+            return;
+        }
+        self.indexing_finished = true;
+        self.used_ids = HashSet::new();
+        for symbols in self.mod_lookup.values_mut() {
+            symbols.finalize();
+        }
+        self.mod_lookup.shrink_to_fit();
+        self.override_ids.shrink_to_fit();
+    }
+
+    fn lookup_mod_sym(&self, module: &str, ident: &str) -> Option<RustLookupEntry> {
+        let (mod_key, symbols) = self.mod_lookup.get_key_value(module)?;
+        let (sym_name, entry) = symbols.get(ident)?;
+        Some(RustLookupEntry {
+            id: SharedStr::from(format_rust_node_id(
+                &entry.kind,
+                mod_key.as_str(),
+                sym_name,
+                entry.id_suffix,
+            )),
+            module: mod_key.clone(),
+            kind: entry.kind.clone(),
+            file_path: entry.file_path.clone(),
+            name: sym_name.to_owned(),
+        })
     }
 
     fn lookup_prefixed_mod_sym(
@@ -582,7 +735,7 @@ impl RustStagedParse {
         prefix: &str,
         module: &str,
         ident: &str,
-    ) -> Option<&RustLookupEntry> {
+    ) -> Option<RustLookupEntry> {
         if prefix.is_empty() {
             return self.lookup_mod_sym(module, ident);
         }
@@ -594,57 +747,67 @@ impl RustStagedParse {
 
     fn index_item_summaries(&mut self, entries: Vec<IndexedRustEntry>) {
         for (rel, module, items) in entries {
-            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            if items.is_empty() {
+                continue;
+            }
+            let shared_rel = SharedStr::from(rel);
+            let mod_entry = if self.mod_lookup.contains_key(module.as_str()) {
+                self.mod_lookup
+                    .get_mut(module.as_str())
+                    .expect("module exists")
+            } else {
+                self.mod_lookup
+                    .entry(SharedStr::from(module.as_str()))
+                    .or_default()
+            };
+            mod_entry.reserve(items.len());
             for (idx, (kind, name)) in items.into_iter().enumerate() {
-                let prefix = rust_item_prefix(&kind);
-                let base_id = format!("rs_{prefix}_{module}_{name}");
-                let id = if self.used_ids.insert(base_id.clone()) {
-                    base_id
-                } else {
-                    let mut suffix = 2usize;
-                    loop {
-                        let candidate = format!("{base_id}__{suffix}");
-                        if self.used_ids.insert(candidate.clone()) {
-                            self.override_ids
-                                .insert((rel.clone(), idx), candidate.clone());
-                            break candidate;
-                        }
-                        suffix += 1;
-                    }
-                };
-                mod_entry.insert(name.clone(), (id, module.clone(), kind, rel.clone(), name));
+                let id_suffix = allocate_rust_id_suffix(&mut self.used_ids, &kind, &module, &name);
+                if let Some(suffix) = id_suffix {
+                    self.override_ids.insert((shared_rel.clone(), idx), suffix);
+                }
+                mod_entry.push(
+                    name.into_boxed_str(),
+                    CompactRustSymbol {
+                        file_path: shared_rel.clone(),
+                        id_suffix,
+                        kind,
+                    },
+                );
             }
         }
     }
 
     fn index_parsed(&mut self, parsed_files: &[(String, ModuleName, &str, ParsedRustFile)]) {
         for (rel, module, _, parsed) in parsed_files {
-            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            if parsed.items.is_empty() {
+                continue;
+            }
+            let shared_rel = SharedStr::new(rel);
+            let mod_entry = if self.mod_lookup.contains_key(module.as_str()) {
+                self.mod_lookup
+                    .get_mut(module.as_str())
+                    .expect("module exists")
+            } else {
+                self.mod_lookup
+                    .entry(SharedStr::new(module))
+                    .or_default()
+            };
+            mod_entry.reserve(parsed.items.len());
             for (idx, item) in parsed.items.iter().enumerate() {
-                let prefix = rust_item_prefix(&item.kind);
-                let base_id = format!("rs_{prefix}_{module}_{}", item.name);
-                let id = if self.used_ids.insert(base_id.clone()) {
-                    base_id
-                } else {
-                    let mut suffix = 2usize;
-                    loop {
-                        let candidate = format!("{base_id}__{suffix}");
-                        if self.used_ids.insert(candidate.clone()) {
-                            self.override_ids
-                                .insert((rel.clone(), idx), candidate.clone());
-                            break candidate;
-                        }
-                        suffix += 1;
-                    }
-                };
-                let entry = (
-                    id,
-                    module.clone(),
-                    item.kind.clone(),
-                    rel.clone(),
-                    item.name.clone(),
+                let id_suffix =
+                    allocate_rust_id_suffix(&mut self.used_ids, &item.kind, module, &item.name);
+                if let Some(suffix) = id_suffix {
+                    self.override_ids.insert((shared_rel.clone(), idx), suffix);
+                }
+                mod_entry.push(
+                    item.name.clone().into_boxed_str(),
+                    CompactRustSymbol {
+                        file_path: shared_rel.clone(),
+                        id_suffix,
+                        kind: item.kind.clone(),
+                    },
                 );
-                mod_entry.insert(item.name.clone(), entry);
             }
         }
     }
@@ -663,30 +826,29 @@ impl RustStagedParse {
         let prefix = module
             .rsplit_once("__src__")
             .map_or_else(String::new, |(dir, _)| format!("{dir}__src__"));
-        let mut resolved_targets: BTreeMap<NodeId, RustLookupEntry> = BTreeMap::new();
+        let mut resolved_targets: BTreeMap<SharedStr, RustLookupEntry> = BTreeMap::new();
         let mut imported_bindings: Vec<(String, String, RustLookupEntry)> = Vec::new();
         for (local_name, (im, isym)) in &parsed.internal_imports {
             if let Some(entry) = self.lookup_prefixed_mod_sym(&prefix, im, isym) {
-                imported_bindings.push((local_name.clone(), im.clone(), entry.clone()));
-                resolved_targets.insert(entry.0.clone(), entry.clone());
+                resolved_targets.insert(entry.id.clone(), entry.clone());
+                imported_bindings.push((local_name.clone(), im.clone(), entry));
             }
         }
         let header_end_floor = parsed.header_end_floor;
-        let shared_module = ket_core::SharedStr::new(module);
-        let shared_lang = ket_core::SharedStr::new("rs");
-        let shared_file_path = Some(ket_core::SharedStr::new(rel));
+        let shared_module = SharedStr::new(module);
+        let shared_lang = SharedStr::new("rs");
+        let shared_rel = SharedStr::new(rel);
+        let shared_file_path = Some(shared_rel.clone());
         let shared_ext_imports = ket_core::SharedExternalImports::from(parsed.external_imports);
         let mut nodes = Vec::with_capacity(parsed.items.len());
         let mut offsets = Vec::with_capacity(parsed.items.len());
         for (idx, item) in parsed.items.into_iter().enumerate() {
-            let self_id = self
-                .override_ids
-                .get(&(rel.to_owned(), idx))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let pfx = rust_item_prefix(&item.kind);
-                    format!("rs_{pfx}_{module}_{}", item.name)
-                });
+            let id_suffix = if self.override_ids.is_empty() {
+                None
+            } else {
+                self.override_ids.get(&(shared_rel.clone(), idx)).copied()
+            };
+            let self_id = format_rust_node_id(&item.kind, module, &item.name, id_suffix);
             let item_resolved = std::cell::RefCell::new(Vec::<RustLookupEntry>::new());
             let (symbol_spans, edges, _) = bind_rust_body_scoped(
                 &item.body,
@@ -696,31 +858,41 @@ impl RustStagedParse {
                 |ident, mod_hint| {
                     if let Some(mh) = mod_hint {
                         if let Some(v) = self.lookup_prefixed_mod_sym(&prefix, mh, ident) {
-                            item_resolved.borrow_mut().push(v.clone());
-                            return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                            let resolved =
+                                (v.id.to_string(), v.module.to_string(), v.kind.clone());
+                            item_resolved.borrow_mut().push(v);
+                            return Some(resolved);
                         }
                         if !prefix.is_empty() {
                             if let Some(v) = self.lookup_mod_sym(mh, ident) {
-                                item_resolved.borrow_mut().push(v.clone());
-                                return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                                let resolved =
+                                    (v.id.to_string(), v.module.to_string(), v.kind.clone());
+                                item_resolved.borrow_mut().push(v);
+                                return Some(resolved);
                             }
                         }
                         return None;
                     }
-                    if let Some(v) = local_map.and_then(|m| m.get(ident)) {
-                        return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                    if let Some((sym_name, sym)) = local_map.and_then(|m| m.get(ident)) {
+                        return Some((
+                            format_rust_node_id(&sym.kind, module, sym_name, sym.id_suffix),
+                            module.to_owned(),
+                            sym.kind.clone(),
+                        ));
                     }
                     if let Some((im, isym)) = parsed.internal_imports.get(ident) {
                         return self.lookup_prefixed_mod_sym(&prefix, im, isym).map(|v| {
-                            item_resolved.borrow_mut().push(v.clone());
-                            (v.0.clone(), v.1.clone(), v.2.clone())
+                            let resolved =
+                                (v.id.to_string(), v.module.to_string(), v.kind.clone());
+                            item_resolved.borrow_mut().push(v);
+                            resolved
                         });
                     }
                     None
                 },
             );
             for entry in item_resolved.into_inner() {
-                resolved_targets.insert(entry.0.clone(), entry);
+                resolved_targets.insert(entry.id.clone(), entry);
             }
             let is_tauri_cmd = item
                 .leading_trivia
@@ -838,24 +1010,35 @@ type EmitNodePart = Vec<(usize, Vec<SemanticNode>)>;
 type EmitJsonPart = Vec<(usize, Vec<String>)>;
 
 impl crate::StagedParse for RustStagedParse {
+    fn set_max_workers(&mut self, max_workers: usize) {
+        self.max_workers = Some(max_workers.max(1));
+    }
+
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
+        if self.indexing_finished {
+            return Err("Cannot index Rust files after emit has begun".into());
+        }
         let indexed = index_rust_batch(&self.root, files, sources)?;
         self.index_item_summaries(indexed);
         Ok(())
     }
 
+    fn finish_indexing(&mut self) {
+        Self::finish_indexing(self);
+    }
+
     fn index_files_owned(&mut self, files: &[(PathBuf, String)]) -> Result<(), String> {
+        if self.indexing_finished {
+            return Err("Cannot index Rust files after emit has begun".into());
+        }
         let index_one = |root: &Path, abs: &Path, src: &str| -> IndexedRustEntry {
             let rel = rel_posix(root, abs);
             let module = file_to_rust_mod(root, abs);
             let items = parse_rust_source_index_only(src);
             (rel, module, items)
         };
-        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let root = self.root.as_path();
             let worker_results: Vec<Vec<(usize, IndexedRustEntry)>> = thread::scope(|scope| {
@@ -915,6 +1098,7 @@ impl crate::StagedParse for RustStagedParse {
         files: &[PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        self.finish_indexing();
         let emit_one = |abs: &Path| -> Result<Vec<SemanticNode>, String> {
             let rel = rel_posix(&self.root, abs);
             let module = file_to_rust_mod(&self.root, abs);
@@ -922,11 +1106,8 @@ impl crate::StagedParse for RustStagedParse {
             let parsed = parse_rust_source(src);
             Ok(self.bind_parsed_file(&rel, &module, src, parsed))
         };
-        if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let worker_results: Vec<Result<EmitNodePart, String>> =
                 thread::scope(|scope| {
@@ -988,6 +1169,7 @@ impl crate::StagedParse for RustStagedParse {
         &mut self,
         files: &[(PathBuf, String)],
     ) -> Result<Vec<Vec<String>>, String> {
+        self.finish_indexing();
         let emit_one = |this: &Self, abs: &Path, src: &str| -> Result<Vec<String>, String> {
             let rel = rel_posix(&this.root, abs);
             let module = file_to_rust_mod(&this.root, abs);
@@ -999,11 +1181,8 @@ impl crate::StagedParse for RustStagedParse {
             }
             Ok(encoded)
         };
-        if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let worker_results: Vec<Result<EmitJsonPart, String>> =
                 thread::scope(|scope| {
@@ -1095,6 +1274,7 @@ impl crate::Adapter for RustLanguageAdapter {
         let parsed_files = parse_rust_batch(source_dir, files, sources)?;
         let mut staged = RustStagedParse::new(source_dir.to_path_buf());
         staged.index_parsed(&parsed_files);
+        staged.finish_indexing();
         let per_file = staged.bind_parsed_batch(parsed_files)?;
 
         let mut nodes = Vec::new();
@@ -1269,7 +1449,32 @@ impl crate::Adapter for RustLanguageAdapter {
                     true,
                 )
                 .unwrap_or_else(|_| new_contract.signature.clone());
-                let sig_changed = old_resolved != new_resolved_norm;
+                let behavior_tags_changed = !input.behavior_tags.is_empty()
+                    && ex.contract.behavior_tags != input.behavior_tags;
+                let sig_semantically_same = !behavior_tags_changed
+                    && (old_resolved == new_resolved_norm || {
+                        let old_sem = crate::semantic_key::derive_for_parts(
+                            &ex.kind,
+                            ex.file_path.as_deref(),
+                            &ex.body,
+                            ex.leading_trivia.as_deref(),
+                            &ex.symbol_spans,
+                            ex.is_span_indexed(),
+                        );
+                        let new_sem = crate::semantic_key::derive_for_parts(
+                            &item.kind,
+                            ex.file_path.as_deref(),
+                            &item.body,
+                            item.leading_trivia.as_deref(),
+                            &symbol_spans,
+                            true,
+                        );
+                        old_sem
+                            .key()
+                            .zip(new_sem.key())
+                            .is_some_and(|(a, b)| a.signature_matches(b))
+                    });
+                let sig_changed = !sig_semantically_same;
                 let new_resolved = render_span_indexed(
                     &new_contract.signature,
                     &new_contract.signature_spans,
@@ -1493,5 +1698,135 @@ impl crate::Adapter for RustLanguageAdapter {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Adapter as _, StagedParse as _};
+
+    #[test]
+    fn staged_parse_interns_shared_paths_and_releases_used_ids_on_emit() {
+        let root = PathBuf::new();
+        let chunk0: Vec<(PathBuf, String)> = vec![
+            (
+                PathBuf::from("src/a_b.rs"),
+                "use crate::dup_mod::main;\npub fn c() -> usize { main() }\npub fn helper() -> usize { 1 }\n"
+                    .to_string(),
+            ),
+            (
+                PathBuf::from("src/dup-mod.rs"),
+                "pub fn main() -> usize { 10 }\npub fn extra() -> usize { 11 }\n".to_string(),
+            ),
+            (
+                PathBuf::from("src/dups.rs"),
+                "pub struct Item;\nimpl Item { pub fn a(&self) -> usize { 1 } }\nimpl Item { pub fn b(&self) -> usize { 2 } }\npub fn dup() -> usize { 1 }\npub fn dup() -> usize { 2 }\npub fn dup__2() -> usize { 3 }\n"
+                    .to_string(),
+            ),
+        ];
+        let chunk1: Vec<(PathBuf, String)> = vec![
+            (
+                PathBuf::from("src/a.rs"),
+                "pub fn b_c() -> usize { 42 }\n".to_string(),
+            ),
+            (
+                PathBuf::from("src/dup_mod.rs"),
+                "pub fn main() -> usize { 20 }\n".to_string(),
+            ),
+        ];
+
+        let mut staged = RustStagedParse::new(root.clone());
+        staged.index_files_owned(&chunk0).unwrap();
+        staged.index_files_owned(&chunk1).unwrap();
+
+        assert!(
+            !staged.used_ids.is_empty(),
+            "Pass-1 collision set should be populated after indexing"
+        );
+
+        // Multiple symbols from the same file must share the exact same `SharedStr` file_path.
+        let dup_mod_syms = staged.mod_lookup.get("dup_mod").unwrap();
+        let (_, main_from_dash) = dup_mod_syms
+            .entries
+            .iter()
+            .find(|(n, _)| n.as_ref() == "extra")
+            .unwrap();
+        let (_, first_main) = dup_mod_syms
+            .entries
+            .iter()
+            .find(|(n, s)| n.as_ref() == "main" && s.id_suffix.is_none())
+            .unwrap();
+        assert!(
+            main_from_dash.file_path.ptr_eq(&first_main.file_path),
+            "symbols in the same Rust file must share a single SharedStr file_path"
+        );
+
+        // Colliding items in `override_ids` must share `SharedStr` with the indexed symbol's file_path.
+        let dup_mod_override_key = staged
+            .override_ids
+            .keys()
+            .find(|(fp, _)| fp.as_str() == "src/dup_mod.rs")
+            .unwrap();
+        let (_, second_main) = dup_mod_syms
+            .entries
+            .iter()
+            .find(|(n, s)| n.as_ref() == "main" && s.id_suffix.is_some())
+            .unwrap();
+        assert!(
+            dup_mod_override_key.0.ptr_eq(&second_main.file_path),
+            "override_ids must reuse the file's SharedStr path"
+        );
+
+        let all_owned: Vec<(PathBuf, String)> =
+            chunk0.iter().chain(chunk1.iter()).cloned().collect();
+        let (paths0, sources0) = crate::borrow_owned_batch(&chunk0);
+        let (paths1, sources1) = crate::borrow_owned_batch(&chunk1);
+        let emitted0 = staged.emit_files(&paths0, &sources0).unwrap();
+
+        assert!(
+            staged.used_ids.is_empty() && staged.used_ids.capacity() == 0,
+            "Pass-1 collision set must be completely released once emit begins"
+        );
+        assert!(
+            staged.index_files_owned(&chunk1).is_err(),
+            "indexing after emit has begun must fail closed"
+        );
+
+        let emitted1 = staged.emit_files(&paths1, &sources1).unwrap();
+        let staged_nodes: Vec<SemanticNode> = emitted0
+            .into_iter()
+            .chain(emitted1)
+            .flatten()
+            .collect();
+        let staged_graph = SemanticGraph::new(staged_nodes).with_project_root(&root);
+
+        let (all_paths, all_sources) = crate::borrow_owned_batch(&all_owned);
+        let single_pass = RustLanguageAdapter
+            .ingest_files(&root, &all_paths, &all_sources)
+            .unwrap()
+            .graph;
+
+        assert_eq!(
+            staged_graph, single_pass,
+            "staged multi-chunk Rust emit must match single-pass ingest identically"
+        );
+
+        // Verify deterministic collision IDs: cross-module underscore collision, colliding module names,
+        // and explicit `__2` suffix collision.
+        assert!(staged_graph.get_node("rs_fn_a_b_c").is_some());
+        assert!(staged_graph.get_node("rs_fn_a_b_c__2").is_some());
+        assert!(staged_graph.get_node("rs_fn_dup_mod_main").is_some());
+        assert!(staged_graph.get_node("rs_fn_dup_mod_main__2").is_some());
+        assert!(staged_graph.get_node("rs_fn_dups_dup").is_some());
+        assert!(staged_graph.get_node("rs_fn_dups_dup__2").is_some());
+        assert!(staged_graph.get_node("rs_fn_dups_dup__2__2").is_some());
+
+        // Cross-chunk `use crate::dup_mod::main;` resolves to the last-write-wins entry (`__2`).
+        let c_node = staged_graph.get_node("rs_fn_a_b_c").unwrap();
+        assert!(
+            c_node.edges.iter().any(|e| e.to == "rs_fn_dup_mod_main__2"),
+            "cross-chunk Rust lookup must preserve deterministic last-write-wins resolution"
+        );
     }
 }

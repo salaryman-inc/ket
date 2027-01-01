@@ -175,6 +175,11 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
                 };
                 remote::fetch_provenance_url(&url, auth.as_ref())?
             } else {
+                crate::service::fail_closed_if_service_enabled(
+                    "provenance export",
+                    Some(store.as_deref().unwrap_or(&src_dir)),
+                    None,
+                )?;
                 let ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
                 let mut atts = Vec::with_capacity(release_attestations.len());
                 for path in release_attestations {
@@ -214,6 +219,7 @@ pub(crate) fn run(action: ProvenanceAction) -> Result<(), String> {
             let mut registry = KeyRegistry::default();
             let has_ket_repo = repo.join(".ket").is_dir();
             if has_ket_repo {
+                crate::service::fail_closed_if_service_enabled("provenance verify", Some(&repo), None)?;
                 let ws = KetWorkspaceServer::new(&repo, None, McpProfile::Full)?;
                 for kp in ws.keys.keys.values() {
                     register_trusted_key(&mut registry, kp)?;

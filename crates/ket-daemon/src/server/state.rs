@@ -1,3 +1,8 @@
+use super::descriptor::{
+    DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteSyncRequest,
+    DaemonRemoteSyncResponse, DaemonSignerCallback, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, RemoteSignRequest, RemoteSignResponse,
+};
 use super::freshness::SessionWatermark;
 use super::handle_json_rpc;
 use super::http::Activity;
@@ -7,57 +12,64 @@ use super::lifecycle::{
 };
 use super::mcp::Sessions;
 use crate::workspace::{
-    build_explore_direct, build_explore_response, check_lens_edit_offline, check_tool_profile,
-    compute_node_provenance, derive_snapshot_index, evaluate_lens_check_edit,
-    execute_search_with_index, filter_status_payload_for_policy, format_superpositions_for_mcp,
-    has_explore_options, reject_read, render_safe_node_code, replay_frontier_graph_readonly,
-    unix_now_secs, DirectExploreInput, DiscoveredWitnessIndex, KetWorkspaceServer,
-    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, McpProfile, NodeChangeProvenance,
-    PreparedCheck, ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses,
-    SearchIndexCache, WorkspaceDirFingerprint, WorkspaceOpenSpec,
+    add_goals_bounded, bound_tracks_response, build_explore_direct, build_explore_unfiltered,
+    build_list_nodes_response, build_next_lens_patch, build_status_response,
+    capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, check_tool_profile,
+    compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
+    evaluate_lens_check_edit, execute_search_with_index, has_explore_options, has_status_options,
+    human_lens_status, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land_snapshot,
+    refresh_lens_conflicts_sidecar_from_snapshot, reject_read, render_safe_node_code,
+    replay_frontier_graph_readonly, unix_now_secs, DaemonCleanResolutionRequest,
+    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
+    DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex, KetWorkspaceServer,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, LensProjectionSnapshot,
+    McpProfile, NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck,
+    ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache,
+    WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
-    event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
+    event_types, CacheMetricsSnapshot, CacheSlotId, CausalPatch, EdgeKind, EventReplayBuffer,
     FrontierId, GraphOp, KetEvent, NodeId, PatchId, PhaseTimings, ReplayPlan, SemanticGraph,
-    SseCursor, StreamConnectedPayload, SuperpositionNode, WorkspaceCacheBudgets,
-    WorkspaceMemoryReport,
+    SharedBoundedCache, SseCursor, StreamConnectedPayload, SuperpositionNode,
+    WorkspaceCacheBudgets, WorkspaceMemoryReport,
 };
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use ket_lang::{create_default_language_registry, LanguageRegistry};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, Semaphore};
 
 const MIN_BROADCAST_CAPACITY: usize = 128;
-const MAX_OPTIMISTIC_VERIFICATION_RETRIES: usize = 3;
 
 /// Structured scope and history metadata indexed alongside each [`KetEvent`] for
 /// scoped MCP subscriptions and bounded `ket_changes` replay.
 #[derive(Debug, Clone, Default)]
-pub(super) struct EventScopeMetadata {
-    pub(super) frontier: String,
-    pub(super) previous_frontier: Option<String>,
-    pub(super) changed_node_ids: BTreeSet<NodeId>,
-    pub(super) removed_node_ids: BTreeSet<NodeId>,
-    pub(super) touched_symbols: BTreeSet<String>,
-    pub(super) touched_modules: BTreeSet<String>,
-    pub(super) touched_tracks: BTreeSet<String>,
-    pub(super) touched_goal_ids: BTreeSet<String>,
-    pub(super) touched_proposals: BTreeSet<String>,
-    pub(super) touched_patch_ids: BTreeSet<PatchId>,
-    pub(super) history_rewritten: bool,
-    pub(super) access_changed: bool,
+pub(crate) struct EventScopeMetadata {
+    pub(crate) frontier: String,
+    pub(crate) previous_frontier: Option<String>,
+    pub(crate) changed_node_ids: BTreeSet<NodeId>,
+    pub(crate) removed_node_ids: BTreeSet<NodeId>,
+    pub(crate) touched_symbols: BTreeSet<String>,
+    pub(crate) touched_modules: BTreeSet<String>,
+    pub(crate) touched_tracks: BTreeSet<String>,
+    pub(crate) touched_goal_ids: BTreeSet<String>,
+    pub(crate) touched_proposals: BTreeSet<String>,
+    pub(crate) touched_patch_ids: BTreeSet<PatchId>,
+    pub(crate) touched_lens_ids: BTreeSet<String>,
+    pub(crate) history_rewritten: bool,
+    pub(crate) access_changed: bool,
 }
 
 /// Replayable workspace event pairing a canonical [`KetEvent`] with internal scope metadata.
 #[derive(Debug, Clone)]
-pub(super) struct EventRecord {
-    pub(super) event: KetEvent,
-    pub(super) scope: EventScopeMetadata,
+pub(crate) struct EventRecord {
+    pub(crate) event: KetEvent,
+    pub(crate) scope: EventScopeMetadata,
 }
 
 impl EventRecord {
@@ -93,14 +105,14 @@ fn generate_stream_epoch() -> String {
 }
 
 /// Per-workspace monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
-pub(super) struct EventHub {
+pub(crate) struct EventHub {
     tenant: String,
     stream_epoch: String,
     inner: Mutex<EventHubInner>,
 }
 
 impl EventHub {
-    pub(super) fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
+    pub(crate) fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
         let capacity = replay_capacity.max(1);
         let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
         Self {
@@ -114,11 +126,45 @@ impl EventHub {
         }
     }
 
-    pub(super) fn stream_epoch(&self) -> &str {
+    pub(crate) fn from_persisted(
+        tenant: impl Into<String>,
+        stream_epoch: impl Into<String>,
+        replay_capacity: usize,
+        latest_seq: u64,
+        persisted: Vec<(u64, EventRecord)>,
+    ) -> Self {
+        let capacity = replay_capacity.max(1);
+        let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
+        Self {
+            tenant: tenant.into(),
+            stream_epoch: stream_epoch.into(),
+            inner: Mutex::new(EventHubInner {
+                upstream: None,
+                buffer: EventReplayBuffer::from_persisted(capacity, latest_seq, persisted),
+                tx,
+            }),
+        }
+    }
+
+    pub(crate) fn push_persisted_record(&self, record: EventRecord) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = record.event.seq;
+        if guard.buffer.push_with_seq(seq, record.clone()) {
+            if record.event.event_type == "upstream.frontier" {
+                guard.upstream = Some(record.event.payload.clone());
+            }
+            let _ = guard.tx.send(record);
+        }
+    }
+
+    pub(crate) fn stream_epoch(&self) -> &str {
         &self.stream_epoch
     }
 
-    pub(super) fn cursor_window(&self) -> (String, u64, u64) {
+    pub(crate) fn cursor_window(&self) -> (String, u64, u64) {
         let guard = self
             .inner
             .lock()
@@ -315,45 +361,45 @@ fn approx_json_bytes(val: &Value) -> usize {
 
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
-pub(super) struct Snapshot {
-    proposal_feedback_count: usize,
-    view_cache: Mutex<BoundedArcLru<SnapshotViewKind, Value>>,
-    pub(super) pending_patch_ids: Vec<String>,
-    pub(super) active_causal_conflicts: Vec<ket_core::CausalConflict>,
-    quarantined_patches: Value,
+pub(crate) struct Snapshot {
+    pub(crate) proposal_feedback_count: usize,
+    view_cache: SharedBoundedCache<SnapshotViewKind, Value>,
+    pub(crate) pending_patch_ids: Vec<String>,
+    pub(crate) active_causal_conflicts: Vec<ket_core::CausalConflict>,
+    pub(crate) quarantined_patches: Value,
     log_integrity: Value,
     secret_audit: Value,
-    registered_witnesses: Value,
     registry: Arc<LanguageRegistry>,
-    historical_witnesses: Mutex<BoundedArcLru<String, DiscoveredWitnessIndex>>,
-    pub(super) releases: crate::releases::Releases,
-    pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
-    pub(super) tracks: Value,
-    pub(super) goals: Value,
-    pub(super) frontier: String,
-    pub(super) graph: SemanticGraph,
-    pub(super) tips: Vec<String>,
+    historical_witnesses: SharedBoundedCache<String, DiscoveredWitnessIndex>,
+    pub(crate) releases: crate::releases::Releases,
+    pub(crate) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
+    pub(crate) tracks: Value,
+    pub(crate) goals: Value,
+    pub(super) status_provenance: Value,
+    pub(crate) frontier: String,
+    pub(crate) graph: SemanticGraph,
+    pub(crate) tips: Vec<String>,
     tracking: ReadTracking,
     search_index: SearchIndexCache,
     read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
-    pub(super) authority_fingerprint: String,
-    pub(super) excised: BTreeSet<String>,
-    pub(super) finality: ket_core::FinalityController,
-    pub(super) patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
-    pub(super) patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>>,
-    pub(super) proposal_journal_events: BTreeMap<String, Vec<KetEvent>>,
-    latest_patch_id: Option<String>,
-    pub(super) store_root: PathBuf,
+    pub(crate) authority_fingerprint: String,
+    pub(crate) excised: BTreeSet<String>,
+    pub(crate) finality: ket_core::FinalityController,
+    pub(crate) patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
+    pub(crate) patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>>,
+    pub(crate) proposal_journal_events: BTreeMap<String, Vec<KetEvent>>,
+    pub(crate) latest_patch_id: Option<String>,
+    pub(crate) store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
     log_entry_count: usize,
-    pub(super) frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
-    frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
-    pub(super) active_superpositions: Vec<SuperpositionNode>,
-    escalations: Vec<Value>,
+    pub(crate) frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    pub(crate) frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    pub(crate) active_superpositions: Vec<SuperpositionNode>,
+    pub(crate) escalations: Vec<Value>,
     node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
-    pub(super) revision: String,
+    pub(crate) revision: String,
 }
 
 const fn op_kind_name(op: &GraphOp) -> &'static str {
@@ -384,6 +430,7 @@ fn build_ui_state(
     let mut audit_entries = Vec::with_capacity(entries.len());
 
     let mut schemas = super::resource_review::initial(&ws.genesis_graph);
+    let mut history_frontiers = resource_review::HistoryFrontiers::new(ws, entries);
     let mut review_budget = 8;
     for (position, entry) in entries.iter().enumerate() {
         let patch = &entry.patch;
@@ -436,7 +483,7 @@ fn build_ui_state(
         }
 
         let summaries = if !excised && entries.len() - position <= 8 {
-            resource_review::history(ws, patch, &mut review_budget)
+            resource_review::history(&mut history_frontiers, patch, &mut review_budget)
         } else {
             BTreeMap::new()
         };
@@ -656,26 +703,26 @@ fn build_ui_state(
 }
 
 impl Snapshot {
-    pub(super) fn capture(ws: &mut KetWorkspaceServer) -> Result<Self, String> {
-        let tracks = ws.call_tool_locked("ket_tracks", &Value::Null)?;
+    pub(crate) fn capture(ws: &KetWorkspaceServer) -> Result<Self, String> {
+        let tracks = ws.tracks_full_snapshot_json();
+        let (status_provenance, _) = ws.build_status_provenance_summary(None, false);
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let read_context = ws.build_read_context_data();
         let entries = ws.log.entries.try_as_slice()?;
+        let mixed_entries = ws.audit_entries()?;
         let mut patch_meta = BTreeMap::new();
         let mut patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>> = BTreeMap::new();
-        for entry in entries {
-            patch_meta.insert(
-                entry.patch.id.clone(),
-                (entry.patch.author.clone(), entry.patch.correlation()),
-            );
-            let targets: BTreeSet<NodeId> = entry
-                .patch
-                .mutates
-                .iter()
-                .map(|op| op.target_node_id().to_owned())
-                .collect();
-            patch_targets.insert(entry.patch.id.clone(), targets);
+        for audit_entry in &mixed_entries {
+            for patch in audit_entry.causal_patches() {
+                let targets: BTreeSet<NodeId> = patch
+                    .mutates
+                    .iter()
+                    .map(|op| op.target_node_id().to_owned())
+                    .collect();
+                patch_meta.insert(patch.id.clone(), (patch.author.clone(), patch.correlation()));
+                patch_targets.insert(patch.id, targets);
+            }
         }
         for patch in &ws.repo.pending_patches {
             patch_meta.insert(
@@ -689,8 +736,11 @@ impl Snapshot {
                 .collect();
             patch_targets.insert(patch.id.clone(), targets);
         }
-        let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
-        let log_entry_count = entries.len();
+        let latest_patch_id = mixed_entries
+            .last()
+            .and_then(|e| e.patch_ids().into_iter().last())
+            .or_else(|| entries.last().map(|e| e.patch.id.clone()));
+        let log_entry_count = mixed_entries.len();
         let node_provenance =
             compute_node_provenance(entries, &ws.excised_patch_ids, &ws.repo.frontier_tips);
         let mut frontier_snapshots = ws.repo.frontier_snapshots.clone();
@@ -712,28 +762,31 @@ impl Snapshot {
         let quarantined_patches = json!(ws.quarantined_patches);
         let log_integrity = json!(ws.log.verify_integrity(Some(&ws.keys)));
         let secret_audit = json!(ws.audit_secrets().ok());
-        let registered_witnesses = json!(ws
-            .repo
-            .registered_witnesses
-            .iter()
-            .map(|w| json!({"id": w.id, "description": w.description, "targetNodes": w.target_nodes}))
-            .collect::<Vec<_>>());
         let budgets = ws.cache_budgets();
+        let pool = ws.cache_pool();
+        let view_cache =
+            SharedBoundedCache::new(CacheSlotId::SnapshotViews, budgets.snapshot_view_bytes);
+        view_cache.attach_pool(&pool);
+        let historical_witnesses = SharedBoundedCache::new(
+            CacheSlotId::WitnessSnapshots,
+            budgets.witness_snapshot_bytes,
+        );
+        historical_witnesses.attach_pool(&pool);
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
-            view_cache: Mutex::new(BoundedArcLru::new(budgets.snapshot_view_bytes)),
+            view_cache,
             pending_patch_ids,
             active_causal_conflicts,
             quarantined_patches,
             log_integrity,
             secret_audit,
-            registered_witnesses,
             registry: Arc::clone(&ws.registry),
-            historical_witnesses: Mutex::new(BoundedArcLru::new(budgets.witness_snapshot_bytes)),
+            historical_witnesses,
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
+            status_provenance,
             frontier,
             graph: ws.repo.graph.clone(),
             tips,
@@ -793,105 +846,413 @@ impl Snapshot {
     }
 
     pub(super) fn view_cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
-        self.view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot("snapshot_views", shared_holders)
+        self.view_cache.snapshot("snapshot_views", shared_holders)
     }
 
     pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
-        self.view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_max_bytes(budgets.snapshot_view_bytes);
+        self.view_cache.set_max_bytes(budgets.snapshot_view_bytes);
         self.historical_witnesses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_max_bytes(budgets.witness_snapshot_bytes);
     }
 
-    pub(super) fn status_json(&self) -> Arc<Value> {
-        {
-            let mut cache = self
-                .view_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&SnapshotViewKind::Status) {
-                return hit;
+    fn with_status_input<R>(&self, f: impl FnOnce(&DirectStatusInput<'_>) -> R) -> R {
+        let discovered = self.discovered_witnesses().ok();
+        let input = DirectStatusInput {
+            frontier: &self.frontier,
+            graph: &self.graph,
+            pending_patch_ids: &self.pending_patch_ids,
+            quarantined_patches: &self.quarantined_patches,
+            active_superpositions: &self.active_superpositions,
+            active_causal_conflicts: &self.active_causal_conflicts,
+            log_integrity: &self.log_integrity,
+            finality: &self.finality,
+            secret_audit: (!self.secret_audit.is_null()).then_some(&self.secret_audit),
+            registered_witnesses: RegisteredWitnesses::Summaries(
+                &self.read_context.registered_witnesses,
+            ),
+            discovered_witnesses: discovered.as_deref(),
+        };
+        f(&input)
+    }
+
+    fn build_status_for_args_uncached(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let mut status = self.with_status_input(|input| build_status_response(input, policy, args))?;
+        if policy.is_none() {
+            self.append_blocked_counterexamples(&mut status);
+        }
+        if status.get("section").is_none() {
+            self.merge_scoped_status_provenance(&mut status, policy);
+        }
+        Ok(status)
+    }
+
+    pub(super) fn patch_fully_visible_for_policy(
+        &self,
+        pid: &str,
+        pol: &ket_crypto::CapabilityPolicy,
+    ) -> bool {
+        if pol.allowed_read_modules.is_empty() {
+            return false;
+        }
+        let Some(targets) = self.patch_targets.get(pid) else {
+            return false;
+        };
+        !targets.is_empty()
+            && targets.iter().all(|nid| {
+                self.graph.get_node(nid).is_some_and(|n| {
+                    crate::workspace::classify_node_read_access(n, Some(pol))
+                        == crate::workspace::NodeReadAccess::Full
+                })
+            })
+    }
+
+    pub(super) fn proposal_fully_visible_for_policy(
+        &self,
+        prop: &Value,
+        pol: &ket_crypto::CapabilityPolicy,
+    ) -> bool {
+        let Some(ids) = prop["patchIds"].as_array() else {
+            return false;
+        };
+        !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| id.as_str().is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol)))
+    }
+
+    pub(super) fn tracks_for_policy(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+    ) -> Value {
+        let Some(pol) = policy else {
+            return self.tracks.clone();
+        };
+        let mut raw = self.tracks.clone();
+        let mut acl_filtered = false;
+        if let Some(arr) = raw["proposals"].as_array_mut() {
+            let before = arr.len();
+            arr.retain(|prop| self.proposal_fully_visible_for_policy(prop, pol));
+            if arr.len() < before {
+                acl_filtered = true;
             }
         }
-        let t0 = Instant::now();
-        let mut nodes: Vec<Value> = Vec::new();
-        self.graph.visit_all_node_metas(|n| {
-            if n.is_opaque_scope() {
-                return;
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove("emittedEvents");
+        }
+        if acl_filtered {
+            raw["filtered"] = json!(true);
+        }
+        raw
+    }
+
+    fn merge_scoped_status_provenance(
+        &self,
+        status: &mut Value,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+    ) {
+        let Some(dst) = status.as_object_mut() else {
+            return;
+        };
+        let Some(src) = self.status_provenance.as_object() else {
+            return;
+        };
+        let Some(pol) = policy else {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
             }
-            let file_path = n
-                .effective_file_path()
-                .unwrap_or_else(|| format!("{}.{}", n.module, n.language));
-            let mut item = json!({
-                "id": n.id,
-                "symbol": format!("{}::{}", n.module, n.name),
-                "module": n.module,
-                "name": n.name,
-                "kind": n.kind,
-                "language": n.language,
-                "filePath": file_path,
-                "signature": n.contract.signature,
-            });
-            if n.is_confidential() {
-                item["redacted"] = json!(true);
-                item["confidentialityMode"] = json!(n.confidentiality_mode().as_str());
-            }
-            nodes.push(item);
-        });
-        let counterexamples: BTreeMap<String, &ket_core::CounterexampleTrace> = self
-            .finality
-            .records
-            .iter()
-            .filter_map(|(pid, rec)| rec.counterexample.as_ref().map(|ce| (pid.clone(), ce)))
+            return;
+        };
+        let mut filtered = false;
+        let visible_patches: Vec<Value> = src
+            .get("patchSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let ok = item["patchId"]
+                    .as_str()
+                    .is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol));
+                if !ok {
+                    filtered = true;
+                }
+                ok
+            })
+            .cloned()
             .collect();
-        let formatted_superpositions = format_superpositions_for_mcp(
-            &self.active_superpositions,
-            &self.graph,
-            None,
-            None,
-            Some(&self.finality),
-            false,
+        let visible_patch_map: BTreeMap<&str, &Value> = visible_patches
+            .iter()
+            .filter_map(|item| item["patchId"].as_str().map(|pid| (pid, item)))
+            .collect();
+        let visible_cs: Vec<Value> = src
+            .get("changeSetSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let members = item["memberIds"].as_array()?;
+                let kept_ids: Vec<&str> = members
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|pid| self.patch_fully_visible_for_policy(pid, pol))
+                    .collect();
+                let item_filtered = kept_ids.len() < members.len();
+                if item_filtered {
+                    filtered = true;
+                }
+                if kept_ids.is_empty() {
+                    return None;
+                }
+                let mut cs_settled = 0usize;
+                let mut cs_tentative = 0usize;
+                let mut cs_excised = 0usize;
+                let mut cs_rolled_back = 0usize;
+                let mut cs_parents = BTreeSet::new();
+                let mut cs_conflict_count = 0usize;
+                for pid in &kept_ids {
+                    if let Some(pview) = visible_patch_map.get(pid) {
+                        match pview["finality"]["localState"].as_str() {
+                            Some("settled") => cs_settled += 1,
+                            Some("tentative") => cs_tentative += 1,
+                            Some("excised") => cs_excised += 1,
+                            Some("rolled_back") => cs_rolled_back += 1,
+                            _ => {}
+                        }
+                        if pview["conflicts"]["hasConflict"] == true {
+                            cs_conflict_count += 1;
+                        }
+                        if let Some(pars) = pview["dependencies"]["parents"].as_array() {
+                            for par in pars.iter().filter_map(Value::as_str) {
+                                if self.patch_fully_visible_for_policy(par, pol) {
+                                    cs_parents.insert(par.to_owned());
+                                }
+                            }
+                        }
+                    } else if let Some(rec) = self.finality.records.get(*pid) {
+                        match rec.state {
+                            ket_core::FinalityState::Settled => cs_settled += 1,
+                            ket_core::FinalityState::Tentative => cs_tentative += 1,
+                            ket_core::FinalityState::Excised => cs_excised += 1,
+                            ket_core::FinalityState::RolledBack => cs_rolled_back += 1,
+                        }
+                    }
+                }
+                let mut cloned = item.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert(
+                        "memberIds".to_owned(),
+                        Value::Array(kept_ids.iter().map(|id| json!(id)).collect()),
+                    );
+                    obj.insert(
+                        "dependencies".to_owned(),
+                        json!({"parents": cs_parents.into_iter().collect::<Vec<_>>()}),
+                    );
+                    obj.insert("conflicts".to_owned(), json!({"count": cs_conflict_count}));
+                    obj.insert(
+                        "finality".to_owned(),
+                        json!({
+                            "local": {
+                                "settledCount": cs_settled,
+                                "tentativeCount": cs_tentative,
+                                "excisedCount": cs_excised,
+                                "rolledBackCount": cs_rolled_back,
+                            },
+                            "excised": cs_excised > 0,
+                        }),
+                    );
+                    obj.remove("totalMemberCount");
+                    if item_filtered {
+                        obj.insert("filtered".to_owned(), json!(true));
+                    }
+                }
+                Some(cloned)
+            })
+            .collect();
+        let visible_proposals: Vec<Value> = src
+            .get("proposalSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let ok = item["memberIds"].as_array().is_some_and(|arr| {
+                    !arr.is_empty()
+                        && arr.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol))
+                        })
+                });
+                if !ok {
+                    filtered = true;
+                }
+                ok
+            })
+            .cloned()
+            .collect();
+        let mut settled = 0usize;
+        let mut tentative = 0usize;
+        let mut excised = 0usize;
+        let mut rolled_back = 0usize;
+        let mut visible_excised_ids = Vec::new();
+        if let Some(map) = dst.get_mut("finality").and_then(Value::as_object_mut) {
+            let before = map.len();
+            map.retain(|pid, _| self.patch_fully_visible_for_policy(pid, pol));
+            if map.len() < before {
+                filtered = true;
+            }
+            let mut total_visible = 0usize;
+            for (pid, rec) in &self.finality.records {
+                if !self.patch_fully_visible_for_policy(pid, pol) {
+                    filtered = true;
+                    continue;
+                }
+                total_visible += 1;
+                match rec.state {
+                    ket_core::FinalityState::Settled => settled += 1,
+                    ket_core::FinalityState::Tentative => tentative += 1,
+                    ket_core::FinalityState::Excised => {
+                        excised += 1;
+                        visible_excised_ids.push(pid.clone());
+                    }
+                    ket_core::FinalityState::RolledBack => rolled_back += 1,
+                }
+            }
+            dst.insert("finalityCount".to_owned(), json!(total_visible));
+            dst.insert(
+                "finalityByState".to_owned(),
+                json!({
+                    "tentative": tentative,
+                    "settled": settled,
+                    "excised": excised,
+                    "rolled_back": rolled_back,
+                }),
+            );
+        }
+        let mut pending_review_count = 0usize;
+        let mut checks_failed_count = 0usize;
+        let mut ready_count = 0usize;
+        let mut blocked_count = 0usize;
+        for pview in &visible_proposals {
+            if pview["finality"]["hostedGates"]["reviewStatus"].as_str() == Some("pending_review")
+            {
+                pending_review_count += 1;
+            }
+            match pview["finality"]["hostedGates"]["verificationStatus"].as_str() {
+                Some("checks_failed") => checks_failed_count += 1,
+                Some("passed")
+                    if pview["conflicts"]["clean"] == true
+                        && (pview["finality"]["hostedGates"]["approvalRequired"] == false
+                            || pview["finality"]["hostedGates"]["approved"] == true) =>
+                {
+                    ready_count += 1;
+                }
+                _ => {}
+            }
+            if pview["conflicts"]["clean"] == false {
+                blocked_count += 1;
+            }
+        }
+        dst.insert("changeSetSummaries".to_owned(), Value::Array(visible_cs));
+        dst.insert("patchSummaries".to_owned(), Value::Array(visible_patches));
+        dst.insert(
+            "proposalSummaries".to_owned(),
+            Value::Array(visible_proposals.clone()),
         );
-        let test_witnesses = self
-            .discovered_witnesses()
-            .map_or_default(|idx| idx.expand_status_json(&self.graph));
-        let built = json!({
-            "ok": true,
-            "frontier": self.frontier,
-            "nodeCount": nodes.len(),
-            "nodes": nodes,
-            "pendingPatches": self.pending_patch_ids,
-            "quarantinedPatches": self.quarantined_patches,
-            "activeSuperpositions": formatted_superpositions,
-            "activeCausalConflicts": self.active_causal_conflicts,
-            "logIntegrity": self.log_integrity,
-            "finality": self.finality.records,
-            "counterexamples": counterexamples,
-            "secretAudit": self.secret_audit,
-            "registeredWitnesses": self.registered_witnesses,
-            "testWitnesses": test_witnesses,
-        });
+        dst.insert(
+            "finalitySeparation".to_owned(),
+            json!({
+                "local": {
+                    "settledCount": settled,
+                    "tentativeCount": tentative,
+                    "excisedCount": excised,
+                    "rolledBackCount": rolled_back,
+                    "legacyTentativePresent": tentative > 0,
+                },
+                "excisions": {
+                    "count": visible_excised_ids.len(),
+                    "excisedPatchIds": visible_excised_ids,
+                },
+                "hostedGates": {
+                    "openProposals": visible_proposals.len(),
+                    "pendingReview": pending_review_count,
+                    "checksFailed": checks_failed_count,
+                    "ready": ready_count,
+                    "blocked": blocked_count,
+                },
+            }),
+        );
+        if filtered {
+            dst.insert("filtered".to_owned(), json!(true));
+        }
+    }
+
+    fn append_blocked_counterexamples(&self, status: &mut Value) {
+        let Some(counterexamples) = status["counterexamples"].as_object_mut() else {
+            return;
+        };
+        if let Ok(raw) = std::fs::read(self.store_root.join(".ket/recovery/blocked-landings.json")) {
+            if let Ok(blocked) =
+                serde_json::from_slice::<Vec<crate::workspace::BlockedLandingRecord>>(&raw)
+            {
+                for rec in blocked {
+                    if self.finality.records.contains_key(&rec.patch_id) {
+                        continue;
+                    }
+                    if let Some(ce) = rec.counterexamples.into_iter().next() {
+                        counterexamples.entry(rec.patch_id).or_insert_with(|| json!(ce));
+                    }
+                }
+            }
+        }
+    }
+
+    fn explore_unfiltered(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        self.with_status_input(|input| build_explore_unfiltered(input, policy, args))
+    }
+
+    pub(super) fn status_json_for_args(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if policy.is_none() && !has_status_options(args) {
+            return Ok((*self.status_json()).clone());
+        }
+        self.build_status_for_args_uncached(policy, args)
+    }
+
+    pub(super) fn status_json(&self) -> Arc<Value> {
+        if let Some(hit) = self.view_cache.get(&SnapshotViewKind::Status) {
+            return hit;
+        }
+        let t0 = Instant::now();
+        let built = self
+            .build_status_for_args_uncached(None, &Value::Null)
+            .unwrap_or_else(|err| json!({ "ok": false, "error": err }));
         let approx_bytes = approx_json_bytes(&built);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(built);
-        let mut cache = self
-            .view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SnapshotViewKind::Status, approx_bytes as u64, elapsed_us);
-        cache.insert(SnapshotViewKind::Status, Arc::clone(&arc), approx_bytes);
+        self.view_cache.record_miss_and_insert(
+            SnapshotViewKind::Status,
+            Arc::clone(&arc),
+            approx_bytes,
+            approx_bytes as u64,
+            elapsed_us,
+            None,
+        );
         arc
     }
 
     pub(super) fn status_json_with_opaque(&self) -> Value {
-        if !self.graph.has_restricted_nodes() {
+        if !self.graph.has_restricted_nodes()
+            || self.graph.nodes.len() > DEFAULT_STATUS_INLINE_NODE_THRESHOLD
+        {
             return (*self.status_json()).clone();
         }
         let mut out = (*self.status_json()).clone();
@@ -921,16 +1282,6 @@ impl Snapshot {
         out
     }
 
-    pub(super) fn formatted_superpositions(&self) -> Vec<Value> {
-        format_superpositions_for_mcp(
-            &self.active_superpositions,
-            &self.graph,
-            None,
-            None,
-            Some(&self.finality),
-            false,
-        )
-    }
     fn base_scope(&self, previous: &Self) -> EventScopeMetadata {
         EventScopeMetadata {
             frontier: self.frontier.clone(),
@@ -1122,7 +1473,7 @@ impl Snapshot {
         changed
     }
 
-    pub(super) fn changes(&self, previous: &Self, events: &EventHub) {
+    pub(crate) fn changes(&self, previous: &Self, events: &EventHub) {
         let (latest_actor, latest_correlation) = if self.latest_patch_id == previous.latest_patch_id
         {
             (None, None)
@@ -1527,8 +1878,7 @@ impl Snapshot {
     fn read(&self, name: &str, args: &Value, timings: &mut PhaseTimings) -> Result<Value, String> {
         match name {
             "ket_status" => {
-                let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
-                if let Some(actor_id) = args["actorId"]
+                let policy = if let Some(actor_id) = args["actorId"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1537,7 +1887,7 @@ impl Snapshot {
                     let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
                     timings.credential_us += PhaseTimings::elapsed_us(cred_start);
                     match res {
-                        Ok((_, policy, hit)) => {
+                        Ok((_, pol, hit)) => {
                             if !args["cert"].is_null() || !args["certRef"].is_null() {
                                 if hit {
                                     timings.cache_hits = timings.cache_hits.saturating_add(1);
@@ -1545,39 +1895,16 @@ impl Snapshot {
                                     timings.cache_misses = timings.cache_misses.saturating_add(1);
                                 }
                             }
-                            let base_status = self.status_json_with_opaque();
-                            let mut out = filter_status_payload_for_policy(
-                                &base_status,
-                                &self.graph,
-                                &policy,
-                            );
-                            out["activeSuperpositions"] =
-                                Value::Array(format_superpositions_for_mcp(
-                                    &self.active_superpositions,
-                                    &self.graph,
-                                    Some(&policy),
-                                    None,
-                                    Some(&self.finality),
-                                    raw_superpositions,
-                                ));
-                            Ok(out)
+                            Some(pol)
                         }
-                        Err((reason, cert_decision)) => Ok(reject_read(&reason, cert_decision)),
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
                     }
-                } else if raw_superpositions {
-                    let mut out = (*self.status_json()).clone();
-                    out["activeSuperpositions"] = Value::Array(format_superpositions_for_mcp(
-                        &self.active_superpositions,
-                        &self.graph,
-                        None,
-                        None,
-                        Some(&self.finality),
-                        true,
-                    ));
-                    Ok(out)
                 } else {
-                    Ok((*self.status_json()).clone())
-                }
+                    None
+                };
+                self.status_json_for_args(policy.as_ref(), args)
             }
             "ket_explore" => {
                 let policy = if let Some(actor_id) = args["actorId"]
@@ -1615,7 +1942,7 @@ impl Snapshot {
                     };
                     let secret_audit_filtered = policy.as_ref().is_some_and(|pol| {
                         self.secret_audit.as_object().is_some_and(|audit| {
-                            ["scopes", "secrets", "needsRotation"].iter().any(|key| {
+                            ["scopes", "secrets", "needsRotation", "lifecycle"].iter().any(|key| {
                                 audit
                                     .get(*key)
                                     .and_then(Value::as_array)
@@ -1646,24 +1973,41 @@ impl Snapshot {
                         secret_audit_filtered,
                     };
                     let mut result = build_explore_direct(&input, policy.as_ref(), args)?;
-                    crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                    add_goals_bounded(&mut result, &self.goals, policy.as_ref(), args)?;
                     return Ok(result);
                 }
-                let base_status = if policy.is_some() {
-                    self.status_json_with_opaque()
-                } else {
-                    (*self.status_json()).clone()
-                };
-                let mut result = build_explore_response(
-                    &base_status,
-                    &self.graph,
-                    &self.active_superpositions,
-                    &self.finality,
-                    policy.as_ref(),
-                    args,
-                )?;
-                crate::workspace::add_goals(&mut result, &self.goals, policy.as_ref(), args);
+                let mut result = self.explore_unfiltered(policy.as_ref(), args)?;
+                add_goals_bounded(&mut result, &self.goals, policy.as_ref(), args)?;
                 Ok(result)
+            }
+            "ket_list_nodes" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                build_list_nodes_response(&self.graph, &self.frontier, policy.as_ref(), args)
             }
             "ket_search" => {
                 let policy = if let Some(actor_id) = args["actorId"]
@@ -1707,7 +2051,35 @@ impl Snapshot {
                 )
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
-            "ket_tracks" => Ok(self.tracks.clone()),
+            "ket_tracks" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                bound_tracks_response(&self.tracks_for_policy(policy.as_ref()), args)
+            }
             "ket_read" => {
                 let mut cred_us = 0.0;
                 let mut cert_hit = None;
@@ -1719,12 +2091,8 @@ impl Snapshot {
                     self.read_context.as_ref(),
                     |target_graph| {
                         let live_witnesses = self.discovered_witnesses()?;
-                        let mut cache = self
-                            .historical_witnesses
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         derive_snapshot_index(
-                            &mut cache,
+                            &self.historical_witnesses,
                             &self.graph,
                             &live_witnesses,
                             target_graph,
@@ -1793,7 +2161,7 @@ impl ActiveWorkspace {
     fn publish_snapshot_if_needed(
         &self,
         events: &EventHub,
-        ws: &mut KetWorkspaceServer,
+        ws: &KetWorkspaceServer,
         force: bool,
     ) -> Result<(), String> {
         let previous = self.snapshot();
@@ -1817,7 +2185,9 @@ impl ActiveWorkspace {
         let mut caches = report.caches;
         caches.retain(|c| c.name != "snapshot_views");
         caches.push(snap_view_metrics);
-        WorkspaceMemoryReport::build(report.budgets, report.baseline, caches)
+        let pool = ws.cache_pool();
+        pool.enrich_snapshots(&mut caches);
+        WorkspaceMemoryReport::build_with_pool(report.budgets, pool.summary(), report.baseline, caches)
     }
 }
 
@@ -1917,9 +2287,20 @@ fn configured_max_concurrent_reads() -> usize {
         .clamp(1, 256)
 }
 
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+fn cancelled_rpc_response(req: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": { "code": -32800, "message": "Request cancelled" }
+    })
+}
+
 impl Dispatcher {
-    #[cfg(test)]
-    pub(super) fn new(
+    pub(super) fn new_foreground(
         workspace: Arc<Mutex<KetWorkspaceServer>>,
         event_replay_capacity: usize,
     ) -> Result<Self, String> {
@@ -1935,6 +2316,14 @@ impl Dispatcher {
             clock,
             None,
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(
+        workspace: Arc<Mutex<KetWorkspaceServer>>,
+        event_replay_capacity: usize,
+    ) -> Result<Self, String> {
+        Self::new_foreground(workspace, event_replay_capacity)
     }
 
     pub(super) fn new_with_lifecycle(
@@ -1959,7 +2348,7 @@ impl Dispatcher {
             };
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events.clone()));
-            let snap = Snapshot::capture(&mut ws)?;
+            let snap = Snapshot::capture(&ws)?;
             let tools = ws.get_tool_definitions();
             let profile = ws.profile;
             let spec = ws.capture_open_spec();
@@ -2019,6 +2408,16 @@ impl Dispatcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             WorkspaceSlot::Active(_)
+        )
+    }
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        matches!(
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            WorkspaceSlot::ShuttingDown
         )
     }
 
@@ -2115,7 +2514,7 @@ impl Dispatcher {
             ws.apply_open_spec(&spec);
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events));
-            let snap = Arc::new(Snapshot::capture(&mut ws)?);
+            let snap = Arc::new(Snapshot::capture(&ws)?);
             let initial_evictions = ws.memory_attribution().total_evictions;
             Ok::<_, String>((ws, snap, initial_evictions))
         })
@@ -2124,6 +2523,13 @@ impl Dispatcher {
         .and_then(|r| r);
 
         let wake_us = wake_start.elapsed().as_micros() as u64;
+        if ket_core::startup_profile_enabled() {
+            ket_core::startup_profile_span(
+                "daemon.wake",
+                wake_start,
+                &format!("ok={}", reopened.is_ok()),
+            );
+        }
         let now = self.clock.now_monotonic();
 
         match reopened {
@@ -2710,7 +3116,7 @@ impl Dispatcher {
                 let (mut ws, recovered) = active.lock_workspace_recovered()?;
                 let _lock = ws.lock_current()?;
                 if recovered {
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                    active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                 }
                 Ok::<_, String>(active.build_memory_report(&ws))
             })
@@ -2785,14 +3191,8 @@ impl Dispatcher {
         self: &Arc<Self>,
         view: &Arc<Snapshot>,
     ) -> Result<Value, String> {
-        {
-            let mut cache = view
-                .view_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cache.get(&SnapshotViewKind::UiState) {
-                return Ok((*cached).clone());
-            }
+        if let Some(cached) = view.view_cache.get(&SnapshotViewKind::UiState) {
+            return Ok((*cached).clone());
         }
         let t0 = Instant::now();
         let view_clone = Arc::clone(view);
@@ -2811,12 +3211,14 @@ impl Dispatcher {
         let approx_bytes = approx_json_bytes(&built);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(built);
-        let mut cache = view
-            .view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SnapshotViewKind::UiState, approx_bytes as u64, elapsed_us);
-        cache.insert(SnapshotViewKind::UiState, Arc::clone(&arc), approx_bytes);
+        view.view_cache.record_miss_and_insert(
+            SnapshotViewKind::UiState,
+            Arc::clone(&arc),
+            approx_bytes,
+            approx_bytes as u64,
+            elapsed_us,
+            None,
+        );
         Ok((*arc).clone())
     }
 
@@ -2832,7 +3234,7 @@ impl Dispatcher {
             let _lock = ws.lock_current()?;
             let sync_queue_us = PhaseTimings::elapsed_us(lock_start);
             if recovered {
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
             }
             let result = operation(&mut ws);
             let mut timings = ws.last_phase_timings;
@@ -2854,7 +3256,7 @@ impl Dispatcher {
             let (mut ws, recovered) = active.lock_workspace_recovered()?;
             let _lock = ws.lock_current()?;
             if recovered {
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
             }
             operation(&mut ws)
         })
@@ -2865,15 +3267,27 @@ impl Dispatcher {
     /// Execute dry-run `ket_check` with compiler/witness verification completely outside
     /// `Mutex<KetWorkspaceServer>`, `self.writer`, and `.ket/lock`.
     pub(super) async fn check(self: &Arc<Self>, args: Value) -> Result<Value, String> {
-        self.check_timed(args).await.map(|(val, _)| val)
+        self.check_timed(args, true, None).await.map(|(val, _)| val)
     }
 
-    async fn check_timed(self: &Arc<Self>, args: Value) -> Result<(Value, PhaseTimings), String> {
+    async fn check_timed(
+        self: &Arc<Self>,
+        args: Value,
+        ui_preview: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
+        if is_cancelled(cancel.as_ref()) {
+            return Err("Request cancelled".into());
+        }
         let active = self.ensure_active().await?;
         let mut timings = PhaseTimings::default();
         let state = self.clone();
+        let cancel_prep = cancel.clone();
         let (prepared, prep_timings) = tokio::task::spawn_blocking(move || {
+            if is_cancelled(cancel_prep.as_ref()) {
+                return Err("Request cancelled".into());
+            }
             let mut t = PhaseTimings::default();
             let q_start = Instant::now();
             let (mut ws, recovered) = active.lock_workspace_recovered()?;
@@ -2881,27 +3295,46 @@ impl Dispatcher {
             t.queue_us += PhaseTimings::elapsed_us(q_start);
             if recovered {
                 let pub_start = Instant::now();
-                active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                 let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                 t.snapshot_publish_us += pub_us;
                 t.storage_us += pub_us;
             }
+            if is_cancelled(cancel_prep.as_ref()) {
+                return Err("Request cancelled".into());
+            }
             let p_start = Instant::now();
-            let prep = ws.prepare_check_locked(&args)?;
+            let prep = if ui_preview {
+                ws.prepare_ui_check_locked(&args)?
+            } else {
+                ws.prepare_check_locked(&args)?
+            };
             t.preparation_us += PhaseTimings::elapsed_us(p_start);
             Ok::<_, String>((prep, t))
         })
         .await
         .map_err(|e| format!("Workspace check preparation failed: {e}"))??;
         timings.add_assign(&prep_timings);
+        if is_cancelled(cancel.as_ref()) {
+            return Err("Request cancelled".into());
+        }
         match prepared {
             PreparedCheck::Immediate(val) => Ok((val, timings)),
             PreparedCheck::NeedsVerification(job) => {
+                let job = match cancel.as_ref() {
+                    Some(flag) => {
+                        job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag)))
+                    }
+                    None => *job,
+                };
                 let ver_start = Instant::now();
                 let res = tokio::task::spawn_blocking(move || job.execute())
                     .await
                     .map_err(|e| format!("Workspace check verification failed: {e}"))?;
                 timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+                if is_cancelled(cancel.as_ref()) {
+                    return Err("Request cancelled".into());
+                }
                 Ok((res, timings))
             }
         }
@@ -2937,7 +3370,7 @@ impl Dispatcher {
             timings.queue_us += async_queue_us + sync_queue_us;
             let _lock = ws.lock_current()?;
             let pub_start = Instant::now();
-            active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
+            active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
             let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
             timings.snapshot_publish_us += pub_us;
             timings.storage_us += pub_us;
@@ -2947,47 +3380,455 @@ impl Dispatcher {
         .map_err(|e| format!("Workspace write task failed: {e}"))?
     }
 
-    /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
-    pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
-        if !self.is_active() {
-            return Ok(());
-        }
-        self.write(|ws| {
-            ws.refresh_superpositions()?;
-            ws.spawn_due_webhook_flush();
-            Ok(())
+    fn observed_upstream_frontier(&self) -> Option<ObservedUpstreamFrontier> {
+        let value = self.events.upstream()?;
+        let obj = value.as_object()?;
+        let remote = obj.get("remote")?.as_str()?.to_owned();
+        let frontier = obj.get("frontier")?.as_str()?.to_owned();
+        let seq = obj.get("seq").and_then(Value::as_u64);
+        Some(ObservedUpstreamFrontier {
+            remote,
+            frontier,
+            seq,
+            diverged: false,
+        })
+    }
+
+    /// Return lightweight workspace context for CLI coordination without opening a second workspace.
+    pub(super) async fn workspace_context(
+        self: &Arc<Self>,
+    ) -> Result<DaemonWorkspaceContext, String> {
+        let observed = self.observed_upstream_frontier();
+        self.query(move |ws| {
+            let remotes = ws
+                .remotes
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.url.clone()))
+                .collect();
+            let revoked_actors = ws.access.revoked_actors.keys().cloned().collect();
+            let public_keys = ws
+                .keys
+                .keys
+                .iter()
+                .map(|(id, kp)| (id.clone(), kp.public_key_b64.clone()))
+                .collect();
+            let enrolled_actors = ws.policies.keys().cloned().collect();
+            let active_certs = ws.access.active_certs.clone();
+            let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
+            Ok(DaemonWorkspaceContext {
+                source_dir: ws.source_dir.clone(),
+                store_root: ws.store_root.clone(),
+                workspace_id: ws.workspace_id(),
+                frontier: ws.repo.frontier_id(),
+                revision: ws.revision_id()?,
+                default_landing_track: ws.default_landing_track(),
+                key_id: ws.key_id.clone(),
+                unsafe_unsandboxed_witnesses: ws.unsafe_unsandboxed_witnesses,
+                remotes,
+                revoked_actors,
+                public_keys,
+                enrolled_actors,
+                active_certs,
+                remote_freshness,
+                change_set_protocol_active: ws.change_set_publication_active(),
+            })
         })
         .await
     }
 
+    /// Plan local lens edits into unsigned batches using the active workspace without duplicating opens.
+    pub(super) async fn prepare_lens_land(
+        self: &Arc<Self>,
+        req: DaemonLandPrepareRequest,
+    ) -> Result<DaemonLandPrepareResponse, String> {
+        self.query(move |ws| prepare_lens_land(ws, &req)).await
+    }
+
+    /// Stamp the next unsigned lens patch for multi-batch landing using current daemon patch counter and tips.
+    pub(super) async fn build_next_lens_patch(
+        self: &Arc<Self>,
+        req: DaemonLandPatchRequest,
+    ) -> Result<CausalPatch, String> {
+        self.query(move |ws| build_next_lens_patch(ws, &req)).await
+    }
+
+    /// Submit a client-signed `ket-change-set-v1` lens change set on the active daemon.
+    pub(super) async fn land_lens_change_set(
+        self: &Arc<Self>,
+        req: crate::user_service::LandChangeSetSubmitRequest,
+    ) -> Result<crate::user_service::LandChangeSetOutcomeResponse, String> {
+        self.write(move |ws| {
+            crate::user_service::handler::execute_land_change_set_on_workspace(ws, &req, true)
+                .map_err(crate::WorkspaceError::into_message)
+        })
+        .await
+    }
+
+    /// Prepare a clean auto-resolution candidate for client-side verification and signing.
+    pub(super) async fn prepare_clean_resolution(
+        self: &Arc<Self>,
+        req: DaemonCleanResolutionRequest,
+    ) -> Result<DaemonCleanResolutionResponse, String> {
+        self.query(move |ws| prepare_clean_resolution(ws, &req))
+            .await
+    }
+
+    /// Reconcile a local lens directory against the daemon's current Frontier after landing.
+    pub(super) async fn reconcile_lens_land(
+        self: &Arc<Self>,
+        req: DaemonLandReconcileRequest,
+    ) -> Result<DaemonLandReconcileResponse, String> {
+        let (registry, graph, frontier, revision, source_dir, store_root) = self
+            .query(|ws| {
+                Ok((
+                    Arc::clone(&ws.registry),
+                    ws.repo.graph.clone(),
+                    ws.repo.frontier_id(),
+                    ws.revision_id()?,
+                    ws.source_dir.clone(),
+                    ws.store_root.clone(),
+                ))
+            })
+            .await?;
+        tokio::task::spawn_blocking(move || {
+            reconcile_lens_land_snapshot(
+                &registry,
+                &graph,
+                &frontier,
+                revision,
+                &source_dir,
+                &store_root,
+                &req,
+            )
+        })
+        .await
+        .map_err(|e| format!("Workspace reconcile task failed: {e}"))?
+    }
+
+    /// Sync a local lens working directory directly from the daemon's resident workspace,
+    /// releasing `.ket/lock`, `Mutex<KetWorkspaceServer>`, and `self.writer` before file
+    /// projection, formatting, or conflict-sidecar scans run.
+    pub(super) async fn sync_worktree(
+        self: &Arc<Self>,
+        req: DaemonSyncWorktreeRequest,
+    ) -> Result<DaemonSyncWorktreeResponse, String> {
+        let observed = self.observed_upstream_frontier();
+        let expected_revision = req.expected_revision.clone();
+        let refresh_conflicts = req.refresh_conflicts;
+        let (snapshot, remote_freshness, conflicts_snap) = self
+            .query(move |ws| {
+                let snapshot = LensProjectionSnapshot::capture_locked(ws)?;
+                if let Some(ref expected) = expected_revision {
+                    if expected != &snapshot.revision {
+                        return Err(if refresh_conflicts {
+                            "Workspace advanced during sync. Retry ket watch --sync.".into()
+                        } else {
+                            "Workspace advanced during sync. Retry ket sync.".into()
+                        });
+                    }
+                }
+                let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
+                let conflicts_snap = if refresh_conflicts {
+                    Some(capture_conflicts_sidecar_snapshot_locked(ws)?)
+                } else {
+                    None
+                };
+                Ok((snapshot, remote_freshness, conflicts_snap))
+            })
+            .await?;
+
+        tokio::task::spawn_blocking(move || {
+            if req.ensure_in_place {
+                snapshot.ensure_in_place_lens(&req.work_dir)?;
+            }
+            let should_sync = if req.only_if_behind {
+                human_lens_status(&req.work_dir)?.0 != snapshot.frontier
+            } else {
+                true
+            };
+            let (updated, preserved) = if should_sync {
+                snapshot.sync_human_lens(&req.work_dir)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            if let Some(ref cs) = conflicts_snap {
+                let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
+            }
+            Ok(DaemonSyncWorktreeResponse {
+                frontier: snapshot.frontier,
+                revision: snapshot.revision,
+                synced: should_sync,
+                updated,
+                preserved,
+                remote_freshness,
+            })
+        })
+        .await
+        .map_err(|e| format!("Workspace sync worktree task failed: {e}"))?
+    }
+
+    /// Run remote pull/reconcile/push (and optional lens projection) inside the active daemon.
+    ///
+    /// Rejects any raw private key material in the IPC request and delegates all `X-Ket-Cert`
+    /// proof-of-possession, `SyncHead`, and reconciled patch signatures to the client's
+    /// loopback signing callback. Lens projection runs outside `.ket/lock` and daemon locks.
+    pub(super) async fn remote_sync(
+        self: &Arc<Self>,
+        req: DaemonRemoteSyncRequest,
+    ) -> Result<DaemonRemoteSyncResponse, String> {
+        for kp in req
+            .trusted_keys
+            .iter()
+            .chain(&req.trusted_cas)
+            .chain(req.signer_public_key.iter())
+        {
+            if kp.private_key_b64.is_some() {
+                return Err("Private key material must never be sent to the daemon".into());
+            }
+            kp.validate_public()?;
+        }
+        let external_signer: Option<Arc<dyn crate::remote::RemoteSyncSigner>> =
+            match (req.signer_public_key, req.signer_callback) {
+                (Some(public_key), Some(callback)) => Some(Arc::new(
+                    CallbackRemoteSyncSigner::new(&public_key, callback)?,
+                )),
+                (None, None) => None,
+                _ => {
+                    return Err(
+                        "Remote sync signerPublicKey and signerCallback must be provided together"
+                            .into(),
+                    );
+                }
+            };
+        let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+        let work_dir = req.work_dir.clone();
+        let needs_lens_snapshot = work_dir.is_some();
+
+        let (frontier, revision, stats, lens_snapshot) = self
+            .write(move |ws| {
+                let lock = ws.lock_current()?;
+                let prev_keys = ws.keys.clone();
+                let prev_cas = ws.trusted_cas.clone();
+                for kp in &req.trusted_keys {
+                    if ws
+                        .keys
+                        .get(&kp.actor_id)
+                        .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+                    {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+                    }
+                    ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
+                }
+                for ca in &req.trusted_cas {
+                    ws.add_trusted_ca(&ca.public_only());
+                }
+                let remote_target = ws
+                    .remotes
+                    .get(&req.remote)
+                    .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
+                let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
+                drop(lock);
+                let reconcile_mode = if req.reconcile_mixed {
+                    crate::remote::MixedReconcileMode::Explicit
+                } else {
+                    crate::remote::MixedReconcileMode::FailClosed
+                };
+                let stats = match crate::remote::sync_target_with_signing_mode_and_reconcile(
+                    ws,
+                    &remote_target,
+                    auth.as_ref(),
+                    &signing_mode,
+                    req.max_retries,
+                    reconcile_mode,
+                ) {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(err);
+                    }
+                };
+                let lens_snapshot = if needs_lens_snapshot {
+                    Some(ws.with_snapshot(LensProjectionSnapshot::capture_locked)?)
+                } else {
+                    None
+                };
+                let frontier = lens_snapshot
+                    .as_ref()
+                    .map_or_else(|| ws.repo.frontier_id(), |s| s.frontier.clone());
+                let revision = match lens_snapshot.as_ref() {
+                    Some(s) => s.revision.clone(),
+                    None => ws.revision_id()?,
+                };
+                Ok((frontier, revision, stats, lens_snapshot))
+            })
+            .await?;
+
+        let (updated_files, preserved_files) = match (work_dir, lens_snapshot) {
+            (Some(lens_dir), Some(snapshot)) => tokio::task::spawn_blocking(move || {
+                snapshot.ensure_in_place_lens(&lens_dir)?;
+                let (updated, preserved) = snapshot.sync_human_lens(&lens_dir)?;
+                Ok::<_, String>((Some(updated), Some(preserved)))
+            })
+            .await
+            .map_err(|e| format!("Workspace remote sync projection task failed: {e}"))??,
+            _ => (None, None),
+        };
+
+        Ok(DaemonRemoteSyncResponse {
+            stats,
+            frontier,
+            revision,
+            updated_files,
+            preserved_files,
+        })
+    }
+
+    /// Validate and register a client-signed agent cert, capture an immutable actor-scoped
+    /// snapshot, and project its lens outside `.ket/lock`, `Mutex<KetWorkspaceServer>`, and
+    /// `self.writer`.
+    pub(super) async fn spawn_lens(
+        self: &Arc<Self>,
+        req: DaemonLensSpawnRequest,
+    ) -> Result<DaemonLensSpawnResponse, String> {
+        let work_dir = req.work_dir.clone();
+        let binding = req.binding.clone();
+        let snapshot = self
+            .write(move |ws| {
+                let cert = ws.register_signed_cert(
+                    &req.issuer_public_key,
+                    req.issuer_cert.as_ref(),
+                    &req.subject_public_key,
+                    &req.cert,
+                    req.ttl,
+                )?;
+                ws.with_snapshot(|ws| {
+                    LensProjectionSnapshot::capture_for_actor_id_locked(ws, &cert.actor_id, None)
+                })
+            })
+            .await?;
+
+        tokio::task::spawn_blocking(move || {
+            let manifest = snapshot.materialize_lens(&work_dir, Some(binding))?;
+            Ok(DaemonLensSpawnResponse {
+                base_frontier: manifest.base_frontier,
+                files: manifest.file_hashes.len(),
+                revision: snapshot.revision,
+            })
+        })
+        .await
+        .map_err(|e| format!("Workspace lens spawn projection task failed: {e}"))?
+    }
+
+    /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
+    ///
+    /// When `.ket/` is unchanged on disk, no recovery journal exists, and no active
+    /// superpositions require SLA checks, this returns immediately without acquiring
+    /// `.ket/lock`, `Mutex<KetWorkspaceServer>`, or `self.writer`.
+    pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
+        self.poll_external_refresh_inner(false).await
+    }
+
+    /// Unconditionally lock and refresh from disk (used after security rejections or explicit
+    /// verification steps where same-tick filesystem timestamp granularity could hide an update).
+    pub(super) async fn poll_external_refresh_force(self: &Arc<Self>) -> Result<(), String> {
+        self.poll_external_refresh_inner(true).await
+    }
+
+    async fn poll_external_refresh_inner(self: &Arc<Self>, force: bool) -> Result<(), String> {
+        let active_opt = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => Some(Arc::clone(active)),
+                _ => None,
+            }
+        };
+        let Some(active) = active_opt else {
+            return Ok(());
+        };
+        if !force {
+            let view = active.snapshot();
+            let disk_changed = view.disk_changed();
+            let has_pending_tx = view.store_root.join(".ket/transaction.json").exists();
+            let has_active_superpositions = !view.active_superpositions.is_empty();
+            if !disk_changed && !has_pending_tx && !has_active_superpositions {
+                if view.store_root.join(".ket/webhook_outbox.json").exists() {
+                    if let Ok(ws) = active.workspace.try_lock() {
+                        ws.spawn_due_webhook_flush();
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let write_guard = self.enter_write();
+        let permit = self.writer.clone().lock_owned().await;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
+            let _permit = permit;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
+            {
+                let _lock = ws.lock_current()?;
+                let _ = ws.refresh_superpositions_locked()?;
+                active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
+            }
+            ws.spawn_due_webhook_flush();
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Workspace refresh task failed: {e}"))?
+    }
+
     /// Land a signed lens patch running slow verification outside `Mutex<KetWorkspaceServer>`
-    /// and `.ket/lock` with optimistic re-validation before commit.
+    /// and `.ket/lock` with optimistic re-validation and zero TOCTOU gap before commit.
     pub(super) async fn land_lens(
         self: &Arc<Self>,
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
+        fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
         let _write_guard = self.enter_write();
-        for _ in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+        let mut initial_frontier: Option<String> = None;
+        let mut latest_frontier;
+        let mut attempts = 0usize;
+        let mut retry_policy;
+
+        loop {
+            attempts = attempts.saturating_add(1);
             let active = self.ensure_active().await?;
             let state = self.clone();
             let patch_for_prep = patch.clone();
             let cert_for_prep = cert.clone();
             let active_for_prep = Arc::clone(&active);
-            let maybe_job = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
-                let _lock = ws.lock_current()?;
-                if recovered {
-                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
-                }
-                Ok(ws.prepare_speculative_lens_locked(&patch_for_prep, cert_for_prep.as_ref()))
-            })
-            .await
-            .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
+            let (maybe_job, prep_frontier, ws_policy) =
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
+                    let _lock = ws.lock_current()?;
+                    if recovered {
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &ws, true)?;
+                    }
+                    let policy = ws.commit_retry_policy();
+                    let frontier = ws.repo.frontier_id();
+                    let job = ws.prepare_speculative_lens_locked_with_options(
+                        &patch_for_prep,
+                        cert_for_prep.as_ref(),
+                        fresh,
+                    );
+                    Ok((job, frontier, policy))
+                })
+                .await
+                .map_err(|e| format!("Lens verification preparation failed: {e}"))??;
+            retry_policy = ws_policy;
+            initial_frontier.get_or_insert(prep_frontier);
 
             let Some(job) = maybe_job else {
                 return self
-                    .write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
+                    .write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
                     .await;
             };
 
@@ -2999,42 +3840,68 @@ impl Dispatcher {
             let state = self.clone();
             let patch_for_commit = patch.clone();
             let cert_for_commit = cert.clone();
-            let committed =
-                tokio::task::spawn_blocking(move || -> Result<Option<LensPatchOutcome>, String> {
+            let (committed, seen_frontier) = tokio::task::spawn_blocking(
+                move || -> Result<(Option<LensPatchOutcome>, String), String> {
                     let _permit = permit;
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
                     if recovered {
-                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                     }
                     if !ws.matches_preverified(&preverified) {
-                        return Ok(None);
+                        return Ok((None, ws.repo.frontier_id()));
                     }
-                    drop(lock);
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens(patch_for_commit, cert_for_commit.as_ref())
+                        ws.land_signed_lens_with_lock(
+                            lock,
+                            patch_for_commit,
+                            cert_for_commit.as_ref(),
+                            fresh,
+                        )
                     });
                     let _lock = ws.lock_current()?;
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
-                    res.map(Some)
-                })
-                .await
-                .map_err(|e| format!("Lens commit task failed: {e}"))??;
+                    let frontier = ws.repo.frontier_id();
+                    active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
+                    res.map(|outcome| (Some(outcome), frontier))
+                },
+            )
+            .await
+            .map_err(|e| format!("Lens commit task failed: {e}"))??;
 
             if let Some(outcome) = committed {
                 return Ok(outcome);
             }
+            latest_frontier = seen_frontier;
+            if attempts >= retry_policy.max_attempts() {
+                break;
+            }
+            let sleep_policy = retry_policy;
+            let retry_idx = attempts.saturating_sub(1);
+            tokio::task::spawn_blocking(move || sleep_policy.sleep_backoff(retry_idx))
+                .await
+                .map_err(|e| format!("Lens contention backoff failed: {e}"))?;
         }
-        self.write(move |ws| ws.land_signed_lens(patch, cert.as_ref()))
-            .await
+
+        let contention = crate::workspace::CommitContention {
+            attempts,
+            retries_exhausted: retry_policy.max_retries,
+            initial_frontier: initial_frontier.unwrap_or_else(|| latest_frontier.clone()),
+            latest_frontier,
+            reason: "Concurrent workspace updates invalidated pre-verified lens snapshot before commit".to_owned(),
+        };
+        Err(contention.to_string())
     }
 
     async fn rpc_with_detached_verification(
         self: &Arc<Self>,
         req: Value,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<(Value, PhaseTimings), String> {
         let _write_guard = self.enter_write();
         let mut timings = PhaseTimings::default();
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), timings));
+        }
         let name = req["params"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -3047,7 +3914,15 @@ impl Dispatcher {
             ));
         }
 
-        for attempt in 0..MAX_OPTIMISTIC_VERIFICATION_RETRIES {
+        let mut initial_frontier: Option<String> = None;
+        let mut latest_frontier;
+        let mut attempt = 0usize;
+        let mut retry_policy;
+
+        loop {
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
             let attempt_start = Instant::now();
             if attempt > 0 {
                 timings.retries = timings.retries.saturating_add(1);
@@ -3057,33 +3932,46 @@ impl Dispatcher {
             let name_for_prep = name.clone();
             let args_for_prep = args.clone();
             let active_for_prep = Arc::clone(&active);
-            let (maybe_job, prep_t) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-                let mut t = PhaseTimings::default();
-                let q_start = Instant::now();
-                let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
-                let _lock = ws.lock_current()?;
-                t.queue_us += PhaseTimings::elapsed_us(q_start);
-                if recovered {
-                    let pub_start = Instant::now();
-                    active_for_prep.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
-                    let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
-                    t.snapshot_publish_us += pub_us;
-                    t.storage_us += pub_us;
-                }
-                let p_start = Instant::now();
-                let job = ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep);
-                t.preparation_us += PhaseTimings::elapsed_us(p_start);
-                Ok((job, t))
-            })
-            .await
-            .map_err(|e| format!("Verification preparation failed: {e}"))??;
+            let (maybe_job, prep_frontier, ws_policy, prep_t) =
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let mut t = PhaseTimings::default();
+                    let q_start = Instant::now();
+                    let (mut ws, recovered) = active_for_prep.lock_workspace_recovered()?;
+                    let _lock = ws.lock_current()?;
+                    t.queue_us += PhaseTimings::elapsed_us(q_start);
+                    if recovered {
+                        let pub_start = Instant::now();
+                        active_for_prep.publish_snapshot_if_needed(&state.events, &ws, true)?;
+                        let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
+                        t.snapshot_publish_us += pub_us;
+                        t.storage_us += pub_us;
+                    }
+                    let policy = ws.commit_retry_policy();
+                    let frontier = ws.repo.frontier_id();
+                    let p_start = Instant::now();
+                    let job = ws.prepare_speculative_tool_locked(&name_for_prep, &args_for_prep);
+                    t.preparation_us += PhaseTimings::elapsed_us(p_start);
+                    Ok((job, frontier, policy, t))
+                })
+                .await
+                .map_err(|e| format!("Verification preparation failed: {e}"))??;
             timings.add_assign(&prep_t);
+            retry_policy = ws_policy;
+            initial_frontier.get_or_insert(prep_frontier);
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
 
             let Some(job) = maybe_job else {
                 let state = self.clone();
+                let cancel_write = cancel.clone();
+                let req_for_write = req.clone();
                 let (resp, wt) = self
                     .write_timed(move |ws| {
-                        Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+                        if is_cancelled(cancel_write.as_ref()) {
+                            return Ok(cancelled_rpc_response(&req_for_write));
+                        }
+                        Ok(handle_json_rpc(&req_for_write, &state.tools, |tool, tool_args| {
                             ws.call_tool(tool, tool_args)
                         }))
                     })
@@ -3095,43 +3983,67 @@ impl Dispatcher {
                 return Ok((resp, timings));
             };
 
+            let job = match cancel.as_ref() {
+                Some(flag) => job.with_cancel(ket_lang::CancelFlag::from_atomic(Arc::clone(flag))),
+                None => job,
+            };
             let ver_start = Instant::now();
             let preverified = tokio::task::spawn_blocking(move || job.execute())
                 .await
                 .map_err(|e| format!("Detached verification task failed: {e}"))?;
             timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
 
             let q_start = Instant::now();
             let permit = self.writer.clone().lock_owned().await;
             let async_q_us = q_start.elapsed().as_secs_f64() * 1e6;
+            if is_cancelled(cancel.as_ref()) {
+                return Ok((cancelled_rpc_response(&req), timings));
+            }
             let state = self.clone();
             let req_for_commit = req.clone();
-            let (committed, commit_t) = tokio::task::spawn_blocking(
-                move || -> Result<(Option<Value>, PhaseTimings), String> {
+            let cancel_commit = cancel.clone();
+            let (committed, seen_frontier, commit_t) = tokio::task::spawn_blocking(
+                move || -> Result<(Option<Value>, String, PhaseTimings), String> {
                     let _permit = permit;
                     let mut t = PhaseTimings::default();
+                    if is_cancelled(cancel_commit.as_ref()) {
+                        return Ok((Some(cancelled_rpc_response(&req_for_commit)), preverified.snapshot.frontier_id, t));
+                    }
                     let l_start = Instant::now();
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
                     t.queue_us += async_q_us + PhaseTimings::elapsed_us(l_start);
                     if recovered {
                         let pub_start = Instant::now();
-                        active.publish_snapshot_if_needed(&state.events, &mut ws, true)?;
+                        active.publish_snapshot_if_needed(&state.events, &ws, true)?;
                         let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                         t.snapshot_publish_us += pub_us;
                         t.storage_us += pub_us;
                     }
-                    if !ws.matches_preverified(&preverified) {
-                        return Ok((None, t));
+                    if is_cancelled(cancel_commit.as_ref()) {
+                        return Ok((Some(cancelled_rpc_response(&req_for_commit)), ws.repo.frontier_id(), t));
                     }
-                    drop(lock);
+                    if !ws.matches_preverified(&preverified) {
+                        return Ok((None, ws.repo.frontier_id(), t));
+                    }
+                    let mut lock_opt = Some(lock);
                     let rpc_resp = ws.with_preverified_results(preverified.results, |ws| {
                         Ok(handle_json_rpc(
                             &req_for_commit,
                             &state.tools,
-                            |tool, tool_args| ws.call_tool(tool, tool_args),
+                            |tool, tool_args| {
+                                if let Some(held) = lock_opt.take() {
+                                    ws.call_tool_commit_with_lock(held, tool, tool_args)
+                                } else {
+                                    ws.call_tool(tool, tool_args)
+                                }
+                            },
                         ))
                     })?;
+                    drop(lock_opt);
                     t.access_check_us += ws.last_phase_timings.access_check_us;
                     t.credential_us += ws.last_phase_timings.credential_us;
                     t.preparation_us += ws.last_phase_timings.preparation_us;
@@ -3143,12 +4055,13 @@ impl Dispatcher {
                         .cache_misses
                         .saturating_add(ws.last_phase_timings.cache_misses);
                     let _lock = ws.lock_current()?;
+                    let frontier = ws.repo.frontier_id();
                     let pub_start = Instant::now();
-                    active.publish_snapshot_if_needed(&state.events, &mut ws, recovered)?;
+                    active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
                     let pub_us = pub_start.elapsed().as_secs_f64() * 1e6;
                     t.snapshot_publish_us += pub_us;
                     t.storage_us += pub_us;
-                    Ok((Some(rpc_resp), t))
+                    Ok((Some(rpc_resp), frontier, t))
                 },
             )
             .await
@@ -3161,31 +4074,62 @@ impl Dispatcher {
             if let Some(resp) = committed {
                 return Ok((resp, timings));
             }
+            latest_frontier = seen_frontier;
+            attempt = attempt.saturating_add(1);
+            if attempt >= retry_policy.max_attempts() {
+                break;
+            }
+            let sleep_policy = retry_policy;
+            let retry_idx = attempt.saturating_sub(1);
+            tokio::task::spawn_blocking(move || sleep_policy.sleep_backoff(retry_idx))
+                .await
+                .map_err(|e| format!("RPC contention backoff failed: {e}"))?;
         }
 
-        let fallback_start = Instant::now();
-        timings.retries = timings.retries.saturating_add(1);
-        let state = self.clone();
-        let (resp, wt) = self
-            .write_timed(move |ws| {
-                Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
-                    ws.call_tool(tool, tool_args)
-                }))
-            })
-            .await?;
-        timings.add_assign(&wt);
-        timings.retry_us += PhaseTimings::elapsed_us(fallback_start);
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), timings));
+        }
+        let contention = crate::workspace::CommitContention {
+            attempts: attempt,
+            retries_exhausted: retry_policy.max_retries,
+            initial_frontier: initial_frontier.unwrap_or_else(|| latest_frontier.clone()),
+            latest_frontier: latest_frontier.clone(),
+            reason: "Concurrent workspace updates invalidated pre-verified snapshot before commit".to_owned(),
+        };
+        let contention_payload = json!({
+            "ok": false,
+            "status": "contention",
+            "reason": "commit_contention",
+            "retryable": true,
+            "frontier": latest_frontier,
+            "contention": contention,
+            "summary": contention.to_string(),
+        });
+        let resp = handle_json_rpc(&req, &self.tools, |_, _| Ok(contention_payload.clone()));
         Ok((resp, timings))
     }
 
     pub(super) async fn rpc(self: &Arc<Self>, req: Value) -> Result<Value, String> {
-        self.rpc_timed(req).await.map(|(resp, _)| resp)
+        self.rpc_timed_cancellable(req, None)
+            .await
+            .map(|(resp, _)| resp)
     }
 
     pub(super) async fn rpc_timed(
         self: &Arc<Self>,
         req: Value,
     ) -> Result<(Value, PhaseTimings), String> {
+        self.rpc_timed_cancellable(req, None).await
+    }
+
+    pub(super) async fn rpc_timed_cancellable(
+        self: &Arc<Self>,
+        req: Value,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(Value, PhaseTimings), String> {
+        if is_cancelled(cancel.as_ref()) {
+            return Ok((cancelled_rpc_response(&req), PhaseTimings::default()));
+        }
         if matches!(
             req["method"].as_str(),
             Some("resources/list" | "resources/templates/list" | "resources/read")
@@ -3221,6 +4165,7 @@ impl Dispatcher {
                 | "ket_changes"
                 | "ket_status"
                 | "ket_explore"
+                | "ket_list_nodes"
                 | "ket_search"
                 | "ket_tracks"
                 | "ket_releases"
@@ -3331,7 +4276,7 @@ impl Dispatcher {
                     crate::security::signal(crate::security::Kind::ReadProbe, &ctx, "read_denied");
                 crate::security::export(&self.events.publish(event, None, None, payload));
             }
-            if security_rejected && self.poll_external_refresh().await.is_ok() {
+            if security_rejected && self.poll_external_refresh_force().await.is_ok() {
                 let refreshed = self.ensure_snapshot().await?;
                 let tools = self.tools.clone();
                 let events = self.events.clone();
@@ -3391,7 +4336,7 @@ impl Dispatcher {
             let result = tokio::task::spawn_blocking(job)
                 .await
                 .map_err(|e| format!("Proposal verification worker failed: {e}"))?;
-            self.poll_external_refresh().await?;
+            self.poll_external_refresh_force().await?;
             return Ok((
                 handle_json_rpc(&req, &self.tools, |_, _| result.clone()),
                 PhaseTimings::default(),
@@ -3422,8 +4367,11 @@ impl Dispatcher {
                 ));
             }
             let args = req["params"]["arguments"].clone();
-            let (check_result, mut timings) = match self.check_timed(args).await {
+            let (check_result, mut timings) = match self.check_timed(args, false, cancel.clone()).await {
                 Ok((val, t)) => (Ok(val), t),
+                Err(err) if err == "Request cancelled" && is_cancelled(cancel.as_ref()) => {
+                    return Ok((cancelled_rpc_response(&req), PhaseTimings::default()));
+                }
                 Err(err) => (Err(err), PhaseTimings::default()),
             };
             let ser_start = Instant::now();
@@ -3459,15 +4407,111 @@ impl Dispatcher {
         ) && req["params"]["arguments"]["prepareOnly"].as_bool() != Some(true)
             && req["params"]["arguments"]["reconcileOnly"].as_bool() != Some(true)
         {
-            return self.rpc_with_detached_verification(req).await;
+            return self.rpc_with_detached_verification(req, cancel).await;
         }
         let state = self.clone();
+        let req_for_write = req.clone();
         self.write_timed(move |ws| {
-            Ok(handle_json_rpc(&req, &state.tools, |tool, tool_args| {
+            if is_cancelled(cancel.as_ref()) {
+                return Ok(cancelled_rpc_response(&req_for_write));
+            }
+            Ok(handle_json_rpc(&req_for_write, &state.tools, |tool, tool_args| {
                 ws.call_tool(tool, tool_args)
             }))
         })
         .await
+    }
+}
+
+pub(crate) struct CallbackRemoteSyncSigner {
+    public_key: ket_crypto::ActorKeyPair,
+    addr: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl CallbackRemoteSyncSigner {
+    pub(crate) fn new(
+        public_key: &ket_crypto::ActorKeyPair,
+        callback: DaemonSignerCallback,
+    ) -> Result<Self, String> {
+        if public_key.private_key_b64.is_some() {
+            return Err("Private key material must never be sent to the daemon".into());
+        }
+        public_key.validate_public()?;
+        if callback
+            .addr
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_none_or(|port| port == 0)
+            || callback.token.is_empty()
+            || !callback.token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err("Invalid loopback signer callback address or token".into());
+        }
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        Ok(Self {
+            public_key: public_key.public_only(),
+            addr: callback.addr,
+            token: callback.token,
+            agent,
+        })
+    }
+
+    fn request_signature(&self, req: &RemoteSignRequest) -> Result<String, String> {
+        let resp: Result<RemoteSignResponse, String> = self
+            .agent
+            .post(format!("{}/sign", self.addr))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .send_json(req)
+            .and_then(|mut r| r.body_mut().read_json::<Result<RemoteSignResponse, String>>())
+            .map_err(|e| format!("Client-side signing callback failed: {e}"))?;
+        resp.map(|r| r.signature)
+    }
+}
+
+impl crate::remote::RemoteSyncSigner for CallbackRemoteSyncSigner {
+    fn public_key(&self) -> &ket_crypto::ActorKeyPair {
+        &self.public_key
+    }
+
+    fn sign_http_pop(
+        &self,
+        cert: &ket_crypto::ShortLivedCert,
+        method: &str,
+        path_and_query: &str,
+        body_sha384: &str,
+        timestamp: u64,
+        nonce: &str,
+    ) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::HttpPop {
+            method: method.to_owned(),
+            path_and_query: path_and_query.to_owned(),
+            body_sha384: body_sha384.to_owned(),
+            cert_id: cert.cert_id.clone(),
+            timestamp,
+            nonce: nonce.to_owned(),
+        })
+    }
+
+    fn sign_sync_head(&self, ctx: &crate::remote::SyncHeadSignContext) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::SyncHead {
+            context: Box::new(ctx.clone()),
+        })
+    }
+
+    fn sign_reconciled_patch(
+        &self,
+        ctx: &crate::remote::ReconciledPatchSignContext,
+    ) -> Result<String, String> {
+        self.request_signature(&RemoteSignRequest::ReconciledPatch {
+            context: Box::new(ctx.clone()),
+        })
     }
 }
 

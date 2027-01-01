@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod cases;
 mod incremental;
+pub mod semantic_key;
 pub mod ts;
 pub mod ts_scope;
 include!("../../worker.rs");
@@ -21,6 +22,8 @@ fn analyze(params: &Value) -> Result<Value, String> {
         "syntax" => json!(check_projected_ts_syntax(&decode::<Vec<ProjectedModule>>(
             &params["files"]
         )?)),
+        "semantic_key" => json!(semantic_key::analyze_request(params)?),
+        "semantic_key_batch" => json!(semantic_key::analyze_batch_request(params)?),
         _ => return Err("Unknown analysis".into()),
     })
 }
