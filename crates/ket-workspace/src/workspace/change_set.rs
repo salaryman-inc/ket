@@ -934,14 +934,21 @@ impl KetWorkspaceServer {
         let mut last_contention: Option<String> = None;
 
         for attempt in 0..max_attempts {
-            let _ = self.verify_active_format_activation_for_v2_write(self.audit_entry_count())?;
-            if let Some(dedup) =
-                self.check_committed_idempotency(signed, &options.verify, cache)?
-            {
-                return Ok(PublishedChangeSetReport {
-                    attempts: attempt + 1,
-                    ..dedup
-                });
+            if options.verify.replay_policy == ReplayPolicy::AllowIdempotentSameChangeSet {
+                let _lock = self.lock_current().map_err(|err| {
+                    ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, err)
+                })?;
+                self.verify_active_format_activation_for_v2_write(self.audit_entry_count())?;
+                if let Some(dedup) =
+                    self.check_committed_idempotency(signed, &options.verify, cache)?
+                {
+                    return Ok(PublishedChangeSetReport {
+                        attempts: attempt + 1,
+                        ..dedup
+                    });
+                }
+            } else {
+                self.verify_active_format_activation_for_v2_write(self.audit_entry_count())?;
             }
 
             let pre_snapshot = self.snapshot_token();

@@ -1831,7 +1831,7 @@ fn historical_partial_read_derives_scope_from_authenticated_graph_and_live_permi
 
 #[test]
 fn idempotency_enforces_full_payload_live_authority_and_exact_historical_root() {
-    let (_dir, _src, store, mut ws, alice, bob) = setup_workspace();
+    let (_dir, src, store, mut ws, alice, bob) = setup_workspace();
     activate_v2_format(&mut ws, &alice);
     let alpha_id = find_node_id(&ws, "mod_a", "alpha");
     let beta_id = find_node_id(&ws, "mod_b", "beta");
@@ -2012,6 +2012,16 @@ fn idempotency_enforces_full_payload_live_authority_and_exact_historical_root() 
     assert!(recovered_retry.deduplicated);
     assert_eq!(recovered_retry.frontier, "F1");
     assert_eq!(recovered_retry.merkle_root_hex, r1.merkle_root_hex);
+
+    let mut other = KetWorkspaceServer::new(&src, Some(store), McpProfile::Full).unwrap();
+    other.access.revoked_actors.insert(
+        "alice".into(),
+        ket_workspace::workspace::ActorRole::Human,
+    );
+    other.persist_all().unwrap();
+    let stale = ws.publish_signed_change_set_with_gate(gate, &cs1, &opts, &guard, None);
+    assert!(stale.is_err(), "resident retry ignored another writer's revocation");
+    assert_eq!(ws.audit_entry_count(), 2);
 }
 
 #[test]
