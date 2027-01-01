@@ -4031,7 +4031,7 @@ pub fn dry_check_human_lens_with_options(
         )?;
         let dry_patch_id = format!("__ket_check_dry_run_{}__", idx + 1);
         dry_patch.id.clone_from(&dry_patch_id);
-        dry_patch.parents = dry_repo.tip_patch_ids_at(&parent);
+        dry_patch.parents = dry_repo.causal_heads_at(&parent);
         let patch_digest = ket_crypto::patch_digest_sha512(&dry_patch)?;
         if let Some(ref mut auth) = dry_patch.authorization {
             auth.patch_digest_sha512 = patch_digest;

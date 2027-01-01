@@ -4,6 +4,8 @@ pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
+mod change_set;
+pub use change_set::WorkspaceChangeSetVerifyOptions;
 mod check;
 pub mod commit;
 pub use commit::{
@@ -4566,7 +4568,7 @@ impl KetWorkspaceServer {
                 }
                 let parents = parse_explicit_parents(args)
                     .map(|opt| {
-                        opt.unwrap_or_else(|| self.repo.tip_patch_ids_at(&effective_base_frontier))
+                        opt.unwrap_or_else(|| self.repo.causal_heads_at(&effective_base_frontier))
                     })
                     .ok()?;
                 let compiled = ket_lang::surgical::compile_change_specs(
@@ -6250,7 +6252,7 @@ impl KetWorkspaceServer {
         target_track: Option<&str>,
     ) -> Result<CausalPatch, String> {
         let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
-        let parents = self.repo.tip_patch_ids_at(&base_frontier);
+        let parents = self.repo.causal_heads_at(&base_frontier);
         let track = target_track
             .map_or_else(|| self.default_landing_track(), str::to_owned);
 
@@ -10579,7 +10581,7 @@ impl KetWorkspaceServer {
                             "unsignedPatch": patch,
                             "bindingContext": binding_context,
                             "baseFrontier": patch.base_frontier,
-                            "tips": self.repo.tip_patch_ids_at(&patch.base_frontier),
+                            "tips": self.repo.causal_heads_at(&patch.base_frontier),
                             "reads": patch.read_deps,
                             "workspaceId": workspace_id,
                             "targetTrack": target_track,
@@ -13077,7 +13079,7 @@ impl KetWorkspaceServer {
             intent: format!("Pin counterexample regression witness {}", witness.id),
             goal_id: args["goalId"].as_str().map(String::from),
             base_frontier: self.repo.frontier_id(),
-            parents: self.repo.tip_patch_ids_at(&self.repo.frontier_id()),
+            parents: self.repo.causal_heads_at(&self.repo.frontier_id()),
             assumes: vec![],
             mutates: vec![],
             witnesses: vec![witness.clone()],
