@@ -7901,7 +7901,6 @@ mod intake_wake_tests {
         assert!(hub.has_subscribers());
         assert_eq!(hub.slugs.lock().unwrap().len(), 2);
 
-        // Simulate a commit occurring between subscribe() and the first wait() (lost-wake race).
         hub.wake_slug("external-a");
         assert!(
             tokio::time::timeout(Duration::from_millis(100), sub_a.wait())
@@ -7909,7 +7908,6 @@ mod intake_wake_tests {
                 .is_ok_and(|ok| ok),
             "slug-a must wake immediately when notified between subscribe and wait"
         );
-        // Unrelated slug-b must NOT wake when only slug-a changed.
         assert!(
             tokio::time::timeout(Duration::from_millis(30), sub_b.wait())
                 .await
@@ -7917,7 +7915,6 @@ mod intake_wake_tests {
             "slug-b must not wake for slug-a updates"
         );
 
-        // Simulate a commit racing with a snapshot read after mark_seen().
         sub_a.mark_seen();
         hub.wake_slug("external-a");
         assert!(
@@ -7927,7 +7924,6 @@ mod intake_wake_tests {
             "slug-a must wake immediately when notified after mark_seen"
         );
 
-        // Repo-wide wake (e.g., authorization or grant change) wakes both slugs.
         sub_a.mark_seen();
         sub_b.mark_seen();
         hub.wake_repo();
@@ -7942,7 +7938,6 @@ mod intake_wake_tests {
                 .is_ok_and(|ok| ok)
         );
 
-        // Dropping subscriptions cleans up weak entries and active count cleanly.
         drop(sub_a);
         assert!(hub.has_subscribers());
         assert_eq!(hub.slugs.lock().unwrap().len(), 1);

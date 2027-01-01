@@ -3002,8 +3002,6 @@ async fn intake_events(
                 }
                 () = tokio::time::sleep(fallback) => {}
             }
-            // Mark wake state strictly before reading committed storage so any
-            // commit racing with the read leaves `wake` dirty for the next turn.
             state.wake.mark_seen();
             let next_after = state.batch.cursor.unwrap_or(state.last_seq);
             let auth = state.identity.clone();

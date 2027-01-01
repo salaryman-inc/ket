@@ -628,7 +628,6 @@ fn start_sqlite_replica(
 #[test]
 fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_integration() {
     let mut fx = IntakeFixture::new();
-    // Default fallback interval is 5s; asserting < 500ms proves real commit-driven waking.
     assert!(fx.server.manager.intake_fallback_interval() >= Duration::from_secs(2));
 
     let (bundle_a1, patches_a1) = fx.export_new_proposal(
@@ -655,7 +654,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
     let slug_b = sub_b["slug"].as_str().unwrap().to_owned();
     let cursor_b = sub_b["cursor"].as_u64().unwrap();
 
-    // Open already-connected live streams for slug_a (owner + reviewer) and unrelated slug_b.
     let mut owner_sse = open_intake_sse(
         &fx.server.addr,
         "org",
@@ -702,7 +700,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
             cursor_a = seq_o;
             last_status = want.to_owned();
         }
-        // Reconcile against fresh POST /intake/status read.
         let fresh = call_json(
             &check_http,
             &check_repo_url,
@@ -718,7 +715,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         }
     };
 
-    // 1. Admit without a registered worker -> admitted + infrastructure_unavailable.
     let t0 = Instant::now();
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 1);
     check_pair(&["admitted", "infrastructure_unavailable"], 1);
@@ -728,7 +724,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // 2. Register worker and retry admission -> pending.
     call_json(&fx.http, &fx.repo_url, &fx.worker_token, "verifier/v1/register", json!({}));
     let t0 = Instant::now();
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 1);
@@ -739,7 +734,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // 3. Runner submits a failing attestation -> checks_failed.
     let lease1 = call_json(&fx.http, &fx.repo_url, &fx.worker_token, "verifier/v1/claim", json!({}));
     let t0 = Instant::now();
     call_json(
@@ -756,7 +750,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // 4. Reviewer requests changes -> changes_requested.
     let t0 = Instant::now();
     call_json(
         &fx.http,
@@ -768,7 +761,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
     check_pair(&["changes_requested"], 1);
     assert!(t0.elapsed() < Duration::from_millis(500));
 
-    // 5. Contributor submits revision 2 -> submitted (rev 2).
     let (bundle_a2, _) = fx.export_revision(
         "rate-a",
         1,
@@ -785,13 +777,11 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // 6. Admit revision 2 -> admitted + pending.
     let t0 = Instant::now();
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 2);
     check_pair(&["admitted", "pending"], 2);
     assert!(t0.elapsed() < Duration::from_millis(500));
 
-    // 7. Runner submits passing attestation for revision 2 -> passed.
     let lease2 = call_json(&fx.http, &fx.repo_url, &fx.worker_token, "verifier/v1/claim", json!({}));
     let t0 = Instant::now();
     call_json(
@@ -808,7 +798,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // 8. Signed approval triggers integration -> approved + integrated + clean terminal EOF.
     let t0 = Instant::now();
     approve_intake(
         &fx.http,
@@ -827,7 +816,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         t0.elapsed()
     );
 
-    // Unrelated slug_b must NOT have received any spurious frames and stays idle with bounded reads.
     assert!(matches!(read_sse_event(&mut unrelated_sse), SseRead::Timeout));
     let reads_before_idle = fx.server.manager.intake_stream_read_count();
     thread::sleep(Duration::from_millis(600));
@@ -837,7 +825,6 @@ fn live_intake_wakes_promptly_across_failures_retries_revisions_approval_and_int
         "idle intake stream must not poll at 1Hz when fallback interval is 5s"
     );
 
-    // Reconnecting after integration with ?since=<cursor-1> replays final event and closes cleanly.
     let (code, mut replay_sse) = open_intake_sse_raw(
         &fx.server.addr,
         "org",
@@ -868,7 +855,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
     let slug = initial["slug"].as_str().unwrap().to_owned();
     let mut cursor = initial["cursor"].as_u64().unwrap();
 
-    // 1. Rollback / rejected writes MUST NOT wake an open stream or leak uncommitted state.
     let mut sse = open_intake_sse(
         &fx.server.addr,
         "org",
@@ -880,7 +866,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
     );
     let reads_before = fx.server.manager.intake_stream_read_count();
 
-    // Stale targetHash on intake/admit -> 409 conflict.
     let (code, _) = post_json(
         &fx.http,
         &fx.repo_url,
@@ -890,7 +875,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
     );
     assert_eq!(code, 409);
 
-    // Direct storage CAS conflict (rolled-back RepoRecord mutation).
     let mut stale_repo = fx
         .server
         .manager
@@ -926,8 +910,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
     );
     drop(sse);
 
-    // 2. Repeatedly race concurrent revision commits right as a subscriber connects with 5s fallback.
-    // Every single commit must arrive in < 500ms (zero lost wakes between snapshot & subscription).
     for rev in 2..=7u64 {
         let (next_bundle, next_patches) = fx.export_revision(
             "race-prop",
@@ -943,7 +925,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
         let tok_w = fx.outside_token.clone();
         let bundle_w = next_bundle;
         let writer = thread::spawn(move || {
-            // Vary tiny phase offset across iterations to hit the snapshot/subscribe boundary.
             thread::sleep(Duration::from_millis((rev % 3) * 2));
             call_json(
                 &http_w,
@@ -978,7 +959,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
         drop(race_sse);
     }
 
-    // 3. Target track config change wakes admitted submission with target_changed, and reject closes stream.
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug, 7);
     let fresh = call_json(
         &fx.http,
@@ -1022,7 +1002,6 @@ fn live_intake_no_lost_wake_between_snapshot_and_subscription_and_rollback_safet
     assert_eq!(ev.payload["status"], "target_changed");
     cursor = seq;
 
-    // Reject closes the stream cleanly after emitting the rejected event.
     let t0 = Instant::now();
     call_json(
         &fx.http,
@@ -1050,7 +1029,6 @@ fn live_intake_permission_loss_rechecks_authority_before_delivery_and_on_reconne
     let slug = sub["slug"].as_str().unwrap().to_owned();
     let cursor = sub["cursor"].as_u64().unwrap();
 
-    // A. Owner loses intake grant while connected -> immediate close + reconnect 403.
     let mut owner_grant_sse = open_intake_sse(
         &fx.server.addr,
         "org",
@@ -1097,7 +1075,6 @@ fn live_intake_permission_loss_rechecks_authority_before_delivery_and_on_reconne
         403
     );
 
-    // Restore grant for subsequent token/cert checks.
     call_json(
         &fx.http,
         &fx.repo_url,
@@ -1106,7 +1083,6 @@ fn live_intake_permission_loss_rechecks_authority_before_delivery_and_on_reconne
         json!({"grants": {"outside": ["prod"]}}),
     );
 
-    // B. Owner bearer token revoked while connected -> immediate close + reconnect 401.
     let ephemeral_tok = fx
         .server
         .manager
@@ -1144,7 +1120,6 @@ fn live_intake_permission_loss_rechecks_authority_before_delivery_and_on_reconne
     );
     assert_eq!(reconn_code, 401);
 
-    // C. Reviewer policy loses approval authority while connected -> immediate close + reconnect 403.
     let reviewer2 = ActorKeyPair::generate("reviewer2").unwrap();
     fx.server
         .manager
@@ -1201,7 +1176,6 @@ fn live_intake_permission_loss_rechecks_authority_before_delivery_and_on_reconne
     );
     assert_eq!(reconn_code, 403);
 
-    // D. Short-lived cert subscriber revoked via CRL -> immediate close + reconnect 401/403.
     let cert_kp = ActorKeyPair::generate("outside").unwrap();
     let now = unix_now();
     let cert = sign_cert(
@@ -1286,7 +1260,6 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
     let slug = sub["slug"].as_str().unwrap().to_owned();
     let mut cursor = sub["cursor"].as_u64().unwrap();
 
-    // 1. Missed notifications: suppress in-process live wakes and verify bounded fallback recovers.
     fx.server
         .manager
         .set_intake_fallback_interval(Duration::from_millis(100));
@@ -1323,8 +1296,6 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
         .manager
         .set_intake_fallback_interval(Duration::from_secs(5));
 
-    // 2. Gap preservation: push > 64 events so early sequences are evicted from the 64-event ring.
-    // Re-admitting without a worker appends an `infrastructure_unavailable` feedback event each time.
     for _ in 0..66 {
         admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug, 1);
     }
@@ -1342,7 +1313,6 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
     let latest_seq = gap_status["cursor"].as_u64().unwrap();
     assert!(first_retained_seq > 2, "must have a real sequence gap");
 
-    // Ahead-of-stream cursor also reports reset=true on POST /intake/status.
     let ahead_status = call_json(
         &fx.http,
         &fx.repo_url,
@@ -1352,7 +1322,6 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
     );
     assert_eq!(ahead_status["reset"], true);
 
-    // Reconnecting SSE from Last-Event-ID: 1 preserves the gap and delivers retained events in order.
     let mut gap_sse = open_intake_sse(
         &fx.server.addr,
         "org",
@@ -1374,7 +1343,6 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
     }
     drop(gap_sse);
 
-    // 3. Cancellation releases stream permits cleanly (32 simultaneous cap, 33rd returns 507).
     let mut streams = Vec::new();
     for _ in 0..32 {
         streams.push(open_intake_sse(
@@ -1399,11 +1367,9 @@ fn live_intake_missed_notifications_gaps_and_cancellation() {
     );
     assert_eq!(over_code, 507, "33rd concurrent intake stream must return 507");
 
-    // Abruptly cancel/drop all 32 client streams, then trigger a wake so server detects disconnects.
     drop(streams);
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug, 1);
 
-    // Wait briefly for TCP close + hyper task drop to release semaphore permits.
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         let (code, reader) = open_intake_sse_raw(
@@ -1462,7 +1428,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         Duration::from_secs(2),
     );
 
-    // 1. Runner failure committed on replica_a wakes replica_b via shared SQL outbox relay (< 500ms).
     let lease1 = call_json(&fx.http, &fx.repo_url, &fx.worker_token, "verifier/v1/claim", json!({}));
     let t0 = Instant::now();
     call_json(
@@ -1482,7 +1447,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
     assert_eq!(ev.payload["status"], "checks_failed");
     cursor = seq;
 
-    // 2. Non-outbox intake commits (revision 2 + re-admit) on replica_a recover on replica_b via fallback.
     let (bundle2, _) = fx.export_revision(
         "replica-prop",
         1,
@@ -1521,7 +1485,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         t0.elapsed()
     );
 
-    // 3. Signed approval + integration on replica_a wakes replica_b promptly and closes cleanly.
     let t0 = Instant::now();
     approve_intake(
         &fx.http,
@@ -1544,7 +1507,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         t0.elapsed()
     );
 
-    // Verify reconciled state matches fresh read on BOTH replica_a and replica_b.
     for url in [&fx.repo_url, &repo_url_b] {
         let fresh = call_json(
             &fx.http,
@@ -1559,8 +1521,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         assert!(fresh["events"].as_array().unwrap().is_empty());
     }
 
-    // 4. Already-connected subscriber on replica_b recovers non-outbox reject via fallback AND
-    //    a second subscriber closes promptly on cross-replica grant revocation from replica_a.
     let outside2_token = fx
         .server
         .manager
@@ -1625,7 +1585,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         Some(cursor_r),
         Duration::from_secs(2),
     );
-    // Revoke grant on replica_a -> replica_b wakes via shared SQL outbox and closes promptly.
     let t0 = Instant::now();
     call_json(
         &fx.http,

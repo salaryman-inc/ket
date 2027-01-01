@@ -502,7 +502,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
         let stat = fs::read_to_string("/proc/self/stat").unwrap_or_default();
         let after_comm = stat.rsplit_once(") ").map_or("", |(_, tail)| tail);
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
-        // fields[11] = utime (field 14), fields[12] = stime (field 15) in clock ticks (100 Hz on Linux)
         let utime: u64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0);
         let stime: u64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0);
         (utime + stime) as f64 * 10.0
@@ -573,7 +572,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
         "=== Signed KetKeep Loopback Pilot (isolated_runner={isolated_runner}) ==="
     );
 
-    // 1. Repeat the 3-cell signed pilot aligned to subscription start (phase=0ms) + phase sweep.
     for &phase_ms in &phases_ms {
         let mut fail_cmd = Vec::new();
         let mut fail_sse = Vec::new();
@@ -682,7 +680,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
                 json!({"grants": {"outside": ["prod"]}}),
             );
             call(&worker, "verifier/v1/register", json!({}));
-            // Configure a sandboxed probe that fails on revision 1 (2+0!=5) and passes on revision 2 (2+3==5).
             let mut tests = ket_lang::suites::TestPolicy::default();
             tests.probes.push(vec![
                 "python3".into(),
@@ -707,7 +704,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
             let worker_key_path = root.join("worker.json");
             fs::write(&worker_key_path, serde_json::to_vec(&runner).unwrap()).unwrap();
 
-            // Revision 1: app.value()=2, extra.extra()=0 -> 2+0 != 5 -> fails sandboxed probe!
             fs::write(
                 root.join("copy-outside/app.py"),
                 "def value():\n    return 2\n",
@@ -799,7 +795,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
                 }
             };
 
-            // --- Action 1: Fail revision 1 ---
             let sse_received_slot = Arc::new(Mutex::new(None::<(u64, Instant)>));
             let mut reader = open_sse(&server.addr, &slug, &read, c1);
             if phase_ms > 0 {
@@ -827,7 +822,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
             fail_reconcile.push(agent_done.duration_since(rec_start).as_secs_f64() * 1000.0);
             fail_total.push(agent_done.duration_since(action_start).as_secs_f64() * 1000.0);
 
-            // --- Action 2: Pass revision 2 ---
             fs::write(
                 root.join("copy-outside/extra.py"),
                 "def extra():\n    return 3\n",
@@ -901,7 +895,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
             pass_reconcile.push(agent_done.duration_since(rec_start).as_secs_f64() * 1000.0);
             pass_total.push(agent_done.duration_since(action_start).as_secs_f64() * 1000.0);
 
-            // --- Action 3: Approve and integrate ---
             let rec = m.metadata.get_repo("org", "app").unwrap().unwrap();
             let prop = &rec.track_state.proposals[&slug];
             let prepared = call(&review, "intake/inspect", json!({"slug": slug}));
@@ -976,7 +969,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
         );
     }
 
-    // 2. Pure commit-to-SSE live delivery latency (excluding runner subprocess execution) & idle overhead.
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let server = KetServerHandle::start(
@@ -1112,7 +1104,6 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
             (cpu_delta_ms / (wall_secs * 1000.0)) * 100.0,
         );
         drop(streams);
-        // Trigger a wake so dropped sockets release permits cleanly before next run.
         let _ = http
             .post(format!("{url}/intake/configure"))
             .header("Authorization", format!("Bearer {review}"))
