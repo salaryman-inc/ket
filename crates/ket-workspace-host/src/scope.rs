@@ -226,10 +226,14 @@ impl ScopedSubscriptionHub {
 }
 
 /// Per-repository bounded in-memory cache isolated from all other repositories.
+///
+/// Supports per-trust-boundary partitioning so cached data never crosses authorization
+/// boundaries and purges immediately on revocation.
 #[derive(Debug)]
 pub struct ScopedCacheStore {
     store_key: String,
     cache: Mutex<BoundedArcLru<String, Vec<u8>>>,
+    boundary_keys: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl ScopedCacheStore {
@@ -238,7 +242,12 @@ impl ScopedCacheStore {
         Self {
             store_key: store_id.as_key(),
             cache: Mutex::new(BoundedArcLru::new(budget_bytes.max(1))),
+            boundary_keys: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn scoped_cache_key(trust_boundary_id: &str, key: &str) -> String {
+        format!("tb:{trust_boundary_id}\0{key}")
     }
 
     /// Insert an entry strictly within this repository's bounded cache.
@@ -261,12 +270,81 @@ impl ScopedCacheStore {
             .get(&owned)
     }
 
+    /// Insert a cached entry partitioned strictly under `trust_boundary_id` within this store.
+    pub fn insert_scoped(
+        &self,
+        trust_boundary_id: &str,
+        key: &str,
+        value: Vec<u8>,
+    ) -> Arc<Vec<u8>> {
+        let composite = Self::scoped_cache_key(trust_boundary_id, key);
+        let bytes = value.len().saturating_add(64);
+        let shared = Arc::new(value);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(composite.clone(), Arc::clone(&shared), bytes);
+        self.boundary_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(trust_boundary_id.to_owned())
+            .or_default()
+            .insert(composite);
+        shared
+    }
+
+    /// Fetch a cached entry strictly matching `trust_boundary_id` (entries belonging to any
+    /// other trust boundary are invisible).
+    pub fn get_scoped(&self, trust_boundary_id: &str, key: &str) -> Option<Arc<Vec<u8>>> {
+        let composite = Self::scoped_cache_key(trust_boundary_id, key);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&composite)
+    }
+
+    /// Purge all cached entries belonging to `trust_boundary_id` immediately (used on
+    /// revocation or policy narrowing). Returns the number of tracked keys purged.
+    pub fn invalidate_trust_boundary(&self, trust_boundary_id: &str) -> usize {
+        let keys = self
+            .boundary_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(trust_boundary_id);
+        let Some(keys) = keys else {
+            return 0;
+        };
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = 0usize;
+        for key in keys {
+            if cache.remove(&key) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Return the number of tracked trust boundaries holding scoped entries in this cache.
+    pub fn tracked_trust_boundaries(&self) -> usize {
+        self.boundary_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Clear all cached entries for this repository immediately.
     pub fn clear(&self) {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .invalidate_all();
+        self.boundary_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Return structural cache metrics without exposing cached keys or values.

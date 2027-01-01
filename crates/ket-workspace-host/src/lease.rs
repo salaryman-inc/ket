@@ -73,15 +73,30 @@ struct LeaseTrackerInner {
     last_activity: Duration,
 }
 
+/// Callback invoked whenever a lease releases (used to wake event-driven idle timers
+/// and aggregate schedulers waiting on leased memory).
+pub(crate) type LeaseReleaseHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Per-store active lease tracker serialized alongside slot residency transitions.
-#[derive(Debug)]
 pub(crate) struct LeaseTracker {
     clock: Arc<dyn LifecycleClock>,
     inner: Mutex<LeaseTrackerInner>,
+    on_release: Option<LeaseReleaseHook>,
+}
+
+impl std::fmt::Debug for LeaseTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseTracker")
+            .field("active_count", &self.active_count())
+            .finish()
+    }
 }
 
 impl LeaseTracker {
-    pub(crate) fn new(clock: Arc<dyn LifecycleClock>) -> Self {
+    pub(crate) fn new(
+        clock: Arc<dyn LifecycleClock>,
+        on_release: Option<LeaseReleaseHook>,
+    ) -> Self {
         let now = clock.now_monotonic();
         Self {
             clock,
@@ -90,6 +105,7 @@ impl LeaseTracker {
                 active: BTreeMap::new(),
                 last_activity: now,
             }),
+            on_release,
         }
     }
 
@@ -129,12 +145,22 @@ impl LeaseTracker {
 
     pub(crate) fn release_by_id(&self, lease_id: u64) {
         let now = self.clock.now_monotonic();
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.active.remove(&lease_id).is_some() {
-            guard.last_activity = now;
+        let removed = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.active.remove(&lease_id).is_some() {
+                guard.last_activity = now;
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            if let Some(ref hook) = self.on_release {
+                hook();
+            }
         }
     }
 

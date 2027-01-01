@@ -750,6 +750,8 @@ pub struct VerifiedAgentAuthority {
     pub cert_id: String,
     /// SHA-256 digest of the verified certificate.
     pub cert_digest_sha256: String,
+    /// Verified short-lived certificate retained for post-queue live revalidation.
+    pub verified_cert: ShortLivedCert,
     /// Canonical workspace ID against which authority was verified.
     pub workspace_id: String,
     /// Certificate expiration timestamp (Unix seconds).
@@ -765,6 +767,8 @@ pub struct VerifiedAgentAuthority {
 pub struct VerifiedHumanAuthority {
     /// Verified registered human actor ID.
     pub actor_id: String,
+    /// Registered ML-DSA-87 public key that verified the caller's proof-of-possession.
+    pub public_key_b64: String,
     /// Canonical workspace ID against which authority was verified.
     pub workspace_id: String,
     /// Deterministic fingerprint of the human's effective capability policy.
@@ -796,6 +800,20 @@ impl VerifiedCallerAuthority {
         match self {
             Self::Agent(agent) => &agent.effective_policy_fingerprint,
             Self::Human(human) => &human.effective_policy_fingerprint,
+        }
+    }
+
+    /// Return a deterministic credential binding digest covering certificate identity/scope
+    /// (including narrowing/rotation) for agents or registered public key for humans.
+    pub fn credential_digest(&self) -> String {
+        match self {
+            Self::Agent(agent) => format!("agent-cert-sha256:{}", agent.cert_digest_sha256),
+            Self::Human(human) => {
+                format!(
+                    "human-key-sha384:{}",
+                    hex::encode(fast_sha384(human.public_key_b64.as_bytes()))
+                )
+            }
         }
     }
 
@@ -991,6 +1009,7 @@ impl AgentAuthorizer {
         let effective_policy_fingerprint = policy_fingerprint(Some(&effective_policy.policy));
         Ok(VerifiedHumanAuthority {
             actor_id: proof.actor_id.clone(),
+            public_key_b64: registered_key.public_key_b64,
             workspace_id: live_workspace_id,
             effective_policy_fingerprint,
             policy: effective_policy.policy,
@@ -1176,32 +1195,209 @@ impl AgentAuthorizer {
         enforce_operation_capability(&presentation.actor_id, &effective_policy, &access.operation)?;
 
         let cert_digest_sha256 = cert_digest_sha256(&presentation.cert);
-        let base_policy_fp = policy_fingerprint(Some(&effective_policy.policy));
-        let effective_policy_fingerprint =
-            if let Some(scope) = effective_policy.cert.as_ref().and_then(|c| c.scope.as_ref()) {
-                let scope_json = json!({
-                    "base": base_policy_fp,
-                    "allowedModules": scope.allowed_modules,
-                    "allowedReadModules": scope.allowed_read_modules,
-                    "allowedTracks": scope.allowed_tracks,
-                    "allowedRepos": scope.allowed_repos,
-                    "canApproveProposals": scope.can_approve_proposals,
-                    "canApproveTracks": scope.can_approve_tracks,
-                });
-                let encoded = serde_json::to_vec(&scope_json).unwrap_or_default();
-                hex::encode(ket_crypto::fast_sha256(&encoded))[..16].to_owned()
-            } else {
-                base_policy_fp
-            };
+        let effective_policy_fingerprint = agent_policy_fingerprint(&effective_policy);
         Ok(VerifiedAgentAuthority {
             actor_id: presentation.actor_id.clone(),
             cert_id: presentation.cert.cert_id.clone(),
             cert_digest_sha256,
+            verified_cert: presentation.cert.clone(),
             workspace_id: live_workspace_id,
             not_after: presentation.cert.not_after,
             effective_policy_fingerprint,
             effective_policy,
         })
+    }
+
+    /// Revalidate a previously verified caller's live authority against `workspace` before
+    /// executing queued work or reusing a scoped worker.
+    ///
+    /// Fails closed on revocation, expiration, CA trust removal, role changes (human <-> agent
+    /// or cert pinning), public key or certificate rotation, effective policy narrowing/changes,
+    /// or capability denial for `operation_policy`.
+    pub fn revalidate_verified_caller(
+        workspace: &KetWorkspaceServer,
+        store: &CanonicalStoreIdentity,
+        verified: &VerifiedCallerAuthority,
+        operation_policy: &ServerOperationPolicy,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<()> {
+        let live_workspace_id = workspace.workspace_id();
+        if store.workspace_id != live_workspace_id {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Workspace identity changed during execution: expected '{}', observed '{live_workspace_id}'",
+                store.workspace_id
+            ))
+            .with_details(json!({
+                "kind": "unauthorized_workspace_access",
+                "expectedWorkspaceId": store.workspace_id,
+                "liveWorkspaceId": live_workspace_id,
+            })));
+        }
+
+        let actor_id = verified.actor_id();
+        if workspace.access.revoked_actors.contains_key(actor_id) {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Actor '{actor_id}' was revoked before execution"
+            ))
+            .with_details(json!({
+                "kind": "authority_revoked_while_queued",
+                "actorId": actor_id,
+                "workspaceId": live_workspace_id,
+            })));
+        }
+
+        match verified {
+            VerifiedCallerAuthority::Human(human) => {
+                if !workspace.human_actors.contains(&human.actor_id) {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Human actor '{}' is no longer enrolled as a human principal",
+                        human.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "role_changed_while_queued",
+                        "actorId": human.actor_id,
+                    })));
+                }
+                if workspace.access.active_certs.contains_key(&human.actor_id) {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Actor '{}' became cert-pinned while queued and must re-authenticate as an agent",
+                        human.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "role_changed_while_queued",
+                        "actorId": human.actor_id,
+                    })));
+                }
+                let (live_key, live_effective, _) = workspace
+                    .resolve_actor_authority_from_args(&human.actor_id, &json!({}))
+                    .map_err(|(reason, cert_decision)| {
+                        map_authority_denial(
+                            &human.actor_id,
+                            &live_workspace_id,
+                            &reason,
+                            cert_decision.as_ref(),
+                        )
+                    })?;
+                if live_key.public_key_b64 != human.public_key_b64 {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Registered public key for human actor '{}' changed while queued",
+                        human.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "key_rotated_while_queued",
+                        "actorId": human.actor_id,
+                    })));
+                }
+                let live_fp = policy_fingerprint(Some(&live_effective.policy));
+                if live_fp != human.effective_policy_fingerprint {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Effective capability policy for human actor '{}' changed while queued",
+                        human.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "policy_changed_while_queued",
+                        "actorId": human.actor_id,
+                    })));
+                }
+                enforce_operation_capability(
+                    &human.actor_id,
+                    &live_effective,
+                    &operation_policy.required_operation,
+                )?;
+            }
+            VerifiedCallerAuthority::Agent(agent) => {
+                let now = clock.now_unix_secs();
+                if now < agent.verified_cert.not_before || now >= agent.verified_cert.not_after {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Agent certificate '{}' is no longer within its validity window (now={now})",
+                        agent.cert_id
+                    ))
+                    .with_details(json!({
+                        "kind": "authority_revoked_while_queued",
+                        "actorId": agent.actor_id,
+                        "certId": agent.cert_id,
+                        "now": now,
+                        "notAfter": agent.verified_cert.not_after,
+                    })));
+                }
+                if workspace
+                    .revoked_cert_ids
+                    .iter()
+                    .any(|id| id == &agent.cert_id)
+                {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Agent certificate '{}' for '{}' was revoked before execution",
+                        agent.cert_id, agent.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "authority_revoked_while_queued",
+                        "actorId": agent.actor_id,
+                        "certId": agent.cert_id,
+                    })));
+                }
+                let args = json!({ "cert": agent.verified_cert });
+                let (live_subject_key, live_effective, _) = workspace
+                    .resolve_actor_authority_from_args(&agent.actor_id, &args)
+                    .map_err(|(reason, cert_decision)| {
+                        map_authority_denial(
+                            &agent.actor_id,
+                            &live_workspace_id,
+                            &reason,
+                            cert_decision.as_ref(),
+                        )
+                    })?;
+                if live_subject_key.public_key_b64 != agent.verified_cert.subject_public_key_b64 {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Registered public key for agent '{}' changed while queued",
+                        agent.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "key_rotated_while_queued",
+                        "actorId": agent.actor_id,
+                        "certId": agent.cert_id,
+                    })));
+                }
+                if let Some(scope) = agent.verified_cert.scope.as_ref() {
+                    if !scope.allowed_repos.is_empty() {
+                        let workspace_allowed =
+                            allows_pattern(&scope.allowed_repos, &live_workspace_id);
+                        let repo_allowed = operation_policy
+                            .canonical_repo_name
+                            .as_deref()
+                            .is_some_and(|repo| allows_pattern(&scope.allowed_repos, repo));
+                        if !workspace_allowed && !repo_allowed {
+                            return Err(WorkspaceError::permission_denied(format!(
+                                "Agent certificate '{}' is no longer authorized for workspace '{live_workspace_id}'",
+                                agent.cert_id
+                            ))
+                            .with_details(json!({
+                                "kind": "unauthorized_workspace_access",
+                                "actorId": agent.actor_id,
+                                "certId": agent.cert_id,
+                            })));
+                        }
+                    }
+                }
+                let live_fp = agent_policy_fingerprint(&live_effective);
+                if live_fp != agent.effective_policy_fingerprint {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Effective capability policy for agent '{}' changed while queued",
+                        agent.actor_id
+                    ))
+                    .with_details(json!({
+                        "kind": "policy_changed_while_queued",
+                        "actorId": agent.actor_id,
+                        "certId": agent.cert_id,
+                    })));
+                }
+                enforce_operation_capability(
+                    &agent.actor_id,
+                    &live_effective,
+                    &operation_policy.required_operation,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1348,4 +1544,23 @@ fn enforce_operation_capability(
         }
     }
     Ok(())
+}
+
+fn agent_policy_fingerprint(effective_policy: &EffectivePolicy) -> String {
+    let base_policy_fp = policy_fingerprint(Some(&effective_policy.policy));
+    if let Some(scope) = effective_policy.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+        let scope_json = json!({
+            "base": base_policy_fp,
+            "allowedModules": scope.allowed_modules,
+            "allowedReadModules": scope.allowed_read_modules,
+            "allowedTracks": scope.allowed_tracks,
+            "allowedRepos": scope.allowed_repos,
+            "canApproveProposals": scope.can_approve_proposals,
+            "canApproveTracks": scope.can_approve_tracks,
+        });
+        let encoded = serde_json::to_vec(&scope_json).unwrap_or_default();
+        hex::encode(ket_crypto::fast_sha256(&encoded))[..16].to_owned()
+    } else {
+        base_policy_fp
+    }
 }

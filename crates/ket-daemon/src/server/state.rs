@@ -14,15 +14,16 @@ use super::mcp::Sessions;
 use crate::workspace::{
     add_goals_bounded, bound_tracks_response, build_explore_direct, build_explore_unfiltered,
     build_list_nodes_response, build_next_lens_patch, build_status_response,
-    check_lens_edit_offline, check_tool_profile, compute_node_provenance, compute_remote_freshness,
-    derive_snapshot_index, ensure_in_place_lens, evaluate_lens_check_edit,
-    execute_search_with_index, has_explore_options, has_status_options, human_lens_status, open_lens_for_actor, prepare_clean_resolution,
-    prepare_lens_land, reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar, reject_read,
-    render_safe_node_code, replay_frontier_graph_readonly, sync_human_lens, unix_now_secs,
-    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
-    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
-    DaemonLandReconcileResponse, DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex,
-    KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensLock, LensPatchOutcome,
+    capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, check_tool_profile,
+    compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
+    evaluate_lens_check_edit, execute_search_with_index, has_explore_options, has_status_options,
+    human_lens_status, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land_snapshot,
+    refresh_lens_conflicts_sidecar_from_snapshot, reject_read, render_safe_node_code,
+    replay_frontier_graph_readonly, unix_now_secs, DaemonCleanResolutionRequest,
+    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
+    DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex, KetWorkspaceServer,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, LensProjectionSnapshot,
     McpProfile, NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck,
     ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache,
     WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
@@ -3512,53 +3513,58 @@ impl Dispatcher {
         .map_err(|e| format!("Workspace reconcile task failed: {e}"))?
     }
 
-    /// Sync a local lens working directory directly from the daemon's resident workspace.
+    /// Sync a local lens working directory directly from the daemon's resident workspace,
+    /// releasing `.ket/lock`, `Mutex<KetWorkspaceServer>`, and `self.writer` before file
+    /// projection, formatting, or conflict-sidecar scans run.
     pub(super) async fn sync_worktree(
         self: &Arc<Self>,
         req: DaemonSyncWorktreeRequest,
     ) -> Result<DaemonSyncWorktreeResponse, String> {
         let observed = self.observed_upstream_frontier();
-        self.write(move |ws| {
-            let (registry, graph, frontier, current_revision, remote_freshness) =
-                ws.with_snapshot(|ws| {
-                    let current_revision = ws.revision_id()?;
-                    if let Some(ref expected) = req.expected_revision {
-                        if expected != &current_revision {
-                            return Err(if req.refresh_conflicts {
-                                "Workspace advanced during sync. Retry ket watch --sync.".into()
-                            } else {
-                                "Workspace advanced during sync. Retry ket sync.".into()
-                            });
-                        }
+        let expected_revision = req.expected_revision.clone();
+        let refresh_conflicts = req.refresh_conflicts;
+        let (snapshot, remote_freshness, conflicts_snap) = self
+            .query(move |ws| {
+                let snapshot = LensProjectionSnapshot::capture_locked(ws)?;
+                if let Some(ref expected) = expected_revision {
+                    if expected != &snapshot.revision {
+                        return Err(if refresh_conflicts {
+                            "Workspace advanced during sync. Retry ket watch --sync.".into()
+                        } else {
+                            "Workspace advanced during sync. Retry ket sync.".into()
+                        });
                     }
-                    let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
-                    Ok((
-                        Arc::clone(&ws.registry),
-                        ws.repo.graph.clone(),
-                        ws.repo.frontier_id(),
-                        current_revision,
-                        remote_freshness,
-                    ))
-                })?;
+                }
+                let remote_freshness = compute_remote_freshness(ws, observed.as_ref()).ok();
+                let conflicts_snap = if refresh_conflicts {
+                    Some(capture_conflicts_sidecar_snapshot_locked(ws)?)
+                } else {
+                    None
+                };
+                Ok((snapshot, remote_freshness, conflicts_snap))
+            })
+            .await?;
+
+        tokio::task::spawn_blocking(move || {
             if req.ensure_in_place {
-                ensure_in_place_lens(ws, &req.work_dir)?;
+                snapshot.ensure_in_place_lens(&req.work_dir)?;
             }
             let should_sync = if req.only_if_behind {
-                human_lens_status(&req.work_dir)?.0 != frontier
+                human_lens_status(&req.work_dir)?.0 != snapshot.frontier
             } else {
                 true
             };
             let (updated, preserved) = if should_sync {
-                sync_human_lens(&registry, &graph, &req.work_dir, &frontier)?
+                snapshot.sync_human_lens(&req.work_dir)?
             } else {
                 (Vec::new(), Vec::new())
             };
-            if req.refresh_conflicts {
-                let _ = refresh_lens_conflicts_sidecar(ws, &req.work_dir);
+            if let Some(ref cs) = conflicts_snap {
+                let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
             }
             Ok(DaemonSyncWorktreeResponse {
-                frontier,
-                revision: current_revision,
+                frontier: snapshot.frontier,
+                revision: snapshot.revision,
                 synced: should_sync,
                 updated,
                 preserved,
@@ -3566,13 +3572,14 @@ impl Dispatcher {
             })
         })
         .await
+        .map_err(|e| format!("Workspace sync worktree task failed: {e}"))?
     }
 
     /// Run remote pull/reconcile/push (and optional lens projection) inside the active daemon.
     ///
     /// Rejects any raw private key material in the IPC request and delegates all `X-Ket-Cert`
     /// proof-of-possession, `SyncHead`, and reconciled patch signatures to the client's
-    /// loopback signing callback.
+    /// loopback signing callback. Lens projection runs outside `.ket/lock` and daemon locks.
     pub(super) async fn remote_sync(
         self: &Arc<Self>,
         req: DaemonRemoteSyncRequest,
@@ -3602,114 +3609,181 @@ impl Dispatcher {
                 }
             };
         let signing_mode = crate::remote::SyncSigningMode::ExternalOnly(external_signer);
+        let work_dir = req.work_dir.clone();
+        let needs_lens_snapshot = work_dir.is_some();
 
-        self.write(move |ws| {
-            let lock = ws.lock_current()?;
-            let prev_keys = ws.keys.clone();
-            let prev_cas = ws.trusted_cas.clone();
-            for kp in &req.trusted_keys {
-                if ws
-                    .keys
-                    .get(&kp.actor_id)
-                    .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
-                {
-                    ws.keys = prev_keys;
-                    ws.trusted_cas = prev_cas;
-                    return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+        let (frontier, revision, stats, lens_snapshot) = self
+            .write(move |ws| {
+                let lock = ws.lock_current()?;
+                let prev_keys = ws.keys.clone();
+                let prev_cas = ws.trusted_cas.clone();
+                for kp in &req.trusted_keys {
+                    if ws
+                        .keys
+                        .get(&kp.actor_id)
+                        .is_some_and(|old| old.public_key_b64 != kp.public_key_b64)
+                    {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(format!("Trusted key mismatch for actor '{}'", kp.actor_id));
+                    }
+                    ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
                 }
-                ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
-            }
-            for ca in &req.trusted_cas {
-                ws.add_trusted_ca(&ca.public_only());
-            }
-            let remote_target = ws
-                .remotes
-                .get(&req.remote)
-                .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
-            let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
-            drop(lock);
-            let stats = match crate::remote::sync_target_with_signing_mode(
-                ws,
-                &remote_target,
-                auth.as_ref(),
-                &signing_mode,
-                req.max_retries,
-            ) {
-                Ok(stats) => stats,
-                Err(err) => {
-                    ws.keys = prev_keys;
-                    ws.trusted_cas = prev_cas;
-                    return Err(err);
+                for ca in &req.trusted_cas {
+                    ws.add_trusted_ca(&ca.public_only());
                 }
-            };
-            let (updated_files, preserved_files) = if let Some(ref lens_dir) = req.work_dir {
-                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
-                    Ok((
-                        Arc::clone(&ws.registry),
-                        ws.repo.graph.clone(),
-                        ws.repo.frontier_id(),
-                    ))
-                })?;
-                ensure_in_place_lens(ws, lens_dir)?;
-                let (updated, preserved) = sync_human_lens(&registry, &graph, lens_dir, &frontier)?;
-                (Some(updated), Some(preserved))
-            } else {
-                (None, None)
-            };
-            Ok(DaemonRemoteSyncResponse {
-                frontier: ws.repo.frontier_id(),
-                revision: ws.revision_id()?,
-                stats,
-                updated_files,
-                preserved_files,
+                let remote_target = ws
+                    .remotes
+                    .get(&req.remote)
+                    .map_or_else(|| req.remote.clone(), |configured| configured.url.clone());
+                let auth: Option<crate::remote::RemoteAuth> = req.auth.map(Into::into);
+                drop(lock);
+                let stats = match crate::remote::sync_target_with_signing_mode(
+                    ws,
+                    &remote_target,
+                    auth.as_ref(),
+                    &signing_mode,
+                    req.max_retries,
+                ) {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        ws.keys = prev_keys;
+                        ws.trusted_cas = prev_cas;
+                        return Err(err);
+                    }
+                };
+                let lens_snapshot = if needs_lens_snapshot {
+                    Some(ws.with_snapshot(LensProjectionSnapshot::capture_locked)?)
+                } else {
+                    None
+                };
+                let frontier = lens_snapshot
+                    .as_ref()
+                    .map_or_else(|| ws.repo.frontier_id(), |s| s.frontier.clone());
+                let revision = match lens_snapshot.as_ref() {
+                    Some(s) => s.revision.clone(),
+                    None => ws.revision_id()?,
+                };
+                Ok((frontier, revision, stats, lens_snapshot))
             })
+            .await?;
+
+        let (updated_files, preserved_files) = match (work_dir, lens_snapshot) {
+            (Some(lens_dir), Some(snapshot)) => tokio::task::spawn_blocking(move || {
+                snapshot.ensure_in_place_lens(&lens_dir)?;
+                let (updated, preserved) = snapshot.sync_human_lens(&lens_dir)?;
+                Ok::<_, String>((Some(updated), Some(preserved)))
+            })
+            .await
+            .map_err(|e| format!("Workspace remote sync projection task failed: {e}"))??,
+            _ => (None, None),
+        };
+
+        Ok(DaemonRemoteSyncResponse {
+            stats,
+            frontier,
+            revision,
+            updated_files,
+            preserved_files,
         })
-        .await
     }
 
-    /// Validate and register a client-signed agent cert and project its scoped lens in the daemon.
+    /// Validate and register a client-signed agent cert, capture an immutable actor-scoped
+    /// snapshot, and project its lens outside `.ket/lock`, `Mutex<KetWorkspaceServer>`, and
+    /// `self.writer`.
     pub(super) async fn spawn_lens(
         self: &Arc<Self>,
         req: DaemonLensSpawnRequest,
     ) -> Result<DaemonLensSpawnResponse, String> {
-        self.write(move |ws| {
-            let cert = ws.register_signed_cert(
-                &req.issuer_public_key,
-                req.issuer_cert.as_ref(),
-                &req.subject_public_key,
-                &req.cert,
-                req.ttl,
-            )?;
-            let effective_policy = ws
-                .effective_actor_policy(&cert.actor_id)
-                .ok_or_else(|| format!("Failed to resolve effective policy for '{}'", cert.actor_id))?;
-            ws.with_snapshot(|_| Ok(()))?;
-            let mut manifest = open_lens_for_actor(ws, &req.work_dir, &effective_policy, None)?;
-            manifest.apply_binding(req.binding);
-            {
-                let _lens_lock = LensLock::acquire(&req.work_dir)?;
-                manifest.save(&req.work_dir)?;
-            }
+        let work_dir = req.work_dir.clone();
+        let binding = req.binding.clone();
+        let snapshot = self
+            .write(move |ws| {
+                let cert = ws.register_signed_cert(
+                    &req.issuer_public_key,
+                    req.issuer_cert.as_ref(),
+                    &req.subject_public_key,
+                    &req.cert,
+                    req.ttl,
+                )?;
+                ws.with_snapshot(|ws| {
+                    LensProjectionSnapshot::capture_for_actor_id_locked(ws, &cert.actor_id, None)
+                })
+            })
+            .await?;
+
+        tokio::task::spawn_blocking(move || {
+            let manifest = snapshot.materialize_lens(&work_dir, Some(binding))?;
             Ok(DaemonLensSpawnResponse {
                 base_frontier: manifest.base_frontier,
                 files: manifest.file_hashes.len(),
-                revision: ws.revision_id()?,
+                revision: snapshot.revision,
             })
         })
         .await
+        .map_err(|e| format!("Workspace lens spawn projection task failed: {e}"))?
     }
 
     /// Refresh snapshot if another process committed externally and retry due webhook outbox items.
+    ///
+    /// When `.ket/` is unchanged on disk, no recovery journal exists, and no active
+    /// superpositions require SLA checks, this returns immediately without acquiring
+    /// `.ket/lock`, `Mutex<KetWorkspaceServer>`, or `self.writer`.
     pub(super) async fn poll_external_refresh(self: &Arc<Self>) -> Result<(), String> {
-        if !self.is_active() {
+        self.poll_external_refresh_inner(false).await
+    }
+
+    /// Unconditionally lock and refresh from disk (used after security rejections or explicit
+    /// verification steps where same-tick filesystem timestamp granularity could hide an update).
+    pub(super) async fn poll_external_refresh_force(self: &Arc<Self>) -> Result<(), String> {
+        self.poll_external_refresh_inner(true).await
+    }
+
+    async fn poll_external_refresh_inner(self: &Arc<Self>, force: bool) -> Result<(), String> {
+        let active_opt = {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*slot {
+                WorkspaceSlot::Active(active) => Some(Arc::clone(active)),
+                _ => None,
+            }
+        };
+        let Some(active) = active_opt else {
             return Ok(());
+        };
+        if !force {
+            let view = active.snapshot();
+            let disk_changed = view.disk_changed();
+            let has_pending_tx = view.store_root.join(".ket/transaction.json").exists();
+            let has_active_superpositions = !view.active_superpositions.is_empty();
+            if !disk_changed && !has_pending_tx && !has_active_superpositions {
+                if view.store_root.join(".ket/webhook_outbox.json").exists() {
+                    if let Ok(ws) = active.workspace.try_lock() {
+                        ws.spawn_due_webhook_flush();
+                    }
+                }
+                return Ok(());
+            }
         }
-        self.write(|ws| {
-            ws.refresh_superpositions()?;
+        let write_guard = self.enter_write();
+        let permit = self.writer.clone().lock_owned().await;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _write_guard = write_guard;
+            let _permit = permit;
+            let (mut ws, recovered) = active.lock_workspace_recovered()?;
+            {
+                let _lock = ws.lock_current()?;
+                let _ = ws.refresh_superpositions_locked()?;
+                active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
+            }
             ws.spawn_due_webhook_flush();
             Ok(())
         })
         .await
+        .map_err(|e| format!("Workspace refresh task failed: {e}"))?
     }
 
     /// Land a signed lens patch running slow verification outside `Mutex<KetWorkspaceServer>`
@@ -4204,7 +4278,7 @@ impl Dispatcher {
                     crate::security::signal(crate::security::Kind::ReadProbe, &ctx, "read_denied");
                 crate::security::export(&self.events.publish(event, None, None, payload));
             }
-            if security_rejected && self.poll_external_refresh().await.is_ok() {
+            if security_rejected && self.poll_external_refresh_force().await.is_ok() {
                 let refreshed = self.ensure_snapshot().await?;
                 let tools = self.tools.clone();
                 let events = self.events.clone();
@@ -4264,7 +4338,7 @@ impl Dispatcher {
             let result = tokio::task::spawn_blocking(job)
                 .await
                 .map_err(|e| format!("Proposal verification worker failed: {e}"))?;
-            self.poll_external_refresh().await?;
+            self.poll_external_refresh_force().await?;
             return Ok((
                 handle_json_rpc(&req, &self.tools, |_, _| result.clone()),
                 PhaseTimings::default(),

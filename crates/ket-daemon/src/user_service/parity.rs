@@ -2223,7 +2223,7 @@ pub(crate) fn execute_deps(
     req: &WorkspaceDepsRequest,
 ) -> WorkspaceResult<Value> {
     let status = ws
-        .with_snapshot(|ws| ws.dependencies(&req.dir, req.sync, req.frontier))
+        .dependencies_detached(&req.dir, req.sync, req.frontier)
         .map_err(WorkspaceError::from_legacy_message)?;
     serde_json::to_value(status)
         .map_err(|e| WorkspaceError::general(format!("Encode deps status: {e}")))
@@ -2317,12 +2317,17 @@ pub(crate) fn execute_plan_state(
     } else {
         None
     };
+    let audit_entries = ws
+        .audit_entries()
+        .map_err(WorkspaceError::from_legacy_message)?;
     let has_actor_patches = req.actor.as_deref().map(|actor| {
-        ws.log.entries.iter().any(|e| e.patch.author == actor)
+        audit_entries
+            .iter()
+            .any(|e| e.causal_patches().iter().any(|p| p.author == actor))
             || ws.repo.pending_patches.iter().any(|p| p.author == actor)
     });
     Ok(json!({
-        "logTip": ws.log.tip_hash(),
+        "logTip": ws.audit_tip_hash(),
         "frontier": ws.repo.frontier_id(),
         "defaultLanding": default_landing,
         "defaultProposalBase": default_proposal_base,

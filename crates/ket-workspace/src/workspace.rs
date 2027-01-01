@@ -40,6 +40,11 @@ pub use revisions::SubmissionWorker;
 use revisions::ProposalJournal;
 mod discovery;
 mod edit;
+pub(crate) mod excision;
+pub use excision::{
+    AdditionalRemovalsPlan, CosignatureImpact, InvariantConflict, ProposalApprovalImpact,
+    UnaffectedSiblingGroup,
+};
 mod mcp_tools;
 mod probes;
 mod read;
@@ -124,10 +129,10 @@ use ket_crypto::persistence::{read_json_lines_with_bytes, WorkspaceLock};
 use ket_crypto::schema;
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, build_slsa_provenance_bundle,
-    canonical_release_root_recovery_bytes, partition_entries_for_excision, patch_digest_sha512,
+    canonical_release_root_recovery_bytes, patch_digest_sha512,
     sign_patch, sign_slsa_provenance_bundle, verify_crl_offline, verify_landing_approval,
     verify_patch_signature, verify_release_rotation_attestation, ActorKeyPair, AuthDecision,
-    CapabilityPolicy, ExcisionPartition, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
+    CapabilityPolicy, KeyRegistry, LmsReleaseAttestation, LmsReleaseKeyPair,
     LmsReleasePublicKey, PatchLogStore, ProvenanceBuildInput, ReleaseManifest,
     ReleaseRootRecoveryAuthorization, ReleaseRotationAttestation, ReleaseTrustRoot,
     ReleaseTrustRootStatus, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
@@ -1636,6 +1641,50 @@ pub(crate) struct DetachedVerifier {
 }
 
 impl DetachedVerifier {
+    pub(crate) const fn with_bypass_cache(mut self, bypass_cache: bool) -> Self {
+        self.bypass_cache = bypass_cache;
+        self
+    }
+
+    pub(crate) fn with_lens_patch_certs(
+        &self,
+        patches: &[CausalPatch],
+        cert: Option<&ShortLivedCert>,
+        target_track: &str,
+    ) -> Self {
+        let mut cloned = self.clone();
+        if let Some(c) = cert {
+            for patch in patches {
+                cloned
+                    .pending_certs
+                    .insert(patch.id.clone(), (c.clone(), target_track.to_string()));
+            }
+        }
+        cloned
+    }
+
+    pub(crate) fn verify(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+    ) -> VerificationResult {
+        self.as_checks().verify(repo, graph, witnesses, patches)
+    }
+
+    pub(crate) fn verify_for_track(
+        &self,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+        target_track: Option<&str>,
+    ) -> VerificationResult {
+        self.as_checks()
+            .verify_for_track(repo, graph, witnesses, patches, target_track)
+    }
+
     fn as_checks(&self) -> Checks<'_> {
         Checks {
             security: &self.security,
@@ -4144,6 +4193,17 @@ impl KetWorkspaceServer {
         self.disk_revision.set(None);
     }
 
+    pub(crate) fn detached_verifier_for_lens_check(
+        &self,
+        actor: Option<&str>,
+        cert: Option<&ShortLivedCert>,
+        bypass_cache: bool,
+    ) -> DetachedVerifier {
+        let local_allowed = self.local_deps_allowed_with_cert(actor, cert);
+        self.detached_verifier("repo", Some(local_allowed), None)
+            .with_bypass_cache(bypass_cache)
+    }
+
     fn detached_verifier(
         &self,
         scope: &'static str,
@@ -5408,51 +5468,6 @@ impl KetWorkspaceServer {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn verify_lens_candidate_graph(
-        &self,
-        repo: &KetRepo,
-        graph: &SemanticGraph,
-        witnesses: &[Witness],
-        patches: &[CausalPatch],
-        actor: Option<&str>,
-        cert: Option<&ShortLivedCert>,
-        target_track: &str,
-        bypass_cache: bool,
-    ) -> VerificationResult {
-        let redaction = self.redaction_snapshot();
-        let mut pending_certs = self.pending_certs.clone();
-        if let Some(c) = cert {
-            for patch in patches {
-                pending_certs.insert(patch.id.clone(), (c.clone(), target_track.to_string()));
-            }
-        }
-        let deps = self.deps_for_patches(&pending_certs);
-        Checks {
-            security: &self.security,
-            registry: &self.registry,
-            warm: &self.warm_verifiers,
-            cache: &self.verification_cache,
-            verified_clean_roots: &self.verified_clean_roots,
-            scope: "repo",
-            custom: self.custom_verifier.as_ref(),
-            custom_fp: &self.custom_verifier_fingerprint,
-            tests: &self.tests,
-            deps: &deps,
-            local: Some((self, actor, cert)),
-            policies: &self.policies,
-            pending_certs: &pending_certs,
-            override_allow_network: None,
-            unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
-            sandbox_caps: self.sandbox_caps,
-            bypass_cache,
-            cancel: self.verification_cancel.as_ref(),
-            injected_secrets: None,
-            redaction: Some(&redaction),
-        }
-        .verify_for_track(repo, graph, witnesses, patches, Some(target_track))
-    }
-
     pub fn verify_graph(&self, graph: &SemanticGraph, witnesses: &[Witness]) -> VerificationResult {
         self.verify_with_options(graph, witnesses, false, None)
     }
@@ -6645,11 +6660,18 @@ impl KetWorkspaceServer {
     }
 
     fn verify_lens_effect_edges(&self, patch: &CausalPatch) -> Result<(), String> {
-        let mut eval_graph = self
-            .repo
+        Self::verify_lens_effect_edges_on(&self.repo, &self.registry, patch)
+    }
+
+    pub(crate) fn verify_lens_effect_edges_on(
+        repo: &KetRepo,
+        registry: &LanguageRegistry,
+        patch: &CausalPatch,
+    ) -> Result<(), String> {
+        let mut eval_graph = repo
             .graph_at_frontier(&patch.base_frontier)
             .cloned()
-            .unwrap_or_else(|| self.repo.graph.clone());
+            .unwrap_or_else(|| repo.graph.clone());
 
         let effect_edge_set = |edges: &[ket_core::Edge]| -> BTreeSet<(String, String)> {
             edges
@@ -6697,7 +6719,7 @@ impl KetWorkspaceServer {
                 } => {
                     let existing = eval_graph
                         .get_node(node_id)
-                        .or_else(|| self.repo.graph.get_node(node_id))
+                        .or_else(|| repo.graph.get_node(node_id))
                         .cloned()
                         .ok_or_else(|| {
                             format!("Cannot verify effect edges for unknown node {node_id}")
@@ -6745,7 +6767,7 @@ impl KetWorkspaceServer {
                         temp.symbol_spans.clear();
                         ket_core::render_node_body(&temp, &eval_graph)?
                     };
-                    let adapter = self.registry.get_adapter(&existing.language)?;
+                    let adapter = registry.get_adapter(&existing.language)?;
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
@@ -6805,7 +6827,7 @@ impl KetWorkspaceServer {
                         continue;
                     }
                     let rendered = ket_core::render_node_body(node, &eval_graph)?;
-                    let adapter = self.registry.get_adapter(&node.language)?;
+                    let adapter = registry.get_adapter(&node.language)?;
                     let bound = adapter.bind_edit(
                         &eval_graph,
                         &LanguageBindRequest {
@@ -9517,6 +9539,19 @@ impl KetWorkspaceServer {
         self.registry.retire_idle_workers()
     }
 
+    /// Clear pooled warm verifiers for this workspace and retire ONLY idle language workers
+    /// scoped to `store_key` (plus any workspace-local plugin adapters), leaving sibling
+    /// active repositories' warm workers undisturbed.
+    pub fn release_store_idle_resources(&self, store_key: &str) -> usize {
+        self.warm_verifiers.clear();
+        ket_lang::retire_store_workers(store_key)
+    }
+
+    /// Purge any warm verification sessions associated with `actor_id` (used on revocation).
+    pub fn release_actor_warm_verifiers(&self, actor_id: &str) -> usize {
+        self.warm_verifiers.clear_for_actor(actor_id)
+    }
+
     /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from
     /// genesis through the signed audit log on demand when an intermediate snapshot was not
     /// cached at startup or was evicted under budget pressure.
@@ -10070,7 +10105,20 @@ impl KetWorkspaceServer {
             | "ket_solve"
             | "ket_resolve"
             | "ket_resolve_superposition" => self.call_tool_optimistic_commit(name, args),
-            _ => self.mutate(name == "ket_excise_actor", |ws| ws.call_tool_locked(name, args)),
+            "ket_excise_actor" => {
+                let (value, job) = {
+                    let lock = self.lock_current()?;
+                    self.commit_with_decisions_locked_when(
+                        &lock,
+                        true,
+                        |ws| ws.call_tool_locked(name, args),
+                        |val| val["ok"] == true,
+                    )?
+                };
+                self.run_decisions(job)?;
+                Ok(value)
+            }
+            _ => self.mutate(false, |ws| ws.call_tool_locked(name, args)),
         }
     }
 
@@ -14241,272 +14289,7 @@ impl KetWorkspaceServer {
                 }))
             }
             "ket_security_response" => self.security_response(args),
-            "ket_excise_actor" => {
-                let goal = args["goalId"].as_str();
-                let whole = args["wholeGoals"] == true;
-                if goal.is_some_and(|id| !self.goals.contains_key(id) || whole) {
-                    return Err("Unknown Goal or conflicting excision options".into());
-                }
-                let bad_actor = goal
-                    .map(|_| "@goal")
-                    .or_else(|| args["actorId"].as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("actorId required")?;
-                let Some(requester) = args["requesterId"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                else {
-                    return Ok(self.reject("", "requesterId is required for ket_excise_actor"));
-                };
-                if requester == bad_actor {
-                    return Ok(self.reject(
-                        &requester,
-                        "Requester cannot excise self (separation of duties)",
-                    ));
-                }
-                let cert_val = if args["requesterCert"].is_null() {
-                    &args["cert"]
-                } else {
-                    &args["requesterCert"]
-                };
-                let (kp, req_eff) = match self.resolve_actor_authority(&requester, cert_val) {
-                    Ok(ok) => ok,
-                    Err((reason, cert_decision)) => {
-                        let mut rej = self.reject(&requester, &reason);
-                        if let Some(d) = cert_decision {
-                            rej["certDecision"] = json!(d);
-                        }
-                        return Ok(rej);
-                    }
-                };
-                if self
-                    .keys
-                    .get(bad_actor)
-                    .is_some_and(|k| k.public_key_b64 == kp.public_key_b64)
-                {
-                    return Ok(self.reject(&requester, "Independent excision key required"));
-                }
-                if !req_eff.policy.can_excise_actors {
-                    return Ok(self.reject(
-                        &requester,
-                        &format!("Actor {requester} lacks excision capability (canExciseActors)"),
-                    ));
-                }
-                let pre_excision_frontier = self.repo.frontier_id();
-                let preview = args["dryRun"].as_bool() == Some(true);
-                let mut target = if preview {
-                    json!({"actorId":bad_actor,"dryRun":true})
-                } else {
-                    json!({"actorId":bad_actor})
-                };
-                if let Some(id) = goal {
-                    target["goalId"] = json!(id);
-                }
-                if whole {
-                    target["wholeGoals"] = json!(true);
-                }
-                let sig = args["requesterSignature"]
-                    .as_str()
-                    .or_else(|| args["signature"].as_str())
-                    .or_else(|| args["clientSignature"].as_str());
-                if let Some(prep) = match self.prepare_or_verify_rpc_action(
-                    "ket_excise_actor",
-                    &requester,
-                    &kp,
-                    &target,
-                    args,
-                    sig,
-                ) {
-                    Ok(v) => v,
-                    Err(rej) => return Ok(rej),
-                } {
-                    return Ok(prep);
-                }
-                let action_nonce = args["nonce"]
-                    .as_str()
-                    .map_or_default(str::trim)
-                    .to_string();
-                let action_timestamp = args["timestamp"].as_u64().unwrap_or(0);
-                let action_signature = sig.map_or_default(str::trim).to_string();
-                let synthetic_entries: Vec<ket_crypto::LogEntry> = if self.has_v2_audit_entries() {
-                    self.mixed_audit_entries
-                        .iter()
-                        .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
-                        .enumerate()
-                        .map(|(idx, patch)| ket_crypto::LogEntry {
-                            index: idx,
-                            prev_hash: String::new(),
-                            entry_hash: String::new(),
-                            patch,
-                        })
-                        .collect()
-                } else {
-                    self.log.entries.try_as_slice()?.to_vec()
-                };
-                let entries = synthetic_entries.as_slice();
-                let mut aborted = if whole {
-                    ket_crypto::excision_goals(entries, bad_actor)
-                } else {
-                    BTreeSet::new()
-                };
-                aborted.extend(goal.map(String::from));
-                let part = if whole || goal.is_some() {
-                    ket_crypto::partition_goal_entries(
-                        &self.genesis_graph,
-                        entries,
-                        bad_actor,
-                        goal,
-                        whole,
-                    )
-                } else {
-                    self.partition_for_excision(bad_actor)?
-                };
-                if preview {
-                    return Ok(crate::security::preview(
-                        &part,
-                        &self.tracks.tracks,
-                        &self.tracks.proposals,
-                    ));
-                }
-                let mut record_excised_ids = BTreeSet::new();
-                for pid in part.malicious.iter().chain(part.tainted.iter()) {
-                    record_excised_ids.insert(pid.clone());
-                    self.excised_patch_ids.insert(pid.clone());
-                    self.finality
-                        .excise_compromised(pid, &format!("Excised compromised actor {bad_actor}"));
-                }
-                let next_epoch = self.excision_records.last().map_or(1, |r| r.epoch + 1);
-                self.excision_records.push(ExcisionSyncRecord {
-                    epoch: next_epoch,
-                    workspace_id: self.workspace_id(),
-                    pre_excision_frontier,
-                    excised_actor: bad_actor.to_string(),
-                    goal_id: goal.map(String::from),
-                    whole_goals: whole,
-                    excised_patch_ids: record_excised_ids,
-                    audit_entry_count: self.audit_entry_count(),
-                    audit_tip_hash: self.audit_tip_hash(),
-                    signer_id: requester,
-                    nonce: action_nonce,
-                    timestamp: action_timestamp,
-                    signature: action_signature,
-                });
-
-                let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
-                let mut surviving_entries = synthetic_entries
-                    .iter()
-                    .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
-                    .peekable();
-                let mut frontier_cursor = 1usize;
-                while surviving_entries.peek().is_some() {
-                    let mut batch = Vec::new();
-                    while frontier_cursor <= self.repo.frontier_index {
-                        let tips = self.repo.tip_patch_ids_at(&format!("F{frontier_cursor}"));
-                        frontier_cursor += 1;
-                        let surviving: Vec<&str> = tips
-                            .iter()
-                            .map(String::as_str)
-                            .filter(|pid| !self.excised_patch_ids.contains(*pid))
-                            .collect();
-                        if surviving.is_empty() {
-                            continue;
-                        }
-                        for pid in surviving {
-                            let entry = surviving_entries
-                                .next()
-                                .filter(|e| e.patch.id == pid)
-                                .ok_or_else(|| {
-                                    format!(
-                                        "Inconsistent frontier history while excising {bad_actor}"
-                                    )
-                                })?;
-                            batch.push(entry.patch.clone());
-                        }
-                        break;
-                    }
-                    if batch.is_empty() {
-                        if let Some(entry) = surviving_entries.next() {
-                            batch.push(entry.patch.clone());
-                        }
-                    }
-                    replay_frontier_batch_on_repo(&self.registry, &mut rebuilt, &batch)?;
-                }
-                let remaining_pending: Vec<CausalPatch> = self
-                    .repo
-                    .pending_patches
-                    .iter()
-                    .filter(|p| {
-                        let effective_actor = p
-                            .principal
-                            .as_ref()
-                            .map_or(p.author.as_str(), |pr| pr.actor_id.as_str());
-                        !p.goal_id.as_ref().is_some_and(|g| aborted.contains(g))
-                            && p.author != bad_actor
-                            && effective_actor != bad_actor
-                            && !self.excised_patch_ids.contains(&p.id)
-                            && !p
-                                .parents
-                                .iter()
-                                .any(|par| self.excised_patch_ids.contains(par))
-                    })
-                    .cloned()
-                    .collect();
-                let remaining_pending_ids: std::collections::HashSet<&str> =
-                    remaining_pending.iter().map(|p| p.id.as_str()).collect();
-                self.pending_certs
-                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
-                self.pending_cosigner_certs
-                    .retain(|id, _| remaining_pending_ids.contains(id.as_str()));
-                rebuilt.pending_patches = remaining_pending;
-                let tip_ids = rebuilt.tip_patch_ids_at(&rebuilt.frontier_id());
-                rebuilt.active_causal_conflicts =
-                    rebuilt.graph.collect_stale_assumption_conflicts(&tip_ids);
-                self.repo = rebuilt;
-                if !self.migrations.nodes.is_empty() {
-                    self.migrations.sync_with_graph(&self.repo.graph);
-                }
-
-                self.tracks.excise_patches(&self.excised_patch_ids);
-                let mut excised_approvers = BTreeSet::new();
-                if bad_actor != "@goal" {
-                    excised_approvers.insert(bad_actor.to_string());
-                    if let Some(bad_pk) = self.keys.get(bad_actor).map(|k| k.public_key_b64.clone())
-                    {
-                        for (actor_name, key) in &self.keys.keys {
-                            if key.public_key_b64 == bad_pk {
-                                excised_approvers.insert(actor_name.clone());
-                            }
-                        }
-                    }
-                }
-                for prop in self.tracks.proposals.values_mut() {
-                    for actor_name in &excised_approvers {
-                        prop.remove_approvals_for(actor_name);
-                    }
-                }
-                for hist in self.proposal_journal.values_mut() {
-                    let _ = hist.remove_approvals_for_actors(&excised_approvers);
-                }
-                self.reevaluate_open_proposals("excision", &[]);
-                self.read_tracking.remove(bad_actor);
-                for id in aborted {
-                    if let Some(g) = self.goals.get_mut(&id) {
-                        g.status = GoalStatus::Aborted;
-                        g.version += 1;
-                    }
-                }
-
-                Ok(json!({
-                    "ok": true,
-                    "partition": part,
-                    "excisedCount": self.excised_patch_ids.len(),
-                    "frontier": self.repo.frontier_id(),
-                    "remainingNodes": self.repo.graph.nodes.len(),
-                }))
-            }
+            "ket_excise_actor" => self.tool_excise_actor(args),
             "ket_metrics" => Ok(json!({
                 "ok": true,
                 "summary": self.metrics.summarize(),
@@ -14529,39 +14312,6 @@ impl KetWorkspaceServer {
             "ket_pin_counterexample" => self.tool_pin_counterexample(args),
             other => Err(format!("Unknown ket tool: {other}")),
         }
-    }
-
-    /// Partition committed log entries for excising `bad_actor`, using `self.genesis_graph`
-    /// to resolve modules and prior edges of genesis nodes.
-    pub(crate) fn partition_for_excision(
-        &self,
-        bad_actor: &str,
-    ) -> Result<ExcisionPartition, String> {
-        if self.has_v2_audit_entries() {
-            let synthetic: Vec<ket_crypto::LogEntry> = self
-                .mixed_audit_entries
-                .iter()
-                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
-                .enumerate()
-                .map(|(idx, patch)| ket_crypto::LogEntry {
-                    index: idx,
-                    prev_hash: String::new(),
-                    entry_hash: String::new(),
-                    patch,
-                })
-                .collect();
-            return Ok(partition_entries_for_excision(
-                Some(&self.genesis_graph),
-                &synthetic,
-                bad_actor,
-            ));
-        }
-        let entries = self.log.entries.try_as_slice()?;
-        Ok(partition_entries_for_excision(
-            Some(&self.genesis_graph),
-            entries,
-            bad_actor,
-        ))
     }
 
     fn resolve_counterexample_for_pin(
@@ -15993,32 +15743,36 @@ pub(crate) mod identity;
 pub use identity::{resolve_local_signer, InitKeyMode};
 pub(crate) mod lens;
 pub mod private_lens;
+pub use deps::DependenciesSnapshot;
 pub use lens::{
-    build_next_lens_patch, check_lens_edit_offline, clear_lens_reads, compute_lens_drift,
-    compute_node_provenance, compute_remote_freshness, dry_check_human_lens,
-    dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
-    evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
-    land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,
-    load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
-    open_agent_lens, open_human_lens, open_human_lens_with_mode, open_lens_for_actor,
-    open_raw_lens, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land,
+    build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
+    capture_lens_projection_snapshot, capture_lens_projection_snapshot_for_actor_id,
+    check_lens_edit_offline, clear_lens_reads, compute_lens_drift, compute_node_provenance,
+    compute_remote_freshness, dry_check_human_lens, dry_check_human_lens_with_options,
+    enrich_causal_conflicts_from_symbols, ensure_in_place_lens, evaluate_lens_check_edit,
+    human_lens_status, hydrate_lens_asset, hydrate_lens_cone, land_human_lens,
+    land_human_lens_detailed, land_human_lens_with_transport, load_lens_conflicts_sidecar,
+    load_lens_reads, load_lens_registry, open_agent_lens, open_human_lens,
+    open_human_lens_with_mode, open_lens_for_actor, open_raw_lens, prepare_clean_resolution,
+    prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land,
     reconcile_lens_land_snapshot, reconcile_lens_submission, record_lens_file_read,
-    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, save_lens_reads,
-    sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
-    validate_external_key_path, verify_and_sign_clean_resolution,
+    refresh_lens_after_resolve, refresh_lens_conflicts_sidecar,
+    refresh_lens_conflicts_sidecar_from_snapshot, register_lens, save_lens_reads, sync_human_lens,
+    sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, verify_and_sign_clean_resolution, CausalConflictDetail,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
+    ContractDriftWarning, DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest,
+    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
+    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
+    DetachedLensDryCheckJob, FileStatFingerprint, LensBinding, LensCheckEditReport,
     verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
-    verify_pre_reconciled_lens_change_set, CausalConflictDetail, LocalLensLandTrust,
-    ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
-    DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
-    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
-    DaemonLandReconcileRequest, DaemonLandReconcileResponse, FileStatFingerprint, LensBinding,
-    LensCheckEditReport,
+    verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
-    LensPatchOutcome, LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry,
-    LensRegistryEntry, LocalLensManifest, NodeChangeProvenance, ObservedUpstreamFrontier,
-    PreparedLandBatch, PreservedBase, RemoteEndpointFreshness, RemoteFreshnessReport,
-    RemoteFreshnessState,
+    LensPatchOutcome, LensProjectionSnapshot, LensReadEntry, LensReadsLog, LensRecordReadReport,
+    LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance,
+    ObservedUpstreamFrontier, PreparedLandBatch, PreparedLensDryCheck, PreservedBase,
+    RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,
     StructuralConflictDetail, SuperpositionDetail, SuperpositionVariantSummary,
     VerificationFailureDetail, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
     LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
