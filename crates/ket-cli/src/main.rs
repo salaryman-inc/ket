@@ -2281,6 +2281,9 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                     let server = remote_signer::RemoteSyncCallbackServer::start_with_reconcile(
                         signer_key,
                         daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
+                        daemon_auth
+                            .as_ref()
+                            .map_or(&[][..], |a| a.cert_chain.as_slice()),
                         &resolved_remote,
                         trust_ctx,
                         reconcile,
@@ -2351,6 +2354,9 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                     let server = remote_signer::RemoteSyncCallbackServer::start_with_reconcile(
                         signer_key,
                         daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
+                        daemon_auth
+                            .as_ref()
+                            .map_or(&[][..], |a| a.cert_chain.as_slice()),
                         &resolved_remote,
                         trust_ctx,
                         reconcile,

@@ -461,6 +461,11 @@ pub fn checkpoint_digest(checkpoint: &FrontierCheckpoint) -> Result<String> {
     Ok(digest(&encode(&normalized)?))
 }
 
+/// Compute the canonical `SHA-384` HTTP body digest for a [`SyncPushRequest`].
+pub fn sync_push_request_digest(request: &SyncPushRequest) -> Result<String> {
+    Ok(digest(&encode(request)?))
+}
+
 /// Strictly read-only, pre-sync client trust context loaded directly from `.ket/` on disk
 /// without opening a duplicate [`KetWorkspaceServer`], acquiring `.ket/lock`, or hydrating
 /// semantic node bodies.
@@ -8613,5 +8618,85 @@ mod tests {
             err_mac.contains("Trust anchor authentication failed"),
             "tampered config.json trustAnchorMac must fail closed: {err_mac}"
         );
+    }
+
+    #[test]
+    fn sync_push_request_digest_matches_canonical_http_body_and_detects_field_changes() {
+        let ca = ActorKeyPair::generate("test-ca").unwrap();
+        let signer = ActorKeyPair::generate("ci-bot").unwrap();
+        let now = unix_now();
+        let cert = ket_crypto::issue_signed_cert(
+            &ca,
+            "cert-push-digest-1",
+            "ci-bot",
+            &signer.public_key_b64,
+            now.saturating_sub(10),
+            now + 300,
+            vec!["*".to_string()],
+        )
+        .unwrap();
+        let chain_cert = ket_crypto::issue_signed_cert(
+            &ca,
+            "cert-push-chain-1",
+            "delegator",
+            &ca.public_key_b64,
+            now.saturating_sub(10),
+            now + 600,
+            vec!["*".to_string()],
+        )
+        .unwrap();
+        let inventory = SyncInventory {
+            goals: BTreeMap::new(),
+            releases: BTreeMap::new(),
+            version: 1,
+            genesis: "1".repeat(96),
+            latest: "2".repeat(96),
+            audit: vec!["3".repeat(96)],
+            frontier_tips: BTreeMap::new(),
+            public_keys: BTreeMap::from([(signer.actor_id.clone(), signer.public_key_b64.clone())]),
+            certs: vec![cert.clone()],
+            excision_epoch: 0,
+            excision_records: Vec::new(),
+            tracks: Some(TracksConfig::default()),
+            track_heads: BTreeMap::new(),
+            required_plugins: BTreeMap::new(),
+            opaque_path_hashes: BTreeSet::new(),
+            format_activation: None,
+        };
+        let manifest = inventory_manifest_digest(&inventory).unwrap();
+        let req = SyncPushRequest {
+            head: SyncHead {
+                manifest,
+                signer: signer.actor_id,
+                signature: "sig-v1".to_string(),
+            },
+            inventory: inventory.clone(),
+            signer_cert: Some(cert),
+            signer_cert_chain: vec![chain_cert],
+            actor_certs: inventory.certs,
+        };
+        let d = sync_push_request_digest(&req).unwrap();
+        assert_eq!(d, digest(&encode(&req).unwrap()));
+        assert_eq!(d.len(), 96);
+
+        let mut changed_head = req.clone();
+        changed_head.head.signature = "sig-v2".to_string();
+        assert_ne!(sync_push_request_digest(&changed_head).unwrap(), d);
+
+        let mut changed_inventory = req.clone();
+        changed_inventory.inventory.latest = "4".repeat(96);
+        assert_ne!(sync_push_request_digest(&changed_inventory).unwrap(), d);
+
+        let mut changed_signer_cert = req.clone();
+        changed_signer_cert.signer_cert = None;
+        assert_ne!(sync_push_request_digest(&changed_signer_cert).unwrap(), d);
+
+        let mut changed_chain = req.clone();
+        changed_chain.signer_cert_chain.clear();
+        assert_ne!(sync_push_request_digest(&changed_chain).unwrap(), d);
+
+        let mut changed_actor_certs = req;
+        changed_actor_certs.actor_certs.clear();
+        assert_ne!(sync_push_request_digest(&changed_actor_certs).unwrap(), d);
     }
 }
