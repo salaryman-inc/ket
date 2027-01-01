@@ -211,7 +211,19 @@ impl KetWorkspaceServer {
     }
 
     pub(crate) fn refresh_goals(&mut self) {
+        let has_mixed_goals = self.mixed_audit_entries.iter().any(|entry| match entry {
+            ket_crypto::change_set::AuditLogEntry::V1(v1) => v1.patch.goal_id.is_some(),
+            ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                v2.envelope.header.goal_id.is_some()
+                    || v2.members.iter().any(|m| m.goal_id.is_some())
+            }
+            ket_crypto::change_set::AuditLogEntry::V2Shredded(s) => {
+                s.envelope.header.goal_id.is_some()
+                    || s.retained_members.iter().any(|(_, m)| m.goal_id.is_some())
+            }
+        });
         if self.goals.is_empty()
+            && !has_mixed_goals
             && self
                 .log
                 .entries
@@ -228,10 +240,18 @@ impl KetWorkspaceServer {
             return;
         }
         let base = self.default_proposal_base();
+        let owned_patches: Vec<CausalPatch> = if self.mixed_audit_entries.is_empty() {
+            self.log.entries.iter().map(|e| e.patch.clone()).collect()
+        } else {
+            self.mixed_audit_entries
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .collect()
+        };
         let mut members: BTreeMap<&str, Vec<&CausalPatch>> = BTreeMap::new();
-        for e in &self.log.entries {
-            if let Some(id) = e.patch.goal_id.as_deref() {
-                members.entry(id).or_default().push(&e.patch);
+        for patch in &owned_patches {
+            if let Some(id) = patch.goal_id.as_deref() {
+                members.entry(id).or_default().push(patch);
             }
         }
         for (id, patches) in members {

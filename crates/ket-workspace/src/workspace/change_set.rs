@@ -5,7 +5,10 @@
 //! Production writes remain strictly gated (`ChangeSetWriteGate::disabled()`) until all
 //! rollout gates in `docs/change-sets/rollout-checklist.md` pass.
 
-use super::{unix_now_secs, Checks, CommitRetryPolicy, KetWorkspaceServer};
+use super::{
+    edit, unix_now_secs, Checks, CommitContention, CommitRetryPolicy, KetWorkspaceServer,
+    NarrativeEntry,
+};
 use crate::change_set_index::{
     compute_change_set_storage_accounting, ChangeSetIndex, ChangeSetStorageAccounting,
     PatchMembershipLocation,
@@ -13,21 +16,24 @@ use crate::change_set_index::{
 use crate::log_pack::{open_optional_audit_log_pack, SealedAuditLog};
 use crate::transaction::revision;
 use ket_core::{
-    apply_patch_set, ActorId, Assumption, CausalPatch, FrontierId, GraphOp, NodeKind, PatchId,
-    SemanticGraph, SemanticNode, VerificationResult,
+    apply_patch_set, ActorId, ActorType, Assumption, CausalConflict, CausalPatch, FinalityRecord,
+    FrontierId, GraphOp, NodeKind, PatchId, Principal, SemanticGraph, SemanticNode,
+    StructuralConflict, SuperpositionNode, VerificationEvidenceSummary, VerificationResult,
+    VerificationTimings,
 };
 use ket_crypto::change_set::{
     generate_authorized_partial_read, log_entry_v2_hash, verify_change_set_for_landing,
     verify_downgrade_guard, verify_format_activation_record, verify_mixed_audit_log_integrity,
-    verify_partial_change_set, AuditLogEntry, AuthorizedPartialReadBundle,
-    BoundedChangeSetVerificationCache, CandidateContentBinding, ChangeSetEnvelope, ChangeSetError,
-    ChangeSetErrorCode, ChangeSetReplayGuard, ChangeSetWriteGate, ExcisedLeafTombstone,
-    FormatActivationRecord, LiveAuthorityContext, LogEntryV2Body, MemberInclusionProof,
-    MemberPatchPayload, MemberReadScope, MemberVerificationContext,
-    PartialVerificationAuthorization, ReplayPolicy, RepositoryBinding, RetainedMember,
-    SignedChangeSet, VerificationOptions, VerifiedChangeSet, VerifiedPartialChangeSet,
+    verify_partial_change_set, ApplicationConstraints, AuditLogEntry, AuthorizationContext,
+    AuthorizedPartialReadBundle, BoundedChangeSetVerificationCache, CandidateContentBinding,
+    ChangeSetEnvelope, ChangeSetError, ChangeSetErrorCode, ChangeSetReplayGuard,
+    ChangeSetWriteGate, ExcisedLeafTombstone, FormatActivationRecord, LiveAuthorityContext,
+    LogEntryV2Body, MemberInclusionProof, MemberPatchPayload, MemberReadScope,
+    MemberVerificationContext, PartialVerificationAuthorization, PreparedChangeSetCandidate,
+    ReplayPolicy, RepositoryBinding, RetainedMember, SignedChangeSet, VerificationOptions,
+    VerifiedChangeSet, VerifiedPartialChangeSet, MIN_WRITE_PROTOCOL_VERSION_V2,
 };
-use ket_crypto::{PatchLogStore, ShortLivedCert};
+use ket_crypto::{cert_digest_sha256, AuthDecision, PatchLogStore, ShortLivedCert};
 use ket_lang::replay_frontier_batch_on_repo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,6 +89,103 @@ impl<'a> WorkspaceChangeSetPublishOptions<'a> {
             bypass_verification_cache: false,
         }
     }
+}
+
+/// Options controlling unified MCP and lens change-set publication (`#391`).
+#[derive(Debug, Clone)]
+pub struct ChangeSetPublicationOptions<'a> {
+    pub verify: WorkspaceChangeSetVerifyOptions<'a>,
+    pub retry_policy: CommitRetryPolicy,
+    pub bypass_verification_cache: bool,
+    pub require_can_land_lens: bool,
+    pub remote: bool,
+}
+
+impl<'a> ChangeSetPublicationOptions<'a> {
+    /// Construct strict default publication options for unified MCP/lens landing.
+    pub fn new(cosigner_certs: &'a BTreeMap<ActorId, ShortLivedCert>) -> Self {
+        let mut verify = WorkspaceChangeSetVerifyOptions::new(cosigner_certs);
+        verify.replay_policy = ReplayPolicy::AllowIdempotentSameChangeSet;
+        Self {
+            verify,
+            retry_policy: CommitRetryPolicy::default(),
+            bypass_verification_cache: false,
+            require_can_land_lens: false,
+            remote: false,
+        }
+    }
+}
+
+/// Unified typed publication outcome returned by both MCP and lens change-set landings (`#391`).
+#[derive(Debug, Clone)]
+pub enum ChangeSetPublicationOutcome {
+    /// All members passed authorization and pre-publication checks and committed atomically.
+    Landed {
+        report: PublishedChangeSetReport,
+        goal_id: Option<String>,
+        finality: BTreeMap<PatchId, FinalityRecord>,
+        verification: Option<VerificationResult>,
+        evidence: Option<VerificationEvidenceSummary>,
+    },
+    /// Change set was verified and queued (`solveMode == "queue"`) without advancing the frontier.
+    Queued {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        frontier: FrontierId,
+        deduplicated: bool,
+    },
+    /// At least one member collided with a concurrent edit on the same symbol; zero members
+    /// committed to the audit log (`atomic_all`), and active superpositions await resolution.
+    Superposition {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        frontier: FrontierId,
+        superpositions: Vec<SuperpositionNode>,
+        resolution_owner: Option<String>,
+        can_self_resolve: Option<bool>,
+        deduplicated: bool,
+    },
+    /// At least one member invalidated causal assumptions; zero members committed.
+    CausalConflict {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        frontier: FrontierId,
+        causal_conflicts: Vec<CausalConflict>,
+    },
+    /// At least one member encountered a structural conflict; zero members committed.
+    StructuralConflict {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        frontier: FrontierId,
+        structural_conflicts: Vec<StructuralConflict>,
+    },
+    /// Required pre-publication checks failed; zero members committed and private recovery saved.
+    VerificationFailed {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        frontier: FrontierId,
+        verification: VerificationResult,
+        is_deps_changed: bool,
+    },
+    /// Verification or commit was cancelled before publication; zero members committed.
+    Cancelled {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        reason: String,
+    },
+    /// Concurrent store updates exhausted the bounded retry budget; zero members committed.
+    Contention {
+        change_set_id: String,
+        member_patch_ids: Vec<PatchId>,
+        goal_id: Option<String>,
+        contention: CommitContention,
+    },
 }
 
 /// Authoritative report returned after durable atomic change-set publication or idempotent
@@ -280,6 +383,1270 @@ impl KetWorkspaceServer {
     /// complete; default production writes continue using `ket-patch-v1:`.
     pub const fn change_set_write_gate(&self) -> ChangeSetWriteGate {
         ChangeSetWriteGate::disabled()
+    }
+
+    /// Returns `true` when this repository has explicitly activated `ket-change-set-v1` writes
+    /// via a persisted [`FormatActivationRecord`] (`minWriteProtocolVersion >= 2`) whose
+    /// activation index has been reached (`#391`).
+    ///
+    /// Default repositories have `format_activation == None` and stay on `ket-patch-v1:`.
+    pub fn change_set_publication_active(&self) -> bool {
+        self.format_activation.as_ref().is_some_and(|act| {
+            act.payload.min_write_protocol_version >= MIN_WRITE_PROTOCOL_VERSION_V2
+                && (self.audit_entry_count() as u64) >= act.payload.activation_log_index
+        })
+    }
+
+    /// Construct an unsigned [`PreparedChangeSetCandidate`] from one or more independent
+    /// member [`CausalPatch`]es prepared against `base_frontier` (`#391`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_change_set_candidate(
+        &self,
+        author: &str,
+        intent: &str,
+        goal_id: Option<String>,
+        metadata: BTreeMap<String, String>,
+        base_frontier: &str,
+        target_track: &str,
+        solve_mode: &str,
+        author_cert: Option<&ShortLivedCert>,
+        member_patches: &[CausalPatch],
+        requires_independent_cosign: bool,
+    ) -> Result<PreparedChangeSetCandidate, ChangeSetError> {
+        if member_patches.is_empty() {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::EmptyChangeSet,
+                "Cannot build a change-set candidate with zero members",
+            ));
+        }
+        let repository = self.repository_binding()?;
+        let members: Vec<MemberPatchPayload> = member_patches
+            .iter()
+            .map(MemberPatchPayload::from_causal_patch)
+            .collect::<Result<Vec<_>, _>>()?;
+        let member_id_set: BTreeSet<&str> =
+            members.iter().map(|m| m.patch_id.as_str()).collect();
+        let mut header_parents_set: BTreeSet<PatchId> = BTreeSet::new();
+        for member in &members {
+            for parent in &member.parents {
+                if !member_id_set.contains(parent.as_str()) {
+                    header_parents_set.insert(parent.clone());
+                }
+            }
+        }
+        let header_parents: Vec<PatchId> = header_parents_set.into_iter().collect();
+        let principal = member_patches[0].principal.clone().or_else(|| {
+            Some(Principal {
+                actor_id: author.to_owned(),
+                actor_type: if self.human_actors.contains(author) {
+                    ActorType::Human
+                } else {
+                    ActorType::Agent
+                },
+                delegated_by: "ket-operator".to_owned(),
+                session_id: None,
+            })
+        });
+        let (cert_id, cert_digest_sha256_val) = match author_cert {
+            Some(cert) => (Some(cert.cert_id.clone()), Some(cert_digest_sha256(cert))),
+            None => (None, None),
+        };
+        let track_requires_approval = self
+            .tracks
+            .tracks
+            .get(target_track)
+            .is_some_and(|t| t.require_approval);
+        let any_member_cosigned = members.iter().any(|m| m.co_signed);
+        let actor_requires_approval = self.access.require_approval.contains(author);
+        let needs_cosign = requires_independent_cosign
+            || any_member_cosigned
+            || track_requires_approval
+            || actor_requires_approval;
+        let authorization_context = AuthorizationContext {
+            cert_digest_sha256: cert_digest_sha256_val,
+            cert_id,
+            policy_context_digest_sha512: None,
+            solve_mode: solve_mode.to_owned(),
+            target_track: target_track.to_owned(),
+        };
+        let application_constraints = ApplicationConstraints::atomic_default(needs_cosign);
+        PreparedChangeSetCandidate::build(
+            repository,
+            author.to_owned(),
+            principal,
+            base_frontier.to_owned(),
+            header_parents,
+            intent.to_owned(),
+            goal_id,
+            metadata,
+            authorization_context,
+            application_constraints,
+            members,
+        )
+    }
+
+    fn is_verification_cancelled(&self) -> bool {
+        ket_lang::is_cancelled()
+            || self
+                .verification_cancel
+                .as_ref()
+                .is_some_and(ket_lang::CancelFlag::is_cancelled)
+    }
+
+    fn collect_member_finality(
+        &self,
+        member_patch_ids: &[PatchId],
+    ) -> BTreeMap<PatchId, FinalityRecord> {
+        let mut map = BTreeMap::new();
+        for pid in member_patch_ids {
+            if let Some(rec) = self.finality.records.get(pid) {
+                map.insert(pid.clone(), rec.clone());
+            }
+        }
+        map
+    }
+
+    fn verify_workspace_member_policies(
+        &self,
+        signed: &SignedChangeSet,
+        target_track: &str,
+        author_cert: Option<&ShortLivedCert>,
+        require_can_land_lens: bool,
+    ) -> Result<(), ChangeSetError> {
+        let author = &signed.envelope.header.author;
+        let cert_val = match author_cert {
+            Some(c) => serde_json::to_value(c).map_err(|e| {
+                ChangeSetError::new(ChangeSetErrorCode::CredentialRejected, e.to_string())
+            })?,
+            None => Value::Null,
+        };
+        let (_key, eff) = self
+            .resolve_actor_authority(author, &cert_val)
+            .map_err(|(reason, decision)| {
+                let detail = decision.map_or(reason, |d| d.as_oracle_str());
+                ChangeSetError::new(ChangeSetErrorCode::CredentialRejected, detail)
+            })?;
+        if require_can_land_lens && !eff.policy.can_land_lens {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::PolicyViolation,
+                format!("Actor {author} lacks local lens landing capability (canLandLens)"),
+            ));
+        }
+        let base_graph = self
+            .load_frontier_snapshot_readonly(&signed.envelope.header.base_frontier)
+            .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?
+            .unwrap_or_else(|| self.repo.graph.clone());
+
+        let mut seen_member_ids = BTreeSet::new();
+        for member in &signed.members {
+            let mut patch = member.to_causal_patch();
+            if signed.envelope.header.application_constraints.requires_independent_cosign
+                && !signed.envelope.cosignatures.is_empty()
+            {
+                patch.co_signed = true;
+            }
+            self.validate_patch_paths(&patch).map_err(|e| {
+                ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
+            })?;
+            for parent in &patch.parents {
+                if !self.repo.dag.parents_by_patch.contains_key(parent)
+                    && !seen_member_ids.contains(parent.as_str())
+                    && !self.repo.active_superpositions.iter().any(|s| {
+                        s.variants.iter().any(|v| v.patch_id == *parent)
+                    })
+                {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::NonTopologicalIntraParent,
+                        format!(
+                            "Member '{}' references unknown causal parent '{parent}'",
+                            patch.id
+                        ),
+                    ));
+                }
+            }
+            edit::postcheck_ops_policy(
+                &base_graph,
+                &self.repo.graph,
+                &patch.mutates,
+                &eff.policy,
+                author,
+            )
+            .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e))?;
+            if let Err(detail) = self
+                .validate_patch_info_flow_against(&base_graph, &patch)
+                .and_then(|()| self.validate_patch_info_flow_against(&self.repo.graph, &patch))
+            {
+                let red = self.redaction_snapshot();
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::PolicyViolation,
+                    format!(
+                        "Information-flow violation rejected change set member '{}': {}",
+                        patch.id,
+                        red.redact_text(&detail)
+                    ),
+                ));
+            }
+            if require_can_land_lens {
+                self.verify_lens_effect_edges(&patch).map_err(|e| {
+                    ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
+                })?;
+            } else {
+                self.inspect_effects(&patch, author_cert).map_err(|e| {
+                    ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
+                })?;
+            }
+            self.check_pending_authorization(&patch).map_err(|e| {
+                ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
+            })?;
+            for op in &patch.mutates {
+                if let GraphOp::ResolveSuperposition {
+                    node_id,
+                    supersedes,
+                    ..
+                } = op
+                {
+                    let Some(sup) = self
+                        .repo
+                        .active_superpositions
+                        .iter()
+                        .find(|s| s.node_id == *node_id)
+                    else {
+                        return Err(ChangeSetError::new(
+                            ChangeSetErrorCode::ConstraintViolation,
+                            format!(
+                                "No active superposition on node '{node_id}' for resolution member '{}'",
+                                patch.id
+                            ),
+                        ));
+                    };
+                    if self.resolver_denied(sup, author) {
+                        return Err(ChangeSetError::new(
+                            ChangeSetErrorCode::PolicyViolation,
+                            format!(
+                                "Actor {author} is not authorized to resolve superposition on '{node_id}'"
+                            ),
+                        ));
+                    }
+                    let expected_supersedes: Vec<&str> =
+                        sup.variants.iter().map(|v| v.patch_id.as_str()).collect();
+                    let actual_supersedes: Vec<&str> =
+                        supersedes.iter().map(String::as_str).collect();
+                    if expected_supersedes != actual_supersedes {
+                        return Err(ChangeSetError::new(
+                            ChangeSetErrorCode::ConstraintViolation,
+                            format!(
+                                "Resolution member '{}' supersedes list does not match active superposition variants",
+                                patch.id
+                            ),
+                        ));
+                    }
+                }
+            }
+            let decision = eff.authorize(self, &patch, target_track);
+            if decision != AuthDecision::Allowed {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::PolicyViolation,
+                    format!(
+                        "Security policy rejected change set member '{}': {decision:?}",
+                        patch.id
+                    ),
+                ));
+            }
+            seen_member_ids.insert(member.patch_id.as_str());
+        }
+        Ok(())
+    }
+
+    fn check_non_committed_idempotency(
+        &self,
+        signed: &SignedChangeSet,
+        options: &WorkspaceChangeSetVerifyOptions<'_>,
+    ) -> Result<Option<ChangeSetPublicationOutcome>, ChangeSetError> {
+        let cs_id = &signed.envelope.change_set_id;
+        let author = &signed.envelope.header.author;
+        let op_id = signed
+            .envelope
+            .header
+            .metadata
+            .get(ket_core::OPERATION_ID_METADATA_KEY)
+            .map(String::as_str);
+        let member_patch_ids: Vec<PatchId> =
+            signed.members.iter().map(|m| m.patch_id.clone()).collect();
+        let goal_id = signed.envelope.header.goal_id.clone();
+
+        if let Some(existing_queued) = self.pending_change_sets.get(cs_id) {
+            if options.replay_policy != ReplayPolicy::AllowIdempotentSameChangeSet {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::ReplayRejected,
+                    format!("Change set '{cs_id}' is already queued"),
+                ));
+            }
+            if existing_queued.envelope != signed.envelope
+                || existing_queued.members != signed.members
+            {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::ReplayRejected,
+                    format!("Queued change set '{cs_id}' disagrees with submitted payload"),
+                ));
+            }
+            return Ok(Some(ChangeSetPublicationOutcome::Queued {
+                change_set_id: cs_id.clone(),
+                member_patch_ids,
+                goal_id,
+                frontier: self.repo.frontier_id(),
+                deduplicated: true,
+            }));
+        }
+
+        if let Some(op_id) = op_id {
+            if let Some(existing_queued) = self.pending_change_sets.values().find(|cs| {
+                cs.envelope.header.author == *author
+                    && cs
+                        .envelope
+                        .header
+                        .metadata
+                        .get(ket_core::OPERATION_ID_METADATA_KEY)
+                        .map(String::as_str)
+                        == Some(op_id)
+            }) {
+                if existing_queued.envelope.change_set_id != *cs_id {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ReplayRejected,
+                        format!(
+                            "Conflicting reuse of ket.operationId '{op_id}' for actor '{author}' (already queued as '{}')",
+                            existing_queued.envelope.change_set_id
+                        ),
+                    ));
+                }
+            }
+
+            let sup_matches: Vec<SuperpositionNode> = self
+                .repo
+                .active_superpositions
+                .iter()
+                .filter(|s| {
+                    s.variants.iter().any(|v| {
+                        v.author == *author
+                            && (v
+                                .metadata
+                                .get(ket_core::OPERATION_ID_METADATA_KEY)
+                                .map(String::as_str)
+                                == Some(op_id)
+                                || member_patch_ids.contains(&v.patch_id))
+                    })
+                })
+                .cloned()
+                .collect();
+            if !sup_matches.is_empty() {
+                let any_matching_member = sup_matches.iter().any(|s| {
+                    s.variants
+                        .iter()
+                        .any(|v| member_patch_ids.contains(&v.patch_id))
+                });
+                if !any_matching_member {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ReplayRejected,
+                        format!(
+                            "Conflicting reuse of ket.operationId '{op_id}' for actor '{author}' (already in active superposition)"
+                        ),
+                    ));
+                }
+                if options.replay_policy != ReplayPolicy::AllowIdempotentSameChangeSet {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ReplayRejected,
+                        format!("Change set '{cs_id}' already opened an active superposition"),
+                    ));
+                }
+                let resolution_owner = sup_matches
+                    .iter()
+                    .find_map(|s| s.resolution.as_ref().map(|r| r.owner_actor_id.clone()));
+                let can_self_resolve = (!sup_matches.is_empty()).then(|| {
+                    sup_matches.iter().all(|s| {
+                        s.resolution.as_ref().is_some_and(|r| {
+                            r.can_self_resolve && r.owner_actor_id == *author
+                        })
+                    })
+                });
+                return Ok(Some(ChangeSetPublicationOutcome::Superposition {
+                    change_set_id: cs_id.clone(),
+                    member_patch_ids,
+                    goal_id,
+                    frontier: self.repo.frontier_id(),
+                    superpositions: sup_matches,
+                    resolution_owner,
+                    can_self_resolve,
+                    deduplicated: true,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Unified MCP and lens change-set landing entrypoint (`#391`, `#401`, `#403`).
+    ///
+    /// Keeps default writes strictly gated: fails closed with [`ChangeSetErrorCode::WriteGated`]
+    /// unless this repository has an active verified [`FormatActivationRecord`]
+    /// (`minWriteProtocolVersion >= 2`).
+    pub fn land_signed_change_set_for_publication(
+        &mut self,
+        signed: &SignedChangeSet,
+        options: &ChangeSetPublicationOptions<'_>,
+    ) -> Result<ChangeSetPublicationOutcome, ChangeSetError> {
+        let gate = if self.change_set_publication_active() {
+            ChangeSetWriteGate::with_writes_enabled(true)
+        } else {
+            self.change_set_write_gate()
+        };
+        self.land_signed_change_set_for_publication_with_gate(gate, signed, options)
+    }
+
+    /// Unified MCP and lens change-set landing under an explicit [`ChangeSetWriteGate`].
+    pub fn land_signed_change_set_for_publication_with_gate(
+        &mut self,
+        gate: ChangeSetWriteGate,
+        signed: &SignedChangeSet,
+        options: &ChangeSetPublicationOptions<'_>,
+    ) -> Result<ChangeSetPublicationOutcome, ChangeSetError> {
+        gate.require_writes_enabled()?;
+        if self.read_only {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::PolicyViolation,
+                "Workspace opened read-only; cannot publish change set",
+            ));
+        }
+        self.ensure_legacy_tentative_resolved_before_land()
+            .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?;
+
+        let cs_id = signed.envelope.change_set_id.clone();
+        let member_patch_ids: Vec<PatchId> =
+            signed.members.iter().map(|m| m.patch_id.clone()).collect();
+        let goal_id = signed.envelope.header.goal_id.clone();
+        let target_track = options
+            .verify
+            .expected_target_track
+            .unwrap_or(&signed.envelope.header.authorization_context.target_track)
+            .to_string();
+        let solve_mode = signed.envelope.header.authorization_context.solve_mode.clone();
+        let base_frontier = signed.envelope.header.base_frontier.clone();
+        let max_attempts = options.retry_policy.max_attempts();
+        let mut initial_frontier: Option<FrontierId> = None;
+        let mut last_contention: Option<String> = None;
+
+        if self.is_verification_cancelled() {
+            return Ok(ChangeSetPublicationOutcome::Cancelled {
+                change_set_id: cs_id,
+                member_patch_ids,
+                goal_id,
+                reason: "Command cancelled by signal".to_owned(),
+            });
+        }
+
+        for attempt in 0..max_attempts {
+            let prev_retry = self.commit_retry_policy;
+            self.commit_retry_policy = options.retry_policy;
+            let pre_lock = self.lock_current();
+            self.commit_retry_policy = prev_retry;
+            let pre_lock = match pre_lock {
+                Ok(l) => l,
+                Err(err) => {
+                    if attempt + 1 < max_attempts {
+                        last_contention = Some(err);
+                        options.retry_policy.sleep_backoff(attempt);
+                        continue;
+                    }
+                    let latest = self.repo.frontier_id();
+                    return Ok(ChangeSetPublicationOutcome::Contention {
+                        change_set_id: cs_id,
+                        member_patch_ids,
+                        goal_id,
+                        contention: CommitContention {
+                            attempts: attempt + 1,
+                            retries_exhausted: options.retry_policy.max_retries,
+                            initial_frontier: initial_frontier.unwrap_or_else(|| latest.clone()),
+                            latest_frontier: latest,
+                            reason: format!("Failed to acquire commit lock: {err}"),
+                        },
+                    });
+                }
+            };
+            initial_frontier.get_or_insert_with(|| self.repo.frontier_id());
+
+            let _ = self.verify_active_format_activation_for_v2_write(self.audit_entry_count())?;
+            if let Some(dedup) = self.check_committed_idempotency(
+                signed,
+                &options.verify,
+                Some(&self.change_set_verification_cache),
+            )? {
+                let finality = self.collect_member_finality(&dedup.member_patch_ids);
+                drop(pre_lock);
+                return Ok(ChangeSetPublicationOutcome::Landed {
+                    report: PublishedChangeSetReport {
+                        attempts: attempt + 1,
+                        ..dedup
+                    },
+                    goal_id,
+                    finality,
+                    verification: None,
+                    evidence: None,
+                });
+            }
+            if let Some(non_committed) =
+                self.check_non_committed_idempotency(signed, &options.verify)?
+            {
+                drop(pre_lock);
+                return Ok(non_committed);
+            }
+
+            let _ = self.verify_change_set_for_landing(
+                signed,
+                &options.verify,
+                &self.change_set_replay_guard,
+                Some(&self.change_set_verification_cache),
+            )?;
+            self.verify_workspace_member_policies(
+                signed,
+                &target_track,
+                options.verify.author_cert,
+                options.require_can_land_lens,
+            )?;
+
+            let member_patches: Vec<CausalPatch> = signed
+                .members
+                .iter()
+                .map(MemberPatchPayload::to_causal_patch)
+                .collect();
+
+            if solve_mode == "queue" {
+                self.pending_change_sets
+                    .insert(cs_id.clone(), signed.clone());
+                self.patch_counter = self.patch_counter.saturating_add(member_patches.len());
+                if let Err(err) = self.publish_locked() {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ConstraintViolation,
+                        format!("Failed to persist queued change set: {err}"),
+                    ));
+                }
+                let frontier = self.repo.frontier_id();
+                drop(pre_lock);
+                return Ok(ChangeSetPublicationOutcome::Queued {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier,
+                    deduplicated: false,
+                });
+            }
+
+            let Some(base_idx) = parse_frontier_number(&base_frontier) else {
+                drop(pre_lock);
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::MemberBaseFrontierMismatch,
+                    format!("Invalid baseFrontier '{base_frontier}'"),
+                ));
+            };
+            if base_idx > self.repo.frontier_index {
+                drop(pre_lock);
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::MemberBaseFrontierMismatch,
+                    format!(
+                        "baseFrontier '{base_frontier}' is ahead of live frontier '{}'",
+                        self.repo.frontier_id()
+                    ),
+                ));
+            }
+            let _ = self.ensure_frontier_snapshot(&base_frontier).map_err(|e| {
+                ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e)
+            })?;
+
+            let pre_snapshot = self.snapshot_token();
+            let live_frontier_before = self.repo.frontier_id();
+            let base_repo_snapshot = self.repo.clone();
+            let mut speculative_repo = self.clone_speculative_repo_without_stale_pending();
+            if let Some(bg) = self.repo.graph_at_frontier(&base_frontier) {
+                speculative_repo
+                    .frontier_snapshots
+                    .entry(base_frontier.clone())
+                    .or_insert_with(|| bg.clone());
+            }
+            let redaction = self.redaction_snapshot();
+            let extra_author_cert = options.verify.author_cert.cloned();
+            drop(pre_lock);
+
+            if self.is_verification_cancelled() {
+                return Ok(ChangeSetPublicationOutcome::Cancelled {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    reason: "Command cancelled by signal".to_owned(),
+                });
+            }
+
+            // Phase A (outside .ket/lock): exact algebraic conflict detection via KetRepo solver.
+            for patch in &member_patches {
+                speculative_repo.submit_patch(patch.clone());
+            }
+            let conflict_report = speculative_repo.solve_with_context(Some(&|_, _, _, _| {
+                VerificationResult {
+                    ok: true,
+                    type_errors: Vec::new(),
+                    witness_results: Vec::new(),
+                    timings: VerificationTimings::default(),
+                    sandbox: None,
+                }
+            }));
+
+            let mut structural_conflicts: Vec<StructuralConflict> = Vec::new();
+            let mut causal_conflicts: Vec<CausalConflict> = Vec::new();
+            let mut member_superpositions: Vec<SuperpositionNode> = Vec::new();
+            for comp in &conflict_report.components {
+                if !comp
+                    .patch_ids
+                    .iter()
+                    .any(|pid| member_patch_ids.contains(pid))
+                {
+                    continue;
+                }
+                structural_conflicts.extend(comp.structural_conflicts.iter().cloned());
+                causal_conflicts.extend(comp.causal_conflicts.iter().cloned());
+                member_superpositions.extend(comp.superpositions.iter().cloned());
+            }
+            if !structural_conflicts.is_empty() {
+                return Ok(ChangeSetPublicationOutcome::StructuralConflict {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier: live_frontier_before,
+                    structural_conflicts,
+                });
+            }
+            if !causal_conflicts.is_empty() {
+                return Ok(ChangeSetPublicationOutcome::CausalConflict {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier: live_frontier_before,
+                    causal_conflicts,
+                });
+            }
+            if !member_superpositions.is_empty()
+                || conflict_report.advanced_patch_ids.len() != member_patches.len()
+            {
+                let mut sups_to_record = member_superpositions;
+                if sups_to_record.is_empty() {
+                    sups_to_record = conflict_report
+                        .active_superpositions
+                        .iter()
+                        .filter(|s| {
+                            s.variants
+                                .iter()
+                                .any(|v| member_patch_ids.contains(&v.patch_id))
+                        })
+                        .cloned()
+                        .collect();
+                }
+                if sups_to_record.is_empty() {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ConstraintViolation,
+                        format!(
+                            "Atomic change set '{cs_id}' could not advance all {} member(s) cleanly",
+                            member_patches.len()
+                        ),
+                    ));
+                }
+
+                let lock = self.lock_current().map_err(|e| {
+                    ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e)
+                })?;
+                let snapshot_matches = pre_snapshot
+                    .as_ref()
+                    .is_some_and(|tok| self.matches_snapshot_token(tok));
+                if !snapshot_matches {
+                    drop(lock);
+                    if attempt + 1 < max_attempts {
+                        last_contention = Some(format!(
+                            "Store advanced to {} while opening superposition",
+                            self.repo.frontier_id()
+                        ));
+                        options.retry_policy.sleep_backoff(attempt);
+                        continue;
+                    }
+                    let latest = self.repo.frontier_id();
+                    return Ok(ChangeSetPublicationOutcome::Contention {
+                        change_set_id: cs_id,
+                        member_patch_ids,
+                        goal_id,
+                        contention: CommitContention {
+                            attempts: attempt + 1,
+                            retries_exhausted: options.retry_policy.max_retries,
+                            initial_frontier: initial_frontier.unwrap_or_else(|| latest.clone()),
+                            latest_frontier: latest,
+                            reason: last_contention.unwrap_or_else(|| {
+                                "Concurrent updates prevented recording superposition".to_owned()
+                            }),
+                        },
+                    });
+                }
+
+                let prev_sups = self.repo.active_superpositions.clone();
+                for sup in &sups_to_record {
+                    if let Some(existing) = self
+                        .repo
+                        .active_superpositions
+                        .iter_mut()
+                        .find(|s| s.node_id == sup.node_id)
+                    {
+                        for v in &sup.variants {
+                            if !existing.variants.iter().any(|ev| ev.patch_id == v.patch_id) {
+                                existing.variants.push(v.clone());
+                            }
+                        }
+                    } else {
+                        self.repo.active_superpositions.push(sup.clone());
+                    }
+                }
+                self.superposition_change_sets
+                    .insert(cs_id.clone(), signed.clone());
+                self.patch_counter = self.patch_counter.saturating_add(member_patches.len());
+                self.refresh_ownership(Some(&prev_sups), options.remote);
+                for pid in &member_patch_ids {
+                    self.metrics.record("superposition_created", None, pid);
+                }
+                if let Err(err) = self.publish_locked() {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::ConstraintViolation,
+                        format!("Failed to persist superposition state: {err}"),
+                    ));
+                }
+                let updated_sups: Vec<SuperpositionNode> = self
+                    .repo
+                    .active_superpositions
+                    .iter()
+                    .filter(|s| {
+                        sups_to_record.iter().any(|rec| rec.node_id == s.node_id)
+                    })
+                    .cloned()
+                    .collect();
+                let author = &signed.envelope.header.author;
+                let resolution_owner = updated_sups
+                    .iter()
+                    .find_map(|s| s.resolution.as_ref().map(|r| r.owner_actor_id.clone()));
+                let can_self_resolve = (!updated_sups.is_empty()).then(|| {
+                    updated_sups.iter().all(|s| {
+                        s.resolution.as_ref().is_some_and(|r| {
+                            r.can_self_resolve && r.owner_actor_id == *author
+                        })
+                    })
+                });
+                let frontier = self.repo.frontier_id();
+                drop(lock);
+                return Ok(ChangeSetPublicationOutcome::Superposition {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier,
+                    superpositions: updated_sups,
+                    resolution_owner,
+                    can_self_resolve,
+                    deduplicated: false,
+                });
+            }
+
+            // Phase B (outside .ket/lock): build reconciled atomic candidate & run ALL #403 checks.
+            let mut candidate_repo = base_repo_snapshot;
+            let mut resolved_sup_nodes = BTreeSet::new();
+            for patch in &member_patches {
+                for op in &patch.mutates {
+                    if let GraphOp::ResolveSuperposition { node_id, .. } = op {
+                        resolved_sup_nodes.insert(node_id.clone());
+                    }
+                }
+            }
+            if !resolved_sup_nodes.is_empty() {
+                candidate_repo
+                    .active_superpositions
+                    .retain(|s| !resolved_sup_nodes.contains(&s.node_id));
+            }
+            replay_frontier_batch_on_repo(&self.registry, &mut candidate_repo, &member_patches)
+                .map_err(|e| {
+                    ChangeSetError::new(
+                        ChangeSetErrorCode::ConstraintViolation,
+                        format!("Candidate replay failed: {e}"),
+                    )
+                })?;
+
+            let tip_ids = candidate_repo.tip_patch_ids_at(&candidate_repo.frontier_id());
+            let stale_conflicts = candidate_repo
+                .graph
+                .collect_stale_assumption_conflicts(&tip_ids);
+            if !stale_conflicts.is_empty() {
+                return Ok(ChangeSetPublicationOutcome::CausalConflict {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier: live_frontier_before,
+                    causal_conflicts: stale_conflicts,
+                });
+            }
+
+            let removed_witness_ids: BTreeSet<&str> = member_patches
+                .iter()
+                .flat_map(|p| p.removed_witnesses.iter().map(String::as_str))
+                .collect();
+            let mut witnesses: Vec<ket_core::Witness> = candidate_repo
+                .registered_witnesses
+                .iter()
+                .filter(|w| !removed_witness_ids.contains(w.id.as_str()))
+                .cloned()
+                .collect();
+            for patch in &member_patches {
+                for w in &patch.witnesses {
+                    if !witnesses.iter().any(|existing| existing.id == w.id) {
+                        witnesses.push(w.clone());
+                    }
+                }
+            }
+
+            let mut pending_certs_for_checks = self.pending_certs.clone();
+            if let Some(ref cert) = extra_author_cert {
+                for pid in &member_patch_ids {
+                    pending_certs_for_checks
+                        .insert(pid.clone(), (cert.clone(), target_track.clone()));
+                }
+            }
+            let verification = Checks {
+                security: &self.security,
+                registry: &self.registry,
+                warm: &self.warm_verifiers,
+                cache: &self.verification_cache,
+                verified_clean_roots: &self.verified_clean_roots,
+                scope: "repo",
+                custom: self.custom_verifier.as_ref(),
+                custom_fp: &self.custom_verifier_fingerprint,
+                tests: &self.tests,
+                deps: &self.deps,
+                local: None,
+                policies: &self.policies,
+                pending_certs: &pending_certs_for_checks,
+                override_allow_network: None,
+                unsafe_unsandboxed: self.unsafe_unsandboxed_witnesses,
+                sandbox_caps: self.sandbox_caps,
+                bypass_cache: options.bypass_verification_cache,
+                cancel: self.verification_cancel.as_ref(),
+                injected_secrets: None,
+                redaction: Some(&redaction),
+            }
+            .verify_for_track(
+                &candidate_repo,
+                &candidate_repo.graph,
+                &witnesses,
+                &member_patches,
+                Some(&target_track),
+            );
+
+            if self.is_verification_cancelled() {
+                return Ok(ChangeSetPublicationOutcome::Cancelled {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    reason: "Command cancelled by signal".to_owned(),
+                });
+            }
+
+            if !verification.ok {
+                if let Some(first_patch) = member_patches.first() {
+                    self.record_blocked_landing(first_patch, &target_track, &verification);
+                }
+                let is_deps_changed =
+                    super::deps::diagnostic(&verification.type_errors).is_some();
+                return Ok(ChangeSetPublicationOutcome::VerificationFailed {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    frontier: live_frontier_before,
+                    verification,
+                    is_deps_changed,
+                });
+            }
+
+            // Phase C (under .ket/lock): commit-time revalidation & atomic durable publication.
+            let prev_retry = self.commit_retry_policy;
+            self.commit_retry_policy = options.retry_policy;
+            let lock_res = self.lock_current();
+            self.commit_retry_policy = prev_retry;
+            let lock = match lock_res {
+                Ok(l) => l,
+                Err(err) => {
+                    if attempt + 1 < max_attempts {
+                        last_contention = Some(err);
+                        options.retry_policy.sleep_backoff(attempt);
+                        continue;
+                    }
+                    let latest = self.repo.frontier_id();
+                    return Ok(ChangeSetPublicationOutcome::Contention {
+                        change_set_id: cs_id,
+                        member_patch_ids,
+                        goal_id,
+                        contention: CommitContention {
+                            attempts: attempt + 1,
+                            retries_exhausted: options.retry_policy.max_retries,
+                            initial_frontier: initial_frontier.unwrap_or_else(|| latest.clone()),
+                            latest_frontier: latest,
+                            reason: format!("Failed to acquire commit lock: {err}"),
+                        },
+                    });
+                }
+            };
+
+            let _ = self.verify_active_format_activation_for_v2_write(self.audit_entry_count())?;
+            if let Some(dedup) = self.check_committed_idempotency(
+                signed,
+                &options.verify,
+                Some(&self.change_set_verification_cache),
+            )? {
+                let finality = self.collect_member_finality(&dedup.member_patch_ids);
+                drop(lock);
+                return Ok(ChangeSetPublicationOutcome::Landed {
+                    report: PublishedChangeSetReport {
+                        attempts: attempt + 1,
+                        ..dedup
+                    },
+                    goal_id,
+                    finality,
+                    verification: None,
+                    evidence: None,
+                });
+            }
+
+            let snapshot_still_matches = pre_snapshot
+                .as_ref()
+                .is_some_and(|tok| self.matches_snapshot_token(tok));
+            if !snapshot_still_matches {
+                drop(lock);
+                if attempt + 1 < max_attempts {
+                    last_contention = Some(format!(
+                        "Store advanced to {} during isolated verification",
+                        self.repo.frontier_id()
+                    ));
+                    options.retry_policy.sleep_backoff(attempt);
+                    continue;
+                }
+                let latest = self.repo.frontier_id();
+                return Ok(ChangeSetPublicationOutcome::Contention {
+                    change_set_id: cs_id,
+                    member_patch_ids,
+                    goal_id,
+                    contention: CommitContention {
+                        attempts: attempt + 1,
+                        retries_exhausted: options.retry_policy.max_retries,
+                        initial_frontier: initial_frontier.unwrap_or_else(|| latest.clone()),
+                        latest_frontier: latest,
+                        reason: last_contention.unwrap_or_else(|| {
+                            "Commit contention exhausted retries after concurrent store updates"
+                                .to_owned()
+                        }),
+                    },
+                });
+            }
+
+            let unresolved_legacy = self.unresolved_legacy_tentative_ids();
+            if !unresolved_legacy.is_empty() {
+                drop(lock);
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::ConstraintViolation,
+                    format!(
+                        "Cannot advance authoritative frontier while legacy tentative patch(es) remain unresolved ({})",
+                        unresolved_legacy.join(", ")
+                    ),
+                ));
+            }
+
+            // Commit-time live authority + policy revalidation under .ket/lock!
+            let verified = self.verify_change_set_for_landing(
+                signed,
+                &options.verify,
+                &self.change_set_replay_guard,
+                Some(&self.change_set_verification_cache),
+            )?;
+            self.verify_workspace_member_policies(
+                signed,
+                &target_track,
+                options.verify.author_cert,
+                options.require_can_land_lens,
+            )?;
+
+            let next_index = self.audit_entry_count();
+            let _ = self.verify_active_format_activation_for_v2_write(next_index)?;
+
+            let ket_dir = self.store_root.join(".ket");
+            let sealed_opt = open_optional_audit_log_pack(&ket_dir)
+                .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?;
+
+            for node in candidate_repo.graph.nodes.values() {
+                self.object_store
+                    .put_node_blob_locked(node)
+                    .map_err(|e| ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e))?;
+            }
+
+            let prev_hash = self.audit_tip_hash();
+            let audit_entry =
+                AuditLogEntry::from_signed_change_set(next_index, prev_hash, signed.clone())?;
+            let entry_hash = audit_entry.entry_hash().to_string();
+
+            let old_repo = self.repo.clone();
+            let old_track_state = self.tracks.export_persisted_state();
+            let old_finality = self.finality.clone();
+            let old_metrics = self.metrics.clone();
+            let old_narrative = self.narrative.clone();
+            let old_goals = self.goals.clone();
+            let old_mixed = self.mixed_audit_entries.clone();
+            let old_mixed_sealed = self.mixed_sealed_len;
+            let old_index = self.change_set_index.clone();
+            let old_counter = self.patch_counter;
+
+            if self.mixed_audit_entries.is_empty() && !self.log.entries.is_empty() {
+                let v1_slice = self.log.entries.try_as_slice().map_err(|e| {
+                    ChangeSetError::new(ChangeSetErrorCode::ConstraintViolation, e)
+                })?;
+                self.mixed_audit_entries = v1_slice
+                    .iter()
+                    .cloned()
+                    .map(AuditLogEntry::V1)
+                    .collect();
+                self.mixed_sealed_len = self.log.sealed_len();
+            }
+
+            let relink_registry = &self.registry;
+            let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
+                let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+                relink_registry
+                    .relink_incremental(graph, &touched)
+                    .map(|_| ())
+            };
+            let settle_reason = if self.tests.has_any_landing_probes(Some(&target_track)) {
+                "All required checks and behavioral probes passed before change-set publication"
+            } else {
+                "All required checks passed before change-set publication"
+            };
+
+            let mut track_land_err = None;
+            for patch in &member_patches {
+                self.tracks.record_patch(patch.clone());
+                if let Err(err) = self.tracks.land_in_track_with(
+                    &target_track,
+                    patch.clone(),
+                    relink_step,
+                ) {
+                    track_land_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = track_land_err {
+                self.repo = old_repo;
+                self.tracks.restore_persisted_state(old_track_state);
+                self.finality = old_finality;
+                self.metrics = old_metrics;
+                self.narrative = old_narrative;
+                self.goals = old_goals;
+                self.mixed_audit_entries = old_mixed;
+                self.mixed_sealed_len = old_mixed_sealed;
+                self.change_set_index = old_index;
+                self.patch_counter = old_counter;
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::ConstraintViolation,
+                    format!("Failed to record change set on track '{target_track}': {err}"),
+                ));
+            }
+
+            let new_frontier = candidate_repo.frontier_id();
+            let new_merkle_root = candidate_repo.graph.merkle_root_hex();
+            self.repo = candidate_repo;
+            self.patch_counter = self
+                .patch_counter
+                .saturating_add(member_patches.len());
+            for patch in &member_patches {
+                self.finality.settle_with_reason(&patch.id, settle_reason);
+                if let Some(ref gid) = patch.goal_id {
+                    self.narrative.append(NarrativeEntry {
+                        goal_id: gid.clone(),
+                        session_id: patch.session_id().map(str::to_owned),
+                        metadata: patch.metadata.clone(),
+                        frontier: new_frontier.clone(),
+                        actor_id: patch.author.clone(),
+                        patch_id: patch.id.clone(),
+                        summary: patch.intent.clone(),
+                        kind: "edit_collapsed".to_owned(),
+                    });
+                }
+                self.metrics.record("edit_collapsed", None, &patch.id);
+            }
+            self.metrics.record(
+                "verify",
+                Some(verification.timings.total_ms),
+                &signed.envelope.change_set_id,
+            );
+            self.mixed_audit_entries.push(audit_entry);
+            self.change_set_index =
+                ChangeSetIndex::rebuild_from_entries(&self.mixed_audit_entries, sealed_opt.as_ref());
+            self.refresh_goals();
+
+            if let Err(err) = self.publish_locked() {
+                self.repo = old_repo;
+                self.tracks.restore_persisted_state(old_track_state);
+                self.finality = old_finality;
+                self.metrics = old_metrics;
+                self.narrative = old_narrative;
+                self.goals = old_goals;
+                self.mixed_audit_entries = old_mixed;
+                self.mixed_sealed_len = old_mixed_sealed;
+                self.change_set_index = old_index;
+                self.patch_counter = old_counter;
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::ConstraintViolation,
+                    format!("Atomic change-set persistence failed: {err}"),
+                ));
+            }
+
+            for patch in &member_patches {
+                for op in &patch.mutates {
+                    self.read_tracking.record(
+                        &patch.author,
+                        op.target_node_id().to_string(),
+                        new_frontier.clone(),
+                    );
+                }
+            }
+
+            let finality = self.collect_member_finality(&member_patch_ids);
+            self.disk_revision.set(revision(&ket_dir).ok());
+            drop(lock);
+
+            let op_id = signed
+                .envelope
+                .header
+                .metadata
+                .get(ket_core::OPERATION_ID_METADATA_KEY)
+                .map(String::as_str);
+            self.change_set_replay_guard.record_committed_landing(
+                &verified.change_set_id,
+                &signed.envelope.header.author,
+                op_id,
+                &member_patch_ids,
+            );
+
+            let evidence = (!verification.timings.evidence.is_empty())
+                .then(|| verification.timings.evidence.clone());
+            return Ok(ChangeSetPublicationOutcome::Landed {
+                report: PublishedChangeSetReport {
+                    change_set_id: verified.change_set_id,
+                    log_index: next_index,
+                    entry_hash,
+                    frontier: new_frontier,
+                    merkle_root_hex: new_merkle_root,
+                    member_patch_ids,
+                    deduplicated: false,
+                    attempts: attempt + 1,
+                },
+                goal_id,
+                finality,
+                verification: Some(verification),
+                evidence,
+            });
+        }
+
+        let latest = self.repo.frontier_id();
+        Ok(ChangeSetPublicationOutcome::Contention {
+            change_set_id: cs_id,
+            member_patch_ids,
+            goal_id,
+            contention: CommitContention {
+                attempts: max_attempts,
+                retries_exhausted: options.retry_policy.max_retries,
+                initial_frontier: initial_frontier.unwrap_or_else(|| latest.clone()),
+                latest_frontier: latest,
+                reason: last_contention
+                    .unwrap_or_else(|| "Change-set publish failed after retries".to_owned()),
+            },
+        })
+    }
+
+    /// Solve all queued single-author [`SignedChangeSet`]s individually (never combining
+    /// distinct authors or unrelated tasks into one change set), publishing each verified
+    /// change set atomically as its own `LogEntryV2` (`#391`).
+    pub fn solve_queued_change_sets(
+        &mut self,
+        cosigner_certs: &BTreeMap<ActorId, ShortLivedCert>,
+    ) -> Result<Vec<ChangeSetPublicationOutcome>, ChangeSetError> {
+        let queued: Vec<(String, SignedChangeSet)> = self
+            .pending_change_sets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut outcomes = Vec::with_capacity(queued.len());
+        for (cs_id, signed) in queued {
+            self.pending_change_sets.remove(&cs_id);
+            let member_ids: BTreeSet<&str> =
+                signed.members.iter().map(|m| m.patch_id.as_str()).collect();
+            self.repo
+                .pending_patches
+                .retain(|p| !member_ids.contains(p.id.as_str()));
+
+            let author_cert = signed
+                .envelope
+                .header
+                .authorization_context
+                .cert_id
+                .as_deref()
+                .and_then(|cid| self.access.issued_certs.get(cid))
+                .cloned();
+            let mut opts = ChangeSetPublicationOptions::new(cosigner_certs);
+            opts.verify.author_cert = author_cert.as_ref();
+            opts.verify.expected_target_track =
+                Some(&signed.envelope.header.authorization_context.target_track);
+            let outcome = self.land_queued_change_set_individually(&signed, &opts)?;
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
+    }
+
+    fn land_queued_change_set_individually(
+        &mut self,
+        signed: &SignedChangeSet,
+        options: &ChangeSetPublicationOptions<'_>,
+    ) -> Result<ChangeSetPublicationOutcome, ChangeSetError> {
+        let mut effective = signed.clone();
+        // Keep original envelope untouched for audit persistence; publish_signed_change_set_with_gate
+        // verifies and commits the queued change set cleanly.
+        let gate = if self.change_set_publication_active() {
+            ChangeSetWriteGate::with_writes_enabled(true)
+        } else {
+            self.change_set_write_gate()
+        };
+        let pub_opts = WorkspaceChangeSetPublishOptions {
+            verify: options.verify.clone(),
+            retry_policy: options.retry_policy,
+            bypass_verification_cache: options.bypass_verification_cache,
+        };
+        // Temporarily swap replay guard out to avoid borrow conflict with &mut self.
+        let replay_guard = std::mem::take(&mut self.change_set_replay_guard);
+        let res = self.publish_signed_change_set_with_gate(
+            gate,
+            &effective,
+            &pub_opts,
+            &replay_guard,
+            None,
+        );
+        self.change_set_replay_guard = replay_guard;
+        let report = res?;
+        let finality = self.collect_member_finality(&report.member_patch_ids);
+        let goal_id = effective.envelope.header.goal_id.take();
+        Ok(ChangeSetPublicationOutcome::Landed {
+            report,
+            goal_id,
+            finality,
+            verification: None,
+            evidence: None,
+        })
     }
 
     /// Derive the normative `ket-change-set-v1` [`RepositoryBinding`] for this workspace.

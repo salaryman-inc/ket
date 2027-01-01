@@ -34,11 +34,13 @@ pub use native::{
 };
 pub use operations::{
     canonical_repo_name_for_store, classify_service_operation, operation_records_receipt,
-    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest, LandSubmitRequest,
+    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest,
+    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
     McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
     SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
     OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
-    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
+    OP_LENS_OPEN,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
     OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,

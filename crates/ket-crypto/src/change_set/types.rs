@@ -669,3 +669,61 @@ impl CandidateContentBinding {
         Ok(())
     }
 }
+
+/// Client-side intended operation specification for a single member patch prior to signing.
+///
+/// Compared field-for-field against a daemon/workspace-prepared [`MemberPatchPayload`] so
+/// an intermediary can never inject, drop, reorder, or alter intended mutations or witnesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntendedMemberOperation {
+    pub author: ActorId,
+    pub principal: Option<Principal>,
+    pub intent: String,
+    pub goal_id: Option<String>,
+    pub parents: Vec<PatchId>,
+    pub assumes: Vec<Assumption>,
+    pub mutates: Vec<GraphOp>,
+    pub witnesses: Vec<Witness>,
+    pub read_deps: Vec<NodeId>,
+    pub removed_witnesses: Vec<String>,
+    pub co_signed: bool,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl IntendedMemberOperation {
+    /// Build an intended member specification from a locally constructed [`CausalPatch`].
+    pub fn from_causal_patch(patch: &CausalPatch) -> Self {
+        Self {
+            author: patch.author.clone(),
+            principal: patch.principal.clone(),
+            intent: patch.intent.clone(),
+            goal_id: patch.goal_id.clone(),
+            parents: patch.parents.clone(),
+            assumes: patch.assumes.clone(),
+            mutates: patch.mutates.clone(),
+            witnesses: patch.witnesses.clone(),
+            read_deps: patch.read_deps.clone(),
+            removed_witnesses: patch.removed_witnesses.clone(),
+            co_signed: patch.co_signed,
+            metadata: patch.metadata.clone(),
+        }
+    }
+}
+
+/// Unsigned change-set candidate returned by local or daemon preparation prior to client signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreparedChangeSetCandidate {
+    pub repository: RepositoryBinding,
+    pub base_frontier: FrontierId,
+    pub parents: Vec<PatchId>,
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    pub authorization_context: AuthorizationContext,
+    pub application_constraints: ApplicationConstraints,
+    pub members: Vec<MemberPatchPayload>,
+    pub candidate_binding: CandidateContentBinding,
+}

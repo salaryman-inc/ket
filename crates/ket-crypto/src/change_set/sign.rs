@@ -5,14 +5,15 @@
 //! client-side and are never embedded in envelopes or transmitted to daemons/servers.
 
 use super::canonical::{
-    domain_jcs_payload, jcs_encode, public_key_sha512_hex, validate_lower_hex,
+    domain_jcs_payload, jcs_encode, public_key_sha512_hex, validate_lower_hex, validate_patch_id,
 };
 use super::merkle::{member_patch_digest, merkle_leaf_hash, merkle_root};
 use super::types::{
-    ApplicationConstraints, AuthorizationContext, ChangeSetCosignPayload, ChangeSetCosignature,
-    ChangeSetEnvelope, ChangeSetHeader, FormatActivationPayload, FormatActivationRecord,
-    LogEntryV2Body, MemberPatchPayload, ProposalApprovalV3, ProposalApprovalV3Payload,
-    ProposalSelection, RepositoryBinding, SignatureBlock, SignedChangeSet,
+    ApplicationConstraints, AuthorizationContext, CandidateContentBinding, ChangeSetCosignPayload,
+    ChangeSetCosignature, ChangeSetEnvelope, ChangeSetHeader, FormatActivationPayload,
+    FormatActivationRecord, IntendedMemberOperation, LogEntryV2Body, MemberPatchPayload,
+    PreparedChangeSetCandidate, ProposalApprovalV3, ProposalApprovalV3Payload, ProposalSelection,
+    RepositoryBinding, SignatureBlock, SignedChangeSet,
 };
 use super::{
     ChangeSetError, ChangeSetErrorCode, ALLOWED_COSIGN_CAPABILITIES, CHANGE_SET_ID_PREFIX,
@@ -21,7 +22,7 @@ use super::{
     DOMAIN_PROPOSAL_SELECTION_V1, MAX_CHANGE_SET_MEMBERS, MIN_WRITE_PROTOCOL_VERSION_V2,
     ML_DSA_ALGORITHM, ML_DSA_CONTEXT, PROPOSAL_APPROVAL_V3_VERSION, PROTOCOL_VERSION,
 };
-use crate::{cert_digest_sha256, fast_sha512, ActorKeyPair, ShortLivedCert};
+use crate::{allows_pattern, cert_digest_sha256, fast_sha512, ActorKeyPair, KeyRegistry, ShortLivedCert};
 use ket_core::{ActorId, FrontierId, PatchId, Principal};
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
@@ -587,4 +588,282 @@ pub fn sign_format_activation(
             signer_public_key_sha512,
         },
     })
+}
+
+impl PreparedChangeSetCandidate {
+    /// Construct a self-consistent unsigned candidate with computed [`CandidateContentBinding`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        repository: RepositoryBinding,
+        author: ActorId,
+        principal: Option<Principal>,
+        base_frontier: FrontierId,
+        parents: Vec<PatchId>,
+        intent: String,
+        goal_id: Option<String>,
+        metadata: BTreeMap<String, String>,
+        authorization_context: AuthorizationContext,
+        application_constraints: ApplicationConstraints,
+        members: Vec<MemberPatchPayload>,
+    ) -> Result<Self, ChangeSetError> {
+        let params = ChangeSetBuildParams {
+            repository: repository.clone(),
+            author: author.clone(),
+            principal,
+            base_frontier: base_frontier.clone(),
+            parents: parents.clone(),
+            intent: intent.clone(),
+            goal_id: goal_id.clone(),
+            metadata: metadata.clone(),
+            authorization_context: authorization_context.clone(),
+            application_constraints: application_constraints.clone(),
+        };
+        let (header, digests) = build_change_set_header(&params, &members)?;
+        let candidate_binding = CandidateContentBinding::compute(
+            repository.workspace_id.clone(),
+            base_frontier.clone(),
+            authorization_context.target_track.clone(),
+            author,
+            header.members_root_sha512,
+            digests,
+        )?;
+        Ok(Self {
+            repository,
+            base_frontier,
+            parents,
+            intent,
+            goal_id,
+            metadata,
+            authorization_context,
+            application_constraints,
+            members,
+            candidate_binding,
+        })
+    }
+
+    /// Review all intended member operations against this prepared candidate, verify
+    /// repository, track, credential, and [`CandidateContentBinding`] equivalence, and sign
+    /// locally with one mandatory `ML-DSA-87` signature.
+    #[allow(clippy::too_many_arguments)]
+    pub fn review_and_sign_with_key(
+        &self,
+        signer_key: &ActorKeyPair,
+        signer_cert: Option<&ShortLivedCert>,
+        expected_repository: &RepositoryBinding,
+        expected_target_track: &str,
+        intended_members: &[IntendedMemberOperation],
+        now_unix: u64,
+    ) -> Result<(SignedChangeSet, CandidateContentBinding), ChangeSetError> {
+        expected_repository.validate()?;
+        self.repository.validate()?;
+        if &self.repository != expected_repository {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::RepositoryMismatch,
+                "Prepared candidate repository disagrees with expected repository",
+            ));
+        }
+        if self.authorization_context.target_track != expected_target_track {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::ConstraintViolation,
+                format!(
+                    "Prepared candidate targetTrack '{}' disagrees with expected '{expected_target_track}'",
+                    self.authorization_context.target_track
+                ),
+            ));
+        }
+        match signer_cert {
+            Some(cert) => {
+                if signer_key.actor_id != cert.actor_id
+                    || cert.cert_id.trim().is_empty()
+                {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::CredentialRejected,
+                        "Client signing key does not match ShortLivedCert subject",
+                    ));
+                }
+                if signer_key.public_key_b64 != cert.subject_public_key_b64 {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::CredentialRejected,
+                        "Client signing key public key does not match ShortLivedCert subject",
+                    ));
+                }
+                if now_unix < cert.not_before || now_unix > cert.not_after {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::CredentialRejected,
+                        format!(
+                            "Local certificate '{}' is outside validity window [{}, {}] at {now_unix}",
+                            cert.cert_id, cert.not_before, cert.not_after
+                        ),
+                    ));
+                }
+                let expected_digest = cert_digest_sha256(cert);
+                if self.authorization_context.cert_id.as_deref() != Some(cert.cert_id.as_str())
+                    || self.authorization_context.cert_digest_sha256.as_deref()
+                        != Some(expected_digest.as_str())
+                {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::CredentialRejected,
+                        "Candidate authorizationContext certId/certDigestSha256 disagrees with local client certificate",
+                    ));
+                }
+                if let Some(ref scope) = cert.scope {
+                    if !allows_pattern(&scope.allowed_tracks, &self.authorization_context.target_track)
+                    {
+                        return Err(ChangeSetError::new(
+                            ChangeSetErrorCode::PolicyViolation,
+                            format!(
+                                "Local certificate does not permit targetTrack '{}'",
+                                self.authorization_context.target_track
+                            ),
+                        ));
+                    }
+                    if scope.pinned_goal_id.is_some()
+                        && scope.pinned_goal_id.as_deref() != self.goal_id.as_deref()
+                    {
+                        return Err(ChangeSetError::new(
+                            ChangeSetErrorCode::PolicyViolation,
+                            "Candidate goalId disagrees with local certificate pinnedGoalId",
+                        ));
+                    }
+                }
+            }
+            None => {
+                if self.authorization_context.cert_id.is_some()
+                    || self.authorization_context.cert_digest_sha256.is_some()
+                {
+                    return Err(ChangeSetError::new(
+                        ChangeSetErrorCode::CredentialRejected,
+                        "Candidate binds a certificate but local signer is not certificate-backed",
+                    ));
+                }
+            }
+        }
+
+        if intended_members.is_empty() || self.members.is_empty() {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::EmptyChangeSet,
+                "Change set candidate must contain at least one member",
+            ));
+        }
+        if intended_members.len() > MAX_CHANGE_SET_MEMBERS
+            || self.members.len() > MAX_CHANGE_SET_MEMBERS
+        {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::MemberCountExceeded,
+                "Prepared candidate exceeds MAX_CHANGE_SET_MEMBERS",
+            ));
+        }
+        if intended_members.len() != self.members.len() {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::AtomicLandingIncomplete,
+                format!(
+                    "Prepared candidate member count ({}) disagrees with intended count ({})",
+                    self.members.len(),
+                    intended_members.len()
+                ),
+            ));
+        }
+
+        let mut seen_patch_ids = BTreeSet::new();
+        let expected_principal = intended_members[0].principal.clone();
+        for (idx, (intended, member)) in intended_members
+            .iter()
+            .zip(self.members.iter())
+            .enumerate()
+        {
+            validate_patch_id(&member.patch_id)?;
+            if !seen_patch_ids.insert(member.patch_id.as_str()) {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::DuplicatePatchId,
+                    format!("Prepared candidate duplicates patchId '{}'", member.patch_id),
+                ));
+            }
+            if intended.author != signer_key.actor_id || member.author != signer_key.actor_id {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::CrossAuthorMember,
+                    format!("Member {idx} author does not match local client signer"),
+                ));
+            }
+            if member.principal != intended.principal || member.principal != expected_principal {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::PrincipalMismatch,
+                    format!("Member {idx} principal disagrees with intended principal"),
+                ));
+            }
+            if member.base_frontier != self.base_frontier {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::MemberBaseFrontierMismatch,
+                    format!("Member {idx} baseFrontier disagrees with candidate baseFrontier"),
+                ));
+            }
+            let matches_intended = member.intent == intended.intent
+                && member.goal_id == intended.goal_id
+                && member.parents == intended.parents
+                && member.assumes == intended.assumes
+                && member.mutates == intended.mutates
+                && member.witnesses == intended.witnesses
+                && member.read_deps == intended.read_deps
+                && member.removed_witnesses == intended.removed_witnesses
+                && member.co_signed == intended.co_signed
+                && member.metadata == intended.metadata;
+            if !matches_intended {
+                return Err(ChangeSetError::new(
+                    ChangeSetErrorCode::CandidateBindingMismatch,
+                    format!(
+                        "Prepared member {idx} ('{}') diverged from locally reconstructed intended operations",
+                        member.patch_id
+                    ),
+                ));
+            }
+        }
+
+        let params = ChangeSetBuildParams {
+            repository: self.repository.clone(),
+            author: signer_key.actor_id.clone(),
+            principal: expected_principal,
+            base_frontier: self.base_frontier.clone(),
+            parents: self.parents.clone(),
+            intent: self.intent.clone(),
+            goal_id: self.goal_id.clone(),
+            metadata: self.metadata.clone(),
+            authorization_context: self.authorization_context.clone(),
+            application_constraints: self.application_constraints.clone(),
+        };
+        let (reconstructed_header, digests) = build_change_set_header(&params, &self.members)?;
+        let recomputed_binding = CandidateContentBinding::compute(
+            self.repository.workspace_id.clone(),
+            self.base_frontier.clone(),
+            self.authorization_context.target_track.clone(),
+            signer_key.actor_id.clone(),
+            reconstructed_header.members_root_sha512,
+            digests,
+        )?;
+        self.candidate_binding.verify_self()?;
+        if recomputed_binding != self.candidate_binding {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::CandidateBindingMismatch,
+                "Prepared candidate content binding disagrees with reconstructed member manifest",
+            ));
+        }
+
+        let signed = sign_change_set(signer_key, &params, self.members.clone())?;
+        let mut local_keys = KeyRegistry::default();
+        local_keys.register_public_key(&signer_key.actor_id, &signer_key.public_key_b64);
+        let empty_cosig_certs = BTreeMap::new();
+        let verified = super::verify::verify_pre_cosign_manifest(
+            &signed,
+            expected_repository,
+            &local_keys,
+            signer_cert,
+            &empty_cosig_certs,
+            true,
+        )?;
+        if verified.candidate_binding != recomputed_binding {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::CandidateBindingMismatch,
+                "Signed change set binding disagrees with verified candidate binding",
+            ));
+        }
+        Ok((signed, recomputed_binding))
+    }
 }

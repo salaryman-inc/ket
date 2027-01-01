@@ -55,6 +55,9 @@ const PROXY_MANAGED_FIELDS: &[&str] = &[
     "reconcileOnly",
     "expectedPatchId",
     "expectedPatchDigest",
+    "expectedChangeSetId",
+    "expectedCandidateBinding",
+    "signedChangeSet",
     "clientSignature",
     "readSignature",
     "timestamp",
@@ -698,6 +701,15 @@ impl AgentSigner {
         ClientChangeSetSigner::from_shared(Arc::clone(&self.key), Some(cert))
     }
 
+    /// Construct a [`ClientChangeSetSigner`] bound to this agent's local ML-DSA-87 key and a
+    /// pinned [`ShortLivedCert`] for the current request (`#391`).
+    pub fn change_set_signer_for_cert(
+        &self,
+        cert: ShortLivedCert,
+    ) -> Result<ClientChangeSetSigner, ket_crypto::change_set::ChangeSetError> {
+        ClientChangeSetSigner::from_shared(Arc::clone(&self.key), Some(cert))
+    }
+
     /// Return the currently active delegation chain (if any).
     pub fn current_cert_chain(&self) -> Vec<ShortLivedCert> {
         self.credentials.current_chain()
@@ -863,6 +875,9 @@ impl AgentSigner {
             }
         }
         if !args["clientSignature"].is_null()
+            || !args["signedChangeSet"].is_null()
+            || !args["expectedChangeSetId"].is_null()
+            || !args["expectedCandidateBinding"].is_null()
             || !args["readSignature"].is_null()
             || !args["cert"].is_null()
             || !args["certRef"].is_null()
@@ -875,7 +890,8 @@ impl AgentSigner {
             || !args["bindingContextCache"].is_null()
         {
             return Err(
-                "The proxy manages cert, clientSignature, prepareOnly and binding context".into(),
+                "The proxy manages cert, clientSignature, signedChangeSet, prepareOnly and binding context"
+                    .into(),
             );
         }
         args["cert"] = json!(active_cert);
@@ -1046,6 +1062,9 @@ impl AgentSigner {
             timings.credential_us += PhaseTimings::elapsed_us(cred_start);
             let args_map = args.as_object_mut().unwrap();
             args_map.remove("clientSignature");
+            args_map.remove("signedChangeSet");
+            args_map.remove("expectedChangeSetId");
+            args_map.remove("expectedCandidateBinding");
             args_map.remove("reconcileOnly");
             args_map.remove("expectedPatchId");
             args_map.remove("expectedPatchDigest");
@@ -1117,20 +1136,92 @@ impl AgentSigner {
 
             let sign_start = Instant::now();
             let patch_digest = patch_digest_sha512(&patch)?;
-            let signature = sign_patch(&mut patch, &self.key)?;
-            timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+            let unsigned_cs_val = prepared["unsignedChangeSet"].take();
+            let mut signed_cs_id: Option<String> = None;
+            let mut v1_signature: Option<String> = None;
 
-            let args = &mut request["params"]["arguments"];
-            let used_ref_submit = self.apply_credential_args(args, &commit_cert, false);
-            let args_map = args.as_object_mut().unwrap();
-            args_map.remove("includeBindingContext");
-            args_map.remove("bindingContextVersion");
-            args_map.remove("bindingContextCache");
-            args_map.remove("reconcileOnly");
-            args_map.insert("clientSignature".into(), json!(signature));
-            args_map.insert("expectedPatchId".into(), json!(patch.id));
-            args_map.insert("expectedPatchDigest".into(), json!(patch_digest));
-            args_map.insert("prepareOnly".into(), json!(false));
+            if unsigned_cs_val.is_object() {
+                let candidate: PreparedChangeSetCandidate =
+                    serde_json::from_value(unsigned_cs_val)
+                        .map_err(|e| format!("Invalid unsignedChangeSet candidate: {e}"))?;
+                let expected_ws = prepared["workspaceId"]
+                    .as_str()
+                    .ok_or("Missing workspaceId in prepared response")?;
+                if candidate.repository.workspace_id != expected_ws {
+                    return Err(
+                        "Prepared unsignedChangeSet workspaceId disagrees with workspace binding"
+                            .into(),
+                    );
+                }
+                let expected_track = request["params"]["arguments"]["targetTrack"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| prepared["targetTrack"].as_str())
+                    .ok_or("Missing targetTrack in prepared response")?;
+                let intended = vec![IntendedMemberOperation::from_causal_patch(&patch)];
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let cs_signer = self
+                    .change_set_signer_for_cert(commit_cert.clone())
+                    .map_err(|e| e.to_string())?;
+                let (signed_cs, binding) = cs_signer
+                    .review_and_sign_candidate(
+                        &candidate.repository,
+                        expected_track,
+                        &intended,
+                        &candidate,
+                        now_unix,
+                    )
+                    .map_err(|e| format!("Local change-set verification/signing failed: {e}"))?;
+                let cs_id = signed_cs.envelope.change_set_id.clone();
+                signed_cs_id = Some(cs_id.clone());
+                timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+
+                let args = &mut request["params"]["arguments"];
+                let used_ref_submit = self.apply_credential_args(args, &commit_cert, false);
+                let args_map = args.as_object_mut().unwrap();
+                args_map.remove("includeBindingContext");
+                args_map.remove("bindingContextVersion");
+                args_map.remove("bindingContextCache");
+                args_map.remove("reconcileOnly");
+                args_map.remove("clientSignature");
+                args_map.insert(
+                    "signedChangeSet".into(),
+                    serde_json::to_value(&signed_cs).map_err(|e| e.to_string())?,
+                );
+                args_map.insert("expectedChangeSetId".into(), json!(cs_id));
+                args_map.insert(
+                    "expectedCandidateBinding".into(),
+                    serde_json::to_value(&binding).map_err(|e| e.to_string())?,
+                );
+                args_map.insert("expectedPatchId".into(), json!(patch.id));
+                args_map.insert("expectedPatchDigest".into(), json!(patch_digest));
+                args_map.insert("prepareOnly".into(), json!(false));
+                let _ = used_ref_submit;
+            } else {
+                let signature = sign_patch(&mut patch, &self.key)?;
+                v1_signature = Some(signature.clone());
+                timings.signing_us += PhaseTimings::elapsed_us(sign_start);
+
+                let args = &mut request["params"]["arguments"];
+                let _ = self.apply_credential_args(args, &commit_cert, false);
+                let args_map = args.as_object_mut().unwrap();
+                args_map.remove("includeBindingContext");
+                args_map.remove("bindingContextVersion");
+                args_map.remove("bindingContextCache");
+                args_map.remove("reconcileOnly");
+                args_map.remove("signedChangeSet");
+                args_map.remove("expectedChangeSetId");
+                args_map.remove("expectedCandidateBinding");
+                args_map.insert("clientSignature".into(), json!(signature));
+                args_map.insert("expectedPatchId".into(), json!(patch.id));
+                args_map.insert("expectedPatchDigest".into(), json!(patch_digest));
+                args_map.insert("prepareOnly".into(), json!(false));
+            }
+            let used_ref_submit = request["params"]["arguments"]
+                .get("certRef")
+                .is_some_and(|v| !v.is_null());
 
             let submit_call_start = Instant::now();
             let submit_res = timed_send(&request, &mut timings);
@@ -1158,20 +1249,26 @@ impl AgentSigner {
                     }
                     reconcile_attempts += 1;
                     timings.reconciliations = timings.reconciliations.saturating_add(1);
+                    let mut reconcile_args = json!({
+                        "actorId": commit_cert.actor_id,
+                        "reconcileOnly": true,
+                        "expectedPatchId": patch.id,
+                        "expectedPatchDigest": patch_digest,
+                        "operationId": op_id,
+                    });
+                    if let Some(ref sig) = v1_signature {
+                        reconcile_args["clientSignature"] = json!(sig);
+                    }
+                    if let Some(ref cs_id) = signed_cs_id {
+                        reconcile_args["expectedChangeSetId"] = json!(cs_id);
+                    }
                     let mut reconcile_req = json!({
                         "jsonrpc": "2.0",
                         "id": request["id"],
                         "method": "tools/call",
                         "params": {
                             "name": request["params"]["name"],
-                            "arguments": {
-                                "actorId": commit_cert.actor_id,
-                                "reconcileOnly": true,
-                                "expectedPatchId": patch.id,
-                                "expectedPatchDigest": patch_digest,
-                                "clientSignature": signature,
-                                "operationId": op_id,
-                            }
+                            "arguments": reconcile_args,
                         }
                     });
                     let used_ref_rec = self.apply_credential_args(

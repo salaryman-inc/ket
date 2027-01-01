@@ -724,6 +724,77 @@ impl Drop for RemoteUploadLeaseDrop {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn verify_and_sign_prepared_lens_change_set(
+    cs_cand: &ket_crypto::change_set::PreparedChangeSetCandidate,
+    batches: &[ket_daemon::PreparedLandBatch],
+    effective_actor: &str,
+    message: &str,
+    expected_correlation: &ket_core::PatchCorrelation,
+    expected_workspace_id: &str,
+    signer_key: &ket_crypto::ActorKeyPair,
+    cert: Option<&ket_crypto::ShortLivedCert>,
+) -> Result<
+    (
+        ket_crypto::change_set::SignedChangeSet,
+        ket_crypto::change_set::CandidateContentBinding,
+    ),
+    String,
+> {
+    if cs_cand.repository.workspace_id != expected_workspace_id
+        || cs_cand.intent != message
+        || cs_cand.goal_id != expected_correlation.goal_id
+        || cs_cand.authorization_context.solve_mode != "immediate"
+        || cs_cand.members.len() != batches.len()
+    {
+        return Err("Prepared lens change set failed local verification before signing".into());
+    }
+    let mut unmatched_batches: Vec<bool> = vec![false; batches.len()];
+    let mut intended = Vec::with_capacity(cs_cand.members.len());
+    for member in &cs_cand.members {
+        let matched_idx = batches.iter().enumerate().find_map(|(i, b)| {
+            (!unmatched_batches[i]
+                && member.mutates == b.ops
+                && member.assumes == b.assumes
+                && member.read_deps == b.read_deps)
+                .then_some(i)
+        });
+        let Some(idx) = matched_idx else {
+            return Err(
+                "Prepared lens change-set member diverged from expected local lens operations"
+                    .into(),
+            );
+        };
+        unmatched_batches[idx] = true;
+        if member.author != effective_actor
+            || member.intent != message
+            || member.goal_id != expected_correlation.goal_id
+        {
+            return Err(
+                "Prepared lens change-set member identity/metadata failed local verification"
+                    .into(),
+            );
+        }
+        intended.push(ket_crypto::change_set::IntendedMemberOperation::from_causal_patch(
+            &member.to_causal_patch(),
+        ));
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let expected_track = cs_cand.authorization_context.target_track.clone();
+    cs_cand
+        .review_and_sign_with_key(
+            signer_key,
+            cert,
+            &cs_cand.repository,
+            &expected_track,
+            &intended,
+            now_unix,
+        )
+        .map_err(|e| format!("Local change-set verification/signing failed: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn land_via_user_service(
     client: &ket_daemon::user_service::UserServiceClient,
     store: &ket_daemon::service_ipc::CanonicalStoreIdentity,
@@ -800,6 +871,7 @@ fn land_via_user_service(
                 operation_id,
                 target_track: None,
                 fresh,
+                cert: cert.clone(),
             },
             &clock,
         )
@@ -808,6 +880,217 @@ fn land_via_user_service(
         store_root: ctx.store_root.clone(),
         lease_id: prepared.upload_lease_id,
     };
+
+    if let Some(pre_cs) = prepared.pre_reconciled_change_set {
+        let all_landed_nodes: std::collections::BTreeSet<String> = prepared
+            .batches
+            .iter()
+            .flat_map(|b| b.batch_node_ids.iter().cloned())
+            .collect();
+        let rec = client
+            .reconcile_lens_land(
+                store,
+                caller_signer,
+                &DaemonLandReconcileRequest {
+                    work_dir: effective_work_dir.to_path_buf(),
+                    processed: prepared.processed.clone(),
+                    accepted: prepared.accepted,
+                    landed_nodes: all_landed_nodes,
+                    clear_reads: !pre_cs.member_patch_ids.is_empty(),
+                },
+                &clock,
+            )
+            .map_err(cli_contract::map_workspace_err)?;
+        clear_pending_lens_submission(effective_work_dir)?;
+        let outcomes = pre_cs
+            .member_patch_ids
+            .iter()
+            .map(|pid| LensPatchOutcome::Landed {
+                patch_id: pid.clone(),
+                frontier: rec.frontier.clone(),
+            })
+            .collect();
+        return Ok(LensLandReport {
+            correlation: prepared.correlation,
+            ok: true,
+            status: LensLandStatus::Landed,
+            partial: false,
+            frontier: rec.frontier,
+            change_set_id: Some(pre_cs.change_set_id),
+            member_patch_ids: pre_cs.member_patch_ids.clone(),
+            finality: std::collections::BTreeMap::new(),
+            landed_patches: pre_cs.member_patch_ids,
+            files: prepared.processed,
+            outcomes,
+            operation_id: prepared.operation_id,
+            reconciled: true,
+            attempts: 1,
+            contention: None,
+            superpositions: Vec::new(),
+            causal_conflicts: Vec::new(),
+            structural_conflicts: Vec::new(),
+            verification_failures: Vec::new(),
+            candidate: prepared.candidate,
+            evidence: None,
+        });
+    }
+
+    if let Some(ref cs_cand) = prepared.unsigned_change_set {
+        let (signed_cs, binding) = verify_and_sign_prepared_lens_change_set(
+            cs_cand,
+            &prepared.batches,
+            &effective_actor,
+            message,
+            &prepared.correlation,
+            &ctx.workspace_id,
+            &signer_key,
+            cert.as_ref(),
+        )?;
+        let req_op_id = prepared
+            .operation_id
+            .clone()
+            .or_else(|| {
+                signed_cs
+                    .envelope
+                    .header
+                    .metadata
+                    .get(OPERATION_ID_METADATA_KEY)
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                ket_daemon::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
+            });
+        let submit_req = ket_daemon::user_service::LandChangeSetSubmitRequest {
+            signed_change_set: signed_cs,
+            candidate_binding: Some(binding),
+            cert: cert.clone(),
+            cosigner_certs: std::collections::BTreeMap::new(),
+            fresh,
+        };
+        let (mut resp, was_reconciled) = service::submit_change_set_land_with_recovery(
+            client,
+            store,
+            caller_signer,
+            &req_op_id,
+            &submit_req,
+        )?;
+        let mut accepted = prepared.accepted;
+        let mut submitted = prepared.submitted;
+        let all_landed_nodes: std::collections::BTreeSet<String> = prepared
+            .batches
+            .iter()
+            .flat_map(|b| b.batch_node_ids.iter().cloned())
+            .collect();
+
+        if resp.status == LensLandStatus::Superposition && resp.member_patch_ids.len() == 1 {
+            if let Some(first_outcome) = resp.outcomes.first().cloned() {
+                let clean_resp = client
+                    .prepare_clean_resolution(
+                        store,
+                        caller_signer,
+                        &DaemonCleanResolutionRequest {
+                            outcome: first_outcome,
+                            actor_id: effective_actor,
+                            correlation: prepared.correlation.clone(),
+                            cert,
+                        },
+                        &clock,
+                    )
+                    .map_err(cli_contract::map_workspace_err)?;
+                if let Some(candidate) = clean_resp.candidate {
+                    if let Some((signed_req, resolved_patch_id)) =
+                        verify_and_sign_clean_resolution(&candidate, &signer_key)?
+                    {
+                        let resolve_result = client
+                            .call_tool(
+                                store,
+                                caller_signer,
+                                None,
+                                "ket_resolve",
+                                signed_req,
+                                &clock,
+                            )
+                            .map_err(cli_contract::map_workspace_err)?;
+                        if resolve_result["ok"] == true {
+                            if let Some(path) = candidate.merged_path {
+                                if let Some(hash) = submitted.remove(&path) {
+                                    accepted.insert(path, hash);
+                                }
+                            }
+                            let next_frontier = resolve_result["frontier"]
+                                .as_str()
+                                .map_or_else(|| resp.frontier.clone(), str::to_owned);
+                            resp.ok = true;
+                            resp.status = LensLandStatus::Landed;
+                            resp.frontier.clone_from(&next_frontier);
+                            if let Some(cs_id) = resolve_result["changeSetId"].as_str() {
+                                cs_id.clone_into(&mut resp.change_set_id);
+                            }
+                            resp.member_patch_ids = vec![resolved_patch_id.clone()];
+                            resp.superpositions.clear();
+                            resp.outcomes = vec![LensPatchOutcome::Landed {
+                                patch_id: resolved_patch_id,
+                                frontier: next_frontier,
+                            }];
+                        }
+                    }
+                }
+            }
+        }
+
+        if resp.ok {
+            if !resp.member_patch_ids.is_empty()
+                || !prepared.current
+                || prepared.has_preserved_bases
+            {
+                let rec = client
+                    .reconcile_lens_land(
+                        store,
+                        caller_signer,
+                        &DaemonLandReconcileRequest {
+                            work_dir: effective_work_dir.to_path_buf(),
+                            processed: prepared.processed.clone(),
+                            accepted,
+                            landed_nodes: all_landed_nodes,
+                            clear_reads: !resp.member_patch_ids.is_empty(),
+                        },
+                        &clock,
+                    )
+                    .map_err(cli_contract::map_workspace_err)?;
+                resp.frontier = rec.frontier;
+            }
+            clear_pending_lens_submission(effective_work_dir)?;
+        }
+
+        let landed_patches = if resp.ok {
+            resp.member_patch_ids.clone()
+        } else {
+            Vec::new()
+        };
+        return Ok(LensLandReport {
+            correlation: prepared.correlation,
+            ok: resp.ok,
+            status: resp.status,
+            partial: false,
+            frontier: resp.frontier,
+            change_set_id: Some(resp.change_set_id),
+            member_patch_ids: resp.member_patch_ids,
+            finality: resp.finality,
+            landed_patches,
+            files: prepared.processed,
+            outcomes: resp.outcomes,
+            operation_id: prepared.operation_id,
+            reconciled: resp.reconciled || was_reconciled,
+            attempts: resp.attempts.max(1),
+            contention: resp.contention,
+            superpositions: resp.superpositions,
+            causal_conflicts: resp.causal_conflicts,
+            structural_conflicts: resp.structural_conflicts,
+            verification_failures: resp.verification_failures,
+            candidate: prepared.candidate,
+            evidence: resp.evidence,
+        });
+    }
 
     let mut accepted = prepared.accepted;
     let mut submitted = prepared.submitted;
@@ -1084,6 +1367,9 @@ fn land_via_user_service(
         status: unresolved_status.unwrap_or(LensLandStatus::Landed),
         partial: !ok && !landed.is_empty(),
         frontier,
+        change_set_id: None,
+        member_patch_ids: Vec::new(),
+        finality: std::collections::BTreeMap::new(),
         landed_patches: landed,
         files: prepared.processed,
         outcomes,
@@ -1167,11 +1453,84 @@ fn land_via_active_daemon(
         operation_id,
         target_track: None,
         fresh,
+        cert: cert.clone(),
     }).map_err(cli_contract::map_workspace_err)?;
     let _upload_lease = RemoteUploadLeaseDrop {
         store_root: ctx.store_root.clone(),
         lease_id: prepared.upload_lease_id,
     };
+
+    if let Some(ref cs_cand) = prepared.unsigned_change_set {
+        let (signed_cs, binding) = verify_and_sign_prepared_lens_change_set(
+            cs_cand,
+            &prepared.batches,
+            &effective_actor,
+            message,
+            &prepared.correlation,
+            &ctx.workspace_id,
+            &signer_key,
+            cert.as_ref(),
+        )?;
+        let submit_req = ket_daemon::user_service::LandChangeSetSubmitRequest {
+            signed_change_set: signed_cs,
+            candidate_binding: Some(binding),
+            cert,
+            cosigner_certs: std::collections::BTreeMap::new(),
+            fresh,
+        };
+        let mut resp = client.land_change_set_with_options(&submit_req)?;
+        let all_landed_nodes: std::collections::BTreeSet<String> = prepared
+            .batches
+            .iter()
+            .flat_map(|b| b.batch_node_ids.iter().cloned())
+            .collect();
+        if resp.ok {
+            if !resp.member_patch_ids.is_empty()
+                || !prepared.current
+                || prepared.has_preserved_bases
+            {
+                let rec = client
+                    .reconcile_lens_land_typed(&DaemonLandReconcileRequest {
+                        work_dir: effective_work_dir.to_path_buf(),
+                        processed: prepared.processed.clone(),
+                        accepted: prepared.accepted,
+                        landed_nodes: all_landed_nodes,
+                        clear_reads: !resp.member_patch_ids.is_empty(),
+                    })
+                    .map_err(cli_contract::map_workspace_err)?;
+                resp.frontier = rec.frontier;
+            }
+            clear_pending_lens_submission(effective_work_dir)?;
+        }
+        let landed_patches = if resp.ok {
+            resp.member_patch_ids.clone()
+        } else {
+            Vec::new()
+        };
+        return Ok(LensLandReport {
+            correlation: prepared.correlation,
+            ok: resp.ok,
+            status: resp.status,
+            partial: false,
+            frontier: resp.frontier,
+            change_set_id: Some(resp.change_set_id),
+            member_patch_ids: resp.member_patch_ids,
+            finality: resp.finality,
+            landed_patches,
+            files: prepared.processed,
+            outcomes: resp.outcomes,
+            operation_id: prepared.operation_id,
+            reconciled: resp.reconciled,
+            attempts: resp.attempts.max(1),
+            contention: resp.contention,
+            superpositions: resp.superpositions,
+            causal_conflicts: resp.causal_conflicts,
+            structural_conflicts: resp.structural_conflicts,
+            verification_failures: resp.verification_failures,
+            candidate: prepared.candidate,
+            evidence: resp.evidence,
+        });
+    }
 
     let mut accepted = prepared.accepted;
     let mut submitted = prepared.submitted;
@@ -1386,6 +1745,9 @@ fn land_via_active_daemon(
         status: unresolved_status.unwrap_or(LensLandStatus::Landed),
         partial: !ok && !landed.is_empty(),
         frontier,
+        change_set_id: None,
+        member_patch_ids: Vec::new(),
+        finality: std::collections::BTreeMap::new(),
         landed_patches: landed,
         files: prepared.processed,
         outcomes,
@@ -2456,12 +2818,21 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         }
                         return Err(err.into_tagged_string());
                     } else if !cli_contract::is_quiet() {
-                        println!(
-                            "Landed {} patch(es) from {} file(s) -> {}",
-                            report.landed_patches.len(),
-                            report.files.len(),
-                            report.frontier
-                        );
+                        if let Some(ref cs_id) = report.change_set_id {
+                            println!(
+                                "Landed {} patch(es) in change set {cs_id} from {} file(s) -> {}",
+                                report.landed_patches.len(),
+                                report.files.len(),
+                                report.frontier
+                            );
+                        } else {
+                            println!(
+                                "Landed {} patch(es) from {} file(s) -> {}",
+                                report.landed_patches.len(),
+                                report.files.len(),
+                                report.frontier
+                            );
+                        }
                         for id in report.landed_patches {
                             println!("  {id}");
                         }

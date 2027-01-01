@@ -537,6 +537,12 @@ pub struct LensLandReport {
     pub status: LensLandStatus,
     pub partial: bool,
     pub frontier: FrontierId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_patch_ids: Vec<PatchId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub finality: BTreeMap<PatchId, ket_core::FinalityRecord>,
     pub landed_patches: Vec<PatchId>,
     pub files: Vec<String>,
     pub outcomes: Vec<LensPatchOutcome>,
@@ -1939,6 +1945,8 @@ pub struct DaemonLandPrepareRequest {
     pub target_track: Option<String>,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
 }
 
 /// Response payload for `POST /api/lens/land/prepare`.
@@ -1960,6 +1968,10 @@ pub struct DaemonLandPrepareResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CandidateFingerprint>,
     pub batches: Vec<PreparedLandBatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_change_set: Option<ket_crypto::change_set::PreparedChangeSetCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_reconciled_change_set: Option<crate::workspace::PublishedChangeSetReport>,
 }
 
 /// Request payload for `POST /api/lens/land/patch` (used for multi-batch landings).
@@ -2011,6 +2023,10 @@ pub struct DaemonCleanResolutionCandidate {
     pub expected_symbol_spans: Option<Option<Vec<ket_core::SymbolSpanRef>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merged_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_change_set: Option<ket_crypto::change_set::PreparedChangeSetCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<ShortLivedCert>,
 }
 
 /// Response payload for `POST /api/lens/land/clean-resolution`.
@@ -2064,6 +2080,179 @@ pub fn enrich_causal_conflicts_from_symbols(
             }
         }
     }
+}
+
+fn frontier_ordinal(frontier: &str) -> Option<u64> {
+    frontier.strip_prefix('F')?.parse::<u64>().ok()
+}
+
+/// Topologically order planned lens batches ONLY on genuine semantic references between
+/// members (never introducing false dependencies between independent sibling modules) and
+/// construct a [`ket_crypto::change_set::PreparedChangeSetCandidate`] preserving independent
+/// per-member patch identities (`#391`).
+#[allow(clippy::too_many_arguments)]
+fn build_lens_change_set_candidate_from_batches(
+    server: &KetWorkspaceServer,
+    actor_id: &str,
+    intent: &str,
+    correlation: &ket_core::PatchCorrelation,
+    operation_id: &str,
+    target_track: &str,
+    author_cert: Option<&ShortLivedCert>,
+    live_frontier: &str,
+    batches: &[PlannedBatch],
+) -> Result<
+    (
+        ket_crypto::change_set::PreparedChangeSetCandidate,
+        Vec<CausalPatch>,
+        Vec<usize>,
+        FrontierId,
+    ),
+    String,
+> {
+    let base_frontier = batches
+        .iter()
+        .filter_map(|b| b.base_frontier.as_deref())
+        .min_by(|a, b| {
+            frontier_ordinal(a)
+                .cmp(&frontier_ordinal(b))
+                .then_with(|| a.cmp(b))
+        })
+        .unwrap_or(live_frontier)
+        .to_owned();
+
+    let n = batches.len();
+    let targets_per_batch: Vec<BTreeSet<String>> = batches
+        .iter()
+        .map(|b| {
+            b.ops
+                .iter()
+                .map(|op| op.target_node_id().to_owned())
+                .collect()
+        })
+        .collect();
+    let refs_per_batch: Vec<BTreeSet<String>> = batches
+        .iter()
+        .map(|b| {
+            let mut refs = BTreeSet::new();
+            for op in &b.ops {
+                refs.extend(collect_op_direct_refs(op));
+            }
+            for a in &b.assumes {
+                match a {
+                    Assumption::Contract { node_id, .. }
+                    | Assumption::BehaviorTag { node_id, .. } => {
+                        refs.insert(node_id.clone());
+                    }
+                    Assumption::Query { target, .. } => {
+                        refs.insert(target.clone());
+                    }
+                }
+            }
+            for rd in &b.read_deps {
+                refs.insert(rd.clone());
+            }
+            refs
+        })
+        .collect();
+
+    // Directed genuine dependency edge i -> j iff j references a node mutated/added by i
+    // and i does not symmetrically reference j (preserving strict acyclicity).
+    let mut deps_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let j_refs_i = refs_per_batch[j]
+                .iter()
+                .any(|r| targets_per_batch[i].contains(r));
+            let i_refs_j = refs_per_batch[i]
+                .iter()
+                .any(|r| targets_per_batch[j].contains(r));
+            if j_refs_i && !i_refs_j {
+                deps_of[j].insert(i);
+            }
+        }
+    }
+
+    // Kahn's topological sort preserving original deterministic order for independent siblings.
+    let mut in_degree: Vec<usize> = deps_of.iter().map(BTreeSet::len).collect();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    while order.len() < n {
+        let next = (0..n).find(|&idx| !placed[idx] && in_degree[idx] == 0);
+        let chosen = match next {
+            Some(idx) => idx,
+            None => (0..n).find(|&idx| !placed[idx]).unwrap(),
+        };
+        placed[chosen] = true;
+        order.push(chosen);
+        for (j, deps) in deps_of.iter().enumerate() {
+            if !placed[j] && deps.contains(&chosen) {
+                in_degree[j] = in_degree[j].saturating_sub(1);
+            }
+        }
+    }
+
+    let mut pos_of_orig = vec![0usize; n];
+    for (pos, &orig_idx) in order.iter().enumerate() {
+        pos_of_orig[orig_idx] = pos;
+    }
+
+    let external_parents = server.repo.causal_heads_at(&base_frontier);
+    let mut member_patches = Vec::with_capacity(n);
+    let mut patch_ids_by_pos: Vec<PatchId> = Vec::with_capacity(n);
+
+    for (pos, &orig_idx) in order.iter().enumerate() {
+        let batch = &batches[orig_idx];
+        let mut parents = external_parents.clone();
+        for &dep_orig in &deps_of[orig_idx] {
+            let dep_pos = pos_of_orig[dep_orig];
+            if dep_pos < pos {
+                let dep_pid = &patch_ids_by_pos[dep_pos];
+                if !parents.contains(dep_pid) {
+                    parents.push(dep_pid.clone());
+                }
+            }
+        }
+        let mut patch = server.lens_patch_for_track(
+            actor_id,
+            intent,
+            correlation.clone(),
+            base_frontier.clone(),
+            batch.assumes.clone(),
+            batch.ops.clone(),
+            batch.read_deps.clone(),
+            Some(target_track),
+        )?;
+        let pid = format!("p_{}_{}", server.patch_counter + 1 + pos, actor_id);
+        patch.id.clone_from(&pid);
+        patch.parents = parents;
+        patch.signature = None;
+        patch_ids_by_pos.push(pid);
+        member_patches.push(patch);
+    }
+
+    let mut header_meta = correlation.metadata.clone();
+    attach_operation_id_metadata(&mut header_meta, operation_id)?;
+
+    let candidate = server
+        .build_change_set_candidate(
+            actor_id,
+            intent,
+            correlation.goal_id.clone(),
+            header_meta,
+            &base_frontier,
+            target_track,
+            "immediate",
+            author_cert,
+            &member_patches,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+
+    Ok((candidate, member_patches, order, base_frontier))
 }
 
 /// Plan lens edits and build the first unsigned patch on an authoritative workspace owner
@@ -2164,6 +2353,7 @@ pub fn prepare_lens_land(
         }
     }
     detect_moves(&mut edits, &planning_graph);
+    let v2_active = server.change_set_publication_active();
     let planned = build_planned_batches(
         work_dir,
         edits,
@@ -2173,10 +2363,11 @@ pub fn prepare_lens_land(
         &server.repo.graph,
         &live_frontier,
         reads_log.as_ref(),
-        !server.tests.runners.is_empty()
-            || processed.iter().any(|path| {
-                path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
-            }),
+        !v2_active
+            && (!server.tests.runners.is_empty()
+                || processed.iter().any(|path| {
+                    path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+                })),
     )?;
 
     let total_batches = planned.len();
@@ -2229,6 +2420,48 @@ pub fn prepare_lens_land(
                 batches: pending_batches,
             },
         )?;
+    }
+
+    let target_track_str = req
+        .target_track
+        .clone()
+        .unwrap_or_else(|| server.default_landing_track());
+    let mut pre_reconciled_change_set = None;
+    let mut unsigned_change_set = None;
+    if v2_active && total_batches > 0 {
+        if let Some(loc) = server
+            .change_set_index
+            .find_by_operation_id(&req.actor_id, &operation_id)
+        {
+            if let Ok(Some(entry)) = server.lookup_change_set(&loc.change_set_id) {
+                let entry_hash = entry.entry_hash().to_owned();
+                pre_reconciled_change_set = Some(crate::workspace::PublishedChangeSetReport {
+                    change_set_id: loc.change_set_id.clone(),
+                    log_index: loc.log_index,
+                    entry_hash,
+                    frontier: server.repo.frontier_id(),
+                    merkle_root_hex: server.repo.graph.merkle_root_hex(),
+                    member_patch_ids: loc.member_patch_ids.clone(),
+                    deduplicated: true,
+                    attempts: 1,
+                });
+            }
+        }
+        if pre_reconciled_change_set.is_none() {
+            let (cs_candidate, _cs_members, _order, _cs_base) =
+                build_lens_change_set_candidate_from_batches(
+                    server,
+                    &req.actor_id,
+                    &req.intent,
+                    &correlation,
+                    &operation_id,
+                    &target_track_str,
+                    req.cert.as_ref(),
+                    &live_frontier,
+                    &planned,
+                )?;
+            unsigned_change_set = Some(cs_candidate);
+        }
     }
 
     let mut preview_patches = Vec::with_capacity(total_batches);
@@ -2363,6 +2596,8 @@ pub fn prepare_lens_land(
         upload_lease_id,
         candidate,
         batches,
+        unsigned_change_set,
+        pre_reconciled_change_set,
     })
 }
 
@@ -2473,6 +2708,15 @@ pub fn prepare_clean_resolution(
     }
     let unsigned_patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone())
         .map_err(|e| format!("Invalid prepared clean-resolution patch: {e}"))?;
+    let unsigned_change_set: Option<ket_crypto::change_set::PreparedChangeSetCandidate> =
+        if prepared["unsignedChangeSet"].is_object() {
+            Some(
+                serde_json::from_value(prepared["unsignedChangeSet"].clone())
+                    .map_err(|e| format!("Invalid prepared clean-resolution change set: {e}"))?,
+            )
+        } else {
+            None
+        };
     Ok(DaemonCleanResolutionResponse {
         outcome,
         candidate: Some(DaemonCleanResolutionCandidate {
@@ -2489,6 +2733,8 @@ pub fn prepare_clean_resolution(
             expected_edges,
             expected_symbol_spans,
             merged_path,
+            unsigned_change_set,
+            cert: req.cert.clone(),
         }),
     })
 }
@@ -2561,7 +2807,30 @@ pub fn verify_and_sign_clean_resolution(
         _ => return Ok(None),
     }
     let mut signed_req = candidate.request.clone();
-    signed_req["clientSignature"] = ket_crypto::sign_patch(&mut patch, signer)?.into();
+    if let Some(ref cs_cand) = candidate.unsigned_change_set {
+        let intended = vec![ket_crypto::change_set::IntendedMemberOperation::from_causal_patch(&patch)];
+        let (signed_cs, binding) = cs_cand
+            .review_and_sign_with_key(
+                signer,
+                candidate.cert.as_ref(),
+                &cs_cand.repository,
+                &candidate.expected_track,
+                &intended,
+                commit_now_secs(),
+            )
+            .map_err(|e| format!("Clean resolution change-set signing failed: {e}"))?;
+        if signed_cs.envelope.header.repository.workspace_id != candidate.expected_workspace {
+            return Ok(None);
+        }
+        signed_req["signedChangeSet"] =
+            serde_json::to_value(&signed_cs).map_err(|e| e.to_string())?;
+        signed_req["expectedChangeSetId"] =
+            serde_json::json!(signed_cs.envelope.change_set_id);
+        signed_req["expectedCandidateBinding"] =
+            serde_json::to_value(&binding).map_err(|e| e.to_string())?;
+    } else {
+        signed_req["clientSignature"] = ket_crypto::sign_patch(&mut patch, signer)?.into();
+    }
     signed_req["prepareOnly"] = false.into();
     Ok(Some((signed_req, patch.id)))
 }
@@ -2748,10 +3017,11 @@ fn plan_lens_candidate(
     let edits_ops: Vec<GraphOp> = edits.iter().flat_map(|e| e.ops.iter().cloned()).collect();
     let edits_assumes: Vec<Assumption> =
         edits.iter().flat_map(|e| e.assumes.iter().cloned()).collect();
-    let combine_clean = !server.tests.runners.is_empty()
-        || processed.iter().any(|path| {
-            path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
-        });
+    let combine_clean = !server.change_set_publication_active()
+        && (!server.tests.runners.is_empty()
+            || processed.iter().any(|path| {
+                path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
+            }));
     let batches = build_planned_batches(
         work_dir,
         edits,
@@ -3053,6 +3323,9 @@ pub fn land_human_lens_with_transport(
                 status: LensLandStatus::Landed,
                 partial: false,
                 frontier,
+                change_set_id: None,
+                member_patch_ids: Vec::new(),
+                finality: BTreeMap::new(),
                 landed_patches: Vec::new(),
                 files: plan.processed,
                 outcomes: Vec::new(),
@@ -3116,6 +3389,449 @@ pub fn land_human_lens_with_transport(
         }
 
         let (signer, cert) = resolve_land_signer(server, &manifest, actor_id, options)?;
+        if transport.is_none() && server.change_set_publication_active() {
+            let signing_key = signer
+                .as_ref()
+                .or_else(|| server.keys.get(actor_id))
+                .ok_or_else(|| format!("Unknown actor {actor_id}: actor is not registered"))?
+                .clone();
+            if signing_key.private_key_b64.is_none() {
+                return Err(format!(
+                    "Actor {actor_id} is registered public-key-only and requires a signed change set"
+                ));
+            }
+            let target_track = options
+                .target_track
+                .clone()
+                .unwrap_or_else(|| server.default_landing_track());
+            let (cs_candidate, member_patches, order, cs_base_frontier) =
+                build_lens_change_set_candidate_from_batches(
+                    server,
+                    actor_id,
+                    intent,
+                    &correlation,
+                    &operation_id,
+                    &target_track,
+                    cert.as_ref(),
+                    &plan.live_frontier,
+                    &plan.batches,
+                )?;
+            let repo_binding = server.repository_binding().map_err(|e| e.to_string())?;
+            let intended: Vec<ket_crypto::change_set::IntendedMemberOperation> = member_patches
+                .iter()
+                .map(ket_crypto::change_set::IntendedMemberOperation::from_causal_patch)
+                .collect();
+            let (signed_cs, binding) = cs_candidate
+                .review_and_sign_with_key(
+                    &signing_key,
+                    cert.as_ref(),
+                    &repo_binding,
+                    &target_track,
+                    &intended,
+                    commit_now_secs(),
+                )
+                .map_err(|e| e.to_string())?;
+            let all_landed_nodes: BTreeSet<NodeId> = plan
+                .batches
+                .iter()
+                .flat_map(|b| b.ops.iter().map(|op| op.target_node_id().to_owned()))
+                .collect();
+            let mut all_read_dep_only = BTreeSet::new();
+            let mut all_static_assumed = BTreeSet::new();
+            for b in &plan.batches {
+                all_read_dep_only.extend(b.read_dep_only_nodes.iter().cloned());
+                all_static_assumed.extend(b.static_assumed_nodes.iter().cloned());
+            }
+            let cs_base_graph = plan
+                .frontier_graphs
+                .get(&cs_base_frontier)
+                .or(Some(&plan.planning_graph));
+            let candidate_fp = fingerprint(server, &member_patches);
+            let _ = order;
+            drop(lock);
+
+            let empty_cosig_certs = BTreeMap::new();
+            let mut pub_opts =
+                crate::workspace::ChangeSetPublicationOptions::new(&empty_cosig_certs);
+            pub_opts.verify.expected_target_track = Some(&target_track);
+            pub_opts.verify.expected_base_frontier = Some(&cs_base_frontier);
+            pub_opts.verify.author_cert = cert.as_ref();
+            pub_opts.verify.expected_candidate_binding = Some(&binding);
+            pub_opts.retry_policy = retry_policy;
+            pub_opts.bypass_verification_cache = options.fresh;
+            pub_opts.require_can_land_lens = true;
+
+            let pub_outcome = server
+                .land_signed_change_set_for_publication(&signed_cs, &pub_opts)
+                .map_err(|e| e.to_string())?;
+
+            match pub_outcome {
+                crate::workspace::ChangeSetPublicationOutcome::Landed {
+                    report,
+                    finality,
+                    evidence,
+                    ..
+                } => {
+                    let needs_reconcile = !report.member_patch_ids.is_empty()
+                        || !plan.current
+                        || manifest.has_preserved_bases();
+                    let snap = needs_reconcile.then(|| {
+                        (
+                            std::sync::Arc::clone(&server.registry),
+                            server.repo.graph.clone(),
+                        )
+                    });
+                    drop(upload_lease);
+                    if let Some((registry, graph)) = snap {
+                        reconcile_after_land_snapshot(
+                            &registry,
+                            &graph,
+                            &report.frontier,
+                            work_dir,
+                            &manifest,
+                            &plan.processed,
+                            &plan.accepted,
+                            &all_landed_nodes,
+                        )?;
+                    }
+                    if !report.member_patch_ids.is_empty() {
+                        clear_lens_reads(work_dir)?;
+                    }
+                    clear_pending_lens_submission(work_dir)?;
+                    let outcomes: Vec<LensPatchOutcome> = report
+                        .member_patch_ids
+                        .iter()
+                        .map(|pid| LensPatchOutcome::Landed {
+                            patch_id: pid.clone(),
+                            frontier: report.frontier.clone(),
+                        })
+                        .collect();
+                    return Ok(LensLandReport {
+                        candidate: candidate_fp,
+                        correlation,
+                        ok: true,
+                        status: LensLandStatus::Landed,
+                        partial: false,
+                        frontier: report.frontier,
+                        change_set_id: Some(report.change_set_id),
+                        member_patch_ids: report.member_patch_ids.clone(),
+                        finality,
+                        landed_patches: report.member_patch_ids,
+                        files: plan.processed,
+                        outcomes,
+                        operation_id: Some(operation_id),
+                        reconciled: report.deduplicated,
+                        attempts: report.attempts,
+                        contention: None,
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification_failures: Vec::new(),
+                        evidence,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::Superposition {
+                    change_set_id,
+                    member_patch_ids,
+                    frontier,
+                    superpositions,
+                    deduplicated,
+                    ..
+                } => {
+                    drop(upload_lease);
+                    clear_pending_lens_submission(work_dir)?;
+                    let sup_details: Vec<SuperpositionDetail> = superpositions
+                        .iter()
+                        .map(SuperpositionDetail::from_node)
+                        .collect();
+                    let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+                    let mut outcome = LensPatchOutcome::Superposition {
+                        patch_id: primary_pid,
+                        frontier: frontier.clone(),
+                        superpositions: sup_details.clone(),
+                    };
+                    if member_patch_ids.len() == 1 {
+                        if let Some((mut req_val, code)) =
+                            server.clean_resolution(&mut outcome, actor_id, &correlation)
+                        {
+                            if let Some(ref c) = cert {
+                                req_val["cert"] = serde_json::json!(c);
+                            }
+                            let clean_resp = prepare_clean_resolution(
+                                server,
+                                &DaemonCleanResolutionRequest {
+                                    outcome: outcome.clone(),
+                                    actor_id: actor_id.to_owned(),
+                                    correlation: correlation.clone(),
+                                    cert: cert.clone(),
+                                },
+                            )?;
+                            if let Some(cand) = clean_resp.candidate {
+                                if let Some((signed_req, resolved_pid)) =
+                                    verify_and_sign_clean_resolution(&cand, &signing_key)?
+                                {
+                                    let resolved = server.call_tool("ket_resolve", &signed_req)?;
+                                    if resolved["ok"] == true {
+                                        let next_frontier = resolved["frontier"]
+                                            .as_str()
+                                            .map_or_else(|| server.repo.frontier_id(), str::to_owned);
+                                        let resolved_cs_id = resolved["changeSetId"]
+                                            .as_str()
+                                            .map(str::to_owned);
+                                        let mut resolved_finality = BTreeMap::new();
+                                        if let Some(rec) = server.finality.records.get(&resolved_pid) {
+                                            resolved_finality.insert(resolved_pid.clone(), rec.clone());
+                                        }
+                                        if let Some(path) = cand.merged_path {
+                                            if let Some(hash) = plan.submitted.remove(&path) {
+                                                plan.accepted.insert(path, hash);
+                                            }
+                                        }
+                                        reconcile_after_land_snapshot(
+                                            &server.registry,
+                                            &server.repo.graph,
+                                            &next_frontier,
+                                            work_dir,
+                                            &manifest,
+                                            &plan.processed,
+                                            &plan.accepted,
+                                            &all_landed_nodes,
+                                        )?;
+                                        clear_lens_reads(work_dir)?;
+                                        let _ = code;
+                                        return Ok(LensLandReport {
+                                            candidate: candidate_fp,
+                                            correlation,
+                                            ok: true,
+                                            status: LensLandStatus::Landed,
+                                            partial: false,
+                                            frontier: next_frontier.clone(),
+                                            change_set_id: resolved_cs_id,
+                                            member_patch_ids: vec![resolved_pid.clone()],
+                                            finality: resolved_finality,
+                                            landed_patches: vec![resolved_pid.clone()],
+                                            files: plan.processed,
+                                            outcomes: vec![LensPatchOutcome::Landed {
+                                                patch_id: resolved_pid,
+                                                frontier: next_frontier,
+                                            }],
+                                            operation_id: Some(operation_id),
+                                            reconciled: deduplicated,
+                                            attempts: attempt + 1,
+                                            contention: None,
+                                            superpositions: Vec::new(),
+                                            causal_conflicts: Vec::new(),
+                                            structural_conflicts: Vec::new(),
+                                            verification_failures: Vec::new(),
+                                            evidence: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(LensLandReport {
+                        candidate: candidate_fp,
+                        correlation,
+                        ok: false,
+                        status: LensLandStatus::Superposition,
+                        partial: false,
+                        frontier,
+                        change_set_id: Some(change_set_id),
+                        member_patch_ids,
+                        finality: BTreeMap::new(),
+                        landed_patches: Vec::new(),
+                        files: plan.processed,
+                        outcomes: vec![outcome],
+                        operation_id: Some(operation_id),
+                        reconciled: deduplicated,
+                        attempts: attempt + 1,
+                        contention: None,
+                        superpositions: sup_details,
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification_failures: Vec::new(),
+                        evidence: None,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::CausalConflict {
+                    change_set_id,
+                    member_patch_ids,
+                    frontier,
+                    causal_conflicts: raw_cc,
+                    ..
+                } => {
+                    drop(upload_lease);
+                    clear_pending_lens_submission(work_dir)?;
+                    let mut details: Vec<CausalConflictDetail> = raw_cc
+                        .iter()
+                        .map(|c| CausalConflictDetail::from_conflict_with_base(c, &server.repo.graph, cs_base_graph))
+                        .collect();
+                    enrich_causal_conflicts(
+                        &mut details,
+                        &all_read_dep_only,
+                        &all_static_assumed,
+                        cs_base_graph,
+                    );
+                    let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+                    return Ok(LensLandReport {
+                        candidate: candidate_fp,
+                        correlation,
+                        ok: false,
+                        status: LensLandStatus::CausalConflict,
+                        partial: false,
+                        frontier: frontier.clone(),
+                        change_set_id: Some(change_set_id),
+                        member_patch_ids,
+                        finality: BTreeMap::new(),
+                        landed_patches: Vec::new(),
+                        files: plan.processed,
+                        outcomes: vec![LensPatchOutcome::CausalConflict {
+                            patch_id: primary_pid,
+                            frontier,
+                            causal_conflicts: details.clone(),
+                        }],
+                        operation_id: Some(operation_id),
+                        reconciled: false,
+                        attempts: attempt + 1,
+                        contention: None,
+                        superpositions: Vec::new(),
+                        causal_conflicts: details,
+                        structural_conflicts: Vec::new(),
+                        verification_failures: Vec::new(),
+                        evidence: None,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::StructuralConflict {
+                    change_set_id,
+                    member_patch_ids,
+                    frontier,
+                    structural_conflicts: raw_sc,
+                    ..
+                } => {
+                    drop(upload_lease);
+                    clear_pending_lens_submission(work_dir)?;
+                    let details: Vec<StructuralConflictDetail> = raw_sc
+                        .iter()
+                        .map(|c| StructuralConflictDetail::from_conflict(c, &server.repo.graph))
+                        .collect();
+                    let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+                    return Ok(LensLandReport {
+                        candidate: candidate_fp,
+                        correlation,
+                        ok: false,
+                        status: LensLandStatus::StructuralConflict,
+                        partial: false,
+                        frontier: frontier.clone(),
+                        change_set_id: Some(change_set_id),
+                        member_patch_ids,
+                        finality: BTreeMap::new(),
+                        landed_patches: Vec::new(),
+                        files: plan.processed,
+                        outcomes: vec![LensPatchOutcome::StructuralConflict {
+                            patch_id: primary_pid,
+                            frontier,
+                            structural_conflicts: details.clone(),
+                        }],
+                        operation_id: Some(operation_id),
+                        reconciled: false,
+                        attempts: attempt + 1,
+                        contention: None,
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: details,
+                        verification_failures: Vec::new(),
+                        evidence: None,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::VerificationFailed {
+                    change_set_id,
+                    member_patch_ids,
+                    frontier,
+                    verification,
+                    is_deps_changed,
+                    ..
+                } => {
+                    drop(upload_lease);
+                    clear_pending_lens_submission(work_dir)?;
+                    let vf = VerificationFailureDetail::from_result(&verification);
+                    let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+                    return Ok(LensLandReport {
+                        candidate: candidate_fp,
+                        correlation,
+                        ok: false,
+                        status: if is_deps_changed {
+                            LensLandStatus::DepsChanged
+                        } else {
+                            LensLandStatus::VerificationFailed
+                        },
+                        partial: false,
+                        frontier: frontier.clone(),
+                        change_set_id: Some(change_set_id),
+                        member_patch_ids,
+                        finality: BTreeMap::new(),
+                        landed_patches: Vec::new(),
+                        files: plan.processed,
+                        outcomes: vec![LensPatchOutcome::VerificationFailed {
+                            patch_id: primary_pid,
+                            frontier,
+                            type_errors: vf.type_errors.clone(),
+                            witness_results: vf.witness_results.clone(),
+                            detail: vf.detail.clone(),
+                        }],
+                        operation_id: Some(operation_id),
+                        reconciled: false,
+                        attempts: attempt + 1,
+                        contention: None,
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification_failures: vec![vf],
+                        evidence: None,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::Cancelled { reason, .. } => {
+                    drop(upload_lease);
+                    return Err(reason);
+                }
+                crate::workspace::ChangeSetPublicationOutcome::Contention {
+                    change_set_id,
+                    member_patch_ids,
+                    contention,
+                    ..
+                } => {
+                    drop(upload_lease);
+                    clear_pending_lens_submission(work_dir)?;
+                    return Ok(LensLandReport {
+                        candidate: None,
+                        correlation,
+                        ok: false,
+                        status: LensLandStatus::Contention,
+                        partial: false,
+                        frontier: contention.latest_frontier.clone(),
+                        change_set_id: Some(change_set_id),
+                        member_patch_ids,
+                        finality: BTreeMap::new(),
+                        landed_patches: Vec::new(),
+                        files: plan.processed,
+                        outcomes: Vec::new(),
+                        operation_id: Some(operation_id),
+                        reconciled: false,
+                        attempts: contention.attempts,
+                        contention: Some(contention),
+                        superpositions: Vec::new(),
+                        causal_conflicts: Vec::new(),
+                        structural_conflicts: Vec::new(),
+                        verification_failures: Vec::new(),
+                        evidence: None,
+                    });
+                }
+                crate::workspace::ChangeSetPublicationOutcome::Queued { .. } => {
+                    drop(upload_lease);
+                    return Err("Unexpected queued outcome for immediate lens landing".into());
+                }
+            }
+        }
         let mut landed = Vec::new();
         let mut landed_nodes = BTreeSet::new();
         let mut outcomes = Vec::new();
@@ -3509,6 +4225,9 @@ pub fn land_human_lens_with_transport(
                 status: LensLandStatus::Contention,
                 partial: !landed.is_empty(),
                 frontier: final_frontier,
+                change_set_id: None,
+                member_patch_ids: Vec::new(),
+                finality: BTreeMap::new(),
                 landed_patches: landed,
                 files: plan.processed,
                 outcomes,
@@ -3563,6 +4282,9 @@ pub fn land_human_lens_with_transport(
             status: unresolved_status.unwrap_or(LensLandStatus::Landed),
             partial: !ok && !landed.is_empty(),
             frontier,
+            change_set_id: None,
+            member_patch_ids: Vec::new(),
+            finality: BTreeMap::new(),
             landed_patches: landed,
             files: plan.processed,
             outcomes,

@@ -321,8 +321,35 @@ fn metadata_schema() -> Value {
     })
 }
 
+fn attach_change_set_schema_props(mut schema: Value) -> Value {
+    if let Some(props) = schema["properties"].as_object_mut() {
+        props.insert(
+            "expectedChangeSetId".to_owned(),
+            json!({
+                "type": "string",
+                "description": "Optional signed ket-change-set-v1 changeSetId for idempotent submission reconciliation"
+            }),
+        );
+        props.insert(
+            "expectedCandidateBinding".to_owned(),
+            json!({
+                "type": "object",
+                "description": "Optional CandidateContentBinding digest tying verified candidate contents to submission"
+            }),
+        );
+        props.insert(
+            "signedChangeSet".to_owned(),
+            json!({
+                "type": "object",
+                "description": "Client-signed ket-change-set-v1 SignedChangeSet envelope and member patches (required when formatActivation activates v2 writes)"
+            }),
+        );
+    }
+    schema
+}
+
 fn edit_schema() -> Value {
-    json!({
+    attach_change_set_schema_props(json!({
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Authoring actor ID" },
@@ -379,7 +406,7 @@ fn edit_schema() -> Value {
             "operationId": { "type": "string", "description": "Optional client operation identity for idempotent lost-response reconciliation" },
             "expectedPatchId": { "type": "string", "description": "Optional signed patch ID for idempotent submission reconciliation" },
             "expectedPatchDigest": { "type": "string", "description": "Optional signed patch SHA-512 digest for idempotent submission reconciliation" },
-            "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },
+            "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required for v1 format when prepareOnly is not true)" },
             "includeBindingContext": { "type": "boolean", "description": "When true with prepareOnly, returns a minimal bindingContext for local verification" },
             "bindingContextVersion": { "type": "integer", "description": "Binding context protocol version" },
             "bindingContextCache": { "type": "object", "description": "Optional frontier binding context cache hint" },
@@ -388,11 +415,11 @@ fn edit_schema() -> Value {
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
         "required": ["actorId"]
-    })
+    }))
 }
 
 fn resolve_schema() -> Value {
-    json!({
+    attach_change_set_schema_props(json!({
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Synthesizer actor ID resolving the superposition" },
@@ -436,7 +463,7 @@ fn resolve_schema() -> Value {
             "operationId": { "type": "string", "description": "Optional client operation identity for idempotent lost-response reconciliation" },
             "expectedPatchId": { "type": "string", "description": "Optional signed patch ID for idempotent submission reconciliation" },
             "expectedPatchDigest": { "type": "string", "description": "Optional signed patch SHA-512 digest for idempotent submission reconciliation" },
-            "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required when prepareOnly is not true)" },
+            "clientSignature": { "type": "string", "description": "ML-DSA-87 signature over unsignedPatch (required for v1 format when prepareOnly is not true)" },
             "includeBindingContext": { "type": "boolean", "description": "When true with prepareOnly, returns a minimal bindingContext and superposition details" },
             "bindingContextVersion": { "type": "integer", "description": "Binding context protocol version" },
             "bindingContextCache": { "type": "object", "description": "Optional frontier binding context cache hint" },
@@ -445,7 +472,7 @@ fn resolve_schema() -> Value {
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
         "required": ["actorId"]
-    })
+    }))
 }
 
 fn proposal_tool(action: &str, description: &str) -> Value {
