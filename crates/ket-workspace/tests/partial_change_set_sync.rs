@@ -1434,6 +1434,31 @@ fn subset_apply_revalidates_after_lock_refresh_and_rolls_back_on_commit_failure(
         assert_eq!(writer_a.audit_entry_count(), 1);
     }
 
+    {
+        let (target_src, mut ws) = make_target("unreadable_index");
+        let (_, partial, auth) = build_subset_fixture(&ws, "idx");
+        let index = target_src.join(".ket/history/change-sets.idx");
+        if index.is_file() {
+            fs::remove_file(&index).unwrap();
+        }
+        fs::create_dir_all(&index).unwrap();
+        let err = apply_verified_change_set_entry_with_gate(
+            &mut ws,
+            ChangeSetWriteGate::with_writes_enabled(true),
+            &partial,
+            SubsetApplyMode::AuthorizedProposalSubset {
+                authorization: &auth,
+                replay_guard: None,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Cannot snapshot sync state"), "{err}");
+        assert!(index.is_dir());
+        assert_eq!(ws.audit_entry_count(), 0);
+        assert!(!target_src.join(".ket/log.klog").exists());
+    }
+
     // Case C: Mid-commit persistence failure rollback — force publish_locked() to fail AFTER
     // tracks.land_in_track_with and install_synced_mixed_history (KETL2 write) run, and assert
     // BOTH resident state and on-disk log.klog are completely restored!

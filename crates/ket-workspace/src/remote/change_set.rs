@@ -3537,6 +3537,22 @@ pub fn apply_verified_change_set_entry_with_gate(
         ));
     }
 
+    // Snapshot ALL mutable resident and auxiliary on-disk state so ANY mid-commit failure
+    // restores `ws` and disk artifacts cleanly to their exact pre-commit state.
+    let ket_dir = ws.store_root.join(".ket");
+    let pack_path = crate::log_pack::log_pack_path(&ket_dir);
+    let idx_path = crate::change_set_index::change_set_index_path(&ws.store_root);
+    let snapshot_file = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ChangeSetError::new(
+            ChangeSetErrorCode::ConstraintViolation,
+            format!("Cannot snapshot sync state for rollback: {e}"),
+        )),
+    };
+    let old_pack_bytes = snapshot_file(&pack_path)?;
+    let old_idx_bytes = snapshot_file(&idx_path)?;
+
     // Validate caller-provided in-memory replay guard only after all verification & replay checks pass.
     if let SubsetApplyMode::AuthorizedProposalSubset {
         authorization,
@@ -3558,13 +3574,6 @@ pub fn apply_verified_change_set_entry_with_gate(
     let new_frontier = candidate_repo.frontier_id();
     let new_merkle_root = candidate_repo.graph.merkle_root_hex();
 
-    // Snapshot ALL mutable resident and auxiliary on-disk state so ANY mid-commit failure
-    // restores `ws` and disk artifacts cleanly to their exact pre-commit state.
-    let ket_dir = ws.store_root.join(".ket");
-    let pack_path = crate::log_pack::log_pack_path(&ket_dir);
-    let idx_path = crate::change_set_index::change_set_index_path(&ws.store_root);
-    let old_pack_bytes = fs::read(&pack_path).ok();
-    let old_idx_bytes = fs::read(&idx_path).ok();
     let rollback_snap = ws.snapshot_for_commit_rollback();
 
     let commit_result: std::result::Result<(), ChangeSetError> = (|| {
@@ -3605,29 +3614,25 @@ pub fn apply_verified_change_set_entry_with_gate(
     if let Err(err) = commit_result {
         ws.restore_from_commit_rollback(rollback_snap);
 
-        match old_pack_bytes {
-            Some(bytes) => {
-                let _ = write_atomic(&pack_path, &bytes);
-            }
-            None => {
-                if pack_path.exists() {
-                    let _ = fs::remove_file(&pack_path);
-                }
-            }
+        let restore_file = |path: &Path, saved: Option<Vec<u8>>| match saved {
+            Some(bytes) => write_atomic(path, &bytes),
+            None => match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        let results = [
+            restore_file(&pack_path, old_pack_bytes),
+            restore_file(&idx_path, old_idx_bytes),
+            ws.persist_metadata(),
+        ];
+        if let Some(failure) = results.into_iter().find_map(Result::err) {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::ConstraintViolation,
+                format!("Sync commit failed ({err}) and rollback was incomplete: {failure}"),
+            ));
         }
-        match old_idx_bytes {
-            Some(bytes) => {
-                let _ = write_atomic(&idx_path, &bytes);
-            }
-            None => {
-                if idx_path.exists() {
-                    let _ = fs::remove_file(&idx_path);
-                }
-            }
-        }
-        // Re-persist restored pre-commit metadata/state/log.jsonl in case persist_metadata()
-        // succeeded before a later persist_checkpoint() failure inside publish_locked().
-        let _ = ws.persist_metadata();
         ws.refresh_disk_revision_after_commit();
         drop(lock);
         return Err(err);

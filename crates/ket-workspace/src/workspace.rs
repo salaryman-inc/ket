@@ -8635,7 +8635,7 @@ impl KetWorkspaceServer {
             crate::log_pack::open_optional_audit_log_pack(&ket_dir)?
         } else {
             if pack_path.exists() {
-                let _ = fs::remove_file(&pack_path);
+                fs::remove_file(&pack_path).map_err(|e| e.to_string())?;
             }
             self.mixed_sealed_len = 0;
             None
@@ -8643,7 +8643,7 @@ impl KetWorkspaceServer {
 
         self.change_set_index =
             crate::change_set_index::ChangeSetIndex::rebuild_from_entries(&entries, sealed_opt.as_ref());
-        let _ = self.change_set_index.save(&self.store_root);
+        self.change_set_index.save(&self.store_root)?;
         self.mixed_audit_entries = entries;
         if let Some(act) = format_activation {
             self.format_activation = Some(act);
