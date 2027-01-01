@@ -386,6 +386,7 @@ pub struct LanguageRegistry {
     resource_linkers: Vec<ResourceLinker>,
     has_custom_resource_linkers: bool,
     resource_registry: Option<Arc<crate::resource::ResourceRegistry>>,
+    semantic_key_cache: Arc<crate::semantic_key::SemanticKeyCache>,
 }
 
 impl std::fmt::Debug for LanguageRegistry {
@@ -422,7 +423,19 @@ impl LanguageRegistry {
             resource_linkers: Vec::new(),
             has_custom_resource_linkers: false,
             resource_registry: None,
+            semantic_key_cache: Arc::new(crate::semantic_key::SemanticKeyCache::in_memory()),
         }
+    }
+
+    /// Replace the registry's versioned semantic key cache (e.g., with a disk-backed
+    /// workspace cache under `.ket/cache/semantic-keys.json`).
+    pub fn set_semantic_key_cache(&mut self, cache: Arc<crate::semantic_key::SemanticKeyCache>) {
+        self.semantic_key_cache = cache;
+    }
+
+    /// Access the registry's versioned semantic key cache.
+    pub const fn semantic_key_cache(&self) -> &Arc<crate::semantic_key::SemanticKeyCache> {
+        &self.semantic_key_cache
     }
 
     /// Attach a lazy [`crate::resource::ResourceRegistry`] for semantic ingestion and projection

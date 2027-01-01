@@ -159,6 +159,49 @@ class StartupBaselineTests(unittest.TestCase):
         self.assertIn("insufficient", md)
         self.assertIn("small/check/absent", md)
 
+    def test_lens_projection_and_materialization_spans_aggregate_and_render(self):
+        lines = "\n".join([
+            json.dumps({"pid": 10, "phase": "cli.startup", "start_ms": 0.0, "end_ms": 1.0, "dur_ms": 1.0, "detail": ""}),
+            json.dumps({"pid": 10, "phase": "cli.discovery", "start_ms": 1.0, "end_ms": 2.0, "dur_ms": 1.0, "detail": "cmd=sync mode=local"}),
+            json.dumps({"pid": 10, "phase": "lens.project", "start_ms": 3.0, "end_ms": 23.0, "dur_ms": 20.0, "detail": "part=adapter lang=rs"}),
+            json.dumps({"pid": 10, "phase": "lens.project", "start_ms": 23.0, "end_ms": 28.0, "dur_ms": 5.0, "detail": "part=declarations lang=rs modules=400"}),
+            json.dumps({"pid": 10, "phase": "lens.materialize", "start_ms": 28.0, "end_ms": 32.0, "dur_ms": 4.0, "detail": "part=reconcile_files paths=400"}),
+            json.dumps({"pid": 10, "phase": "lens.materialize", "start_ms": 32.0, "end_ms": 38.0, "dur_ms": 6.0, "detail": "part=cache_sources"}),
+            json.dumps({"pid": 10, "phase": "lens.materialize", "start_ms": 38.0, "end_ms": 40.0, "dur_ms": 2.0, "detail": "part=manifest"}),
+            json.dumps({"pid": 10, "phase": "cli.command_work", "start_ms": 2.0, "end_ms": 41.0, "dur_ms": 39.0, "detail": "cmd=sync mode=local"}),
+        ])
+        agg = aggregate_trace(parse_trace_lines(lines), cli_pid=10)
+        self.assertEqual(agg["phases_ms"]["lens_projection_ms"], 25.0)
+        self.assertEqual(agg["phases_ms"]["lens_materialization_ms"], 12.0)
+        self.assertEqual(agg["counters"]["lens_project_ops"], 2)
+        self.assertEqual(agg["counters"]["lens_materialize_ops"], 3)
+
+        trial_with_lens = make_trial()
+        trial_with_lens["phases_ms"]["lens_projection_ms"] = 25.0
+        trial_with_lens["phases_ms"]["lens_materialization_ms"] = 12.0
+        trial_without_lens = make_trial()
+        bundle = {
+            "version": 1,
+            "minimum_latency_samples": 100,
+            "reference_latency": False,
+            "environment": {"git_commit": "abc1234", "platform": "Linux", "cpu": "Test", "ram_gib": 64, "compiler": "rustc 1.101.0"},
+            "fixtures": {
+                "rs0": {
+                    "metadata": {"files": 400},
+                    "results": {
+                        "status": {"absent": {"trials": [trial_without_lens]}},
+                        "sync": {"absent": {"trials": [trial_with_lens]}},
+                    },
+                }
+            },
+            "gaps": [],
+        }
+        validate_bundle(bundle)
+        md = render(bundle)
+        self.assertIn("| Persist | Lens Proj | Lens Mat |", md)
+        self.assertIn("| `sync` | absent | 2 | 3 | 30 | 0.5 | 12 | 1 | 8 | 2.5 | 25 | 12 |", md)
+        self.assertIn("| `status` | absent | 2 | 3 | 30 | 0.5 | 12 | 1 | 8 | 2.5 | — | — |", md)
+
     def test_committed_pre_change_baseline_matches_report(self):
         baseline_json = HERE / "pre-change-c57dd8f.json"
         baseline_md = HERE / "PRE-CHANGE-c57dd8f.md"

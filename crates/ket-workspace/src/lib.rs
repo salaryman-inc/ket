@@ -94,6 +94,7 @@ pub use workspace::{
     KetWorkspaceServer, LensBinding, LensCheckEditReport, LensCheckEditRequest, LensCheckOptions,
     LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState, LensFileConflicts,
     LensLandOptions, LensLandReport, LensLandStatus, LensLock, LensMaterializationMode,
+    LensProjectionMode,
     LensPatchOutcome, LensProjectionSnapshot, LensReadEntry, LensReadsLog, LensRecordReadReport,
     LensRegistry, LensRegistryEntry, LocalLensManifest, McpProfile, NodeChangeProvenance,
     ObservedUpstreamFrontier, PendingLensBatch, PendingLensSubmission, PersistedKetConfig,

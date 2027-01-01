@@ -127,3 +127,24 @@ To prevent accidental leakage through shared headers, `PartialSyncDisclosurePoli
 ### Membership vs. permission to apply
 
 A `MemberInclusionProof` proves historical membership and authorship only; it never authorizes applying a strict subset of a change set onto a live Track or Frontier. Applying a strict subset fails closed (`ATOMIC_LANDING_INCOMPLETE`) unless accompanied by explicit independent authorization (`ket-proposal-approve-v3:` with `approver != author` and distinct public key, or signed `ExcisionSyncRecord` + tombstones), verified causal dependency closure (`parents`, `readDeps`, `assumes`, and target nodes), and all-or-nothing atomic verification. Signed excision records and selective revert change sets (`ket.revertOf`) are preserved verbatim across replicas.
+
+### Reconciling diverged mixed v1/v2 histories
+
+Fast-forward pulls and ancestor pushes over mixed v1/v2 histories work automatically with `ket pull`, `ket push`, and `ket sync`. When local and remote mixed v1/v2 histories diverge, implicit `ket pull`, `ket sync`, and background KetKeep sync (`#416`) stop safely (`MIXED_HISTORY_DIVERGED`) without modifying local state.
+
+To reconcile diverged mixed v1/v2 histories explicitly, pass `--reconcile`:
+
+```sh
+ket pull ./project <remote> --reconcile
+ket sync --remote <remote> --reconcile
+```
+
+- **Preservation guarantees:** Explicit reconciliation keeps remote history intact as the prefix and re-chains each local diverged entry onto the verified remote tail without re-signing or mutating any `CausalPatch` or `ChangeSetEnvelope`. Original ML-DSA-87 author signatures, independent co-signatures, `changeSetId` commitments, causal dependencies (`parents`, `baseFrontier`, `assumes`, `readDeps`, intra-change-set order), and `atomic_all` multi-member groups are preserved verbatim.
+- **Live authorization and policy re-evaluation:** Before committing any reconciled entry, Ket re-verifies full mixed audit-log integrity (`verify_mixed_audit_log_integrity`), monotonic `FormatActivationRecord` ratchets, live actor/co-signer revocations (local and remote CRLs, plus full-actor excisions), referenced short-lived certificate validity/revocation/expiry, effective capability policies, merged track approval rules (`require_approval`), and information-flow constraints against the post-remote graph. KetKeep independently re-verifies every pushed entry on `POST /sync/push`.
+- **Fail-closed safety and zero history loss:** Reconciliation runs speculatively before mutating local state and fails closed with no partial commits and no history loss on:
+  - Semantic, structural, or causal conflicts (concurrent edits to the same node, duplicate additions, broken `assumes` in either direction, stale `readDeps` in either direction, broken `persistentInvariants`, or any conflicting member inside an `atomic_all` change set — atomic groups are never split).
+  - Authorization denials (`MIXED_RECONCILIATION_AUTHORIZATION_DENIED`) from revoked actors/co-signers, expired or revoked certificates, tightened capability policies, newly required track approvals without an independent co-signature, unknown target tracks, or info-flow violations.
+  - Missing or excised causal dependencies (`MIXED_RECONCILIATION_DEPENDENCY_ERROR`).
+  - Unsupported or conflicting protocol states: local diverged v1 entries after remote v2 format activation (`PROTOCOL_DOWNGRADE_FORBIDDEN`), conflicting `FormatActivationRecord`s (`CONFLICTING_FORMAT_ACTIVATION`), local diverged crypto-shredded entries (`MIXED_RECONCILIATION_UNSUPPORTED`), locally excised diverged entries, conflicting goals/releases, or colliding `patchId`/`changeSetId` with differing content.
+- **Retries and concurrent pushes:** `ket sync --remote <remote> --reconcile` retries automatically on transient remote contention or HTTP 409 CAS races by pulling the newly advanced remote head, re-chaining the unmodified local diverged entries onto the new tail, and pushing again. Interrupted staging or pushes leave local history intact so retries converge idempotently. Deterministic conflict, authorization, dependency, or downgrade failures are never retried.
+- **Per-user service (`KET_SERVICE_MODE=service`):** `ket sync --remote <remote>` and `ket sync --remote <remote> --reconcile` work over mixed v1/v2 histories through the warm per-user service without transferring private keys or falling back to standalone mode. The CLI keeps signing keys local, loads read-only mixed trust context from `.ket/`, verifies every re-chained mixed audit entry, `FormatActivationRecord`, and `ket-sync-v2:` manifest before signing `SyncHead`, and rejects unrequested mixed reconciliation or legacy `ReconciledPatch` re-signing. Standalone bridge commands (`ket pull`, `ket push`) continue to fail closed when `KET_SERVICE_MODE=service` is active.

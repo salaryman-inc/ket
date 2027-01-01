@@ -6,12 +6,17 @@
 //! pre-sync local workspace context (`#468`).
 
 use ket_core::CausalPatch;
+use ket_crypto::change_set::{
+    log_entry_v2_hash, parse_audit_log_object, verify_downgrade_guard, AuditLogEntry,
+    LogEntryV2Body, AUDIT_LOG_SCHEMA_VERSION_V2,
+};
 use ket_crypto::{
     canonical_cert_pop_payload, patch_digest_sha512, sign_patch, ActorKeyPair, LogEntry,
     PatchLogStore, ShortLivedCert,
 };
 use ket_daemon::remote::{
-    inventory_manifest_digest, log_entry_digest, ExcisionSyncRecord, ReconciledPatchSignContext,
+    audit_entry_digest, inventory_manifest_digest, log_entry_digest,
+    verify_format_activation_ratchet, ExcisionSyncRecord, ReconciledPatchSignContext,
     RemoteSyncTrustContext, SyncHeadSignContext, SyncInventory, VerifiedRemoteSnapshot,
 };
 use ket_daemon::{
@@ -64,18 +69,33 @@ struct SignerPolicy {
     remote_target: String,
     expected_remote_path_prefix: Option<String>,
     trust: RemoteSyncTrustContext,
+    reconcile_mixed_allowed: bool,
     expected_auth_header: String,
     expected_hosts: [String; 2],
     session: Mutex<SignerSessionState>,
 }
 
 impl RemoteSyncCallbackServer {
-    /// Start an ephemeral loopback HTTP signing server bound to `127.0.0.1:0`.
+    /// Start an ephemeral loopback HTTP signing server bound to `127.0.0.1:0` with
+    /// explicit mixed-history reconciliation disabled (fail-closed).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         key: ActorKeyPair,
         cert: Option<&ShortLivedCert>,
         remote_target: &str,
         trust: RemoteSyncTrustContext,
+    ) -> Result<Self, String> {
+        Self::start_with_reconcile(key, cert, remote_target, trust, false)
+    }
+
+    /// Start an ephemeral loopback HTTP signing server bound to `127.0.0.1:0` with an
+    /// explicit user authorization flag for mixed v1/v2 reconciliation (`--reconcile`).
+    pub(crate) fn start_with_reconcile(
+        key: ActorKeyPair,
+        cert: Option<&ShortLivedCert>,
+        remote_target: &str,
+        trust: RemoteSyncTrustContext,
+        reconcile_mixed_allowed: bool,
     ) -> Result<Self, String> {
         if key.private_key_b64.is_none() {
             return Err("Client-side remote sync signer requires a private key".into());
@@ -105,6 +125,7 @@ impl RemoteSyncCallbackServer {
             remote_target: remote_target.to_owned(),
             expected_remote_path_prefix,
             trust,
+            reconcile_mixed_allowed,
             expected_auth_header: format!("Bearer {token}"),
             expected_hosts: [
                 format!("127.0.0.1:{}", addr.port()),
@@ -561,6 +582,15 @@ fn resolve_diverged_patches_for_remote(
     session: &SignerSessionState,
     remote: &VerifiedRemoteSnapshot,
 ) -> Result<(usize, Vec<CausalPatch>), String> {
+    if policy.trust.is_mixed_v2()
+        || remote.inventory.version == 2
+        || remote.inventory.format_activation.is_some()
+    {
+        return Err(
+            "ReconciledPatch rejected: mixed v1/v2 reconciliation preserves original signatures without re-signing"
+                .into(),
+        );
+    }
     let prior_retry = session
         .reconciliations
         .values()
@@ -1004,6 +1034,302 @@ fn verify_reconciled_push_inventory(
     Ok(())
 }
 
+fn verify_previous_remote_tip_hash(
+    prev: &VerifiedRemoteSnapshot,
+    previous_remote_tip_entry: Option<&str>,
+) -> Result<String, String> {
+    let Some(expected_tip_digest) = prev.inventory.audit.last() else {
+        if previous_remote_tip_entry.is_some() {
+            return Err(
+                "SyncHead previousRemoteTipEntry must be omitted when previousRemote audit log is empty"
+                    .into(),
+            );
+        }
+        return Ok(PatchLogStore::genesis_hash());
+    };
+    let raw_tip = previous_remote_tip_entry.ok_or_else(|| {
+        "SyncHead mixed reconciliation requires canonical previousRemoteTipEntry to bind prev_hash to verified remote tip"
+            .to_string()
+    })?;
+    let tip_entry = parse_audit_log_object(raw_tip.as_bytes())?;
+    let expected_tip_index = prev.inventory.audit.len() - 1;
+    if tip_entry.index() != expected_tip_index {
+        return Err(format!(
+            "SyncHead previousRemoteTipEntry index {} does not match verified remote tip index {expected_tip_index}",
+            tip_entry.index()
+        ));
+    }
+    if !is_valid_sha512_hex(tip_entry.prev_hash()) {
+        return Err("SyncHead previousRemoteTipEntry has invalid prev_hash".into());
+    }
+    match &tip_entry {
+        AuditLogEntry::V1(v1) => {
+            let computed = PatchLogStore::compute_entry_hash(&v1.prev_hash, &v1.patch)?;
+            if v1.entry_hash != computed {
+                return Err("SyncHead previousRemoteTipEntry v1 entry_hash mismatch".into());
+            }
+        }
+        AuditLogEntry::V2(v2) => {
+            if v2.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                return Err(format!(
+                    "SyncHead previousRemoteTipEntry has invalid schemaVersion {}",
+                    v2.schema_version
+                ));
+            }
+            let body = LogEntryV2Body {
+                envelope: v2.envelope.clone(),
+                index: v2.index,
+                members: v2.members.clone(),
+            };
+            let computed = log_entry_v2_hash(&v2.prev_hash, &body).map_err(|e| e.to_string())?;
+            if v2.entry_hash != computed {
+                return Err("SyncHead previousRemoteTipEntry v2 entry_hash mismatch".into());
+            }
+        }
+        AuditLogEntry::V2Shredded(s) => {
+            if s.entry_hash.len() != 128
+                || !s
+                    .entry_hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(
+                    "SyncHead previousRemoteTipEntry has invalid shredded entry_hash".into(),
+                );
+            }
+        }
+    }
+    let computed_tip_digest = audit_entry_digest(&tip_entry)?;
+    if &computed_tip_digest != expected_tip_digest {
+        return Err(
+            "SyncHead previousRemoteTipEntry digest does not match verified previousRemote audit tip"
+                .into(),
+        );
+    }
+    Ok(tip_entry.entry_hash().to_string())
+}
+
+fn verify_reconciled_mixed_push_inventory(
+    policy: &SignerPolicy,
+    inventory: &SyncInventory,
+    prev: &VerifiedRemoteSnapshot,
+    reconciled_mixed_entries: &[String],
+    previous_remote_tip_entry: Option<&str>,
+    frontier_patch_ids: &BTreeSet<String>,
+) -> Result<(), String> {
+    if !policy.reconcile_mixed_allowed {
+        return Err(
+            "MIXED_HISTORY_DIVERGED: SyncHead mixed reconciliation rejected because --reconcile was not authorized by the user"
+                .into(),
+        );
+    }
+    if inventory.version != 2 {
+        return Err(
+            "PROTOCOL_DOWNGRADE_FORBIDDEN: mixed reconciled SyncHead must use protocol version 2"
+                .into(),
+        );
+    }
+
+    let common_prefix_len = policy
+        .trust
+        .local_audit_hashes
+        .iter()
+        .zip(prev.inventory.audit.iter())
+        .take_while(|(local_h, remote_h)| local_h == remote_h)
+        .count();
+    if common_prefix_len >= policy.trust.local_mixed_audit_entries.len() {
+        return Err(
+            "SyncHead mixed reconciliation rejected: local workspace has no diverged entries relative to previousRemote"
+                .into(),
+        );
+    }
+    let has_remote_advance = prev.inventory.audit.len() > common_prefix_len
+        || prev.inventory.excision_epoch > policy.trust.local_excision_epoch();
+    if !has_remote_advance {
+        return Err(
+            "SyncHead mixed reconciliation rejected: previousRemote does not diverge from local history"
+                .into(),
+        );
+    }
+    if let Some(ref act) = inventory.format_activation {
+        if prev.inventory.format_activation.as_ref() != Some(act)
+            && (act.payload.activation_log_index as usize) > common_prefix_len
+        {
+            return Err(
+                "CONFLICTING_FORMAT_ACTIVATION: local FormatActivationRecord is anchored after divergence"
+                    .into(),
+            );
+        }
+    }
+
+    let expected_diverged = &policy.trust.local_mixed_audit_entries[common_prefix_len..];
+    if reconciled_mixed_entries.len() != expected_diverged.len() {
+        return Err(format!(
+            "SyncHead reconciledMixedEntries length ({}) does not match trusted local diverged entry count ({})",
+            reconciled_mixed_entries.len(),
+            expected_diverged.len()
+        ));
+    }
+
+    let mut expected_audit = prev.inventory.audit.clone();
+    let mut expected_prev_hash = verify_previous_remote_tip_hash(prev, previous_remote_tip_entry)?;
+    for (idx, (raw_json, orig_entry)) in reconciled_mixed_entries
+        .iter()
+        .zip(expected_diverged.iter())
+        .enumerate()
+    {
+        for pid in orig_entry.patch_ids() {
+            if policy.trust.local_excised_patch_ids.contains(&pid) {
+                return Err(format!(
+                    "MIXED_RECONCILIATION_UNSUPPORTED: cannot reconcile locally excised diverged patch '{pid}'"
+                ));
+            }
+        }
+        let rechained = parse_audit_log_object(raw_json.as_bytes())?;
+        let expected_index = prev.inventory.audit.len() + idx;
+        if rechained.index() != expected_index {
+            return Err(format!(
+                "SyncHead reconciled mixed entry index {} does not match expected index {expected_index}",
+                rechained.index()
+            ));
+        }
+        if !is_valid_sha512_hex(rechained.prev_hash()) {
+            return Err("SyncHead reconciled mixed entry has invalid prev_hash".into());
+        }
+        if rechained.prev_hash() != expected_prev_hash {
+            return Err(if idx == 0 {
+                "SyncHead first reconciled mixed entry prev_hash does not match verified previousRemote tip entry_hash"
+                    .into()
+            } else {
+                "SyncHead reconciled mixed entries have broken hash chain".into()
+            });
+        }
+        if let Some(ref act) = inventory.format_activation {
+            verify_downgrade_guard(
+                act.payload.activation_log_index,
+                act.payload.min_write_protocol_version,
+                expected_index as u64,
+                rechained.protocol_version(),
+            )
+            .map_err(|e| format!("PROTOCOL_DOWNGRADE_FORBIDDEN: {e}"))?;
+        }
+
+        match (&rechained, orig_entry) {
+            (AuditLogEntry::V1(r), AuditLogEntry::V1(o)) => {
+                if r.patch != o.patch {
+                    return Err(
+                        "SyncHead reconciled mixed v1 entry mutates original local patch or signature"
+                            .into(),
+                    );
+                }
+                let computed = PatchLogStore::compute_entry_hash(&r.prev_hash, &r.patch)?;
+                if r.entry_hash != computed {
+                    return Err("SyncHead reconciled mixed v1 entry hash mismatch".into());
+                }
+            }
+            (AuditLogEntry::V2(r), AuditLogEntry::V2(o)) => {
+                if r.schema_version != AUDIT_LOG_SCHEMA_VERSION_V2 {
+                    return Err(format!(
+                        "SyncHead reconciled mixed v2 entry has invalid schemaVersion {}",
+                        r.schema_version
+                    ));
+                }
+                if r.envelope != o.envelope || r.members != o.members {
+                    return Err(
+                        "SyncHead reconciled mixed v2 entry mutates original ChangeSetEnvelope, signatures, or atomic members"
+                            .into(),
+                    );
+                }
+                let body = LogEntryV2Body {
+                    envelope: r.envelope.clone(),
+                    index: r.index,
+                    members: r.members.clone(),
+                };
+                let computed = log_entry_v2_hash(&r.prev_hash, &body).map_err(|e| e.to_string())?;
+                if r.entry_hash != computed {
+                    return Err("SyncHead reconciled mixed v2 entry hash mismatch".into());
+                }
+            }
+            (AuditLogEntry::V2Shredded(_), _) | (_, AuditLogEntry::V2Shredded(_)) => {
+                return Err(
+                    "MIXED_RECONCILIATION_UNSUPPORTED: cannot reconcile crypto-shredded diverged entry"
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "SyncHead reconciled mixed entry protocol version disagrees with original local diverged entry"
+                        .into(),
+                );
+            }
+        }
+
+        expected_prev_hash = rechained.entry_hash().to_string();
+        expected_audit.push(audit_entry_digest(&rechained)?);
+    }
+
+    if inventory.audit != expected_audit {
+        return Err(
+            "SyncHead audit log does not match verified remote history plus preserved mixed reconciled entries"
+                .into(),
+        );
+    }
+    if inventory.excision_epoch != prev.inventory.excision_epoch
+        || inventory.excision_records != prev.inventory.excision_records
+    {
+        return Err(
+            "SyncHead excision state disagrees with verified remote history after mixed reconciliation"
+                .into(),
+        );
+    }
+
+    let prev_frontier_len = frontier_max_index(&prev.inventory.frontier_tips);
+    let inv_frontier_len = frontier_max_index(&inventory.frontier_tips);
+    if inv_frontier_len != prev_frontier_len + expected_diverged.len() {
+        return Err(format!(
+            "SyncHead frontier_tips count ({inv_frontier_len}) does not match expected remote ({prev_frontier_len}) + reconciled ({}) atomic entries",
+            expected_diverged.len()
+        ));
+    }
+    for idx in 1..=prev_frontier_len {
+        let fid = format!("F{idx}");
+        if inventory.frontier_tips.get(&fid) != prev.inventory.frontier_tips.get(&fid) {
+            return Err(format!(
+                "SyncHead frontier_tips modifies verified remote frontier '{fid}'"
+            ));
+        }
+    }
+    for (offset, orig_entry) in expected_diverged.iter().enumerate() {
+        let fid = format!("F{}", prev_frontier_len + 1 + offset);
+        let expected_tips = orig_entry.patch_ids();
+        if inventory.frontier_tips.get(&fid) != Some(&expected_tips) {
+            return Err(format!(
+                "SyncHead frontier_tips '{fid}' does not preserve atomic member group for reconciled entry {offset}"
+            ));
+        }
+    }
+
+    validate_merged_goals(inventory, &policy.trust.local_goals, &prev.inventory.goals)?;
+    let expected_releases =
+        ket_daemon::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
+    if inventory.releases != expected_releases {
+        return Err("SyncHead releases do not match deterministic local/remote merge".into());
+    }
+    for (track, heads) in &inventory.track_heads {
+        if !heads.iter().all(|pid| frontier_patch_ids.contains(pid)) {
+            return Err(format!(
+                "SyncHead track_heads for '{track}' references unknown patch ID"
+            ));
+        }
+    }
+    if inventory.latest == inventory.genesis {
+        return Err(
+            "SyncHead latest checkpoint cannot equal genesis after mixed reconciliation".into(),
+        );
+    }
+    Ok(())
+}
+
 fn sign_sync_head_request(
     policy: &SignerPolicy,
     ctx: SyncHeadSignContext,
@@ -1022,6 +1348,23 @@ fn sign_sync_head_request(
         return Err(
             "PROTOCOL_DOWNGRADE_FORBIDDEN: v1 SyncHead inventory cannot carry FormatActivationRecord"
                 .into(),
+        );
+    }
+    verify_format_activation_ratchet(
+        policy.trust.local_protocol_version_opt(),
+        policy.trust.local_format_activation.as_ref(),
+        inventory.version,
+        inventory.format_activation.as_ref(),
+    )?;
+    if !ctx.reconciled_entries.is_empty() && !ctx.reconciled_mixed_entries.is_empty() {
+        return Err(
+            "SyncHead cannot carry both legacy v1 reconciledEntries and reconciledMixedEntries"
+                .into(),
+        );
+    }
+    if ctx.reconciled_mixed_entries.is_empty() && ctx.previous_remote_tip_entry.is_some() {
+        return Err(
+            "SyncHead previousRemoteTipEntry is only valid with reconciledMixedEntries".into(),
         );
     }
     let computed_manifest = inventory_manifest_digest(inventory)?;
@@ -1057,6 +1400,34 @@ fn sign_sync_head_request(
         policy
             .trust
             .verify_remote_snapshot(&policy.remote_target, prev)?;
+        verify_format_activation_ratchet(
+            Some(prev.inventory.version),
+            prev.inventory.format_activation.as_ref(),
+            inventory.version,
+            inventory.format_activation.as_ref(),
+        )?;
+        let expected_activation = match (
+            policy.trust.local_format_activation.as_ref(),
+            prev.inventory.format_activation.as_ref(),
+        ) {
+            (Some(local_act), Some(remote_act)) => {
+                if local_act != remote_act {
+                    return Err(
+                        "CONFLICTING_FORMAT_ACTIVATION: local and remote have conflicting FormatActivationRecords"
+                            .into(),
+                    );
+                }
+                Some(remote_act)
+            }
+            (Some(act), None) | (None, Some(act)) => Some(act),
+            (None, None) => None,
+        };
+        if inventory.format_activation.as_ref() != expected_activation {
+            return Err(
+                "SyncHead inventory FormatActivationRecord does not match verified local/remote state"
+                    .into(),
+            );
+        }
         if !inventory.audit.starts_with(&prev.inventory.audit) {
             return Err("SyncHead inventory would rewrite verified remote audit history".into());
         }
@@ -1084,6 +1455,17 @@ fn sign_sync_head_request(
                     .into(),
             );
         }
+        if inventory.format_activation != policy.trust.local_format_activation {
+            return Err(
+                "SyncHead inventory FormatActivationRecord does not match trusted local workspace"
+                    .into(),
+            );
+        }
+    } else if inventory.format_activation != policy.trust.local_format_activation {
+        return Err(
+            "SyncHead inventory FormatActivationRecord does not match trusted local workspace"
+                .into(),
+        );
     }
 
     for (plugin_id, digest) in &inventory.required_plugins {
@@ -1124,7 +1506,25 @@ fn sign_sync_head_request(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    if !ctx.reconciled_entries.is_empty() {
+    if !ctx.reconciled_mixed_entries.is_empty() {
+        let prev = ctx.previous_remote.as_deref().ok_or_else(|| {
+            "SyncHead reconciledMixedEntries require verified previousRemote snapshot".to_string()
+        })?;
+        verify_reconciled_mixed_push_inventory(
+            policy,
+            inventory,
+            prev,
+            &ctx.reconciled_mixed_entries,
+            ctx.previous_remote_tip_entry.as_deref(),
+            &frontier_patch_ids,
+        )?;
+    } else if !ctx.reconciled_entries.is_empty() {
+        if policy.trust.is_mixed_v2() || inventory.version == 2 {
+            return Err(
+                "SyncHead legacy v1 reconciledEntries are forbidden on mixed v1/v2 histories"
+                    .into(),
+            );
+        }
         let prev = ctx.previous_remote.as_deref().ok_or_else(|| {
             "SyncHead reconciledEntries require verified previousRemote snapshot".to_string()
         })?;
@@ -1154,6 +1554,12 @@ fn sign_sync_head_request(
             .trust
             .verify_latest_checkpoint_digest(&inventory.latest)?;
     } else if let Some(ref prev) = ctx.previous_remote {
+        if policy.trust.is_mixed_v2() && prev.inventory.version < 2 {
+            return Err(
+                "PROTOCOL_DOWNGRADE_FORBIDDEN: cannot fast-forward mixed v1/v2 workspace onto v1 remote"
+                    .into(),
+            );
+        }
         if inventory.audit != prev.inventory.audit {
             return Err(
                 "SyncHead audit log matches neither trusted local history nor verified remote fast-forward"
@@ -1473,8 +1879,13 @@ mod tests {
                 revoked_cert_ids: Vec::new(),
                 signed_crls: Vec::new(),
                 default_landing_track: "main".to_string(),
-                local_audit_entries: local_entries,
+                local_audit_entries: local_entries.clone(),
+                local_mixed_audit_entries: local_entries
+                    .into_iter()
+                    .map(AuditLogEntry::V1)
+                    .collect(),
                 local_audit_hashes: local_hashes,
+                local_format_activation: None,
                 local_frontier_tips,
                 local_track_heads,
                 local_excised_patch_ids: BTreeSet::new(),
@@ -1663,6 +2074,8 @@ mod tests {
                     inventory: Box::new(valid_inv.clone()),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             })
             .unwrap();
@@ -1678,6 +2091,8 @@ mod tests {
                     inventory: Box::new(valid_inv.clone()),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             })
             .unwrap();
@@ -1711,6 +2126,8 @@ mod tests {
                     inventory: Box::new(valid_inv.clone()),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -1728,6 +2145,8 @@ mod tests {
                     inventory: Box::new(wrong_genesis_inv),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -1745,6 +2164,8 @@ mod tests {
                     inventory: Box::new(wrong_latest_inv),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -1762,6 +2183,8 @@ mod tests {
                     inventory: Box::new(extra_audit_inv),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -1782,6 +2205,8 @@ mod tests {
                     inventory: Box::new(untrusted_key_inv),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -1796,6 +2221,8 @@ mod tests {
                     inventory: Box::new(valid_inv),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         );
@@ -2064,6 +2491,8 @@ mod tests {
                         inventory: Box::new(forged_inv),
                         previous_remote: Some(Box::new(remote_snapshot.clone())),
                         reconciled_entries: vec![forged_entry],
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 },
             )
@@ -2080,6 +2509,8 @@ mod tests {
                     inventory: Box::new(reconciled_inv),
                     previous_remote: Some(Box::new(remote_snapshot)),
                     reconciled_entries: vec![reconciled_entry],
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         )
@@ -2214,6 +2645,8 @@ mod tests {
                     inventory: Box::new(push_r2_inv),
                     previous_remote: Some(Box::new(remote_r2)),
                     reconciled_entries: vec![entry_r2_rebased],
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         )
@@ -2294,6 +2727,8 @@ mod tests {
                         inventory: Box::new(pure_inv),
                         previous_remote: None,
                         reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 },
             )
@@ -2379,6 +2814,8 @@ mod tests {
                         inventory: Box::new(partial_inv),
                         previous_remote: Some(Box::new(remote_snapshot)),
                         reconciled_entries: vec![entry_1],
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 },
             )
@@ -2431,6 +2868,8 @@ mod tests {
                     inventory: Box::new(smuggled_inv),
                     previous_remote: Some(Box::new(remote_snapshot.clone())),
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         )
@@ -2450,6 +2889,8 @@ mod tests {
                     inventory: Box::new(untrusted_plugin_inv),
                     previous_remote: Some(Box::new(remote_snapshot.clone())),
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         )
@@ -2464,6 +2905,8 @@ mod tests {
                     inventory: Box::new(ff_inv),
                     previous_remote: Some(Box::new(remote_snapshot)),
                     reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
                 }),
             },
         )
@@ -2517,5 +2960,1011 @@ mod tests {
                 "expected disallowed route {method} {path}"
             );
         }
+    }
+
+    struct MixedTestFixture {
+        base: TestFixture,
+        activation: ket_crypto::change_set::FormatActivationRecord,
+        entry_local_v2: ket_crypto::change_set::LogEntryV2,
+        entry_remote_v2: ket_crypto::change_set::LogEntryV2,
+        trust_v2: RemoteSyncTrustContext,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_signed_v2_entry(
+        index: usize,
+        prev_hash: &str,
+        author: &ActorKeyPair,
+        cosigner: Option<&ActorKeyPair>,
+        workspace_id: &str,
+        genesis_root: &str,
+        base_frontier: &str,
+        parents: Vec<String>,
+        members: Vec<ket_crypto::change_set::MemberPatchPayload>,
+    ) -> ket_crypto::change_set::LogEntryV2 {
+        use ket_crypto::change_set::{
+            cosign_change_set, sign_change_set, ApplicationConstraints, AuthorizationContext,
+            ChangeSetBuildParams, LogEntryV2, RepositoryBinding,
+        };
+        let any_cosign = members.iter().any(|m| m.co_signed) || cosigner.is_some();
+        let params = ChangeSetBuildParams {
+            application_constraints: ApplicationConstraints::atomic_default(any_cosign),
+            author: author.actor_id.clone(),
+            authorization_context: AuthorizationContext {
+                cert_digest_sha256: None,
+                cert_id: None,
+                policy_context_digest_sha512: None,
+                solve_mode: "immediate".to_string(),
+                target_track: "main".to_string(),
+            },
+            base_frontier: base_frontier.to_string(),
+            goal_id: None,
+            intent: format!("v2 change set at {index}"),
+            metadata: BTreeMap::new(),
+            parents,
+            principal: Some(Principal {
+                actor_id: author.actor_id.clone(),
+                actor_type: ActorType::Human,
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            repository: RepositoryBinding {
+                genesis_merkle_root_sha512: genesis_root.to_string(),
+                workspace_id: workspace_id.to_string(),
+            },
+        };
+        let mut signed = sign_change_set(author, &params, members).unwrap();
+        if let Some(co) = cosigner {
+            let cs = cosign_change_set(co, &signed.envelope, None, &["track_landing"]).unwrap();
+            signed.envelope.cosignatures.push(cs);
+        }
+        let body = LogEntryV2Body {
+            envelope: signed.envelope.clone(),
+            index,
+            members: signed.members.clone(),
+        };
+        let entry_hash = log_entry_v2_hash(prev_hash, &body).unwrap();
+        LogEntryV2 {
+            schema_version: AUDIT_LOG_SCHEMA_VERSION_V2,
+            index,
+            prev_hash: prev_hash.to_string(),
+            envelope: signed.envelope,
+            members: signed.members,
+            entry_hash,
+        }
+    }
+
+    fn make_v2_member(
+        patch_id: &str,
+        author: &str,
+        base_frontier: &str,
+        parents: Vec<String>,
+        node_id: &str,
+        body: &str,
+        co_signed: bool,
+    ) -> ket_crypto::change_set::MemberPatchPayload {
+        ket_crypto::change_set::MemberPatchPayload {
+            assumes: Vec::new(),
+            author: author.to_string(),
+            base_frontier: base_frontier.to_string(),
+            co_signed,
+            goal_id: None,
+            intent: format!("member {patch_id}"),
+            metadata: BTreeMap::new(),
+            mutates: vec![GraphOp::MutateBody {
+                node_id: node_id.to_string(),
+                new_body: body.to_string(),
+                new_edges: Vec::new(),
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            parents,
+            patch_id: patch_id.to_string(),
+            principal: Some(Principal {
+                actor_id: author.to_string(),
+                actor_type: ActorType::Human,
+                delegated_by: "ket-operator".to_string(),
+                session_id: None,
+            }),
+            protocol_version: ket_crypto::change_set::PROTOCOL_VERSION,
+            read_deps: Vec::new(),
+            removed_witnesses: Vec::new(),
+            witnesses: Vec::new(),
+        }
+    }
+
+    fn rechain_v2(
+        orig: &ket_crypto::change_set::LogEntryV2,
+        new_index: usize,
+        new_prev_hash: &str,
+    ) -> ket_crypto::change_set::LogEntryV2 {
+        let body = LogEntryV2Body {
+            envelope: orig.envelope.clone(),
+            index: new_index,
+            members: orig.members.clone(),
+        };
+        let entry_hash = log_entry_v2_hash(new_prev_hash, &body).unwrap();
+        ket_crypto::change_set::LogEntryV2 {
+            schema_version: orig.schema_version,
+            index: new_index,
+            prev_hash: new_prev_hash.to_string(),
+            envelope: orig.envelope.clone(),
+            members: orig.members.clone(),
+            entry_hash,
+        }
+    }
+
+    impl MixedTestFixture {
+        fn build() -> Self {
+            let base = TestFixture::build();
+            let activation = ket_crypto::change_set::sign_format_activation(
+                &base.alice_key,
+                ket_crypto::change_set::FormatActivationPayload {
+                    activation_log_index: 1,
+                    authorized_by: base.alice_key.actor_id.clone(),
+                    min_write_protocol_version:
+                        ket_crypto::change_set::MIN_WRITE_PROTOCOL_VERSION_V2,
+                    prev_tip_hash_sha512: base.entry_common.entry_hash.clone(),
+                    protocol_version: ket_crypto::change_set::PROTOCOL_VERSION,
+                    repository_workspace_id: base.workspace_id.clone(),
+                    timestamp: unix_now(),
+                },
+            )
+            .unwrap();
+
+            let entry_local_v2 = make_signed_v2_entry(
+                1,
+                &base.entry_common.entry_hash,
+                &base.alice_key,
+                Some(&base.ci_key),
+                &base.workspace_id,
+                &base.genesis_cp.merkle_root_hex,
+                "F1",
+                vec!["p_1_alice".to_string()],
+                vec![
+                    make_v2_member(
+                        "p_v2_alice_0",
+                        "alice",
+                        "F1",
+                        vec!["p_1_alice".to_string()],
+                        "n_local_a",
+                        "def local_a(): return 10",
+                        false,
+                    ),
+                    make_v2_member(
+                        "p_v2_alice_1",
+                        "alice",
+                        "F1",
+                        vec!["p_v2_alice_0".to_string()],
+                        "n_local_b",
+                        "def local_b(): return 11",
+                        true,
+                    ),
+                ],
+            );
+
+            let entry_remote_v2 = make_signed_v2_entry(
+                1,
+                &base.entry_common.entry_hash,
+                &base.bob_key,
+                None,
+                &base.workspace_id,
+                &base.genesis_cp.merkle_root_hex,
+                "F1",
+                vec!["p_1_alice".to_string()],
+                vec![make_v2_member(
+                    "p_v2_bob_0",
+                    "bob",
+                    "F1",
+                    vec!["p_1_alice".to_string()],
+                    "n_remote_a",
+                    "def remote_a(): return 20",
+                    false,
+                )],
+            );
+
+            let mixed_local = vec![
+                AuditLogEntry::V1(base.entry_common.clone()),
+                AuditLogEntry::V2(entry_local_v2.clone()),
+            ];
+            let local_hashes = mixed_local
+                .iter()
+                .map(|e| audit_entry_digest(e).unwrap())
+                .collect::<Vec<_>>();
+            let mut local_frontier_tips = BTreeMap::new();
+            local_frontier_tips.insert("F1".to_string(), vec!["p_1_alice".to_string()]);
+            local_frontier_tips.insert(
+                "F2".to_string(),
+                vec!["p_v2_alice_0".to_string(), "p_v2_alice_1".to_string()],
+            );
+            let mut local_track_heads = BTreeMap::new();
+            local_track_heads.insert(
+                "main".to_string(),
+                vec![
+                    "p_1_alice".to_string(),
+                    "p_v2_alice_0".to_string(),
+                    "p_v2_alice_1".to_string(),
+                ],
+            );
+
+            let mut trust_v2 = base.trust.clone();
+            trust_v2.local_audit_entries.clear();
+            trust_v2.local_mixed_audit_entries = mixed_local;
+            trust_v2.local_audit_hashes = local_hashes;
+            trust_v2.local_format_activation = Some(activation.clone());
+            trust_v2.local_frontier_tips = local_frontier_tips;
+            trust_v2.local_track_heads = local_track_heads;
+
+            Self {
+                base,
+                activation,
+                entry_local_v2,
+                entry_remote_v2,
+                trust_v2,
+            }
+        }
+
+        fn pure_push_v2_inventory(&self) -> SyncInventory {
+            let mut public_keys = BTreeMap::new();
+            public_keys.insert(
+                "alice".to_string(),
+                self.base.alice_key.public_key_b64.clone(),
+            );
+            public_keys.insert(
+                "ci-bot".to_string(),
+                self.base.ci_key.public_key_b64.clone(),
+            );
+            SyncInventory {
+                goals: BTreeMap::new(),
+                releases: BTreeMap::new(),
+                version: 2,
+                genesis: self.base.genesis_digest.clone(),
+                latest: self.base.latest_digest.clone(),
+                audit: self.trust_v2.local_audit_hashes.clone(),
+                frontier_tips: self.trust_v2.local_frontier_tips.clone(),
+                public_keys,
+                certs: vec![self.base.ci_cert.clone()],
+                excision_epoch: 0,
+                excision_records: Vec::new(),
+                tracks: Some(TracksConfig::default()),
+                track_heads: self.trust_v2.local_track_heads.clone(),
+                required_plugins: BTreeMap::new(),
+                opaque_path_hashes: BTreeSet::new(),
+                format_activation: Some(self.activation.clone()),
+            }
+        }
+
+        fn diverged_remote_v2_snapshot(&self) -> VerifiedRemoteSnapshot {
+            let mut public_keys = BTreeMap::new();
+            public_keys.insert(
+                "alice".to_string(),
+                self.base.alice_key.public_key_b64.clone(),
+            );
+            public_keys.insert(
+                "bob".to_string(),
+                self.base.bob_key.public_key_b64.clone(),
+            );
+            let mut frontier_tips = BTreeMap::new();
+            frontier_tips.insert("F1".to_string(), vec!["p_1_alice".to_string()]);
+            frontier_tips.insert("F2".to_string(), vec!["p_v2_bob_0".to_string()]);
+            let mut track_heads = BTreeMap::new();
+            track_heads.insert(
+                "main".to_string(),
+                vec!["p_1_alice".to_string(), "p_v2_bob_0".to_string()],
+            );
+            let inventory = SyncInventory {
+                goals: BTreeMap::new(),
+                releases: BTreeMap::new(),
+                version: 2,
+                genesis: self.base.genesis_digest.clone(),
+                latest: "3".repeat(96),
+                audit: vec![
+                    audit_entry_digest(&AuditLogEntry::V1(self.base.entry_common.clone())).unwrap(),
+                    audit_entry_digest(&AuditLogEntry::V2(self.entry_remote_v2.clone())).unwrap(),
+                ],
+                frontier_tips,
+                public_keys,
+                certs: Vec::new(),
+                excision_epoch: 0,
+                excision_records: Vec::new(),
+                tracks: Some(TracksConfig::default()),
+                track_heads,
+                required_plugins: BTreeMap::new(),
+                opaque_path_hashes: BTreeSet::new(),
+                format_activation: Some(self.activation.clone()),
+            };
+            let manifest = inventory_manifest_digest(&inventory).unwrap();
+            let payload = ket_daemon::remote::sync_head_signing_payload(2, &manifest).unwrap();
+            let signature = self.base.bob_key.sign_bytes(&payload).unwrap();
+            VerifiedRemoteSnapshot {
+                head: SyncHead {
+                    manifest,
+                    signer: self.base.bob_key.actor_id.clone(),
+                    signature,
+                },
+                inventory,
+                crl: None,
+            }
+        }
+    }
+
+    #[test]
+    fn callback_server_signs_pure_mixed_v2_push_and_rejects_downgrade_or_forged_activation() {
+        let fx = MixedTestFixture::build();
+        let server = RemoteSyncCallbackServer::start(
+            fx.base.ci_key.clone(),
+            Some(&fx.base.ci_cert),
+            "http://127.0.0.1:4180/v1/repos/acme/app",
+            fx.trust_v2.clone(),
+        )
+        .unwrap();
+        let desc = server.descriptor();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+
+        let valid_v2_inv = fx.pure_push_v2_inventory();
+        let valid_v2_manifest = inventory_manifest_digest(&valid_v2_inv).unwrap();
+        let ok = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: valid_v2_manifest.clone(),
+                    inventory: Box::new(valid_v2_inv.clone()),
+                    previous_remote: None,
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
+                }),
+            },
+        )
+        .unwrap();
+        let expected_payload =
+            ket_daemon::remote::sync_head_signing_payload(2, &valid_v2_manifest).unwrap();
+        assert!(fx.base.ci_key.verify_bytes(&expected_payload, &ok.signature));
+
+        let mut v1_ancestor_public_keys = BTreeMap::new();
+        v1_ancestor_public_keys.insert(
+            "alice".to_string(),
+            fx.base.alice_key.public_key_b64.clone(),
+        );
+        let mut v1_ancestor_frontiers = BTreeMap::new();
+        v1_ancestor_frontiers.insert("F1".to_string(), vec!["p_1_alice".to_string()]);
+        let mut v1_ancestor_tracks = BTreeMap::new();
+        v1_ancestor_tracks.insert("main".to_string(), vec!["p_1_alice".to_string()]);
+        let v1_ancestor_inv = SyncInventory {
+            goals: BTreeMap::new(),
+            releases: BTreeMap::new(),
+            version: 1,
+            genesis: fx.base.genesis_digest.clone(),
+            latest: "2".repeat(96),
+            audit: vec![log_entry_digest(&fx.base.entry_common).unwrap()],
+            frontier_tips: v1_ancestor_frontiers,
+            public_keys: v1_ancestor_public_keys,
+            certs: Vec::new(),
+            excision_epoch: 0,
+            excision_records: Vec::new(),
+            tracks: Some(TracksConfig::default()),
+            track_heads: v1_ancestor_tracks,
+            required_plugins: BTreeMap::new(),
+            opaque_path_hashes: BTreeSet::new(),
+            format_activation: None,
+        };
+        let v1_ancestor_manifest = inventory_manifest_digest(&v1_ancestor_inv).unwrap();
+        let v1_ancestor_sig = fx
+            .base
+            .alice_key
+            .sign_bytes(format!("ket-sync-v1:{v1_ancestor_manifest}").as_bytes())
+            .unwrap();
+        let v1_ancestor_snap = VerifiedRemoteSnapshot {
+            head: SyncHead {
+                manifest: v1_ancestor_manifest,
+                signer: fx.base.alice_key.actor_id.clone(),
+                signature: v1_ancestor_sig,
+            },
+            inventory: v1_ancestor_inv,
+            crl: None,
+        };
+        let upgrade_ok = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: valid_v2_manifest,
+                    inventory: Box::new(valid_v2_inv.clone()),
+                    previous_remote: Some(Box::new(v1_ancestor_snap)),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
+                }),
+            },
+        )
+        .unwrap();
+        assert!(fx
+            .base
+            .ci_key
+            .verify_bytes(&expected_payload, &upgrade_ok.signature));
+
+        let mut downgraded_inv = valid_v2_inv.clone();
+        downgraded_inv.version = 1;
+        downgraded_inv.format_activation = None;
+        let downgraded_manifest = inventory_manifest_digest(&downgraded_inv).unwrap();
+        let downgrade_err = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: downgraded_manifest,
+                    inventory: Box::new(downgraded_inv),
+                    previous_remote: None,
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            downgrade_err.contains("PROTOCOL_DOWNGRADE_FORBIDDEN"),
+            "unexpected downgrade error: {downgrade_err}"
+        );
+
+        let mut dropped_activation_inv = valid_v2_inv;
+        dropped_activation_inv.format_activation = None;
+        let dropped_act_manifest = inventory_manifest_digest(&dropped_activation_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: dropped_act_manifest,
+                        inventory: Box::new(dropped_activation_inv),
+                        previous_remote: None,
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
+                    }),
+                },
+            )
+            .is_err(),
+            "dropping local FormatActivationRecord must be rejected"
+        );
+
+        let remote_v2 = fx.diverged_remote_v2_snapshot();
+        let rebased_err = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::ReconciledPatch {
+                context: Box::new(ReconciledPatchSignContext {
+                    patch: Box::new(
+                        fx.base
+                            .expected_rebased_patch("p_3_ci-bot", vec!["p_v2_bob_0".to_string()]),
+                    ),
+                    source_patch_id: "p_v2_alice_0".to_string(),
+                    remote: Box::new(remote_v2),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            rebased_err.contains("mixed v1/v2 reconciliation preserves original signatures"),
+            "ReconciledPatch must be denied on mixed v2 history: {rebased_err}"
+        );
+    }
+
+    #[test]
+    fn callback_server_verifies_explicit_mixed_reconciliation_cas_retry_and_denies_tampering() {
+        let fx = MixedTestFixture::build();
+        let remote_r1 = fx.diverged_remote_v2_snapshot();
+
+        let remote_r1_tip_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                fx.entry_remote_v2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rechained_r1 = rechain_v2(&fx.entry_local_v2, 2, &fx.entry_remote_v2.entry_hash);
+        let rechained_r1_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                rechained_r1.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut rec_inv = remote_r1.inventory.clone();
+        rec_inv.latest = "4".repeat(96);
+        rec_inv
+            .audit
+            .push(audit_entry_digest(&AuditLogEntry::V2(rechained_r1.clone())).unwrap());
+        rec_inv.frontier_tips.insert(
+            "F3".to_string(),
+            vec!["p_v2_alice_0".to_string(), "p_v2_alice_1".to_string()],
+        );
+        rec_inv
+            .track_heads
+            .get_mut("main")
+            .unwrap()
+            .extend(["p_v2_alice_0".to_string(), "p_v2_alice_1".to_string()]);
+        rec_inv.public_keys.insert(
+            "ci-bot".to_string(),
+            fx.base.ci_key.public_key_b64.clone(),
+        );
+        rec_inv.certs = vec![fx.base.ci_cert.clone()];
+        let rec_manifest = inventory_manifest_digest(&rec_inv).unwrap();
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+
+        let fail_closed_server = RemoteSyncCallbackServer::start(
+            fx.base.ci_key.clone(),
+            Some(&fx.base.ci_cert),
+            "http://127.0.0.1:4180/v1/repos/acme/app",
+            fx.trust_v2.clone(),
+        )
+        .unwrap();
+        let denied = send_sign(
+            &agent,
+            &fail_closed_server.descriptor(),
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: rec_manifest.clone(),
+                    inventory: Box::new(rec_inv.clone()),
+                    previous_remote: Some(Box::new(remote_r1.clone())),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![rechained_r1_json.clone()],
+                    previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            denied.contains("MIXED_HISTORY_DIVERGED"),
+            "mixed reconciliation without explicit user authorization must fail closed: {denied}"
+        );
+
+        let server = RemoteSyncCallbackServer::start_with_reconcile(
+            fx.base.ci_key.clone(),
+            Some(&fx.base.ci_cert),
+            "http://127.0.0.1:4180/v1/repos/acme/app",
+            fx.trust_v2.clone(),
+            true,
+        )
+        .unwrap();
+        let desc = server.descriptor();
+
+        let ok_r1 = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: rec_manifest.clone(),
+                    inventory: Box::new(rec_inv.clone()),
+                    previous_remote: Some(Box::new(remote_r1.clone())),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![rechained_r1_json.clone()],
+                    previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                }),
+            },
+        )
+        .unwrap();
+        let r1_payload = ket_daemon::remote::sync_head_signing_payload(2, &rec_manifest).unwrap();
+        assert!(fx.base.ci_key.verify_bytes(&r1_payload, &ok_r1.signature));
+
+        let entry_remote_2 = make_signed_v2_entry(
+            2,
+            &fx.entry_remote_v2.entry_hash,
+            &fx.base.bob_key,
+            None,
+            &fx.base.workspace_id,
+            &fx.base.genesis_cp.merkle_root_hex,
+            "F2",
+            vec!["p_v2_bob_0".to_string()],
+            vec![make_v2_member(
+                "p_v2_bob_1",
+                "bob",
+                "F2",
+                vec!["p_v2_bob_0".to_string()],
+                "n_remote_b",
+                "def remote_b(): return 21",
+                false,
+            )],
+        );
+        let mut r2_inv = remote_r1.inventory.clone();
+        r2_inv.latest = "5".repeat(96);
+        r2_inv
+            .audit
+            .push(audit_entry_digest(&AuditLogEntry::V2(entry_remote_2.clone())).unwrap());
+        r2_inv
+            .frontier_tips
+            .insert("F3".to_string(), vec!["p_v2_bob_1".to_string()]);
+        r2_inv
+            .track_heads
+            .get_mut("main")
+            .unwrap()
+            .push("p_v2_bob_1".to_string());
+        let r2_manifest = inventory_manifest_digest(&r2_inv).unwrap();
+        let r2_sig = fx
+            .base
+            .bob_key
+            .sign_bytes(&ket_daemon::remote::sync_head_signing_payload(2, &r2_manifest).unwrap())
+            .unwrap();
+        let remote_r2 = VerifiedRemoteSnapshot {
+            head: SyncHead {
+                manifest: r2_manifest,
+                signer: fx.base.bob_key.actor_id.clone(),
+                signature: r2_sig,
+            },
+            inventory: r2_inv,
+            crl: None,
+        };
+
+        let remote_r2_tip_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                entry_remote_2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rechained_r2 = rechain_v2(&fx.entry_local_v2, 3, &entry_remote_2.entry_hash);
+        let rechained_r2_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                rechained_r2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rec_r2_inv = remote_r2.inventory.clone();
+        rec_r2_inv.latest = "6".repeat(96);
+        rec_r2_inv
+            .audit
+            .push(audit_entry_digest(&AuditLogEntry::V2(rechained_r2)).unwrap());
+        rec_r2_inv.frontier_tips.insert(
+            "F4".to_string(),
+            vec!["p_v2_alice_0".to_string(), "p_v2_alice_1".to_string()],
+        );
+        rec_r2_inv
+            .track_heads
+            .get_mut("main")
+            .unwrap()
+            .extend(["p_v2_alice_0".to_string(), "p_v2_alice_1".to_string()]);
+        rec_r2_inv.public_keys.insert(
+            "ci-bot".to_string(),
+            fx.base.ci_key.public_key_b64.clone(),
+        );
+        rec_r2_inv.certs = vec![fx.base.ci_cert.clone()];
+        let rec_r2_manifest = inventory_manifest_digest(&rec_r2_inv).unwrap();
+
+        let stale_tip_on_r2 = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: rec_r2_manifest.clone(),
+                    inventory: Box::new(rec_r2_inv.clone()),
+                    previous_remote: Some(Box::new(remote_r2.clone())),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![rechained_r2_json.clone()],
+                    previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                }),
+            },
+        );
+        assert!(
+            stale_tip_on_r2.is_err(),
+            "stale R1 tip entry must be rejected during CAS retry against advanced R2"
+        );
+
+        let wrong_parent_on_r2 = rechain_v2(&fx.entry_local_v2, 3, &fx.entry_remote_v2.entry_hash);
+        let wrong_parent_on_r2_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                wrong_parent_on_r2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut wrong_parent_r2_inv = rec_r2_inv.clone();
+        *wrong_parent_r2_inv.audit.last_mut().unwrap() =
+            audit_entry_digest(&AuditLogEntry::V2(wrong_parent_on_r2)).unwrap();
+        let wrong_parent_r2_manifest = inventory_manifest_digest(&wrong_parent_r2_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: wrong_parent_r2_manifest,
+                        inventory: Box::new(wrong_parent_r2_inv),
+                        previous_remote: Some(Box::new(remote_r2.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![wrong_parent_on_r2_json],
+                        previous_remote_tip_entry: Some(remote_r2_tip_json.clone()),
+                    }),
+                },
+            )
+            .is_err(),
+            "re-chaining against stale R1 prev_hash on R2 with recomputed inventory must be rejected"
+        );
+
+        let ok_r2 = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: rec_r2_manifest.clone(),
+                    inventory: Box::new(rec_r2_inv),
+                    previous_remote: Some(Box::new(remote_r2)),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![rechained_r2_json],
+                    previous_remote_tip_entry: Some(remote_r2_tip_json),
+                }),
+            },
+        )
+        .unwrap();
+        let r2_payload = ket_daemon::remote::sync_head_signing_payload(2, &rec_r2_manifest).unwrap();
+        assert!(fx.base.ci_key.verify_bytes(&r2_payload, &ok_r2.signature));
+
+        let missing_tip_err = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: rec_manifest.clone(),
+                    inventory: Box::new(rec_inv.clone()),
+                    previous_remote: Some(Box::new(remote_r1.clone())),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![rechained_r1_json.clone()],
+                    previous_remote_tip_entry: None,
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            missing_tip_err.contains("previousRemoteTipEntry"),
+            "missing previousRemoteTipEntry on non-empty remote must be rejected: {missing_tip_err}"
+        );
+
+        let wrong_parent_entry = rechain_v2(&fx.entry_local_v2, 2, &"a".repeat(128));
+        let wrong_parent_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                wrong_parent_entry.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut wrong_parent_inv = rec_inv.clone();
+        *wrong_parent_inv.audit.last_mut().unwrap() =
+            audit_entry_digest(&AuditLogEntry::V2(wrong_parent_entry)).unwrap();
+        let wrong_parent_manifest = inventory_manifest_digest(&wrong_parent_inv).unwrap();
+        let wrong_parent_err = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: wrong_parent_manifest,
+                    inventory: Box::new(wrong_parent_inv),
+                    previous_remote: Some(Box::new(remote_r1.clone())),
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: vec![wrong_parent_json],
+                    previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                }),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            wrong_parent_err.contains("prev_hash"),
+            "wrong first prev_hash with recomputed inventory must be rejected: {wrong_parent_err}"
+        );
+
+        let wrong_index_tip_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V1(
+                fx.base.entry_common.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: rec_manifest.clone(),
+                        inventory: Box::new(rec_inv.clone()),
+                        previous_remote: Some(Box::new(remote_r1.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![rechained_r1_json.clone()],
+                        previous_remote_tip_entry: Some(wrong_index_tip_json),
+                    }),
+                },
+            )
+            .is_err(),
+            "earlier prefix entry supplied as previousRemoteTipEntry must be rejected"
+        );
+
+        let forged_tip_entry = rechain_v2(&fx.entry_local_v2, 1, &fx.base.entry_common.entry_hash);
+        let forged_tip_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                forged_tip_entry.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rechained_on_forged_tip = rechain_v2(&fx.entry_local_v2, 2, &forged_tip_entry.entry_hash);
+        let rechained_on_forged_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                rechained_on_forged_tip.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut forged_tip_inv = rec_inv.clone();
+        *forged_tip_inv.audit.last_mut().unwrap() =
+            audit_entry_digest(&AuditLogEntry::V2(rechained_on_forged_tip)).unwrap();
+        let forged_tip_manifest = inventory_manifest_digest(&forged_tip_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: forged_tip_manifest,
+                        inventory: Box::new(forged_tip_inv),
+                        previous_remote: Some(Box::new(remote_r1.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![rechained_on_forged_json],
+                        previous_remote_tip_entry: Some(forged_tip_json),
+                    }),
+                },
+            )
+            .is_err(),
+            "forged previousRemoteTipEntry matching index 1 but not verified remote digest must be rejected"
+        );
+
+        let pure_inv = fx.pure_push_v2_inventory();
+        let pure_manifest = inventory_manifest_digest(&pure_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: pure_manifest,
+                        inventory: Box::new(pure_inv),
+                        previous_remote: None,
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                    }),
+                },
+            )
+            .is_err(),
+            "extraneous previousRemoteTipEntry without reconciledMixedEntries must be rejected"
+        );
+
+        let mut split_atomic_inv = rec_inv.clone();
+        split_atomic_inv
+            .frontier_tips
+            .insert("F3".to_string(), vec!["p_v2_alice_0".to_string()]);
+        split_atomic_inv
+            .frontier_tips
+            .insert("F4".to_string(), vec!["p_v2_alice_1".to_string()]);
+        let split_manifest = inventory_manifest_digest(&split_atomic_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: split_manifest,
+                        inventory: Box::new(split_atomic_inv),
+                        previous_remote: Some(Box::new(remote_r1.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![rechained_r1_json.clone()],
+                        previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                    }),
+                },
+            )
+            .is_err(),
+            "splitting an atomic v2 group across separate frontiers must be rejected"
+        );
+
+        let mut tampered_v2 = rechained_r1.clone();
+        tampered_v2.members[0].intent = "tampered member intent".to_string();
+        let tampered_body = LogEntryV2Body {
+            envelope: tampered_v2.envelope.clone(),
+            index: tampered_v2.index,
+            members: tampered_v2.members.clone(),
+        };
+        tampered_v2.entry_hash =
+            log_entry_v2_hash(&tampered_v2.prev_hash, &tampered_body).unwrap();
+        let tampered_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                tampered_v2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut tampered_inv = rec_inv.clone();
+        *tampered_inv.audit.last_mut().unwrap() =
+            audit_entry_digest(&AuditLogEntry::V2(tampered_v2)).unwrap();
+        let tampered_manifest = inventory_manifest_digest(&tampered_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: tampered_manifest,
+                        inventory: Box::new(tampered_inv),
+                        previous_remote: Some(Box::new(remote_r1.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![tampered_json],
+                        previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                    }),
+                },
+            )
+            .is_err(),
+            "tampering with a preserved v2 member must be rejected"
+        );
+
+        let mut bad_hash_v2 = rechained_r1;
+        bad_hash_v2.entry_hash = "0".repeat(128);
+        let bad_hash_json = String::from_utf8(
+            ket_crypto::change_set::encode_audit_log_object(&AuditLogEntry::V2(
+                bad_hash_v2.clone(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut bad_hash_inv = rec_inv.clone();
+        *bad_hash_inv.audit.last_mut().unwrap() =
+            audit_entry_digest(&AuditLogEntry::V2(bad_hash_v2)).unwrap();
+        let bad_hash_manifest = inventory_manifest_digest(&bad_hash_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: bad_hash_manifest,
+                        inventory: Box::new(bad_hash_inv),
+                        previous_remote: Some(Box::new(remote_r1.clone())),
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: vec![bad_hash_json],
+                        previous_remote_tip_entry: Some(remote_r1_tip_json.clone()),
+                    }),
+                },
+            )
+            .is_err(),
+            "broken v2 entry_hash chain must be rejected"
+        );
+
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: rec_manifest,
+                        inventory: Box::new(rec_inv),
+                        previous_remote: Some(Box::new(remote_r1)),
+                        reconciled_entries: vec![fx.base.entry_local_diverged],
+                        reconciled_mixed_entries: vec![rechained_r1_json],
+                        previous_remote_tip_entry: Some(remote_r1_tip_json),
+                    }),
+                },
+            )
+            .is_err(),
+            "combining legacy v1 reconciledEntries with reconciledMixedEntries must be rejected"
+        );
     }
 }
