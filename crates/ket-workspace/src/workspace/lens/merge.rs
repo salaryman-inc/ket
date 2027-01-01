@@ -502,7 +502,7 @@ pub(super) fn three_way(
 #[cfg(test)]
 mod source_pack_tests {
     use super::*;
-    use crate::workspace::lens::LocalLensManifest;
+    use crate::workspace::lens::{LensProjectionMode, LocalLensManifest};
     use ket_core::SemanticNode;
 
     fn make_node(id: &str, name: &str, body: &str) -> SemanticNode {
@@ -532,6 +532,7 @@ mod source_pack_tests {
         base_declarations.insert("src/m.rs".to_owned(), decls);
         LocalLensManifest {
             base_frontier: "F0".to_owned(),
+            projection_mode: LensProjectionMode::Preserved,
             file_hashes: BTreeMap::new(),
             file_stats: BTreeMap::new(),
             stats_recorded_at: None,

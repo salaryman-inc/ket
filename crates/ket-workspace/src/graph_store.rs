@@ -1452,6 +1452,9 @@ impl FileBackedGraphStore {
         }
         let mut node: SemanticNode = serde_json::from_slice(slice)
             .map_err(|e| format!("Corrupt packed node {node_id}: {e}"))?;
+        if node.id != node_id {
+            return Err(format!("Packed node ID mismatch for {node_id}"));
+        }
         node.compact();
         let node = hydrate_legacy_binary_asset(&self.store_root, node)?;
         let elapsed_us = t0.elapsed().as_micros() as u64;
@@ -5915,6 +5918,16 @@ mod tests {
 
         let mut v4_edited = v4_graph.clone();
         let first_id = "rs_fn_pkg__sub_00__service_handler_00";
+        {
+            let (store, _) = FileBackedGraphStore::open(
+                store_root, &pack_path, &pack_id, &merkle_root_hex,
+            ).unwrap();
+            let record = store.find_node_record(first_id).unwrap().unwrap();
+            let other_id = "rs_fn_pkg__sub_00__service_handler_01";
+            let error = store.hydrate_node_from_loc(other_id, record.loc).unwrap_err();
+            assert!(error.contains("Packed node ID mismatch"));
+            assert_eq!(store.get_arc(other_id).unwrap().unwrap().id, other_id);
+        }
         let mut updated = v4_graph.get_node_arc(first_id).unwrap().as_ref().clone();
         updated.body = "pub fn handler_00() -> i32 { 999 }".to_string();
         v4_edited.upsert_node(updated.clone());
