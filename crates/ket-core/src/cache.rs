@@ -950,6 +950,8 @@ pub struct WorkspaceCachePoolSummary {
     pub total_reclaim_evictions: u64,
     pub total_pressure_bypasses: u64,
     pub total_backpressure_events: u64,
+    #[serde(default)]
+    pub retained_overhead_bytes: u64,
     pub pressure_score: f64,
     pub pressure_level: CachePressureLevel,
 }
@@ -1701,6 +1703,11 @@ where
         self.entries.len()
     }
 
+    /// Return total hits recorded by this cache.
+    pub const fn hits_count(&self) -> u64 {
+        self.hits
+    }
+
     /// Return total reloads of previously evicted entries.
     pub const fn reloads(&self) -> u64 {
         self.reloads
@@ -1794,6 +1801,7 @@ where
         for pair in deferred_pinned {
             self.order.insert(pair);
         }
+        self.shrink_entries_if_sparse();
         before.saturating_sub(self.cur_bytes)
     }
 
@@ -1926,6 +1934,7 @@ where
         }
         self.order.clear();
         self.cur_bytes = 0;
+        self.shrink_entries_if_sparse();
         if had_entries {
             self.invalidations = self.invalidations.saturating_add(1);
         }
@@ -2072,6 +2081,15 @@ where
         }
         for pair in remaining_pinned {
             self.order.insert(pair);
+        }
+        self.shrink_entries_if_sparse();
+    }
+
+    fn shrink_entries_if_sparse(&mut self) {
+        let len = self.entries.len();
+        if self.entries.capacity() > len.saturating_mul(4).saturating_add(256) {
+            self.entries
+                .shrink_to(len.saturating_mul(2).saturating_add(64));
         }
     }
 }

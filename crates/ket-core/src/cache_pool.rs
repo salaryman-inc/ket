@@ -33,8 +33,8 @@ use crate::cache::{
 use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const DECAY_WINDOW_OPS: u64 = 64;
@@ -42,6 +42,24 @@ const DECAY_FACTOR: f64 = 0.75;
 const COLD_PHASE_TICKS: u64 = 32;
 const BORROW_UTILITY_HYSTERESIS: f64 = 1.25;
 const DEFAULT_BACKPRESSURE_WAIT_MS: u64 = 2;
+const RSS_FEEDBACK_MIN_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn read_process_rss_bytes() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn read_process_rss_bytes() -> Option<usize> {
+    None
+}
 
 static NEXT_CACHE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -278,6 +296,8 @@ struct PoolState {
     external_cap_bytes: Option<usize>,
     effective_total_bytes: usize,
     free_pool_bytes: usize,
+    baseline_rss_bytes: Option<usize>,
+    retained_overhead_bytes: usize,
     backpressure_wait: Duration,
     last_decay_tick: u64,
     slots: [SlotPoolState; CacheSlotId::COUNT],
@@ -294,6 +314,8 @@ impl PoolState {
             external_cap_bytes: None,
             effective_total_bytes: config.budgets.total_memory_budget_bytes(),
             free_pool_bytes: 0,
+            baseline_rss_bytes: read_process_rss_bytes(),
+            retained_overhead_bytes: 0,
             backpressure_wait: Duration::from_millis(DEFAULT_BACKPRESSURE_WAIT_MS),
             last_decay_tick: 0,
             slots: std::array::from_fn(|_| SlotPoolState::default()),
@@ -303,6 +325,7 @@ impl PoolState {
     }
 
     fn recompute_baselines_and_reset_limits(&mut self) {
+        self.retained_overhead_bytes = 0;
         self.configured_total_bytes = self.budgets.total_memory_budget_bytes();
         self.effective_total_bytes = self
             .configured_total_bytes
@@ -415,6 +438,13 @@ impl PoolState {
             .fold(0usize, usize::saturating_add)
     }
 
+    fn total_pinned_evicted_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(SlotPoolState::total_pinned_evicted_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
+
     fn total_borrowed_bytes(&self) -> usize {
         self.slots
             .iter()
@@ -436,7 +466,11 @@ impl PoolState {
             return 0;
         }
         let max_limit = self.slots[borrower.index()]
-            .max_allowed_limit(self.effective_total_bytes, self.mode);
+            .max_allowed_limit(
+                self.effective_total_bytes
+                    .saturating_sub(self.retained_overhead_bytes),
+                self.mode,
+            );
         let cur_limit = self.slots[borrower.index()].effective_limit;
         let max_gain = max_limit.saturating_sub(cur_limit).min(target_growth);
         if max_gain == 0 {
@@ -444,8 +478,11 @@ impl PoolState {
         }
 
         let mut gained = 0usize;
-        if self.free_pool_bytes > 0 {
-            let take = self.free_pool_bytes.min(max_gain);
+        let usable_free = self
+            .free_pool_bytes
+            .saturating_sub(self.retained_overhead_bytes);
+        if usable_free > 0 {
+            let take = usable_free.min(max_gain);
             self.free_pool_bytes = self.free_pool_bytes.saturating_sub(take);
             self.slots[borrower.index()].effective_limit =
                 self.slots[borrower.index()].effective_limit.saturating_add(take);
@@ -569,6 +606,7 @@ pub struct WorkspaceCachePool {
     state: Mutex<PoolState>,
     cv: Condvar,
     global_access_tick: AtomicU64,
+    rss_sample_ops: AtomicU64,
     slot_hits: [AtomicU64; CacheSlotId::COUNT],
     slot_last_access_tick: [AtomicU64; CacheSlotId::COUNT],
 }
@@ -593,6 +631,7 @@ impl WorkspaceCachePool {
             state: Mutex::new(PoolState::new(&config)),
             cv: Condvar::new(),
             global_access_tick: AtomicU64::new(1),
+            rss_sample_ops: AtomicU64::new(0),
             slot_hits: std::array::from_fn(|_| AtomicU64::new(0)),
             slot_last_access_tick: std::array::from_fn(|_| AtomicU64::new(0)),
         })
@@ -673,11 +712,164 @@ impl WorkspaceCachePool {
             .backpressure_wait = wait;
     }
 
+    /// Calibrate the process RSS baseline after initial workspace open completes.
+    ///
+    /// Subtracts already-resident cache bytes from current process RSS so subsequent
+    /// fragmentation checks only measure incremental retained memory beyond the workspace baseline.
+    pub fn calibrate_baseline_rss(&self) {
+        if let Some(rss) = read_process_rss_bytes() {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let live = state
+                .total_resident_bytes()
+                .saturating_add(state.total_pinned_evicted_bytes());
+            state.baseline_rss_bytes = Some(rss.saturating_sub(live));
+            state.retained_overhead_bytes = 0;
+        }
+    }
+
     /// Record a cache hit using lock-free atomics without acquiring `L_pool`.
     pub fn record_hit_fast(&self, slot: CacheSlotId) {
-        let tick = self.global_access_tick.fetch_add(1, Ordering::Relaxed);
-        self.slot_hits[slot.index()].fetch_add(1, Ordering::Relaxed);
+        self.record_hits_batch(slot, 1);
+    }
+
+    /// Record a batch of `count` cache hits using lock-free atomics without acquiring `L_pool`.
+    pub fn record_hits_batch(&self, slot: CacheSlotId, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let tick = self.global_access_tick.fetch_add(count, Ordering::Relaxed);
+        self.slot_hits[slot.index()].fetch_add(count, Ordering::Relaxed);
         self.slot_last_access_tick[slot.index()].store(tick, Ordering::Relaxed);
+    }
+
+    fn enforce_retained_overhead_if_needed(&self, sampled_rss: usize) {
+        let shrink_plan: Vec<(CacheSlotId, u64, Weak<dyn PoolEvictor>, usize)> = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.mode != WorkspaceCacheMode::Adaptive
+                || state.external_cap_bytes.is_some()
+                || state.effective_total_bytes < RSS_FEEDBACK_MIN_BUDGET_BYTES
+            {
+                state.retained_overhead_bytes = 0;
+                return;
+            }
+            let live = state
+                .total_resident_bytes()
+                .saturating_add(state.total_pinned_evicted_bytes());
+            if live == 0 {
+                state.baseline_rss_bytes = Some(sampled_rss);
+                state.retained_overhead_bytes = 0;
+                return;
+            }
+            let baseline = *state.baseline_rss_bytes.get_or_insert(sampled_rss);
+            let rss_growth = sampled_rss.saturating_sub(baseline);
+            if rss_growth > state.effective_total_bytes && rss_growth > live {
+                let unattributed = rss_growth.saturating_sub(live);
+                let target_reserve = unattributed.min(state.effective_total_bytes / 2);
+                state.retained_overhead_bytes = target_reserve;
+            } else if rss_growth <= state.effective_total_bytes {
+                state.retained_overhead_bytes /= 2;
+            }
+
+            if state.free_pool_bytes >= state.retained_overhead_bytes {
+                return;
+            }
+
+            let mut need = state
+                .retained_overhead_bytes
+                .saturating_sub(state.free_pool_bytes);
+            let mut absorbed_slack = 0usize;
+            for s in &mut state.slots {
+                if need == 0 {
+                    break;
+                }
+                let slack = s.unused_slack_bytes();
+                let take = slack.min(need);
+                if take > 0 {
+                    s.effective_limit = s.effective_limit.saturating_sub(take);
+                    absorbed_slack = absorbed_slack.saturating_add(take);
+                    need = need.saturating_sub(take);
+                }
+            }
+            state.free_pool_bytes = state.free_pool_bytes.saturating_add(absorbed_slack);
+            if need == 0 {
+                return;
+            }
+
+            let mut ranked: Vec<(bool, usize, CacheSlotId)> = CacheSlotId::ALL
+                .into_iter()
+                .filter(|&slot| state.slots[slot.index()].evictable_unpinned_bytes() > 0)
+                .map(|slot| {
+                    let s = &state.slots[slot.index()];
+                    (
+                        s.effective_limit > s.baseline_budget,
+                        s.total_resident_bytes(),
+                        slot,
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+            let mut plan = Vec::new();
+            for (_, _, slot) in ranked {
+                if need == 0 {
+                    break;
+                }
+                let s = &state.slots[slot.index()];
+                for (&inst_id, inst) in &s.instances {
+                    if need == 0 {
+                        break;
+                    }
+                    let evictable = inst
+                        .usage
+                        .resident_bytes
+                        .saturating_sub(inst.usage.pinned_resident_bytes);
+                    if evictable == 0 {
+                        continue;
+                    }
+                    let take = evictable.min(need);
+                    let target = inst.usage.resident_bytes.saturating_sub(take);
+                    plan.push((slot, inst_id, Weak::clone(&inst.evictor), target));
+                    need = need.saturating_sub(take);
+                }
+            }
+            plan
+        };
+
+        if shrink_plan.is_empty() {
+            return;
+        }
+        let mut updates = Vec::with_capacity(shrink_plan.len());
+        for (slot, inst_id, weak, target) in shrink_plan {
+            if let Some(evictor) = weak.upgrade() {
+                let (freed, usage) = evictor.evict_unpinned_for_pool(target);
+                updates.push((slot, inst_id, freed, usage));
+            }
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (slot, inst_id, freed, usage) in updates {
+            let s = &mut state.slots[slot.index()];
+            if let Some(inst) = s.instances.get_mut(&inst_id) {
+                inst.usage = usage;
+            }
+            if freed > 0 {
+                s.reclaim_evictions = s.reclaim_evictions.saturating_add(1);
+                let shrink_limit = freed.min(s.unused_slack_bytes());
+                if shrink_limit > 0 {
+                    s.effective_limit = s.effective_limit.saturating_sub(shrink_limit);
+                    state.free_pool_bytes = state.free_pool_bytes.saturating_add(shrink_limit);
+                }
+            }
+        }
+        self.cv.notify_all();
     }
 
     fn sync_atomic_activity(&self, state: &mut PoolState) -> [u64; CacheSlotId::COUNT] {
@@ -1137,6 +1329,13 @@ impl WorkspaceCachePool {
         let tick = self.global_access_tick.fetch_add(1, Ordering::Relaxed);
         self.slot_last_access_tick[slot.index()].store(tick, Ordering::Relaxed);
 
+        let sample_op = self.rss_sample_ops.fetch_add(1, Ordering::Relaxed);
+        if sample_op.trailing_zeros() >= 6 {
+            if let Some(rss) = read_process_rss_bytes() {
+                self.enforce_retained_overhead_if_needed(rss);
+            }
+        }
+
         let reclaim_plan: Vec<(CacheSlotId, u64, Weak<dyn PoolEvictor>, usize)> = {
             let mut state = self
                 .state
@@ -1146,6 +1345,7 @@ impl WorkspaceCachePool {
             let last_ticks = self.sync_atomic_activity(&mut state);
 
             let pool_budget = state.effective_total_bytes;
+            let usable_pool_budget = pool_budget.saturating_sub(state.retained_overhead_bytes);
             {
                 let s = &mut state.slots[slot.index()];
                 s.recent_misses += 1.0;
@@ -1153,11 +1353,11 @@ impl WorkspaceCachePool {
                 s.recent_reload_us += elapsed_us as f64;
             }
 
-            let slot_max = state.slots[slot.index()].max_allowed_limit(pool_budget, state.mode);
+            let slot_max = state.slots[slot.index()].max_allowed_limit(usable_pool_budget, state.mode);
             let single_entry_dominance = state.mode == WorkspaceCacheMode::Adaptive
                 && state.slots[slot.index()].hard_limit.is_none()
                 && cost > state.slots[slot.index()].baseline_budget
-                && cost > pool_budget / 2;
+                && cost > usable_pool_budget / 2;
             if pool_budget == 0 || slot_max == 0 || cost > slot_max || single_entry_dominance {
                 return AdmissionDecision::OversizedBypass;
             }
@@ -1541,6 +1741,7 @@ impl WorkspaceCachePool {
             total_reclaim_evictions,
             total_pressure_bypasses,
             total_backpressure_events,
+            retained_overhead_bytes: state.retained_overhead_bytes as u64,
             pressure_score,
             pressure_level,
         }
@@ -1607,6 +1808,8 @@ pub struct SharedBoundedCache<K, T> {
     slot: CacheSlotId,
     instance_id: u64,
     inner: Arc<Mutex<BoundedArcLru<K, T>>>,
+    fast_pool: OnceLock<Arc<WorkspaceCachePool>>,
+    pool_rebound: AtomicBool,
     pool: Mutex<Option<Arc<WorkspaceCachePool>>>,
 }
 
@@ -1621,6 +1824,8 @@ where
             slot,
             instance_id: next_instance_id(),
             inner: Arc::new(Mutex::new(BoundedArcLru::new(initial_max_bytes))),
+            fast_pool: OnceLock::new(),
+            pool_rebound: AtomicBool::new(false),
             pool: Mutex::new(None),
         }
     }
@@ -1631,10 +1836,26 @@ where
     }
 
     fn pool_clone(&self) -> Option<Arc<WorkspaceCachePool>> {
+        if !self.pool_rebound.load(Ordering::Acquire) {
+            return self.fast_pool.get().cloned();
+        }
         self.pool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    #[inline]
+    fn record_pool_hits_batch(&self, count: u64) {
+        if !self.pool_rebound.load(Ordering::Acquire) {
+            if let Some(pool) = self.fast_pool.get() {
+                pool.record_hits_batch(self.slot, count);
+            }
+            return;
+        }
+        if let Some(pool) = self.pool_clone() {
+            pool.record_hits_batch(self.slot, count);
+        }
     }
 
     /// Attach or rebind this cache to a workspace's [`WorkspaceCachePool`].
@@ -1649,6 +1870,9 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let same = guard.as_ref().is_some_and(|p| Arc::ptr_eq(p, pool));
             if !same {
+                if self.fast_pool.set(Arc::clone(pool)).is_err() {
+                    self.pool_rebound.store(true, Ordering::Release);
+                }
                 *guard = Some(Arc::clone(pool));
             }
             same
@@ -1709,20 +1933,30 @@ where
         }
     }
 
-    /// Lookup `key`, updating LRU recency and lock-free pool hit counters on hit.
+    /// Lookup `key`, updating LRU recency with zero pool coordination on warm hit fast paths.
     pub fn get(&self, key: &K) -> Option<Arc<T>> {
-        let pool = self.pool_clone();
-        let hit = {
+        let (hit, flush_delta) = {
             let mut cache = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.get(key)
+            let hit = cache.get(key);
+            let delta = if hit.is_some() {
+                let total = cache.hits_count();
+                if total <= 8 {
+                    1
+                } else if total.trailing_zeros() >= 5 {
+                    32
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (hit, delta)
         };
-        if hit.is_some() {
-            if let Some(p) = pool {
-                p.record_hit_fast(self.slot);
-            }
+        if flush_delta > 0 {
+            self.record_pool_hits_batch(flush_delta);
         }
         hit
     }
@@ -2305,6 +2539,45 @@ mod tests {
         assert!(
             summary.total_resident_bytes <= total as u64,
             "aggregate resident bytes must never exceed shared pool budget: {summary:?}"
+        );
+    }
+
+    #[test]
+    fn warm_hit_fast_path_batches_hits_and_retained_overhead_bounds_residency() {
+        let total = 32 * 1024 * 1024;
+        let pool = WorkspaceCachePool::from_budgets_with_mode(
+            WorkspaceCacheBudgets::from_total_memory_bytes(total),
+            WorkspaceCacheMode::Adaptive,
+        );
+        let docs: SharedBoundedCache<usize, Vec<u8>> =
+            SharedBoundedCache::new(CacheSlotId::SearchDocBlocks, 64 * 1024);
+        docs.attach_pool(&pool);
+
+        for key in 0..6usize {
+            let res = docs.reserve_in_flight(4 * 1024 * 1024);
+            let entry = Arc::new(vec![(key & 0xff) as u8; 4 * 1024 * 1024]);
+            docs.record_miss_and_insert(key, entry, 4 * 1024 * 1024, 4 * 1024 * 1024, 500, res);
+        }
+        for _ in 0..64 {
+            assert!(docs.get(&0).is_some());
+        }
+        let snap = docs.snapshot("search_doc_blocks", 1);
+        assert_eq!(snap.hits, 64);
+
+        {
+            let mut st = pool.state.lock().unwrap();
+            st.baseline_rss_bytes = Some(100 * 1024 * 1024);
+        }
+        pool.enforce_retained_overhead_if_needed(144 * 1024 * 1024);
+        let summary = pool.summary();
+        assert!(
+            summary.retained_overhead_bytes > 0,
+            "excess RSS above live bytes must record retained overhead: {summary:?}"
+        );
+        assert!(
+            summary.total_resident_bytes.saturating_add(summary.retained_overhead_bytes)
+                <= summary.effective_budget_bytes,
+            "resident + retained overhead must stay within effective pool budget: {summary:?}"
         );
     }
 }

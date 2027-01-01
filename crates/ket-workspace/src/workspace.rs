@@ -3394,6 +3394,7 @@ impl KetWorkspaceServer {
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
         server.resolve_legacy_tentative_records()?;
+        server.cache_pool.calibrate_baseline_rss();
         Ok(server)
     }
 
@@ -4169,6 +4170,7 @@ impl KetWorkspaceServer {
             );
         }
 
+        server.cache_pool.calibrate_baseline_rss();
         Ok(server)
     }
 

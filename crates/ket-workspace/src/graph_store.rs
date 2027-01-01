@@ -889,20 +889,22 @@ impl FileBackedGraphStore {
         }
         let mut interner = ScopedNodeInterner::for_block();
         let mut entries = Vec::with_capacity(count.min(4096));
-        let mut approx_bytes = 64usize;
         for loc in locs {
             let meta = read_node_meta_interned(&mut r, &mut interner)?;
-            approx_bytes = approx_bytes.saturating_add(meta.approx_heap_bytes());
             entries.push(NodeMetaRecord {
                 loc,
                 meta: Arc::new(meta),
             });
         }
-        approx_bytes = approx_bytes
-            .saturating_add(entries.capacity() * std::mem::size_of::<NodeMetaRecord>());
         drop(interner);
         if r.remaining() != 0 {
             return Err("Trailing bytes in node_meta block".into());
+        }
+        let mut approx_bytes = 64usize
+            .saturating_add(entries.capacity() * std::mem::size_of::<NodeMetaRecord>())
+            .saturating_add(32);
+        for rec in &entries {
+            approx_bytes = approx_bytes.saturating_add(rec.meta.approx_heap_bytes());
         }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(entries);
@@ -1131,7 +1133,11 @@ impl FileBackedGraphStore {
         self.telemetry
             .body_payload_bytes
             .fetch_add(node.body.len() as u64, Ordering::Relaxed);
-        let approx_cost = node.approx_heap_bytes();
+        let key_chunk = node_id.len().saturating_add(8).max(24).next_multiple_of(16);
+        let approx_cost = node
+            .approx_heap_bytes()
+            .saturating_add(key_chunk.saturating_mul(2))
+            .saturating_add(160);
         let key = node_id.to_owned();
         let arc = Arc::new(node);
         self.node_cache.record_miss_and_insert(

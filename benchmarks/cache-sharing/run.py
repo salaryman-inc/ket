@@ -712,6 +712,72 @@ def run_pooled_service_comparison(
                 svc.wait()
 
 
+def summarize_repeats(runs: list[dict]) -> dict:
+    p50s = [r["large_module_selective"]["warm_p50_ms"] for r in runs]
+    p95s = [r["large_module_selective"]["warm_p95_ms"] for r in runs]
+    fe_p50s = [r["file_exact"]["warm_p50_ms"] for r in runs]
+    fe_p95s = [r["file_exact"]["warm_p95_ms"] for r in runs]
+    peak_rss = [r["memory"]["peak_rss_mib"] for r in runs]
+    peak_pss = [
+        r["memory"]["peak_pss_mib"]
+        for r in runs
+        if r["memory"].get("peak_pss_mib") is not None
+    ]
+    reloads = [r["final_attribution"]["totalReloads"] for r in runs]
+    reload_us = [r["final_attribution"]["totalReloadUs"] for r in runs]
+    return {
+        "count": len(runs),
+        "large_module_warm_p50_ms": {
+            "median": round(statistics.median(p50s), 3),
+            "min": round(min(p50s), 3),
+            "max": round(max(p50s), 3),
+            "values": p50s,
+        },
+        "large_module_warm_p95_ms": {
+            "median": round(statistics.median(p95s), 3),
+            "min": round(min(p95s), 3),
+            "max": round(max(p95s), 3),
+            "values": p95s,
+        },
+        "file_exact_warm_p50_ms": {
+            "median": round(statistics.median(fe_p50s), 3),
+            "min": round(min(fe_p50s), 3),
+            "max": round(max(fe_p50s), 3),
+        },
+        "file_exact_warm_p95_ms": {
+            "median": round(statistics.median(fe_p95s), 3),
+            "min": round(min(fe_p95s), 3),
+            "max": round(max(fe_p95s), 3),
+        },
+        "peak_rss_mib": {
+            "median": round(statistics.median(peak_rss), 2),
+            "min": round(min(peak_rss), 2),
+            "max": round(max(peak_rss), 2),
+            "values": peak_rss,
+        },
+        "peak_pss_mib": (
+            {
+                "median": round(statistics.median(peak_pss), 2),
+                "min": round(min(peak_pss), 2),
+                "max": round(max(peak_pss), 2),
+                "values": peak_pss,
+            }
+            if peak_pss
+            else None
+        ),
+        "total_reloads": {
+            "median": int(round(statistics.median(reloads))),
+            "min": min(reloads),
+            "max": max(reloads),
+        },
+        "total_reload_us": {
+            "median": int(round(statistics.median(reload_us))),
+            "min": min(reload_us),
+            "max": max(reload_us),
+        },
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Static vs Adaptive Workspace Cache Benchmark (#381)")
     ap.add_argument("--ket-bin", required=True, type=Path)
@@ -722,12 +788,14 @@ def main():
     ap.add_argument("--budgets", default=",".join(DEFAULT_BUDGETS))
     ap.add_argument("--samples", type=int, default=30)
     ap.add_argument("--read-samples", type=int, default=24)
+    ap.add_argument("--repeats", type=int, default=1)
     ap.add_argument("--pooled-aggregate-caps", default=None)
     ap.add_argument("--pooled-samples", type=int, default=20)
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
     budgets = [b.strip() for b in args.budgets.split(",") if b.strip()]
+    repeats = max(1, args.repeats)
     targets = []
     if args.rust_src:
         targets.append(
@@ -761,6 +829,7 @@ def main():
         },
         "ket_bin": str(args.ket_bin.resolve()),
         "budgets": budgets,
+        "repeats": repeats,
         "standalone": {},
         "pooled": {},
     }
@@ -769,31 +838,46 @@ def main():
         name = t["name"]
         report["standalone"][name] = {}
         for b in budgets:
-            static_res = run_standalone_workload(
-                args.ket_bin,
-                t["src"],
-                t["store"] if t["store"] != t["src"] else None,
-                t["probe"],
-                b,
-                "static",
-                args.samples,
-                args.read_samples,
-            )
-            adaptive_res = run_standalone_workload(
-                args.ket_bin,
-                t["src"],
-                t["store"] if t["store"] != t["src"] else None,
-                t["probe"],
-                b,
-                "adaptive",
-                args.samples,
-                args.read_samples,
-            )
-            report["standalone"][name][b] = {
+            static_runs = []
+            adaptive_runs = []
+            for rep in range(repeats):
+                order = ("static", "adaptive") if rep % 2 == 0 else ("adaptive", "static")
+                for mode in order:
+                    res = run_standalone_workload(
+                        args.ket_bin,
+                        t["src"],
+                        t["store"] if t["store"] != t["src"] else None,
+                        t["probe"],
+                        b,
+                        mode,
+                        args.samples,
+                        args.read_samples,
+                    )
+                    if mode == "static":
+                        static_runs.append(res)
+                    else:
+                        adaptive_runs.append(res)
+            static_res = sorted(
+                static_runs, key=lambda r: r["large_module_selective"]["warm_p50_ms"]
+            )[len(static_runs) // 2]
+            adaptive_res = sorted(
+                adaptive_runs, key=lambda r: r["large_module_selective"]["warm_p50_ms"]
+            )[len(adaptive_runs) // 2]
+            entry = {
                 "static": static_res,
                 "adaptive": adaptive_res,
                 "comparison": compare_static_vs_adaptive(static_res, adaptive_res),
             }
+            if repeats > 1:
+                entry["repeats"] = {
+                    "static": summarize_repeats(static_runs),
+                    "adaptive": summarize_repeats(adaptive_runs),
+                    "all_parity_ok": all(
+                        compare_static_vs_adaptive(s_r, a_r)["parity_ok"]
+                        for s_r, a_r in zip(static_runs, adaptive_runs)
+                    ),
+                }
+            report["standalone"][name][b] = entry
 
     if args.pooled_aggregate_caps and len(targets) >= 1:
         caps = [c.strip() for c in args.pooled_aggregate_caps.split(",") if c.strip()]

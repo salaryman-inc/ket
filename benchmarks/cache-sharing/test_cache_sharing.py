@@ -47,6 +47,35 @@ class CacheSharingHarnessTests(unittest.TestCase):
         self.assertFalse(cmp_bad["parity_ok"])
         self.assertEqual(len(cmp_bad["parity_mismatches"]), 1)
 
+    def test_summarize_repeats_computes_median_and_range(self):
+        runs = [
+            {
+                "large_module_selective": {"warm_p50_ms": 3.0, "warm_p95_ms": 3.5},
+                "file_exact": {"warm_p50_ms": 0.21, "warm_p95_ms": 0.27},
+                "memory": {"peak_rss_mib": 180.0, "peak_pss_mib": 177.0},
+                "final_attribution": {"totalReloads": 100, "totalReloadUs": 10000},
+            },
+            {
+                "large_module_selective": {"warm_p50_ms": 3.4, "warm_p95_ms": 4.1},
+                "file_exact": {"warm_p50_ms": 0.25, "warm_p95_ms": 0.31},
+                "memory": {"peak_rss_mib": 190.0, "peak_pss_mib": 187.0},
+                "final_attribution": {"totalReloads": 110, "totalReloadUs": 11000},
+            },
+            {
+                "large_module_selective": {"warm_p50_ms": 3.1, "warm_p95_ms": 3.7},
+                "file_exact": {"warm_p50_ms": 0.22, "warm_p95_ms": 0.29},
+                "memory": {"peak_rss_mib": 185.0, "peak_pss_mib": 182.0},
+                "final_attribution": {"totalReloads": 105, "totalReloadUs": 10500},
+            },
+        ]
+        summary = harness.summarize_repeats(runs)
+        self.assertEqual(summary["count"], 3)
+        self.assertEqual(summary["large_module_warm_p50_ms"]["median"], 3.1)
+        self.assertEqual(summary["large_module_warm_p95_ms"]["min"], 3.5)
+        self.assertEqual(summary["large_module_warm_p95_ms"]["max"], 4.1)
+        self.assertEqual(summary["peak_rss_mib"]["median"], 185.0)
+        self.assertEqual(summary["peak_pss_mib"]["median"], 182.0)
+
 
 if __name__ == "__main__":
     unittest.main()
