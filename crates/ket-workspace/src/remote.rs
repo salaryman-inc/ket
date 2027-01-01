@@ -4762,7 +4762,7 @@ fn pull_from_store_locked(
     );
 
     if is_diverged {
-        let common_tip_ids = ws.repo.tip_patch_ids_at(&common_frontier_id);
+        let common_tip_ids = ws.repo.causal_heads_at(&common_frontier_id);
         let mut rebased_id_map: BTreeMap<String, String> = BTreeMap::new();
         let mut blocked_local_ids: BTreeSet<String> = BTreeSet::new();
 
@@ -4806,7 +4806,7 @@ fn pull_from_store_locked(
 
             if commutes {
                 let current_frontier = ws.repo.frontier_id();
-                let current_tips = ws.repo.tip_patch_ids_at(&current_frontier);
+                let current_tips = ws.repo.causal_heads_at(&current_frontier);
                 let rebased = build_reconciled_patch(
                     ws,
                     &orig,
