@@ -1209,6 +1209,10 @@ pub(super) fn inspect_derived_indexes(root: &Path, repair: bool) -> Result<Deriv
         }
     }
 
+    let (_cs_valid, _cs_corrupt, cs_repaired) =
+        crate::change_set_index::inspect_and_repair_change_set_index(root, repair)?;
+    report.pruned += cs_repaired;
+
     Ok(report)
 }
 

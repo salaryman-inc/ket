@@ -5,7 +5,10 @@ pub use bundles::ReviewedOffer;
 mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
 mod change_set;
-pub use change_set::WorkspaceChangeSetVerifyOptions;
+pub use change_set::{
+    HistoricalChangeSetEvidence, PublishedChangeSetReport, VerifiedFrontierCheckout,
+    WorkspaceChangeSetPublishOptions, WorkspaceChangeSetVerifyOptions,
+};
 mod check;
 pub mod commit;
 pub use commit::{
@@ -367,6 +370,8 @@ pub struct PersistedKetConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatters: Option<ket_lang::ProjectionFormatters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_anchor_mac: Option<String>,
 }
 
@@ -420,6 +425,8 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     formatters: Option<ket_lang::ProjectionFormatters>,
     #[serde(default)]
+    format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    #[serde(default)]
     trust_anchor_mac: Option<String>,
 }
 
@@ -452,6 +459,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
             external_plugins: wire.external_plugins,
             git_export: wire.git_export,
             formatters: wire.formatters,
+            format_activation: wire.format_activation,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
@@ -486,6 +494,7 @@ pub(crate) struct WorkspaceState {
     pub(crate) excision_records: Vec<ExcisionSyncRecord>,
     pub releases: crate::releases::Releases,
     pub(crate) remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
+    pub(crate) format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     pub(crate) trust_anchor_mac: Option<String>,
 }
 
@@ -544,6 +553,8 @@ struct WorkspaceStateWire {
     releases: crate::releases::Releases,
     #[serde(default)]
     remote_sync_anchors: BTreeMap<String, RemoteSyncAnchor>,
+    #[serde(default)]
+    format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     #[serde(default)]
     trust_anchor_mac: Option<String>,
 }
@@ -627,6 +638,8 @@ struct WorkspaceStateRef<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     remote_sync_anchors: &'a BTreeMap<String, RemoteSyncAnchor>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    format_activation: &'a Option<ket_crypto::change_set::FormatActivationRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trust_anchor_mac: &'a Option<String>,
 }
 
@@ -657,6 +670,7 @@ impl Serialize for WorkspaceState {
             excision_records: &self.excision_records,
             releases: &self.releases,
             remote_sync_anchors: &self.remote_sync_anchors,
+            format_activation: &self.format_activation,
             trust_anchor_mac: &self.trust_anchor_mac,
         }
         .serialize(serializer)
@@ -693,6 +707,7 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             excision_records: wire.excision_records,
             releases: wire.releases,
             remote_sync_anchors: wire.remote_sync_anchors,
+            format_activation: wire.format_activation,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
     }
@@ -2556,6 +2571,10 @@ pub struct KetWorkspaceServer {
     pub signed_crls: Vec<SignedCrl>,
     pub release_trust_roots: Vec<ReleaseTrustRoot>,
     pub log: PatchLogStore,
+    pub(crate) mixed_audit_entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+    pub(crate) mixed_sealed_len: usize,
+    pub(crate) change_set_index: crate::change_set_index::ChangeSetIndex,
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
     pub startup_timings: StartupTimings,
@@ -3217,105 +3236,139 @@ impl KetWorkspaceServer {
             .map_or(&empty_excised, |st| &st.track.excised_patch_ids);
 
         let log_path = ket_dir.join("log.jsonl");
-        let sealed_pack = crate::log_pack::open_optional_log_pack(&ket_dir)?;
-        let sealed_count = sealed_pack.as_ref().map_or(0, |p| p.entry_count);
-        let sealed_sha512 = sealed_pack.as_ref().map(|p| p.file_sha512_hex.clone());
+        let sealed_audit_pack = crate::log_pack::open_optional_audit_log_pack(&ket_dir)?;
+        let log_has_v2_tail = match fs::read(&log_path) {
+            Ok(bytes) => {
+                let (tail, _, _) =
+                    ket_crypto::change_set::parse_audit_log_jsonl_slice(&log_path, &bytes, 0)?;
+                tail.iter().any(ket_crypto::change_set::AuditLogEntry::is_v2)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("Read {}: {e}", log_path.display())),
+        };
+        let store_has_v2 = log_has_v2_tail
+            || sealed_audit_pack
+                .as_ref()
+                .is_some_and(crate::log_pack::SealedAuditLog::is_ketl2)
+            || parsed_config
+                .as_ref()
+                .is_some_and(|c| c.format_activation.is_some())
+            || parsed_state
+                .as_ref()
+                .is_some_and(|s| s.format_activation.is_some());
+
+        let sealed_pack = match &sealed_audit_pack {
+            Some(crate::log_pack::SealedAuditLog::Ketl1(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let sealed_count = sealed_audit_pack
+            .as_ref()
+            .map_or(0, crate::log_pack::SealedAuditLog::entry_count);
+        let sealed_sha512 = sealed_audit_pack
+            .as_ref()
+            .map(|p| p.file_sha512_hex().to_string());
         let mut fast_path_result = None;
         let mut initial_writer_indices: BTreeMap<PatchId, usize> = BTreeMap::new();
-        if let Some(lock) = lock {
-            if let Some(cp) = latest_cp.as_ref().filter(|cp| cp.log_entry_count > 0) {
-                if let (Some(expected_history_hash), Some(expected_prefix_sha512)) = (
-                    cp.history_hash.as_deref(),
-                    cp.prefix_cache_sha512.as_deref(),
-                ) {
-                    let dag_start = Instant::now();
-                    let maybe_cache = object_store.load_latest_prefix_cache(expected_prefix_sha512)?;
-                    timings.dag_restore_us = elapsed_us(dag_start);
-                    if let Some(cache) = maybe_cache {
-                        let sealed_matches = cache.sealed_log_entry_count == sealed_count
-                            && cache.sealed_log_sha512 == sealed_sha512;
-                        let metadata_matches = sealed_matches
-                            && cache.frontier_id == cp.frontier_id
-                            && cache.frontier_index == cp.frontier_index
-                            && cache.merkle_root_hex == cp.merkle_root_hex
-                            && cache.log_entry_count == cp.log_entry_count
-                            && cache.history_hash == expected_history_hash
-                            && Self::prefix_hash_from_tip(Some(&cache.log_tip_hash), excised_ref)
-                                == expected_history_hash;
-                        if metadata_matches {
-                            let log_start = Instant::now();
-                            let mut sealed_wanted = BTreeSet::new();
-                            let mut jsonl_wanted = BTreeSet::new();
-                            for &idx in cache.writer_patch_indices.values() {
-                                if idx < sealed_count {
-                                    sealed_wanted.insert(idx);
-                                } else {
-                                    jsonl_wanted.insert(idx);
+        let mut initial_mixed_entries: Vec<ket_crypto::change_set::AuditLogEntry> = Vec::new();
+        let mut initial_mixed_sealed_len: usize = 0;
+        let mut initial_change_set_index = crate::change_set_index::ChangeSetIndex::default();
+
+        if !store_has_v2 {
+            if let Some(lock) = lock {
+                if let Some(cp) = latest_cp.as_ref().filter(|cp| cp.log_entry_count > 0) {
+                    if let (Some(expected_history_hash), Some(expected_prefix_sha512)) = (
+                        cp.history_hash.as_deref(),
+                        cp.prefix_cache_sha512.as_deref(),
+                    ) {
+                        let dag_start = Instant::now();
+                        let maybe_cache = object_store.load_latest_prefix_cache(expected_prefix_sha512)?;
+                        timings.dag_restore_us = elapsed_us(dag_start);
+                        if let Some(cache) = maybe_cache {
+                            let sealed_matches = cache.sealed_log_entry_count == sealed_count
+                                && cache.sealed_log_sha512 == sealed_sha512;
+                            let metadata_matches = sealed_matches
+                                && cache.frontier_id == cp.frontier_id
+                                && cache.frontier_index == cp.frontier_index
+                                && cache.merkle_root_hex == cp.merkle_root_hex
+                                && cache.log_entry_count == cp.log_entry_count
+                                && cache.history_hash == expected_history_hash
+                                && Self::prefix_hash_from_tip(Some(&cache.log_tip_hash), excised_ref)
+                                    == expected_history_hash;
+                            if metadata_matches {
+                                let log_start = Instant::now();
+                                let mut sealed_wanted = BTreeSet::new();
+                                let mut jsonl_wanted = BTreeSet::new();
+                                for &idx in cache.writer_patch_indices.values() {
+                                    if idx < sealed_count {
+                                        sealed_wanted.insert(idx);
+                                    } else {
+                                        jsonl_wanted.insert(idx);
+                                    }
                                 }
-                            }
-                            let mut resolved_patches: BTreeMap<usize, CausalPatch> = BTreeMap::new();
-                            if !sealed_wanted.is_empty() {
-                                if let Some(ref pack) = sealed_pack {
-                                    for (idx, entry) in pack.read_entries_by_index(&sealed_wanted)? {
+                                let mut resolved_patches: BTreeMap<usize, CausalPatch> = BTreeMap::new();
+                                if !sealed_wanted.is_empty() {
+                                    if let Some(ref pack) = sealed_pack {
+                                        for (idx, entry) in pack.read_entries_by_index(&sealed_wanted)? {
+                                            resolved_patches.insert(idx, entry.patch);
+                                        }
+                                    }
+                                }
+                                let sealed_arg = sealed_pack.as_ref().map(|p| {
+                                    (p.entry_count, p.tip_hash_hex(), p.clone().into_loader())
+                                });
+                                let opened = PatchLogStore::open_with_verified_prefix_and_capture_locked(
+                                    log_path.clone(),
+                                    sealed_arg,
+                                    cache.log_byte_len,
+                                    &cache.log_prefix_sha512,
+                                    cache.log_entry_count,
+                                    &cache.log_tip_hash,
+                                    (!jsonl_wanted.is_empty()).then_some(&jsonl_wanted),
+                                    Some(&load_keys),
+                                    lock,
+                                )?;
+                                timings.log_open_and_verify_us = elapsed_us(log_start);
+                                if let Some((log, log_hasher, _full_log_digest, total_log_bytes, captured)) =
+                                    opened
+                                {
+                                    for (idx, entry) in captured {
                                         resolved_patches.insert(idx, entry.patch);
                                     }
-                                }
-                            }
-                            let sealed_arg = sealed_pack.as_ref().map(|p| {
-                                (p.entry_count, p.tip_hash_hex(), p.clone().into_loader())
-                            });
-                            let opened = PatchLogStore::open_with_verified_prefix_and_capture_locked(
-                                log_path.clone(),
-                                sealed_arg,
-                                cache.log_byte_len,
-                                &cache.log_prefix_sha512,
-                                cache.log_entry_count,
-                                &cache.log_tip_hash,
-                                (!jsonl_wanted.is_empty()).then_some(&jsonl_wanted),
-                                Some(&load_keys),
-                                lock,
-                            )?;
-                            timings.log_open_and_verify_us = elapsed_us(log_start);
-                            if let Some((log, log_hasher, _full_log_digest, total_log_bytes, captured)) =
-                                opened
-                            {
-                                for (idx, entry) in captured {
-                                    resolved_patches.insert(idx, entry.patch);
-                                }
-                                let cached_indices = cache.writer_patch_indices.clone();
-                                let dag_restore_start = Instant::now();
-                                let restored = cache.restore_repo_state_with_patches(&resolved_patches);
-                                timings.dag_restore_us += elapsed_us(dag_restore_start);
-                                if let Some((dag, last_writer_by_node, registered_witnesses)) = restored
-                                {
-                                    initial_writer_indices = cached_indices;
-                                    for entry in log.entries.suffix() {
-                                        initial_writer_indices
-                                            .insert(entry.patch.id.clone(), entry.index);
+                                    let cached_indices = cache.writer_patch_indices.clone();
+                                    let dag_restore_start = Instant::now();
+                                    let restored = cache.restore_repo_state_with_patches(&resolved_patches);
+                                    timings.dag_restore_us += elapsed_us(dag_restore_start);
+                                    if let Some((dag, last_writer_by_node, registered_witnesses)) = restored
+                                    {
+                                        initial_writer_indices = cached_indices;
+                                        for entry in log.entries.suffix() {
+                                            initial_writer_indices
+                                                .insert(entry.patch.id.clone(), entry.index);
+                                        }
+                                        let tip = log.tip_hash();
+                                        let tracker = AppendFileState::from_hasher(
+                                            log.entries.len(),
+                                            total_log_bytes as u64,
+                                            log_hasher,
+                                            Some(tip),
+                                        );
+                                        fast_path_result = Some((
+                                            log,
+                                            tracker,
+                                            dag,
+                                            last_writer_by_node,
+                                            registered_witnesses,
+                                        ));
                                     }
-                                    let tip = log.tip_hash();
-                                    let tracker = AppendFileState::from_hasher(
-                                        log.entries.len(),
-                                        total_log_bytes as u64,
-                                        log_hasher,
-                                        Some(tip),
-                                    );
-                                    fast_path_result = Some((
-                                        log,
-                                        tracker,
-                                        dag,
-                                        last_writer_by_node,
-                                        registered_witnesses,
-                                    ));
                                 }
                             }
                         }
+                    } else {
+                        object_store.check_latest_prefix_schema()?;
                     }
                 } else {
                     object_store.check_latest_prefix_schema()?;
                 }
-            } else {
-                object_store.check_latest_prefix_schema()?;
             }
         }
 
@@ -3333,6 +3386,84 @@ impl KetWorkspaceServer {
                 tracker,
                 Some((dag, last_writer_by_node, registered_witnesses)),
             )
+        } else if store_has_v2 {
+            let log_start = Instant::now();
+            let (sealed_opt, _tail, all_entries) = if let Some(lock) = lock {
+                crate::log_pack::open_combined_audit_log_locked(&ket_dir, lock)?
+            } else {
+                let entries = crate::log_pack::read_combined_audit_log_entries_readonly(&ket_dir)?;
+                (sealed_audit_pack, Vec::new(), entries)
+            };
+            let format_activation = parsed_config
+                .as_ref()
+                .and_then(|c| c.format_activation.as_ref())
+                .or_else(|| parsed_state.as_ref().and_then(|s| s.format_activation.as_ref()));
+            if let (Some(c_act), Some(s_act)) = (
+                parsed_config.as_ref().and_then(|c| c.format_activation.as_ref()),
+                parsed_state.as_ref().and_then(|s| s.format_activation.as_ref()),
+            ) {
+                if c_act != s_act {
+                    return Err("config.json and state.json formatActivation disagree".into());
+                }
+            }
+            let expected_repo = ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+                genesis_graph.merkle_root_hex(),
+            )
+            .map_err(|e| e.to_string())?;
+            let issued_certs = parsed_config.as_ref().map(|c| &c.access.issued_certs);
+            let integrity = ket_crypto::change_set::verify_mixed_audit_log_integrity(
+                &all_entries,
+                Some(&expected_repo),
+                Some(&load_keys),
+                issued_certs,
+                format_activation,
+            );
+            if !integrity.ok {
+                return Err(format!(
+                    "Audit verification failed (corrupt mixed log): {}",
+                    integrity.errors.join(", ")
+                ));
+            }
+            for entry in &all_entries {
+                for pid in entry.patch_ids() {
+                    initial_writer_indices.insert(pid, entry.index());
+                }
+            }
+            let tip = ket_crypto::change_set::mixed_log_tip_hash(&all_entries);
+            let count = all_entries.len();
+            initial_mixed_sealed_len = sealed_opt
+                .as_ref()
+                .map_or(0, crate::log_pack::SealedAuditLog::entry_count);
+            let sealed_sha_ref = sealed_opt
+                .as_ref()
+                .map(crate::log_pack::SealedAuditLog::file_sha512_hex);
+            initial_change_set_index =
+                if let Some(idx) = crate::change_set_index::ChangeSetIndex::load_verified(
+                    &store_root,
+                    count,
+                    &tip,
+                    sealed_sha_ref,
+                )? {
+                    idx
+                } else {
+                    let rebuilt = crate::change_set_index::ChangeSetIndex::rebuild_from_entries(
+                        &all_entries,
+                        sealed_opt.as_ref(),
+                    );
+                    if !read_only {
+                        let _ = rebuilt.save(&store_root);
+                    }
+                    rebuilt
+                };
+            initial_mixed_entries = all_entries;
+            timings.log_open_and_verify_us = elapsed_us(log_start);
+            let tracker = match file_sha512_state(&log_path)? {
+                Some((byte_len, hasher)) => {
+                    AppendFileState::from_hasher(count, byte_len, hasher, Some(tip))
+                }
+                None => AppendFileState::from_bytes(count, b"", Some(tip)),
+            };
+            (PatchLogStore::from_entries(log_path.clone(), Vec::new()), tracker, None)
         } else {
             let log_start = Instant::now();
             let log = if let Some(lock) = lock {
@@ -3402,14 +3533,20 @@ impl KetWorkspaceServer {
             VerificationCache::open(ket_dir.join("cache"), cache_cfg)
         };
         verification_cache.set_policy_salt(Some(sandbox_caps.policy_fingerprint()));
-        let last_persisted_log = (log_append_state.byte_len > 0 || log.sealed_len() > 0).then(
-            || PersistedLogDigest {
+        let effective_tip = if initial_mixed_entries.is_empty() {
+            log.tip_hash()
+        } else {
+            ket_crypto::change_set::mixed_log_tip_hash(&initial_mixed_entries)
+        };
+        let last_persisted_log = (log_append_state.byte_len > 0
+            || log.sealed_len() > 0
+            || initial_mixed_sealed_len > 0)
+            .then(|| PersistedLogDigest {
                 entry_count: log_append_state.entry_count,
                 byte_len: usize::try_from(log_append_state.byte_len).unwrap_or(usize::MAX),
                 raw_sha512: log_append_state.sha512_hex.clone(),
-                tip_hash: log.tip_hash(),
-            },
-        );
+                tip_hash: effective_tip,
+            });
         let mut server = Self {
             source_dir,
             store_root,
@@ -3428,6 +3565,10 @@ impl KetWorkspaceServer {
             signed_crls: Vec::new(),
             release_trust_roots: Vec::new(),
             log,
+            mixed_audit_entries: initial_mixed_entries,
+            mixed_sealed_len: initial_mixed_sealed_len,
+            change_set_index: initial_change_set_index,
+            format_activation: None,
             object_store,
             checkpoint_replayed_from: 0,
             startup_timings: StartupTimings::default(),
@@ -3513,7 +3654,7 @@ impl KetWorkspaceServer {
         }
 
         if let Some(cp) = latest_cp {
-            if cp.log_entry_count > server.log.entries.len() {
+            if cp.log_entry_count > server.audit_entry_count() {
                 return Err("Checkpoint is ahead of log.jsonl: possible audit log truncation".into());
             }
             if let Some((dag, last_writer_by_node, registered_witnesses)) = fast_dag {
@@ -3600,11 +3741,82 @@ impl KetWorkspaceServer {
         Ok(server)
     }
 
-    fn history_hash(&self, count: usize) -> String {
-        Self::prefix_hash(&self.log, count, &self.excised_patch_ids)
+    pub(crate) const fn has_v2_audit_entries(&self) -> bool {
+        !self.mixed_audit_entries.is_empty()
     }
 
-    fn prefix_hash_from_tip(tip: Option<&str>, excised: &BTreeSet<String>) -> String {
+    /// Return the total number of committed audit log entries (v1 + v2).
+    pub fn audit_entry_count(&self) -> usize {
+        if self.has_v2_audit_entries() {
+            self.mixed_audit_entries.len()
+        } else {
+            self.log.entries.len()
+        }
+    }
+
+    /// Return the current cryptographic tip hash of the audit log (v1 or v2).
+    pub fn audit_tip_hash(&self) -> String {
+        if self.has_v2_audit_entries() {
+            ket_crypto::change_set::mixed_log_tip_hash(&self.mixed_audit_entries)
+        } else {
+            self.log.tip_hash()
+        }
+    }
+
+    pub(crate) fn audit_entry_hash_at(&self, count: usize) -> Result<Option<String>, String> {
+        if self.has_v2_audit_entries() {
+            if count == 0 {
+                Ok(Some(PatchLogStore::genesis_hash()))
+            } else if count <= self.mixed_audit_entries.len() {
+                Ok(Some(self.mixed_audit_entries[count - 1].entry_hash().to_string()))
+            } else {
+                Ok(None)
+            }
+        } else {
+            self.log.entry_hash_at(count)
+        }
+    }
+
+    pub(crate) fn audit_sealed_len(&self) -> usize {
+        if self.has_v2_audit_entries() {
+            self.mixed_sealed_len
+        } else {
+            self.log.sealed_len()
+        }
+    }
+
+    /// Return all committed audit log entries (v1 and v2) in log order.
+    pub fn audit_entries(&self) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, String> {
+        if self.has_v2_audit_entries() {
+            Ok(self.mixed_audit_entries.clone())
+        } else {
+            Ok(self
+                .log
+                .entries
+                .try_as_slice()?
+                .iter()
+                .cloned()
+                .map(ket_crypto::change_set::AuditLogEntry::V1)
+                .collect())
+        }
+    }
+
+    fn history_hash(&self, count: usize) -> String {
+        if self.has_v2_audit_entries() {
+            let tip = if count == 0 {
+                None
+            } else {
+                self.mixed_audit_entries
+                    .get(count - 1)
+                    .map(ket_crypto::change_set::AuditLogEntry::entry_hash)
+            };
+            Self::prefix_hash_from_tip(tip, &self.excised_patch_ids)
+        } else {
+            Self::prefix_hash(&self.log, count, &self.excised_patch_ids)
+        }
+    }
+
+    pub(crate) fn prefix_hash_from_tip(tip: Option<&str>, excised: &BTreeSet<String>) -> String {
         let mut hash = Sha512::new();
         if let Some(entry_hash) = tip {
             hash.update(entry_hash.as_bytes());
@@ -3633,10 +3845,28 @@ impl KetWorkspaceServer {
     }
 
     fn hydrate_dag_from_log(&mut self, up_to: usize) {
-        let limit = up_to.min(self.log.entries.len());
         self.repo
             .frontier_snapshots
             .insert("F0".to_string(), self.genesis_graph.clone());
+        if self.has_v2_audit_entries() {
+            let limit = up_to.min(self.mixed_audit_entries.len());
+            for entry in &self.mixed_audit_entries[..limit] {
+                for patch in entry.causal_patches() {
+                    if self.excised_patch_ids.contains(&patch.id) {
+                        continue;
+                    }
+                    self.repo.dag.record_committed(&patch);
+                    self.repo.apply_patch_witnesses(&patch);
+                    for op in &patch.mutates {
+                        self.repo
+                            .last_writer_by_node
+                            .insert(op.target_node_id().to_string(), patch.clone());
+                    }
+                }
+            }
+            return;
+        }
+        let limit = up_to.min(self.log.entries.len());
         for entry in &self.log.entries[..limit] {
             if self.excised_patch_ids.contains(&entry.patch.id) {
                 continue;
@@ -4014,7 +4244,7 @@ impl KetWorkspaceServer {
             frontier_index: self.repo.frontier_index,
             patch_counter: self.patch_counter,
             authority_fingerprint: self.authority_fingerprint(),
-            log_entry_count: self.log.entries.len(),
+            log_entry_count: self.audit_entry_count(),
         })
     }
 
@@ -4026,7 +4256,7 @@ impl KetWorkspaceServer {
             && self.repo.frontier_index == token.frontier_index
             && self.patch_counter == token.patch_counter
             && self.authority_fingerprint() == token.authority_fingerprint
-            && self.log.entries.len() == token.log_entry_count
+            && self.audit_entry_count() == token.log_entry_count
     }
 
     pub fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
@@ -6022,7 +6252,31 @@ impl KetWorkspaceServer {
                     report.new_frontier.clone(),
                 );
             }
-            self.log.stage(landed_patch.clone())?;
+            if let Some(ref act) = self.format_activation {
+                ket_crypto::change_set::verify_downgrade_guard(
+                    act.payload.activation_log_index,
+                    act.payload.min_write_protocol_version,
+                    self.audit_entry_count() as u64,
+                    1,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            if self.has_v2_audit_entries() {
+                let index = self.mixed_audit_entries.len();
+                let prev_hash = self.audit_tip_hash();
+                let entry_hash =
+                    PatchLogStore::compute_entry_hash(&prev_hash, &landed_patch)?;
+                self.mixed_audit_entries.push(
+                    ket_crypto::change_set::AuditLogEntry::V1(ket_crypto::LogEntry {
+                        index,
+                        prev_hash,
+                        entry_hash,
+                        patch: landed_patch.clone(),
+                    }),
+                );
+            } else {
+                self.log.stage(landed_patch.clone())?;
+            }
             let verified_ms = report.components.iter().find_map(|cr| {
                 if cr.advanced_patch_ids.contains(&pid) {
                     cr.verification
@@ -6749,10 +7003,15 @@ impl KetWorkspaceServer {
         Ok((outcome, evidence))
     }
 
-    fn has_committed_patch(&self, id: &str) -> bool {
+    pub fn has_committed_patch(&self, id: &str) -> bool {
         self.repo.dag.parents_by_patch.contains_key(id)
             || self.excised_patch_ids.contains(id)
+            || self.change_set_index.lookup_patch(id).is_some()
             || self.log.entries.suffix().iter().any(|entry| entry.patch.id == id)
+            || self
+                .mixed_audit_entries
+                .iter()
+                .any(|entry| entry.patch_ids().iter().any(|pid| pid == id))
     }
 
     fn validate_causal_parents(&self, patch: &CausalPatch) -> Result<(), String> {
@@ -7665,44 +7924,51 @@ impl KetWorkspaceServer {
             external_plugins: self.external_plugins.clone(),
             git_export: self.git_export_policy.clone(),
             formatters: self.registry.formatters.clone(),
+            format_activation: self.format_activation.clone(),
             trust_anchor_mac: None,
         };
         let mut track_state = self.tracks.export_persisted_state();
         track_state
             .excised_patch_ids
             .clone_from(&self.excised_patch_ids);
-        if !track_state.patch_catalog.is_empty() && !self.log.entries.is_empty() {
-            let mut committed_ids: BTreeSet<&str> = BTreeSet::new();
-            if self.log.entries.prefix_len() == 0 {
+        if !track_state.patch_catalog.is_empty() && self.audit_entry_count() > 0 {
+            let mut committed_ids: BTreeSet<String> = BTreeSet::new();
+            if self.has_v2_audit_entries() {
+                for entry in &self.mixed_audit_entries {
+                    committed_ids.extend(entry.patch_ids());
+                }
+            } else if self.log.entries.prefix_len() == 0 {
                 for entry in self.log.entries.suffix() {
-                    committed_ids.insert(entry.patch.id.as_str());
+                    committed_ids.insert(entry.patch.id.clone());
                 }
             } else if !self.repo.frontier_tips.is_empty() {
                 for tips in self.repo.frontier_tips.values() {
                     for pid in tips {
-                        committed_ids.insert(pid.as_str());
+                        committed_ids.insert(pid.clone());
                     }
                 }
                 for pid in &self.excised_patch_ids {
-                    committed_ids.insert(pid.as_str());
+                    committed_ids.insert(pid.clone());
                 }
                 for entry in self.log.entries.suffix() {
-                    committed_ids.insert(entry.patch.id.as_str());
+                    committed_ids.insert(entry.patch.id.clone());
                 }
             } else {
                 for entry in self.log.entries.try_as_slice()? {
-                    committed_ids.insert(entry.patch.id.as_str());
+                    committed_ids.insert(entry.patch.id.clone());
                 }
             }
             track_state
                 .patch_catalog
-                .retain(|id, _| !committed_ids.contains(id.as_str()));
+                .retain(|id, _| !committed_ids.contains(id));
         }
+        let log_tip = self.audit_tip_hash();
+        let log_count = self.audit_entry_count();
         let mut state = WorkspaceState {
             track: track_state,
             patch_counter: self.patch_counter,
-            log_entry_count: self.log.entries.len(),
-            log_tip: Some(self.log.tip_hash()),
+            log_entry_count: log_count,
+            log_tip: Some(log_tip.clone()),
             frontier_tips: self.repo.frontier_tips.clone(),
             finality: self.finality.clone(),
             pending: self.repo.pending_patches.clone(),
@@ -7718,6 +7984,7 @@ impl KetWorkspaceServer {
             excision_records: self.excision_records.clone(),
             releases: self.releases.clone(),
             remote_sync_anchors: self.remote_sync_anchors.clone(),
+            format_activation: self.format_activation.clone(),
             trust_anchor_mac: None,
         };
         if let Some(trust_key) = identity::load_trust_anchor_key(
@@ -7734,8 +8001,6 @@ impl KetWorkspaceServer {
             return Err("Cannot persist remotes without the workspace trust key".into());
         }
 
-        let log_tip = self.log.tip_hash();
-        let log_count = self.log.entries.len();
         let log_path = ket_dir.join("log.jsonl");
         let existing_log_len = fs::metadata(&log_path).ok().map(|m| m.len());
         let (log_update, next_log_state) = {
@@ -7748,8 +8013,7 @@ impl KetWorkspaceServer {
                 disk_matches
                     && log_count >= st.entry_count
                     && self
-                        .log
-                        .entry_hash_at(st.entry_count)
+                        .audit_entry_hash_at(st.entry_count)
                         .ok()
                         .flatten()
                         .as_deref()
@@ -7757,9 +8021,18 @@ impl KetWorkspaceServer {
             });
             if can_append {
                 let st = prev.unwrap();
-                let new_entries = self.log.entries_from(st.entry_count)?;
                 let mut suffix = String::new();
-                {
+                if self.has_v2_audit_entries() {
+                    let mut indices = self.writer_patch_indices.borrow_mut();
+                    for entry in &self.mixed_audit_entries[st.entry_count..] {
+                        for pid in entry.patch_ids() {
+                            indices.insert(pid, entry.index());
+                        }
+                        suffix.push_str(&entry.encode_jsonl_line()?);
+                        suffix.push('\n');
+                    }
+                } else {
+                    let new_entries = self.log.entries_from(st.entry_count)?;
                     let mut indices = self.writer_patch_indices.borrow_mut();
                     for entry in new_entries {
                         indices.insert(entry.patch.id.clone(), entry.index);
@@ -7778,13 +8051,25 @@ impl KetWorkspaceServer {
                     next_st,
                 )
             } else {
-                let tail_log = self.log.encode_tail()?;
-                {
+                let tail_log = if self.has_v2_audit_entries() {
+                    let mut out = String::new();
+                    let mut indices = self.writer_patch_indices.borrow_mut();
+                    for entry in &self.mixed_audit_entries[self.mixed_sealed_len..] {
+                        for pid in entry.patch_ids() {
+                            indices.insert(pid, entry.index());
+                        }
+                        out.push_str(&entry.encode_jsonl_line()?);
+                        out.push('\n');
+                    }
+                    out
+                } else {
+                    let tail = self.log.encode_tail()?;
                     let mut indices = self.writer_patch_indices.borrow_mut();
                     for entry in self.log.entries.suffix() {
                         indices.insert(entry.patch.id.clone(), entry.index);
                     }
-                }
+                    tail
+                };
                 let next_st = AppendFileState::from_bytes(
                     log_count,
                     tail_log.as_bytes(),
@@ -7894,6 +8179,12 @@ impl KetWorkspaceServer {
             None => (None, None, 0),
         };
 
+        let sealed_opt_for_index = if self.has_v2_audit_entries() && self.audit_sealed_len() > 0 {
+            crate::log_pack::open_optional_audit_log_pack(&ket_dir)?
+        } else {
+            None
+        };
+
         let tx = Transaction {
             plugin_lock,
             config: schema::encode(&cfg)?,
@@ -7904,13 +8195,20 @@ impl KetWorkspaceServer {
             webhook_outbox: webhook_outbox_encoded,
         };
         tx.commit(&ket_dir)?;
-        if self.log.sealed_len() == 0 {
+        if self.audit_sealed_len() == 0 {
             let pack_path = crate::log_pack::log_pack_path(&ket_dir);
             if pack_path.exists() {
                 let _ = fs::remove_file(&pack_path);
                 let _ = ket_crypto::persistence::sync_directory(&ket_dir);
             }
             self.sealed_log_sha512.replace(None);
+        }
+        if self.has_v2_audit_entries() {
+            let idx = crate::change_set_index::ChangeSetIndex::rebuild_from_entries(
+                &self.mixed_audit_entries,
+                sealed_opt_for_index.as_ref(),
+            );
+            idx.save(&self.store_root)?;
         }
         drop(outbox_lock);
         self.clear_staged_webhooks();
@@ -8000,15 +8298,15 @@ impl KetWorkspaceServer {
     fn persist_checkpoint(&self) -> Result<(), String> {
         let _persist_guard =
             ket_core::startup_profile_guard("workspace.persist", || "part=checkpoint".to_owned());
-        let count = self.log.entries.len();
+        let count = self.audit_entry_count();
         let history_hash = self.history_hash(count);
-        let sealed_count = self.log.sealed_len().min(count);
+        let sealed_count = self.audit_sealed_len().min(count);
         let sealed_sha512 = if sealed_count > 0 {
             self.sealed_log_sha512.borrow().clone()
         } else {
             None
         };
-        let prefix_cache = if count > 0 {
+        let prefix_cache = if count > 0 && !self.has_v2_audit_entries() {
             let tip_hash = self.log.tip_hash();
             let cached = self.last_persisted_log.borrow().clone().filter(|d| {
                 d.entry_count == count
@@ -8162,24 +8460,45 @@ impl KetWorkspaceServer {
         self.deps.config = cfg.deps;
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
+        if let Some(act) = cfg.format_activation {
+            self.format_activation = Some(act);
+        }
         Ok(())
     }
 
     fn apply_persisted_state(&mut self, st: WorkspaceState) -> Result<(), String> {
         if let Some(tip) = st.log_tip {
-            let Some(actual) = self.log.entry_hash_at(st.log_entry_count)? else {
+            let Some(actual) = self.audit_entry_hash_at(st.log_entry_count)? else {
                 return Err("Workspace state is ahead of log.jsonl: possible audit log truncation".into());
             };
             if actual != tip {
                 return Err("Workspace state and log.jsonl history disagree".into());
             }
         }
+        if let Some(act) = st.format_activation {
+            if let Some(ref existing) = self.format_activation {
+                if existing != &act {
+                    return Err("config.json and state.json formatActivation disagree".into());
+                }
+            }
+            self.format_activation = Some(act);
+        }
         self.excised_patch_ids.clone_from(&st.track.excised_patch_ids);
         self.excision_records = st.excision_records;
         self.releases = st.releases;
         self.remote_sync_anchors = st.remote_sync_anchors;
         self.tracks.restore_persisted_state(st.track);
-        if !self.log.entries.is_empty() {
+        if self.has_v2_audit_entries() {
+            for entry in &self.mixed_audit_entries {
+                for patch in entry.causal_patches() {
+                    self.tracks
+                        .patch_catalog
+                        .entry(patch.id.clone())
+                        .or_insert(patch);
+                }
+            }
+            self.patch_catalog_needs_log_hydration.set(false);
+        } else if !self.log.entries.is_empty() {
             if self.log.entries.prefix_len() == 0 {
                 for entry in self.log.entries.suffix() {
                     self.tracks
@@ -8271,10 +8590,51 @@ impl KetWorkspaceServer {
         lock: &WorkspaceLock,
     ) -> Result<(), String> {
         let ket_dir = self.store_root.join(".ket");
-        let sealed = crate::log_pack::open_optional_log_pack(&ket_dir)?;
-        let sealed_sha = sealed.as_ref().map(|p| p.file_sha512_hex.clone());
-        let log = crate::log_pack::open_combined_log_locked(&ket_dir, lock)?;
+        let sealed_audit = crate::log_pack::open_optional_audit_log_pack(&ket_dir)?;
+        let sealed_sha = sealed_audit
+            .as_ref()
+            .map(|p| p.file_sha512_hex().to_string());
         let log_path = ket_dir.join("log.jsonl");
+        let is_v2 = self.has_v2_audit_entries()
+            || sealed_audit
+                .as_ref()
+                .is_some_and(crate::log_pack::SealedAuditLog::is_ketl2);
+        if is_v2 {
+            let (sealed_opt, _tail, all_entries) =
+                crate::log_pack::open_combined_audit_log_locked(&ket_dir, lock)?;
+            let tip = ket_crypto::change_set::mixed_log_tip_hash(&all_entries);
+            let entry_count = all_entries.len();
+            let sealed_len = sealed_opt
+                .as_ref()
+                .map_or(0, crate::log_pack::SealedAuditLog::entry_count);
+            let tracker = match file_sha512_state(&log_path)? {
+                Some((byte_len, hasher)) => {
+                    AppendFileState::from_hasher(entry_count, byte_len, hasher, Some(tip.clone()))
+                }
+                None => AppendFileState::from_bytes(entry_count, b"", Some(tip.clone())),
+            };
+            self.last_persisted_log.replace(
+                (tracker.byte_len > 0 || sealed_len > 0).then(|| PersistedLogDigest {
+                    entry_count: tracker.entry_count,
+                    byte_len: usize::try_from(tracker.byte_len).unwrap_or(usize::MAX),
+                    raw_sha512: tracker.sha512_hex.clone(),
+                    tip_hash: tip,
+                }),
+            );
+            self.change_set_index =
+                crate::change_set_index::ChangeSetIndex::rebuild_from_entries(
+                    &all_entries,
+                    sealed_opt.as_ref(),
+                );
+            let _ = self.change_set_index.save(&self.store_root);
+            self.mixed_audit_entries = all_entries;
+            self.mixed_sealed_len = sealed_len;
+            self.log_append_state.replace(Some(tracker));
+            self.sealed_log_sha512.replace(sealed_sha);
+            self.disk_revision.set(Some(revision(&ket_dir)?));
+            return Ok(());
+        }
+        let log = crate::log_pack::open_combined_log_locked(&ket_dir, lock)?;
         let tip = log.tip_hash();
         let entry_count = log.entries.len();
         let tracker = match file_sha512_state(&log_path)? {
@@ -8302,7 +8662,8 @@ impl KetWorkspaceServer {
         loop {
             self.patch_counter += 1;
             let candidate = format!("p_{}_{}", self.patch_counter, actor_id);
-            let exists_in_log = self.log.entries.iter().any(|e| e.patch.id == candidate);
+            let exists_in_log = self.has_committed_patch(&candidate)
+                || self.log.entries.iter().any(|e| e.patch.id == candidate);
             let exists_in_pending = self
                 .repo
                 .pending_patches
@@ -8413,12 +8774,21 @@ impl KetWorkspaceServer {
                 self.genesis_graph.clone().with_store_root(&self.store_root),
             ));
         }
-        let all_entries = self.log.entries_from(0)?;
-        let mut patches = all_entries
-            .iter()
-            .map(|entry| &entry.patch)
-            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
-            .peekable();
+        let owned_patches: Vec<CausalPatch> = if self.has_v2_audit_entries() {
+            self.mixed_audit_entries
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        } else {
+            self.log
+                .entries_from(0)?
+                .iter()
+                .map(|entry| entry.patch.clone())
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        };
+        let mut patches = owned_patches.iter().peekable();
         let mut graph = self.genesis_graph.clone().with_store_root(&self.store_root);
         for step in 1..=target_idx {
             let Some(first) = patches.peek() else {
@@ -8912,12 +9282,21 @@ impl KetWorkspaceServer {
             return Ok(Some(graph));
         }
         let t0 = Instant::now();
-        let all_entries = self.log.entries_from(0)?;
-        let mut patches = all_entries
-            .iter()
-            .map(|entry| &entry.patch)
-            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
-            .peekable();
+        let owned_patches: Vec<CausalPatch> = if self.has_v2_audit_entries() {
+            self.mixed_audit_entries
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        } else {
+            self.log
+                .entries_from(0)?
+                .iter()
+                .map(|entry| entry.patch.clone())
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        };
+        let mut patches = owned_patches.iter().peekable();
         let mut graph = self.genesis_graph.clone().with_store_root(&self.store_root);
         for step in 1..=target_idx {
             let Some(first) = patches.peek() else {
@@ -8955,13 +9334,24 @@ impl KetWorkspaceServer {
     /// Reconstruct each solver advance as a single frontier even if it contains
     /// several patches and the process died before publishing its checkpoint.
     fn replay_log_from(&mut self, start_index: usize) -> Result<(), String> {
-        self.patch_counter = self.patch_counter.max(self.log.entries.len());
-        let suffix = self.log.entries_from(start_index)?;
-        let mut patches = suffix
-            .iter()
-            .map(|entry| &entry.patch)
-            .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
-            .peekable();
+        self.patch_counter = self.patch_counter.max(self.audit_entry_count());
+        let owned_patches: Vec<CausalPatch> = if self.has_v2_audit_entries() {
+            self.mixed_audit_entries
+                .get(start_index..)
+                .unwrap_or(&[])
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        } else {
+            self.log
+                .entries_from(start_index)?
+                .iter()
+                .map(|entry| entry.patch.clone())
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect()
+        };
+        let mut patches = owned_patches.iter().peekable();
         while let Some(first) = patches.peek() {
             let base = self.repo.frontier_index;
             let next = format!("F{}", base + 1);
@@ -12603,7 +12993,22 @@ impl KetWorkspaceServer {
                     .to_string();
                 let action_timestamp = args["timestamp"].as_u64().unwrap_or(0);
                 let action_signature = sig.map_or_default(str::trim).to_string();
-                let entries = self.log.entries.try_as_slice()?;
+                let synthetic_entries: Vec<ket_crypto::LogEntry> = if self.has_v2_audit_entries() {
+                    self.mixed_audit_entries
+                        .iter()
+                        .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                        .enumerate()
+                        .map(|(idx, patch)| ket_crypto::LogEntry {
+                            index: idx,
+                            prev_hash: String::new(),
+                            entry_hash: String::new(),
+                            patch,
+                        })
+                        .collect()
+                } else {
+                    self.log.entries.try_as_slice()?.to_vec()
+                };
+                let entries = synthetic_entries.as_slice();
                 let mut aborted = if whole {
                     ket_crypto::excision_goals(entries, bad_actor)
                 } else {
@@ -12644,8 +13049,8 @@ impl KetWorkspaceServer {
                     goal_id: goal.map(String::from),
                     whole_goals: whole,
                     excised_patch_ids: record_excised_ids,
-                    audit_entry_count: self.log.entries.len(),
-                    audit_tip_hash: self.log.tip_hash(),
+                    audit_entry_count: self.audit_entry_count(),
+                    audit_tip_hash: self.audit_tip_hash(),
                     signer_id: requester,
                     nonce: action_nonce,
                     timestamp: action_timestamp,
@@ -12653,15 +13058,12 @@ impl KetWorkspaceServer {
                 });
 
                 let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
-                let mut entries = self
-                    .log
-                    .entries
-                    .try_as_slice()?
+                let mut surviving_entries = synthetic_entries
                     .iter()
                     .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
                     .peekable();
                 let mut frontier_cursor = 1usize;
-                while entries.peek().is_some() {
+                while surviving_entries.peek().is_some() {
                     let mut batch = Vec::new();
                     while frontier_cursor <= self.repo.frontier_index {
                         let tips = self.repo.tip_patch_ids_at(&format!("F{frontier_cursor}"));
@@ -12675,7 +13077,7 @@ impl KetWorkspaceServer {
                             continue;
                         }
                         for pid in surviving {
-                            let entry = entries
+                            let entry = surviving_entries
                                 .next()
                                 .filter(|e| e.patch.id == pid)
                                 .ok_or_else(|| {
@@ -12688,7 +13090,7 @@ impl KetWorkspaceServer {
                         break;
                     }
                     if batch.is_empty() {
-                        if let Some(entry) = entries.next() {
+                        if let Some(entry) = surviving_entries.next() {
                             batch.push(entry.patch.clone());
                         }
                     }
@@ -12776,6 +13178,25 @@ impl KetWorkspaceServer {
         &self,
         bad_actor: &str,
     ) -> Result<ExcisionPartition, String> {
+        if self.has_v2_audit_entries() {
+            let synthetic: Vec<ket_crypto::LogEntry> = self
+                .mixed_audit_entries
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .enumerate()
+                .map(|(idx, patch)| ket_crypto::LogEntry {
+                    index: idx,
+                    prev_hash: String::new(),
+                    entry_hash: String::new(),
+                    patch,
+                })
+                .collect();
+            return Ok(partition_entries_for_excision(
+                Some(&self.genesis_graph),
+                &synthetic,
+                bad_actor,
+            ));
+        }
         let entries = self.log.entries.try_as_slice()?;
         Ok(partition_entries_for_excision(
             Some(&self.genesis_graph),
@@ -14334,6 +14755,7 @@ pub fn init_with_plugins(
         external_plugins,
         git_export: GitExportPolicy::default(),
         formatters: None,
+        format_activation: None,
         trust_anchor_mac: None,
     };
     let trust_key = identity::ensure_trust_anchor_key(store_root, cfg.key_id.as_deref(), key_home)?;

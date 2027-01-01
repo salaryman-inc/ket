@@ -1,4 +1,5 @@
 pub mod advisory;
+pub mod change_set_index;
 pub(crate) mod checkpoint_codec;
 pub mod engine;
 pub mod error;
@@ -6,6 +7,7 @@ pub mod gc;
 pub mod git;
 pub(crate) mod graph_store;
 pub mod log_pack;
+pub mod log_pack_v2;
 pub(crate) mod object_pack;
 pub mod object_store;
 pub mod plugins;
@@ -17,6 +19,14 @@ pub(crate) mod transaction;
 pub mod verifier;
 pub mod workspace;
 
+pub use change_set_index::{
+    change_set_index_path, compute_change_set_storage_accounting, ChangeSetIndex,
+    ChangeSetLocation, ChangeSetStorageAccounting, PatchMembershipLocation,
+    CHANGE_SET_INDEX_REL_PATH, CHANGE_SET_INDEX_VERSION,
+};
+pub use log_pack_v2::{
+    write_log_pack_v2, ChangeSetArchiveAccounting, LogPackV2Index, WrittenLogPackV2,
+};
 pub use engine::{
     has_pending_transaction, read_genesis_workspace_id, recover_workspace_transaction,
     recover_workspace_transaction_typed, workspace_id_for_genesis, workspace_revision,
@@ -86,8 +96,9 @@ pub use workspace::{
     SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport,
     SetSecretRequest, ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail,
     SubmissionState, SuperpositionDetail, SuperpositionVariantSummary, TracksConfig,
-    VerificationFailureDetail, WebhookConfig, WebhookFlushReport, WebhookOutbox,
-    WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceChangeSetVerifyOptions,
+    VerificationFailureDetail, VerifiedFrontierCheckout, WebhookConfig, WebhookFlushReport,
+    WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceChangeSetPublishOptions,
+    WorkspaceChangeSetVerifyOptions, HistoricalChangeSetEvidence, PublishedChangeSetReport,
     WorkspaceDirFingerprint, WorkspaceOpenCounts,
     DEFAULT_COMMIT_INITIAL_BACKOFF_MS, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
     DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, DEFAULT_MAX_LENS_READ_ENTRIES,

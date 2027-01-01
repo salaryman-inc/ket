@@ -45,6 +45,14 @@ impl KetWorkspaceServer {
 
     /// Returns patch IDs of any unresolved legacy `FinalityState::Tentative` records.
     pub fn unresolved_legacy_tentative_ids(&self) -> Vec<String> {
+        if self.has_v2_audit_entries() {
+            return self
+                .mixed_audit_entries
+                .iter()
+                .flat_map(ket_crypto::change_set::AuditLogEntry::patch_ids)
+                .filter(|id| self.tentative(id))
+                .collect();
+        }
         self.log
             .entries
             .iter()
@@ -119,11 +127,24 @@ impl KetWorkspaceServer {
 
         loop {
             let lock = self.lock_current()?;
-            let job = self.log.entries.iter().find(|e| self.tentative(&e.patch.id));
-            let Some(entry) = job else {
+            let all_audit = self.audit_entries()?;
+            let job = all_audit.iter().find_map(|entry| {
+                let ids: Vec<String> = entry
+                    .patch_ids()
+                    .into_iter()
+                    .filter(|pid| self.tentative(pid))
+                    .collect();
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some((entry.index(), ids))
+                }
+            });
+            let Some((index, group_ids)) = job else {
                 drop(worker);
                 return Ok(());
             };
+            let id = group_ids[0].clone();
             if !self.tests.has_local_landing_probes() {
                 let ids = self.unresolved_legacy_tentative_ids();
                 for id in ids {
@@ -139,40 +160,47 @@ impl KetWorkspaceServer {
                 drop(worker);
                 return Ok(());
             }
-            let index = entry.index;
-            let id = entry.patch.id.clone();
             let history = self.history_hash(index + 1);
             let tests = self.tests.clone();
-            let audit = self.log.verify_integrity(Some(&self.keys));
+            let expected_repo = self.repository_binding().map_err(|e| e.to_string())?;
+            let audit = ket_crypto::change_set::verify_mixed_audit_log_integrity(
+                &all_audit,
+                Some(&expected_repo),
+                Some(&self.keys),
+                Some(&self.access.issued_certs),
+                self.format_activation.as_ref(),
+            );
             if !audit.ok {
                 return Err(audit.errors.join(", "));
             }
             let mut prefix = KetRepo::new(self.genesis_graph.clone(), vec![]);
-            let mut prefix_entries = self.log.entries[..=index]
+            let prefix_patches: Vec<ket_core::CausalPatch> = all_audit[..=index]
                 .iter()
-                .filter(|entry| !self.excised_patch_ids.contains(&entry.patch.id))
-                .peekable();
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|patch| !self.excised_patch_ids.contains(&patch.id))
+                .collect();
+            let mut prefix_entries = prefix_patches.iter().peekable();
             while prefix_entries.peek().is_some() {
                 let next = format!("F{}", prefix.frontier_index + 1);
                 let tips = self.repo.tip_patch_ids_at(&next);
                 let mut batch = Vec::new();
                 if tips.is_empty() {
-                    if let Some(entry) = prefix_entries.next() {
-                        batch.push(entry.patch.clone());
+                    if let Some(patch) = prefix_entries.next() {
+                        batch.push(patch.clone());
                     }
                 } else {
                     for pid in &tips {
-                        let Some(entry) = prefix_entries.peek().copied() else {
+                        let Some(patch) = prefix_entries.peek().copied() else {
                             break;
                         };
-                        if entry.patch.id != *pid {
+                        if patch.id != *pid {
                             return Err(format!("Inconsistent frontier {next} during probe replay"));
                         }
-                        batch.push(prefix_entries.next().unwrap().patch.clone());
+                        batch.push(prefix_entries.next().unwrap().clone());
                     }
                     if batch.is_empty() {
-                        if let Some(entry) = prefix_entries.next() {
-                            batch.push(entry.patch.clone());
+                        if let Some(patch) = prefix_entries.next() {
+                            batch.push(patch.clone());
                         }
                     }
                 }
@@ -190,21 +218,33 @@ impl KetWorkspaceServer {
             let decision_lock = self.lock_current()?;
             if !self.tentative(&id)
                 || self.tests != tests
-                || self.log.entries.len() <= index
+                || self.audit_entry_count() <= index
                 || self.history_hash(index + 1) != history
             {
                 continue;
             }
             self.disk_revision.set(None);
             match outcome {
-                Ok(None) => self.finality.settle_with_reason(
-                    &id,
-                    "Settled legacy tentative record on upgrade after probes passed",
-                ),
-                Ok(Some(failure)) => self.rollback_probe(&id, &failure)?,
+                Ok(None) => {
+                    for gid in &group_ids {
+                        self.finality.settle_with_reason(
+                            gid,
+                            "Settled legacy tentative record on upgrade after probes passed",
+                        );
+                    }
+                }
+                Ok(Some(failure)) => {
+                    for gid in &group_ids {
+                        if self.tentative(gid) {
+                            self.rollback_probe(gid, &failure)?;
+                        }
+                    }
+                }
                 Err(error) => {
-                    if let Some(record) = self.finality.records.get_mut(&id) {
-                        record.reason = Some(error);
+                    for gid in &group_ids {
+                        if let Some(record) = self.finality.records.get_mut(gid) {
+                            record.reason = Some(error.clone());
+                        }
                     }
                     self.persist_metadata()?;
                     drop(decision_lock);

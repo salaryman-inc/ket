@@ -12,9 +12,10 @@ use super::{
 };
 use crate::object_store::ContentObjectStore;
 use ket_core::{
-    CausalConflict, FrontierId, KetRepo, PatchId, PersistedTrackState, SemanticGraph,
+    CausalConflict, CausalPatch, FrontierId, KetRepo, PatchId, PersistedTrackState, SemanticGraph,
     SuperpositionNode, TrackManager,
 };
+use ket_crypto::change_set::AuditLogEntry;
 use ket_crypto::{schema, CapabilityPolicy, LogEntry};
 use ket_lang::{
     create_default_language_registry, replay_frontier_batch_on_graph,
@@ -118,9 +119,64 @@ pub struct ReadOnlyWorkspaceSnapshot {
     pub excised_patch_ids: BTreeSet<String>,
     pub track_state: Option<PersistedTrackState>,
     pub log_entries: Vec<LogEntry>,
+    pub audit_entries: Vec<AuditLogEntry>,
     pub config: Option<PersistedKetConfig>,
     pub trust_anchors_valid: bool,
     pub fingerprint: WorkspaceDirFingerprint,
+}
+
+/// Replay a historical frontier graph strictly read-only from `genesis_graph` and mixed
+/// v1/v2 `audit_entries`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_frontier_graph_from_audit_readonly(
+    registry: &LanguageRegistry,
+    genesis_graph: &SemanticGraph,
+    store_root: &Path,
+    audit_entries: &[AuditLogEntry],
+    excised_patch_ids: &BTreeSet<String>,
+    frontier_tips: &BTreeMap<FrontierId, Vec<PatchId>>,
+    max_frontier_index: usize,
+    frontier: &str,
+) -> Result<Option<SemanticGraph>, String> {
+    let Some(target_idx) = frontier
+        .strip_prefix('F')
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    if target_idx > max_frontier_index {
+        return Ok(None);
+    }
+    if target_idx == 0 {
+        return Ok(Some(genesis_graph.clone().with_store_root(store_root)));
+    }
+    let all_patches: Vec<CausalPatch> = audit_entries
+        .iter()
+        .flat_map(AuditLogEntry::causal_patches)
+        .filter(|patch| !excised_patch_ids.contains(&patch.id))
+        .collect();
+    let mut patches = all_patches.iter().peekable();
+    let mut graph = genesis_graph.clone().with_store_root(store_root);
+    for step in 1..=target_idx {
+        let Some(first) = patches.peek() else {
+            return Ok(None);
+        };
+        let next = format!("F{step}");
+        let mut tips = frontier_tips.get(&next).cloned().unwrap_or_default();
+        if tips.is_empty() {
+            tips.push(first.id.clone());
+        }
+        let mut batch = Vec::with_capacity(tips.len());
+        for id in &tips {
+            let Some(patch) = patches.next().filter(|patch| &patch.id == id) else {
+                return Ok(None);
+            };
+            batch.push(patch.clone());
+        }
+        let (next_graph, _) = replay_frontier_batch_on_graph(registry, &graph, &batch)?;
+        graph = next_graph.with_store_root(store_root);
+    }
+    Ok(Some(graph))
 }
 
 /// Replay a historical frontier graph strictly read-only from `genesis_graph` and `log_entries`.
@@ -188,11 +244,13 @@ impl ReadOnlyWorkspaceSnapshot {
         if let Some(ref persisted) = self.track_state {
             tracks.restore_persisted_state(persisted.clone());
         }
-        for entry in &self.log_entries {
-            tracks
-                .patch_catalog
-                .entry(entry.patch.id.clone())
-                .or_insert_with(|| entry.patch.clone());
+        for entry in &self.audit_entries {
+            for patch in entry.causal_patches() {
+                tracks
+                    .patch_catalog
+                    .entry(patch.id.clone())
+                    .or_insert(patch);
+            }
         }
         tracks
     }
@@ -224,11 +282,11 @@ impl ReadOnlyWorkspaceSnapshot {
         if frontier == self.frontier {
             return Ok(Some(self.graph.clone()));
         }
-        replay_frontier_graph_readonly(
+        replay_frontier_graph_from_audit_readonly(
             registry,
             &self.genesis_graph,
             &self.source_dir,
-            &self.log_entries,
+            &self.audit_entries,
             &self.excised_patch_ids,
             &self.frontier_tips,
             self.frontier_index,
@@ -293,7 +351,14 @@ impl ReadOnlyWorkspaceSnapshot {
             identity::verify_trust_anchors(root, None, cfg, parsed_state.as_ref()).is_ok()
         });
 
-        let log_entries = crate::log_pack::read_combined_log_entries_readonly(&ket_dir)?;
+        let audit_entries = crate::log_pack::read_combined_audit_log_entries_readonly(&ket_dir)?;
+        let log_entries: Vec<LogEntry> = audit_entries
+            .iter()
+            .filter_map(|e| match e {
+                AuditLogEntry::V1(v1) => Some(v1.clone()),
+                AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => None,
+            })
+            .collect();
 
         let object_store = ContentObjectStore::open_readonly(root)?;
         let registry = create_default_language_registry();
@@ -324,13 +389,13 @@ impl ReadOnlyWorkspaceSnapshot {
 
         let mut replayed_from = 0usize;
         if let Some(cp) = object_store.load_checkpoint_meta("latest")? {
-            if cp.log_entry_count <= log_entries.len() {
+            if cp.log_entry_count <= audit_entries.len() {
                 let tip = if cp.log_entry_count == 0 {
                     None
                 } else {
-                    log_entries
+                    audit_entries
                         .get(cp.log_entry_count - 1)
-                        .map(|e| e.entry_hash.as_str())
+                        .map(AuditLogEntry::entry_hash)
                 };
                 let expected_history_hash =
                     KetWorkspaceServer::prefix_hash_from_tip(tip, &excised_patch_ids);
@@ -349,11 +414,12 @@ impl ReadOnlyWorkspaceSnapshot {
             }
         }
 
-        let mut patches = log_entries[replayed_from..]
+        let remaining_patches: Vec<CausalPatch> = audit_entries[replayed_from..]
             .iter()
-            .map(|entry| &entry.patch)
+            .flat_map(AuditLogEntry::causal_patches)
             .filter(|patch| !excised_patch_ids.contains(&patch.id))
-            .peekable();
+            .collect();
+        let mut patches = remaining_patches.iter().peekable();
         while let Some(first) = patches.peek() {
             let base = repo.frontier_index;
             let next = format!("F{}", base + 1);
@@ -392,6 +458,7 @@ impl ReadOnlyWorkspaceSnapshot {
             excised_patch_ids,
             track_state,
             log_entries,
+            audit_entries,
             config: parsed_config,
             trust_anchors_valid,
             fingerprint,
