@@ -12,11 +12,11 @@ Before `#382`, fresh ingestion (`ingest_polyglot_repo_with_store`) launched all 
 
 Matches the locked `#377` / `#382` fresh-ingestion ceilings and concurrent import limits:
 
-| Profile (`KET_INGEST_BUDGET_PROFILE`) | Host RAM Tier | Locked Peak Ceiling | Max In-Flight Bytes | Max Workers | Oversized File Isolation | Max Parse File Size | Search Spill Buffer | Concurrent Large Imports (`#412`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `8gib` (`Budget8Gib`) | `< 16 GiB` | **1.5 GiB** (1,536 MiB) | 64 MiB | 2 | 4 MiB | 32 MiB | 32 MiB | 1 |
-| `16gib` (`Standard16Gib`) | `16–<32 GiB` | **3.0 GiB** (3,072 MiB) | 128 MiB | 4 | 8 MiB | 32 MiB | 64 MiB | 1 |
-| `32gib` (`Workstation32PlusGib`) | `32+ GiB` | **6.0 GiB** (6,144 MiB) | 256 MiB | 8 | 16 MiB | 32 MiB | 128 MiB | 2 |
+| Profile (`KET_INGEST_BUDGET_PROFILE`) | Host RAM Tier | Locked Peak Ceiling | Max In-Flight Bytes | Max Workers | Max Concurrent Languages | Oversized File Isolation | Max Parse File Size | Search Spill Buffer | Concurrent Large Imports (`#412`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `8gib` (`Budget8Gib`) | `< 16 GiB` | **1.5 GiB** (1,536 MiB) | 24 MiB | 4 | 1 | 2 MiB | 32 MiB | 32 MiB | 1 |
+| `16gib` (`Standard16Gib`) | `16–<32 GiB` | **3.0 GiB** (3,072 MiB) | 48 MiB | 6 | 2 | 4 MiB | 32 MiB | 64 MiB | 1 |
+| `32gib` (`Workstation32PlusGib`) | `32+ GiB` | **6.0 GiB** (6,144 MiB) | 96 MiB | 8 | 2 | 4 MiB | 32 MiB | 128 MiB | 2 |
 
 All knobs are overridable via `KET_INGEST_*` environment variables (forwarded explicitly through `genesis_worker::scrubbed_genesis_env`). On Linux child genesis workers, `Budget8Gib` and `Standard16Gib` also set safe default glibc arena/trim thresholds (`MALLOC_ARENA_MAX=4`, `1 MiB` mmap/trim on `8gib`; `MALLOC_ARENA_MAX=8`, `4 MiB` on `16gib`; native defaults on `32gib`) so freed phase heaps are returned promptly between streaming stages without triggering per-block `mmap`/`munmap` page-fault storms.
 
@@ -26,7 +26,7 @@ All knobs are overridable via `KET_INGEST_*` environment variables (forwarded ex
    - Language ingestion runs one language worker at a time (`LanguageRegistry::ingest_polyglot_streaming`) and immediately retires each idle worker (`retire_idle_worker()`) before advancing to the next language, preventing simultaneous multi-language AST worker heaps.
    - Staged parsing (`parse_staged_with_budget` in `crates/ket-lang/src/plugin/session.rs`) splits `ByteBudgetGate` into independent input and output budget lanes across `parse_index` and `parse_emit` with bounded `sync_channel(2)` queues, eliminating input-blocks-output deadlocks under tight budgets and waking all waiters immediately on cancellation or early worker failure.
    - `plugin/parse_begin` propagates `maxCachedSourceBytes` and `maxParallelWorkers` to Rust/TS language workers (`plugins/languages/worker.rs`, `rust_lang.rs`, `ts.rs`), capping worker thread pools and disabling source-cache retention for oversized chunks.
-   - Unrepresented asset ingestion (`unrepresented_files_streaming`) streams non-language files in bounded windows (`(workers * 64).clamp(64, 512)`) while bypassing mutex overhead for small files `< 64 KiB` and isolating oversized files (`>= oversized_source_file_bytes`) into solo chunks.
+   - Unrepresented asset ingestion (`unrepresented_files_streaming`) accounts **every** non-language/fallback file (including `< 64 KiB` files) on `ByteBudgetGate`'s input lane before reading, isolates oversized files (`>= oversized_source_file_bytes` or `> input_max_bytes`) through the exclusive oversized lane, drops input permits before output admission, and streams extracted nodes through a byte-bounded deterministic reorder queue (`SemanticNode::approx_heap_bytes`) where output permits remain held until after the downstream consumer drains each file's nodes (with non-blocking head-of-line admission and abort/cancellation wakeups preventing reorder or join deadlocks even under amplified structured-resource outputs).
    - **Oversized individual files:** Files `>= oversized_source_file_bytes` are isolated into solo chunks (`plan_staged_parse_chunks_with_oversized`) and admitted through `ByteBudgetGate`'s exclusive drain lane (never deadlocking when a single file exceeds `max_inflight_bytes`). Files exceeding `max_parse_file_bytes` (default `32 MiB`) bypass AST parsing explicitly and stream losslessly through `ChunkStore::with_write_batch_budget` as pointer-only FastCDC `BlobRef` assets.
 2. **Private compressed staged-body spool & streaming cross-file linking (`crates/ket-lang/src/streaming_ingest.rs`):**
    - Extracted nodes are compacted (`node.compact()`) and written immediately into zstd-compressed 512 KiB blocks inside a private `0o600` file (`.ket/.staging-genesis-<pid>-<seq>/nodes-spool.bin`, inside a `0o700` staging directory with RAII cleanup) and their full bodies/layouts are released from RAM.
@@ -49,7 +49,7 @@ All knobs are overridable via `KET_INGEST_*` environment variables (forwarded ex
 - **Host:** Linux `x86_64` (`Linux-7.0.0-56-generic-x86_64-with-glibc2.43`, 16 logical CPUs, `63.7 GiB` free disk before run).
 - **Binaries:** Identically built `--release --locked` binaries (`rustc 1.101.0`, `CARGO_INCREMENTAL=0`, pinned bundled language worker SHA-512 digests for `ket-lang-{rust,ts,python,svelte,blood}`):
   - **BEFORE (post-`#572`/`#573` baseline):** `origin/main` commit `d97536f`.
-  - **AFTER (integrated `#382` HEAD):** This PR `#571` integrated with `d97536f`.
+  - **AFTER (integrated `#382`):** PR `#571` commit `9b80e7c` integrated with `d97536f` (a subsequent follow-up commit on `#571` hardened `unrepresented_files_streaming` to enforce full input/output byte backpressure across all file sizes without changing persisted formats or memory ceilings).
 - **Runner & Hardened Gates (`benchmarks/fresh-streaming/run.py`, covered by `benchmarks/fresh-streaming/test_run.py`):**
   - 50 ms process-tree RSS/PSS + `.ket` temporary disk polling, `--idle-secs 15`, multi-sample repeats (`--samples 2` on pinned Kibana and Rust; `--samples 3` on synthetic skewed).
   - Fails closed if any repeat (including baseline) emits an empty or mismatched `merkle_root`, `genesis_manifest_sha256`, or `nodes` count.

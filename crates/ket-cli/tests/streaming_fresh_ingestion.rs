@@ -1244,3 +1244,392 @@ paths:
         default_ws.repo.graph.nodes.len()
     );
 }
+
+#[derive(Debug)]
+struct AmplifyingAssetResourceAdapter;
+
+impl ket_lang::ResourceAdapter for AmplifyingAssetResourceAdapter {
+    fn id(&self) -> &'static str {
+        "amplifying_test_asset"
+    }
+
+    fn media_types(&self) -> Vec<&str> {
+        vec!["text/x-ket-amplifying-test"]
+    }
+
+    fn extensions(&self) -> Vec<&str> {
+        vec![".amp"]
+    }
+
+    fn ingest(
+        &self,
+        input: &ket_lang::ResourceIngestInput<'_>,
+    ) -> Result<ket_lang::ResourceIngestOutput, String> {
+        let mut nodes = Vec::with_capacity(12);
+        let seed = std::str::from_utf8(input.bytes).unwrap_or("seed");
+        for part in 0..12usize {
+            let body = format!(
+                "{seed}|part={part:02}|{}\n",
+                "expanded_structured_payload_".repeat(420)
+            );
+            let mut node = ket_lang::try_asset_node(
+                &format!("{}#part_{part:02}", input.relative_path),
+                body.as_bytes(),
+            )?;
+            node.file_path = Some(ket_core::SharedStr::new(input.relative_path));
+            node.order_rank = Some(part as i64);
+            nodes.push(node);
+        }
+        Ok(ket_lang::ResourceIngestOutput {
+            adapter_id: self.id().to_string(),
+            nodes,
+            ..Default::default()
+        })
+    }
+
+    fn bind_edit(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+        _file_path: &str,
+        _new_bytes: &[u8],
+        _chunk_store: Option<&ket_lang::ChunkStore>,
+        _codecs: &StorageCodecRegistry,
+    ) -> Result<ket_lang::ResourceBindResult, String> {
+        Err("unused in streaming backpressure test".into())
+    }
+
+    fn project(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+        _file_path: &str,
+        _chunk_store: Option<&ket_lang::ChunkStore>,
+        _codecs: &StorageCodecRegistry,
+    ) -> Result<Option<ket_lang::ProjectedResource>, String> {
+        Ok(None)
+    }
+
+    fn extract_contracts(
+        &self,
+        _graph: &ket_core::SemanticGraph,
+    ) -> Result<ket_lang::PolyglotResourceLinkResult, String> {
+        Ok(ket_lang::PolyglotResourceLinkResult::default())
+    }
+
+    fn diff_summary(
+        &self,
+        _before: &ket_core::SemanticGraph,
+        _after: &ket_core::SemanticGraph,
+        file_path: &str,
+    ) -> Result<ket_lang::ResourceDiffSummary, String> {
+        Ok(ket_lang::ResourceDiffSummary {
+            file_path: file_path.to_string(),
+            adapter_id: self.id().to_string(),
+            summary: String::new(),
+            added: Vec::new(),
+            modified: Vec::new(),
+            removed: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn unrepresented_assets_low_budget_small_near_threshold_amplified_parity_and_cancel() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let handle = std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(|| {
+            let tmp = tempfile::tempdir().unwrap();
+            let amp_dir = tmp.path().join("amp_fixture");
+            let near_dir = tmp.path().join("near_threshold_fixture");
+            fs::create_dir_all(&amp_dir).unwrap();
+            fs::create_dir_all(&near_dir).unwrap();
+
+            for i in 0..80usize {
+                let small_body = format!(
+                    "small_asset_{i:03} {}\n",
+                    "token_alpha_beta_gamma ".repeat(60 + (i % 40))
+                );
+                assert!(small_body.len() < 64 * 1024);
+                write_file(
+                    &amp_dir,
+                    &format!("small/s_{i:03}.txt"),
+                    small_body.as_bytes(),
+                );
+            }
+            for i in 0..14usize {
+                let seed = format!("amp_seed_{i:02}_small_input");
+                assert!(seed.len() < 64);
+                write_file(&amp_dir, &format!("structured/doc_{i:02}.amp"), seed.as_bytes());
+            }
+            let oversized_text = "oversized_inline_asset_line_0123456789\n".repeat(2_000);
+            assert!(oversized_text.len() > 64 * 1024);
+            write_file(&amp_dir, "oversized/big_note.txt", oversized_text.as_bytes());
+
+            let mut res_reg = ket_lang::create_default_resource_registry();
+            res_reg.register_lazy(
+                "amplifying_test_asset",
+                &["text/x-ket-amplifying-test"],
+                &[".amp"],
+                || std::sync::Arc::new(AmplifyingAssetResourceAdapter),
+            );
+            let mut reg = create_default_language_registry();
+            reg.set_resource_registry(std::sync::Arc::new(res_reg));
+            let codecs = StorageCodecRegistry::default();
+            let amp_store = ket_lang::ChunkStore::open(tmp.path().join("amp_chunks")).unwrap();
+
+            let mut low_budget_4w = IngestBudgetConfig::for_profile(
+                ket_core::IngestHostProfile::Budget8Gib,
+            );
+            low_budget_4w.max_inflight_bytes = 128 * 1024;
+            low_budget_4w.oversized_source_file_bytes = 48 * 1024;
+            low_budget_4w.max_workers = 4;
+
+            let mut low_budget_1w = low_budget_4w;
+            low_budget_1w.max_workers = 1;
+
+            let mut nodes_4w = Vec::new();
+            let mut order_4w = Vec::new();
+            let mut emitted_4w = 0usize;
+            let summary_4w = reg
+                .ingest_polyglot_streaming(
+                    &amp_dir,
+                    Some(&amp_store),
+                    &codecs,
+                    &low_budget_4w,
+                    None,
+                    |node| {
+                        emitted_4w += 1;
+                        if emitted_4w.is_multiple_of(15) {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        order_4w.push((
+                            node.file_path.as_deref().unwrap_or("").to_owned(),
+                            node.id.clone(),
+                        ));
+                        nodes_4w.push(node);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            let mut nodes_1w = Vec::new();
+            let mut order_1w = Vec::new();
+            let summary_1w = reg
+                .ingest_polyglot_streaming(
+                    &amp_dir,
+                    Some(&amp_store),
+                    &codecs,
+                    &low_budget_1w,
+                    None,
+                    |node| {
+                        order_1w.push((
+                            node.file_path.as_deref().unwrap_or("").to_owned(),
+                            node.id.clone(),
+                        ));
+                        nodes_1w.push(node);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            let legacy = reg
+                .ingest_polyglot_repo_with_store(&amp_dir, Some(&amp_store), &codecs)
+                .unwrap();
+
+            let total_amp_files = 80 + 14 + 1;
+            assert_eq!(
+                order_4w, order_1w,
+                "parallel bounded asset streaming must preserve exact deterministic emission order"
+            );
+            let g_4w = ket_core::SemanticGraph::new(nodes_4w);
+            let g_1w = ket_core::SemanticGraph::new(nodes_1w);
+            assert_eq!(
+                g_4w.merkle_root_hex(),
+                g_1w.merkle_root_hex(),
+                "4-worker and 1-worker bounded streaming must match Merkle root"
+            );
+            assert_eq!(
+                g_4w.merkle_root_hex(),
+                legacy.graph.merkle_root_hex(),
+                "bounded asset streaming must match legacy in-memory Merkle root parity"
+            );
+            assert_eq!(summary_4w.gate_metrics.current_in_flight_bytes, 0);
+            assert_eq!(summary_1w.gate_metrics.current_in_flight_bytes, 0);
+            assert!(
+                summary_4w.gate_metrics.total_acquisitions >= (total_amp_files * 2) as u64,
+                "every small (<64 KiB), amplified, and oversized file must be accounted on both input and output lanes: {:?}",
+                summary_4w.gate_metrics
+            );
+            assert!(
+                summary_4w.gate_metrics.backpressure_waits >= 1,
+                "tight 128 KiB budget with 80 small + 14 amplified assets must engage backpressure: {:?}",
+                summary_4w.gate_metrics
+            );
+            assert!(
+                summary_4w.gate_metrics.oversized_exclusive_acquisitions >= 1,
+                "oversized input and amplified outputs must record explicit oversized admission: {:?}",
+                summary_4w.gate_metrics
+            );
+            assert!(
+                summary_4w.gate_metrics.peak_in_flight_bytes < 600 * 1024,
+                "amplified structured outputs (~2.4 MiB total) must stay bounded far below full-window retention: {:?}",
+                summary_4w.gate_metrics
+            );
+
+            let cancel = AtomicBool::new(false);
+            let mut seen_before_cancel = 0usize;
+            let cancel_res = reg.ingest_polyglot_streaming(
+                &amp_dir,
+                Some(&amp_store),
+                &codecs,
+                &low_budget_4w,
+                Some(&cancel),
+                |_node| {
+                    seen_before_cancel += 1;
+                    if seen_before_cancel == 4 {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Ok(())
+                },
+            );
+            assert!(
+                cancel_res
+                    .as_ref()
+                    .is_err_and(|e| e.to_ascii_lowercase().contains("cancel")),
+                "cancellation under active backpressure must abort cleanly without stalling: {cancel_res:?}"
+            );
+
+            let consumer_err = reg.ingest_polyglot_streaming(
+                &amp_dir,
+                Some(&amp_store),
+                &codecs,
+                &low_budget_4w,
+                None,
+                |_node| Err("injected downstream consumer error".into()),
+            );
+            assert!(
+                consumer_err
+                    .as_ref()
+                    .is_err_and(|e| e.contains("injected downstream consumer error")),
+                "consumer error under active workers must wake and join all workers cleanly: {consumer_err:?}"
+            );
+
+            for i in 0..48usize {
+                let small_body = format!("tiny_near_fixture_{i:02} {}\n", "abc123 ".repeat(30));
+                write_file(
+                    &near_dir,
+                    &format!("small/t_{i:02}.txt"),
+                    small_body.as_bytes(),
+                );
+            }
+            let near_threshold_payload = "near_one_mib_inline_text_asset_payload_0123456789abcdef\n"
+                .repeat(15_000);
+            assert!(near_threshold_payload.len() > 800 * 1024);
+            assert!(near_threshold_payload.len() < ket_lang::BINARY_INLINE_THRESHOLD);
+            for i in 0..16usize {
+                write_file(
+                    &near_dir,
+                    &format!("near/n_{i:02}.txt"),
+                    near_threshold_payload.as_bytes(),
+                );
+            }
+            let huge_binary = vec![0xABu8; 2 * 1024 * 1024 + 4096];
+            write_file(&near_dir, "oversized/blob.bin", &huge_binary);
+
+            let plain_reg = create_default_language_registry();
+            let near_store = ket_lang::ChunkStore::open(tmp.path().join("near_chunks")).unwrap();
+            let mut near_budget = IngestBudgetConfig::for_profile(
+                ket_core::IngestHostProfile::Budget8Gib,
+            );
+            near_budget.max_inflight_bytes = 2 * 1024 * 1024;
+            near_budget.oversized_source_file_bytes = 1536 * 1024;
+            near_budget.max_workers = 4;
+
+            let mut near_nodes = Vec::new();
+            let mut near_order = Vec::new();
+            let near_summary = plain_reg
+                .ingest_polyglot_streaming(
+                    &near_dir,
+                    Some(&near_store),
+                    &codecs,
+                    &near_budget,
+                    None,
+                    |node| {
+                        near_order.push((
+                            node.file_path.as_deref().unwrap_or("").to_owned(),
+                            node.id.clone(),
+                        ));
+                        near_nodes.push(node);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            let mut near_budget_1w = near_budget;
+            near_budget_1w.max_workers = 1;
+            let mut near_order_1w = Vec::new();
+            let _ = plain_reg
+                .ingest_polyglot_streaming(
+                    &near_dir,
+                    Some(&near_store),
+                    &codecs,
+                    &near_budget_1w,
+                    None,
+                    |node| {
+                        near_order_1w.push((
+                            node.file_path.as_deref().unwrap_or("").to_owned(),
+                            node.id.clone(),
+                        ));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            let near_legacy = plain_reg
+                .ingest_polyglot_repo_with_store(&near_dir, Some(&near_store), &codecs)
+                .unwrap();
+            let near_graph = ket_core::SemanticGraph::new(near_nodes);
+
+            assert_eq!(near_order, near_order_1w);
+            assert_eq!(
+                near_graph.merkle_root_hex(),
+                near_legacy.graph.merkle_root_hex(),
+                "near-threshold inline assets + oversized binary must match legacy Merkle parity"
+            );
+            assert_eq!(near_summary.gate_metrics.current_in_flight_bytes, 0);
+            let total_near_files = 48 + 16 + 1;
+            assert!(
+                near_summary.gate_metrics.total_acquisitions >= (total_near_files * 2) as u64,
+                "all near-threshold and small assets must be accounted on both lanes: {:?}",
+                near_summary.gate_metrics
+            );
+            assert!(
+                near_summary.gate_metrics.backpressure_waits >= 1,
+                "16 near-1-MiB assets under 2 MiB budget must trigger backpressure: {:?}",
+                near_summary.gate_metrics
+            );
+            assert!(
+                near_summary.gate_metrics.oversized_exclusive_acquisitions >= 1,
+                "oversized binary asset must trigger exclusive oversized admission: {:?}",
+                near_summary.gate_metrics
+            );
+            assert!(
+                near_summary.gate_metrics.peak_in_flight_bytes < 5 * 1024 * 1024,
+                "peak in-flight bytes must stay strictly bounded far below the ~13.4 MiB near-threshold payload sum: {:?}",
+                near_summary.gate_metrics
+            );
+        });
+        let _ = done_tx.send(res.map_err(|_| "test thread panicked".to_string()));
+    });
+
+    match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(Ok(())) => handle.join().unwrap(),
+        Ok(Err(e)) => panic!("bounded asset streaming regression failed: {e}"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("bounded asset streaming regression deadlocked or stalled past 30s timeout");
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("bounded asset streaming regression worker thread exited unexpectedly");
+        }
+    }
+}

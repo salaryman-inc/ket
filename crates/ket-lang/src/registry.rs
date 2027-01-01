@@ -2412,6 +2412,159 @@ fn unrepresented_files_with_options<'a>(
     Ok(assets)
 }
 
+struct QueuedAssetResult {
+    nodes: Vec<SemanticNode>,
+    est_bytes: usize,
+    out_permit: ket_core::ByteBudgetPermit,
+}
+
+struct AssetStreamState {
+    next_dispatch_idx: usize,
+    next_emit_idx: usize,
+    pending_bytes: usize,
+    waiting_output_bytes: usize,
+    ready: BTreeMap<usize, QueuedAssetResult>,
+    finished_workers: usize,
+    first_error: Option<String>,
+    aborted: bool,
+}
+
+struct AssetStreamShared {
+    state: std::sync::Mutex<AssetStreamState>,
+    cv: std::sync::Condvar,
+    abort_flag: std::sync::atomic::AtomicBool,
+}
+
+impl AssetStreamShared {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(AssetStreamState {
+                next_dispatch_idx: 0,
+                next_emit_idx: 0,
+                pending_bytes: 0,
+                waiting_output_bytes: 0,
+                ready: BTreeMap::new(),
+                finished_workers: 0,
+                first_error: None,
+                aborted: false,
+            }),
+            cv: std::sync::Condvar::new(),
+            abort_flag: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn abort_with(&self, gate: &ket_core::ByteBudgetGate, err: Option<String>) {
+        self.abort_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let dropped_ready = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.aborted = true;
+            if guard.first_error.is_none() {
+                guard.first_error = err;
+            }
+            guard.pending_bytes = 0;
+            std::mem::take(&mut guard.ready)
+        };
+        drop(dropped_ready);
+        gate.notify_all();
+        self.cv.notify_all();
+    }
+}
+
+struct WaitingBytesGuard<'a> {
+    shared: &'a AssetStreamShared,
+    bytes: usize,
+}
+
+impl<'a> WaitingBytesGuard<'a> {
+    fn new(shared: &'a AssetStreamShared, bytes: usize) -> Self {
+        {
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.waiting_output_bytes = guard.waiting_output_bytes.saturating_add(bytes);
+        }
+        Self { shared, bytes }
+    }
+
+    const fn disarm_under_lock(&mut self, state: &mut AssetStreamState) {
+        if self.bytes > 0 {
+            state.waiting_output_bytes = state.waiting_output_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl Drop for WaitingBytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.waiting_output_bytes = guard.waiting_output_bytes.saturating_sub(self.bytes);
+            self.bytes = 0;
+            self.shared.cv.notify_all();
+        }
+    }
+}
+
+struct AssetWorkerGuard<'a> {
+    shared: &'a AssetStreamShared,
+    gate: &'a ket_core::ByteBudgetGate,
+    completed: bool,
+}
+
+impl Drop for AssetWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.shared.abort_with(
+                self.gate,
+                Some("Streaming asset worker terminated unexpectedly".into()),
+            );
+        }
+        {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.finished_workers = guard.finished_workers.saturating_add(1);
+        }
+        self.shared.cv.notify_all();
+    }
+}
+
+fn estimate_nodes_bytes(nodes: &[SemanticNode]) -> usize {
+    nodes
+        .iter()
+        .map(SemanticNode::approx_heap_bytes)
+        .fold(0usize, usize::saturating_add)
+        .max(1)
+}
+
+fn asset_input_reservation(
+    file_len: u64,
+    budget: &ket_core::IngestBudgetConfig,
+    input_cap: usize,
+) -> usize {
+    let raw = usize::try_from(file_len).unwrap_or(usize::MAX);
+    if file_len >= budget.oversized_source_file_bytes as u64 || raw > input_cap {
+        raw.max(input_cap.saturating_add(1))
+    } else {
+        raw.max(1)
+    }
+}
+
+fn is_ingest_cancelled(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn unrepresented_files_streaming(
     root: &Path,
@@ -2445,109 +2598,279 @@ fn unrepresented_files_streaming(
     let batched_store = chunk_store
         .map(|store| store.with_write_batch_budget(budget.chunk_batch_max_bytes));
     let effective_store = batched_store.as_ref();
+    let input_cap = gate.input_max_bytes().max(1);
+    let output_cap = gate.output_max_bytes().max(1);
 
-    let ingest_one = |path: &Path, rel: &str| -> Result<Vec<SemanticNode>, String> {
+    let ingest_one = |path: &Path,
+                      rel: &str,
+                      abort: Option<&std::sync::atomic::AtomicBool>|
+     -> Result<Vec<SemanticNode>, String> {
         let file_len = fs::metadata(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
-        let _permit = if file_len >= 64 * 1024 {
-            let permit_bytes = usize::try_from(file_len.min(
-                crate::assets::BINARY_INLINE_THRESHOLD as u64,
-            ))
-            .unwrap_or(crate::assets::BINARY_INLINE_THRESHOLD)
-            .max(1);
-            Some(gate.acquire(permit_bytes, cancel)?)
-        } else {
-            None
-        };
-        if let Some(res_reg) = resource_registry.filter(|_| {
+        let input_bytes = asset_input_reservation(file_len, budget, input_cap);
+        let input_permit = gate.acquire_with_abort(input_bytes, cancel, abort)?;
+        let nodes = if let Some(res_reg) = resource_registry.filter(|_| {
             !opaque.contains(rel) && (!check_derived_sidecars || !crate::derived::has_sidecar(path))
         }) {
-            if !res_reg.claims_file(path, rel)? {
-                return Ok(vec![crate::assets::try_asset_node_from_file_checked(
+            if res_reg.claims_file(path, rel)? {
+                res_reg
+                    .ingest_path(path, rel, effective_store, codec_registry)?
+                    .nodes
+            } else {
+                vec![crate::assets::try_asset_node_from_file_checked(
                     path,
                     rel,
                     effective_store,
                     None,
                     codec_registry,
                     check_derived_sidecars,
-                )?]);
+                )?]
             }
-            let out = res_reg.ingest_path(path, rel, effective_store, codec_registry)?;
-            Ok(out.nodes)
         } else {
-            Ok(vec![crate::assets::try_asset_node_from_file_checked(
+            vec![crate::assets::try_asset_node_from_file_checked(
                 path,
                 rel,
                 effective_store,
                 None,
                 codec_registry,
                 check_derived_sidecars,
-            )?])
-        }
+            )?]
+        };
+        drop(input_permit);
+        Ok(nodes)
     };
 
     let mut emitted = 0usize;
     let workers = budget.effective_workers(pending.len());
-    let window_size = (workers.saturating_mul(64)).clamp(64, 512);
-    if pending.len() >= 32 && workers > 1 {
+    if pending.len() >= 2 && workers > 1 {
+        let non_head_cap = (output_cap / 2).max(1);
+        let max_reorder_gap = (workers.saturating_mul(8)).clamp(8, 64);
+        let shared = AssetStreamShared::new();
+        let shared_ref = &shared;
+        let pending_ref = pending.as_slice();
         let ingest_ref = &ingest_one;
-        for window in pending.chunks(window_size) {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err("Ingestion cancelled during asset scan".into());
-            }
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let worker_outputs: Vec<Result<_, String>> =
-                std::thread::scope(|scope| {
-                    let next_ref = &next_idx;
-                    let mut handles = Vec::with_capacity(workers);
-                    for _ in 0..workers {
-                        handles.push(scope.spawn(move || {
-                            let mut part = Vec::new();
+
+        let stream_res: Result<(), String> = std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(move || {
+                    let mut worker_guard = AssetWorkerGuard {
+                        shared: shared_ref,
+                        gate,
+                        completed: false,
+                    };
+                    loop {
+                        let idx = {
+                            let mut guard = shared_ref
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut counted_wait = false;
                             loop {
-                                if cancel.is_some_and(|c| {
-                                    c.load(std::sync::atomic::Ordering::Relaxed)
-                                }) {
-                                    return Err("Ingestion cancelled during asset scan".into());
+                                if guard.aborted {
+                                    worker_guard.completed = true;
+                                    return;
                                 }
-                                let idx = next_ref
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if idx >= window.len() {
-                                    break;
+                                if is_ingest_cancelled(cancel) {
+                                    drop(guard);
+                                    shared_ref.abort_with(
+                                        gate,
+                                        Some("Ingestion cancelled during asset scan".into()),
+                                    );
+                                    worker_guard.completed = true;
+                                    return;
                                 }
-                                let (ref path, ref rel) = window[idx];
-                                part.push((idx, ingest_ref(path, rel)?));
+                                if guard.next_dispatch_idx >= pending_ref.len() {
+                                    worker_guard.completed = true;
+                                    return;
+                                }
+                                let is_head = guard.next_dispatch_idx == guard.next_emit_idx;
+                                let total_out = guard
+                                    .pending_bytes
+                                    .saturating_add(guard.waiting_output_bytes);
+                                let reorder_gap =
+                                    guard.next_dispatch_idx.saturating_sub(guard.next_emit_idx);
+                                if is_head
+                                    || (total_out < non_head_cap && reorder_gap < max_reorder_gap)
+                                {
+                                    let claimed = guard.next_dispatch_idx;
+                                    guard.next_dispatch_idx += 1;
+                                    if guard.next_dispatch_idx >= pending_ref.len() {
+                                        shared_ref.cv.notify_all();
+                                    }
+                                    break claimed;
+                                }
+                                if !counted_wait {
+                                    gate.record_output_backpressure_wait();
+                                    counted_wait = true;
+                                }
+                                let (next_guard, _) = shared_ref
+                                    .cv
+                                    .wait_timeout(guard, std::time::Duration::from_millis(20))
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard = next_guard;
                             }
-                            Ok::<_, String>(part)
-                        }));
+                        };
+
+                        let (ref path, ref rel) = pending_ref[idx];
+                        let nodes = match ingest_ref(path, rel, Some(&shared_ref.abort_flag)) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                shared_ref.abort_with(gate, Some(e));
+                                worker_guard.completed = true;
+                                return;
+                            }
+                        };
+                        let est_bytes = estimate_nodes_bytes(&nodes);
+                        let mut waiting = WaitingBytesGuard::new(shared_ref, est_bytes);
+
+                        let queued = {
+                            let mut guard = shared_ref
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let mut counted_wait = false;
+                            loop {
+                                if guard.aborted {
+                                    waiting.disarm_under_lock(&mut guard);
+                                    break false;
+                                }
+                                if is_ingest_cancelled(cancel) {
+                                    waiting.disarm_under_lock(&mut guard);
+                                    drop(guard);
+                                    shared_ref.abort_with(
+                                        gate,
+                                        Some("Ingestion cancelled during asset scan".into()),
+                                    );
+                                    break false;
+                                }
+                                let is_head = idx == guard.next_emit_idx;
+                                let fits_non_head =
+                                    guard.pending_bytes.saturating_add(est_bytes) <= non_head_cap;
+                                let permit_opt = if is_head {
+                                    Some(
+                                        gate.try_acquire_output(est_bytes)
+                                            .unwrap_or_else(|| {
+                                                gate.acquire_output_head_of_line(est_bytes)
+                                            }),
+                                    )
+                                } else if fits_non_head {
+                                    gate.try_acquire_output(est_bytes)
+                                } else {
+                                    None
+                                };
+                                if let Some(out_permit) = permit_opt {
+                                    waiting.disarm_under_lock(&mut guard);
+                                    guard.pending_bytes =
+                                        guard.pending_bytes.saturating_add(est_bytes);
+                                    guard.ready.insert(
+                                        idx,
+                                        QueuedAssetResult {
+                                            nodes,
+                                            est_bytes,
+                                            out_permit,
+                                        },
+                                    );
+                                    shared_ref.cv.notify_all();
+                                    break true;
+                                }
+                                if !counted_wait {
+                                    gate.record_output_backpressure_wait();
+                                    counted_wait = true;
+                                }
+                                let (next_guard, _) = shared_ref
+                                    .cv
+                                    .wait_timeout(guard, std::time::Duration::from_millis(20))
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                guard = next_guard;
+                            }
+                        };
+                        if !queued {
+                            worker_guard.completed = true;
+                            return;
+                        }
                     }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("unrepresented_files streaming asset worker"))
-                        .collect()
                 });
-            let mut ordered: Vec<Vec<SemanticNode>> = vec![Vec::new(); window.len()];
-            for part in worker_outputs {
-                for (idx, nodes_for_file) in part? {
-                    ordered[idx] = nodes_for_file;
-                }
             }
-            for nodes_for_file in ordered {
-                for node in nodes_for_file {
+
+            for _ in 0..pending_ref.len() {
+                let item = {
+                    let mut guard = shared_ref
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if let Some(err) = guard.first_error.clone() {
+                            drop(guard);
+                            shared_ref.abort_with(gate, None);
+                            return Err(err);
+                        }
+                        if is_ingest_cancelled(cancel) {
+                            drop(guard);
+                            let err = "Ingestion cancelled during asset scan".to_string();
+                            shared_ref.abort_with(gate, Some(err.clone()));
+                            return Err(err);
+                        }
+                        let emit_idx = guard.next_emit_idx;
+                        if let Some(ready_item) = guard.ready.remove(&emit_idx) {
+                            break ready_item;
+                        }
+                        if guard.finished_workers >= workers {
+                            drop(guard);
+                            let err = "Asset worker pool terminated before emitting all files"
+                                .to_string();
+                            shared_ref.abort_with(gate, Some(err.clone()));
+                            return Err(err);
+                        }
+                        let (next_guard, _) = shared_ref
+                            .cv
+                            .wait_timeout(guard, std::time::Duration::from_millis(20))
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard = next_guard;
+                    }
+                };
+
+                let mut emit_err: Option<String> = None;
+                for node in item.nodes {
                     emitted += 1;
-                    on_node(node)?;
+                    if let Err(e) = on_node(node) {
+                        emit_err = Some(e);
+                        break;
+                    }
                 }
+                drop(item.out_permit);
+
+                if let Some(e) = emit_err {
+                    shared_ref.abort_with(gate, Some(e.clone()));
+                    return Err(e);
+                }
+                {
+                    let mut guard = shared_ref
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.pending_bytes = guard.pending_bytes.saturating_sub(item.est_bytes);
+                    guard.next_emit_idx += 1;
+                }
+                shared_ref.cv.notify_all();
             }
-        }
+
+            Ok(())
+        });
+        stream_res?;
     } else {
         for (path, rel) in &pending {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            if is_ingest_cancelled(cancel) {
                 return Err("Ingestion cancelled during asset scan".into());
             }
-            for node in ingest_one(path, rel)? {
+            let nodes = ingest_one(path, rel, None)?;
+            let est_bytes = estimate_nodes_bytes(&nodes);
+            let out_permit = gate.acquire_output_with_abort(est_bytes, cancel, None)?;
+            for node in nodes {
                 emitted += 1;
                 on_node(node)?;
             }
+            drop(out_permit);
         }
     }
 

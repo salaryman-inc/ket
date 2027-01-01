@@ -481,9 +481,19 @@ impl ByteBudgetGate {
         }
     }
 
-    /// Configured concurrency byte ceiling.
+    /// Configured concurrency byte ceiling across input and output lanes.
     pub const fn max_bytes(&self) -> usize {
         self.total_max_bytes
+    }
+
+    /// Configured input lane byte ceiling.
+    pub fn input_max_bytes(&self) -> usize {
+        self.input.max_bytes
+    }
+
+    /// Configured output lane byte ceiling.
+    pub fn output_max_bytes(&self) -> usize {
+        self.output.max_bytes
     }
 
     /// Wake all blocked waiters across both input and output lanes.
@@ -547,6 +557,69 @@ impl ByteBudgetGate {
         abort: Option<&AtomicBool>,
     ) -> Result<ByteBudgetPermit, String> {
         GateLane::acquire(&self.output, bytes, cancel, abort)
+    }
+
+    /// Attempt to acquire a non-oversized byte permit from the output lane without blocking.
+    pub fn try_acquire_output(&self, bytes: usize) -> Option<ByteBudgetPermit> {
+        let reserve = bytes.max(1);
+        if reserve > self.output.max_bytes {
+            return None;
+        }
+        let mut guard = self
+            .output
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.exclusive_active
+            && guard.in_flight_bytes.saturating_add(reserve) <= self.output.max_bytes
+        {
+            guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(reserve);
+            if guard.in_flight_bytes > guard.peak_in_flight_bytes {
+                guard.peak_in_flight_bytes = guard.in_flight_bytes;
+            }
+            guard.total_acquisitions = guard.total_acquisitions.saturating_add(1);
+            return Some(ByteBudgetPermit {
+                lane: Arc::clone(&self.output),
+                reserved_bytes: reserve,
+                exclusive: false,
+            });
+        }
+        None
+    }
+
+    /// Acquire a non-blocking output accounting permit strictly for a head-of-line item that is
+    /// being delivered immediately to unblock ordered draining without head-of-line deadlock.
+    pub fn acquire_output_head_of_line(&self, bytes: usize) -> ByteBudgetPermit {
+        let reserve = bytes.max(1);
+        let mut guard = self
+            .output
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(reserve);
+        if reserve > self.output.max_bytes {
+            guard.oversized_exclusive_acquisitions =
+                guard.oversized_exclusive_acquisitions.saturating_add(1);
+        }
+        if guard.in_flight_bytes > guard.peak_in_flight_bytes {
+            guard.peak_in_flight_bytes = guard.in_flight_bytes;
+        }
+        guard.total_acquisitions = guard.total_acquisitions.saturating_add(1);
+        ByteBudgetPermit {
+            lane: Arc::clone(&self.output),
+            reserved_bytes: reserve,
+            exclusive: false,
+        }
+    }
+
+    /// Record a backpressure wait observed on the output lane by a bounded ordered consumer queue.
+    pub fn record_output_backpressure_wait(&self) {
+        let mut guard = self
+            .output
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.backpressure_waits = guard.backpressure_waits.saturating_add(1);
     }
 }
 
@@ -633,6 +706,25 @@ mod tests {
 
         drop(oversized_output);
         drop(held_input);
+        assert_eq!(gate.metrics().current_in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn output_lane_try_acquire_and_head_of_line_account_and_release_cleanly() {
+        let gate = ByteBudgetGate::with_lane_budgets(512, 1024);
+        assert_eq!(gate.input_max_bytes(), 512);
+        assert_eq!(gate.output_max_bytes(), 1024);
+
+        let p1 = gate.try_acquire_output(600).expect("600 fits in 1024");
+        assert!(gate.try_acquire_output(600).is_none());
+        gate.record_output_backpressure_wait();
+        assert_eq!(gate.metrics().backpressure_waits, 1);
+
+        let hol = gate.acquire_output_head_of_line(2048);
+        assert_eq!(gate.metrics().oversized_exclusive_acquisitions, 1);
+        assert_eq!(gate.metrics().current_in_flight_bytes, 600 + 2048);
+        drop(hol);
+        drop(p1);
         assert_eq!(gate.metrics().current_in_flight_bytes, 0);
     }
 }
