@@ -229,7 +229,7 @@ pub(super) fn delta(
     local: &SemanticGraph,
     incoming: &SemanticGraph,
 ) -> Result<Delta> {
-    delta_with_registry(base, local, incoming, None)
+    delta_with_registry(base, local, incoming, None, &BTreeMap::new())
 }
 
 pub(super) fn delta_with_registry(
@@ -237,11 +237,20 @@ pub(super) fn delta_with_registry(
     local: &SemanticGraph,
     incoming: &SemanticGraph,
     registry: Option<&LanguageRegistry>,
+    retained_contracts: &BTreeMap<String, ket_core::Contract>,
 ) -> Result<Delta> {
     let mut delta = Delta::default();
     for old in base.nodes.values() {
         let id = &old.id;
         let current = local.get_node(id);
+        let normalized = current
+            .filter(|node| retained_contracts.get(id) == Some(&node.contract))
+            .map(|node| {
+                let mut comparable = node.clone();
+                comparable.contract = old.contract.clone();
+                comparable
+            });
+        let current = normalized.as_ref().or(current);
         let Some(new) = incoming.get_node(id) else {
             if let Some(n) = current {
                 if !same(n, old) {
@@ -294,8 +303,10 @@ pub(super) fn delta_with_registry(
                 continue;
             }
             let sig_unchanged = old.contract == new.contract
-                || registry
-                    .is_some_and(|reg| ket_lang::nodes_signatures_semantically_equal(reg, old, new));
+                || (old.name == new.name
+                    && registry.is_some_and(|reg| {
+                        ket_lang::nodes_signatures_semantically_equal(reg, old, new)
+                    }));
             let op = if sig_unchanged {
                 GraphOp::MutateBody {
                     node_id: id.clone(),

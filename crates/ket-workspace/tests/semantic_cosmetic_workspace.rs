@@ -663,4 +663,13 @@ fn git_reingestion_preserves_identity_and_emits_mutate_body_for_cosmetic_commits
             .all(|op| !matches!(op, GraphOp::ChangeContract { .. })),
         "cosmetic Rust signature+body reformat on git-import must not emit ChangeContract: {add_ops:?}"
     );
+
+    let path = git_dir.join("src/math.rs");
+    let source = fs::read_to_string(&path).unwrap();
+    assert!(source.contains("a + b"));
+    fs::write(&path, source.replace("a + b", "a - b")).unwrap();
+    git_cmd(&git_dir, &["add", "-A"]);
+    git_cmd(&git_dir, &["commit", "-m", "Change reformatted function"]);
+    git::import(&mut ws, &git_dir, None, "HEAD").unwrap();
+    assert!(ws.repo.graph.get_node(&add_id_before).unwrap().body.contains("a - b"));
 }
