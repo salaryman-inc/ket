@@ -5,12 +5,13 @@ use crate::worker_pool::{
     LiveWorkerSnapshot, ManagedWorkerSession, WorkerIsolationScope, WorkerRetireReason,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use ket_core::SemanticNode;
+use ket_core::{ByteBudgetGate, ByteBudgetPermit, IngestBudgetConfig, SemanticNode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,7 @@ struct RawEmitChunk {
     idx: usize,
     paths: Vec<String>,
     pages: Vec<(u64, &'static str, String, Option<ParsePageResult>)>,
+    permit: Option<ByteBudgetPermit>,
 }
 
 enum EmitInput {
@@ -76,6 +78,7 @@ enum EmitInput {
         idx: usize,
         paths: Vec<String>,
         params_json: String,
+        permit: ByteBudgetPermit,
     },
 }
 
@@ -806,12 +809,17 @@ impl Session {
         Ok((result, telemetry))
     }
 
-    pub(super) fn parse_staged<FLoad, FOut>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn parse_staged_with_budget<FLoad, FOut>(
         self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         config: &Value,
         policy: &SandboxPolicy,
         chunk_count: usize,
+        chunk_byte_estimates: &[usize],
+        budget: &IngestBudgetConfig,
+        gate: &ByteBudgetGate,
+        cancel: Option<&AtomicBool>,
         load_chunk: FLoad,
         mut on_chunk_result: FOut,
     ) -> Result<SandboxTelemetry, String>
@@ -819,6 +827,14 @@ impl Session {
         FLoad: Fn(usize) -> Result<(Vec<String>, String), String> + Sync,
         FOut: FnMut(usize, Vec<Vec<SemanticNode>>) -> Result<(), String>,
     {
+        let check_cancel = |stage: &str| -> Result<(), String> {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(format!("Ingestion cancelled during {stage}"));
+            }
+            Ok(())
+        };
+        check_cancel("worker checkout")?;
+
         let t_spawn = Instant::now();
         let mut checked = self.checkout(adapter, policy)?;
         let worker = checked.worker_mut();
@@ -837,6 +853,8 @@ impl Session {
             "params": {
                 "config": config,
                 "maxOutputBytes": policy.max_output_bytes,
+                "maxCachedSourceBytes": budget.worker_source_cache_bytes,
+                "maxParallelWorkers": budget.max_workers,
             }
         });
         let _ = worker.reply(&begin, policy, Instant::now())?;
@@ -845,12 +863,30 @@ impl Session {
 
         let t_index = Instant::now();
         let load_ref = &load_chunk;
+        let abort_stage = AtomicBool::new(false);
         let mut cached_chunks: Vec<Option<(Vec<String>, usize)>> = vec![None; chunk_count];
         std::thread::scope(|scope| -> Result<(), String> {
-            let (tx, rx) = mpsc::sync_channel::<Result<(usize, Vec<String>, String), String>>(2);
+            let (tx, rx) = mpsc::sync_channel::<
+                Result<(usize, Vec<String>, String, ByteBudgetPermit), String>,
+            >(2);
+            let abort_ref = &abort_stage;
             scope.spawn(move || {
                 for idx in 0..chunk_count {
-                    let res = load_ref(idx).map(|(paths, params_json)| (idx, paths, params_json));
+                    if abort_ref.load(Ordering::Relaxed)
+                        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        break;
+                    }
+                    let est = chunk_byte_estimates.get(idx).copied().unwrap_or(4096).max(1);
+                    let permit = match gate.acquire_with_abort(est, cancel, Some(abort_ref)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    };
+                    let res = load_ref(idx)
+                        .map(|(paths, params_json)| (idx, paths, params_json, permit));
                     let is_err = res.is_err();
                     if tx.send(res).is_err() || is_err {
                         break;
@@ -858,11 +894,31 @@ impl Session {
                 }
             });
             for _ in 0..chunk_count {
-                let (idx, paths, params_json) = rx
-                    .recv()
-                    .map_err(|_| "Staged parse index loader terminated unexpectedly".to_string())??;
+                if let Err(e) = check_cancel("parse_index") {
+                    abort_stage.store(true, Ordering::Relaxed);
+                    drop(rx);
+                    gate.notify_all();
+                    return Err(e);
+                }
+                let (idx, paths, params_json, permit) = match rx.recv() {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => {
+                        abort_stage.store(true, Ordering::Relaxed);
+                        drop(rx);
+                        gate.notify_all();
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        abort_stage.store(true, Ordering::Relaxed);
+                        gate.notify_all();
+                        return Err(
+                            "Staged parse index loader terminated unexpectedly".to_string()
+                        );
+                    }
+                };
                 if paths.is_empty() {
                     cached_chunks[idx] = Some((Vec::new(), usize::MAX));
+                    drop(permit);
                     continue;
                 }
                 worker.sequence += 1;
@@ -870,10 +926,24 @@ impl Session {
                     "{{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"plugin/parse_index\",\"params\":{params_json}}}",
                     worker.sequence
                 );
-                let reply: ParseIndexResult = worker
+                drop(params_json);
+                let reply_res: Result<ParseIndexResult, String> = worker
                     .reply_typed_raw(line, "plugin/parse_index", policy, Instant::now())
-                    .map_err(|err| annotate_file_error(err, &paths))?;
+                    .map_err(|err| annotate_file_error(err, &paths));
+                drop(permit);
+                let reply = match reply_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        abort_stage.store(true, Ordering::Relaxed);
+                        drop(rx);
+                        gate.notify_all();
+                        return Err(e);
+                    }
+                };
                 if reply.indexed != Some(paths.len() as u64) {
+                    abort_stage.store(true, Ordering::Relaxed);
+                    drop(rx);
+                    gate.notify_all();
                     return Err(annotate_file_error(
                         "Invalid plugin/parse_index response length".into(),
                         &paths,
@@ -892,23 +962,39 @@ impl Session {
             &format!("chunks={chunk_count}"),
         );
 
+        check_cancel("parse_emit start")?;
         let t_emit = Instant::now();
+        let abort_emit = AtomicBool::new(false);
         std::thread::scope(|scope| -> Result<(), String> {
-            let (load_tx, load_rx) = mpsc::sync_channel::<Result<EmitInput, String>>(4);
-            let (raw_tx, raw_rx) = mpsc::sync_channel::<Result<RawEmitChunk, String>>(4);
+            let (load_tx, load_rx) = mpsc::sync_channel::<Result<EmitInput, String>>(2);
+            let (raw_tx, raw_rx) = mpsc::sync_channel::<Result<RawEmitChunk, String>>(2);
+            let abort_loader = &abort_emit;
             scope.spawn(move || {
                 for (idx, cached) in cached_chunks.into_iter().enumerate() {
-                    let res = match cached {
-                        Some((paths, chunk_id)) => Ok(EmitInput::Cached {
+                    if abort_loader.load(Ordering::Relaxed)
+                        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        break;
+                    }
+                    let res = if let Some((paths, chunk_id)) = cached {
+                        Ok(EmitInput::Cached {
                             idx,
                             paths,
                             chunk_id,
-                        }),
-                        None => load_ref(idx).map(|(paths, params_json)| EmitInput::Inline {
-                            idx,
-                            paths,
-                            params_json,
-                        }),
+                        })
+                    } else {
+                        let est = chunk_byte_estimates.get(idx).copied().unwrap_or(4096).max(1);
+                        match gate.acquire_with_abort(est, cancel, Some(abort_loader)) {
+                            Ok(permit) => load_ref(idx).map(|(paths, params_json)| {
+                                EmitInput::Inline {
+                                    idx,
+                                    paths,
+                                    params_json,
+                                    permit,
+                                }
+                            }),
+                            Err(e) => Err(e),
+                        }
                     };
                     let is_err = res.is_err();
                     if load_tx.send(res).is_err() || is_err {
@@ -917,8 +1003,33 @@ impl Session {
                 }
             });
             let worker_ref = &mut *worker;
+            let abort_worker = &abort_emit;
             scope.spawn(move || {
+                struct WorkerAbortGuard<'a> {
+                    flag: &'a AtomicBool,
+                    gate: &'a ByteBudgetGate,
+                    completed: bool,
+                }
+                impl Drop for WorkerAbortGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            self.flag.store(true, Ordering::Relaxed);
+                            self.gate.notify_all();
+                        }
+                    }
+                }
+                let mut abort_guard = WorkerAbortGuard {
+                    flag: abort_worker,
+                    gate,
+                    completed: false,
+                };
                 for _ in 0..chunk_count {
+                    if abort_worker.load(Ordering::Relaxed)
+                        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        let _ = raw_tx.send(Err("Ingestion cancelled during parse_emit".into()));
+                        return;
+                    }
                     let loaded = match load_rx.recv() {
                         Ok(Ok(v)) => v,
                         Ok(Err(e)) => {
@@ -932,7 +1043,7 @@ impl Session {
                             return;
                         }
                     };
-                    let (idx, paths, line_body) = match loaded {
+                    let (idx, paths, line_body, input_permit) = match loaded {
                         EmitInput::Cached {
                             idx,
                             paths,
@@ -944,6 +1055,7 @@ impl Session {
                                         idx,
                                         paths,
                                         pages: Vec::new(),
+                                        permit: None,
                                     }))
                                     .is_err()
                                 {
@@ -951,19 +1063,22 @@ impl Session {
                                 }
                                 continue;
                             }
-                            (idx, paths, format!("{{\"cachedChunk\":{chunk_id}}}"))
+                            (idx, paths, format!("{{\"cachedChunk\":{chunk_id}}}"), None)
                         }
                         EmitInput::Inline {
                             idx,
                             paths,
                             params_json,
+                            permit,
                         } => {
                             if paths.is_empty() {
+                                drop(permit);
                                 if raw_tx
                                     .send(Ok(RawEmitChunk {
                                         idx,
                                         paths,
                                         pages: Vec::new(),
+                                        permit: None,
                                     }))
                                     .is_err()
                                 {
@@ -971,21 +1086,31 @@ impl Session {
                                 }
                                 continue;
                             }
-                            (idx, paths, params_json)
+                            (idx, paths, params_json, Some(permit))
                         }
                     };
                     let mut pages: Vec<(u64, &'static str, String, Option<ParsePageResult>)> =
                         Vec::new();
+                    let mut raw_bytes_acc = 0usize;
                     worker_ref.sequence += 1;
                     let mut seq = worker_ref.sequence;
                     let mut method: &'static str = "plugin/parse_emit";
                     let line = format!(
                         "{{\"jsonrpc\":\"2.0\",\"id\":{seq},\"method\":\"plugin/parse_emit\",\"params\":{line_body}}}"
                     );
+                    drop(line_body);
                     let mut raw_res = worker_ref
                         .exchange_raw_line(line, policy, Instant::now())
                         .map_err(|err| annotate_file_error(err, &paths));
+                    drop(input_permit);
                     loop {
+                        if abort_worker.load(Ordering::Relaxed)
+                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            let _ = raw_tx
+                                .send(Err("Ingestion cancelled during parse_next".into()));
+                            return;
+                        }
                         let raw = match raw_res {
                             Ok(r) => r,
                             Err(e) => {
@@ -993,6 +1118,7 @@ impl Session {
                                 return;
                             }
                         };
+                        raw_bytes_acc = raw_bytes_acc.saturating_add(raw.len());
                         let trimmed = raw.trim_end();
                         let more = if trimmed.ends_with(",\"more\":true}}") {
                             pages.push((seq, method, raw, None));
@@ -1031,25 +1157,68 @@ impl Session {
                             .exchange_raw_line(next, policy, Instant::now())
                             .map_err(|err| annotate_file_error(err, &paths));
                     }
-                    if raw_tx.send(Ok(RawEmitChunk { idx, paths, pages })).is_err() {
+                    let out_permit = match gate.acquire_output_with_abort(
+                        raw_bytes_acc.max(1),
+                        cancel,
+                        Some(abort_worker),
+                    ) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = raw_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    if raw_tx
+                        .send(Ok(RawEmitChunk {
+                            idx,
+                            paths,
+                            pages,
+                            permit: out_permit,
+                        }))
+                        .is_err()
+                    {
                         return;
                     }
                 }
+                abort_guard.completed = true;
             });
 
             for _ in 0..chunk_count {
-                let raw_chunk = raw_rx
-                    .recv()
-                    .map_err(|_| "Staged parse emit I/O thread terminated unexpectedly".to_string())??;
+                if let Err(e) = check_cancel("parse_emit decode") {
+                    abort_emit.store(true, Ordering::Relaxed);
+                    drop(raw_rx);
+                    gate.notify_all();
+                    return Err(e);
+                }
+                let raw_chunk = match raw_rx.recv() {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        abort_emit.store(true, Ordering::Relaxed);
+                        drop(raw_rx);
+                        gate.notify_all();
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        abort_emit.store(true, Ordering::Relaxed);
+                        gate.notify_all();
+                        return Err(
+                            "Staged parse emit I/O thread terminated unexpectedly".to_string()
+                        );
+                    }
+                };
                 if raw_chunk.paths.is_empty() {
-                    on_chunk_result(raw_chunk.idx, Vec::new())?;
+                    if let Err(e) = on_chunk_result(raw_chunk.idx, Vec::new()) {
+                        abort_emit.store(true, Ordering::Relaxed);
+                        drop(raw_rx);
+                        gate.notify_all();
+                        return Err(e);
+                    }
                     continue;
                 }
-                let decoded_pages: Vec<ParsePageResult> = if raw_chunk.pages.len() >= 2 {
-                    let decode_workers = std::thread::available_parallelism()
-                        .map_or(1, std::num::NonZeroUsize::get)
-                        .min(8)
-                        .min(raw_chunk.pages.len());
+                let decode_workers = budget.effective_workers(raw_chunk.pages.len());
+                let decoded_pages: Vec<ParsePageResult> = if raw_chunk.pages.len() >= 2
+                    && decode_workers > 1
+                {
                     let pages_slice = raw_chunk.pages.as_slice();
                     let paths_ref = raw_chunk.paths.as_slice();
                     let next_page = std::sync::atomic::AtomicUsize::new(0);
@@ -1091,7 +1260,16 @@ impl Session {
                         .map(|(_, _, _, pre)| pre)
                         .collect();
                     for part in worker_parts {
-                        for (p_idx, page) in part? {
+                        let part = match part {
+                            Ok(p) => p,
+                            Err(e) => {
+                                abort_emit.store(true, Ordering::Relaxed);
+                                drop(raw_rx);
+                                gate.notify_all();
+                                return Err(e);
+                            }
+                        };
+                        for (p_idx, page) in part {
                             ordered[p_idx] = Some(page);
                         }
                     }
@@ -1101,17 +1279,40 @@ impl Session {
                     for (seq, method, raw, pre) in raw_chunk.pages {
                         let page = match pre {
                             Some(p) => p,
-                            None => decode_typed_envelope::<ParsePageResult>(
+                            None => match decode_typed_envelope::<ParsePageResult>(
                                 &raw, seq, method, policy,
                             )
-                            .map_err(|err| annotate_file_error(err, &raw_chunk.paths))?,
+                            .map_err(|err| annotate_file_error(err, &raw_chunk.paths))
+                            {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    abort_emit.store(true, Ordering::Relaxed);
+                                    drop(raw_rx);
+                                    gate.notify_all();
+                                    return Err(e);
+                                }
+                            },
                         };
                         out.push(page);
                     }
                     out
                 };
-                let parsed = assemble_decoded_parse_pages(decoded_pages, &raw_chunk.paths)?;
-                on_chunk_result(raw_chunk.idx, parsed)?;
+                let parsed = match assemble_decoded_parse_pages(decoded_pages, &raw_chunk.paths) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        abort_emit.store(true, Ordering::Relaxed);
+                        drop(raw_rx);
+                        gate.notify_all();
+                        return Err(e);
+                    }
+                };
+                drop(raw_chunk.permit);
+                if let Err(e) = on_chunk_result(raw_chunk.idx, parsed) {
+                    abort_emit.store(true, Ordering::Relaxed);
+                    drop(raw_rx);
+                    gate.notify_all();
+                    return Err(e);
+                }
             }
             Ok(())
         })?;

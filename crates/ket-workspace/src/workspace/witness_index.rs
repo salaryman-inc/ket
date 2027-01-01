@@ -193,16 +193,6 @@ pub(crate) fn persist_best_effort(store_root: &Path, index: &mut WitnessIndex) -
     }
 }
 
-/// Build and persist a fresh witness index for a newly initialized workspace (`genesis`).
-/// Failures to persist are ignored because the index can always be reconstructed on demand.
-pub(crate) fn build_and_persist_genesis(
-    store_root: &Path,
-    registry: &LanguageRegistry,
-    graph: &SemanticGraph,
-) {
-    let _ = build_and_persist_genesis_strict(store_root, registry, graph);
-}
-
 /// Build and durably persist `.ket/witness-index.bin` during genesis publication,
 /// propagating storage/disk-exhaustion write failures so publication never commits partially.
 pub(crate) fn build_and_persist_genesis_strict(
@@ -215,6 +205,107 @@ pub(crate) fn build_and_persist_genesis_strict(
         return Ok(());
     };
     ket_core::startup_profile_span("witness.build", t_build, "");
+    let t_persist = std::time::Instant::now();
+    if !idx.has_uncacheable_plugin() {
+        let ket_dir = store_root.join(".ket");
+        let path = witness_index_path(store_root);
+        if ket_dir.is_dir() && !is_symlink_path(&ket_dir) && !is_symlink_path(&path) {
+            let bytes = idx.encode_binary_with_hasher(ket_crypto::fast_sha512)?;
+            write_atomic(&path, &bytes)?;
+        }
+    }
+    ket_core::startup_profile_span("witness.encode_write_sync", t_persist, "");
+    Ok(())
+}
+
+/// Build and durably persist `.ket/witness-index.bin` by streaming nodes sequentially from
+/// a verified `.kpack` archive while resolving symbol metadata against a file-backed graph.
+pub(crate) fn build_and_persist_genesis_streaming_strict(
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    file_backed_graph: &SemanticGraph,
+    pack_path: &Path,
+    pack_id: &str,
+    max_workers: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(), String> {
+    let t_build = std::time::Instant::now();
+    let built = WitnessIndex::build_from_streaming_nodes(
+        registry,
+        file_backed_graph,
+        max_workers,
+        |on_node| {
+            crate::object_pack::stream_kpack_blocks_wave_parallel(
+                pack_path,
+                pack_id,
+                max_workers,
+                cancel,
+                |nodes| {
+                    let mut candidates = Vec::new();
+                    for node in nodes {
+                        let plugin_candidate = !node.kind.is_secret()
+                            && !node.is_opaque_scope()
+                            && registry.may_discover_plugin_tests(&node.language);
+                        let is_candidate = if plugin_candidate {
+                            true
+                        } else if node.file_path.is_none() {
+                            false
+                        } else if node.kind == ket_core::NodeKind::Asset {
+                            node.file_path.as_deref().is_some_and(|p| {
+                                Path::new(p)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|ext| {
+                                        ext.eq_ignore_ascii_case("ts")
+                                            || ext.eq_ignore_ascii_case("tsx")
+                                            || ext.eq_ignore_ascii_case("js")
+                                            || ext.eq_ignore_ascii_case("jsx")
+                                            || ext.eq_ignore_ascii_case("mjs")
+                                            || ext.eq_ignore_ascii_case("cjs")
+                                            || ext.eq_ignore_ascii_case("py")
+                                    })
+                            })
+                        } else {
+                            node.language == "rs"
+                                && match node.kind {
+                                    ket_core::NodeKind::Function => {
+                                        node.leading_trivia
+                                            .as_deref()
+                                            .is_some_and(ket_lang::rust_lang::has_test_attribute)
+                                            || node.body.contains("#[test]")
+                                    }
+                                    ket_core::NodeKind::Statement => node.body.contains("#[test]"),
+                                    _ => false,
+                                }
+                        };
+                        if is_candidate {
+                            candidates.push(node.clone());
+                        }
+                    }
+                    Ok(candidates)
+                },
+                |candidates| {
+                    for node in candidates {
+                        on_node(node)?;
+                    }
+                    Ok(())
+                },
+            )
+        },
+    );
+    let mut idx = match built {
+        Ok(idx) => idx,
+        Err(err) => {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(err);
+            }
+            return Ok(());
+        }
+    };
+    ket_core::startup_profile_span("witness.build_streaming", t_build, "");
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("Genesis cancelled before witness index persistence".into());
+    }
     let t_persist = std::time::Instant::now();
     if !idx.has_uncacheable_plugin() {
         let ket_dir = store_root.join(".ket");

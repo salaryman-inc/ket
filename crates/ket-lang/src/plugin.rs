@@ -1027,18 +1027,45 @@ fn prepare_bind_graph<'a>(
     (std::borrow::Cow::Owned(effective), false)
 }
 
+#[cfg(test)]
 fn plan_staged_parse_chunks(
     file_sizes: &[u64],
     max_chunk_files: usize,
     max_chunk_bytes: usize,
 ) -> Vec<(usize, usize)> {
+    plan_staged_parse_chunks_with_oversized(
+        file_sizes,
+        max_chunk_files,
+        max_chunk_bytes,
+        max_chunk_bytes,
+    )
+}
+
+fn plan_staged_parse_chunks_with_oversized(
+    file_sizes: &[u64],
+    max_chunk_files: usize,
+    max_chunk_bytes: usize,
+    oversized_file_bytes: usize,
+) -> Vec<(usize, usize)> {
     let mut chunk_ranges = Vec::new();
     let mut total_source_bytes = 0u64;
+    let mut has_oversized = false;
     let mut chunk_start = 0usize;
     let mut chunk_bytes = 0usize;
+    let effective_oversized = oversized_file_bytes.max(1);
     for (idx, &sz) in file_sizes.iter().enumerate() {
         total_source_bytes = total_source_bytes.saturating_add(sz);
         let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
+        if sz_usize >= effective_oversized {
+            has_oversized = true;
+            if idx > chunk_start {
+                chunk_ranges.push((chunk_start, idx));
+            }
+            chunk_ranges.push((idx, idx + 1));
+            chunk_start = idx + 1;
+            chunk_bytes = 0;
+            continue;
+        }
         if idx > chunk_start
             && (idx - chunk_start >= max_chunk_files
                 || chunk_bytes.saturating_add(sz_usize) > max_chunk_bytes)
@@ -1050,7 +1077,9 @@ fn plan_staged_parse_chunks(
         chunk_bytes = chunk_bytes.saturating_add(sz_usize);
     }
     if chunk_start < file_sizes.len()
-        && (file_sizes.len() > max_chunk_files || total_source_bytes > max_chunk_bytes as u64)
+        && (has_oversized
+            || file_sizes.len() > max_chunk_files
+            || total_source_bytes > max_chunk_bytes as u64)
     {
         chunk_ranges.push((chunk_start, file_sizes.len()));
     }
@@ -1062,31 +1091,42 @@ impl ExternalPluginAdapter {
         &self,
         source_dir: &Path,
         files: &[PathBuf],
-        on_node: F,
+        mut on_node: F,
     ) -> Result<(usize, Vec<ModuleName>), String>
     where
         F: FnMut(SemanticNode),
     {
-        let (edges, modules, _) =
-            self.ingest_files_streaming_inner(source_dir, files, false, on_node)?;
+        let budget = ket_core::IngestBudgetConfig::from_env();
+        let gate = ket_core::ByteBudgetGate::new(budget.max_inflight_bytes);
+        let (edges, modules, _) = self.ingest_files_streaming_inner(
+            source_dir,
+            files,
+            false,
+            &budget,
+            &gate,
+            None,
+            &mut |node| {
+                on_node(node);
+                Ok(())
+            },
+        )?;
         Ok((edges, modules))
     }
 
-    fn ingest_files_streaming_inner<F>(
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_files_streaming_inner(
         &self,
         source_dir: &Path,
         files: &[PathBuf],
         skip_non_text: bool,
-        mut on_node: F,
-    ) -> Result<(usize, Vec<ModuleName>, usize), String>
-    where
-        F: FnMut(SemanticNode),
-    {
+        budget: &ket_core::IngestBudgetConfig,
+        gate: &ket_core::ByteBudgetGate,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_node: &mut dyn FnMut(SemanticNode) -> Result<(), String>,
+    ) -> Result<(usize, Vec<ModuleName>, usize), String> {
         type ChunkEntry = (usize, String, String);
         type ChunkMetaSlot = std::sync::Mutex<Option<Vec<ChunkEntry>>>;
         type SubPart = (Vec<ChunkEntry>, Vec<String>, String);
-        const MAX_PARSE_CHUNK_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_PARSE_CHUNK_FILES: usize = 512;
 
         let caps = self.capabilities()?;
         let model = caps.source_model.as_deref() == Some("ket.source/v1");
@@ -1170,14 +1210,28 @@ impl ExternalPluginAdapter {
                         }
                         total_edges += node.edges.len();
                         node.compact();
-                        on_node(node);
+                        on_node(node)?;
                     }
                 }
                 Ok(())
             };
 
+        let max_parse_bytes = budget.max_parse_file_bytes;
         let read_source = |abs: &Path| -> Result<Option<String>, String> {
             if skip_non_text {
+                let len = fs::metadata(abs)
+                    .map_err(|e| format!("{}: {e}", abs.display()))?
+                    .len();
+                if len > max_parse_bytes {
+                    tracing::info!(
+                        target: "ket.telemetry",
+                        event = "ingest_oversized_source_offload",
+                        language = %self.pin.id,
+                        byte_len = len,
+                        max_parse_file_bytes = max_parse_bytes,
+                    );
+                    return Ok(None);
+                }
                 let bytes = fs::read(abs).map_err(|e| format!("{}: {e}", abs.display()))?;
                 if bytes.contains(&0) {
                     return Ok(None);
@@ -1204,54 +1258,65 @@ impl ExternalPluginAdapter {
             None
         };
 
-        let chunk_ranges: Vec<(usize, usize)> = if model && caps.bounded_parse && files.len() > 1 {
-            let sizes: Vec<u64> = if files.len() >= 128 {
-                let workers = std::thread::available_parallelism()
-                    .map_or(1, std::num::NonZeroUsize::get)
-                    .min(16)
-                    .min(files.len());
-                let stride = files.len().div_ceil(workers);
-                let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in files.chunks(stride) {
-                        handles.push(scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|abs| {
-                                    fs::metadata(abs)
-                                        .map(|m| m.len())
-                                        .map_err(|e| format!("{}: {e}", abs.display()))
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        }));
+        let (chunk_ranges, chunk_byte_estimates): (Vec<(usize, usize)>, Vec<usize>) =
+            if model && caps.bounded_parse && !files.is_empty() {
+                let sizes: Vec<u64> = if files.len() >= 128 {
+                    let workers = budget.effective_workers(files.len());
+                    let stride = files.len().div_ceil(workers);
+                    let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in files.chunks(stride) {
+                            handles.push(scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|abs| {
+                                        fs::metadata(abs)
+                                            .map(|m| m.len())
+                                            .map_err(|e| format!("{}: {e}", abs.display()))
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("metadata worker"))
+                            .collect()
+                    });
+                    let mut combined = Vec::with_capacity(files.len());
+                    for part in parts {
+                        combined.extend(part?);
                     }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("metadata worker"))
-                        .collect()
-                });
-                let mut combined = Vec::with_capacity(files.len());
-                for part in parts {
-                    combined.extend(part?);
-                }
-                combined
-            } else {
-                files
+                    combined
+                } else {
+                    files
+                        .iter()
+                        .map(|abs| {
+                            fs::metadata(abs)
+                                .map(|m| m.len())
+                                .map_err(|e| format!("{}: {e}", abs.display()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+
+                let ranges = plan_staged_parse_chunks_with_oversized(
+                    &sizes,
+                    budget.max_chunk_files,
+                    budget.max_chunk_source_bytes,
+                    budget.oversized_source_file_bytes,
+                );
+                let estimates = ranges
                     .iter()
-                    .map(|abs| {
-                        fs::metadata(abs)
-                            .map(|m| m.len())
-                            .map_err(|e| format!("{}: {e}", abs.display()))
+                    .map(|&(s, e)| {
+                        let sum: u64 = sizes[s..e].iter().copied().sum();
+                        usize::try_from(sum.saturating_mul(2)).unwrap_or(usize::MAX).max(4096)
                     })
-                    .collect::<Result<Vec<_>, _>>()?
+                    .collect();
+                (ranges, estimates)
+            } else {
+                (Vec::new(), Vec::new())
             };
 
-            plan_staged_parse_chunks(&sizes, MAX_PARSE_CHUNK_FILES, MAX_PARSE_CHUNK_SOURCE_BYTES)
-        } else {
-            Vec::new()
-        };
-
-        let use_staged = model && caps.bounded_parse && files.len() > 1 && !chunk_ranges.is_empty();
+        let use_staged = model && caps.bounded_parse && !chunk_ranges.is_empty();
 
         let mut ingested_file_count = 0usize;
         if use_staged {
@@ -1264,20 +1329,21 @@ impl ExternalPluginAdapter {
             let filtered_meta_ref = &filtered_meta;
             let read_source_ref = &read_source;
             let module_for_ref = &module_for;
-            let _ = self.session.parse_staged(
+            let _ = self.session.parse_staged_with_budget(
                 self,
                 &config_val,
                 &self.sandbox_policy,
                 chunk_ranges.len(),
+                &chunk_byte_estimates,
+                budget,
+                gate,
+                cancel,
                 |chunk_idx| {
                     let (start, end) = chunk_ranges_ref[chunk_idx];
                     let slice = &files[start..end];
-                    let (kept_entries, paths, params_json) = if slice.len() >= 16 {
-                        let workers = std::thread::available_parallelism()
-                            .map_or(1, std::num::NonZeroUsize::get)
-                            .min(6)
-                            .min(slice.len());
-                        let stride = slice.len().div_ceil(workers);
+                    let read_workers = budget.effective_workers(slice.len());
+                    let (kept_entries, paths, params_json) = if slice.len() >= 16 && read_workers > 1 {
+                        let stride = slice.len().div_ceil(read_workers);
                         let parts: Vec<Result<SubPart, String>> = std::thread::scope(|scope| {
                             let mut handles = Vec::new();
                             for (chunk_i, sub_files) in slice.chunks(stride).enumerate() {
@@ -1384,12 +1450,20 @@ impl ExternalPluginAdapter {
                 },
             )?;
         } else {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Ingestion cancelled before file read".into());
+            }
             let mut entries = Vec::with_capacity(files.len());
             let mut requests = Vec::with_capacity(files.len());
+            let mut total_bytes = 0usize;
             for (global_idx, abs) in files.iter().enumerate() {
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err("Ingestion cancelled during file read".into());
+                }
                 let Some(source) = read_source(abs)? else {
                     continue;
                 };
+                total_bytes = total_bytes.saturating_add(source.len());
                 let rel = rel_posix(source_dir, abs);
                 let module = module_for(abs, &rel);
                 entries.push((global_idx, rel.clone(), module.clone()));
@@ -1399,6 +1473,7 @@ impl ExternalPluginAdapter {
             if entries.is_empty() {
                 return Ok((0, Vec::new(), 0));
             }
+            let _permit = gate.acquire(total_bytes.max(1), cancel)?;
             let results = if model {
                 let (mut v, _) = self.invoke_rpc(
                     "plugin/parse_files",
@@ -1615,11 +1690,21 @@ impl LanguageAdapter for ExternalPluginAdapter {
         source_dir: &Path,
         files: &[PathBuf],
     ) -> Result<LanguageIngestArcs, String> {
+        let budget = ket_core::IngestBudgetConfig::from_env();
+        let gate = ket_core::ByteBudgetGate::new(budget.max_inflight_bytes);
         let mut nodes = Vec::new();
-        let (edges_resolved, modules, files_ingested) =
-            self.ingest_files_streaming_inner(source_dir, files, true, |node| {
+        let (edges_resolved, modules, files_ingested) = self.ingest_files_streaming_inner(
+            source_dir,
+            files,
+            true,
+            &budget,
+            &gate,
+            None,
+            &mut |node| {
                 nodes.push(std::sync::Arc::new(node));
-            })?;
+                Ok(())
+            },
+        )?;
         Ok(LanguageIngestArcs {
             nodes,
             files_ingested,
@@ -1627,6 +1712,40 @@ impl LanguageAdapter for ExternalPluginAdapter {
             edges_resolved,
             modules,
         })
+    }
+
+    fn ingest_files_streaming_with_budget(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+        skip_non_text: bool,
+        budget: &ket_core::IngestBudgetConfig,
+        gate: &ket_core::ByteBudgetGate,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_node: &mut dyn FnMut(SemanticNode) -> Result<(), String>,
+    ) -> Result<crate::registry::LanguageIngestStreamStats, String> {
+        let (edges_resolved, modules, files_ingested) = self.ingest_files_streaming_inner(
+            source_dir,
+            files,
+            skip_non_text,
+            budget,
+            gate,
+            cancel,
+            on_node,
+        )?;
+        Ok(crate::registry::LanguageIngestStreamStats {
+            files_ingested,
+            assets_ingested: 0,
+            edges_resolved,
+            modules,
+        })
+    }
+
+    fn has_resource_extractor(&self) -> bool {
+        self.id() == "blood"
+            || self
+                .capabilities()
+                .is_ok_and(|caps| caps.supports_resources)
     }
 
     fn retire_idle_worker(&self) -> bool {

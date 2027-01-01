@@ -3715,7 +3715,9 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
         Commands::Daily(command) => return daily::run(*command),
         Commands::Ingest { dir } => {
             let reg = create_default_language_registry();
-            let res = reg.ingest_polyglot_repo(&dir)?;
+            let budget = ket_core::IngestBudgetConfig::from_env();
+            let res = reg.ingest_polyglot_streaming_summary(&dir, &budget, None)?;
+            let _ = reg.retire_idle_workers();
             println!("ket ingest summary (Rust engine):");
             println!("  sourceDir:         {}", dir.display());
             println!("  languagesDetected: {}", res.languages_detected.join(", "));

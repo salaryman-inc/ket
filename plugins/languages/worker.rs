@@ -18,6 +18,7 @@ const MAX_SERIALIZE_WORKERS: usize = 6;
 const SERIALIZE_WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 trait StagedParse {
+    fn set_max_workers(&mut self, _max_workers: usize) {}
     fn index_files(&mut self, files: &[PathBuf], sources: &Sources<'_>) -> Result<(), String>;
     fn finish_indexing(&mut self) {}
     fn emit_files(
@@ -37,7 +38,7 @@ trait StagedParse {
     ) -> Result<Vec<Vec<String>>, String> {
         let (paths, sources) = borrow_owned_batch(files);
         let per_file = self.emit_files(&paths, &sources)?;
-        serialize_file_nodes_parallel(per_file)
+        serialize_file_nodes_parallel(per_file, MAX_SERIALIZE_WORKERS)
     }
 }
 
@@ -143,12 +144,14 @@ type EncodedNodePart = Vec<(usize, Vec<String>)>;
 
 fn serialize_file_nodes_parallel(
     file_nodes: Vec<Vec<SemanticNode>>,
+    max_workers: usize,
 ) -> Result<Vec<Vec<String>>, String> {
     let total_nodes: usize = file_nodes.iter().map(Vec::len).sum();
-    if total_nodes >= 64 && file_nodes.len() >= 8 {
+    let worker_cap = max_workers.clamp(1, MAX_SERIALIZE_WORKERS);
+    if total_nodes >= 64 && file_nodes.len() >= 8 && worker_cap > 1 {
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
-            .min(MAX_SERIALIZE_WORKERS)
+            .min(worker_cap)
             .min(file_nodes.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let slice = file_nodes.as_slice();
@@ -219,7 +222,7 @@ impl PendingParse {
         page_budget: usize,
         file_nodes: Vec<Vec<SemanticNode>>,
     ) -> Result<(), String> {
-        let serialized_files = serialize_file_nodes_parallel(file_nodes)?;
+        let serialized_files = serialize_file_nodes_parallel(file_nodes, MAX_SERIALIZE_WORKERS)?;
         self.reset_serialized(page_budget, serialized_files);
         Ok(())
     }
@@ -504,6 +507,7 @@ impl PendingProject {
 struct ActiveStaged {
     root: PathBuf,
     page_budget: usize,
+    max_cached_source_bytes: usize,
     session: Box<dyn StagedParse>,
     cached_chunks: Vec<Option<Vec<(PathBuf, String)>>>,
     cached_bytes: usize,
@@ -731,16 +735,20 @@ fn dispatch(
             let owned = decode_owned_batch(batch.files, &active.root)?;
             active.session.index_files_owned(&owned)?;
             let chunk_bytes: usize = owned.iter().map(|(_, s)| s.len()).sum();
-            let cached_id =
-                if active.cached_bytes.saturating_add(chunk_bytes) <= MAX_CACHED_SOURCE_BYTES {
-                    let cid = active.cached_chunks.len();
-                    active.cached_chunks.push(Some(owned));
-                    active.cached_bytes = active.cached_bytes.saturating_add(chunk_bytes);
-                    Some(cid)
-                } else {
-                    active.cached_chunks.push(None);
-                    None
-                };
+            let single_chunk_cache_cap = (active.max_cached_source_bytes / 4).max(64 * 1024);
+            let cached_id = if active.max_cached_source_bytes > 0
+                && chunk_bytes <= single_chunk_cache_cap
+                && active.cached_bytes.saturating_add(chunk_bytes)
+                    <= active.max_cached_source_bytes
+            {
+                let cid = active.cached_chunks.len();
+                active.cached_chunks.push(Some(owned));
+                active.cached_bytes = active.cached_bytes.saturating_add(chunk_bytes);
+                Some(cid)
+            } else {
+                active.cached_chunks.push(None);
+                None
+            };
             Ok(DispatchResult::RawJson(match cached_id {
                 Some(cid) => format!("{{\"indexed\":{file_count},\"cachedChunk\":{cid}}}"),
                 None => format!("{{\"indexed\":{file_count}}}"),
@@ -828,11 +836,23 @@ fn dispatch_value(
             let max_output = p["maxOutputBytes"]
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok());
+            let max_cached_source_bytes = p["maxCachedSourceBytes"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .map_or(MAX_CACHED_SOURCE_BYTES, |v| v.min(MAX_CACHED_SOURCE_BYTES));
+            let max_parallel_workers = p["maxParallelWorkers"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .map(|v| v.max(1));
             let page_budget = effective_page_budget(max_output);
-            let session = adapter.begin_parse(root.clone(), config_text)?;
+            let mut session = adapter.begin_parse(root.clone(), config_text)?;
+            if let Some(workers) = max_parallel_workers {
+                session.set_max_workers(workers);
+            }
             *staged = Some(ActiveStaged {
                 root,
                 page_budget,
+                max_cached_source_bytes,
                 session,
                 cached_chunks: Vec::new(),
                 cached_bytes: 0,

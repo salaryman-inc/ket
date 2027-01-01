@@ -1040,6 +1040,7 @@ struct TsStagedParse {
     used_ids: HashSet<Box<str>>,
     override_ids: HashMap<(SharedStr, usize), NonZeroU32>,
     indexing_finished: bool,
+    max_workers: Option<usize>,
 }
 
 impl TsStagedParse {
@@ -1052,7 +1053,19 @@ impl TsStagedParse {
             used_ids: HashSet::new(),
             override_ids: HashMap::new(),
             indexing_finished: false,
+            max_workers: None,
         }
+    }
+
+    fn effective_workers(&self, count: usize) -> usize {
+        let cap = self
+            .max_workers
+            .map_or(MAX_PARALLEL_WORKERS, |v| v.clamp(1, MAX_PARALLEL_WORKERS));
+        thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(cap)
+            .min(count)
+            .max(1)
     }
 
     fn finish_indexing(&mut self) {
@@ -1328,6 +1341,10 @@ type EmitNodePart = Vec<(usize, Vec<SemanticNode>)>;
 type EmitJsonPart = Vec<(usize, Vec<String>)>;
 
 impl crate::StagedParse for TsStagedParse {
+    fn set_max_workers(&mut self, max_workers: usize) {
+        self.max_workers = Some(max_workers.max(1));
+    }
+
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
         if self.indexing_finished {
             return Err("Cannot index TypeScript files after emit has begun".into());
@@ -1351,11 +1368,8 @@ impl crate::StagedParse for TsStagedParse {
             let decls = parse_ts_for_index(&rel, src);
             (abs.to_path_buf(), rel, module, decls)
         };
-        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        let indexed = if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let root = self.root.as_path();
             let worker_results: Vec<Vec<(usize, IndexedTsEntry)>> = thread::scope(|scope| {
@@ -1429,11 +1443,8 @@ impl crate::StagedParse for TsStagedParse {
             let parsed = parse_ts_with_oxc(&rel, src);
             Ok(self.bind_parsed_file(abs, &rel, &module, src, parsed))
         };
-        if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let worker_results: Vec<Result<EmitNodePart, String>> =
                 thread::scope(|scope| {
@@ -1507,11 +1518,8 @@ impl crate::StagedParse for TsStagedParse {
             }
             Ok(encoded)
         };
-        if files.len() >= PARALLEL_FILE_THRESHOLD {
-            let workers = thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .min(MAX_PARALLEL_WORKERS)
-                .min(files.len());
+        let workers = self.effective_workers(files.len());
+        if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let worker_results: Vec<Result<EmitJsonPart, String>> =
                 thread::scope(|scope| {

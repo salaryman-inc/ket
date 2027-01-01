@@ -42,6 +42,22 @@ impl Scope {
         }
         Ok(scope)
     }
+    pub(crate) fn enter_for_languages(
+        registry: &LanguageRegistry,
+        languages: &std::collections::BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let scope = Self(ACTIVE.with_borrow(Vec::len), std::marker::PhantomData);
+        for &(id, _, _) in LANGUAGES {
+            if registry.is_package(id) && languages.contains(id) {
+                let w = registry
+                    .get_adapter(id)?
+                    .source_worker()
+                    .ok_or("Missing signed source worker")?;
+                ACTIVE.with_borrow_mut(|stack| stack.push(w));
+            }
+        }
+        Ok(scope)
+    }
     pub(crate) fn single(worker: ExternalPluginAdapter) -> Self {
         let i = ACTIVE.with_borrow_mut(|stack| {
             let i = stack.len();
@@ -328,6 +344,29 @@ macro_rules! proxy {
             files: &[std::path::PathBuf],
         ) -> Result<crate::registry::LanguageIngestArcs, String> {
             crate::official::worker($id)?.ingest_candidate_files_arcs(root, files)
+        }
+        fn ingest_files_streaming_with_budget(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+            skip_non_text: bool,
+            budget: &ket_core::IngestBudgetConfig,
+            gate: &ket_core::ByteBudgetGate,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+            on_node: &mut dyn FnMut(ket_core::SemanticNode) -> Result<(), String>,
+        ) -> Result<crate::registry::LanguageIngestStreamStats, String> {
+            crate::official::worker($id)?.ingest_files_streaming_with_budget(
+                root,
+                files,
+                skip_non_text,
+                budget,
+                gate,
+                cancel,
+                on_node,
+            )
+        }
+        fn has_resource_extractor(&self) -> bool {
+            $id == "blood"
         }
         fn retire_idle_worker(&self) -> bool {
             crate::official::retire_idle_worker_by_id($id)

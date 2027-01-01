@@ -29,10 +29,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 #[cfg(not(unix))]
 use std::sync::Mutex;
-use std::sync::Arc;
 use std::time::Instant;
 
 const KGRAPH_MAGIC: &[u8; 8] = b"KETGRPH1";
@@ -2320,7 +2320,6 @@ struct BatchNodeRecord {
     loc: NodeLocInfo,
     meta: SemanticNodeMeta,
     effective_file: Option<String>,
-    refs: Vec<String>,
     leaf: MerkleShardLeaf,
 }
 
@@ -2331,6 +2330,57 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
     pack_path: &Path,
     pack_id: &str,
     expected_merkle_root_hex: &str,
+) -> Result<(), String> {
+    build_graph_index_streaming_from_kpack_with_options(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+        8,
+        None,
+    )
+}
+
+/// Build `.kgraph` from `.kpack` with explicit worker cap and cancellation support, returning
+/// the opened verified file-backed [`SemanticGraph`].
+pub(crate) fn build_and_open_streaming_file_backed_graph(
+    store_root: &Path,
+    pack_path: &Path,
+    pack_id: &str,
+    expected_merkle_root_hex: &str,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<SemanticGraph, String> {
+    build_graph_index_streaming_from_kpack_with_options(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+        max_workers,
+        cancel,
+    )?;
+    let (backing, aux_meta) = FileBackedGraphStore::open_after_fresh_build(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+    )?;
+    let merkle_backing: Arc<dyn MerkleBacking<SemanticNode>> = Arc::clone(&backing) as _;
+    let index_backing: Arc<dyn GraphIndexBacking> = backing as _;
+    Ok(
+        SemanticGraph::from_file_backed(merkle_backing, index_backing, aux_meta, fast_sha512)
+            .with_store_root(store_root),
+    )
+}
+
+/// Budget- and cancellation-aware streaming `.kgraph` builder from an authoritative `.kpack`.
+pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
+    store_root: &Path,
+    pack_path: &Path,
+    pack_id: &str,
+    expected_merkle_root_hex: &str,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
     let layout = read_kpack_layout_for_graph(pack_path, pack_id)?;
     let expected_pack_bytes = decode_sha384_hex(pack_id)?;
@@ -2353,20 +2403,25 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
 
     let mut node_metas: Vec<(NodeLocInfo, SemanticNodeMeta)> =
         Vec::with_capacity(layout.entries.len());
-    let mut raw_refs: Vec<(String, Option<String>, Vec<String>)> =
+    let mut node_eff_files: Vec<(NodeId, Option<SharedStr>)> =
         Vec::with_capacity(layout.entries.len());
+    let mut interner = ket_core::ScopedNodeInterner::new();
     let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
     let mut aux_meta = GraphAuxMeta::default();
     let mut kpack_block_sha256: Vec<[u8; 32]> = vec![[0u8; 32]; layout.blocks.len()];
 
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(8);
+        .min(max_workers.clamp(1, 8));
 
     let block_count = layout.blocks.len();
+    let batch_blocks = STREAM_BUILD_BATCH_BLOCKS.min(workers.saturating_mul(2).max(2));
     let mut batch_start = 0usize;
     while batch_start < block_count {
-        let batch_end = (batch_start + STREAM_BUILD_BATCH_BLOCKS).min(block_count);
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while building graph index".into());
+        }
+        let batch_end = (batch_start + batch_blocks).min(block_count);
         let mut compressed_batch: Vec<(usize, Vec<u8>, u32)> =
             Vec::with_capacity(batch_end - batch_start);
         for (b_idx, meta) in layout
@@ -2404,13 +2459,6 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
                 let node = hydrate_legacy_binary_asset(store_root, node)?;
                 let meta = SemanticNodeMeta::from_node(&node);
                 let effective_file = effective_file_path_for_node(&node);
-                let mut refs_set = BTreeSet::new();
-                for edge in &meta.edges {
-                    refs_set.insert(edge.to.as_str().to_owned());
-                }
-                for r_id in &meta.body_refs {
-                    refs_set.insert(r_id.as_str().to_owned());
-                }
                 let (_, value_digest, entry) =
                     prehash_semantic_node_with_digest(Arc::new(node), &mut scratch, fast_sha512);
                 local_aux.record_node(&entry.key, &entry.value);
@@ -2423,7 +2471,6 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
                     },
                     meta,
                     effective_file,
-                    refs: refs_set.into_iter().collect(),
                     leaf: MerkleShardLeaf {
                         key_hash: entry.key_hash,
                         key: entry.key,
@@ -2467,10 +2514,17 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
 
         for (recs, local_aux) in batch_outputs {
             aux_meta.merge(local_aux);
-            for rec in recs {
+            for mut rec in recs {
                 let byte_idx = rec.leaf.key_hash[0] as usize;
                 shard_leaves[byte_idx].push(rec.leaf);
-                raw_refs.push((rec.meta.id.clone(), rec.effective_file, rec.refs));
+                interner.intern_node_meta(&mut rec.meta);
+                let eff = rec
+                    .effective_file
+                    .as_deref()
+                    .map(|fp| interner.intern_file_path(fp));
+                if eff.is_some() {
+                    node_eff_files.push((rec.meta.id.clone(), eff));
+                }
                 node_metas.push((rec.loc, rec.meta));
             }
         }
@@ -2537,26 +2591,28 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
             .entry(meta.name.clone())
             .or_default()
             .push((idx_u32, lang_idx));
+        for edge in &meta.edges {
+            let list = rev_edges.entry(edge.to.clone()).or_default();
+            if list.last().copied() != Some(idx_u32) {
+                list.push(idx_u32);
+            }
+        }
+        for r_id in &meta.body_refs {
+            let list = rev_edges.entry(r_id.clone()).or_default();
+            if list.last().copied() != Some(idx_u32) {
+                list.push(idx_u32);
+            }
+        }
     }
-    for (nid, eff_file, refs) in raw_refs {
+    for (nid, eff_file) in node_eff_files {
         let Some(&idx_u32) = id_to_idx.get(nid.as_str()) else {
             continue;
         };
         if let Some(fp) = eff_file {
-            by_file.entry(SharedStr::new(&fp)).or_default().push(idx_u32);
-        }
-        for target in refs {
-            rev_edges
-                .entry(SharedStr::new(&target))
-                .or_default()
-                .push(idx_u32);
+            by_file.entry(fp).or_default().push(idx_u32);
         }
     }
     for v in by_file.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    for v in rev_edges.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -2572,6 +2628,9 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         }
         slot.sort_unstable_by_key(|(idx, _)| *idx);
     }
+    drop(id_to_idx);
+    drop(lang_map);
+    drop(interner);
 
     ket_core::startup_profile_span("kgraph.merkle_and_sort", t_merkle, "");
     let t_write = std::time::Instant::now();
@@ -2594,6 +2653,7 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         &by_name,
         &rev_edges,
         &shard_leaf_indices,
+        max_workers,
     );
     ket_core::startup_profile_span("kgraph.write_compress_sync", t_write, "");
     res
@@ -2823,6 +2883,7 @@ fn write_kgraph_file_v4_from_metas(
     by_name: &BTreeMap<String, Vec<(u32, u8)>>,
     rev_edges: &BTreeMap<SharedStr, Vec<u32>>,
     shard_leaf_indices: &[Vec<(u32, [u8; 64])>],
+    max_workers: usize,
 ) -> Result<(), String> {
     let mut meta_ranges: Vec<(String, usize, usize)> = Vec::new();
     let mut start = 0usize;
@@ -2845,7 +2906,7 @@ fn write_kgraph_file_v4_from_metas(
 
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(16);
+        .min(max_workers.clamp(1, 16));
 
     let (
         meta_comp_blocks,

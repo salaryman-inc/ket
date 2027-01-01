@@ -92,6 +92,20 @@ impl ServiceBudgetTier {
             Self::Workstation32PlusGib => 6144 * MIB,
         }
     }
+
+    /// Maximum concurrent fresh imports/expensive imports coordinated across stores (`#382`/`#412`):
+    /// `1` on 8/16 GiB hosts, `2` on 32+ GiB workstations.
+    pub const fn proposed_max_concurrent_imports(self) -> usize {
+        match self {
+            Self::Budget8Gib | Self::Standard16Gib => 1,
+            Self::Workstation32PlusGib => 2,
+            Self::Custom => 4,
+        }
+    }
+}
+
+const fn default_max_concurrent_imports() -> usize {
+    1
 }
 
 #[cfg(target_os = "linux")]
@@ -131,6 +145,9 @@ pub struct AggregateBudgetConfig {
     pub aggregate_ingestion_ceiling_bytes: u64,
     /// Maximum number of expensive operations executing simultaneously across all repositories.
     pub max_concurrent_expensive_ops: usize,
+    /// Maximum number of concurrent fresh/expensive import operations across all repositories (`#382`).
+    #[serde(default = "default_max_concurrent_imports")]
+    pub max_concurrent_imports: usize,
     /// Maximum simultaneous expensive operations per repository while other repositories wait.
     pub max_per_workspace_in_flight_ops: usize,
     /// Hard upper bound on total queued operations waiting for admission.
@@ -162,6 +179,7 @@ impl AggregateBudgetConfig {
             normal_resident_target_bytes: tier.proposed_normal_resident_target_bytes(),
             aggregate_ingestion_ceiling_bytes: tier.proposed_aggregate_ingestion_ceiling_bytes(),
             max_concurrent_expensive_ops: 4,
+            max_concurrent_imports: tier.proposed_max_concurrent_imports(),
             max_per_workspace_in_flight_ops: 2,
             max_queue_depth: 64,
             max_per_workspace_queued: 16,
@@ -184,6 +202,7 @@ impl AggregateBudgetConfig {
             normal_resident_target_bytes,
             aggregate_ingestion_ceiling_bytes,
             max_concurrent_expensive_ops: 4,
+            max_concurrent_imports: 4,
             max_per_workspace_in_flight_ops: 2,
             max_queue_depth: 64,
             max_per_workspace_queued: 16,
@@ -220,6 +239,15 @@ impl AggregateBudgetConfig {
     ) -> Self {
         self.max_concurrent_expensive_ops = max_concurrent_expensive_ops;
         self.max_per_workspace_in_flight_ops = max_per_workspace_in_flight_ops;
+        if matches!(self.tier, ServiceBudgetTier::Custom) {
+            self.max_concurrent_imports = max_concurrent_expensive_ops;
+        }
+        self
+    }
+
+    /// Override maximum concurrent fresh/expensive import operations across stores (`#382`).
+    pub const fn with_max_concurrent_imports(mut self, max_concurrent_imports: usize) -> Self {
+        self.max_concurrent_imports = max_concurrent_imports;
         self
     }
 
@@ -554,6 +582,7 @@ struct SchedulerState {
     in_flight_reserved_bytes: u64,
     queued_requested_bytes: u64,
     active_expensive_ops: usize,
+    active_import_ops: usize,
     active_interactive_ops: usize,
     peak_queue_depth: usize,
     peak_in_flight_bytes: u64,
@@ -583,6 +612,7 @@ impl SchedulerState {
             in_flight_reserved_bytes: 0,
             queued_requested_bytes: 0,
             active_expensive_ops: 0,
+            active_import_ops: 0,
             active_interactive_ops: 0,
             peak_queue_depth: 0,
             peak_in_flight_bytes: 0,
@@ -630,6 +660,12 @@ impl SchedulerState {
         let max_conc = self.config.max_concurrent_expensive_ops.max(1);
         if self.active_expensive_ops >= max_conc {
             return false;
+        }
+        if class == WorkClass::ExpensiveImport {
+            let max_imports = self.config.max_concurrent_imports.max(1).min(max_conc);
+            if self.active_import_ops >= max_imports {
+                return false;
+            }
         }
         if other_stores_waiting {
             let store_active_exp = self
@@ -719,6 +755,9 @@ impl SchedulerState {
         }
         if work_class.is_expensive() {
             self.active_expensive_ops += 1;
+            if work_class == WorkClass::ExpensiveImport {
+                self.active_import_ops += 1;
+            }
         } else {
             self.active_interactive_ops += 1;
         }
@@ -862,6 +901,9 @@ impl Drop for WorkPermit {
                 .saturating_sub(res.reserved_bytes);
             if res.work_class.is_expensive() {
                 guard.active_expensive_ops = guard.active_expensive_ops.saturating_sub(1);
+                if res.work_class == WorkClass::ExpensiveImport {
+                    guard.active_import_ops = guard.active_import_ops.saturating_sub(1);
+                }
             } else {
                 guard.active_interactive_ops = guard.active_interactive_ops.saturating_sub(1);
             }

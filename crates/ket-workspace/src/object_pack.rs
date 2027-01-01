@@ -7,13 +7,16 @@
 //! fail-closed `schemaVersion` checking, `0o600` Unix permissions, and exhaustive
 //! `ket fsck` verification.
 
+use crate::checkpoint_codec::CompactHeaderOwned;
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{
-    hash_contract_bytes, prehash_semantic_node, CacheMetricsSnapshot, CacheSlotId, GraphAuxMeta,
-    PrehashedMerkleEntry, ScopedNodeInterner, SemanticGraph, SemanticNode, SharedBoundedCache,
-    SharedStr, WorkspaceCacheBudgets, WorkspaceCachePool,
+    compute_root_from_shard_summaries, compute_shard_summary_from_leaves, hash_contract_bytes,
+    prehash_semantic_node, prehash_semantic_node_with_digest, CacheMetricsSnapshot, CacheSlotId,
+    GraphAuxMeta, MerkleShardLeaf, MerkleShardSummary, PrehashedMerkleEntry, ScopedNodeInterner,
+    SemanticGraph, SemanticNode, SharedBoundedCache, SharedStr, WorkspaceCacheBudgets,
+    WorkspaceCachePool,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
@@ -1098,6 +1101,615 @@ pub(crate) fn build_and_write_object_pack(
             node_locs,
         },
     })
+}
+
+/// Result returned when streaming a staged node spool directly into a durable `.kpack` file.
+#[derive(Debug)]
+pub(crate) struct StreamedObjectPack {
+    pub(crate) pack_id: String,
+    pub(crate) merkle_root_hex: String,
+    pub(crate) node_count: usize,
+    pub(crate) compact_headers: Vec<CompactHeaderOwned>,
+    pub(crate) bytes_written: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SpoolPackSource<'a> {
+    Spool(usize),
+    Added(&'a str),
+}
+
+struct BuiltWaveBlock {
+    compressed: Vec<u8>,
+    uncompressed_len: u32,
+    entries: Vec<(u32, u32, [u8; 48])>,
+    headers: Vec<CompactHeaderOwned>,
+    leaves: Vec<(usize, MerkleShardLeaf)>,
+}
+
+enum WaveNodeInput {
+    RawSpool(Vec<u8>),
+    Owned(Box<SemanticNode>),
+}
+
+/// Stream public nodes from a [`ket_lang::StagedNodeSpool`] + [`ket_lang::StagedCrossFileLinks`]
+/// directly into a content-addressed `.ket/objects/packs/<sha384>.kpack` file in bounded memory,
+/// using bounded wave-parallel serialization, hashing, and zstd compression across `max_workers`
+/// threads without ever retaining all blocks or node bodies simultaneously in RAM.
+pub(crate) fn build_and_write_object_pack_streaming_from_spool(
+    packs_dir: &Path,
+    spool: &mut ket_lang::StagedNodeSpool,
+    links: &ket_lang::StagedCrossFileLinks,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<StreamedObjectPack, String> {
+    let mut order = Vec::with_capacity(spool.len() + links.added_nodes.len());
+    for (idx, rec) in spool.records().iter().enumerate() {
+        if links.added_nodes.contains_key(&rec.id) {
+            continue;
+        }
+        order.push((
+            SpoolPackSource::Spool(idx),
+            rec.raw_len as usize,
+            rec.module.clone(),
+            rec.file_path.clone(),
+            rec.order_rank,
+            rec.id.clone(),
+        ));
+    }
+    for (id, node) in &links.added_nodes {
+        order.push((
+            SpoolPackSource::Added(id.as_str()),
+            estimated_node_bytes(node),
+            node.module.clone(),
+            node.file_path.clone(),
+            node.order_rank,
+            node.id.clone(),
+        ));
+    }
+    order.sort_unstable_by(|a, b| {
+        (
+            a.2.as_str(),
+            a.3.as_deref().unwrap_or(""),
+            a.4.unwrap_or(i64::MAX),
+            a.5.as_str(),
+        )
+            .cmp(&(
+                b.2.as_str(),
+                b.3.as_deref().unwrap_or(""),
+                b.4.unwrap_or(i64::MAX),
+                b.5.as_str(),
+            ))
+    });
+
+    let node_count = order.len();
+    let mut block_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur_est = 0usize;
+    for (i, item) in order.iter().enumerate() {
+        if i > start && cur_est.saturating_add(item.1) > TARGET_BLOCK_BYTES {
+            block_ranges.push((start, i));
+            start = i;
+            cur_est = 0;
+        }
+        cur_est = cur_est.saturating_add(item.1);
+        if cur_est >= TARGET_BLOCK_BYTES {
+            block_ranges.push((start, i + 1));
+            start = i + 1;
+            cur_est = 0;
+        }
+    }
+    if start < node_count {
+        block_ranges.push((start, node_count));
+    }
+
+    ensure_directory(packs_dir)?;
+    let err = |e: io::Error| format!("Atomic streaming pack write in {}: {e}", packs_dir.display());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ket-pack-tmp-")
+        .tempfile_in(packs_dir)
+        .map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+    }
+
+    let placeholder_hdr = [0u8; HEADER_LEN];
+    tmp.as_file_mut().write_all(&placeholder_hdr).map_err(err)?;
+
+    let mut block_metas: Vec<BlockMeta> = Vec::with_capacity(block_ranges.len());
+    let mut index_entries: Vec<IndexEntry> = Vec::with_capacity(node_count);
+    let mut compact_headers: Vec<CompactHeaderOwned> = Vec::with_capacity(node_count);
+    let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
+    let mut cur_offset = HEADER_LEN as u64;
+
+    let build_one_block = |items: Vec<WaveNodeInput>| -> Result<BuiltWaveBlock, String> {
+        let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
+        let mut merkle_scratch = Vec::with_capacity(8192);
+        let mut entries = Vec::with_capacity(items.len());
+        let mut headers = Vec::with_capacity(items.len());
+        let mut leaves = Vec::with_capacity(items.len());
+
+        for item in items {
+            let (mut node, pre_serialized) = match item {
+                WaveNodeInput::RawSpool(raw_json) => {
+                    let parsed: SemanticNode = serde_json::from_slice(&raw_json)
+                        .map_err(|e| format!("Decode staged node from spool: {e}"))?;
+                    (parsed, Some(raw_json))
+                }
+                WaveNodeInput::Owned(n) => (*n, None),
+            };
+            let has_delta = links.node_deltas.contains_key(&node.id);
+            if has_delta {
+                links.apply_to_node(&mut node);
+            }
+            let offset = raw_buf.len();
+            if ket_lang::legacy_binary_asset_digest(&node).is_some() {
+                node.compact();
+                serde_json::to_writer(&mut raw_buf, &ContentObjectStore::stored_node(&node))
+                    .map_err(|e| e.to_string())?;
+            } else if !has_delta {
+                if let Some(raw_json) = pre_serialized {
+                    raw_buf.extend_from_slice(&raw_json);
+                } else {
+                    node.compact();
+                    serde_json::to_writer(&mut raw_buf, &node).map_err(|e| e.to_string())?;
+                }
+            } else {
+                node.compact();
+                serde_json::to_writer(&mut raw_buf, &node).map_err(|e| e.to_string())?;
+            }
+            let raw_slice = &raw_buf[offset..];
+            let raw_len = u32::try_from(raw_slice.len())
+                .map_err(|_| format!("Node {} exceeds 4 GiB pack blob limit", node.id))?;
+            let offset_u32 = u32::try_from(offset)
+                .map_err(|_| format!("Block overflow serializing node {}", node.id))?;
+            let blob_sha384: [u8; 48] = fast_sha384(raw_slice);
+            let contract_sha384: [u8; 48] = hash_contract_bytes(&node.contract);
+
+            let id = node.id.clone();
+            let module = node.module.clone();
+            let name = node.name.clone();
+            let kind = node.kind.clone();
+            let language = node.language.clone();
+
+            let (_, value_digest, entry) =
+                prehash_semantic_node_with_digest(Arc::new(node), &mut merkle_scratch, fast_sha512);
+            leaves.push((
+                entry.key_hash[0] as usize,
+                MerkleShardLeaf {
+                    key_hash: entry.key_hash,
+                    key: entry.key,
+                    value_digest,
+                    leaf_hash: entry.leaf_hash,
+                },
+            ));
+            headers.push(CompactHeaderOwned {
+                id,
+                module,
+                name,
+                kind,
+                language,
+                contract_sha384,
+                blob_sha384,
+            });
+            entries.push((offset_u32, raw_len, blob_sha384));
+        }
+
+        let uncompressed_len = u32::try_from(raw_buf.len())
+            .map_err(|_| "Uncompressed object pack block exceeds u32".to_string())?;
+        if raw_buf.len() > MAX_UNCOMPRESSED_BLOCK_BYTES {
+            return Err(format!(
+                "Single node block of {} bytes exceeds maximum pack block size",
+                raw_buf.len()
+            ));
+        }
+        let compressed = ket_lang::zstd_compress_block(&raw_buf, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd pack compress: {e}"))?;
+        Ok(BuiltWaveBlock {
+            compressed,
+            uncompressed_len,
+            entries,
+            headers,
+            leaves,
+        })
+    };
+
+    let workers = max_workers.clamp(1, 8);
+    let wave_blocks = workers.max(1);
+    let mut file_writer = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+
+    for wave in block_ranges.chunks(wave_blocks) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while writing object pack".into());
+        }
+
+        let mut spool_reads: Vec<(u32, usize, usize, usize)> = Vec::new();
+        let mut wave_slots: Vec<Vec<Option<WaveNodeInput>>> = Vec::with_capacity(wave.len());
+        for (b_local, &(s, e)) in wave.iter().enumerate() {
+            let mut slot = Vec::with_capacity(e - s);
+            for (pos, item) in order[s..e].iter().enumerate() {
+                match item.0 {
+                    SpoolPackSource::Spool(rec_idx) => {
+                        let block_idx = spool.records()[rec_idx].block_idx;
+                        spool_reads.push((block_idx, rec_idx, b_local, pos));
+                        slot.push(None);
+                    }
+                    SpoolPackSource::Added(id) => {
+                        let node = links
+                            .added_nodes
+                            .get(id)
+                            .ok_or_else(|| format!("Missing added resource node {id}"))?
+                            .clone();
+                        slot.push(Some(WaveNodeInput::Owned(Box::new(node))));
+                    }
+                }
+            }
+            wave_slots.push(slot);
+        }
+        spool_reads.sort_unstable_by_key(|&(b_idx, rec_idx, _, _)| (b_idx, rec_idx));
+        for (_, rec_idx, b_local, pos) in spool_reads {
+            let mut raw = Vec::new();
+            spool.read_node_raw_into(rec_idx, &mut raw)?;
+            wave_slots[b_local][pos] = Some(WaveNodeInput::RawSpool(raw));
+        }
+
+        let wave_node_lists: Vec<Vec<WaveNodeInput>> = wave_slots
+            .into_iter()
+            .map(|slot| slot.into_iter().map(Option::unwrap).collect())
+            .collect();
+
+        let built_wave: Vec<BuiltWaveBlock> = if workers == 1 || wave_node_lists.len() == 1 {
+            let mut out = Vec::with_capacity(wave_node_lists.len());
+            for list in wave_node_lists {
+                out.push(build_one_block(list)?);
+            }
+            out
+        } else {
+            let build_ref = &build_one_block;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = wave_node_lists
+                    .into_iter()
+                    .map(|list| scope.spawn(move || build_ref(list)))
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(
+                        h.join()
+                            .map_err(|_| "Streaming pack block worker panicked".to_string())??,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?
+        };
+
+        for built in built_wave {
+            let compressed_len = u32::try_from(built.compressed.len())
+                .map_err(|_| "Compressed block exceeds u32".to_string())?;
+            let block_idx = u32::try_from(block_metas.len())
+                .map_err(|_| "Object pack block count overflow".to_string())?;
+            file_writer.write_all(&built.compressed).map_err(err)?;
+            block_metas.push(BlockMeta {
+                file_offset: cur_offset,
+                compressed_len,
+                uncompressed_len: built.uncompressed_len,
+            });
+            cur_offset = cur_offset.saturating_add(u64::from(compressed_len));
+            for (offset_in_block, raw_len, sha384) in built.entries {
+                index_entries.push(IndexEntry {
+                    sha384,
+                    block_idx,
+                    offset_in_block,
+                    raw_len,
+                });
+            }
+            compact_headers.extend(built.headers);
+            for (byte_idx, leaf) in built.leaves {
+                shard_leaves[byte_idx].push(leaf);
+            }
+        }
+    }
+    file_writer.flush().map_err(err)?;
+    drop(file_writer);
+
+    index_entries.sort_unstable_by_key(|a| a.sha384);
+    index_entries.dedup_by(|a, b| a.sha384 == b.sha384);
+    let entry_count = index_entries.len();
+    let block_count = block_metas.len();
+    let index_offset = cur_offset;
+
+    {
+        let mut table_writer = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+        for meta in &block_metas {
+            table_writer
+                .write_all(&meta.file_offset.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&meta.compressed_len.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&meta.uncompressed_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        for entry in &index_entries {
+            table_writer.write_all(&entry.sha384).map_err(err)?;
+            table_writer
+                .write_all(&entry.block_idx.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&entry.offset_in_block.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&entry.raw_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        table_writer.flush().map_err(err)?;
+    }
+
+    let mut header_bytes = [0u8; HEADER_LEN];
+    header_bytes[0..8].copy_from_slice(PACK_MAGIC);
+    header_bytes[8..12].copy_from_slice(&PACK_SCHEMA_VERSION.to_le_bytes());
+    header_bytes[12..16].copy_from_slice(&FLAG_ZSTD.to_le_bytes());
+    header_bytes[16..20].copy_from_slice(&(entry_count as u32).to_le_bytes());
+    header_bytes[20..24].copy_from_slice(&(block_count as u32).to_le_bytes());
+    header_bytes[24..32].copy_from_slice(&index_offset.to_le_bytes());
+
+    let file = tmp.as_file_mut();
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+    file.write_all(&header_bytes).map_err(err)?;
+    file.flush().map_err(err)?;
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+
+    let mut hasher = FastSha384::new();
+    let mut hash_buf = vec![0u8; 256 * 1024];
+    let mut hashed_bytes = 0usize;
+    loop {
+        let n = file.read(&mut hash_buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&hash_buf[..n]);
+        hashed_bytes = hashed_bytes.saturating_add(n);
+    }
+    let pack_sha384: [u8; 48] = hasher.finalize();
+    file.write_all(&pack_sha384).map_err(err)?;
+    file.write_all(PACK_FOOTER_MAGIC).map_err(err)?;
+    file.flush().map_err(err)?;
+    let total_written = hashed_bytes.saturating_add(FOOTER_LEN);
+
+    let pack_id = hex::encode(pack_sha384);
+    let pack_path = packs_dir.join(format!("{pack_id}.kpack"));
+    let bytes_written = if pack_path.is_file() {
+        drop(tmp);
+        0
+    } else {
+        tmp.as_file().sync_all().map_err(err)?;
+        let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
+        if let Err(e) = fs::rename(&sibling, &pack_path) {
+            let _ = fs::remove_file(&sibling);
+            return Err(format!("Atomic pack write {}: {e}", pack_path.display()));
+        }
+        sync_directory(packs_dir)?;
+        total_written
+    };
+
+    let mut shard_summaries: Box<[MerkleShardSummary; 256]> =
+        vec![MerkleShardSummary::default(); 256]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+    if workers > 1 && node_count >= 2048 {
+        let leaves_slice = shard_leaves.as_slice();
+        let chunk_sz = 256usize.div_ceil(workers);
+        let computed: Vec<(usize, MerkleShardSummary)> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk_start in (0..256).step_by(chunk_sz) {
+                let chunk_end = (chunk_start + chunk_sz).min(256);
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    for (offset, leaves) in leaves_slice[chunk_start..chunk_end].iter().enumerate() {
+                        if !leaves.is_empty() {
+                            let idx = chunk_start + offset;
+                            local.push((
+                                idx,
+                                compute_shard_summary_from_leaves(leaves, fast_sha512),
+                            ));
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::new();
+            for h in handles {
+                all.extend(h.join().expect("merkle shard summary worker panicked"));
+            }
+            all
+        });
+        for (idx, summary) in computed {
+            shard_summaries[idx] = summary;
+        }
+    } else {
+        for (idx, leaves) in shard_leaves.iter().enumerate() {
+            if !leaves.is_empty() {
+                shard_summaries[idx] = compute_shard_summary_from_leaves(leaves, fast_sha512);
+            }
+        }
+    }
+    let merkle_root_hex = hex::encode(compute_root_from_shard_summaries(
+        &shard_summaries,
+        fast_sha512,
+    ));
+
+    compact_headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(StreamedObjectPack {
+        pack_id,
+        merkle_root_hex,
+        node_count,
+        compact_headers,
+        bytes_written,
+    })
+}
+
+/// Stream `.kpack` blocks in bounded parallel waves of up to `max_workers` compressed blocks,
+/// invoking `process_block` in parallel on each decoded block and delivering results in exact
+/// deterministic block order to `on_wave_output` without retaining full pack contents in RAM.
+pub(crate) fn stream_kpack_blocks_wave_parallel<T, F, M>(
+    pack_path: &Path,
+    expected_pack_id: &str,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
+    process_block: F,
+    mut on_wave_output: M,
+) -> Result<(), String>
+where
+    T: Send,
+    F: Fn(&[SemanticNode]) -> Result<T, String> + Sync,
+    M: FnMut(T) -> Result<(), String>,
+{
+    let layout = read_kpack_layout_for_graph(pack_path, expected_pack_id)?;
+    let block_count = layout.blocks.len();
+    if block_count == 0 {
+        return Ok(());
+    }
+    let mut per_block: Vec<Vec<(u32, u32)>> = vec![Vec::new(); block_count];
+    for entry in &layout.entries {
+        per_block[entry.block_idx as usize].push((entry.offset_in_block, entry.raw_len));
+    }
+    let mut file = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let workers = max_workers.clamp(1, 8);
+    let flags = layout.flags;
+    let process_ref = &process_block;
+
+    for wave_start in (0..block_count).step_by(workers) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while streaming object pack".into());
+        }
+        let wave_end = (wave_start + workers).min(block_count);
+        let mut wave_inputs = Vec::with_capacity(wave_end - wave_start);
+        for b_idx in wave_start..wave_end {
+            let meta = layout.blocks[b_idx];
+            file.seek(SeekFrom::Start(meta.file_offset))
+                .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+            let mut comp_buf = vec![0u8; meta.compressed_len as usize];
+            file.read_exact(&mut comp_buf)
+                .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+            wave_inputs.push((comp_buf, meta.uncompressed_len, per_block[b_idx].as_slice()));
+        }
+
+        let decode_and_process =
+            |(comp_buf, uncomp_len, ranges): (Vec<u8>, u32, &[(u32, u32)])| -> Result<T, String> {
+                let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
+                let mut raw_buf = Vec::with_capacity(uncomp_len as usize);
+                decompress_block_into(flags, &comp_buf, uncomp_len, &mut decompressor, &mut raw_buf)?;
+                let mut nodes = Vec::with_capacity(ranges.len());
+                for &(off, len) in ranges {
+                    let s = off as usize;
+                    let e = s + len as usize;
+                    let node: SemanticNode = serde_json::from_slice(&raw_buf[s..e]).map_err(|err| {
+                        format!("Corrupt packed node in {}: {err}", pack_path.display())
+                    })?;
+                    nodes.push(node);
+                }
+                process_ref(&nodes)
+            };
+
+        let wave_results: Vec<T> = if workers == 1 || wave_inputs.len() == 1 {
+            let mut out = Vec::with_capacity(wave_inputs.len());
+            for inp in wave_inputs {
+                out.push(decode_and_process(inp)?);
+            }
+            out
+        } else {
+            let fn_ref = &decode_and_process;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = wave_inputs
+                    .into_iter()
+                    .map(|inp| scope.spawn(move || fn_ref(inp)))
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(
+                        h.join()
+                            .map_err(|_| "Wave kpack reader worker panicked".to_string())??,
+                    );
+                }
+                Ok::<_, String>(out)
+            })?
+        };
+
+        for item in wave_results {
+            on_wave_output(item)?;
+        }
+    }
+    Ok(())
+}
+
+/// Sequentially stream and decode every [`SemanticNode`] from a verified `.kpack` archive one
+/// 512 KiB block at a time, using a single reusable decompression buffer so peak memory stays
+/// strictly bounded regardless of total repository node count.
+#[allow(dead_code)]
+pub(crate) fn stream_nodes_from_kpack_sequential(
+    pack_path: &Path,
+    expected_pack_id: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_node: impl FnMut(SemanticNode) -> Result<(), String>,
+) -> Result<(), String> {
+    let layout = read_kpack_layout_for_graph(pack_path, expected_pack_id)?;
+    let mut per_block: Vec<Vec<(u32, u32, [u8; 48])>> = vec![Vec::new(); layout.blocks.len()];
+    for entry in &layout.entries {
+        per_block[entry.block_idx as usize].push((
+            entry.offset_in_block,
+            entry.raw_len,
+            entry.sha384,
+        ));
+    }
+    let mut file = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
+    let mut comp_buf = Vec::new();
+    let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
+
+    for (b_idx, meta) in layout.blocks.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while streaming object pack".into());
+        }
+        let items = &per_block[b_idx];
+        if items.is_empty() {
+            continue;
+        }
+        file.seek(SeekFrom::Start(meta.file_offset))
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        comp_buf.resize(meta.compressed_len as usize, 0);
+        file.read_exact(&mut comp_buf)
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        decompress_block_into(
+            layout.flags,
+            &comp_buf,
+            meta.uncompressed_len,
+            &mut decompressor,
+            &mut raw_buf,
+        )?;
+        for &(off, len, expected_sha) in items {
+            let s = off as usize;
+            let e = s + len as usize;
+            let slice = raw_buf
+                .get(s..e)
+                .ok_or_else(|| format!("Corrupt object pack {}: slice out of range", pack_path.display()))?;
+            if fast_sha384(slice) != expected_sha {
+                return Err(format!(
+                    "SHA-384 mismatch streaming packed object from {}",
+                    pack_path.display()
+                ));
+            }
+            let mut node: SemanticNode = serde_json::from_slice(slice)
+                .map_err(|err| format!("Corrupt packed node JSON: {err}"))?;
+            node.compact();
+            on_node(node)?;
+        }
+    }
+    Ok(())
 }
 
 /// Read, integrity-verify, and parallel-decode all [`SemanticNode`]s from a `.kpack` file.
