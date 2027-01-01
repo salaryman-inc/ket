@@ -1,8 +1,8 @@
 use super::{ExternalPluginAdapter, SandboxPolicy, SandboxTelemetry};
 use crate::sandbox::{spawn_sandboxed_interactive, SandboxedChild};
 use crate::worker_pool::{
-    current_worker_scope, global_pool, measure_pid_memory_bytes, LiveWorkerSnapshot,
-    ManagedWorkerSession, WorkerIsolationScope, WorkerRetireReason,
+    current_worker_scope_checked, global_pool, measure_pid_memory_bytes, LiveWorkerSlotGuard,
+    LiveWorkerSnapshot, ManagedWorkerSession, WorkerIsolationScope, WorkerRetireReason,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ket_core::SemanticNode;
@@ -201,6 +201,7 @@ struct Worker {
     last: Instant,
     sequence: u64,
     bind_graph: Option<ket_core::SemanticGraph>,
+    _slot_guard: LiveWorkerSlotGuard,
 }
 
 #[derive(Debug)]
@@ -525,7 +526,8 @@ impl Session {
     }
 
     pub(super) fn retire_if_idle(&self) -> bool {
-        let count = self.retire_all_idle();
+        let scope = crate::worker_pool::current_worker_scope();
+        let count = self.retire_store(&scope.store_key);
         if count > 0 {
             global_pool().record_retire(count, WorkerRetireReason::Explicit);
             global_pool().notify_change();
@@ -547,7 +549,7 @@ impl Session {
         policy: &SandboxPolicy,
     ) -> Result<CheckedOutWorker, String> {
         self.ensure_registered();
-        let scope = current_worker_scope();
+        let scope = current_worker_scope_checked()?;
         let idle = idle_timeout();
         let mut stale_to_drop = Vec::new();
         let mut crashed_count = 0usize;
@@ -627,7 +629,7 @@ impl Session {
             return Ok(checked);
         }
 
-        global_pool().ensure_capacity_for_spawn()?;
+        let spawn_slot = global_pool().acquire_spawn_slot()?;
 
         let t_spawn = Instant::now();
         let (scratch, staged_entry, program, args) = adapter.stage()?;
@@ -649,17 +651,6 @@ impl Session {
         let _ = staged_entry;
 
         let pid = child.pid();
-        let worker = Worker {
-            launcher,
-            child,
-            scratch,
-            #[cfg(target_os = "linux")]
-            staged_launch,
-            policy: policy.clone(),
-            last: Instant::now(),
-            sequence: 0,
-            bind_graph: None,
-        };
         let plugin_id = adapter.pin.id.clone();
         let active_id = {
             let mut guard = self
@@ -680,6 +671,19 @@ impl Session {
                 },
             );
             id
+        };
+        let live_slot_guard = spawn_slot.commit();
+        let worker = Worker {
+            launcher,
+            child,
+            scratch,
+            #[cfg(target_os = "linux")]
+            staged_launch,
+            policy: policy.clone(),
+            last: Instant::now(),
+            sequence: 0,
+            bind_graph: None,
+            _slot_guard: live_slot_guard,
         };
         global_pool().record_spawn(scope_miss);
         Ok(CheckedOutWorker {
@@ -2067,6 +2071,10 @@ mod tests {
             last: Instant::now(),
             sequence: 1,
             bind_graph: None,
+            _slot_guard: crate::worker_pool::global_pool()
+                .acquire_spawn_slot()
+                .unwrap()
+                .commit(),
         };
         let reply = worker
             .exchange_raw_line(

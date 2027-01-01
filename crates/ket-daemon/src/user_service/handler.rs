@@ -63,7 +63,10 @@ use crate::workspace::{
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::{EventReplayBuffer, DEFAULT_EVENT_REPLAY_CAPACITY};
-use ket_lang::{enter_worker_scope, scoped_worker_diagnostics, WorkerIsolationScope};
+use ket_lang::{
+    enter_service_worker_thread, enter_worker_scope, scoped_worker_diagnostics,
+    WorkerIsolationScope,
+};
 use ket_workspace_host::{
     discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
     DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions, LocalWorkspaceHost,
@@ -1510,6 +1513,7 @@ impl ServiceIpcHandler for UserServiceHandler {
         ctx: &AuthenticatedRequestContext,
         request: &BoundServiceRequest<Value>,
     ) -> WorkspaceResult<Value> {
+        let _service_thread_guard = enter_service_worker_thread();
         let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
         let store_key = store_id.as_key();
         let worker_scope = worker_scope_for_caller(&ctx.store, &ctx.verified_caller);
@@ -1539,7 +1543,7 @@ impl ServiceIpcHandler for UserServiceHandler {
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
         let (work_class, estimated_bytes) =
             classify_work_request(&request.operation, &request.payload, mutates);
-        let permit = self
+        let _permit = self
             .host
             .acquire_work_permit(
                 WorkRequest {
@@ -1571,26 +1575,26 @@ impl ServiceIpcHandler for UserServiceHandler {
             mutates || request.operation != OP_WORKSPACE_CONTEXT,
         )?;
 
-        if permit.waited_in_queue() {
-            let recheck = leased
-                .runtime()
-                .with_workspace(|ws| {
-                    let _lock = ws.lock_current()?;
-                    Ok(verify_caller_still_authorized_after_queue(
-                        ws,
-                        &ctx.verified_caller,
-                        self.clock.now_unix_secs(),
-                    ))
-                })
-                .map_err(WorkspaceError::from_legacy_message)?;
-            if let Err(err) = recheck {
-                let _ = self.host.revoke_actor(
-                    &store_id,
-                    ctx.verified_caller.actor_id(),
-                    Some(&worker_scope.trust_boundary_digest),
-                );
-                return Err(err);
-            }
+        let recheck = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let _lock = ws.lock_current()?;
+                Ok(AgentAuthorizer::revalidate_verified_caller(
+                    ws,
+                    &ctx.store,
+                    &ctx.verified_caller,
+                    &ctx.operation_policy,
+                    self.clock.as_ref(),
+                ))
+            })
+            .map_err(WorkspaceError::from_legacy_message)?;
+        if let Err(err) = recheck {
+            let _ = self.host.revoke_actor(
+                &store_id,
+                ctx.verified_caller.actor_id(),
+                Some(&worker_scope.trust_boundary_digest),
+            );
+            return Err(err);
         }
 
         let _worker_scope_guard = enter_worker_scope(worker_scope);
@@ -1742,6 +1746,9 @@ impl ServiceIpcHandler for UserServiceHandler {
         ctx: &AuthenticatedRequestContext,
         request: &ReconcileReceiptRequest,
     ) -> WorkspaceResult<ReconciliationOutcome> {
+        let _service_thread_guard = enter_service_worker_thread();
+        let _worker_scope_guard =
+            enter_worker_scope(worker_scope_for_caller(&ctx.store, &ctx.verified_caller));
         let leased = self.acquire_store_lease(
             &ctx.store,
             LeaseKind::ReadSession,
@@ -1777,6 +1784,9 @@ impl ServiceIpcHandler for UserServiceHandler {
         request: &ResumeSubscriptionRequest,
         cursor_mac_key: &[u8; 32],
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        let _service_thread_guard = enter_service_worker_thread();
+        let _worker_scope_guard =
+            enter_worker_scope(worker_scope_for_caller(&ctx.store, &ctx.verified_caller));
         let cursor = BoundSubscriptionCursor::decode_token(&request.cursor_token)?;
         let leased = self.acquire_store_lease(
             &ctx.store,
@@ -2383,60 +2393,8 @@ fn worker_scope_for_caller(
         caller.actor_id().to_owned(),
         authority_kind,
         caller.effective_policy_fingerprint(),
+        caller.credential_digest(),
     )
-}
-
-fn verify_caller_still_authorized_after_queue(
-    ws: &KetWorkspaceServer,
-    caller: &VerifiedCallerAuthority,
-    now_unix: u64,
-) -> WorkspaceResult<()> {
-    let actor_id = caller.actor_id();
-    if ws.access.revoked_actors.contains_key(actor_id) {
-        return Err(WorkspaceError::permission_denied(format!(
-            "Actor '{actor_id}' was revoked while queued for service execution"
-        ))
-        .with_details(json!({
-            "kind": "authority_revoked_while_queued",
-            "actorId": actor_id,
-        })));
-    }
-    match caller {
-        VerifiedCallerAuthority::Agent(agent) => {
-            if ws.revoked_cert_ids.contains(&agent.cert_id) || now_unix > agent.not_after {
-                return Err(WorkspaceError::permission_denied(format!(
-                    "Agent certificate '{}' for '{actor_id}' is no longer valid after queueing",
-                    agent.cert_id
-                ))
-                .with_details(json!({
-                    "kind": "authority_revoked_while_queued",
-                    "actorId": actor_id,
-                    "certId": agent.cert_id,
-                })));
-            }
-            if ws.effective_actor_policy(actor_id).is_none() {
-                return Err(WorkspaceError::permission_denied(format!(
-                    "Effective capability policy for '{actor_id}' was removed while queued"
-                ))
-                .with_details(json!({
-                    "kind": "authority_revoked_while_queued",
-                    "actorId": actor_id,
-                })));
-            }
-        }
-        VerifiedCallerAuthority::Human(_) => {
-            if !ws.human_actors.contains(actor_id) {
-                return Err(WorkspaceError::permission_denied(format!(
-                    "Human actor '{actor_id}' is no longer enrolled after queueing"
-                ))
-                .with_details(json!({
-                    "kind": "authority_revoked_while_queued",
-                    "actorId": actor_id,
-                })));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn extract_revoked_actor_target(operation: &str, payload: &Value) -> Option<String> {

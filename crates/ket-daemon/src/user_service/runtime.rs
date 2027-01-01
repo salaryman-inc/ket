@@ -478,6 +478,9 @@ impl UserServiceServer {
         let app = build_control_router(control_state);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .on_thread_start(|| {
+                ket_lang::mark_service_worker_thread();
+            })
             .enable_all()
             .build()
             .map_err(|e| WorkspaceError::general(format!("Build service control runtime: {e}")))?;

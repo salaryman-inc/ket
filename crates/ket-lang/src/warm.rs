@@ -4026,8 +4026,13 @@ impl WarmVerificationPool {
     /// Return the warm verifier session for `scope` (bound to the active worker isolation
     /// trust boundary when present), evicting the least-recently-used scope if the pool
     /// exceeds `MAX_POOLED_SCOPES`.
+    ///
+    /// On a service worker thread without an explicit non-standalone scope, returns a fresh
+    /// unpooled verifier instead of falling back to any shared standalone session.
     pub fn session(&self, scope: &str) -> Arc<Mutex<WarmVerifier>> {
-        let active_scope = crate::worker_pool::current_worker_scope();
+        let Ok(active_scope) = crate::worker_pool::current_worker_scope_checked() else {
+            return Arc::new(Mutex::new(WarmVerifier::new()));
+        };
         let effective_key = if active_scope.is_standalone() {
             scope.to_owned()
         } else {

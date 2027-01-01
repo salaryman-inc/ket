@@ -27,14 +27,15 @@ use ket_daemon::{
     init_ket_workspace_in, open_human_lens, KetWorkspaceServer, McpProfile, WorkspaceErrorCode,
 };
 use ket_lang::{
-    live_worker_snapshots, retire_all_idle_workers, set_worker_pool_policy, worker_pool_telemetry,
+    current_worker_scope_checked, enter_service_worker_thread, live_worker_snapshots,
+    retire_all_idle_workers, set_worker_pool_policy, worker_pool_telemetry, LanguageAdapter,
     WorkerPoolPolicy,
 };
 use ket_workspace_host::CanonicalStoreId;
 use serde_json::json;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -767,5 +768,504 @@ fn idle_worker_pool_retires_workers_event_driven_without_periodic_polling() {
     server
         .disable_and_release(BoundedWaitPolicy::default())
         .unwrap();
+    set_worker_pool_policy(WorkerPoolPolicy::default());
+}
+
+#[test]
+fn policy_narrowed_while_queued_fails_closed_and_purges_old_worker() {
+    let _serial = WORKER_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = retire_all_idle_workers();
+    set_worker_pool_policy(WorkerPoolPolicy {
+        max_live_workers: 4,
+        max_idle_workers: 4,
+        idle_timeout_ms: Some(30_000),
+        ..WorkerPoolPolicy::default()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("narrow-repo");
+
+    let now_unix = SystemClock::new().now_unix_secs();
+    let (alice_key, id) = init_rust_repo(&repo, &key_home, "alice", "narrow_fn");
+    let (agent_key, agent_cert) = enroll_scoped_agent(
+        &repo,
+        &key_home,
+        &alice_key,
+        "agent-narrow",
+        vec!["narrow-repo".to_owned()],
+        now_unix,
+    );
+    let _ = retire_all_idle_workers();
+
+    let clock = Arc::new(ManualClock::new(now_unix));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.aggregate_budget = AggregateBudgetConfig::default()
+        .with_concurrency(1, 1)
+        .with_queue_bounds(8, 4, 4, Duration::from_secs(10));
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let client_agent = connect_client(&state_dir, "cli-narrow-warm", "agent-narrow", &clock);
+    let signer_agent = CallerSigner::agent(agent_key, agent_cert).unwrap();
+
+    rust_prepare_edit(
+        &client_agent,
+        &id,
+        &signer_agent,
+        "agent-narrow",
+        "narrow_fn",
+        2,
+        &clock,
+    );
+    let store_id = CanonicalStoreId::local(&id.canonical_store_root);
+    let store_key = store_id.as_key();
+    assert!(
+        live_worker_snapshots()
+            .iter()
+            .any(|s| s.store_key == store_key && s.plugin_id == "rs"),
+        "expected warm rust worker before narrowing"
+    );
+
+    let blocker = server
+        .host()
+        .acquire_work_permit(
+            WorkRequest {
+                store_key: store_key.clone(),
+                actor_id: "alice".to_owned(),
+                trust_boundary_id: "tb-alice".to_owned(),
+                work_class: WorkClass::ExpensiveVerify,
+                estimated_bytes: 1024 * 1024,
+                operation_label: "hold-slot".to_owned(),
+            },
+            None,
+            Some(&store_id),
+        )
+        .unwrap();
+
+    let state_dir_q = state_dir;
+    let id_q = id;
+    let signer_q = signer_agent;
+    let clock_q = Arc::clone(&clock);
+    let queued_req = thread::spawn(move || {
+        let c = connect_client(&state_dir_q, "cli-narrow-queued", "agent-narrow", &clock_q);
+        c.call_tool(
+            &id_q,
+            &signer_q,
+            None,
+            "ket_check",
+            json!({ "code": "pub fn narrow_fn(x: i64) -> i64 { x + 77 }\n" }),
+            &*clock_q,
+        )
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while server.host().scheduler().telemetry_report().queued_ops < 1
+        && Instant::now() < wait_deadline
+    {
+        thread::yield_now();
+    }
+    assert_eq!(server.host().scheduler().telemetry_report().queued_ops, 1);
+
+    let retired_before = worker_pool_telemetry().retired_revocation_total;
+    {
+        let leased = server
+            .host()
+            .acquire_lease(
+                &store_id,
+                &ket_daemon::user_service::LocalOpenOptions::default(),
+                ket_workspace_host::LeaseKind::WriteOperation,
+                "narrow-policy",
+            )
+            .unwrap();
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                let mut narrowed = CapabilityPolicy::operator_full();
+                narrowed.allowed_nodes = vec!["other_module::*".to_owned()];
+                narrowed.can_land_lens = false;
+                ws.policies.insert("agent-narrow".to_owned(), narrowed);
+                ws.persist_all()?;
+                Ok(())
+            })
+            .unwrap();
+        leased.release();
+    }
+
+    drop(blocker);
+
+    let err = queued_req
+        .join()
+        .unwrap()
+        .expect_err("narrowed policy while queued must fail closed on dequeue");
+    assert_eq!(err.code, WorkspaceErrorCode::PermissionDenied);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("kind"))
+            .and_then(serde_json::Value::as_str),
+        Some("policy_changed_while_queued")
+    );
+    assert!(
+        worker_pool_telemetry().retired_revocation_total > retired_before,
+        "stale worker for narrowed policy must be purged immediately"
+    );
+    assert!(
+        live_worker_snapshots()
+            .iter()
+            .all(|s| s.store_key != store_key),
+        "no worker bound to the pre-narrowing policy may survive"
+    );
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+    let _ = retire_all_idle_workers();
+    set_worker_pool_policy(WorkerPoolPolicy::default());
+}
+
+#[test]
+fn credential_rotation_forces_new_worker_scope_and_key_rotation_while_queued_fails_closed() {
+    let _serial = WORKER_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = retire_all_idle_workers();
+    set_worker_pool_policy(WorkerPoolPolicy {
+        max_live_workers: 6,
+        max_idle_workers: 6,
+        idle_timeout_ms: Some(30_000),
+        ..WorkerPoolPolicy::default()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("rotate-repo");
+
+    let now_unix = SystemClock::new().now_unix_secs();
+    let (alice_key, id) = init_rust_repo(&repo, &key_home, "alice", "rot_fn");
+    let (agent_key, cert_v1) = enroll_scoped_agent(
+        &repo,
+        &key_home,
+        &alice_key,
+        "agent-rot",
+        vec!["rotate-repo".to_owned()],
+        now_unix,
+    );
+    let cert_v2 = sign_cert(
+        &alice_key,
+        ShortLivedCert {
+            cert_id: "cert-agent-rot-v2-narrowed".to_owned(),
+            actor_id: "agent-rot".to_owned(),
+            issuer_id: alice_key.actor_id.clone(),
+            not_before: now_unix.saturating_sub(60),
+            not_after: now_unix.saturating_add(3600),
+            subject_public_key_b64: agent_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_repos: vec!["rotate-repo".to_owned()],
+                allowed_modules: vec!["lib".to_owned()],
+                allowed_read_modules: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let _ = retire_all_idle_workers();
+
+    let clock = Arc::new(ManualClock::new(now_unix));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.aggregate_budget = AggregateBudgetConfig::default()
+        .with_concurrency(1, 1)
+        .with_queue_bounds(8, 4, 4, Duration::from_secs(10));
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let client_rot = connect_client(&state_dir, "cli-rot", "agent-rot", &clock);
+    let signer_v1 = CallerSigner::agent(agent_key.clone(), cert_v1).unwrap();
+    let signer_v2 = CallerSigner::agent(agent_key, cert_v2).unwrap();
+    let store_id = CanonicalStoreId::local(&id.canonical_store_root);
+    let store_key = store_id.as_key();
+
+    rust_prepare_edit(&client_rot, &id, &signer_v1, "agent-rot", "rot_fn", 1, &clock);
+    let pid_v1 = live_worker_snapshots()
+        .into_iter()
+        .find(|s| s.store_key == store_key && s.plugin_id == "rs")
+        .and_then(|s| s.pid)
+        .expect("expected live worker for cert v1");
+
+    let misses_before = worker_pool_telemetry().scope_misses_total;
+    rust_prepare_edit(&client_rot, &id, &signer_v2, "agent-rot", "rot_fn", 2, &clock);
+    let pids_after: Vec<u32> = live_worker_snapshots()
+        .into_iter()
+        .filter(|s| s.store_key == store_key && s.plugin_id == "rs")
+        .filter_map(|s| s.pid)
+        .collect();
+    assert_eq!(
+        pids_after.len(),
+        2,
+        "rotated/narrowed agent cert must NOT reuse old cert's worker (pids={pids_after:?})"
+    );
+    assert!(pids_after.contains(&pid_v1));
+    assert_ne!(pids_after[0], pids_after[1]);
+    assert!(worker_pool_telemetry().scope_misses_total > misses_before);
+
+    let blocker = server
+        .host()
+        .acquire_work_permit(
+            WorkRequest {
+                store_key,
+                actor_id: "agent-rot".to_owned(),
+                trust_boundary_id: "tb-hold".to_owned(),
+                work_class: WorkClass::ExpensiveVerify,
+                estimated_bytes: 1024 * 1024,
+                operation_label: "hold-key-rot".to_owned(),
+            },
+            None,
+            Some(&store_id),
+        )
+        .unwrap();
+
+    let state_dir_q = state_dir;
+    let id_q = id;
+    let signer_alice = CallerSigner::human(alice_key).unwrap();
+    let clock_q = Arc::clone(&clock);
+    let queued_human = thread::spawn(move || {
+        let c = connect_client(&state_dir_q, "cli-alice-rot", "alice", &clock_q);
+        c.call_tool(
+            &id_q,
+            &signer_alice,
+            None,
+            "ket_check",
+            json!({ "code": "pub fn rot_fn(x: i64) -> i64 { x + 55 }\n" }),
+            &*clock_q,
+        )
+    });
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while server.host().scheduler().telemetry_report().queued_ops < 1
+        && Instant::now() < wait_deadline
+    {
+        thread::yield_now();
+    }
+    assert_eq!(server.host().scheduler().telemetry_report().queued_ops, 1);
+
+    let replacement_key = ActorKeyPair::generate("alice").unwrap();
+    {
+        let leased = server
+            .host()
+            .acquire_lease(
+                &store_id,
+                &ket_daemon::user_service::LocalOpenOptions::default(),
+                ket_workspace_host::LeaseKind::WriteOperation,
+                "rotate-human-key",
+            )
+            .unwrap();
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                ws.keys
+                    .keys
+                    .insert("alice".to_owned(), replacement_key.public_only());
+                ws.persist_all()?;
+                Ok(())
+            })
+            .unwrap();
+        leased.release();
+    }
+
+    drop(blocker);
+
+    let err = queued_human
+        .join()
+        .unwrap()
+        .expect_err("human key rotation while queued must fail closed on dequeue");
+    assert_eq!(err.code, WorkspaceErrorCode::PermissionDenied);
+    assert_eq!(
+        err.details
+            .as_ref()
+            .and_then(|d| d.get("kind"))
+            .and_then(serde_json::Value::as_str),
+        Some("key_rotated_while_queued")
+    );
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+    let _ = retire_all_idle_workers();
+    set_worker_pool_policy(WorkerPoolPolicy::default());
+}
+
+#[test]
+fn concurrent_worker_starts_respect_cap_one_isolate_scopes_and_forbid_standalone_fallback() {
+    let _serial = WORKER_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = retire_all_idle_workers();
+
+    {
+        let _svc_thread = enter_service_worker_thread();
+        assert!(
+            current_worker_scope_checked().is_err(),
+            "service worker thread without explicit isolation scope must fail closed"
+        );
+        let rs_adapter = ket_lang::RustLanguageAdapter;
+        let bind_err = rs_adapter
+            .bind_edit(
+                &ket_core::SemanticGraph::new(std::iter::empty()),
+                &ket_lang::LanguageBindRequest {
+                    module: "lib".to_owned(),
+                    code: "pub fn blocked() -> i64 { 1 }\n".to_owned(),
+                    target_node_id: None,
+                    behavior_tags: Vec::new(),
+                },
+            )
+            .expect_err("service worker thread must refuse standalone language worker spawn");
+        assert!(
+            bind_err.contains("standalone"),
+            "expected standalone-fallback refusal, got: {bind_err}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("service-state");
+    let repo_a = tmp.path().join("conc-repo-a");
+    let repo_b = tmp.path().join("conc-repo-b");
+
+    let now_unix = SystemClock::new().now_unix_secs();
+    let (alice_a, id_a) = init_rust_repo(&repo_a, &key_home, "alice", "conc_fn_a");
+    let (alice_b, id_b) = init_rust_repo(&repo_b, &key_home, "alice", "conc_fn_b");
+    let (agent_key, agent_cert) = enroll_scoped_agent(
+        &repo_a,
+        &key_home,
+        &alice_a,
+        "agent-conc",
+        vec!["conc-repo-a".to_owned()],
+        now_unix,
+    );
+    let _ = retire_all_idle_workers();
+
+    set_worker_pool_policy(WorkerPoolPolicy {
+        max_live_workers: 1,
+        max_idle_workers: 1,
+        idle_timeout_ms: Some(30_000),
+        acquire_wait_timeout_ms: 15_000,
+        ..WorkerPoolPolicy::default()
+    });
+
+    let clock = Arc::new(ManualClock::new(now_unix));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let barrier = Arc::new(Barrier::new(2));
+    let t1 = {
+        let state_dir = state_dir.clone();
+        let id_a = id_a.clone();
+        let signer_a = CallerSigner::human(alice_a.clone()).unwrap();
+        let clock = Arc::clone(&clock);
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            let client = connect_client(&state_dir, "cli-cap1-a", "alice", &clock);
+            barrier.wait();
+            rust_prepare_edit(&client, &id_a, &signer_a, "alice", "conc_fn_a", 1, &clock);
+        })
+    };
+    let t2 = {
+        let state_dir = state_dir.clone();
+        let signer_b = CallerSigner::human(alice_b).unwrap();
+        let clock = Arc::clone(&clock);
+        let barrier = Arc::clone(&barrier);
+        thread::spawn(move || {
+            let client = connect_client(&state_dir, "cli-cap1-b", "alice", &clock);
+            barrier.wait();
+            rust_prepare_edit(&client, &id_b, &signer_b, "alice", "conc_fn_b", 2, &clock);
+        })
+    };
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let tel_cap1 = worker_pool_telemetry();
+    assert!(
+        tel_cap1.live_workers <= 1 && tel_cap1.reserved_live_workers <= 1,
+        "parallel starts under cap=1 must never exceed 1 live worker (tel={tel_cap1:?})"
+    );
+    assert_eq!(tel_cap1.in_flight_spawns, 0);
+
+    let _ = retire_all_idle_workers();
+    set_worker_pool_policy(WorkerPoolPolicy {
+        max_live_workers: 4,
+        max_idle_workers: 4,
+        idle_timeout_ms: Some(30_000),
+        acquire_wait_timeout_ms: 15_000,
+        ..WorkerPoolPolicy::default()
+    });
+
+    let iso_barrier = Arc::new(Barrier::new(2));
+    let i1 = {
+        let state_dir = state_dir.clone();
+        let id_a = id_a.clone();
+        let signer_a = CallerSigner::human(alice_a).unwrap();
+        let clock = Arc::clone(&clock);
+        let barrier = Arc::clone(&iso_barrier);
+        thread::spawn(move || {
+            let client = connect_client(&state_dir, "cli-iso-alice", "alice", &clock);
+            barrier.wait();
+            rust_prepare_edit(&client, &id_a, &signer_a, "alice", "conc_fn_a", 10, &clock);
+        })
+    };
+    let i2 = {
+        let id_a = id_a.clone();
+        let signer_agent = CallerSigner::agent(agent_key, agent_cert).unwrap();
+        let clock = Arc::clone(&clock);
+        let barrier = Arc::clone(&iso_barrier);
+        thread::spawn(move || {
+            let client = connect_client(&state_dir, "cli-iso-agent", "agent-conc", &clock);
+            barrier.wait();
+            rust_prepare_edit(
+                &client,
+                &id_a,
+                &signer_agent,
+                "agent-conc",
+                "conc_fn_a",
+                11,
+                &clock,
+            );
+        })
+    };
+    i1.join().unwrap();
+    i2.join().unwrap();
+
+    let store_key_a = CanonicalStoreId::local(&id_a.canonical_store_root).as_key();
+    let snaps = live_worker_snapshots();
+    let repo_a_pids: Vec<u32> = snaps
+        .iter()
+        .filter(|s| s.store_key == store_key_a && s.plugin_id == "rs")
+        .filter_map(|s| s.pid)
+        .collect();
+    assert_eq!(
+        repo_a_pids.len(),
+        2,
+        "concurrent alice + agent calls must isolate into 2 distinct workers: {repo_a_pids:?}"
+    );
+    assert_ne!(repo_a_pids[0], repo_a_pids[1]);
+    assert!(
+        snaps.iter().all(|s| s.store_key != "standalone"),
+        "service worker threads must never spawn standalone workers"
+    );
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+    let _ = retire_all_idle_workers();
     set_worker_pool_policy(WorkerPoolPolicy::default());
 }

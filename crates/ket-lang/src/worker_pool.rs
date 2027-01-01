@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -36,8 +36,10 @@ pub struct WorkerIsolationScope {
     pub workspace_id: String,
     /// Authenticated caller actor identifier (`"standalone"` in single-user CLI mode).
     pub actor_id: String,
-    /// Domain-separated SHA-256 digest binding store, workspace, actor, authority kind, and
-    /// effective capability policy fingerprint.
+    /// Credential binding digest (agent certificate SHA-256 or human public-key SHA-256).
+    pub credential_digest: String,
+    /// Domain-separated SHA-256 digest binding store, workspace, actor, authority kind,
+    /// credential identity/scope, and effective capability policy fingerprint.
     pub trust_boundary_digest: String,
 }
 
@@ -48,32 +50,38 @@ impl WorkerIsolationScope {
             store_key: "standalone".to_owned(),
             workspace_id: "standalone".to_owned(),
             actor_id: "standalone".to_owned(),
+            credential_digest: "standalone".to_owned(),
             trust_boundary_digest: "standalone".to_owned(),
         }
     }
 
-    /// Construct a strict multi-repository, authorization-scoped worker isolation boundary.
+    /// Construct a strict multi-repository, authorization-scoped worker isolation boundary
+    /// covering credential identity/narrowing/rotation and effective capability policy.
     pub fn new(
         store_key: impl Into<String>,
         workspace_id: impl Into<String>,
         actor_id: impl Into<String>,
         authority_kind: &str,
         policy_fingerprint: &str,
+        credential_digest: impl Into<String>,
     ) -> Self {
         let store_key = store_key.into();
         let workspace_id = workspace_id.into();
         let actor_id = actor_id.into();
+        let credential_digest = credential_digest.into();
         let trust_boundary_digest = compute_trust_boundary_digest(
             &store_key,
             &workspace_id,
             &actor_id,
             authority_kind,
             policy_fingerprint,
+            &credential_digest,
         );
         Self {
             store_key,
             workspace_id,
             actor_id,
+            credential_digest,
             trust_boundary_digest,
         }
     }
@@ -95,16 +103,17 @@ impl WorkerIsolationScope {
 }
 
 /// Compute a deterministic SHA-256 trust-boundary digest binding store, workspace, actor,
-/// authority kind, and effective policy fingerprint.
+/// authority kind, credential digest (cert or public key), and effective policy fingerprint.
 pub fn compute_trust_boundary_digest(
     store_key: &str,
     workspace_id: &str,
     actor_id: &str,
     authority_kind: &str,
     policy_fingerprint: &str,
+    credential_digest: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"ket-worker-trust-boundary-v1:");
+    hasher.update(b"ket-worker-trust-boundary-v2:");
     hasher.update(store_key.as_bytes());
     hasher.update([0]);
     hasher.update(workspace_id.as_bytes());
@@ -114,11 +123,52 @@ pub fn compute_trust_boundary_digest(
     hasher.update(authority_kind.as_bytes());
     hasher.update([0]);
     hasher.update(policy_fingerprint.as_bytes());
+    hasher.update([0]);
+    hasher.update(credential_digest.as_bytes());
     hex::encode(hasher.finalize())
 }
 
 thread_local! {
     static ACTIVE_WORKER_SCOPES: RefCell<Vec<WorkerIsolationScope>> = const { RefCell::new(Vec::new()) };
+    static SERVICE_WORKER_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Permanently mark the current OS thread as a multi-repository service worker thread.
+///
+/// Threads marked with this flag MUST enter a non-standalone [`WorkerIsolationScope`] before
+/// spawning or reusing any language worker; falling back to the shared standalone scope fails
+/// closed.
+pub fn mark_service_worker_thread() {
+    SERVICE_WORKER_THREAD.set(true);
+}
+
+/// Return `true` when the current thread is marked as a multi-repository service worker thread.
+pub fn is_service_worker_thread() -> bool {
+    SERVICE_WORKER_THREAD.get()
+}
+
+/// RAII guard marking the current thread as a service worker thread and restoring the previous
+/// setting on drop.
+#[derive(Debug)]
+pub struct ServiceWorkerThreadGuard {
+    prev: bool,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ServiceWorkerThreadGuard {
+    fn drop(&mut self) {
+        SERVICE_WORKER_THREAD.set(self.prev);
+    }
+}
+
+/// Mark the current thread as requiring an explicit non-standalone [`WorkerIsolationScope`]
+/// for the lifetime of the returned guard.
+pub fn enter_service_worker_thread() -> ServiceWorkerThreadGuard {
+    let prev = SERVICE_WORKER_THREAD.replace(true);
+    ServiceWorkerThreadGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// RAII guard binding the current thread's language and verification worker calls to a
@@ -151,7 +201,7 @@ pub fn enter_worker_scope(scope: WorkerIsolationScope) -> WorkerScopeGuard {
 }
 
 /// Return the currently active thread-local [`WorkerIsolationScope`], defaulting to
-/// [`WorkerIsolationScope::standalone`].
+/// [`WorkerIsolationScope::standalone`] when outside a service worker thread.
 pub fn current_worker_scope() -> WorkerIsolationScope {
     ACTIVE_WORKER_SCOPES.with_borrow(|stack| {
         stack
@@ -159,6 +209,25 @@ pub fn current_worker_scope() -> WorkerIsolationScope {
             .cloned()
             .unwrap_or_else(WorkerIsolationScope::standalone)
     })
+}
+
+/// Return the active thread-local [`WorkerIsolationScope`], failing closed if a multi-repository
+/// service worker thread attempts to fall back to the shared standalone scope.
+pub fn current_worker_scope_checked() -> Result<WorkerIsolationScope, String> {
+    let explicit = ACTIVE_WORKER_SCOPES.with_borrow(|stack| stack.last().cloned());
+    match explicit {
+        Some(scope) if !scope.is_standalone() => Ok(scope),
+        Some(_) if is_service_worker_thread() => Err(
+            "Refusing to use shared standalone worker scope inside a multi-repository service worker thread"
+                .to_owned(),
+        ),
+        Some(scope) => Ok(scope),
+        None if is_service_worker_thread() => Err(
+            "Refusing fallback to shared standalone worker scope inside a multi-repository service worker thread"
+                .to_owned(),
+        ),
+        None => Ok(WorkerIsolationScope::standalone()),
+    }
 }
 
 /// Global policy bounding live/idle external workers across all isolation scopes.
@@ -248,11 +317,19 @@ pub struct WorkerPoolTelemetry {
     pub live_workers: usize,
     pub active_workers: usize,
     pub idle_workers: usize,
+    #[serde(default)]
+    pub in_flight_spawns: usize,
+    #[serde(default)]
+    pub reserved_live_workers: usize,
+    #[serde(default)]
+    pub peak_reserved_live_workers: usize,
     pub max_live_workers: usize,
     pub max_idle_workers: usize,
     pub active_scopes: usize,
     pub estimated_worker_bytes: u64,
     pub spawned_total: u64,
+    #[serde(default)]
+    pub failed_spawns_total: u64,
     pub reused_total: u64,
     pub retired_idle_total: u64,
     pub retired_pressure_total: u64,
@@ -300,7 +377,11 @@ pub type WorkerLifecycleNotifier = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 struct PoolStats {
     policy: WorkerPoolPolicy,
+    reserved_live_workers: usize,
+    in_flight_spawns: usize,
+    peak_reserved_live_workers: usize,
     spawned_total: u64,
+    failed_spawns_total: u64,
     reused_total: u64,
     retired_idle_total: u64,
     retired_pressure_total: u64,
@@ -314,6 +395,89 @@ struct PoolStats {
     wake_generation: u64,
     reaper_started: bool,
     notifiers: Vec<WorkerLifecycleNotifier>,
+}
+
+/// RAII reservation held while a new worker process is staging, spawning, and registering.
+///
+/// If dropped without calling [`Self::commit`] (due to spawn failure, cancellation, or panic),
+/// atomically releases the reserved live-worker slot and wakes waiting callers.
+pub(crate) struct SpawnSlotGuard {
+    pool: Arc<WorkerPoolCoordinator>,
+    committed: bool,
+}
+
+impl fmt::Debug for SpawnSlotGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpawnSlotGuard")
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpawnSlotGuard {
+    /// Convert this in-flight spawn reservation into a [`LiveWorkerSlotGuard`] owned by the
+    /// live worker process for its entire lifetime.
+    pub(crate) fn commit(mut self) -> LiveWorkerSlotGuard {
+        self.committed = true;
+        let mut guard = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_spawns = guard.in_flight_spawns.saturating_sub(1);
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        self.pool.cv.notify_all();
+        drop(guard);
+        LiveWorkerSlotGuard {
+            pool: Arc::clone(&self.pool),
+        }
+    }
+}
+
+impl Drop for SpawnSlotGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut guard = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight_spawns = guard.in_flight_spawns.saturating_sub(1);
+        guard.reserved_live_workers = guard.reserved_live_workers.saturating_sub(1);
+        guard.failed_spawns_total = guard.failed_spawns_total.saturating_add(1);
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        self.pool.cv.notify_all();
+    }
+}
+
+/// RAII live-worker slot guard owned by each running worker process.
+///
+/// Must be declared after the child process handle in `Worker` so the child process exits
+/// before the slot is released back to the global pool.
+pub(crate) struct LiveWorkerSlotGuard {
+    pool: Arc<WorkerPoolCoordinator>,
+}
+
+impl fmt::Debug for LiveWorkerSlotGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveWorkerSlotGuard")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for LiveWorkerSlotGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.reserved_live_workers = guard.reserved_live_workers.saturating_sub(1);
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        self.pool.cv.notify_all();
+    }
 }
 
 /// Process-wide coordinator enforcing global worker bounds, LRU cross-scope eviction,
@@ -563,43 +727,61 @@ impl WorkerPoolCoordinator {
         (live, idle)
     }
 
-    /// Ensure capacity exists to spawn a new worker by retiring LRU idle workers first, or
-    /// blocking fairly on the coordinator condvar if all worker slots are actively busy.
-    pub(crate) fn ensure_capacity_for_spawn(&self) -> Result<(), String> {
-        let policy = self.policy();
-        let max_live = policy.max_live_workers.max(1);
-        let deadline = Instant::now() + policy.acquire_wait_timeout();
+    /// Atomically reserve a live-worker slot before staging or spawning a new worker process.
+    ///
+    /// Enforces `max_live_workers` under `self.state` so concurrent checkouts cannot
+    /// oversubscribe the cap, retires LRU idle workers when capacity is occupied by idle
+    /// processes, and uses generation-checked `Condvar` waits so wakeups are never missed.
+    pub(crate) fn acquire_spawn_slot(self: &Arc<Self>) -> Result<SpawnSlotGuard, String> {
+        let initial_policy = self.policy();
+        let deadline = Instant::now() + initial_policy.acquire_wait_timeout();
         loop {
-            let (live, _) = self.count_live_and_idle();
-            if live < max_live {
-                return Ok(());
-            }
-            let evicted = self.retire_lru_idle(live - max_live + 1, WorkerRetireReason::CapacityEviction);
-            if evicted > 0 {
-                let (live_after, _) = self.count_live_and_idle();
-                if live_after < max_live {
-                    return Ok(());
-                }
-            }
-            if crate::is_cancelled() {
-                return Err("Worker acquisition cancelled".to_owned());
-            }
-            let now = Instant::now();
-            if now >= deadline {
+            let observed_gen = {
                 let mut guard = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let max_live = guard.policy.max_live_workers.max(1);
+                if guard.reserved_live_workers < max_live {
+                    guard.reserved_live_workers = guard.reserved_live_workers.saturating_add(1);
+                    guard.in_flight_spawns = guard.in_flight_spawns.saturating_add(1);
+                    if guard.reserved_live_workers > guard.peak_reserved_live_workers {
+                        guard.peak_reserved_live_workers = guard.reserved_live_workers;
+                    }
+                    guard.wake_generation = guard.wake_generation.saturating_add(1);
+                    return Ok(SpawnSlotGuard {
+                        pool: Arc::clone(self),
+                        committed: false,
+                    });
+                }
+                guard.wake_generation
+            };
+
+            let evicted = self.retire_lru_idle(1, WorkerRetireReason::CapacityEviction);
+            if evicted > 0 {
+                continue;
+            }
+
+            if crate::is_cancelled() {
+                return Err("Worker acquisition cancelled".to_owned());
+            }
+
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_live = guard.policy.max_live_workers.max(1);
+            if guard.reserved_live_workers < max_live || guard.wake_generation != observed_gen {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
                 guard.wait_timeouts_total = guard.wait_timeouts_total.saturating_add(1);
                 return Err(format!(
                     "Timed out waiting for a language worker slot (max_live_workers={max_live})"
                 ));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = self
                 .cv
                 .wait_timeout(guard, remaining)
@@ -746,11 +928,15 @@ impl WorkerPoolCoordinator {
             live_workers: snapshots.len(),
             active_workers: active,
             idle_workers: idle,
+            in_flight_spawns: guard.in_flight_spawns,
+            reserved_live_workers: guard.reserved_live_workers,
+            peak_reserved_live_workers: guard.peak_reserved_live_workers,
             max_live_workers: guard.policy.max_live_workers,
             max_idle_workers: guard.policy.max_idle_workers,
             active_scopes: scopes.len(),
             estimated_worker_bytes: bytes,
             spawned_total: guard.spawned_total,
+            failed_spawns_total: guard.failed_spawns_total,
             reused_total: guard.reused_total,
             retired_idle_total: guard.retired_idle_total,
             retired_pressure_total: guard.retired_pressure_total,
@@ -908,4 +1094,154 @@ pub fn scoped_worker_diagnostics(
 /// Return live worker snapshots for deterministic inspection and testing.
 pub fn live_worker_snapshots() -> Vec<LiveWorkerSnapshot> {
     global_pool().all_snapshots()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    fn test_coordinator(policy: WorkerPoolPolicy) -> Arc<WorkerPoolCoordinator> {
+        Arc::new(WorkerPoolCoordinator {
+            sessions: Mutex::new(Vec::new()),
+            state: Mutex::new(PoolStats {
+                policy,
+                ..PoolStats::default()
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn parallel_spawn_reservations_never_oversubscribe_cap_one() {
+        let pool = test_coordinator(WorkerPoolPolicy {
+            max_live_workers: 1,
+            max_idle_workers: 1,
+            acquire_wait_timeout_ms: 5_000,
+            ..WorkerPoolPolicy::default()
+        });
+        let barrier = Arc::new(Barrier::new(4));
+        let active_now = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            let barrier = Arc::clone(&barrier);
+            let active_now = Arc::clone(&active_now);
+            let peak_active = Arc::clone(&peak_active);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let spawn_guard = pool.acquire_spawn_slot().expect("acquire slot under cap=1");
+                let cur = active_now.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_active.fetch_max(cur, Ordering::SeqCst);
+                assert_eq!(cur, 1, "concurrent spawn reservations oversubscribed cap=1");
+                let live_guard = spawn_guard.commit();
+                thread::sleep(Duration::from_millis(20));
+                active_now.fetch_sub(1, Ordering::SeqCst);
+                drop(live_guard);
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let tel = pool.telemetry();
+        assert_eq!(peak_active.load(Ordering::SeqCst), 1);
+        assert_eq!(tel.peak_reserved_live_workers, 1);
+        assert_eq!(tel.reserved_live_workers, 0);
+        assert_eq!(tel.in_flight_spawns, 0);
+    }
+
+    #[test]
+    fn failed_spawn_releases_slot_and_wakes_waiter_without_lost_wakeup() {
+        let pool = test_coordinator(WorkerPoolPolicy {
+            max_live_workers: 1,
+            max_idle_workers: 1,
+            acquire_wait_timeout_ms: 5_000,
+            ..WorkerPoolPolicy::default()
+        });
+
+        let failing_slot = pool.acquire_spawn_slot().unwrap();
+        assert_eq!(pool.telemetry().in_flight_spawns, 1);
+        assert_eq!(pool.telemetry().reserved_live_workers, 1);
+
+        let waiter_pool = Arc::clone(&pool);
+        let waiter = thread::spawn(move || {
+            let slot = waiter_pool
+                .acquire_spawn_slot()
+                .expect("waiter must wake after failed spawn");
+            let live = slot.commit();
+            drop(live);
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        let t_drop = Instant::now();
+        drop(failing_slot);
+        waiter.join().unwrap();
+        assert!(
+            t_drop.elapsed() < Duration::from_secs(2),
+            "failed spawn drop must wake waiting checkout immediately"
+        );
+
+        let tel = pool.telemetry();
+        assert_eq!(tel.failed_spawns_total, 1);
+        assert_eq!(tel.reserved_live_workers, 0);
+        assert_eq!(tel.in_flight_spawns, 0);
+    }
+
+    #[test]
+    fn service_worker_thread_forbids_standalone_fallback_and_binds_credential_rotation() {
+        let _svc_guard = enter_service_worker_thread();
+        assert!(is_service_worker_thread());
+        assert!(
+            current_worker_scope_checked().is_err(),
+            "service worker thread without explicit scope must fail closed"
+        );
+
+        let standalone_guard = enter_worker_scope(WorkerIsolationScope::standalone());
+        assert!(
+            current_worker_scope_checked().is_err(),
+            "service worker thread with standalone scope must fail closed"
+        );
+        drop(standalone_guard);
+
+        let scope_v1 = WorkerIsolationScope::new(
+            "local:/repo",
+            "ket-ws-v1:abc",
+            "agent-1",
+            "agent",
+            "policy-fp-1",
+            "cert-digest-v1",
+        );
+        let scope_rotated_cert = WorkerIsolationScope::new(
+            "local:/repo",
+            "ket-ws-v1:abc",
+            "agent-1",
+            "agent",
+            "policy-fp-1",
+            "cert-digest-v2",
+        );
+        let scope_narrowed_policy = WorkerIsolationScope::new(
+            "local:/repo",
+            "ket-ws-v1:abc",
+            "agent-1",
+            "agent",
+            "policy-fp-2",
+            "cert-digest-v1",
+        );
+        assert_ne!(
+            scope_v1.trust_boundary_digest,
+            scope_rotated_cert.trust_boundary_digest
+        );
+        assert_ne!(
+            scope_v1.trust_boundary_digest,
+            scope_narrowed_policy.trust_boundary_digest
+        );
+
+        let _explicit = enter_worker_scope(scope_v1.clone());
+        assert_eq!(current_worker_scope_checked().unwrap(), scope_v1);
+    }
 }
