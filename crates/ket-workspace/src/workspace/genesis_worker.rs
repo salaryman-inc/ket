@@ -102,13 +102,14 @@ impl GenesisStagingDir {
         let seq = GENESIS_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = ket_dir.join(format!(".staging-genesis-{pid}-{seq}"));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let created = {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        created.map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self { path })
     }
 

@@ -3830,6 +3830,24 @@ impl SearchIndexCache {
         arc
     }
 
+    /// Prebuild and persist the v3 file-backed search index from `graph` without retaining
+    /// `graph` in memory so callers can immediately swap to a file-backed [`SemanticGraph`].
+    pub(crate) fn prewarm_from_graph(&self, graph: &SemanticGraph) {
+        let budgets = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .budgets;
+        let mut built = SearchIndex::build(graph);
+        built.indexed_graph = None;
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.current = Some(arc);
+    }
+
     /// Build and durably write the v3 file-backed search index to disk for a short-lived
     /// genesis worker, propagating write/disk-exhaustion errors without reopening in-process.
     ///
