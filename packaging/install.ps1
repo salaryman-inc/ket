@@ -306,23 +306,22 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
 
-    $extractedBin = Join-Path $extractDir "ket.exe"
-    if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
-        throw "Archive $archiveName did not contain ket.exe."
-    }
-
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $destBin = Join-Path $InstallDir "ket.exe"
-    Copy-Item -LiteralPath $extractedBin -Destination $destBin -Force
-
-    foreach ($name in @("hcl", "container", "kubernetes")) {
-        $worker = Join-Path $extractDir "ket-lang-$name.exe"
-        if (Test-Path -LiteralPath $worker -PathType Leaf) {
-            Copy-Item -LiteralPath $worker -Destination $InstallDir -Force
+    $requiredBins = @("ket.exe", "ket-daemon.exe", "ket-lang-hcl.exe", "ket-lang-container.exe", "ket-lang-kubernetes.exe")
+    foreach ($binName in $requiredBins) {
+        $extractedPath = Join-Path $extractDir $binName
+        if (-not (Test-Path -LiteralPath $extractedPath -PathType Leaf)) {
+            throw "Archive $archiveName did not contain required binary $binName."
         }
     }
 
-    Write-Host "Installed ket ($Version) to $destBin"
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    foreach ($binName in $requiredBins) {
+        $extractedPath = Join-Path $extractDir $binName
+        $destPath = Join-Path $InstallDir $binName
+        Copy-Item -LiteralPath $extractedPath -Destination $destPath -Force
+    }
+
+    Write-Host "Installed ket, ket-daemon, and bundled evidence workers ($Version) to $InstallDir (standalone mode; no scheduled task or background service was registered)"
 
     if (-not $NoPathUpdate) {
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

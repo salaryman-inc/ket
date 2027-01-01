@@ -566,20 +566,28 @@ impl ServiceDescriptorRegistration {
     ) -> WorkspaceResult<Self> {
         descriptor.validate()?;
         let lock = open_descriptor_lock(state_dir)?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(WorkspaceError::conflict(
-                    "Another per-user service instance already holds service.lock",
-                )
-                .with_next_step("Run `ket service status` to inspect the active service instance.")
-                .with_details(json!({
-                    "kind": "competing_service_owner",
-                    "stateDir": state_dir,
-                })));
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(WorkspaceError::from_io_error("Lock service.lock", &e));
+        let lock_deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock)
+                    if std::time::Instant::now() < lock_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(WorkspaceError::conflict(
+                        "Another per-user service instance already holds service.lock",
+                    )
+                    .with_next_step("Run `ket service status` to inspect the active service instance.")
+                    .with_details(json!({
+                        "kind": "competing_service_owner",
+                        "stateDir": state_dir,
+                    })));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(WorkspaceError::from_io_error("Lock service.lock", &e));
+                }
             }
         }
         let descriptor_path = state_dir.join(SERVICE_DESCRIPTOR_FILE);
@@ -644,6 +652,7 @@ pub fn discover_service_descriptor(state_dir: &Path) -> WorkspaceResult<Descript
 
     match lock.try_lock_shared() {
         Ok(()) => {
+            drop(lock);
             if descriptor_path.exists() {
                 return Ok(DescriptorDiscovery::Stale { descriptor_path });
             }
@@ -663,6 +672,16 @@ pub fn discover_service_descriptor(state_dir: &Path) -> WorkspaceResult<Descript
             Ok(bytes) => break bytes,
             Err(e) if e.kind() == ErrorKind::NotFound && std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if matches!(lock.try_lock_shared(), Ok(())) {
+                    drop(lock);
+                    return Ok(DescriptorDiscovery::Absent);
+                }
+                return Err(WorkspaceError::service_unavailable(format!(
+                    "Active service holds service.lock but service.json is unreadable: {e}"
+                ))
+                .with_next_step("Wait briefly and retry, or inspect `ket service status`."));
             }
             Err(e) => {
                 return Err(WorkspaceError::service_unavailable(format!(

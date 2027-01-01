@@ -810,10 +810,26 @@ pub struct ServiceStatusReport {
     pub addr: String,
     /// Software version string.
     pub software_version: String,
+    /// Supported workspace storage schema version.
+    #[serde(default = "default_storage_schema_version")]
+    pub storage_schema_version: u32,
     /// Whether the service is currently draining mutations.
     pub draining: bool,
     /// Current count of in-flight mutating operations.
     pub in_flight_mutations: usize,
+    /// Current count of authenticated IPC sessions.
+    #[serde(default)]
+    pub active_sessions: usize,
+    /// Current count of distinct connected non-control callers/agents.
+    #[serde(default)]
+    pub connected_agents: usize,
+    /// Resident set size (RSS) of the service process in bytes when available from the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_rss_bytes: Option<u64>,
     /// Multi-repository host telemetry (never wakes cold stores).
     pub host: HostTelemetryReport,
+}
+
+const fn default_storage_schema_version() -> u32 {
+    super::paths::WORKSPACE_STORAGE_SCHEMA_VERSION
 }
