@@ -311,9 +311,17 @@ try {
         throw "Archive $archiveName did not contain ket.exe."
     }
 
+    $extractedDaemon = Join-Path $extractDir "ket-daemon.exe"
+    if (-not (Test-Path -LiteralPath $extractedDaemon -PathType Leaf)) {
+        throw "Archive $archiveName did not contain ket-daemon.exe."
+    }
+
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $destBin = Join-Path $InstallDir "ket.exe"
     Copy-Item -LiteralPath $extractedBin -Destination $destBin -Force
+
+    $destDaemon = Join-Path $InstallDir "ket-daemon.exe"
+    Copy-Item -LiteralPath $extractedDaemon -Destination $destDaemon -Force
 
     foreach ($name in @("hcl", "container", "kubernetes")) {
         $worker = Join-Path $extractDir "ket-lang-$name.exe"
@@ -322,7 +330,7 @@ try {
         }
     }
 
-    Write-Host "Installed ket ($Version) to $destBin"
+    Write-Host "Installed ket and ket-daemon ($Version) to $InstallDir (standalone mode; no scheduled task or background service was registered)"
 
     if (-not $NoPathUpdate) {
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

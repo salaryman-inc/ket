@@ -6,14 +6,17 @@ Ket runs standalone by default. Enabling the service changes local execution for
 
 ## Operating the service
 
-Run `ket service enable` to save the user preference and start the service. Check `ket service status` for readiness and `ket service stores` for registered repositories. Use `ket service logs` for startup diagnostics. If enable fails, check the saved preference before retrying. Run `ket service disable` to return to standalone execution.
+Installing Ket leaves the CLI strictly in standalone mode with no registered service or background process. To opt in to the native per-user OS service (`systemd --user`, macOS `launchd` LaunchAgent, or Windows user-context Scheduled Task), run `ket service install` (or `ket service install --disabled` to provision without enabling startup). See [Per-User Service Installation & Lifecycle Guide](per-user-service.md) for platform details, login/logout/reboot semantics, upgrades, rollback, and `ket doctor` diagnostics.
 
-- `ket service stop` drains work and stops the process. It **keeps service mode enabled**. Workspace requests fail while the process is stopped. Use `ket service start` to resume.
-- `ket service restart` starts a new ownership epoch. Reconcile uncertain mutations with their original request IDs before retrying.
-- `ket service disable` releases ownership and restores embedded execution. If the service is unreachable while another process still holds the ownership lock, inspect status and logs before trying again.
+- `ket service enable` enables automatic sign-in startup on a registered service, starts `ket-daemon`, and verifies authenticated readiness.
+- `ket service stop` drains work and stops `ket-daemon`. It **keeps service mode enabled**. Workspace requests fail closed while stopped. Use `ket service start` to resume.
+- `ket service restart` verifies protocol/storage compatibility, drains in-flight mutations, and starts a new ownership epoch (supporting `--rollback` if an upgrade fails startup). Reconcile uncertain mutations with their original request IDs before retrying.
+- `ket service disable` drains work, releases ownership, disables automatic sign-in startup (keeping registration), and restores standalone execution.
+- `ket service uninstall` drains, stops, disables startup, unregisters the native OS service, and restores standalone execution while preserving repositories, lenses, user configuration, and credentials.
+- `ket service status`, `ket service workspaces` (alias `stores`), and `ket service logs` (with secrets redacted) inspect health, residency, and diagnostics even when the daemon is unavailable.
 - For an isolated state directory, set `KET_SERVICE_STATE_DIR` to the same absolute path for the service and its clients. Otherwise Ket uses `$KET_HOME/service` or the user's `.ket/service` directory.
 
-**Current coverage.** Enabled mode supports clone registration, checks, landings and supported MCP tool calls. Commands such as `diff`, `log`, `watch` and `gc` can be unavailable in this mode. Disable the service first if your workflow needs standalone commands. Broader command coverage and MCP resource notifications are tracked in [#411](https://github.com/salaryman-inc/ket/issues/411). OS login supervision and managed upgrades are tracked in [#409](https://github.com/salaryman-inc/ket/issues/409).
+**Current coverage.** Enabled mode supports clone registration, checks, landings and supported MCP tool calls. Commands such as `diff`, `log`, `watch` and `gc` can be unavailable in this mode. Disable the service first if your workflow needs standalone commands. Broader command coverage and MCP resource notifications are tracked in [#411](https://github.com/salaryman-inc/ket/issues/411). Overlapping daemon versions are tracked separately in [#430](https://github.com/salaryman-inc/ket/issues/430).
 
 ## 1. Single Per-User Loopback Endpoint Architecture
 

@@ -10,8 +10,8 @@ use super::operations::{
     ServiceStatusReport,
 };
 use super::paths::{
-    ensure_private_state_dir, refuse_symlink, verify_private_file, SERVICE_CONTROL_FILE,
-    SERVICE_REGISTRY_FILE,
+    current_process_rss_bytes, ensure_private_state_dir, refuse_symlink, verify_private_file,
+    SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 use crate::server::{LifecycleClock, SystemClock};
 use crate::service_ipc::{
@@ -420,20 +420,27 @@ impl UserServiceServer {
 
     /// Produce a structural status report without waking any cold repository.
     pub fn status_report(&self) -> ServiceStatusReport {
-        let (draining, in_flight) = self
+        let (draining, in_flight, active_sessions, connected_agents) = self
             .ipc_server
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map_or((true, 0), |s| (s.is_draining(), s.in_flight_mutations()));
+            .map_or((true, 0, 0, 0), |s| {
+                let (sessions, agents) = s.active_session_stats();
+                (s.is_draining(), s.in_flight_mutations(), sessions, agents)
+            });
         ServiceStatusReport {
             service_id: self.descriptor.service_id.clone(),
             service_epoch: self.descriptor.service_epoch,
             pid: std::process::id(),
             addr: self.descriptor.addr.clone(),
             software_version: self.descriptor.software_version.clone(),
+            storage_schema_version: WORKSPACE_STORAGE_SCHEMA_VERSION,
             draining,
             in_flight_mutations: in_flight,
+            active_sessions,
+            connected_agents,
+            process_rss_bytes: current_process_rss_bytes(),
             host: self.handler.host().telemetry_report(),
         }
     }
@@ -729,20 +736,27 @@ async fn handle_control_status(
         Ok(n) => n,
         Err(err) => return control_error_response(&state, "/control/status", None, &err),
     };
-    let (draining, in_flight) = state
+    let (draining, in_flight, active_sessions, connected_agents) = state
         .ipc_server
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
-        .map_or((true, 0), |s| (s.is_draining(), s.in_flight_mutations()));
+        .map_or((true, 0, 0, 0), |s| {
+            let (sessions, agents) = s.active_session_stats();
+            (s.is_draining(), s.in_flight_mutations(), sessions, agents)
+        });
     let report = ServiceStatusReport {
         service_id: state.ipc_descriptor.service_id.clone(),
         service_epoch: state.ipc_descriptor.service_epoch,
         pid: state.descriptor.pid,
         addr: state.ipc_descriptor.addr.clone(),
         software_version: state.ipc_descriptor.software_version.clone(),
+        storage_schema_version: WORKSPACE_STORAGE_SCHEMA_VERSION,
         draining,
         in_flight_mutations: in_flight,
+        active_sessions,
+        connected_agents,
+        process_rss_bytes: current_process_rss_bytes(),
         host: state.handler.host().telemetry_report(),
     };
     let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());

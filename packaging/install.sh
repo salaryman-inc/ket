@@ -332,12 +332,21 @@ tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" ket
 
 [ -f "${EXTRACT_DIR}/ket" ] || fail "archive ${ARCHIVE} did not contain ket binary"
 
+tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" ket-daemon || fail "archive ${ARCHIVE} did not contain ket-daemon binary"
+[ -f "${EXTRACT_DIR}/ket-daemon" ] || fail "archive ${ARCHIVE} did not contain ket-daemon binary"
+
 mkdir -p "$INSTALL_DIR"
-chmod 0755 "${EXTRACT_DIR}/ket"
+chmod 0755 "${EXTRACT_DIR}/ket" "${EXTRACT_DIR}/ket-daemon"
 STAGED_BIN="${INSTALL_DIR}/.ket.tmp.$$"
 cp "${EXTRACT_DIR}/ket" "$STAGED_BIN"
 chmod 0755 "$STAGED_BIN"
 mv -f "$STAGED_BIN" "${INSTALL_DIR}/ket"
+
+STAGED_DAEMON="${INSTALL_DIR}/.ket-daemon.tmp.$$"
+cp "${EXTRACT_DIR}/ket-daemon" "$STAGED_DAEMON"
+chmod 0755 "$STAGED_DAEMON"
+mv -f "$STAGED_DAEMON" "${INSTALL_DIR}/ket-daemon"
+
 for worker in ket-lang-hcl ket-lang-container ket-lang-kubernetes; do
     if tar -tzf "$ARCHIVE_PATH" | grep -qx "${worker}"; then
         tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" "${worker}"
@@ -347,7 +356,7 @@ for worker in ket-lang-hcl ket-lang-container ket-lang-kubernetes; do
     fi
 done
 
-printf 'Installed ket (%s) to %s/ket\n' "$VERSION" "$INSTALL_DIR"
+printf 'Installed ket and ket-daemon (%s) to %s (standalone mode; no background service was registered or started)\n' "$VERSION" "$INSTALL_DIR"
 
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;

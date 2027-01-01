@@ -32,10 +32,15 @@ class Ket < Formula
 
   def install
     bin.install "ket"
+    bin.install "ket-daemon"
+    %w[ket-lang-hcl ket-lang-container ket-lang-kubernetes].each do |worker|
+      bin.install worker if File.exist?(worker)
+    end
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/ket --version")
+    assert_match version.to_s, shell_output("#{bin}/ket-daemon --version")
     system bin/"ket", "init", testpath, "--actor", "brew-test"
     assert_path_exists testpath/".ket/config.json"
   end

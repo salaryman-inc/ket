@@ -262,14 +262,20 @@ fn cargo_binstall_and_homebrew_templates_match_release_layout() {
         "ket-v#{version}-aarch64-unknown-linux-gnu.tar.gz",
         "ket-v#{version}-x86_64-unknown-linux-gnu.tar.gz",
         "bin.install \"ket\"",
+        "bin.install \"ket-daemon\"",
         "test do",
         "ket --version",
+        "ket-daemon --version",
     ] {
         assert!(
             formula.contains(expected),
             "packaging/homebrew/ket.rb missing `{expected}`"
         );
     }
+    assert!(
+        !formula.contains("service do"),
+        "Homebrew formula must keep default installation standalone with no automatic service block"
+    );
 
     let install_sh = fs::read_to_string(repo_root().join("packaging/install.sh")).unwrap();
     for expected in [
@@ -356,7 +362,14 @@ fn windows_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering()
     fs::create_dir_all(&stage).unwrap();
 
     let bin_src = PathBuf::from(env!("CARGO_BIN_EXE_ket"));
+    let daemon_src = bin_src.with_file_name("ket-daemon.exe");
+    assert!(
+        daemon_src.is_file(),
+        "expected bundled sibling ket-daemon.exe at {}",
+        daemon_src.display()
+    );
     fs::copy(&bin_src, stage.join("ket.exe")).unwrap();
+    fs::copy(&daemon_src, stage.join("ket-daemon.exe")).unwrap();
 
     let version = "v0.2.0";
     let archive_name = format!("ket-{version}-x86_64-pc-windows-msvc.zip");
@@ -412,10 +425,15 @@ fn windows_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering()
     );
 
     let installed_bin = install_dir.join("ket.exe");
+    let installed_daemon = install_dir.join("ket-daemon.exe");
     assert!(installed_bin.exists());
+    assert!(installed_daemon.exists());
     let ver_out = Command::new(&installed_bin).arg("--version").output().unwrap();
     assert!(ver_out.status.success());
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    let daemon_ver_out = Command::new(&installed_daemon).arg("--version").output().unwrap();
+    assert!(daemon_ver_out.status.success());
+    assert!(String::from_utf8_lossy(&daemon_ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let no_pubkey_dir = tmp.path().join("no-pubkey-installed");
     let require_without_pubkey = run_powershell_installer(
@@ -647,7 +665,14 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
     fs::create_dir_all(&stage).unwrap();
 
     let bin_src = PathBuf::from(env!("CARGO_BIN_EXE_ket"));
+    let daemon_src = bin_src.with_file_name("ket-daemon");
+    assert!(
+        daemon_src.is_file(),
+        "expected bundled sibling ket-daemon at {}",
+        daemon_src.display()
+    );
     fs::copy(&bin_src, stage.join("ket")).unwrap();
+    fs::copy(&daemon_src, stage.join("ket-daemon")).unwrap();
 
     let version = "v0.2.0";
     let target = unix_host_target();
@@ -659,6 +684,7 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
         .arg("-C")
         .arg(&stage)
         .arg("ket")
+        .arg("ket-daemon")
         .output()
         .unwrap();
     assert!(
@@ -702,10 +728,15 @@ fn unix_installer_verifies_sha512_and_lms_attestation_and_rejects_tampering() {
     );
 
     let installed_bin = install_dir.join("ket");
+    let installed_daemon = install_dir.join("ket-daemon");
     assert!(installed_bin.exists());
+    assert!(installed_daemon.exists());
     let ver_out = Command::new(&installed_bin).arg("--version").output().unwrap();
     assert!(ver_out.status.success());
     assert!(String::from_utf8_lossy(&ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
+    let daemon_ver_out = Command::new(&installed_daemon).arg("--version").output().unwrap();
+    assert!(daemon_ver_out.status.success());
+    assert!(String::from_utf8_lossy(&daemon_ver_out.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let no_pubkey_dir = tmp.path().join("no-pubkey");
     let req_without_pub = run_unix_installer(
@@ -918,8 +949,16 @@ fn ket_server_deployment_packaging_and_release_artifacts_are_hardened() {
 
     let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     assert!(
-        release.contains("-p ket-cli -p ket-server"),
-        "release.yml must build ket-server alongside ket-cli"
+        release.contains("-p ket-cli -p ket-daemon -p ket-server"),
+        "release.yml must build ket-daemon and ket-server alongside ket-cli"
+    );
+    assert!(
+        release.contains("ket ket-daemon ket-lang-hcl"),
+        "release.yml must package ket-daemon in Unix CLI distribution archive"
+    );
+    assert!(
+        release.contains("ket-daemon.exe"),
+        "release.yml must package ket-daemon.exe in Windows CLI distribution archive"
     );
     assert!(
         release.contains("ket-server-${RELEASE_TAG}-${TARGET}.tar.gz"),
