@@ -10395,6 +10395,11 @@ impl KetWorkspaceServer {
         self.repo.graph.read_telemetry()
     }
 
+    /// Return cumulative file-backed search index block, byte, reload, and bypass telemetry.
+    pub fn search_read_telemetry(&self) -> ket_core::SearchReadTelemetry {
+        self.search_index.read_telemetry()
+    }
+
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         self.last_phase_timings = ket_core::PhaseTimings::default();
         let before_io = self.repo.graph.read_telemetry();
@@ -14698,6 +14703,7 @@ impl KetWorkspaceServer {
                 "summary": self.metrics.summarize(),
                 "verificationCache": self.verification_cache.stats(),
                 "memoryAttribution": self.memory_attribution(),
+                "searchIndexTelemetry": self.search_read_telemetry(),
             })),
             "ket_config" => {
                 let action = args

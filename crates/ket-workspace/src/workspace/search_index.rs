@@ -30,12 +30,15 @@ use super::read::{
     NodeReadAccess,
 };
 use super::search_index_v3::{
-    open_v3_from_manifest, save_v3_segment, BackedBaseSegment, BackedTrigramPosting,
-    DecodedDocBlock, LoadedFilesHandle, LoadedModulesHandle,
+    is_search_segment_filename, open_backed_from_manifest, save_v4_segment, BackedBaseSegment,
+    BackedTrigramPosting, DecodedDocBlock, LoadedFilesHandle, LoadedModulesHandle,
+    PartitionedFilterPlan,
 };
+#[cfg(test)]
+use super::search_index_v3::{save_v3_segment_for_test, save_v4_segment_with_config, PartitionConfig};
 use ket_core::{
-    extract_contract_refs, CacheMetricsSnapshot, NodeId, NodeKind, SemanticGraph, SemanticNode,
-    SemanticNodeMeta, SymbolRefTarget, WorkspaceCacheBudgets,
+    extract_contract_refs, CacheMetricsSnapshot, NodeId, NodeKind, SearchReadTelemetry,
+    SemanticGraph, SemanticNode, SemanticNodeMeta, SymbolRefTarget, WorkspaceCacheBudgets,
 };
 use ket_crypto::CapabilityPolicy;
 use serde_json::{json, Value};
@@ -52,6 +55,7 @@ const DELTA_MAGIC: &[u8; 8] = b"KETSDEL1";
 const FORMAT_VERSION: u32 = 1;
 const BASE_FORMAT_VERSION_V2: u32 = 2;
 pub(super) const BASE_FORMAT_VERSION_V3: u32 = 3;
+pub(super) const BASE_FORMAT_VERSION_V4: u32 = 4;
 pub(super) const SEARCH_FLAG_ZSTD: u32 = 1;
 pub(super) const SEARCH_FLAG_EXTERNAL_SEG: u32 = 2;
 const SEARCH_ZSTD_BLOCK_BYTES: usize = 1024 * 1024;
@@ -1068,14 +1072,6 @@ enum ModulesView<'a> {
 
 impl ModulesView<'_> {
     #[inline]
-    fn len(&self) -> usize {
-        match self {
-            Self::InMemory(m) => m.modules.len(),
-            Self::Backed(m) => m.modules.len(),
-        }
-    }
-
-    #[inline]
     fn buckets(&self) -> &[ModuleBucket] {
         match self {
             Self::InMemory(m) => &m.modules,
@@ -1243,11 +1239,17 @@ impl<'a> DocMetaCursor<'a> {
     }
 
     fn get(&mut self, doc_id: u32) -> Result<(BaseDocMeta, &str), String> {
+        let (meta, nid, _) = self.get_with_module(doc_id)?;
+        Ok((meta, nid))
+    }
+
+    fn get_with_module(&mut self, doc_id: u32) -> Result<(BaseDocMeta, &str, &str), String> {
         match self {
             Self::InMemory(m) => {
                 let meta = m.docs[doc_id as usize];
                 let nid = m.doc_node_id(doc_id);
-                Ok((meta, nid))
+                let module_raw = m.module_raw(meta.module_idx as usize);
+                Ok((meta, nid, module_raw))
             }
             Self::FileBacked {
                 backed,
@@ -1264,7 +1266,11 @@ impl<'a> DocMetaCursor<'a> {
                 let local_idx = block
                     .local_idx(doc_id)
                     .ok_or_else(|| format!("Doc {doc_id} missing from search doc block {block_idx}"))?;
-                Ok((*block.doc_meta(local_idx), block.doc_node_id(local_idx)))
+                Ok((
+                    *block.doc_meta(local_idx),
+                    block.doc_node_id(local_idx),
+                    block.doc_module_raw(local_idx),
+                ))
             }
         }
     }
@@ -1296,6 +1302,11 @@ impl BaseSegment {
     }
 
     #[inline]
+    fn is_partitioned(&self) -> bool {
+        matches!(&self.storage, BaseSegmentStorage::FileBacked(b) if b.is_partitioned())
+    }
+
+    #[inline]
     fn scope_str(&self, scope_idx: usize) -> &str {
         self.scopes[scope_idx].as_str()
     }
@@ -1303,14 +1314,14 @@ impl BaseSegment {
     fn load_modules(&self) -> Result<ModulesView<'_>, String> {
         match &self.storage {
             BaseSegmentStorage::InMemory(m) => Ok(ModulesView::InMemory(m)),
-            BaseSegmentStorage::FileBacked(b) => b.load_modules().map(ModulesView::Backed),
+            BaseSegmentStorage::FileBacked(b) => b.load_legacy_modules().map(ModulesView::Backed),
         }
     }
 
     fn load_files(&self) -> Result<FilesView<'_>, String> {
         match &self.storage {
             BaseSegmentStorage::InMemory(m) => Ok(FilesView::InMemory(m)),
-            BaseSegmentStorage::FileBacked(b) => b.load_files().map(FilesView::Backed),
+            BaseSegmentStorage::FileBacked(b) => b.load_legacy_files().map(FilesView::Backed),
         }
     }
 
@@ -2112,7 +2123,7 @@ impl BaseSegment {
         let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
             return Ok(());
         };
-        save_v3_segment(
+        save_v4_segment(
             path,
             &self.base_merkle_root,
             &mem.string_arena,
@@ -2133,6 +2144,61 @@ impl BaseSegment {
             self.bitset_word_len,
         )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn save_to_file_v4_with_config(&self, path: &Path, cfg: PartitionConfig) -> Result<PathBuf, String> {
+        let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
+            return Err("save_to_file_v4_with_config requires in-memory BaseSegment".into());
+        };
+        save_v4_segment_with_config(
+            path,
+            &self.base_merkle_root,
+            &mem.string_arena,
+            &mem.docs,
+            &mem.modules,
+            &mem.module_doc_ids,
+            &mem.files,
+            &mem.file_doc_ids,
+            &self.scopes,
+            &self.opaque_scope_indices,
+            &self.secret_scope_indices,
+            self.opaque_doc_count,
+            &self.render_error_docs,
+            &self.body_only_sig_dependents,
+            &mem.trigram_entries,
+            &mem.posting_bytes,
+            &mem.bitset_words,
+            self.bitset_word_len,
+            cfg,
+        )
+    }
+
+    #[cfg(test)]
+    fn save_to_file_v3(&self, path: &Path) -> Result<PathBuf, String> {
+        let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
+            return Err("save_to_file_v3 requires in-memory BaseSegment".into());
+        };
+        save_v3_segment_for_test(
+            path,
+            &self.base_merkle_root,
+            &mem.string_arena,
+            &mem.docs,
+            &mem.modules,
+            &mem.module_doc_ids,
+            &mem.files,
+            &mem.file_doc_ids,
+            &self.scopes,
+            &self.opaque_scope_indices,
+            &self.secret_scope_indices,
+            self.opaque_doc_count,
+            &self.render_error_docs,
+            &self.body_only_sig_dependents,
+            &mem.trigram_entries,
+            &mem.posting_bytes,
+            &mem.bitset_words,
+            self.bitset_word_len,
+        )
     }
 
     #[cfg(test)]
@@ -2295,13 +2361,13 @@ impl BaseSegment {
         match version {
             FORMAT_VERSION => Self::load_from_file_v1(path),
             BASE_FORMAT_VERSION_V2 => Self::load_from_file_v2(path),
-            BASE_FORMAT_VERSION_V3 => Self::load_from_file_v3(path),
+            BASE_FORMAT_VERSION_V3 | BASE_FORMAT_VERSION_V4 => Self::load_from_file_backed(path),
             _ => None,
         }
     }
 
-    fn load_from_file_v3(path: &Path) -> Option<Self> {
-        let opened = open_v3_from_manifest(path)?;
+    fn load_from_file_backed(path: &Path) -> Option<Self> {
+        let opened = open_backed_from_manifest(path)?;
         Some(Self {
             base_merkle_root: opened.base_merkle_root,
             doc_count: opened.doc_count,
@@ -3561,6 +3627,19 @@ impl SearchIndexCache {
         guard.current = None;
     }
 
+    pub(crate) fn read_telemetry(&self) -> SearchReadTelemetry {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ref idx) = guard.current {
+            if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
+                return b.read_telemetry();
+            }
+        }
+        SearchReadTelemetry::default()
+    }
+
     pub(crate) fn cache_metrics(&self) -> Vec<CacheMetricsSnapshot> {
         let guard = self
             .inner
@@ -3871,36 +3950,47 @@ pub(crate) enum SearchExecError {
     IndexCorrupt(String),
 }
 
-struct PolicyMasks {
-    allowed_modules: Vec<bool>,
+struct PolicyMasks<'a> {
+    policy: &'a CapabilityPolicy,
+    all_modules_allowed: bool,
     allowed_scopes: Vec<bool>,
+    module_cache: HashMap<u32, bool>,
 }
 
-impl PolicyMasks {
-    fn compute(
-        base: &BaseSegment,
-        modules: &ModulesView<'_>,
-        policy: &CapabilityPolicy,
-    ) -> Self {
-        let allowed_modules = (0..modules.len())
-            .map(|i| policy.allows_read_module(modules.module_raw(i)))
-            .collect();
+impl<'a> PolicyMasks<'a> {
+    fn new(base: &BaseSegment, policy: &'a CapabilityPolicy) -> Self {
+        let all_modules_allowed = policy.allowed_read_modules.iter().any(|p| p == "*");
         let allowed_scopes = (0..base.scopes.len())
             .map(|i| policy.allows_secret_scope(base.scope_str(i)))
             .collect();
         Self {
-            allowed_modules,
+            policy,
+            all_modules_allowed,
             allowed_scopes,
+            module_cache: HashMap::new(),
         }
     }
 
     #[inline]
-    fn base_doc_denied(&self, doc: &BaseDocMeta) -> bool {
+    fn allows_module(&mut self, module_idx: u32, doc_module_raw: &str) -> bool {
+        if self.all_modules_allowed {
+            return true;
+        }
+        if let Some(&allowed) = self.module_cache.get(&module_idx) {
+            return allowed;
+        }
+        let allowed = self.policy.allows_read_module(doc_module_raw);
+        self.module_cache.insert(module_idx, allowed);
+        allowed
+    }
+
+    #[inline]
+    fn base_doc_denied(&mut self, doc: &BaseDocMeta, doc_module_raw: &str) -> bool {
         if (doc.flags & FLAG_OPAQUE_SCOPE) != 0 {
             return doc.scope_idx == NONE_IDX || !self.allowed_scopes[doc.scope_idx as usize];
         }
         if (doc.flags & FLAG_BODY_ONLY) != 0 {
-            return !self.allowed_modules[doc.module_idx as usize];
+            return !self.allows_module(doc.module_idx, doc_module_raw);
         }
         if (doc.flags & FLAG_SECRET) != 0 {
             if (doc.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
@@ -3908,7 +3998,7 @@ impl PolicyMasks {
             }
             return false;
         }
-        !self.allowed_modules[doc.module_idx as usize]
+        !self.allows_module(doc.module_idx, doc_module_raw)
     }
 }
 
@@ -3941,11 +4031,11 @@ fn overlay_doc_denied(doc: &OverlayDoc, policy: Option<&CapabilityPolicy>) -> bo
 /// `calleesOf` graph traversal is active.
 fn compute_filtered_by_acl(
     index: &SearchIndex,
-    modules: Option<&ModulesView<'_>>,
+    legacy_modules: Option<&ModulesView<'_>>,
     policy: Option<&CapabilityPolicy>,
-    policy_masks: Option<&PolicyMasks>,
+    policy_masks: Option<&PolicyMasks<'_>>,
 ) -> Result<bool, String> {
-    let (Some(pol), Some(masks), Some(mods)) = (policy, policy_masks, modules) else {
+    let (Some(pol), Some(masks)) = (policy, policy_masks) else {
         return Ok(false);
     };
 
@@ -3987,9 +4077,32 @@ fn compute_filtered_by_acl(
         }
     }
 
+    if masks.all_modules_allowed {
+        return Ok(false);
+    }
+
     let mut cursor = DocMetaCursor::new(base);
+    if let BaseSegmentStorage::FileBacked(ref backed) = base.storage {
+        if let Some(found) = backed.any_denied_live_module_doc_partitioned(
+            has_tombstones,
+            pol,
+            |did| {
+                if index.overlay.is_tombstoned(did) {
+                    return Ok(false);
+                }
+                let (meta, _) = cursor.get(did)?;
+                Ok((meta.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0)
+            },
+        )? {
+            return Ok(found);
+        }
+    }
+
+    let Some(mods) = legacy_modules else {
+        return Ok(false);
+    };
     for (m_idx, m) in mods.buckets().iter().enumerate() {
-        if m.has_module_acl_nodes && !masks.allowed_modules[m_idx] {
+        if m.has_module_acl_nodes && !pol.allows_read_module(mods.module_raw(m_idx)) {
             if !has_tombstones {
                 return Ok(true);
             }
@@ -4007,15 +4120,113 @@ fn compute_filtered_by_acl(
     Ok(false)
 }
 
+enum BucketIndexMatcher {
+    Range { start: u32, end_incl: u32 },
+    SmallSorted,
+    Set(HashSet<u32>),
+}
+
 enum BucketFilter {
     All,
     /// Only documents whose `file_idx != NONE_IDX` pass (e.g., `file: "/"`).
     AnyPresent,
-    Indices {
-        indices: Vec<usize>,
-        mask: Vec<bool>,
+    Empty,
+    Single {
+        idx: u32,
         doc_count: usize,
     },
+    Many {
+        indices: Vec<u32>,
+        matcher: BucketIndexMatcher,
+        doc_count: usize,
+    },
+}
+
+impl BucketFilter {
+    fn from_sorted_indices(indices: Vec<u32>, doc_count: usize) -> Self {
+        match indices.len() {
+            0 => Self::Empty,
+            1 => Self::Single {
+                idx: indices[0],
+                doc_count,
+            },
+            len => {
+                let first = indices[0];
+                let last = indices[len - 1];
+                let matcher = if u64::from(last) - u64::from(first) + 1 == len as u64 {
+                    BucketIndexMatcher::Range {
+                        start: first,
+                        end_incl: last,
+                    }
+                } else if len <= 16 {
+                    BucketIndexMatcher::SmallSorted
+                } else {
+                    BucketIndexMatcher::Set(indices.iter().copied().collect())
+                };
+                Self::Many {
+                    indices,
+                    matcher,
+                    doc_count,
+                }
+            }
+        }
+    }
+
+    fn from_partitioned(plan: &PartitionedFilterPlan) -> Self {
+        match plan {
+            PartitionedFilterPlan::All => Self::All,
+            PartitionedFilterPlan::AnyPresent => Self::AnyPresent,
+            PartitionedFilterPlan::Empty => Self::Empty,
+            PartitionedFilterPlan::SingleFile { idx, doc_count, .. }
+            | PartitionedFilterPlan::SingleModule { idx, doc_count, .. } => Self::Single {
+                idx: *idx,
+                doc_count: *doc_count as usize,
+            },
+            PartitionedFilterPlan::Many { indices, doc_count } => {
+                Self::from_sorted_indices(indices.clone(), *doc_count)
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_module(&self, module_idx: u32) -> bool {
+        match self {
+            Self::All | Self::AnyPresent => true,
+            Self::Empty => false,
+            Self::Single { idx, .. } => module_idx == *idx,
+            Self::Many {
+                indices, matcher, ..
+            } => match matcher {
+                BucketIndexMatcher::Range { start, end_incl } => {
+                    module_idx >= *start && module_idx <= *end_incl
+                }
+                BucketIndexMatcher::SmallSorted => indices.binary_search(&module_idx).is_ok(),
+                BucketIndexMatcher::Set(set) => set.contains(&module_idx),
+            },
+        }
+    }
+
+    #[inline]
+    fn matches_file(&self, file_idx: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::AnyPresent => file_idx != NONE_IDX,
+            Self::Empty => false,
+            Self::Single { idx, .. } => file_idx != NONE_IDX && file_idx == *idx,
+            Self::Many {
+                indices, matcher, ..
+            } => {
+                file_idx != NONE_IDX
+                    && match matcher {
+                        BucketIndexMatcher::Range { start, end_incl } => {
+                            file_idx >= *start && file_idx <= *end_incl
+                        }
+                        BucketIndexMatcher::SmallSorted => indices.binary_search(&file_idx).is_ok(),
+                        BucketIndexMatcher::Set(set) => set.contains(&file_idx),
+                    }
+            }
+        }
+    }
 }
 
 fn plan_module_filter(modules: Option<&ModulesView<'_>>, pattern: Option<&str>) -> BucketFilter {
@@ -4030,14 +4241,14 @@ fn plan_module_filter(modules: Option<&ModulesView<'_>>, pattern: Option<&str>) 
         return BucketFilter::All;
     };
     let pat_slash = pat_raw.replace("::", "/").replace("__", "/");
-    let mut indices = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     let mut doc_count = 0usize;
     let buckets = mods.buckets();
 
     if pat_raw.contains('*') || pat_raw.contains('?') {
         for (m_idx, bucket) in buckets.iter().enumerate() {
             if matches_module_filter(pat_raw, mods.module_raw(m_idx)) {
-                indices.push(m_idx);
+                indices.push(m_idx as u32);
                 doc_count += bucket.doc_ids_len as usize;
             }
         }
@@ -4048,7 +4259,7 @@ fn plan_module_filter(modules: Option<&ModulesView<'_>>, pattern: Option<&str>) 
         }
         let mut idx = buckets.partition_point(|m| mods.arena_str(m.slash_off, m.slash_len) < trimmed);
         while idx < buckets.len() && mods.module_slash(idx) == trimmed {
-            indices.push(idx);
+            indices.push(idx as u32);
             doc_count += buckets[idx].doc_ids_len as usize;
             idx += 1;
         }
@@ -4056,21 +4267,13 @@ fn plan_module_filter(modules: Option<&ModulesView<'_>>, pattern: Option<&str>) 
         let mut p_idx =
             buckets.partition_point(|m| mods.arena_str(m.slash_off, m.slash_len) < prefix.as_str());
         while p_idx < buckets.len() && mods.module_slash(p_idx).starts_with(&prefix) {
-            indices.push(p_idx);
+            indices.push(p_idx as u32);
             doc_count += buckets[p_idx].doc_ids_len as usize;
             p_idx += 1;
         }
     }
 
-    let mut mask = vec![false; buckets.len()];
-    for &i in &indices {
-        mask[i] = true;
-    }
-    BucketFilter::Indices {
-        indices,
-        mask,
-        doc_count,
-    }
+    BucketFilter::from_sorted_indices(indices, doc_count)
 }
 
 fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> BucketFilter {
@@ -4086,14 +4289,20 @@ fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> Buc
     };
     let buckets = fview.buckets();
 
-    let mut indices = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
     let mut doc_count = 0usize;
 
     if pat_raw.contains('*') || pat_raw.contains('?') {
         let can_narrow = pat_raw.contains('/')
             && !pat_raw.starts_with('/')
             && !pat_raw.contains("//")
-            && !buckets.first().is_some_and(|_| fview.file_path(0).starts_with('/'));
+            && !buckets
+                .iter()
+                .enumerate()
+                .any(|(i, _)| {
+                    let p = fview.file_path(i);
+                    p.starts_with('/') || p.contains("//")
+                });
         let stop_prefix: Option<&str> = if can_narrow {
             let first_wild = pat_raw.find(['*', '?']).unwrap_or(0);
             let lit = pat_raw[..first_wild].trim_end_matches('/');
@@ -4112,7 +4321,7 @@ fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> Buc
                 }
             }
             if matches_file_filter(&pat_raw, Some(p)) {
-                indices.push(f_idx);
+                indices.push(f_idx as u32);
                 doc_count += bucket.doc_ids_len as usize;
             }
         }
@@ -4125,7 +4334,7 @@ fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> Buc
             if let Ok(exact_idx) = buckets
                 .binary_search_by(|f| fview.arena_str(f.path_off, f.path_len).cmp(trimmed))
             {
-                indices.push(exact_idx);
+                indices.push(exact_idx as u32);
                 doc_count += buckets[exact_idx].doc_ids_len as usize;
             }
         }
@@ -4133,21 +4342,13 @@ fn plan_file_filter(files: Option<&FilesView<'_>>, pattern: Option<&str>) -> Buc
         let mut p_idx =
             buckets.partition_point(|f| fview.arena_str(f.path_off, f.path_len) < prefix.as_str());
         while p_idx < buckets.len() && fview.file_path(p_idx).starts_with(&prefix) {
-            indices.push(p_idx);
+            indices.push(p_idx as u32);
             doc_count += buckets[p_idx].doc_ids_len as usize;
             p_idx += 1;
         }
     }
 
-    let mut mask = vec![false; buckets.len()];
-    for &i in &indices {
-        mask[i] = true;
-    }
-    BucketFilter::Indices {
-        indices,
-        mask,
-        doc_count,
-    }
+    BucketFilter::from_sorted_indices(indices, doc_count)
 }
 
 /// Candidate base document stream produced by the query planner (strictly ascending `doc_id`s).
@@ -4263,31 +4464,79 @@ pub(crate) fn execute_indexed_search(
     let graph = params.graph;
     let policy = params.policy;
 
-    let need_modules = policy.is_some()
-        || params
-            .module_filter
-            .is_some_and(|p| !matches!(p.trim(), "" | "*" | "**"));
-    let modules = if need_modules {
+    let mut policy_masks = policy.map(|p| PolicyMasks::new(base, p));
+    let need_module_filter = params
+        .module_filter
+        .is_some_and(|p| !matches!(p.trim(), "" | "*" | "**"));
+    let need_acl_modules = policy_masks
+        .as_ref()
+        .is_some_and(|m| !m.all_modules_allowed);
+    let is_partitioned = base.is_partitioned();
+
+    let legacy_modules = if !is_partitioned && (need_module_filter || need_acl_modules) {
         Some(base.load_modules().map_err(SearchExecError::IndexCorrupt)?)
     } else {
         None
     };
 
-    let need_files = params
-        .file_filter
-        .is_some_and(|p| !matches!(normalize_rel_path(p).as_str(), "" | "*" | "**"));
-    let files = if need_files {
+    let need_file_filter = params.file_filter.is_some_and(|p| {
+        let norm = normalize_rel_path(p);
+        !matches!(norm.as_str(), "" | "*" | "**") && !norm.trim_end_matches('/').is_empty()
+    });
+    let legacy_files = if !is_partitioned && need_file_filter {
         Some(base.load_files().map_err(SearchExecError::IndexCorrupt)?)
     } else {
         None
     };
 
-    let policy_masks = policy.map(|p| PolicyMasks::compute(base, modules.as_ref().unwrap(), p));
-    let filtered_by_acl = compute_filtered_by_acl(index, modules.as_ref(), policy, policy_masks.as_ref())
-        .map_err(SearchExecError::IndexCorrupt)?;
+    let filtered_by_acl = compute_filtered_by_acl(
+        index,
+        legacy_modules.as_ref(),
+        policy,
+        policy_masks.as_ref(),
+    )
+    .map_err(SearchExecError::IndexCorrupt)?;
 
-    let mod_filter = plan_module_filter(modules.as_ref(), params.module_filter);
-    let file_filter = plan_file_filter(files.as_ref(), params.file_filter);
+    let (mod_filter, mod_partitioned_plan) = if is_partitioned {
+        let BaseSegmentStorage::FileBacked(ref backed) = base.storage else {
+            unreachable!();
+        };
+        let plan = backed
+            .plan_module_filter_partitioned(params.module_filter)
+            .map_err(SearchExecError::IndexCorrupt)?
+            .unwrap();
+        let filter = BucketFilter::from_partitioned(&plan);
+        (filter, Some(plan))
+    } else {
+        (
+            plan_module_filter(legacy_modules.as_ref(), params.module_filter),
+            None,
+        )
+    };
+
+    let (file_filter, file_partitioned_plan) = if is_partitioned {
+        let BaseSegmentStorage::FileBacked(ref backed) = base.storage else {
+            unreachable!();
+        };
+        let plan = backed
+            .plan_file_filter_partitioned(params.file_filter)
+            .map_err(SearchExecError::IndexCorrupt)?
+            .unwrap();
+        let filter = BucketFilter::from_partitioned(&plan);
+        (filter, Some(plan))
+    } else {
+        let filter = if let Some(pat) = params.file_filter {
+            let norm = normalize_rel_path(pat);
+            if !matches!(norm.as_str(), "" | "*" | "**") && norm.trim_end_matches('/').is_empty() {
+                BucketFilter::AnyPresent
+            } else {
+                plan_file_filter(legacy_files.as_ref(), params.file_filter)
+            }
+        } else {
+            BucketFilter::All
+        };
+        (filter, None)
+    };
     let kind_mask = params.kind_filter.map(compile_kind_filter_mask);
 
     if params.matcher.is_some() {
@@ -4295,7 +4544,7 @@ pub(crate) fn execute_indexed_search(
             index,
             graph,
             policy,
-            policy_masks.as_ref(),
+            policy_masks.as_mut(),
             &mod_filter,
             &file_filter,
             kind_mask,
@@ -4362,8 +4611,10 @@ pub(crate) fn execute_indexed_search(
 
     let (base_candidates, all_trigrams_applied) = plan_base_candidates(
         base,
-        modules.as_ref(),
-        files.as_ref(),
+        legacy_modules.as_ref(),
+        legacy_files.as_ref(),
+        mod_partitioned_plan.as_ref(),
+        file_partitioned_plan.as_ref(),
         &mod_filter,
         &file_filter,
         kind_mask,
@@ -4472,11 +4723,11 @@ pub(crate) fn execute_indexed_search(
         if overlay.is_tombstoned(doc_id) {
             return Ok(());
         }
-        let (meta, doc_node_id) = doc_cursor
-            .get(doc_id)
+        let (meta, doc_node_id, doc_module_raw) = doc_cursor
+            .get_with_module(doc_id)
             .map_err(SearchExecError::IndexCorrupt)?;
-        if let Some(ref masks) = policy_masks {
-            if masks.base_doc_denied(&meta) {
+        if let Some(ref mut masks) = policy_masks {
+            if masks.base_doc_denied(&meta, doc_module_raw) {
                 return Ok(());
             }
         } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
@@ -4487,23 +4738,11 @@ pub(crate) fn execute_indexed_search(
                 return Ok(());
             }
         }
-        if let BucketFilter::Indices { ref mask, .. } = mod_filter {
-            if !mask[meta.module_idx as usize] {
-                return Ok(());
-            }
+        if !mod_filter.matches_module(meta.module_idx) {
+            return Ok(());
         }
-        match file_filter {
-            BucketFilter::All => {}
-            BucketFilter::AnyPresent => {
-                if meta.file_idx == NONE_IDX {
-                    return Ok(());
-                }
-            }
-            BucketFilter::Indices { ref mask, .. } => {
-                if meta.file_idx == NONE_IDX || !mask[meta.file_idx as usize] {
-                    return Ok(());
-                }
-            }
+        if !file_filter.matches_file(meta.file_idx) {
+            return Ok(());
         }
 
         if need_verify {
@@ -4659,7 +4898,7 @@ fn check_render_errors(
     index: &SearchIndex,
     graph: &SemanticGraph,
     policy: Option<&CapabilityPolicy>,
-    policy_masks: Option<&PolicyMasks>,
+    mut policy_masks: Option<&mut PolicyMasks<'_>>,
     mod_filter: &BucketFilter,
     file_filter: &BucketFilter,
     kind_mask: Option<u32>,
@@ -4683,11 +4922,11 @@ fn check_render_errors(
         if overlay.is_tombstoned(doc_id) {
             continue;
         }
-        let (meta, doc_node_id) = cursor
-            .get(doc_id)
+        let (meta, doc_node_id, doc_module_raw) = cursor
+            .get_with_module(doc_id)
             .map_err(SearchExecError::IndexCorrupt)?;
-        if let Some(masks) = policy_masks {
-            if masks.base_doc_denied(&meta) {
+        if let Some(ref mut masks) = policy_masks {
+            if masks.base_doc_denied(&meta, doc_module_raw) {
                 continue;
             }
         } else if (meta.flags & FLAG_OPAQUE_SCOPE) != 0 {
@@ -4698,23 +4937,11 @@ fn check_render_errors(
                 continue;
             }
         }
-        if let BucketFilter::Indices { ref mask, .. } = mod_filter {
-            if !mask[meta.module_idx as usize] {
-                continue;
-            }
+        if !mod_filter.matches_module(meta.module_idx) {
+            continue;
         }
-        match file_filter {
-            BucketFilter::All => {}
-            BucketFilter::AnyPresent => {
-                if meta.file_idx == NONE_IDX {
-                    continue;
-                }
-            }
-            BucketFilter::Indices { ref mask, .. } => {
-                if meta.file_idx == NONE_IDX || !mask[meta.file_idx as usize] {
-                    continue;
-                }
-            }
+        if !file_filter.matches_file(meta.file_idx) {
+            continue;
         }
         if let Some(node) = graph.get_node_arc(doc_node_id) {
             let _ = render_safe_node_code(&node, graph).map_err(SearchExecError::Query)?;
@@ -4747,10 +4974,13 @@ fn check_render_errors(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_base_candidates<'a>(
     base: &'a BaseSegment,
-    modules: Option<&ModulesView<'_>>,
-    files: Option<&FilesView<'_>>,
+    legacy_modules: Option<&ModulesView<'_>>,
+    legacy_files: Option<&FilesView<'_>>,
+    mod_partitioned: Option<&PartitionedFilterPlan>,
+    file_partitioned: Option<&PartitionedFilterPlan>,
     mod_filter: &BucketFilter,
     file_filter: &BucketFilter,
     kind_mask: Option<u32>,
@@ -4762,7 +4992,8 @@ fn plan_base_candidates<'a>(
 
     let mod_est = match mod_filter {
         BucketFilter::All | BucketFilter::AnyPresent => base.doc_count(),
-        BucketFilter::Indices { doc_count, .. } => {
+        BucketFilter::Empty => return Ok((BaseCandidateSet::Empty, true)),
+        BucketFilter::Single { doc_count, .. } | BucketFilter::Many { doc_count, .. } => {
             if *doc_count == 0 {
                 return Ok((BaseCandidateSet::Empty, true));
             }
@@ -4771,7 +5002,8 @@ fn plan_base_candidates<'a>(
     };
     let file_est = match file_filter {
         BucketFilter::All | BucketFilter::AnyPresent => base.doc_count(),
-        BucketFilter::Indices { doc_count, .. } => {
+        BucketFilter::Empty => return Ok((BaseCandidateSet::Empty, true)),
+        BucketFilter::Single { doc_count, .. } | BucketFilter::Many { doc_count, .. } => {
             if *doc_count == 0 {
                 return Ok((BaseCandidateSet::Empty, true));
             }
@@ -4796,9 +5028,19 @@ fn plan_base_candidates<'a>(
     let min_bucket = mod_est.min(file_est);
     if min_bucket < base.doc_count() && min_bucket <= tg_est {
         let mut docs = if file_est <= mod_est {
-            materialize_file_docs(files.unwrap(), file_filter)
+            if let (BaseSegmentStorage::FileBacked(backed), Some(plan)) =
+                (&base.storage, file_partitioned)
+            {
+                backed.materialize_file_docs_partitioned(plan)?
+            } else {
+                materialize_file_docs(legacy_files.unwrap(), file_filter)
+            }
+        } else if let (BaseSegmentStorage::FileBacked(backed), Some(plan)) =
+            (&base.storage, mod_partitioned)
+        {
+            backed.materialize_module_docs_partitioned(plan)?
         } else {
-            materialize_module_docs(modules.unwrap(), mod_filter)
+            materialize_module_docs(legacy_modules.unwrap(), mod_filter)
         };
         let mut all_applied = true;
         for posting in tg_entries {
@@ -4884,39 +5126,37 @@ fn plan_base_candidates<'a>(
 }
 
 fn materialize_file_docs(files: &FilesView<'_>, filter: &BucketFilter) -> Vec<u32> {
-    let BucketFilter::Indices {
-        indices, doc_count, ..
-    } = filter
-    else {
-        return Vec::new();
-    };
-    if indices.len() == 1 {
-        return files.file_docs(indices[0]).to_vec();
+    match filter {
+        BucketFilter::Single { idx, .. } => files.file_docs(*idx as usize).to_vec(),
+        BucketFilter::Many {
+            indices, doc_count, ..
+        } => {
+            let mut out = Vec::with_capacity(*doc_count);
+            for &idx in indices {
+                out.extend_from_slice(files.file_docs(idx as usize));
+            }
+            out.sort_unstable();
+            out
+        }
+        _ => Vec::new(),
     }
-    let mut out = Vec::with_capacity(*doc_count);
-    for &idx in indices {
-        out.extend_from_slice(files.file_docs(idx));
-    }
-    out.sort_unstable();
-    out
 }
 
 fn materialize_module_docs(modules: &ModulesView<'_>, filter: &BucketFilter) -> Vec<u32> {
-    let BucketFilter::Indices {
-        indices, doc_count, ..
-    } = filter
-    else {
-        return Vec::new();
-    };
-    if indices.len() == 1 {
-        return modules.module_docs(indices[0]).to_vec();
+    match filter {
+        BucketFilter::Single { idx, .. } => modules.module_docs(*idx as usize).to_vec(),
+        BucketFilter::Many {
+            indices, doc_count, ..
+        } => {
+            let mut out = Vec::with_capacity(*doc_count);
+            for &idx in indices {
+                out.extend_from_slice(modules.module_docs(idx as usize));
+            }
+            out.sort_unstable();
+            out
+        }
+        _ => Vec::new(),
     }
-    let mut out = Vec::with_capacity(*doc_count);
-    for &idx in indices {
-        out.extend_from_slice(modules.module_docs(idx));
-    }
-    out.sort_unstable();
-    out
 }
 
 fn collect_page_from_entry(
@@ -5241,8 +5481,7 @@ pub(crate) fn inspect_search_index_dir(dir: &Path, repair: bool) -> (usize, usiz
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or_default();
-                    if name.starts_with("seg-")
-                        && name.ends_with(".v3.bin")
+                    if is_search_segment_filename(name)
                         && !path.is_symlink()
                         && fs::remove_file(path).is_ok()
                     {
@@ -6202,5 +6441,432 @@ mod tests {
             BaseSegment::load_from_file(&v2_path).is_none(),
             "corrupted v2 search index must fail closed"
         );
+    }
+
+    #[test]
+    fn v4_partitioned_blocks_bound_reads_and_support_legacy_v3_reads() {
+        let mut nodes = Vec::new();
+        for i in 0..320usize {
+            let module = format!("pkg_{:02}__mod_{:04}", i / 32, i);
+            let path = format!("src/pkg_{:02}/mod_{:04}.rs", i / 32, i);
+            nodes.push(make_node(
+                &format!("n_{i:04}"),
+                &module,
+                &format!("get_fn_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some(&path),
+                &format!("pub fn get_fn_{i:04}(x: usize) -> usize"),
+                &format!("pub fn get_fn_{i:04}(x: usize) -> usize {{ x + {i} }}"),
+            ));
+        }
+        nodes.push(make_node(
+            "n_uni_1",
+            "日本語__モジュール_語",
+            "get_uni_a",
+            NodeKind::Function,
+            "rs",
+            Some("src/日本語/café/モジュール_語.rs"),
+            "pub fn get_uni_a()",
+            "pub fn get_uni_a() { get_common(); }",
+        ));
+        nodes.push(make_node(
+            "n_uni_2",
+            "日本語__モジュール_話",
+            "get_uni_b",
+            NodeKind::Function,
+            "rs",
+            Some("src/日本語/café/モジュール_話.rs"),
+            "pub fn get_uni_b()",
+            "pub fn get_uni_b() { get_common(); }",
+        ));
+        nodes.push(make_node(
+            "n_dbl_slash",
+            "weird____mod",
+            "get_weird",
+            NodeKind::Function,
+            "rs",
+            Some("src/weird//file.rs"),
+            "pub fn get_weird()",
+            "pub fn get_weird() { get_common(); }",
+        ));
+
+        let graph = SemanticGraph::new(nodes);
+        let seg = BaseSegment::build(&graph);
+        let tmp = tempfile::tempdir().unwrap();
+
+        let v3_dir = tmp.path().join("legacy_v3");
+        fs::create_dir_all(&v3_dir).unwrap();
+        let v3_manifest = v3_dir.join(INDEX_FILE_NAME);
+        seg.save_to_file_v3(&v3_manifest).unwrap();
+        let loaded_v3 = BaseSegment::load_from_file(&v3_manifest).expect("load legacy v3");
+        assert!(loaded_v3.is_file_backed());
+        assert!(!loaded_v3.is_partitioned());
+        let v3_cache = SearchIndexCache::new(Some(v3_dir));
+
+        let v4_dir = tmp.path().join("partitioned_v4");
+        fs::create_dir_all(&v4_dir).unwrap();
+        let v4_manifest = v4_dir.join(INDEX_FILE_NAME);
+        seg.save_to_file_v4_with_config(
+            &v4_manifest,
+            PartitionConfig {
+                block_target_bytes: 2048,
+                block_max_entries: 40,
+                overflow_posting_threshold_bytes: 256,
+            },
+        )
+        .unwrap();
+        let loaded_v4 = BaseSegment::load_from_file(&v4_manifest).expect("load v4");
+        assert!(loaded_v4.is_file_backed());
+        assert!(loaded_v4.is_partitioned());
+        if let BaseSegmentStorage::FileBacked(ref backed) = loaded_v4.storage {
+            assert!(backed.file_block_count() >= 8);
+            assert!(backed.module_block_count() >= 8);
+        }
+        let v4_cache = SearchIndexCache::new(Some(v4_dir));
+
+        let restricted = CapabilityPolicy {
+            allowed_read_modules: vec!["pkg_05/*".to_string(), "日本語/*".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let policies = [None, Some(&restricted)];
+        let queries = vec![
+            json!({ "query": "get", "limit": 5 }),
+            json!({ "query": "get", "file": "src/pkg_05/mod_0165.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/pkg_05/", "limit": 10 }),
+            json!({ "query": "get", "file": "src/pkg_05/*.rs", "limit": 10 }),
+            json!({ "query": "get", "file": "src/weird/file.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/weird/*.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/日本語/café/モジュール_話.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/日本語/café/", "limit": 5 }),
+            json!({ "query": "get", "file": "zzz_missing/nope.rs", "limit": 5 }),
+            json!({ "query": "get", "module": "pkg_05::mod_0165", "limit": 5 }),
+            json!({ "query": "get", "module": "pkg_05", "limit": 10 }),
+            json!({ "query": "get", "module": "weird/mod", "limit": 5 }),
+            json!({ "query": "get", "module": "weird/*", "limit": 5 }),
+            json!({ "query": "get", "module": "日本語::モジュール_語", "limit": 5 }),
+            json!({ "query": "get", "module": "zzz_missing_mod", "limit": 5 }),
+        ];
+        let snapshots = BTreeMap::new();
+        assert_parity_suite(&graph, "F0", &v3_cache, &policies, &queries, &snapshots);
+        assert_parity_suite(&graph, "F0", &v4_cache, &policies, &queries, &snapshots);
+
+        let fresh_v4 = SearchIndexCache::new(Some(tmp.path().join("partitioned_v4")));
+        let _ = fresh_v4.get_or_update(&graph, |_| None);
+
+        let before_unfilt = fresh_v4.read_telemetry();
+        let _ = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "get", "limit": 5 }),
+            Some(&fresh_v4),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        let d_unfilt = fresh_v4.read_telemetry().delta_since(&before_unfilt);
+        assert_eq!(d_unfilt.file_blocks_read, 0);
+        assert_eq!(d_unfilt.module_blocks_read, 0);
+
+        let before_oor = fresh_v4.read_telemetry();
+        let _ = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "get", "file": "zzzz/out_of_range.rs", "limit": 5 }),
+            Some(&fresh_v4),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        let d_oor = fresh_v4.read_telemetry().delta_since(&before_oor);
+        assert_eq!(d_oor.file_blocks_read, 0);
+
+        let before_exact = fresh_v4.read_telemetry();
+        let _ = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "get", "file": "src/pkg_05/mod_0165.rs", "limit": 5 }),
+            Some(&fresh_v4),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        let d_exact = fresh_v4.read_telemetry().delta_since(&before_exact);
+        assert_eq!(d_exact.file_blocks_read, 1);
+        assert_eq!(d_exact.module_blocks_read, 0);
+
+        let before_warm = fresh_v4.read_telemetry();
+        let _ = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "get", "file": "src/pkg_05/mod_0165.rs", "limit": 5 }),
+            Some(&fresh_v4),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        let d_warm = fresh_v4.read_telemetry().delta_since(&before_warm);
+        assert_eq!(d_warm.file_blocks_read, 0);
+        assert!(d_warm.file_block_hits >= 1);
+    }
+
+    #[test]
+    fn v4_oversized_posting_list_uses_isolated_overflow_section_and_bypasses_cleanly() {
+        let mut nodes = Vec::with_capacity(9100);
+        for i in 0..4500usize {
+            let m = format!("m_{i:04}");
+            let marker = if i == 1234 {
+                "unique_needle_380"
+            } else {
+                "common_token_abc"
+            };
+            nodes.push(make_node(
+                &format!("mega_{i:04}"),
+                &m,
+                &format!("a_mega_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some("src/mega_interleaved.rs"),
+                &format!("pub fn a_mega_{i:04}()"),
+                &format!("pub fn a_mega_{i:04}() {{ {marker}(); common_token_abc(); }}"),
+            ));
+            nodes.push(make_node(
+                &format!("other_{i:04}"),
+                &m,
+                &format!("b_other_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some(&format!("src/other/f_{i:04}.rs")),
+                &format!("pub fn b_other_{i:04}()"),
+                &format!("pub fn b_other_{i:04}() {{ common_token_abc(); }}"),
+            ));
+        }
+        let graph = SemanticGraph::new(nodes);
+        let dir = tempfile::tempdir().unwrap();
+        let search_dir = dir.path().join("search");
+        let cache = SearchIndexCache::new(Some(search_dir));
+        let idx = cache.get_or_update(&graph, |_| None);
+        let BaseSegmentStorage::FileBacked(ref backed) = idx.base.storage else {
+            panic!("expected file-backed v4 segment");
+        };
+        assert!(backed.is_partitioned());
+        assert!(
+            backed.file_overflow_count() >= 1,
+            "expected mega_interleaved.rs to spill into a dedicated overflow posting section"
+        );
+        assert!(backed.file_block_count() >= 8);
+
+        let t0 = cache.read_telemetry();
+        let unrelated = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "common_token_abc", "file": "src/other/f_0010.rs", "limit": 5 }),
+            Some(&cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(unrelated["totalMatching"], 1);
+        let d0 = cache.read_telemetry().delta_since(&t0);
+        assert_eq!(d0.overflow_postings_read, 0);
+        assert_eq!(d0.file_blocks_read, 1);
+
+        let t1 = cache.read_telemetry();
+        let selective = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "unique_needle_380", "file": "src/mega_interleaved.rs", "limit": 5 }),
+            Some(&cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(selective["totalMatching"], 1);
+        let d1 = cache.read_telemetry().delta_since(&t1);
+        assert_eq!(
+            d1.overflow_postings_read, 0,
+            "selective trigram must avoid reading the oversized file overflow section: {d1:?}"
+        );
+
+        let tight = WorkspaceCacheBudgets {
+            search_bucket_bytes: 12 * 1024,
+            ..WorkspaceCacheBudgets::default()
+        };
+        cache.set_budgets(tight);
+
+        let t2 = cache.read_telemetry();
+        let broad = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "common_token_abc", "file": "src/mega_interleaved.rs", "limit": 5 }),
+            Some(&cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(broad["totalMatching"], 4500);
+        let d2 = cache.read_telemetry().delta_since(&t2);
+        assert_eq!(d2.overflow_postings_read, 1);
+        assert!(d2.overflow_disk_bytes_read > 0);
+        assert!(d2.overflow_decoded_bytes_read > 0);
+        assert!(
+            d2.bucket_oversized_bypasses >= 1,
+            "oversized overflow posting list exceeding search_bucket_bytes must record oversized bypass: {d2:?}"
+        );
+        assert!(
+            d2.file_blocks_read <= 1,
+            "broad query on oversized file must not scan unrelated file blocks: {d2:?}"
+        );
+
+        let empty = BTreeMap::new();
+        assert_parity_suite(
+            &graph,
+            "F0",
+            &cache,
+            &[None],
+            &[
+                json!({ "query": "common_token_abc", "file": "src/mega_interleaved.rs", "limit": 5000 }),
+                json!({ "query": "unique_needle_380", "file": "src/mega_interleaved.rs", "limit": 5 }),
+            ],
+            &empty,
+        );
+    }
+
+    #[test]
+    fn v4_corrupted_file_or_module_block_fails_closed_and_auto_heals() {
+        let mut nodes = Vec::new();
+        for i in 0..120usize {
+            nodes.push(make_node(
+                &format!("n_{i:04}"),
+                &format!("mod_{i:04}"),
+                &format!("get_sym_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some(&format!("src/f_{i:04}.rs")),
+                &format!("pub fn get_sym_{i:04}()"),
+                &format!("pub fn get_sym_{i:04}() {{ common_tok(); }}"),
+            ));
+        }
+        let graph = SemanticGraph::new(nodes);
+        let tmp = tempfile::tempdir().unwrap();
+        let search_dir = tmp.path().join("search");
+        let cache = SearchIndexCache::new(Some(search_dir.clone()));
+        let _ = cache.get_or_update(&graph, |_| None);
+
+        let seg_path = fs::read_dir(&search_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".v4.bin"))
+            })
+            .expect("v4 segment file");
+        let mut bytes = fs::read(&seg_path).unwrap();
+        let len = bytes.len();
+        bytes[len / 3] ^= 0xff;
+        bytes[len - 24] ^= 0xff;
+        fs::write(&seg_path, &bytes).unwrap();
+
+        let reopen_cache = SearchIndexCache::new(Some(search_dir));
+        let res_file = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "common_tok", "file": "src/f_0050.rs", "limit": 5 }),
+            Some(&reopen_cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(res_file["totalMatching"], 1);
+        assert_eq!(res_file["matches"][0]["name"], "get_sym_0050");
+
+        let res_mod = crate::workspace::discovery::execute_search_with_index(
+            &graph,
+            "F0",
+            None,
+            &json!({ "query": "common_tok", "module": "mod_0099", "limit": 5 }),
+            Some(&reopen_cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(res_mod["totalMatching"], 1);
+        assert_eq!(res_mod["matches"][0]["name"], "get_sym_0099");
+    }
+
+    #[test]
+    fn v4_canonical_glob_narrowing_matches_brute_force_parity() {
+        let mut nodes = Vec::new();
+        for i in 0..160usize {
+            let module = format!("pkg_{:02}__mod_{:04}", i / 20, i);
+            let path = format!("src/pkg_{:02}/mod_{:04}.rs", i / 20, i);
+            nodes.push(make_node(
+                &format!("c_{i:04}"),
+                &module,
+                &format!("get_c_{i:04}"),
+                NodeKind::Function,
+                "rs",
+                Some(&path),
+                &format!("pub fn get_c_{i:04}()"),
+                &format!("pub fn get_c_{i:04}() {{ get_shared(); }}"),
+            ));
+        }
+        nodes.push(make_node(
+            "c_nofile",
+            "pkg_03__inline",
+            "get_nofile",
+            NodeKind::Function,
+            "rs",
+            None,
+            "pub fn get_nofile()",
+            "pub fn get_nofile() { get_shared(); }",
+        ));
+        let graph = SemanticGraph::new(nodes);
+        let seg = BaseSegment::build(&graph);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("canonical_v4");
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join(INDEX_FILE_NAME);
+        seg.save_to_file_v4_with_config(
+            &manifest,
+            PartitionConfig {
+                block_target_bytes: 1024,
+                block_max_entries: 24,
+                overflow_posting_threshold_bytes: 256,
+            },
+        )
+        .unwrap();
+
+        let v4_cache = SearchIndexCache::new(Some(dir));
+        let restricted = CapabilityPolicy {
+            allowed_read_modules: vec!["pkg_03/*".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let policies = [None, Some(&restricted)];
+        let queries = vec![
+            json!({ "query": "get", "module": "__pkg_03__/*", "limit": 20 }),
+            json!({ "query": "get", "module": "pkg_03____mod_*", "limit": 20 }),
+            json!({ "query": "get", "module": "pkg_03__*", "limit": 20 }),
+            json!({ "query": "get", "module": "pkg_03/*", "limit": 20 }),
+            json!({ "query": "get", "module": "pkg_03::*", "limit": 20 }),
+            json!({ "query": "get", "module": "pkg_03_*", "limit": 20 }),
+            json!({ "query": "get", "file": "/", "limit": 20 }),
+            json!({ "query": "get", "file": "*.rs", "limit": 20 }),
+            json!({ "query": "get", "file": "src/pkg_03/**/*.rs", "limit": 20 }),
+            json!({ "query": "get", "file": "./src\\pkg_03\\mod_0065.rs", "limit": 5 }),
+            json!({ "query": "get", "file": "src/pkg_03/mod_0065.rs", "module": "pkg_03__mod_0065", "limit": 5 }),
+        ];
+        let snapshots = BTreeMap::new();
+        assert_parity_suite(&graph, "F0", &v4_cache, &policies, &queries, &snapshots);
     }
 }
