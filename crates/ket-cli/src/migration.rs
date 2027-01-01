@@ -53,9 +53,6 @@ pub(super) enum MigrationAction {
     Status {
         /// Optional single node ID or `module::name` symbol
         source: Option<String>,
-        /// Emit machine-readable JSON output
-        #[arg(long)]
-        json: bool,
     },
     /// Perform bottom-up safe cutover once equivalence and dependency prerequisites hold
     Cutover {
@@ -75,6 +72,7 @@ fn open_workspace(
     if !root.join(".ket/config.json").is_file() {
         return Err("Run ket init first".into());
     }
+    crate::service::fail_closed_if_service_enabled("migration", Some(&root), None)?;
     Ok(KetWorkspaceServer::new(root, None, McpProfile::Full)?
         .with_unsafe_unsandboxed_witnesses(allow_unsandboxed))
 }
@@ -221,10 +219,10 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 }
                 Ok(())
             }
-            MigrationAction::Status { source, json } => {
+            MigrationAction::Status { source } => {
                 let mut ws = open_workspace(store, unsafe_unsandboxed_env_enabled())?;
                 let payload = ws.migration_status(source.as_deref())?;
-                if json {
+                if crate::cli_contract::is_json() {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?

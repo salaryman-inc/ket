@@ -9,6 +9,7 @@ use crate::gc::{AcquireUploadLeaseRequest, ServerGcRequest, ServerShredScopeRequ
 use crate::oidc::{
     CaError, CaService, OidcIssueRequest, OidcProviderConfig, RevokeCertRequest, SubDelegateRequest,
 };
+use crate::plan::redact_server_error_text;
 use crate::storage::{
     LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, ObjectStore,
     RepoRetentionQuotaOverride, RetentionQuotaPolicy, StorageError,
@@ -33,7 +34,10 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
     ShortLivedCert,
 };
-use ket_daemon::remote::{MissingChunksRequest, SyncPushRequest};
+use ket_workspace::remote::change_set::{
+    PartialChangeSetSyncRequest, PartialSyncDisclosurePolicy,
+};
+use ket_workspace::remote::{MissingChunksRequest, SyncPushRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -488,6 +492,24 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanActionQuery {
+    #[serde(default, alias = "dry_run")]
+    dry_run: bool,
+    #[serde(default, alias = "plan_id")]
+    plan_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanActionBody {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    plan_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RevokeTokenBody {
@@ -495,6 +517,10 @@ struct RevokeTokenBody {
     token_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    plan_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -655,9 +681,10 @@ fn error_response(err: &TenantError) -> Response {
         TenantError::BadRequest(_) | TenantError::Storage(StorageError::InvalidIdentifier(_)) => {
             StatusCode::BAD_REQUEST
         }
-        TenantError::Conflict(_) | TenantError::Storage(StorageError::Conflict(_)) => {
-            StatusCode::CONFLICT
-        }
+        TenantError::Conflict(_)
+        | TenantError::StalePlan(_)
+        | TenantError::Storage(StorageError::Conflict(_)) => StatusCode::CONFLICT,
+        TenantError::ConfirmationRequired(_) => StatusCode::PRECONDITION_REQUIRED,
         TenantError::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
         TenantError::Ca(ca_err) => match ca_err {
             CaError::InvalidToken(_) | CaError::InvalidCert(_) => StatusCode::UNAUTHORIZED,
@@ -667,9 +694,25 @@ fn error_response(err: &TenantError) -> Response {
         },
         TenantError::Storage(_) | TenantError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    let mut payload = json!({ "ok": false, "error": err.to_string() });
-    if matches!(err, TenantError::QuotaExceeded(_)) {
-        payload["code"] = json!("QuotaExceeded");
+    let redacted_msg = redact_server_error_text(&err.to_string());
+    let mut payload = json!({ "ok": false, "error": redacted_msg });
+    match err {
+        TenantError::QuotaExceeded(_) => {
+            payload["code"] = json!("QuotaExceeded");
+        }
+        TenantError::StalePlan(sp) => {
+            payload["code"] = json!("E_STALE_PLAN");
+            payload["details"] = json!({
+                "operation": sp.operation,
+                "suppliedPlanId": redact_server_error_text(&sp.supplied_plan_id),
+                "currentPlanId": sp.current_plan_id,
+            });
+        }
+        TenantError::ConfirmationRequired(cr) => {
+            payload["code"] = json!("E_CONFIRMATION_REQUIRED");
+            payload["details"] = cr.details.clone();
+        }
+        _ => {}
     }
     (status, Json(payload)).into_response()
 }
@@ -1064,18 +1107,42 @@ async fn revoke_repo_actor(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo, actor_id)): Path<(String, String, String)>,
+    Query(query): Query<PlanActionQuery>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .revoke_repo_actor(&org, &repo, &actor_id)
-        {
-            Ok(record) => (StatusCode::OK, Json(public_record(record))).into_response(),
-            Err(err) => error_response(&err),
+        if query.dry_run {
+            match state_clone
+                .manager
+                .preview_revoke_repo_actor(&org, &repo, &actor_id)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
+            }
+        } else {
+            match state_clone.manager.revoke_repo_actor_with_plan(
+                &org,
+                &repo,
+                &actor_id,
+                query.plan_id.as_deref(),
+            ) {
+                Ok((record, plan_id)) => {
+                    let mut val = serde_json::to_value(public_record(record)).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -1198,10 +1265,18 @@ async fn revoke_repo_token_post(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<PlanActionQuery>,
     Json(body): Json<RevokeTokenBody>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
+    }
+    let dry_run = body.dry_run || query.dry_run;
+    let plan_id = body.plan_id.or(query.plan_id);
+    if dry_run && plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
     }
     let Some(target) = body.token_id.or(body.token) else {
         return error_response(&TenantError::BadRequest(
@@ -1210,14 +1285,24 @@ async fn revoke_repo_token_post(
     };
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .revoke_tenant_token(&org, &repo, &target)
-        {
-            Ok(()) => {
-                (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response()
+        if dry_run {
+            match state_clone
+                .manager
+                .preview_revoke_tenant_token(&org, &repo, &target)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
             }
-            Err(err) => error_response(&err),
+        } else {
+            match state_clone.manager.revoke_tenant_token_with_plan(
+                &org,
+                &repo,
+                &target,
+                plan_id.as_deref(),
+            ) {
+                Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -1231,20 +1316,36 @@ async fn revoke_repo_token_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo, token_id)): Path<(String, String, String)>,
+    Query(query): Query<PlanActionQuery>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .revoke_tenant_token(&org, &repo, &token_id)
-        {
-            Ok(()) => {
-                (StatusCode::OK, Json(json!({ "ok": true, "revoked": true }))).into_response()
+        if query.dry_run {
+            match state_clone
+                .manager
+                .preview_revoke_tenant_token(&org, &repo, &token_id)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
             }
-            Err(err) => error_response(&err),
+        } else {
+            match state_clone.manager.revoke_tenant_token_with_plan(
+                &org,
+                &repo,
+                &token_id,
+                query.plan_id.as_deref(),
+            ) {
+                Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -1284,18 +1385,53 @@ async fn revoke_release_root(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo, key_id)): Path<(String, String, String)>,
+    Query(query): Query<PlanActionQuery>,
+    body: Bytes,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    let parsed_body: PlanActionBody = if body.iter().all(u8::is_ascii_whitespace) {
+        PlanActionBody::default()
+    } else {
+        match parse_json_body(&body) {
+            Ok(b) => b,
+            Err(err) => return error_response(&err),
+        }
+    };
+    let dry_run = parsed_body.dry_run || query.dry_run;
+    let plan_id = parsed_body.plan_id.or(query.plan_id);
+    if dry_run && plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .revoke_release_trust_root(&org, &repo, &key_id)
-        {
-            Ok(revoked) => (StatusCode::OK, Json(revoked)).into_response(),
-            Err(err) => error_response(&err),
+        if dry_run {
+            match state_clone
+                .manager
+                .preview_revoke_release_trust_root(&org, &repo, &key_id)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
+            }
+        } else {
+            match state_clone.manager.revoke_release_trust_root_with_plan(
+                &org,
+                &repo,
+                &key_id,
+                plan_id.as_deref(),
+            ) {
+                Ok((revoked, applied_plan_id)) => {
+                    let mut val = serde_json::to_value(revoked).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -1690,7 +1826,7 @@ async fn sync_pack(
 ) -> Response {
     let app = state.clone();
     match run_blocking(&state, move || {
-        use ket_daemon::remote::pack;
+        use ket_workspace::remote::pack;
         let caller = authenticate_repo(&app, &org, &repo, &method, &uri, &headers, &body, true)?;
         let manager = &app.manager;
         let s3 = manager
@@ -2154,6 +2290,88 @@ async fn sync_push(
     }
 }
 
+async fn sync_partial(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: PartialChangeSetSyncRequest = if body.is_empty() {
+            PartialChangeSetSyncRequest::default()
+        } else {
+            match parse_json_body(&body) {
+                Ok(r) => r,
+                Err(err) => return error_response(&err),
+            }
+        };
+        match state_clone.manager.get_partial_change_set_sync(&caller, &req) {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn update_partial_sync_policy(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let policy: PartialSyncDisclosurePolicy = match parse_json_body(&body) {
+            Ok(p) => p,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.set_partial_sync_policy(&caller, policy) {
+            Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "policy": saved }))).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 /// Live authorization reuses the verified connection identity without replaying its proof.
 struct StreamIdentity {
     state: AppState,
@@ -2544,7 +2762,7 @@ async fn dependency_inventory(
     uri: Uri,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
-    Query(query): Query<ket_daemon::range::inventory::Query>,
+    Query(query): Query<ket_workspace::range::inventory::Query>,
 ) -> Response {
     let state_clone = state.clone();
     let mut response = match run_blocking(&state, move || {
@@ -3223,7 +3441,7 @@ async fn advisory_leases(
 ) -> Response {
     let app = state.clone();
     match run_blocking(&state, move || {
-        let request: ket_daemon::advisory::Request = parse_json_body(&body)?;
+        let request: ket_workspace::advisory::Request = parse_json_body(&body)?;
         let caller = authenticate_repo(
             &app,
             &org,
@@ -3357,6 +3575,14 @@ fn build_router(state: AppState) -> Router {
             get(private_lenses).post(private_lenses),
         )
         .route("/v1/repos/{org}/{repo}/sync/pull", post(sync_pull))
+        .route(
+            "/v1/repos/{org}/{repo}/sync/partial",
+            post(sync_partial).get(sync_partial),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/partial-sync-policy",
+            put(update_partial_sync_policy),
+        )
         .route(
             "/v1/repos/{org}/{repo}/mcp",
             post(repo_mcp_post).get(repo_events).delete(repo_mcp_delete),

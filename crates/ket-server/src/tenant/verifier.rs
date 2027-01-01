@@ -7,7 +7,7 @@ use super::{
 };
 use ket_core::{TrackState, VerificationTier};
 use ket_crypto::verification::{digest, Subject, VerificationAttestation};
-use ket_daemon::verifier::Job;
+use ket_workspace::verifier::Job;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Queue {
@@ -432,12 +432,12 @@ impl TenantManager {
         }
         let mut staged_events = Vec::new();
         if let Some((a, data)) = event {
-            let ctx = ket_daemon::security::Context {
+            let ctx = ket_workspace::security::Context {
                 frontier_id: Some(a.statement.subject.frontier_id),
                 ..Default::default()
             };
             for v in a.statement.verification_result.violations {
-                use ket_daemon::security::{signal, Kind};
+                use ket_workspace::security::{signal, Kind};
                 let (kind, code) = match v {
                     ket_core::SandboxViolationKind::CanaryLeak => {
                         (Kind::CanaryLeak, "synthetic_token")
@@ -749,8 +749,8 @@ impl TenantManager {
                 required.push(t);
             }
         }
-        let empty = ket_daemon::releases::Releases::new();
-        for (kind, label, _) in ket_daemon::releases::additions(
+        let empty = ket_workspace::releases::Releases::new();
+        for (kind, label, _) in ket_workspace::releases::additions(
             repo.inventory.as_ref().map_or(&empty, |i| &i.releases),
             &req.inventory.releases,
         ) {
@@ -908,12 +908,13 @@ impl TenantManager {
         let Some(inv) = &repo.inventory else {
             return Ok(false);
         };
-        let entries = self.load_repo_audit_entries(&ns, repo)?;
-        let patches = entries
+        let mixed_entries = self.load_repo_mixed_audit_entries(&ns, repo)?;
+        let owned_patches: Vec<CausalPatch> = mixed_entries
             .iter()
-            .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
-            .map(|e| &e.patch)
-            .collect::<Vec<_>>();
+            .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+            .filter(|p| !repo.track_state.excised_patch_ids.contains(&p.id))
+            .collect();
+        let patches = owned_patches.iter().collect::<Vec<_>>();
         if inv
             .guard_selection(&p.patch_ids, &p.base_track, &patches, &genesis)
             .is_err()
@@ -928,6 +929,15 @@ impl TenantManager {
         let crl = self.ca.checked_crl()?;
         let keys = proposal_keys(repo, slug);
         let workspace = super::hosted_workspace_id(&repo.org, &repo.repo);
+        let genesis_root_hex = genesis.merkle_root_hex();
+        let (v3_selection_opt, _) = super::build_hosted_proposal_selection(
+            &p.patch_ids,
+            &mixed_entries,
+            &repo.track_state.patch_catalog,
+        );
+        let expected_v3_digest = v3_selection_opt
+            .as_ref()
+            .and_then(|s| ket_crypto::change_set::proposal_selection_digest(s).ok());
         let mut approved_by: Option<(String, String)> = None;
         for r in &p.approvals {
             let who = &r.approver_id;
@@ -950,22 +960,53 @@ impl TenantManager {
                 })
                 || r.base_frontier != p.base_frontier
                 || r.patch_ids_digest != p.patch_ids_digest()
+                || r.revision.is_some_and(|rev| rev != p.revision.unwrap_or(1))
             {
                 continue;
             }
-            let bytes = ket_crypto::canonical_proposal_approval_payload(
-                &workspace,
-                slug,
-                &p.base_track,
-                &p.base_frontier,
-                &r.patch_ids_digest,
-                who,
-                None,
-                &r.nonce,
-                r.timestamp,
-            )
-            .map_err(TenantError::Internal)?;
-            if !key.verify_bytes(&bytes, &r.signature) {
+            let sig_ok = if r.is_v3() {
+                let Some(ref sel_digest) = r.selection_digest_sha512 else {
+                    continue;
+                };
+                if expected_v3_digest.as_deref() != Some(sel_digest.as_str()) {
+                    continue;
+                }
+                let payload = ket_crypto::change_set::ProposalApprovalV3Payload {
+                    approver_cert_digest_sha256: r.approver_cert_digest_sha256.clone(),
+                    approver_cert_id: None,
+                    approver_id: who.clone(),
+                    base_frontier: p.base_frontier.clone(),
+                    genesis_merkle_root_sha512: r
+                        .genesis_merkle_root_sha512
+                        .clone()
+                        .unwrap_or_else(|| genesis_root_hex.clone()),
+                    nonce: r.nonce.clone(),
+                    protocol_version: ket_crypto::change_set::PROPOSAL_APPROVAL_V3_VERSION,
+                    revision: r.revision.unwrap_or_else(|| p.revision.unwrap_or(1)),
+                    selection_digest_sha512: sel_digest.clone(),
+                    slug: slug.to_string(),
+                    target_track: p.base_track.clone(),
+                    timestamp: r.timestamp,
+                    workspace_id: r.workspace_id.clone(),
+                };
+                ket_crypto::change_set::proposal_approval_v3_signing_payload(&payload)
+                    .is_ok_and(|bytes| key.verify_bytes(&bytes, &r.signature))
+            } else {
+                let bytes = ket_crypto::canonical_proposal_approval_payload(
+                    &workspace,
+                    slug,
+                    &p.base_track,
+                    &p.base_frontier,
+                    &r.patch_ids_digest,
+                    who,
+                    None,
+                    &r.nonce,
+                    r.timestamp,
+                )
+                .map_err(TenantError::Internal)?;
+                key.verify_bytes(&bytes, &r.signature)
+            };
+            if !sig_ok {
                 continue;
             }
             approved_by = Some((p.base_track.clone(), who.clone()));

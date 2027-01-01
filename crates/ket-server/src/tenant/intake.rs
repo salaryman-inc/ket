@@ -7,7 +7,7 @@ use super::{
 };
 use base64::Engine;
 use ket_crypto::verification::digest;
-use ket_daemon::{workspace::ReviewedOffer, KetWorkspaceServer};
+use ket_workspace::{workspace::ReviewedOffer, ProposalReviewContext};
 
 const DAY: u64 = 86400;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -250,17 +250,16 @@ impl TenantManager {
         p: &CapabilityPolicy,
     ) -> Result<ReviewedOffer, TenantError> {
         let ns = format!("{}/{}", repo.org, repo.repo);
-        let dir = tempfile::tempdir().map_err(|e| TenantError::Internal(e.to_string()))?;
-        let mut ws = KetWorkspaceServer::open_for_review(dir.path().to_owned(), None)
-            .map_err(TenantError::Internal)?;
-        ws.genesis_graph = self.load_repo_genesis_graph(&ns, repo)?;
-        ws.repo.graph = self.load_repo_latest_graph(&ns, repo)?;
-        ws.tracks = TrackManager::new(ws.genesis_graph.clone());
-        ws.tracks.restore_persisted_state(repo.track_state.clone());
-        ws.excised_patch_ids
-            .clone_from(&repo.track_state.excised_patch_ids);
-        let offer = ws
-            .hosted_offer(data.as_bytes(), target, p)
+        let genesis_graph = self.load_repo_genesis_graph(&ns, repo)?;
+        let latest_graph = self.load_repo_latest_graph(&ns, repo)?;
+        let ctx = ProposalReviewContext::from_persisted_state(
+            genesis_graph,
+            latest_graph,
+            repo.track_state.clone(),
+            repo.track_state.excised_patch_ids.clone(),
+        );
+        let offer = ctx
+            .review_offer(data.as_bytes(), target, &[], p)
             .map_err(|_| invalid())?;
         if offer.patches.iter().any(|patch| {
             patch
@@ -589,7 +588,7 @@ impl TenantManager {
                             .get(slug)
                             .filter(|_| item.current(&repo))
                         {
-                            let nonce = ket_daemon::workspace::generate_action_nonce()
+                            let nonce = ket_workspace::workspace::generate_action_nonce()
                                 .map_err(TenantError::Internal)?;
                             let bytes = super::canonical_proposal_approval_payload(
                                 &super::hosted_workspace_id(&c.org, &c.repo),
