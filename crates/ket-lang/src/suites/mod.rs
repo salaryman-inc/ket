@@ -19,12 +19,14 @@ pub use reports::{
 };
 
 use crate::cache::{
-    config_and_asset_digest, hash_suite_spec, sandbox_policy_is_cacheable, suite_subgraph_nodes,
-    verifier_fingerprint_for_suite, CachedVerificationPayload, DeterminismTier, VerificationCache,
-    VerificationCacheKey,
+    config_and_asset_digest_checked, hash_suite_spec, sandbox_policy_bypass_reason,
+    subgraph_nondeterminism_reason, suite_subgraph_nodes, verifier_fingerprint_for_suite_checked,
+    CacheLookupResult, CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy,
+    VerificationCache, VerificationCacheKey,
 };
 use crate::probes::{
-    execute_behavioral_probe, BehavioralProbeConfig, ProbeFailure,
+    execute_behavioral_probe, execute_behavioral_probe_for_landing, BehavioralProbeConfig,
+    ProbeFailure,
 };
 use crate::{
     aggregate_sandbox_telemetry, asset_bytes, run_sandboxed_witness_with_policy,
@@ -32,7 +34,8 @@ use crate::{
 };
 use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
-    render_node_body, EdgeKind, NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
+    render_node_body, CheckDeterminismClass, EvidenceDecision, EvidenceOutcome, EvidenceReason,
+    NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
 };
 use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
@@ -62,11 +65,22 @@ pub struct TestPolicy {
     )]
     pub behavioral_probes: Vec<BehavioralProbeConfig>,
     pub timeout_seconds: Option<u64>,
+    #[serde(
+        default,
+        alias = "non_determinism_policy",
+        skip_serializing_if = "NonDeterminismPolicy::is_default"
+    )]
+    pub non_determinism_policy: NonDeterminismPolicy,
 }
 
 impl TestPolicy {
-    /// Returns `true` if any legacy raw probe or Loop-2 background behavioral probe is configured.
+    /// Returns `true` if any legacy raw probe or local-landing behavioral probe is configured.
     pub fn has_background_probes(&self) -> bool {
+        self.has_local_landing_probes()
+    }
+
+    /// Returns `true` if any configured raw or behavioral probe runs on local landings.
+    pub fn has_local_landing_probes(&self) -> bool {
         !self.probes.is_empty()
             || self
                 .behavioral_probes
@@ -74,11 +88,68 @@ impl TestPolicy {
                 .any(|probe| probe.run_as_background_probe)
     }
 
+    /// Returns `true` if any probe must execute before local landing onto `target_track`.
+    pub fn has_any_landing_probes(&self, target_track: Option<&str>) -> bool {
+        self.has_local_landing_probes()
+            || target_track.is_some_and(|track| self.has_integration_probes(track))
+    }
+
     /// Returns `true` if any behavioral probe is required synchronously when integrating into `track`.
     pub fn has_integration_probes(&self, track: &str) -> bool {
         self.behavioral_probes
             .iter()
             .any(|probe| probe.requires_on_integrate(track))
+    }
+
+    /// Returns `true` when every landing/integration probe applicable to `target_track` is
+    /// deterministically cacheable/coalesceable under `#402` rules (no raw probes, no unseeded
+    /// or `allow_cache == false` behavioral probes, and policy does not disallow seeded reuse).
+    pub fn all_applicable_probes_cacheable(&self, target_track: Option<&str>) -> bool {
+        if !self.probes.is_empty() {
+            return false;
+        }
+        let mut any_applicable = false;
+        for probe in &self.behavioral_probes {
+            let applies = probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track));
+            if applies {
+                any_applicable = true;
+                if !probe.allow_cache || probe.seed.is_none() {
+                    return false;
+                }
+            }
+        }
+        !(any_applicable && self.non_determinism_policy == crate::NonDeterminismPolicy::DisallowAll)
+    }
+
+    /// Return deterministic names of configured test suite runners.
+    pub fn configured_suite_names(&self) -> Vec<String> {
+        self.runners
+            .keys()
+            .map(|r| format!("{r:?}").to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Return deterministic names/IDs of all raw and behavioral probes that execute for `target_track`.
+    pub fn landing_probe_names(&self, target_track: Option<&str>) -> Vec<String> {
+        let mut names = Vec::new();
+        for (idx, cmd) in self.probes.iter().enumerate() {
+            let label = cmd
+                .first()
+                .map_or_else(|| format!("probe_{idx}"), |bin| format!("probe:{bin}"));
+            if !names.contains(&label) {
+                names.push(label);
+            }
+        }
+        for probe in &self.behavioral_probes {
+            if (probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track)))
+                && !names.contains(&probe.id)
+            {
+                names.push(probe.id.clone());
+            }
+        }
+        names
     }
 
     /// Collect all configured model-checking and property-based spec file patterns.
@@ -123,6 +194,15 @@ impl TestPolicy {
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_seconds.unwrap_or(60).clamp(1, 3600))
+    }
+
+    fn effective_timeout(&self, policy: &SandboxPolicy) -> Duration {
+        let configured = self.timeout();
+        if policy.timeout < crate::DEFAULT_WITNESS_TIMEOUT {
+            policy.timeout.min(configured)
+        } else {
+            configured
+        }
     }
 }
 
@@ -382,10 +462,16 @@ fn execute(
     selector: Option<&str>,
     policy: &SandboxPolicy,
 ) -> Result<crate::WitnessExecOutput, String> {
+    if policy.is_cancelled() {
+        return Err("Verification cancelled".into());
+    }
     let (program, args) = command.split_first().ok_or("Missing test command")?;
     let args: Vec<_> = args.iter().map(String::as_str).chain(selector).collect();
     let out = run_sandboxed_witness_with_policy(program, &args, root, policy)
         .map_err(|e| format!("Cannot run {program}: {e}"))?;
+    if out.cancelled {
+        return Err(format!("{program}: Verification cancelled"));
+    }
     if out.timed_out || out.exit_code.is_none() {
         return Err(format!("{program}: {}", out.status_desc));
     }
@@ -490,11 +576,17 @@ fn suite_cache_key_if_deterministic(
     suite: &Suite,
     code: &str,
     policy: &SandboxPolicy,
-) -> Option<VerificationCacheKey> {
-    let cache = cache?;
-    if !sandbox_policy_is_cacheable(policy) {
+) -> Result<VerificationCacheKey, (CheckDeterminismClass, EvidenceReason)> {
+    let Some(cache) = cache else {
+        let (class, reason) = sandbox_policy_bypass_reason(policy).unwrap_or((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        ));
+        return Err((class, reason));
+    };
+    if let Some((class, reason)) = sandbox_policy_bypass_reason(policy) {
         cache.record_bypass();
-        return None;
+        return Err((class, reason));
     }
     let subgraph = suite_subgraph_nodes(
         graph,
@@ -504,20 +596,27 @@ fn suite_cache_key_if_deterministic(
         code,
         &suite.witness.target_nodes,
     );
-    if graph.has_effect_in_subgraph(&subgraph, &EdgeKind::EffectNet) {
+    if let Some((class, reason)) = subgraph_nondeterminism_reason(graph, &subgraph) {
         cache.record_bypass();
-        return None;
+        return Err((class, reason));
     }
     let tier = DeterminismTier::DeterministicUnit;
-    let salt = cache.fingerprint_salt();
-    Some(VerificationCacheKey {
-        verifier_fingerprint: verifier_fingerprint_for_suite(
-            runner,
-            cmd,
-            graph,
-            tier,
-            salt.as_deref(),
-        ),
+    let salt = Some(cache.effective_salt_for_policy(policy));
+    let verifier_fingerprint =
+        verifier_fingerprint_for_suite_checked(runner, cmd, graph, tier, salt.as_deref(), policy)
+            .map_err(|reason| {
+                cache.record_bypass();
+                (CheckDeterminismClass::EnvironmentDependent, reason)
+            })?;
+    let config_and_asset_digest =
+        config_and_asset_digest_checked(graph, SUITE_CONFIG_MARKERS, Some(&suite.node)).map_err(
+            |reason| {
+                cache.record_bypass();
+                (CheckDeterminismClass::EnvironmentDependent, reason)
+            },
+        )?;
+    Ok(VerificationCacheKey {
+        verifier_fingerprint,
         witness_or_suite_hash: hash_suite_spec(
             runner,
             cmd,
@@ -528,11 +627,7 @@ fn suite_cache_key_if_deterministic(
             code,
         ),
         transitive_subgraph_digest: graph.subgraph_digest(&subgraph),
-        config_and_asset_digest: config_and_asset_digest(
-            graph,
-            SUITE_CONFIG_MARKERS,
-            Some(&suite.node),
-        ),
+        config_and_asset_digest,
     })
 }
 
@@ -549,7 +644,8 @@ fn run_simple_suite_cached(
     result: &mut VerificationResult,
 ) -> Result<WitnessResult, String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let key = suite_cache_key_if_deterministic(
+    let check_id = suite.witness.id.clone();
+    let key_res = suite_cache_key_if_deterministic(
         cache,
         runner,
         cmd,
@@ -559,18 +655,88 @@ fn run_simple_suite_cached(
         &suite.witness.code,
         policy,
     );
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
-        if let Some(CachedVerificationPayload::SuiteWitness { result: cached }) = c.get(k, tier) {
-            result.timings.cache_hits += 1;
-            return Ok(cached);
-        }
-        result.timings.cache_misses += 1;
-    }
+    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
+        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
+            CacheLookupResult::Hit(payload) => {
+                if let CachedVerificationPayload::SuiteWitness { result: cached } = *payload {
+                    result.timings.cache_hits += 1;
+                    result.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if cached.passed {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok(cached);
+                }
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+            CacheLookupResult::Corrupt => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
+            }
+            CacheLookupResult::Expired => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
+            }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
+        (None, Ok(_)) => (
+            None,
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceOutcome::Bypassed,
+            EvidenceReason::CacheDisabled,
+        ),
+    };
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
     let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+    result.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
+    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
         c.put(
             k,
             tier,
@@ -596,7 +762,8 @@ fn run_report_suite_cached(
     result: &mut VerificationResult,
 ) -> Result<(Result<SuiteReport, SuiteReportError>, Option<ket_core::SandboxTelemetry>), String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let key = suite_cache_key_if_deterministic(
+    let check_id = suite.witness.id.clone();
+    let key_res = suite_cache_key_if_deterministic(
         cache,
         runner,
         cmd,
@@ -606,21 +773,97 @@ fn run_report_suite_cached(
         code,
         policy,
     );
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
-        if let Some(CachedVerificationPayload::SuitePerCaseReport { report, telemetry }) =
-            c.get(k, tier)
-        {
-            result.timings.cache_hits += 1;
-            return Ok((report, telemetry));
-        }
-        result.timings.cache_misses += 1;
-    }
+    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
+        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
+            CacheLookupResult::Hit(payload) => {
+                if let CachedVerificationPayload::SuitePerCaseReport { report, telemetry } =
+                    *payload
+                {
+                    result.timings.cache_hits += 1;
+                    let positive = report.as_ref().is_ok_and(|rep| {
+                        rep.suite_errors.is_empty()
+                            && rep.cases.iter().all(|c| {
+                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
+                            })
+                    });
+                    result.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if positive {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok((report, telemetry));
+                }
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+            CacheLookupResult::Corrupt => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
+            }
+            CacheLookupResult::Expired => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
+            }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result.timings.cache_misses += 1;
+                (
+                    Some(k),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
+        (None, Ok(_)) => (
+            None,
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceOutcome::Bypassed,
+            EvidenceReason::CacheDisabled,
+        ),
+    };
     if workspace_slot.is_none() {
         *workspace_slot = Some(projected(registry, graph)?);
     }
     let (report, telemetry) =
         runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    if let (Some(c), Some(k)) = (cache, key.as_ref()) {
+    result.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
+    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
         c.put(
             k,
             tier,
@@ -716,6 +959,7 @@ impl TestPolicy {
     ) -> Result<(), String> {
         let _workers = crate::official::Scope::enter(registry, candidate)?;
         self.require_trust()?;
+        let suite_timeout = self.effective_timeout(policy);
         if result.ok {
             plugins::verify(
                 registry,
@@ -723,14 +967,14 @@ impl TestPolicy {
                 self.red_to_green.then_some(red_base),
                 None,
                 (&self.behavioral_probes, cache),
-                &policy.clone().with_timeout(self.timeout()),
+                &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
-        let suite_policy = policy.clone().with_timeout(self.timeout());
+        let suite_policy = policy.clone().with_timeout(suite_timeout);
         let start = Instant::now();
         let changed = base.diff_node_ids(candidate);
         let previous = discover_witnesses(base)?;
@@ -846,6 +1090,7 @@ impl TestPolicy {
     ) -> Result<(), String> {
         let _workers = crate::official::Scope::enter(registry, graph)?;
         self.require_trust()?;
+        let suite_timeout = self.effective_timeout(policy);
         if result.ok {
             plugins::verify(
                 registry,
@@ -853,14 +1098,14 @@ impl TestPolicy {
                 None,
                 suite_ids,
                 (&self.behavioral_probes, cache),
-                &policy.clone().with_timeout(self.timeout()),
+                &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
         if self.runners.is_empty() || !result.ok {
             return Ok(());
         }
-        let suite_policy = policy.clone().with_timeout(self.timeout());
+        let suite_policy = policy.clone().with_timeout(suite_timeout);
         let start = Instant::now();
         let suites = discover(graph)?;
         let mut green = None;
@@ -1196,6 +1441,275 @@ impl TestPolicy {
         Ok(None)
     }
 
+    /// Execute all configured local-landing raw and behavioral probes (plus any integration probes
+    /// targeting `target_track`) synchronously before publication, running independent probes in
+    /// parallel in isolated workspaces and failing closed on failure, timeout, cancellation,
+    /// missing runners, or untrusted runner policy.
+    pub fn verify_landing_probes_with_sandbox(
+        &self,
+        registry: &LanguageRegistry,
+        graph: &SemanticGraph,
+        target_track: Option<&str>,
+        cache: Option<&VerificationCache>,
+        policy: &SandboxPolicy,
+        result: &mut VerificationResult,
+    ) -> Result<(), String> {
+        enum LandingProbeTask<'a> {
+            Raw {
+                index: usize,
+                command: &'a [String],
+            },
+            Behavioral(&'a BehavioralProbeConfig),
+        }
+
+        let mut tasks: Vec<LandingProbeTask<'_>> = Vec::new();
+        for (index, command) in self.probes.iter().enumerate() {
+            tasks.push(LandingProbeTask::Raw { index, command });
+        }
+        for probe in &self.behavioral_probes {
+            if probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track))
+            {
+                tasks.push(LandingProbeTask::Behavioral(probe));
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        self.require_trust()?;
+        if policy.is_cancelled() {
+            return Err("Verification cancelled before executing probes".into());
+        }
+
+        let start = Instant::now();
+        let fallback_timeout = self.timeout();
+
+        let run_task = |task: &LandingProbeTask<'_>| -> (WitnessResult, bool, bool) {
+            if policy.is_cancelled() {
+                let (id, desc) = match task {
+                    LandingProbeTask::Raw { index, .. } => (
+                        format!("probe:probe-{}", index + 1),
+                        format!("probe {}", index + 1),
+                    ),
+                    LandingProbeTask::Behavioral(probe) => (
+                        format!("probe:{}", probe.id),
+                        format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    ),
+                };
+                return (
+                    WitnessResult {
+                        witness_id: id,
+                        description: desc,
+                        passed: false,
+                        error: Some("Verification cancelled before executing probe".into()),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                    false,
+                );
+            }
+            let workspace = match projected(registry, graph) {
+                Ok(ws) => ws,
+                Err(err) => {
+                    let (id, desc) = match task {
+                        LandingProbeTask::Raw { index, .. } => (
+                            format!("probe:probe-{}", index + 1),
+                            format!("probe {}", index + 1),
+                        ),
+                        LandingProbeTask::Behavioral(probe) => (
+                            format!("probe:{}", probe.id),
+                            format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        ),
+                    };
+                    return (
+                        WitnessResult {
+                            witness_id: id,
+                            description: desc,
+                            passed: false,
+                            error: Some(format!("Failed to project probe workspace: {err}")),
+                            sandbox: None,
+                            counterexample: None,
+                        },
+                        false,
+                        false,
+                    );
+                }
+            };
+            match task {
+                LandingProbeTask::Raw { index, command } => {
+                    let probe_id = format!("probe:probe-{}", index + 1);
+                    let description = format!("probe {}", index + 1);
+                    let Some((program, rest_args)) = command.split_first() else {
+                        return (
+                            WitnessResult {
+                                witness_id: probe_id,
+                                description,
+                                passed: false,
+                                error: Some(format!("Probe {} has an empty command", index + 1)),
+                                sandbox: None,
+                                counterexample: None,
+                            },
+                            false,
+                            false,
+                        );
+                    };
+                    let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
+                    let probe_policy = workspace
+                        .policy_with_deps(policy)
+                        .with_timeout(fallback_timeout);
+                    let check = match run_sandboxed_witness_with_policy(
+                        program,
+                        &arg_refs,
+                        &workspace.root,
+                        &probe_policy,
+                    ) {
+                        Ok(output) if output.cancelled => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!("Probe {} cancelled", index + 1)),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.timed_out => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} timed out: {}",
+                                index + 1,
+                                output.status_desc
+                            )),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.exit_code.is_none() => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} did not complete cleanly: {}",
+                                index + 1,
+                                output.status_desc
+                            )),
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) if output.success => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: true,
+                            error: None,
+                            sandbox: Some(output.telemetry),
+                            counterexample: None,
+                        },
+                        Ok(output) => {
+                            let detail = if !output.stderr.trim().is_empty() {
+                                format!(
+                                    "Probe {} failed ({}): {}",
+                                    index + 1,
+                                    output.status_desc,
+                                    output.stderr.trim()
+                                )
+                            } else if !output.stdout.trim().is_empty() {
+                                format!(
+                                    "Probe {} failed ({}): {}",
+                                    index + 1,
+                                    output.status_desc,
+                                    output.stdout.trim()
+                                )
+                            } else {
+                                format!("Probe {} failed: {}", index + 1, output.status_desc)
+                            };
+                            WitnessResult {
+                                witness_id: probe_id,
+                                description,
+                                passed: false,
+                                error: Some(detail),
+                                sandbox: Some(output.telemetry),
+                                counterexample: None,
+                            }
+                        }
+                        Err(err) => WitnessResult {
+                            witness_id: probe_id,
+                            description,
+                            passed: false,
+                            error: Some(format!(
+                                "Probe {} runner unavailable (Cannot run {program}: {err})",
+                                index + 1
+                            )),
+                            sandbox: None,
+                            counterexample: None,
+                        },
+                    };
+                    (check, false, false)
+                }
+                LandingProbeTask::Behavioral(probe) => {
+                    let dep_policy = workspace.policy_with_deps(policy);
+                    let (check, cache_hit) = execute_behavioral_probe_for_landing(
+                        &workspace.root,
+                        graph,
+                        probe,
+                        &dep_policy,
+                        fallback_timeout,
+                        cache,
+                    );
+                    let cache_eligible = cache.is_some() && probe.allow_cache && probe.seed.is_some();
+                    (check, cache_hit, cache_eligible)
+                }
+            }
+        };
+
+        let outcomes: Vec<(WitnessResult, bool, bool)> = if tasks.len() == 1 {
+            vec![run_task(&tasks[0])]
+        } else {
+            let max_workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get().clamp(2, 8))
+                .min(tasks.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let slots: std::sync::Mutex<Vec<Option<(WitnessResult, bool, bool)>>> =
+                std::sync::Mutex::new((0..tasks.len()).map(|_| None).collect());
+            std::thread::scope(|scope| {
+                for _ in 0..max_workers {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx >= tasks.len() {
+                            break;
+                        }
+                        let outcome = run_task(&tasks[idx]);
+                        let mut guard = slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard[idx] = Some(outcome);
+                    });
+                }
+            });
+            slots
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+
+        for (check, cache_hit, cache_eligible) in outcomes {
+            if cache_hit {
+                result.timings.cache_hits += 1;
+            } else if cache_eligible {
+                result.timings.cache_misses += 1;
+            }
+            result.ok &= check.passed;
+            result.witness_results.push(check);
+        }
+
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        result.timings.witnesses_ms += ms;
+        result.timings.total_ms += ms;
+        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
+        Ok(())
+    }
+
     /// Synchronously execute behavioral probes configured with `requireOnIntegrateTracks` matching
     /// `target_track`, appending structured [`WitnessResult`] entries (with counterexamples) to `result`.
     pub fn verify_integration_probes_cached_with_sandbox(
@@ -1220,7 +1734,7 @@ impl TestPolicy {
             .iter()
             .filter(|p| p.requires_on_integrate(target_track))
         {
-            let (check, cache_hit) = execute_behavioral_probe(
+            let (check, decision) = crate::probes::execute_behavioral_probe_detailed(
                 &workspace.root,
                 graph,
                 probe,
@@ -1229,11 +1743,16 @@ impl TestPolicy {
                 cache,
                 false,
             )?;
-            if cache_hit {
-                result.timings.cache_hits += 1;
-            } else if cache.is_some() && probe.allow_cache && probe.seed.is_some() {
-                result.timings.cache_misses += 1;
+            match decision.outcome {
+                EvidenceOutcome::Reused => {
+                    result.timings.cache_hits += 1;
+                }
+                EvidenceOutcome::Recomputed => {
+                    result.timings.cache_misses += 1;
+                }
+                _ => {}
             }
+            result.timings.evidence.record(decision);
             result.ok &= check.passed;
             result.witness_results.push(check);
             if !result.ok {

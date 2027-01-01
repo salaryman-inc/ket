@@ -206,6 +206,22 @@ pub trait ResourceAdapter: Send + Sync + fmt::Debug {
     fn verify(&self, _graph: &SemanticGraph) -> Vec<WitnessResult> {
         Vec::new()
     }
+
+    /// Supply bounded, resource-specific relationship candidates for `view` during asset
+    /// context reads. Core enforces traversal limits, visibility, and redaction on every
+    /// returned candidate.
+    fn context_relationships(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        ket_core::FallbackAssetRelationshipProvider::collect_indexed_candidates(
+            graph,
+            view,
+            max_candidates,
+        )
+    }
 }
 
 /// Built-in opaque fallback adapter preserving untouched/unknown files byte-for-byte
@@ -1131,6 +1147,16 @@ impl ResourceRegistry {
         adapter.diff_summary(before, after, file_path)
     }
 
+    /// Return a core [`ket_core::ResourceRelationshipProvider`] backed by this registry.
+    ///
+    /// Never spawns external worker processes or decodes binary blobs during read-time context
+    /// assembly; unsupported or opaque assets safely fall back to indexed graph relationships.
+    pub const fn relationship_provider(&self) -> ResourceRegistryRelationshipProvider<'_> {
+        ResourceRegistryRelationshipProvider {
+            registry: Some(self),
+        }
+    }
+
     /// Execute deterministic verification witnesses for every resource class present in `graph`.
     pub fn verify_resources(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
         let adapter_ids: BTreeSet<_> = self.graph_adapter_ids(graph).collect();
@@ -1207,4 +1233,204 @@ pub fn link_resource_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkRes
 pub fn evaluate_resource_witnesses(graph: &SemanticGraph) -> Vec<WitnessResult> {
     let registry = create_default_resource_registry();
     registry.verify_resources(graph)
+}
+
+/// Core [`ket_core::ResourceRelationshipProvider`] bridging `ResourceRegistry` adapters,
+/// built-in prose/structured/media handlers, and the safe opaque fallback without spawning
+/// external workers on read paths.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceRegistryRelationshipProvider<'a> {
+    registry: Option<&'a ResourceRegistry>,
+}
+
+impl ResourceRegistryRelationshipProvider<'_> {
+    /// Create a provider using built-in adapters (`markdown`, `structured`, `media`/`vector`)
+    /// and the safe fallback for unsupported/opaque assets.
+    pub const fn builtin() -> Self {
+        Self { registry: None }
+    }
+}
+
+fn is_media_extension(path: &str) -> bool {
+    ket_core::is_image_asset_path(path)
+        || Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ["mp4", "wav", "flac", "mkv", "woff2"]
+                    .iter()
+                    .any(|cand| ext.eq_ignore_ascii_case(cand))
+            })
+}
+
+fn is_vector_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("svg")
+                || ext.eq_ignore_ascii_case("gltf")
+                || ext.eq_ignore_ascii_case("glb")
+        })
+}
+
+fn collect_media_vector_candidates(
+    graph: &SemanticGraph,
+    view: &ket_core::AssetNodeView<'_>,
+    max_candidates: usize,
+) -> Vec<ket_core::ResourceRelationCandidate> {
+    let mut out = ket_core::FallbackAssetRelationshipProvider::collect_indexed_candidates(
+        graph,
+        view,
+        max_candidates,
+    );
+    if view.meta.kind == NodeKind::ResourceEntry && out.len() < max_candidates {
+        if let Some(fp) = view.meta.file_path.as_deref() {
+            for id in graph.get_node_ids_by_file(fp) {
+                if out.len() >= max_candidates {
+                    break;
+                }
+                if id != view.meta.id
+                    && !out.iter().any(|c| {
+                        matches!(
+                            c,
+                            ket_core::ResourceRelationCandidate::Node { node_id, .. }
+                                if node_id == &id
+                        )
+                    })
+                {
+                    out.push(ket_core::ResourceRelationCandidate::Node {
+                        node_id: id,
+                        direction: ket_core::ResourceRelationDirection::Outgoing,
+                        relation: ket_core::ResourceRelationKind::ResourceLink,
+                        edge_kind: "uses_resource".to_string(),
+                        via_resource: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+impl ket_core::ResourceRelationshipProvider for ResourceRegistryRelationshipProvider<'_> {
+    fn provider_id(&self, focal: &ket_core::SemanticNodeMeta) -> String {
+        if focal.kind == NodeKind::ResourceSchema {
+            return RESOURCE_ADAPTER_STRUCTURED.to_string();
+        }
+        if let Some(id) = adapter_id_from_language(&focal.language) {
+            return match id {
+                RESOURCE_ADAPTER_MARKDOWN => RESOURCE_ADAPTER_MARKDOWN.to_string(),
+                RESOURCE_ADAPTER_STRUCTURED => RESOURCE_ADAPTER_STRUCTURED.to_string(),
+                "plugin/media/1" => "media".to_string(),
+                "plugin/vector/1" => "vector".to_string(),
+                other => other.to_string(),
+            };
+        }
+        let path = focal
+            .effective_file_path()
+            .unwrap_or_else(|| focal.name.clone());
+        if let Some(fmt) = crate::resource_markdown::ProseFormat::detect(&path, "") {
+            if fmt.is_markdown() {
+                return RESOURCE_ADAPTER_MARKDOWN.to_string();
+            }
+        }
+        if crate::resource_structured::StructuredFormat::detect(&path, "").is_some() {
+            return RESOURCE_ADAPTER_STRUCTURED.to_string();
+        }
+        if is_vector_extension(&path) {
+            return "vector".to_string();
+        }
+        if is_media_extension(&path) {
+            return "media".to_string();
+        }
+        if let Some(reg) = self.registry {
+            let media = focal
+                .blob_ref
+                .as_ref()
+                .map_or_else(|| infer_media_type(&path, &[]), |b| b.media_type.clone());
+            if let Some(id) = reg.registered_id(&path, &media, &[]) {
+                if reg.factories.contains_key(&id) {
+                    return id;
+                }
+            }
+        }
+        "fallback".to_string()
+    }
+
+    fn collect_candidates(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        static STRUCTURED: crate::resource_structured::StructuredDataResourceAdapter =
+            crate::resource_structured::StructuredDataResourceAdapter::with_blob_offload_threshold(
+                crate::resource_structured::STRUCTURED_BLOB_OFFLOAD_THRESHOLD,
+            );
+        static MARKDOWN: crate::resource_markdown::MarkdownProseResourceAdapter =
+            crate::resource_markdown::MarkdownProseResourceAdapter;
+
+        if view.meta.kind == NodeKind::ResourceSchema {
+            return STRUCTURED.context_relationships(graph, view, max_candidates);
+        }
+        if let Some(id) = adapter_id_from_language(&view.meta.language) {
+            return match id {
+                RESOURCE_ADAPTER_MARKDOWN => {
+                    MARKDOWN.context_relationships(graph, view, max_candidates)
+                }
+                RESOURCE_ADAPTER_STRUCTURED => {
+                    STRUCTURED.context_relationships(graph, view, max_candidates)
+                }
+                "plugin/media/1" | "plugin/vector/1" => {
+                    collect_media_vector_candidates(graph, view, max_candidates)
+                }
+                other => {
+                    if let Some(reg) = self.registry {
+                        if reg.factories.contains_key(other) {
+                            if let Ok(adapter) = reg.local_adapter(other) {
+                                return adapter.context_relationships(graph, view, max_candidates);
+                            }
+                        }
+                    }
+                    collect_media_vector_candidates(graph, view, max_candidates)
+                }
+            };
+        }
+
+        let path = view
+            .meta
+            .effective_file_path()
+            .unwrap_or_else(|| view.meta.name.clone());
+        if let Some(fmt) = crate::resource_markdown::ProseFormat::detect(&path, "") {
+            if fmt.is_markdown() {
+                return MARKDOWN.context_relationships(graph, view, max_candidates);
+            }
+        }
+        if crate::resource_structured::StructuredFormat::detect(&path, "").is_some() {
+            return STRUCTURED.context_relationships(graph, view, max_candidates);
+        }
+        if is_vector_extension(&path) || is_media_extension(&path) {
+            return collect_media_vector_candidates(graph, view, max_candidates);
+        }
+        if let Some(reg) = self.registry {
+            let media = view
+                .meta
+                .blob_ref
+                .as_ref()
+                .map_or_else(|| infer_media_type(&path, &[]), |b| b.media_type.clone());
+            if let Some(id) = reg.registered_id(&path, &media, &[]) {
+                if reg.factories.contains_key(&id) {
+                    if let Ok(adapter) = reg.local_adapter(&id) {
+                        return adapter.context_relationships(graph, view, max_candidates);
+                    }
+                }
+            }
+        }
+        ket_core::FallbackAssetRelationshipProvider::collect_indexed_candidates(
+            graph,
+            view,
+            max_candidates,
+        )
+    }
 }

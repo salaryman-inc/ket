@@ -132,7 +132,9 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     let verified = Arc::new(AtomicBool::new(false));
     let lock_checked = verified.clone();
     daemon.set_custom_verifier(Some(Arc::new(move |graph, witnesses| {
-        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        lock.try_lock()
+            .expect("verification must run outside exclusive .ket/lock");
+        lock.unlock().unwrap();
         lock_checked.store(true, Ordering::SeqCst);
         ket_lang::create_default_language_registry()
             .verify_polyglot_graph(graph, witnesses)

@@ -13,6 +13,11 @@ pub(super) struct Workspace {
 
 impl Workspace {
     fn open(self) -> Result<KetWorkspaceServer, String> {
+        crate::service::fail_closed_if_service_enabled(
+            "bridge",
+            Some(self.store.as_deref().unwrap_or(&self.src_dir)),
+            None,
+        )?;
         KetWorkspaceServer::new(self.src_dir, self.store, McpProfile::Full)
     }
 }
@@ -97,17 +102,38 @@ impl RemoteAuthArgs {
     }
 }
 
-pub(super) fn load_trusted_keys_and_cas(
-    ws: &mut KetWorkspaceServer,
+pub(super) fn parse_trusted_keys_and_cas(
     trusted_keys: &[PathBuf],
     trusted_cas: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<(Vec<ActorKeyPair>, Vec<ActorKeyPair>), String> {
+    let mut keys = Vec::with_capacity(trusted_keys.len());
     for key_path in trusted_keys {
         let raw = fs::read(key_path)
             .map_err(|e| format!("Read trusted public key {}: {e}", key_path.display()))?;
         let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
             .map_err(|e| format!("Invalid trusted public key {}: {e}", key_path.display()))?;
         kp.validate_public()?;
+        keys.push(kp.public_only());
+    }
+    let mut cas = Vec::with_capacity(trusted_cas.len());
+    for ca_path in trusted_cas {
+        let raw = fs::read(ca_path)
+            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
+        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
+            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
+        kp.validate_public()?;
+        cas.push(kp.public_only());
+    }
+    Ok((keys, cas))
+}
+
+pub(super) fn load_trusted_keys_and_cas(
+    ws: &mut KetWorkspaceServer,
+    trusted_keys: &[PathBuf],
+    trusted_cas: &[PathBuf],
+) -> Result<(), String> {
+    let (keys, cas) = parse_trusted_keys_and_cas(trusted_keys, trusted_cas)?;
+    for kp in keys {
         if ws
             .keys
             .get(&kp.actor_id)
@@ -117,13 +143,8 @@ pub(super) fn load_trusted_keys_and_cas(
         }
         ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
     }
-    for ca_path in trusted_cas {
-        let raw = fs::read(ca_path)
-            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
-        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
-            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
-        kp.validate_public()?;
-        ws.add_trusted_ca(&kp.public_only());
+    for kp in cas {
+        ws.add_trusted_ca(&kp);
     }
     Ok(())
 }
@@ -231,8 +252,14 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             remote,
             auth,
         } => {
-            let auth = auth.resolve_for(&remote)?;
-            let stats = remote::push_target(&workspace.open()?, &remote, auth.as_ref())?;
+            let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
+            let stats = remote::push_target(&ws, &remote_target, auth.as_ref())?;
+            let _ = remote::record_push_anchor(&mut ws, &remote_target);
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?
@@ -245,10 +272,14 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             trusted_keys,
             trusted_cas,
         } => {
-            let auth = auth.resolve_for(&remote)?;
             let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
             load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-            let stats = remote::pull_target(&mut ws, &remote, auth.as_ref())?;
+            let stats = remote::pull_target(&mut ws, &remote_target, auth.as_ref())?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?

@@ -2,7 +2,7 @@
 
 Ket lets multiple coding agents work on the same repository concurrently without branch collisions, while enforcing **client-side post-quantum signing**, **module/node capability boundaries**, and **separation of duties (`approver != author`)**.
 
-Each agent gets its own local `ML-DSA-87` key pair and a short-lived scoped certificate. Standard MCP hosts connect through `ket agent-proxy`, which translates stdio MCP calls to the shared loopback `ket daemon` and signs every edit locally—the daemon never sees an agent's private key.
+Each agent gets its own local `ML-DSA-87` key pair and a short-lived scoped certificate. Standard MCP hosts connect through `ket agent-proxy` (or `ket serve . --profile agent --cert ... --key ...`), which runs a foreground stdio MCP session directly in-process without starting an HTTP daemon or opening any background listener—and signs every edit locally without exposing the private key. When you explicitly start a shared daemon (`ket daemon start`), `ket agent-proxy` delegates to it automatically (or pass `--backend embedded|auto|service` / `--daemon <url>`).
 
 ## 1. Provision an Agent Key & Scoped Certificate
 
@@ -28,21 +28,23 @@ ket cert inspect "$HOME/.ket/agents/coder-1.cert"
 ket cert verify "$HOME/.ket/agents/coder-1.cert"
 ```
 
-## 2. Choose a daemon profile
+## 2. Choose foreground stdio (default) or an explicit daemon
 
-From an initialized workspace, omit `--daemon` on `ket agent-proxy` to start or discover a daemon automatically. The examples below pin a port and use the focused 5-verb `--profile agent` surface (`ket_explore`, `ket_read`, `ket_check`, `ket_land`, `ket_resolve`):
+By default, `ket agent-proxy` runs **foreground stdio in-process** with no background HTTP daemon, no TCP listener, warm session-local caches, cancellation, recoverable drafts (`ket://drafts`), and clean exit on EOF. Multiple agents can run concurrently in foreground mode without causing live daemon promotion; they coordinate safely on `.ket/` through cross-process locks.
+
+Start a shared daemon explicitly only when you want shared Streamable HTTP (`/mcp`), live Web Review UI, or origin SSE subscriptions:
 
 ```sh
 ket daemon start . --profile agent --port 4173
 ```
 
-The daemon writes its loopback address and per-session bearer token to `.ket/daemon.json` (mode `0600` on Unix / current-user ACL on Windows). When `ket agent-proxy` starts from the workspace root, it reads `.ket/daemon.json` automatically; if launched from another working directory, pass the matching `--daemon` address and `KET_DAEMON_TOKEN` in the proxy's environment.
+The daemon writes its loopback address and per-session bearer token to `.ket/daemon.json` (mode `0600` on Unix / current-user ACL on Windows). With `--backend auto` (default for `ket agent-proxy`), the proxy delegates to an already-running daemon and otherwise stays in-process without starting one. Pass `--backend embedded` to force in-process foreground stdio, `--backend service` to require an active daemon, or `--daemon http://127.0.0.1:4173` to pin a specific daemon.
 
-*(For a single-client local setup without HTTP, direct stdio MCP is also available via `ket serve . --profile agent`.)*
+*(For a direct stdio server without local proxy credentials—or with local `--cert`/`--key` signing—`ket serve . --profile agent` uses the same foreground engine and defaults to `--backend embedded`.)*
 
 ## 3. Configure Your MCP Client
 
-Replace `/abs/path/to/coder-1.{cert,key}` with absolute paths on your machine.
+Replace `/abs/path/to/coder-1.{cert,key}` with absolute paths on your machine. Omit `--daemon` to run foreground stdio without an installed service, or add `"--daemon", "http://127.0.0.1:4173"` to pin an explicit daemon.
 
 ### Claude Code
 
@@ -51,7 +53,7 @@ Register `ket agent-proxy` as a project MCP server using the Claude CLI (or add 
 ```sh
 claude mcp add --transport stdio ket -- \
   ket agent-proxy \
-  --daemon http://127.0.0.1:4173 \
+  --profile agent \
   --cert "$HOME/.ket/agents/coder-1.cert" \
   --key "$HOME/.ket/agents/coder-1.key"
 ```
@@ -65,7 +67,7 @@ Equivalent `.mcp.json`:
       "command": "ket",
       "args": [
         "agent-proxy",
-        "--daemon", "http://127.0.0.1:4173",
+        "--profile", "agent",
         "--cert", "/abs/path/to/coder-1.cert",
         "--key", "/abs/path/to/coder-1.key"
       ]
@@ -85,7 +87,7 @@ Create or update `.cursor/mcp.json` in your workspace (or `~/.cursor/mcp.json` g
       "command": "ket",
       "args": [
         "agent-proxy",
-        "--daemon", "http://127.0.0.1:4173",
+        "--profile", "agent",
         "--cert", "/abs/path/to/coder-1.cert",
         "--key", "/abs/path/to/coder-1.key"
       ]
@@ -103,7 +105,7 @@ Add a `[mcp_servers.ket]` entry to `~/.codex/config.toml` (or `.codex/config.tom
 command = "ket"
 args = [
   "agent-proxy",
-  "--daemon", "http://127.0.0.1:4173",
+  "--profile", "agent",
   "--cert", "/abs/path/to/coder-1.cert",
   "--key", "/abs/path/to/coder-1.key"
 ]

@@ -1,0 +1,212 @@
+{
+  "contract_id": "ket-service-budgets",
+  "version": 1,
+  "status": "proposed",
+  "requires_review_before_freeze": true,
+  "extends_v1_contract": "../resources/v1.json",
+  "extends_v1_sha256": "26147f8cb07c66d544d0f457d1b17eeb7ceab4c13b910feec3d487dfe3e6cde0",
+  "minimum_latency_samples": 100,
+  "percentile_method": "nearest-rank ceil(0.95 * N)",
+  "resource_stat": "max",
+  "review_policy": {
+    "freeze_requires_review": true,
+    "preserve_locked_v1": true,
+    "never_auto_tune_from_observations": true,
+    "require_before_after_and_hardware_matrix": [
+      "budget_8gib_laptop",
+      "standard_16gib_laptop",
+      "agent_32plus_gib_host",
+      "macos_arm64_m4_max_64gib_reference"
+    ]
+  },
+  "memory_accounting": {
+    "include_simultaneous_workers": true,
+    "shared_allocations_attributed_once": true,
+    "preferred_deduplicated_metric": "pss_mib",
+    "fallback_upper_bound_metric": "rss_mib",
+    "separate_namespaces": [
+      "quiet_idle",
+      "aggregate_service",
+      "per_workspace",
+      "incremental_session"
+    ]
+  },
+  "operating_regimes": [
+    "quiet_idle",
+    "configured_subscriptions",
+    "active_jobs"
+  ],
+  "host_tiers": [
+    {
+      "name": "budget_8gib",
+      "min_ram_gib": 8,
+      "max_ram_gib_exclusive": 16,
+      "aggregate_cache_mib": 128,
+      "normal_resident_target_mib": 512,
+      "aggregate_ingestion_ceiling_mib": 1536
+    },
+    {
+      "name": "standard_16gib",
+      "min_ram_gib": 16,
+      "max_ram_gib_exclusive": 32,
+      "aggregate_cache_mib": 512,
+      "normal_resident_target_mib": 1024,
+      "aggregate_ingestion_ceiling_mib": 3072
+    },
+    {
+      "name": "workstation_32plus_gib",
+      "min_ram_gib": 32,
+      "max_ram_gib_exclusive": null,
+      "aggregate_cache_mib": 1024,
+      "normal_resident_target_mib": 2048,
+      "aggregate_ingestion_ceiling_mib": 6144
+    }
+  ],
+  "quiet_idle_metrics": {
+    "service_idle_resident_mib": {
+      "unit": "MiB",
+      "proposed_target": 32,
+      "proposed_ceiling": 64,
+      "stat": "max",
+      "description": "One idle per-user service process tree with zero resident workspaces; shared pages attributed once via PSS when available, RSS reported alongside."
+    },
+    "service_idle_cold_processes": {
+      "unit": "processes",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Dedicated processes retained for cold registered repositories."
+    },
+    "service_idle_loaded_graphs": {
+      "unit": "graphs",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Loaded semantic graphs retained for cold registered repositories."
+    },
+    "service_idle_workers": {
+      "unit": "processes",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Surviving idle language or resource worker processes during quiet idle."
+    },
+    "service_idle_cpu_percent": {
+      "unit": "%_of_1_core",
+      "proposed_target": 0.1,
+      "proposed_ceiling": 0.1,
+      "stat": "max",
+      "description": "Sustained user+sys CPU usage across the service process tree as a percentage of one CPU core."
+    },
+    "service_idle_wakeups_per_sec": {
+      "unit": "wakeups/s",
+      "proposed_target": null,
+      "proposed_ceiling": null,
+      "stat": "observational_max",
+      "description": "Process-tree voluntary plus nonvoluntary wakeups/context switches per second during quiet idle (validated before freezing alongside #412)."
+    },
+    "service_idle_disk_write_bytes": {
+      "unit": "bytes",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Unnecessary bytes written to disk during the quiet idle observation window."
+    },
+    "service_idle_unsolicited_network": {
+      "unit": "events",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Unsolicited non-loopback network connections or packets emitted during quiet idle."
+    },
+    "service_idle_repo_polls": {
+      "unit": "polls",
+      "proposed_target": 0,
+      "proposed_ceiling": 0,
+      "stat": "max",
+      "description": "Periodic cold repository opens or filesystem polls executed during quiet idle."
+    }
+  },
+  "aggregate_service_metrics": {
+    "service_aggregate_cache_mib": {
+      "unit": "MiB",
+      "stat": "tier_cache_max",
+      "description": "Aggregate evictable cache usage across all resident repositories in one per-user service, evaluated against the host tier aggregate_cache_mib (128/512/1024 MiB)."
+    },
+    "service_normal_resident_mib": {
+      "unit": "MiB",
+      "stat": "tier_resident_target",
+      "description": "Normal steady-state resident memory across the service process tree (simultaneous workers included, shared pages attributed once), evaluated against the host tier normal_resident_target_mib (512/1024/2048 MiB)."
+    },
+    "service_aggregate_ingestion_peak_mib": {
+      "unit": "MiB",
+      "stat": "tier_ingestion_ceiling",
+      "description": "Aggregate peak memory across the service process tree during ingestion workloads, evaluated against the host tier aggregate_ingestion_ceiling_mib (1.5/3/6 GiB)."
+    },
+    "service_discovery_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": false,
+      "description": "Service endpoint discovery and authenticated local IPC handshake latency."
+    },
+    "service_cold_wake_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": true,
+      "description": "First authenticated request waking a cold registered repository through the per-user service compared against standalone cold open."
+    },
+    "service_warm_cache_reuse_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": true,
+      "description": "Warm query/status latency reusing resident service caches compared against standalone."
+    },
+    "service_verification_latency_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": true,
+      "description": "Synchronous verification latency (ket check / landing verification) through the service compared against standalone."
+    },
+    "service_multi_repo_churn_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": true,
+      "description": "Request latency while rotating activity across multiple repositories under the per-user service compared against standalone."
+    },
+    "service_multi_repo_churn_resident_mib": {
+      "unit": "MiB",
+      "stat": "tier_resident_target",
+      "description": "Peak simultaneous process-tree resident memory during multi-repository churn, evaluated against the host tier normal_resident_target_mib."
+    },
+    "service_foreground_responsiveness_ms": {
+      "unit": "ms",
+      "stat": "observational_median_p95",
+      "standalone_comparison": true,
+      "description": "Interactive foreground query latency on a warm repository while secondary multi-repository activity runs concurrently in the same service, compared against standalone."
+    }
+  },
+  "per_workspace_v1_reference_metrics": {
+    "source_contract": "../resources/v1.json",
+    "metrics": [
+      "active_small",
+      "active_large",
+      "active_million",
+      "idle15"
+    ],
+    "note": "Evaluated strictly per workspace against locked #377 v1 limits; never merged with aggregate service budgets."
+  },
+  "incremental_session_v1_reference_metrics": {
+    "source_contract": "../resources/v1.json",
+    "metrics": [
+      "additional_agent"
+    ],
+    "note": "Incremental resident MiB per additional connected session on the same workspace (16 MiB target / 32 MiB ceiling in locked v1); kept strictly separate from per-workspace and aggregate multi-repo budgets."
+  },
+  "required_bundle_metadata": [
+    "warmup_secs",
+    "observation_window_secs",
+    "host_baseline",
+    "instrumentation_overhead",
+    "hardware_gaps"
+  ]
+}
